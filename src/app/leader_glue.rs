@@ -14,6 +14,72 @@ impl App {
             .and(self.settings.leader.keys.first().copied())
     }
 
+    /// The screen whose leader menu the next `\` would be about, in the
+    /// order `handle_key_inner` gives the keys; `None` where text is typed or
+    /// the screen has no menu.
+    pub(super) fn leader_view(&self) -> Option<Context> {
+        if self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.dialog.is_some()
+            || self.palette.is_some()
+            || self.job_list.is_some()
+            || self.splash.is_some()
+        {
+            return None;
+        }
+        if let Some(v) = &self.alias_view {
+            return v.form.is_none().then_some(Context::Aliases);
+        }
+        if self.props.open.is_some() || self.tree.is_some() || self.screen.is_some() {
+            return None;
+        }
+        if self.viewer.is_some() {
+            return self.hint_context();
+        }
+        if self.search.is_some() {
+            return Some(Context::Search);
+        }
+        if self.jump.is_some()
+            || self.dir_jump.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+        {
+            return None;
+        }
+        if self.cleanup.is_some() {
+            return Some(Context::Cleanup);
+        }
+        if self.rename.is_some() {
+            return None;
+        }
+        if let Some(open) = &self.menu {
+            return matches!(open.kind, MenuKind::Favorites).then_some(Context::Favorites);
+        }
+        if self.follow_takes_keys() || self.du_takes_keys() || self.monitor_takes_keys() {
+            return None;
+        }
+        if self.docker_takes_keys() {
+            let typing = self.docker.as_ref().is_some_and(DockerPane::typing);
+            return (!typing).then_some(Context::Docker);
+        }
+        if self.services_takes_keys() {
+            let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
+            return (!typing).then_some(Context::Services);
+        }
+        self.hint_context()
+    }
+
+    /// A question that a menu entry or a pane's plain key has just opened:
+    /// keys pasted or typed ahead behind that key must not answer it (the
+    /// palette's guard), and the repeat of the held key is not typed into it,
+    /// where the terminal reports repeats.
+    pub(super) fn guard_new_question(&mut self, code: KeyCode) {
+        if self.dialog.is_some() {
+            self.palette_ran_at = Some(Instant::now());
+            self.held_no = Some(code);
+        }
+    }
+
     /// `\` (or the user's leader key) where the context has no binding for
     /// it: open that context's menu. `false` = not a leader key here.
     pub(super) fn open_leader(&mut self, key: &KeyEvent, ctx: Context) -> bool {
@@ -38,7 +104,7 @@ impl App {
         let Some((ctx, mut nav)) = self.leader.take() else {
             return false;
         };
-        if self.hint_context() != Some(ctx) {
+        if self.leader_view() != Some(ctx) {
             return false;
         }
         let Some(root) = self.settings.leader.menu_for(ctx) else {
@@ -62,14 +128,7 @@ impl App {
             Step::Stay => self.leader = Some((ctx, nav)),
             Step::Run(cmd) => {
                 self.run_leader(ctx, cmd);
-                if self.dialog.is_some() {
-                    // the question opened just now: keys pasted or typed
-                    // ahead behind the menu keys must not answer it (the
-                    // palette's guard), and the repeat of a held menu key is
-                    // not typed into it, where the terminal reports repeats
-                    self.palette_ran_at = Some(Instant::now());
-                    self.held_no = Some(key.code);
-                }
+                self.guard_new_question(key.code);
             }
             Step::Close => {}
             Step::Unknown => {
@@ -84,7 +143,7 @@ impl App {
     /// it closed, so the screen is redrawn.
     pub(super) fn sync_leader(&mut self) -> bool {
         match &self.leader {
-            Some((ctx, _)) if self.hint_context() != Some(*ctx) => {
+            Some((ctx, _)) if self.leader_view() != Some(*ctx) => {
                 self.leader = None;
                 true
             }
@@ -99,6 +158,12 @@ impl App {
             (Context::Panel, Cmd::Action(a)) => self.panel_action(a),
             (Context::Trash, Cmd::Action(a)) => self.trash_action(a, false),
             (Context::Viewer, Cmd::Action(a)) => self.viewer_action(a),
+            (Context::Search, Cmd::Action(a)) => self.search_action(a),
+            (Context::Cleanup, Cmd::Action(a)) => self.cleanup_action(a),
+            (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.docker_command(c),
+            (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
+            (Context::Favorites, Cmd::Action(a)) => self.menu_action(a),
+            (Context::Aliases, Cmd::Action(a)) => self.alias_action(a),
             (Context::Panel, Cmd::Sort(key)) => self.sort_by(key),
             (Context::Panel, Cmd::SortReverse) => {
                 let now = self.active_panel().sort;
@@ -135,7 +200,7 @@ impl App {
             return;
         };
         // a dialog or the like that came up meanwhile covers the menu
-        if self.hint_context() != Some(*ctx) {
+        if self.leader_view() != Some(*ctx) {
             return;
         }
         let (Some(root), Some(&lead)) = (

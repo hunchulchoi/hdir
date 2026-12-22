@@ -8,6 +8,7 @@
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};
 use crate::panel::SortKey;
+use unicode_width::UnicodeWidthStr;
 
 /// What a menu entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,9 @@ pub enum Cmd {
     Sort(SortKey),
     /// Reverse the active panel's order.
     SortReverse,
+    /// Press the F key with this number in a pane whose F keys are its own
+    /// (Docker, services): `"f4"` in the config.
+    Key(u8),
 }
 
 /// How an entry is named on screen.
@@ -62,7 +66,26 @@ pub struct Leader {
     pub panel: Group,
     pub trash: Group,
     pub viewer: Group,
+    pub search: Group,
+    pub cleanup: Group,
+    pub docker: Group,
+    pub services: Group,
+    pub favorites: Group,
+    pub aliases: Group,
 }
+
+/// Every context with a menu, and the name of its config table.
+pub const MENUS: [(Context, &str); 9] = [
+    (Context::Panel, "keys.leader"),
+    (Context::Trash, "keys.leader_trash"),
+    (Context::Viewer, "keys.leader_viewer"),
+    (Context::Search, "keys.leader_search"),
+    (Context::Cleanup, "keys.leader_cleanup"),
+    (Context::Docker, "keys.leader_docker"),
+    (Context::Services, "keys.leader_services"),
+    (Context::Favorites, "keys.leader_favorites"),
+    (Context::Aliases, "keys.leader_aliases"),
+];
 
 /// A key as the menu sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +129,7 @@ impl Cmd {
             Cmd::Sort(SortKey::Size) => "sort_size".into(),
             Cmd::Sort(SortKey::Time) => "sort_date".into(),
             Cmd::SortReverse => "sort_reverse".into(),
+            Cmd::Key(n) => format!("f{n}"),
         }
     }
 
@@ -116,7 +140,10 @@ impl Cmd {
             "sort_size" => Some(Cmd::Sort(SortKey::Size)),
             "sort_date" => Some(Cmd::Sort(SortKey::Time)),
             "sort_reverse" => Some(Cmd::SortReverse),
-            _ => Action::from_name(s).map(Cmd::Action),
+            _ => match s.strip_prefix('f').and_then(|n| n.parse().ok()) {
+                Some(n) => Some(Cmd::Key(n)),
+                None => Action::from_name(s).map(Cmd::Action),
+            },
         }
     }
 
@@ -126,18 +153,100 @@ impl Cmd {
             Cmd::Action(a) => crate::screen::action_label(*a).to_string(),
             Cmd::Sort(k) => k.label().to_string(),
             Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
+            Cmd::Key(n) => format!("F{n}"),
         }
     }
 }
 
 impl Cmd {
     /// Does the context's key handler do something with this command? The
-    /// panel runs any action and the sorts; the trash view and the viewer
-    /// only the actions they handle.
+    /// panel runs any action and the sorts; the other screens only what they
+    /// handle.
     pub fn fits(&self, ctx: Context) -> bool {
         use Action as A;
+        let moves = |a: &Action| {
+            matches!(
+                a,
+                A::CursorUp | A::CursorDown | A::PageUp | A::PageDown | A::Home | A::End
+            )
+        };
         match (ctx, self) {
-            (Context::Panel, _) => true,
+            (Context::Panel, c) => !matches!(c, Cmd::Key(_)),
+            (Context::Search, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Enter
+                            | A::View
+                            | A::Edit
+                            | A::FeedPanel
+                            | A::SearchRegex
+                            | A::SearchCase
+                            | A::ShowFolder
+                            | A::QuickView
+                            | A::Cancel
+                    )
+            }
+            (Context::Cleanup, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Enter
+                            | A::ToggleSelect
+                            | A::SelectAll
+                            | A::Delete
+                            | A::DeletePermanent
+                            | A::Undo
+                            | A::Help
+                            | A::Quit
+                            | A::QuitNoCd
+                    )
+            }
+            (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
+            (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
+            (Context::Docker | Context::Services, Cmd::Action(a)) => {
+                let own = if ctx == Context::Docker {
+                    A::Docker
+                } else {
+                    A::Services
+                };
+                moves(a)
+                    || *a == own
+                    || matches!(
+                        a,
+                        A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel | A::Delete
+                    ) && (ctx == Context::Docker || *a != A::Delete)
+            }
+            (Context::Favorites, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Enter
+                            | A::Cancel
+                            | A::Delete
+                            | A::Rename
+                            | A::ItemUp
+                            | A::ItemDown
+                            | A::Separator
+                            | A::AddLabeled
+                            | A::AddPair
+                            | A::AddPairLabeled
+                    )
+            }
+            (Context::Aliases, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Enter
+                            | A::Cancel
+                            | A::Delete
+                            | A::Rename
+                            | A::ItemUp
+                            | A::ItemDown
+                            | A::AddLabeled
+                            | A::CommandLine
+                    )
+            }
             (Context::Trash, Cmd::Action(a)) => matches!(
                 a,
                 A::Cancel
@@ -582,6 +691,120 @@ fn viewer_menu() -> Group {
     ])
 }
 
+fn search_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('3', A::View, "보기", "View"),
+        f('4', A::Edit, "편집", "Edit"),
+        named('v', A::View, "보기", "View"),
+        named('e', A::Edit, "편집", "Edit"),
+        act('o', A::ShowFolder),
+        named('r', A::SearchRegex, "정규식", "Regex"),
+        named('c', A::SearchCase, "대소문자 구분", "Match case"),
+        act('q', A::QuickView),
+        named('p', A::FeedPanel, "패널로 보내기", "Send to panel"),
+        named('x', A::Cancel, "중지 / 닫기", "Stop / close"),
+    ])
+}
+
+fn cleanup_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('1', A::Help, "도움말", "Help"),
+        f('8', A::Delete, "휴지통으로", "To the trash"),
+        f('0', A::Quit, "닫기", "Close"),
+        named('d', A::Delete, "휴지통으로", "To the trash"),
+        act('u', A::Undo),
+        named('a', A::SelectAll, "묶음 전체 선택", "Select the group"),
+        act('?', A::Help),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
+/// A digit that presses that F key in the pane.
+fn fk(n: u8, ko: &'static str, en: &'static str) -> Item {
+    Item {
+        fkey: true,
+        ..kk(char::from(b'0' + n), n, ko, en)
+    }
+}
+
+/// A letter that presses the F key `n` in the pane.
+fn kk(key: char, n: u8, ko: &'static str, en: &'static str) -> Item {
+    Item {
+        label: Label::Text(ko, en),
+        ..cmd(key, Cmd::Key(n))
+    }
+}
+
+fn docker_menu() -> Group {
+    use Action as A;
+    root(vec![
+        fk(2, "시작", "Start"),
+        f('3', A::View, "전체 화면", "Full screen"),
+        fk(4, "중지", "Stop"),
+        fk(5, "재시작", "Restart"),
+        fk(6, "셸", "Shell"),
+        fk(8, "삭제", "Remove"),
+        f('0', A::Quit, "닫기", "Close"),
+        kk('u', 2, "시작", "Start"),
+        kk('s', 4, "중지", "Stop"),
+        kk('r', 5, "재시작", "Restart"),
+        kk('e', 6, "셸", "Shell"),
+        kk('d', 8, "삭제", "Remove"),
+        named('f', A::View, "전체 화면", "Full screen"),
+        named('l', A::Enter, "로그", "Logs"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
+fn services_menu() -> Group {
+    use Action as A;
+    root(vec![
+        fk(2, "시작", "Start"),
+        f('3', A::View, "전체 화면", "Full screen"),
+        fk(4, "중지", "Stop"),
+        fk(5, "재시작", "Restart"),
+        fk(6, "시스템/사용자", "System/user"),
+        f('0', A::Quit, "닫기", "Close"),
+        kk('u', 2, "시작", "Start"),
+        kk('s', 4, "중지", "Stop"),
+        kk('r', 5, "재시작", "Restart"),
+        kk('c', 6, "시스템/사용자", "System/user"),
+        named('f', A::View, "전체 화면", "Full screen"),
+        named('l', A::Enter, "로그", "Logs"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
+fn favorites_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('2', A::Rename, "이름 바꾸기", "Rename"),
+        f('8', A::Delete, "삭제", "Delete"),
+        f('9', A::Cancel, "닫기", "Close"),
+        named('r', A::Rename, "이름 바꾸기", "Rename"),
+        named('d', A::Delete, "삭제", "Delete"),
+        named('u', A::ItemUp, "위로", "Move up"),
+        named('n', A::ItemDown, "아래로", "Move down"),
+        named('x', A::Cancel, "닫기", "Close"),
+    ])
+}
+
+fn aliases_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('2', A::Rename, "편집", "Edit"),
+        f('8', A::Delete, "삭제", "Delete"),
+        f('9', A::Cancel, "닫기", "Close"),
+        named('e', A::Rename, "편집", "Edit"),
+        named('d', A::Delete, "삭제", "Delete"),
+        named('u', A::ItemUp, "위로", "Move up"),
+        named('n', A::ItemDown, "아래로", "Move down"),
+        named('x', A::Cancel, "닫기", "Close"),
+    ])
+}
+
 impl Leader {
     /// The built-in menu of a context; `None` for a context without one.
     pub fn default_menu(ctx: Context) -> Option<Group> {
@@ -589,6 +812,12 @@ impl Leader {
             Context::Panel => Some(panel_menu()),
             Context::Trash => Some(trash_menu()),
             Context::Viewer => Some(viewer_menu()),
+            Context::Search => Some(search_menu()),
+            Context::Cleanup => Some(cleanup_menu()),
+            Context::Docker => Some(docker_menu()),
+            Context::Services => Some(services_menu()),
+            Context::Favorites => Some(favorites_menu()),
+            Context::Aliases => Some(aliases_menu()),
             _ => None,
         }
     }
@@ -600,7 +829,27 @@ impl Leader {
             Context::Panel => Some(&self.panel),
             Context::Trash => Some(&self.trash),
             Context::Viewer => Some(&self.viewer),
+            Context::Search => Some(&self.search),
+            Context::Cleanup => Some(&self.cleanup),
+            Context::Docker => Some(&self.docker),
+            Context::Services => Some(&self.services),
+            Context::Favorites => Some(&self.favorites),
+            Context::Aliases => Some(&self.aliases),
             _ => None,
+        }
+    }
+
+    fn menu_mut(&mut self, ctx: Context) -> &mut Group {
+        match ctx {
+            Context::Trash => &mut self.trash,
+            Context::Viewer => &mut self.viewer,
+            Context::Search => &mut self.search,
+            Context::Cleanup => &mut self.cleanup,
+            Context::Docker => &mut self.docker,
+            Context::Services => &mut self.services,
+            Context::Favorites => &mut self.favorites,
+            Context::Aliases => &mut self.aliases,
+            _ => &mut self.panel,
         }
     }
 
@@ -621,6 +870,12 @@ impl Default for Leader {
             panel: panel_menu(),
             trash: trash_menu(),
             viewer: viewer_menu(),
+            search: search_menu(),
+            cleanup: cleanup_menu(),
+            docker: docker_menu(),
+            services: services_menu(),
+            favorites: favorites_menu(),
+            aliases: aliases_menu(),
         }
     }
 }
@@ -796,15 +1051,11 @@ fn apply(
 fn check_leader_keys(l: &Leader, km: &Keymap, warns: &mut Vec<String>) {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     for &c in &l.keys {
-        let hidden: Vec<&str> = [
-            ("keys.leader", &l.panel),
-            ("keys.leader_trash", &l.trash),
-            ("keys.leader_viewer", &l.viewer),
-        ]
-        .iter()
-        .filter(|(_, g)| g.get(c).is_some())
-        .map(|(n, _)| *n)
-        .collect();
+        let hidden: Vec<&str> = MENUS
+            .iter()
+            .filter(|(ctx, _)| l.menu_for(*ctx).is_some_and(|g| g.get(c).is_some()))
+            .map(|(_, n)| *n)
+            .collect();
         if !hidden.is_empty() {
             warns.push(format!(
                 "[keys] leader_key '{c}' is also an entry of {}: that entry can not be reached",
@@ -815,6 +1066,8 @@ fn check_leader_keys(l: &Leader, km: &Keymap, warns: &mut Vec<String>) {
             (Context::Panel, "keys.bind"),
             (Context::Trash, "keys.trash"),
             (Context::Viewer, "keys.viewer"),
+            (Context::Search, "keys.search"),
+            (Context::Menu, "keys.menu"),
         ] {
             if km
                 .lookup(ctx, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -844,20 +1097,18 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         );
     }
     check_leader_keys(&l, km, &mut warns);
-    let sections = [
-        ("keys.leader", cfg.leader.as_ref(), Context::Panel),
-        (
-            "keys.leader_trash",
-            cfg.leader_trash.as_ref(),
-            Context::Trash,
-        ),
-        (
-            "keys.leader_viewer",
-            cfg.leader_viewer.as_ref(),
-            Context::Viewer,
-        ),
+    let tables = [
+        cfg.leader.as_ref(),
+        cfg.leader_trash.as_ref(),
+        cfg.leader_viewer.as_ref(),
+        cfg.leader_search.as_ref(),
+        cfg.leader_cleanup.as_ref(),
+        cfg.leader_docker.as_ref(),
+        cfg.leader_services.as_ref(),
+        cfg.leader_favorites.as_ref(),
+        cfg.leader_aliases.as_ref(),
     ];
-    for (name, value, ctx) in sections {
+    for ((ctx, name), value) in MENUS.into_iter().zip(tables) {
         let Some(value) = value else { continue };
         let Some(table) = value.as_table() else {
             if ctx != Context::Panel {
@@ -866,12 +1117,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
             continue;
         };
         let keys = l.keys.clone();
-        let group = match ctx {
-            Context::Trash => &mut l.trash,
-            Context::Viewer => &mut l.viewer,
-            _ => &mut l.panel,
-        };
-        apply(group, table, name, ctx, &keys, &mut warns);
+        apply(l.menu_mut(ctx), table, name, ctx, &keys, &mut warns);
     }
     (l, warns)
 }
@@ -955,6 +1201,47 @@ pub fn help_lines_for(l: &Leader, ctx: Context) -> Vec<String> {
     out
 }
 
+/// The help page's short list of the other screens' menus: a section each,
+/// its entries run together, 78 columns at most.
+pub fn help_other_views(l: &Leader) -> Vec<String> {
+    let Some(lead) = l.keys.first() else {
+        return Vec::new();
+    };
+    let views = [
+        (Context::Search, t("검색 결과", "Find results")),
+        (Context::Cleanup, t("다운로드 정리", "Cleanup")),
+        (Context::Docker, "Docker"),
+        (Context::Services, t("서비스", "Services")),
+        (Context::Favorites, t("즐겨찾기", "Favorites")),
+        (Context::Aliases, t("별칭", "Aliases")),
+    ];
+    let mut out = Vec::new();
+    for (ctx, name) in views {
+        let Some(menu) = l.menu_for(ctx).filter(|m| !m.items.is_empty()) else {
+            continue;
+        };
+        out.push(String::new());
+        out.push(format!(
+            "[{}: {name} ({lead})]",
+            t("리더 키 메뉴", "Leader key menu")
+        ));
+        let mut line = String::new();
+        for it in &menu.items {
+            let entry = format!("{} {}", it.key, it.text());
+            if !line.is_empty() && line.width() + 3 + entry.width() > 76 {
+                out.push(format!("  {line}"));
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&entry);
+        }
+        out.push(format!("  {line}"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,7 +1300,7 @@ mod tests {
 
     #[test]
     fn default_menu_keys_are_unique_at_every_level_and_never_a_leader_key() {
-        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+        for (ctx, _) in MENUS {
             let g = Leader::default_menu(ctx).unwrap();
             assert!(!g.items.is_empty(), "{ctx:?}");
             let mut stack = vec![&g];
@@ -1034,7 +1321,7 @@ mod tests {
 
     #[test]
     fn every_action_in_the_default_menus_has_a_config_name() {
-        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+        for (ctx, _) in MENUS {
             let g = Leader::default_menu(ctx).unwrap();
             walk(&g, &mut |_, it| {
                 if let Node::Cmd(c) = &it.node {
@@ -1449,7 +1736,7 @@ mod tests {
 
     #[test]
     fn every_default_entry_fits_its_menu() {
-        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+        for (ctx, _) in MENUS {
             let g = Leader::default_menu(ctx).unwrap();
             walk(&g, &mut |_, it| {
                 if let Node::Cmd(c) = &it.node {
@@ -1670,10 +1957,32 @@ mod tests {
     fn hard(k: &crate::keymap::KeySpec) -> bool {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         matches!(k.code, KeyCode::F(_) | KeyCode::Insert | KeyCode::Delete)
-            || k.mods.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+            || k.mods
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SHIFT)
     }
 
-    /// Actions left out of the default menu, and why.
+    /// Every screen with keys, the key table it reads, and its menu.
+    const SCREENS: [(Context, Context); 15] = [
+        (Context::Panel, Context::Panel),
+        (Context::Trash, Context::Trash),
+        (Context::Viewer, Context::Viewer),
+        (Context::Search, Context::Search),
+        (Context::Cleanup, Context::Panel),
+        (Context::Docker, Context::Panel),
+        (Context::Services, Context::Panel),
+        (Context::Favorites, Context::Menu),
+        (Context::Aliases, Context::Menu),
+        // no menu: every function needs a plain key
+        (Context::Tree, Context::Tree),
+        (Context::Compare, Context::Compare),
+        (Context::DirCompare, Context::DirCompare),
+        (Context::Follow, Context::Follow),
+        (Context::Dialog, Context::Dialog),
+        // the F9, sort, history, location... popups
+        (Context::Menu, Context::Menu),
+    ];
+
+    /// Actions left without a plain key and out of the menu, and why.
     fn exceptions(ctx: Context) -> &'static [(Action, &'static str)] {
         use Action as A;
         match ctx {
@@ -1693,32 +2002,304 @@ mod tests {
                 ),
                 (A::CommandPalette, "the trash view refuses the palette"),
             ],
+            Context::Cleanup => &[
+                (A::DeletePermanent, "only says this view uses the trash"),
+                (A::QuitNoCd, "closes the view, as `q` does"),
+            ],
+            Context::Follow => &[(A::FollowLog, "closes the pane, as Esc and `q` do")],
+            // the F9 popup and the other lists take no such keys; the ones
+            // of the favorites are in their menu
+            Context::Menu => &[
+                (A::Delete, "favorites only: in their menu"),
+                (A::ItemUp, "favorites only: in their menu"),
+                (A::ItemDown, "favorites only: in their menu"),
+            ],
             _ => &[],
         }
     }
 
+    /// What the screen does with `a`: the Docker pane removes with F8 or
+    /// Delete itself, so its menu's F key covers the action.
+    fn covered(ctx: Context, a: Action, menu: Option<&Group>) -> bool {
+        let Some(menu) = menu else { return false };
+        let mut found = false;
+        walk(menu, &mut |_, it| match it.node {
+            Node::Cmd(Cmd::Action(b)) => found |= a == b,
+            Node::Cmd(Cmd::Key(8)) => {
+                found |= ctx == Context::Docker && a == Action::Delete;
+            }
+            _ => {}
+        });
+        found
+    }
+
+    /// The panel table's actions a menu-less screen of it handles are
+    /// filtered by what the menu's context takes.
     #[test]
     fn every_action_behind_f_alt_or_ctrl_keys_only_is_in_the_menu() {
         for preset in ["mdir", "vim"] {
             let km = Keymap::preset(preset).unwrap();
-            for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
-                let mut reach = HashSet::new();
-                walk(&Leader::default_menu(ctx).unwrap(), &mut |_, it| {
-                    if let Node::Cmd(Cmd::Action(a)) = &it.node {
-                        reach.insert(*a);
-                    }
-                });
+            for (ctx, table) in SCREENS {
+                let menu = Leader::default_menu(ctx);
                 let mut missing = Vec::new();
-                for (_, a) in km.bindings(ctx) {
-                    let skip = reach.contains(a)
+                for (_, a) in km.bindings(table) {
+                    // a screen reading another's table handles only a part
+                    if ctx != table && !Cmd::Action(*a).fits(ctx) {
+                        continue;
+                    }
+                    let skip = covered(ctx, *a, menu.as_ref())
                         || exceptions(ctx).iter().any(|(e, _)| e == a)
-                        || !km.keys_for(ctx, *a).iter().all(hard);
+                        || !km.keys_for(table, *a).iter().all(hard);
                     if !skip && !missing.contains(a) {
                         missing.push(*a);
                     }
                 }
                 assert!(missing.is_empty(), "{preset} {ctx:?}: {missing:?}");
             }
+        }
+    }
+
+    /// A screen whose keys are written out in its own file: the F keys and
+    /// the actions its code names must each have a plain way.
+    struct Fixed {
+        file: &'static str,
+        source: &'static str,
+        ctx: Context,
+        /// F keys reached other than by a menu entry, and how.
+        f_keys: &'static [(u8, &'static str)],
+        /// Actions reached other than by a menu or a plain key, and how.
+        actions: &'static [(Action, &'static str)],
+    }
+
+    fn fixed_screens() -> Vec<Fixed> {
+        use Action as A;
+        macro_rules! screen {
+            ($file:literal, $ctx:expr, $f:expr, $a:expr) => {
+                Fixed {
+                    file: $file,
+                    source: include_str!($file),
+                    ctx: $ctx,
+                    f_keys: $f,
+                    actions: $a,
+                }
+            };
+        }
+        vec![
+            screen!("docker_view.rs", Context::Docker, &[], &[]),
+            screen!("services_view.rs", Context::Services, &[], &[]),
+            screen!(
+                "cleanup_view.rs",
+                Context::Cleanup,
+                &[],
+                &[
+                    (A::DeletePermanent, "only says this view uses the trash"),
+                    (A::QuitNoCd, "closes the view, as `q` does"),
+                ]
+            ),
+            screen!(
+                "alias_view.rs",
+                Context::Aliases,
+                &[],
+                &[(A::Aliases, "closes the list, as Esc does"),]
+            ),
+            screen!(
+                "monitor_view.rs",
+                Context::Panel,
+                &[(8, "`!`")],
+                &[
+                    (A::Delete, "`!`"),
+                    (A::View, "`+`"),
+                    (A::Monitor, "closes the pane, as Esc does"),
+                ]
+            ),
+            screen!(
+                "ports_view.rs",
+                Context::Panel,
+                &[(8, "`!`")],
+                &[
+                    (A::Delete, "`!`"),
+                    (A::View, "`+`"),
+                    (A::Monitor, "closes the pane, as Esc does"),
+                ]
+            ),
+            screen!(
+                "du_view.rs",
+                Context::Panel,
+                &[],
+                &[
+                    (A::Delete, "`!`"),
+                    (A::View, "`+`"),
+                    (A::DiskUsage, "closes the pane, as Esc does"),
+                    (A::Edit, "`o`"),
+                ]
+            ),
+            screen!("jump_view.rs", Context::Tree, &[(3, "Shift+Tab")], &[]),
+            screen!("dirjump_view.rs", Context::Tree, &[(8, "Tab, then 8")], &[]),
+            screen!(
+                "rename_view.rs",
+                Context::Tree,
+                &[(5, "Tab to the box, Space"), (6, "Tab to the box, Space"),],
+                &[]
+            ),
+            screen!("palette.rs", Context::Tree, &[], &[]),
+            screen!(
+                "follow_view.rs",
+                Context::Follow,
+                &[],
+                &[(A::FollowLog, "closes the pane, as Esc and `q` do")]
+            ),
+        ]
+    }
+
+    /// The names after `prefix` in the file's code (not its tests).
+    fn named_in<'a>(source: &'a str, prefix: &str) -> Vec<&'a str> {
+        let code = source.split("#[cfg(test)]\nmod ").next().unwrap_or(source);
+        code.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.split(prefix).skip(1))
+            .filter_map(|rest| rest.split(|c: char| !c.is_alphanumeric()).next())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// `CursorUp` -> the action whose config name is `cursor_up`.
+    fn action_called(name: &str) -> Option<Action> {
+        let mut snake = String::new();
+        for (i, c) in name.chars().enumerate() {
+            if c.is_uppercase() && i > 0 {
+                snake.push('_');
+            }
+            snake.extend(c.to_lowercase());
+        }
+        Action::from_name(&snake)
+    }
+
+    #[test]
+    fn every_f_key_and_action_written_into_a_screen_has_a_plain_way() {
+        let km = Keymap::preset("mdir").unwrap();
+        for s in fixed_screens() {
+            let menu = Leader::default_menu(s.ctx)
+                .filter(|_| !matches!(s.ctx, Context::Panel | Context::Tree));
+            for n in named_in(s.source, "KeyCode::F(") {
+                let n: u8 = n.parse().unwrap_or_else(|_| panic!("{}: F({n})", s.file));
+                let mut ok = s.f_keys.iter().any(|(m, _)| *m == n);
+                if let Some(menu) = &menu {
+                    walk(menu, &mut |_, it| {
+                        ok |= it.node == Node::Cmd(Cmd::Key(n))
+                            || (it.fkey && it.key == char::from(b'0' + n));
+                    });
+                }
+                assert!(ok, "{}: F{n} has no plain way", s.file);
+            }
+            for name in named_in(s.source, "Action::") {
+                // an associated function, not an action
+                let Some(a) = action_called(name) else {
+                    continue;
+                };
+                let table = match s.ctx {
+                    Context::Aliases => Context::Menu,
+                    Context::Follow => Context::Follow,
+                    _ => Context::Panel,
+                };
+                let keys = km.keys_for(table, a);
+                // (an action with no key at all is lost to no terminal)
+                let ok = covered(s.ctx, a, menu.as_ref())
+                    || s.actions.iter().any(|(e, _)| *e == a)
+                    || keys.is_empty()
+                    || keys.iter().any(|k| !hard(k));
+                assert!(ok, "{}: {a:?} has no plain way", s.file);
+            }
+        }
+    }
+
+    /// The scan sees what it should: an F key or an action added to a pane
+    /// without a plain way would be named.
+    #[test]
+    fn the_source_scan_finds_the_keys_of_a_pane() {
+        let src = include_str!("docker_view.rs");
+        let f = named_in(src, "KeyCode::F(");
+        assert!(
+            ["2", "4", "5", "6", "8"].iter().all(|n| f.contains(n)),
+            "{f:?}"
+        );
+        let a = named_in(src, "Action::");
+        assert!(a.contains(&"View") && a.contains(&"Delete"), "{a:?}");
+    }
+
+    /// The plain keys that stand for F keys are really in the pane's code.
+    #[test]
+    fn the_panes_plain_keys_are_in_their_code() {
+        for src in [
+            include_str!("du_view.rs"),
+            include_str!("monitor_view.rs"),
+            include_str!("ports_view.rs"),
+        ] {
+            assert!(src.contains("Char('!')") && src.contains("Char('+')"));
+        }
+    }
+
+    #[test]
+    fn the_new_menus_mirror_their_f_keys() {
+        use Action as A;
+        let l = Leader::default();
+        let act = |a| Some(Cmd::Action(a));
+        for (ctx, path, want) in [
+            (Context::Search, "3", act(A::View)),
+            (Context::Search, "4", act(A::Edit)),
+            (Context::Cleanup, "1", act(A::Help)),
+            (Context::Cleanup, "8", act(A::Delete)),
+            (Context::Cleanup, "0", act(A::Quit)),
+            (Context::Docker, "2", Some(Cmd::Key(2))),
+            (Context::Docker, "3", act(A::View)),
+            (Context::Docker, "4", Some(Cmd::Key(4))),
+            (Context::Docker, "5", Some(Cmd::Key(5))),
+            (Context::Docker, "6", Some(Cmd::Key(6))),
+            (Context::Docker, "8", Some(Cmd::Key(8))),
+            (Context::Docker, "0", act(A::Quit)),
+            (Context::Services, "2", Some(Cmd::Key(2))),
+            (Context::Services, "6", Some(Cmd::Key(6))),
+            (Context::Favorites, "2", act(A::Rename)),
+            (Context::Favorites, "8", act(A::Delete)),
+            (Context::Favorites, "9", act(A::Cancel)),
+            (Context::Aliases, "2", act(A::Rename)),
+            (Context::Aliases, "8", act(A::Delete)),
+        ] {
+            assert_eq!(cmd_at(&l, ctx, path), want, "{ctx:?} {path}");
+        }
+    }
+
+    #[test]
+    fn the_new_menu_tables_are_read_and_checked() {
+        let (l, w) = build(&cfg(r#"
+[keys.leader_search]
+z = "view"
+[keys.leader_services]
+y = "f4"
+z = "f8"
+[keys.leader_aliases]
+d = "none"
+"#));
+        assert_eq!(
+            cmd_at(&l, Context::Search, "z"),
+            Some(Cmd::Action(Action::View))
+        );
+        assert_eq!(cmd_at(&l, Context::Services, "y"), Some(Cmd::Key(4)));
+        assert_eq!(cmd_at(&l, Context::Aliases, "d"), None);
+        assert_eq!(w.len(), 1, "services has no F8: {w:?}");
+    }
+
+    #[test]
+    fn the_help_lines_of_the_other_screens_fit_78_columns() {
+        use crate::i18n::{Lang, with_lang};
+        use unicode_width::UnicodeWidthStr;
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                let lines = help_other_views(&Leader::default());
+                assert!(lines.len() > 6);
+                for l in &lines {
+                    assert!(UnicodeWidthStr::width(l.as_str()) <= 78, "{lang:?} {l}");
+                }
+            });
         }
     }
 
@@ -1779,7 +2360,7 @@ mod tests {
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
                 for (w, h) in [(80, 24), (60, 18)] {
-                    for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+                    for (ctx, _) in MENUS {
                         let root = l.menu_for(ctx).unwrap();
                         let mut paths = vec![String::new()];
                         paths.extend(

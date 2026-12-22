@@ -314,6 +314,18 @@ impl PortsPane {
                 _ => {}
             }
         }
+        // plain ways to F8 and F3 (not while the filter is typed); a symbol
+        // may come with Shift
+        if !self.typing && plain {
+            match key.code {
+                KeyCode::Char('!') => return self.kill_request(),
+                KeyCode::Char('+') => {
+                    self.full = !self.full;
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        }
         let action = km.lookup(Context::Panel, &key);
         // a plain character is text for the filter, whatever the keymap
         // makes of it (`q` quits and `d` deletes in some presets); only the

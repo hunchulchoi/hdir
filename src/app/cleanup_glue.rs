@@ -234,16 +234,35 @@ impl App {
     }
 
     pub(super) fn handle_cleanup_key(&mut self, key: KeyEvent) {
+        if self.settings.keymap.lookup(Context::Panel, &key).is_none()
+            && self.open_leader(&key, Context::Cleanup)
+        {
+            return;
+        }
         let Some(view) = self.cleanup.as_mut() else {
             return;
         };
-        match view.key(key, &self.settings.keymap) {
+        let out = view.key(key, &self.settings.keymap);
+        self.cleanup_outcome(out);
+    }
+
+    /// An entry of the view's leader menu.
+    pub(super) fn cleanup_action(&mut self, action: Action) {
+        let Some(view) = self.cleanup.as_mut() else {
+            return;
+        };
+        let out = view.act(action);
+        self.cleanup_outcome(out);
+    }
+
+    fn cleanup_outcome(&mut self, out: Outcome) {
+        match out {
             Outcome::None => {}
             Outcome::Escape => {
                 if let Some(d) = &self.cleanup_delete {
                     d.cancel();
                     self.status = Some(t("취소 중…", "Cancelling…").into());
-                } else if !view.stop_rescan() {
+                } else if !self.cleanup.as_mut().is_some_and(CleanupView::stop_rescan) {
                     self.close_cleanup();
                 }
             }
@@ -409,6 +428,7 @@ impl App {
         let keys = crate::cleanup_view::hint(
             &self.settings.keymap,
             usize::from(area.width).saturating_sub(1),
+            self.settings.leader.keys.first().copied(),
         );
         if let Some(view) = self.cleanup.as_mut() {
             crate::cleanup_view::render(

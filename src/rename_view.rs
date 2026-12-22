@@ -18,6 +18,11 @@ pub const START: usize = 3;
 pub const STEP: usize = 4;
 pub const DIGITS: usize = 5;
 const FIELDS: usize = 6;
+/// Tab stops after the text fields: the two boxes, toggled with Space (the
+/// plain way to F5 and F6).
+pub const REGEX_BOX: usize = FIELDS;
+pub const CASE_BOX: usize = FIELDS + 1;
+const STOPS: usize = FIELDS + 2;
 
 /// One line of text being edited; `cursor` counts characters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -184,8 +189,8 @@ impl RenameForm {
                     FormEvent::None
                 };
             }
-            KeyCode::Tab if !shift => self.focus = (self.focus + 1) % FIELDS,
-            KeyCode::Tab | KeyCode::BackTab => self.focus = (self.focus + FIELDS - 1) % FIELDS,
+            KeyCode::Tab if !shift => self.focus = (self.focus + 1) % STOPS,
+            KeyCode::Tab | KeyCode::BackTab => self.focus = (self.focus + STOPS - 1) % STOPS,
             KeyCode::F(5) => {
                 self.regex = !self.regex;
                 self.refresh();
@@ -206,6 +211,15 @@ impl RenameForm {
             KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-(self.page.max(1) as isize)),
             KeyCode::PageDown => self.scroll_by(self.page.max(1) as isize),
+            KeyCode::Char(' ') if self.focus == REGEX_BOX => {
+                self.regex = !self.regex;
+                self.refresh();
+            }
+            KeyCode::Char(' ') if self.focus == CASE_BOX => {
+                self.ignore_case = !self.ignore_case;
+                self.refresh();
+            }
+            _ if self.focus >= FIELDS => {}
             _ => {
                 let f = &mut self.fields[self.focus];
                 let before = f.value.clone();
@@ -282,8 +296,8 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
         " Rename many · {changes} of {total} change · {dir} "
     );
     let hint = crate::i18n::t(
-        " Tab 다음 · Enter 적용 · Esc 취소 · F5/Alt+X 정규식 · F6/Alt+I 대소문자 · ↑↓ ",
-        " Tab next · Enter apply · Esc cancel · F5/Alt+X regex · F6/Alt+I case · ↑↓ ",
+        " Tab·Space 켜기 · Enter 적용 · Esc 취소 · F5/Alt+X 정규식 · F6/Alt+I 대소문자 ",
+        " Tab·Space toggle · Enter apply · Esc cancel · F5/Alt+X regex · F6/Alt+I case ",
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -347,16 +361,29 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
         x += 2;
     }
     let check = |on: bool| if on { "[x]" } else { "[ ]" };
-    spans.push(Span::styled(
-        format!(
-            "{} {} (F5)  {} {} (F6)",
-            check(form.regex),
-            crate::i18n::t("정규식", "Regex"),
-            check(form.ignore_case),
-            crate::i18n::t("대소문자", "Ignore case"),
+    let boxes = [
+        (
+            REGEX_BOX,
+            format!(
+                "{} {} (F5)",
+                check(form.regex),
+                crate::i18n::t("정규식", "Regex")
+            ),
         ),
-        base,
-    ));
+        (
+            CASE_BOX,
+            format!(
+                "{} {} (F6)",
+                check(form.ignore_case),
+                crate::i18n::t("대소문자", "Ignore case")
+            ),
+        ),
+    ];
+    for (stop, text) in boxes {
+        let style = if form.focus == stop { focused } else { base };
+        spans.push(Span::styled(text, style));
+        spans.push(Span::styled("  ", base));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base), row);
 
     // why Enter does nothing / what the template tags are
@@ -496,14 +523,16 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_walk_the_fields_round() {
         let mut f = form(&["a"]);
-        for want in [FIND, REPLACE, START, STEP, DIGITS, TEMPLATE] {
+        for want in [
+            FIND, REPLACE, START, STEP, DIGITS, REGEX_BOX, CASE_BOX, TEMPLATE,
+        ] {
             press(&mut f, KeyCode::Tab);
             assert_eq!(f.focus, want);
         }
         press(&mut f, KeyCode::BackTab);
-        assert_eq!(f.focus, DIGITS);
+        assert_eq!(f.focus, CASE_BOX);
         f.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
-        assert_eq!(f.focus, STEP);
+        assert_eq!(f.focus, REGEX_BOX);
     }
 
     #[test]
@@ -705,7 +734,7 @@ mod tests {
         assert!(rows[7].contains("a.txt → img_1.txt"), "{all}");
         assert!(rows[8].contains("b c.txt → img_2.txt"), "{all}");
         assert!(rows[9].contains("여행.jpg → img_3.jpg"), "{all}");
-        assert!(rows[13].contains("Tab next"), "{all}");
+        assert!(rows[13].contains("Tab·Space toggle"), "{all}");
     }
 
     #[test]

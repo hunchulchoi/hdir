@@ -27,6 +27,8 @@ pub struct Menu {
     /// Rows drawn as a line that Enter cannot choose (parallel to
     /// `items`; may be shorter). The cursor can still rest on one.
     pub rules: Vec<bool>,
+    /// Keys named in the bottom border.
+    pub hint: Option<String>,
 }
 
 /// What a menu key did.
@@ -53,6 +55,7 @@ impl Menu {
             lead: 0,
             notes: Vec::new(),
             rules: Vec::new(),
+            hint: None,
         }
     }
 
@@ -70,6 +73,11 @@ impl Menu {
     }
 
     /// Mark the rows that are separator lines.
+    pub fn with_hint(mut self, hint: Option<String>) -> Self {
+        self.hint = hint;
+        self
+    }
+
     pub fn with_rules(mut self, rules: Vec<bool>) -> Self {
         self.rules = rules;
         self
@@ -121,6 +129,7 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             item.width() + if note > 0 { note + 2 } else { 0 }
         })
         .chain([menu.title.width()])
+        .chain(menu.hint.iter().map(|h| h.width()))
         .max()
         .unwrap_or(0);
     let box_w = (content_w + 6).max(30).min(area.width as usize) as u16;
@@ -134,6 +143,13 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             Style::default().fg(theme.title).bg(theme.dialog_bg),
         ))
         .style(base);
+    let block = match &menu.hint {
+        Some(h) => block.title_bottom(Span::styled(
+            format!(" {h} "),
+            Style::default().fg(theme.title).bg(theme.dialog_bg),
+        )),
+        None => block,
+    };
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);

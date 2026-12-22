@@ -2382,20 +2382,20 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
         let fuzzy = matches!(mode, HintMode::Fuzzy(_));
         return match (scope, fuzzy) {
             (Scope::Opened, false) => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Ctrl+G 퍼지 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab search all · Ctrl+G fuzzy · Enter keep · Esc cancel",
+                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · ⇧Tab 퍼지 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab search all · ⇧Tab fuzzy · Enter keep · Esc cancel",
             ),
             (Scope::All, false) => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 열린 폴더만 · Ctrl+G 퍼지 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab opened only · Ctrl+G fuzzy · Enter keep · Esc cancel",
+                "↑↓ 이전·다음 · Tab 열린 폴더만 · ⇧Tab 퍼지 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab opened only · ⇧Tab fuzzy · Enter keep · Esc cancel",
             ),
             (Scope::Opened, true) => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Ctrl+G 퍼지 끄기 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab search all · Ctrl+G fuzzy off · Enter keep · Esc cancel",
+                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · ⇧Tab 퍼지 끄기 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab search all · ⇧Tab fuzzy off · Enter keep · Esc cancel",
             ),
             (Scope::All, true) => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 열린 폴더만 · Ctrl+G 퍼지 끄기 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab opened only · Ctrl+G fuzzy off · Enter keep · Esc cancel",
+                "↑↓ 이전·다음 · Tab 열린 폴더만 · ⇧Tab 퍼지 끄기 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab opened only · ⇧Tab fuzzy off · Enter keep · Esc cancel",
             ),
         }
         .to_string();
@@ -6326,7 +6326,7 @@ mod tests {
                     HintMode::Fuzzy(Scope::All),
                 ] {
                     let text = crate::i18n::with_lang(lang, || hint(&km, mode, 80));
-                    assert!(text.contains("Ctrl+G"), "{lang:?} {mode:?}: {text}");
+                    assert!(text.contains("⇧Tab"), "{lang:?} {mode:?}: {text}");
                     assert!(
                         UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
                         "{lang:?} {preset} {mode:?}: {text}"

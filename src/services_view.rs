@@ -357,6 +357,14 @@ impl ServicesPane {
             return Outcome::None;
         }
         match action {
+            Some(action) => self.act(action),
+            None => Outcome::None,
+        }
+    }
+
+    /// A panel-context action (a key's, or a leader menu entry's).
+    pub fn act(&mut self, action: Action) -> Outcome {
+        match Some(action) {
             Some(Action::CursorUp) => self.move_by(-1),
             Some(Action::CursorDown) => self.move_by(1),
             Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
@@ -585,7 +593,8 @@ pub fn matches(u: &Unit, needle: &str) -> bool {
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together, then with the least
 /// useful items left out.
-pub fn hint(km: &Keymap, width: usize) -> String {
+/// `menu`: the leader key, when the pane has its menu.
+pub fn hint(km: &Keymap, width: usize, menu: Option<char>) -> String {
     let key = |a: Action| {
         km.keys_for(Context::Panel, a)
             .first()
@@ -593,7 +602,7 @@ pub fn hint(km: &Keymap, width: usize) -> String {
             .unwrap_or_default()
     };
     // most important first
-    let items: Vec<(String, &str)> = vec![
+    let mut items: Vec<(String, &str)> = vec![
         ("Esc".into(), t("닫기", "close")),
         ("Enter".into(), t("로그", "logs")),
         ("F5".into(), t("재시작", "restart")),
@@ -606,6 +615,9 @@ pub fn hint(km: &Keymap, width: usize) -> String {
         (key(Action::View), t("전체", "full")),
         (key(Action::SwitchPanel), t("패널", "panel")),
     ];
+    if let Some(c) = menu {
+        items.insert(2, (c.to_string(), t("메뉴", "menu")));
+    }
     let join = |n: usize, sep: &str, glue: &str| {
         let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
         // leaving comes last on the screen
@@ -1498,7 +1510,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            render(f, area, p, &th(), &hint(&km(), usize::from(w)));
+            render(f, area, p, &th(), &hint(&km(), usize::from(w), None));
         })
         .unwrap();
         let buf = t.backend().buffer().clone();
@@ -1672,14 +1684,14 @@ mod tests {
 
     #[test]
     fn the_hint_fits_and_shortens_with_the_width() {
-        let long = hint(&km(), 200);
+        let long = hint(&km(), 200, None);
         for key in ["Enter", "F2", "F4", "F5", "F6"] {
             assert!(long.contains(key), "{long}");
         }
         for w in [20, 40, 60, 80, 100] {
-            let h = hint(&km(), w);
+            let h = hint(&km(), w, None);
             assert!(h.width() <= w, "{w}: {h}");
         }
-        assert!(hint(&km(), 20).contains("Esc"));
+        assert!(hint(&km(), 20, None).contains("Esc"));
     }
 }

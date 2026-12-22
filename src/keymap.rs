@@ -305,6 +305,14 @@ pub enum Context {
     DirCompare,
     /// The log follow pane.
     Follow,
+    /// The lists below have no key table of their own: their keys are fixed
+    /// or come from the panel's or the menu's table. They name their leader
+    /// menus (HDIR-266).
+    Cleanup,
+    Docker,
+    Services,
+    Favorites,
+    Aliases,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -883,9 +891,15 @@ pub struct KeysConfig {
     pub leader: Option<toml::Value>,
     /// `leader_key = "\\"`, `[]` or `"none"`: the key that opens the menu.
     pub leader_key: Option<toml::Value>,
-    /// `[keys.leader_trash]` / `[keys.leader_viewer]`: the other two menus.
+    /// `[keys.leader_trash]`, `[keys.leader_viewer]`...: the other menus.
     pub leader_trash: Option<toml::Value>,
     pub leader_viewer: Option<toml::Value>,
+    pub leader_search: Option<toml::Value>,
+    pub leader_cleanup: Option<toml::Value>,
+    pub leader_docker: Option<toml::Value>,
+    pub leader_services: Option<toml::Value>,
+    pub leader_favorites: Option<toml::Value>,
+    pub leader_aliases: Option<toml::Value>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).

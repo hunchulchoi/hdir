@@ -55,6 +55,9 @@ pub struct DirJumpView {
     hide: Option<PathBuf>,
     /// Said instead of the status until the next key that changes something.
     note: Option<String>,
+    /// Tab put the keys on the list: `8` forgets there (as F8), any other
+    /// character goes back to the query and is typed.
+    pub on_list: bool,
 }
 
 impl DirJumpView {
@@ -70,6 +73,7 @@ impl DirJumpView {
             zox,
             hide: None,
             note: None,
+            on_list: false,
         }
     }
 
@@ -177,13 +181,20 @@ impl DirJumpView {
                 }
             }
             KeyCode::F(8) => return self.forget(),
+            KeyCode::Tab => self.on_list = !self.on_list,
+            KeyCode::Char('8') if self.on_list && !ctrl && !alt => return self.forget(),
             KeyCode::Up => self.move_by(-1),
             KeyCode::Down => self.move_by(1),
             KeyCode::Char('p') if ctrl && !alt => self.move_by(-1),
             KeyCode::Char('n') if ctrl && !alt => self.move_by(1),
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::PageDown => self.move_by(page),
-            _ => self.edit(key),
+            _ => {
+                if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+                    self.on_list = false;
+                }
+                self.edit(key);
+            }
         }
         Event::None
     }
@@ -243,11 +254,18 @@ const MAX_HEIGHT: u16 = 24;
 
 /// The bottom line of the popup: a message, a note (a job waits for an
 /// answer) and the keys; Enter and Esc always stay.
-pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String {
-    let full = crate::i18n::t(
-        "Enter 이동 · F8 기록에서 지움 · Esc 닫기",
-        "Enter go · F8 forget · Esc close",
-    );
+pub fn hint_line(on_list: bool, msg: Option<&str>, note: Option<&str>, width: usize) -> String {
+    let full = if on_list {
+        crate::i18n::t(
+            "Enter 이동 · 8 기록에서 지움 · Tab 입력 · Esc 닫기",
+            "Enter go · 8 forget · Tab type · Esc close",
+        )
+    } else {
+        crate::i18n::t(
+            "Enter 이동 · F8 지움 · Tab 목록 · Esc 닫기",
+            "Enter go · F8 forget · Tab list · Esc close",
+        )
+    };
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
     crate::jump_view::hint_line_with(full, short, msg, note, width)
 }
@@ -617,7 +635,7 @@ mod tests {
     fn draw(v: &mut DirJumpView, w: u16, h: u16) -> Vec<String> {
         let theme = crate::theme::resolve("mdir", &[]).0;
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let hint = hint_line(None, None, popup_width(w));
+        let hint = hint_line(false, None, None, popup_width(w));
         t.draw(|f| render(f, v, &theme, &hint)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)
@@ -741,14 +759,15 @@ mod tests {
     #[test]
     fn dirjump_view_the_hint_keeps_enter_and_esc_and_the_job_note() {
         with_lang(Lang::En, || {
-            let wide = hint_line(None, None, 100);
+            let wide = hint_line(false, None, None, 100);
             assert!(wide.contains("Enter") && wide.contains("F8") && wide.contains("Esc"));
-            let narrow = hint_line(None, None, 24);
+            let narrow = hint_line(false, None, None, 24);
             assert!(
                 narrow.contains("Enter") && narrow.contains("Esc"),
                 "{narrow}"
             );
             let both = hint_line(
+                false,
                 Some("an editor failed"),
                 Some("Job #3 needs an answer"),
                 100,
@@ -758,7 +777,7 @@ mod tests {
                 "{both}"
             );
             assert!(both.contains("Enter") && both.contains("Esc"));
-            let tight = hint_line(Some("a long message here"), Some("Job #3"), 40);
+            let tight = hint_line(false, Some("a long message here"), Some("Job #3"), 40);
             assert!(tight.contains("Job #3") && tight.contains("Esc"), "{tight}");
             assert!(
                 unicode_width::UnicodeWidthStr::width(tight.as_str()) <= 36,

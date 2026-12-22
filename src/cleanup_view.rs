@@ -348,10 +348,15 @@ impl CleanupView {
             KeyCode::Char('a') if plain => return self.toggle_group(),
             _ => {}
         }
+        match km.lookup(Context::Panel, &key) {
+            Some(action) => self.act(action),
+            None => Outcome::None,
+        }
+    }
+
+    /// A panel-context action (a key's, or a leader menu entry's).
+    pub fn act(&mut self, action: Action) -> Outcome {
         let page = isize::try_from(self.page.max(1)).unwrap_or(1);
-        let Some(action) = km.lookup(Context::Panel, &key) else {
-            return Outcome::None;
-        };
         match action {
             Action::CursorUp => self.step(-1),
             Action::CursorDown => self.step(1),
@@ -619,19 +624,23 @@ impl CleanupView {
 }
 
 /// The keys, short enough for `width`.
-pub fn hint(km: &Keymap, width: usize) -> String {
+/// `menu`: the leader key, when the view has its menu.
+pub fn hint(km: &Keymap, width: usize, menu: Option<char>) -> String {
     let key = |a: Action, or: &str| {
         km.keys_for(Context::Panel, a)
             .first()
             .map_or_else(|| or.to_string(), ToString::to_string)
     };
-    let items = [
+    let mut items = vec![
         (key(Action::ToggleSelect, "Space"), t("선택", "select")),
         ("a".to_string(), t("묶음", "group")),
         (key(Action::Delete, "Delete"), t("휴지통", "trash")),
         (key(Action::Enter, "Enter"), t("이동", "go")),
         ("Esc".to_string(), t("닫기", "close")),
     ];
+    if let Some(c) = menu {
+        items.insert(3, (c.to_string(), t("메뉴", "menu")));
+    }
     let join = |sep: &str| {
         items
             .iter()

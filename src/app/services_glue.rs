@@ -103,15 +103,45 @@ impl App {
     }
 
     pub(super) fn handle_services_key(&mut self, key: KeyEvent) {
+        // `\` is text only in the filter being typed
+        if self.settings.keymap.lookup(Context::Panel, &key).is_none()
+            && !self.services.as_ref().is_some_and(ServicesPane::typing)
+            && self.open_leader(&key, Context::Services)
+        {
+            return;
+        }
         let Some(pane) = self.services.as_mut() else {
             return;
         };
         let out = pane.key(key, &self.settings.keymap);
+        self.services_outcome(out);
+    }
+
+    /// An entry of the pane's leader menu: its action, or its F key.
+    pub(super) fn services_command(&mut self, cmd: crate::leader::Cmd) {
+        use crate::leader::Cmd;
+        let Some(pane) = self.services.as_mut() else {
+            return;
+        };
+        let out = match cmd {
+            Cmd::Action(a) => pane.act(a),
+            Cmd::Key(n) => pane.key(
+                KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
+            _ => return,
+        };
+        self.services_outcome(out);
+    }
+
+    fn services_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::Close => self.services = None,
             Outcome::Unfocus => {
-                pane.focused = false;
-                pane.full = false;
+                if let Some(pane) = self.services.as_mut() {
+                    pane.focused = false;
+                    pane.full = false;
+                }
             }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { unit, scope } => self.open_services_logs(scope, &unit),
@@ -270,7 +300,8 @@ impl App {
             && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
         .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
-        let hint = services_view::hint(&self.settings.keymap, width.into());
+        let menu = self.settings.leader.keys.first().copied();
+        let hint = services_view::hint(&self.settings.keymap, width.into(), menu);
         let hint = match (notice, full) {
             (Some(n), true) => format!("{n} · {hint}"),
             _ => hint,

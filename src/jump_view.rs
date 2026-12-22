@@ -385,7 +385,7 @@ impl JumpView {
                     return Event::Go(self.path_of(hit));
                 }
             }
-            KeyCode::F(3) => {
+            KeyCode::F(3) | KeyCode::BackTab => {
                 self.settle_moves();
                 if let Some(hit) = self.current().filter(|h| self.fresh && !h.is_dir) {
                     return Event::View(self.path_of(hit));
@@ -473,8 +473,8 @@ fn clean(s: &str) -> String {
 /// keys are dropped first, then the message is cut; the note stays whole.
 pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String {
     let full = crate::i18n::t(
-        "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
-        "Enter go · F3 view · Tab .gitignore · Esc close",
+        "Enter 이동 · F3/Shift+Tab 보기 · Tab .gitignore · Esc 닫기",
+        "Enter go · F3/Shift+Tab view · Tab .gitignore · Esc close",
     );
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
     hint_line_with(full, short, msg, note, width)
