@@ -1538,6 +1538,8 @@ pub struct App {
     /// What was being typed or asked when the quit question took its place;
     /// "no" brings it back.
     under_quit: Option<UnderQuit>,
+    /// The key that brought it back: its repeats do nothing while it is held.
+    held_no: Option<KeyCode>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -2081,6 +2083,7 @@ impl App {
             dialog: None,
             close_again_quits: false,
             under_quit: None,
+            held_no: None,
             job: None,
             task: None,
             queue: tasks::Queue::new(),
@@ -5755,7 +5758,7 @@ impl App {
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);
-        self.uncover_input();
+        self.uncover_input(key.code);
         // a plain letter (`q`) opened the quit question while jobs run or
         // wait: what is typed next must not answer it
         if !was_asking
@@ -5799,6 +5802,11 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // no clock here: the first repeat of a held key can be a second away
+        if key.kind == KeyEventKind::Repeat && self.held_no == Some(key.code) {
+            return;
+        }
+        self.held_no = None;
         if self.leader.is_some() && self.leader_key(key) {
             return;
         }
@@ -5808,10 +5816,8 @@ impl App {
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            // (what the quit question covered may be a dialog that is back;
-            // a held `n` must not be typed into it either)
-            let held = key.kind == KeyEventKind::Repeat;
-            if (esc || held) && now < until {
+            // (in a dialog too: what the quit question covered may be back)
+            if esc && now < until {
                 self.esc_guard = Some(now + self.ask_guard);
                 return;
             }
@@ -6850,7 +6856,7 @@ impl App {
     }
 
     /// The quit question was answered "no": what it covered is back.
-    fn uncover_input(&mut self) {
+    fn uncover_input(&mut self, answered: KeyCode) {
         if self.dialog.is_some() || !self.running {
             return;
         }
@@ -6858,6 +6864,7 @@ impl App {
             self.dialog = u.dialog;
             self.cmdline = u.cmdline;
             self.filter_input = u.filter;
+            self.held_no = Some(answered);
         }
     }
 
@@ -12659,9 +12666,10 @@ impl App {
     }
 
     /// Nothing else has the keyboard: no dialog, prompt, command line, page
-    /// or menu a question could take keys from.
+    /// or menu a question could take keys from, nor one about to come back.
     fn calm(&self) -> bool {
         self.dialog.is_none()
+            && self.under_quit.is_none()
             && self.cmdline.is_none()
             && self.filter_input.is_none()
             && self.tree.is_none()
@@ -37754,6 +37762,19 @@ mod tests {
         }
 
         #[test]
+        fn a_jobs_question_does_not_open_before_what_was_covered_is_back() {
+            let (tmp, mut app) = fixture_job();
+            start_conflict(&mut app, &tmp);
+            app.question_back_to_waiting();
+            press(&mut app, KeyCode::F(7));
+            app.ask_fresh = app.job.as_ref().map(|j| j.id); // may open by itself
+            close_twice(&mut app);
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Mkdir { .. }))));
+            assert!(app.pending_conflict.is_some(), "still waiting");
+        }
+
+        #[test]
         fn the_key_that_said_no_does_not_reach_what_came_back() {
             for no in [KeyCode::Esc, KeyCode::Char('n')] {
                 let (tmp, mut app) = fixture_job();
@@ -37767,8 +37788,10 @@ mod tests {
                 advance(1000);
                 press(&mut app, no);
                 assert_eq!(app.dialog, before);
-                for _ in 0..40 {
-                    advance(30);
+                // the first repeat comes late (500 ms by default on Windows,
+                // up to a second), longer than any guard
+                for gap in std::iter::once(1000).chain([30; 40]) {
+                    advance(gap);
                     app.handle_key(KeyEvent::new_with_kind(
                         no,
                         KeyModifiers::NONE,
