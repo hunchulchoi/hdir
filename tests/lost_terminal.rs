@@ -142,6 +142,9 @@ fn spawn(mut cmd: Command, ignore_hup: bool) -> Pty {
     // SAFETY: only async-signal-safe calls between fork and exec
     unsafe {
         cmd.pre_exec(move || {
+            // what runs the tests in the background (`sh -c '… &'`) hands an
+            // ignored SIGINT down, and hdir would keep it so
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::setsid();
             // 1, not 0: a test may have put something else on stdin
             if libc::ioctl(1, libc::TIOCSCTTY as _, 0) != 0 {
