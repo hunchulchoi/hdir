@@ -329,11 +329,12 @@ mod tests {
         let f = t.path().join("a.txt");
         std::fs::write(&f, "x").unwrap();
         assert_eq!(local_access(&f), Access::Writable);
-        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        let original = std::fs::metadata(&f).unwrap().permissions();
+        let mut p = original.clone();
         p.set_readonly(true);
-        std::fs::set_permissions(&f, p.clone()).unwrap();
-        assert_eq!(local_access(&f), Access::Denied);
-        p.set_readonly(false);
         std::fs::set_permissions(&f, p).unwrap();
+        assert_eq!(local_access(&f), Access::Denied);
+        // put the original permissions back (never `set_readonly(false)`)
+        std::fs::set_permissions(&f, original).unwrap();
     }
 }

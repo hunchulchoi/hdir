@@ -25672,14 +25672,18 @@ mod tests {
     /// HDIR-253: F4 on a file the person may not write offers `sudo -e`.
     mod sudoedit_flow {
         use super::*;
+        #[cfg(unix)]
         use crate::launcher::Launcher;
+        #[cfg(unix)]
         use std::sync::Mutex;
 
+        #[cfg(unix)]
         struct Fake {
             log: Mutex<Vec<String>>,
             result: Mutex<Result<i32, String>>,
         }
 
+        #[cfg(unix)]
         impl Launcher for Fake {
             fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
                 unreachable!("sudoedit uses run_shell_env")
@@ -25753,6 +25757,7 @@ mod tests {
         }
 
         /// `y` moves to Yes; Enter right after is not yet a decision.
+        #[cfg(unix)]
         fn yes(app: &mut App) {
             press(app, KeyCode::Char('y'));
             std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
@@ -25872,16 +25877,17 @@ mod tests {
             let (t, mut app) = fixture();
             app.editor_vars = (None, Some("notepad".into()));
             let f = t.path().join("f.txt");
-            let mut perm = fs::metadata(&f).unwrap().permissions();
+            let original = fs::metadata(&f).unwrap().permissions();
+            let mut perm = original.clone();
             perm.set_readonly(true);
-            fs::set_permissions(&f, perm.clone()).unwrap();
+            fs::set_permissions(&f, perm).unwrap();
             at(&mut app, "f.txt");
             press(&mut app, KeyCode::F(4));
             assert!(app.dialog.is_none());
             assert!(app.pending_edit.is_some(), "opens as before");
             assert!(app.status.as_deref().unwrap().contains("읽기 전용"));
-            perm.set_readonly(false);
-            fs::set_permissions(&f, perm).unwrap();
+            // put the original permissions back (never `set_readonly(false)`)
+            fs::set_permissions(&f, original).unwrap();
         }
 
         #[cfg(unix)]
