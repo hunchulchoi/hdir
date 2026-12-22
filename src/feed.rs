@@ -247,9 +247,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
             Some(ListBlock::NotAFolder)
         }
         // the files are from the search, not from a listing of hidden ones;
-        // renaming a whole selection is not done yet (it takes one folder);
         // a permanent delete checks against the folder's listing on screen
-        ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
+        ToggleHidden | DeletePermanent => Some(ListBlock::Unsupported),
         // a list has no folder whose children could be measured
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's; a typed path leads
@@ -260,21 +259,22 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
-        | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename | Delete
-        | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft
-        | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
-        | CommandPalette | Aliases | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort
-        | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
-        | UnselectSameExt | Properties | CompareFiles | QuickView | ThirdColumn | FollowLog
-        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
-        | CompareChecksum | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip
-        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
-        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
-        | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob
-        | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
-        | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3
-        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm
-        | Cancel | CopyPathMenu | ToggleExec | Chmod | Chown => None,
+        | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename
+        | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Undo | CommandLine
+        | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree
+        | FindFiles | FileJump | DirJump | CommandPalette | Aliases | FeedPanel | SearchRegex
+        | SearchCase | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern
+        | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt | Properties
+        | CompareFiles | QuickView | ThirdColumn | FollowLog | FollowPause | FollowFilter
+        | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | OpenIde
+        | OpenTerminal | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
+        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
+        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
+        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel
+        | CopyPathMenu | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -589,11 +589,8 @@ mod tests {
                 "{a:?}"
             );
         }
-        for a in [
-            Action::ToggleHidden,
-            Action::MultiRename,
-            Action::DeletePermanent,
-        ] {
+        assert_eq!(list_block(Action::MultiRename, true, true), None);
+        for a in [Action::ToggleHidden, Action::DeletePermanent] {
             assert_eq!(
                 list_block(a, true, false),
                 Some(ListBlock::Unsupported),

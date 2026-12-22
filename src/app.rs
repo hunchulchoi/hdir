@@ -1405,6 +1405,12 @@ enum BgKind {
         pairs: Vec<(String, String)>,
         focus: Option<String>,
     },
+    /// The same for the files of a list, in many folders below `root`.
+    MultiRenameIn {
+        panel: usize,
+        root: PathBuf,
+        groups: Vec<crate::rename::Group>,
+    },
     RemoteMkdir {
         panel: usize,
         parent: PathBuf,
@@ -1484,6 +1490,7 @@ impl BgKind {
             | BgKind::Mkdir { .. }
             | BgKind::Rename { .. }
             | BgKind::MultiRename { .. }
+            | BgKind::MultiRenameIn { .. }
             | BgKind::RemoteMkdir { .. }
             | BgKind::NewFile { .. }
             | BgKind::RemoteRename { .. }
@@ -3956,6 +3963,10 @@ impl App {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
         }
+        if self.active_panel().is_list() {
+            self.open_list_rename();
+            return;
+        }
         let (items, existing, cursor_name, cwd) = {
             let panel = self.active_panel();
             // the whole listing: a quick filter hides entries but keeps them
@@ -4008,6 +4019,50 @@ impl App {
         ));
     }
 
+    /// [`Self::open_multi_rename`] on a list of found files: they are in many
+    /// folders, whose names a worker reads for the preview.
+    fn open_list_rename(&mut self) {
+        let names = self.selected_or_current();
+        if self.refuse_unread(&names) {
+            return;
+        }
+        let wanted: std::collections::HashSet<&OsStr> =
+            names.iter().map(OsString::as_os_str).collect();
+        let panel = self.active_panel();
+        let listing = match panel.all.is_empty() {
+            true => &panel.entries,
+            false => &panel.all,
+        };
+        // (in the order of the list: the counter follows it)
+        let items: Vec<(PathBuf, bool)> = listing
+            .iter()
+            .filter(|e| e.kind != EntryKind::Parent && wanted.contains(e.os_name.as_os_str()))
+            .map(|e| (PathBuf::from(&e.os_name), e.kind == EntryKind::Dir))
+            .collect();
+        if items.is_empty() {
+            self.status =
+                Some(crate::i18n::t("이름을 바꿀 항목이 없음", "Nothing to rename").into());
+            return;
+        }
+        let root = panel.cwd.clone();
+        let form = crate::rename_view::RenameForm::for_list(
+            self.active,
+            root.clone(),
+            items,
+            |rel| match rel.as_os_str().is_empty() {
+                true => root.clone(),
+                false => panel.path_of(rel.as_os_str()),
+            },
+            crate::rename_view::read_names,
+        );
+        self.status = None;
+        self.rename = Some(form);
+    }
+
+    fn tick_rename(&mut self) -> bool {
+        self.rename.as_mut().is_some_and(|f| f.poll())
+    }
+
     fn handle_rename_key(&mut self, key: KeyEvent) {
         use crate::rename_view::FormEvent;
         let Some(form) = self.rename.as_mut() else {
@@ -4026,7 +4081,24 @@ impl App {
                 let Some(form) = self.rename.take() else {
                     return;
                 };
+                self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
                 let (panel, dir) = (form.panel, form.dir.clone());
+                if let Some(groups) = form.groups() {
+                    let (r, g) = (dir.clone(), groups.clone());
+                    let kind = BgKind::MultiRenameIn {
+                        panel,
+                        root: dir,
+                        groups,
+                    };
+                    self.task = Some(BgTask::spawn(kind, move || {
+                        let fold = crate::rename::Rules::default().fold_case;
+                        let run = |d: &std::path::Path, p: &[(String, String)]| {
+                            crate::rename::apply(d, p, fold)
+                        };
+                        BgResult::MultiRename(crate::rename::apply_groups(&r, &g, &run))
+                    }));
+                    return;
+                }
                 let pairs = form.changes();
                 let focus = form.cursor_target();
                 let (d, p) = (dir.clone(), pairs.clone());
@@ -4042,7 +4114,6 @@ impl App {
                         BgResult::MultiRename(crate::rename::apply(&d, &p, fold))
                     },
                 ));
-                self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
             }
         }
     }
@@ -12951,6 +13022,7 @@ impl App {
             | self.tick_tree()
             | self.tick_search()
             | self.tick_jump()
+            | self.tick_rename()
             | self.tick_dir_jump()
             | self.tick_restore()
             | self.tick_compare()
@@ -13191,6 +13263,10 @@ impl App {
                     let focus: OsString = self.panels[panel]
                         .list_renamed(&from, &to)
                         .unwrap_or_else(|| OsString::from(&name));
+                    // (a list beside follows too)
+                    let moved = [(from, to)];
+                    self.panels[1 - panel].list_moved(&moved);
+                    let [(from, to)] = moved;
                     self.undo.push(UndoOp::Rename { from, to });
                     self.after_fs_op(
                         panel,
@@ -13227,6 +13303,10 @@ impl App {
                         p.selected.extend(moved.into_iter().map(OsString::from));
                     }
                     let n = pairs.len();
+                    let group = crate::rename::Group { dir, pairs };
+                    let paths: Vec<_> = group.paths().collect();
+                    self.panels[1 - panel].list_moved(&paths);
+                    let crate::rename::Group { dir, pairs } = group;
                     self.undo.push(UndoOp::BatchRename {
                         dir: dir.clone(),
                         pairs,
@@ -13238,18 +13318,39 @@ impl App {
                         crate::tr!("이름 변경: {n}개", "Renamed: {n}"),
                     );
                 }
-                Err(e) => {
-                    self.reload_both();
-                    let mut msg = crate::tr!("오류: {}", "Error: {}", e.message);
-                    if e.rolled_back {
-                        msg.push_str(crate::i18n::t(
-                            " · 모두 원래대로 되돌림",
-                            " · everything put back",
-                        ));
+                Err(e) => self.batch_rename_failed(e),
+            },
+            (
+                BgKind::MultiRenameIn {
+                    panel,
+                    root,
+                    groups,
+                },
+                Some(BgResult::MultiRename(res)),
+            ) => match res {
+                Ok(()) => {
+                    // the entries (and with them the cursor) take the new
+                    // paths, or they would drop out of the list
+                    let paths: Vec<_> = groups.iter().flat_map(|g| g.paths()).collect();
+                    for p in &mut self.panels {
+                        p.list_moved(&paths);
                     }
-                    self.status = Some(msg);
-                    self.notice_stranded(&e.cause, &e.stranded);
+                    let p = &self.panels[panel];
+                    let on = p.current().filter(|_| p.is_list());
+                    let focus = on.map(|e| e.os_name.clone());
+                    // (the other panel may show one of the folders: it is
+                    // read again whatever it shows)
+                    let dir = self.panels[1 - panel].cwd.clone();
+                    let n = paths.len();
+                    self.undo.push(UndoOp::BatchRenameIn { root, groups });
+                    self.after_fs_op(
+                        panel,
+                        &dir,
+                        focus,
+                        crate::tr!("이름 변경: {n}개", "Renamed: {n}"),
+                    );
                 }
+                Err(e) => self.batch_rename_failed(e),
             },
             (
                 BgKind::RemoteMkdir {
@@ -13455,6 +13556,9 @@ impl App {
                         p.list_renamed(&to, &from);
                     }
                 }
+                for p in &mut self.panels {
+                    p.list_moved(&done.put_back);
+                }
                 let (host, _) = std::mem::take(&mut self.undone_gone);
                 self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
@@ -13498,6 +13602,20 @@ impl App {
         }
         self.pump_queue();
         true
+    }
+
+    /// A batch rename stopped: say why, and what could not be put back.
+    fn batch_rename_failed(&mut self, e: crate::rename::BatchError) {
+        self.reload_both();
+        let mut msg = crate::tr!("오류: {}", "Error: {}", e.message);
+        if e.rolled_back {
+            msg.push_str(crate::i18n::t(
+                " · 모두 원래대로 되돌림",
+                " · everything put back",
+            ));
+        }
+        self.status = Some(msg);
+        self.notice_stranded(&e.cause, &e.stranded);
     }
 
     /// Names left behind by a failed rename batch (or its undo) get a dialog
@@ -25926,6 +26044,7 @@ mod tests {
                 message: Err("Cannot undo: boom".into()),
                 retry: None,
                 stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
+                put_back: Vec::new(),
             });
             app.undo.push(UndoOp::BatchRename {
                 dir: app.panels[0].cwd.clone(),
@@ -44522,6 +44641,193 @@ mod tests {
             assert!(f.root.join("top.txt").exists());
         }
 
+        /// Ctrl+R on everything in the list, `find` replaced by `with`; the
+        /// form is left open once it knows the names in the folders.
+        fn rename_form(app: &mut App, find: &str, with: &str) {
+            if app.panels[0].selected.is_empty() {
+                press_mods(app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            }
+            assert!(!app.panels[0].selected.is_empty());
+            press_mods(app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+            assert!(app.rename.is_some(), "{:?}", app.status);
+            press(app, KeyCode::Tab);
+            type_str(app, find);
+            press(app, KeyCode::Tab);
+            type_str(app, with);
+            let start = Instant::now();
+            while app.rename.as_ref().is_some_and(|f| f.is_waiting()) {
+                assert!(start.elapsed() < Duration::from_secs(30), "no names");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn list_keys(app: &App) -> Vec<PathBuf> {
+            let mut k: Vec<PathBuf> = app.panels[0]
+                .list_rels()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            k.sort();
+            k
+        }
+
+        /// `a.txt` in the root and in two folders, one more file aside.
+        fn same_names() -> (TempDir, App) {
+            let t = tempfile::tempdir().unwrap();
+            for d in ["one", "two"] {
+                fs::create_dir(t.path().join(d)).unwrap();
+            }
+            for f in ["a.txt", "one/a.txt", "two/a.txt"] {
+                fs::write(t.path().join(f), f).unwrap();
+            }
+            fs::write(t.path().join("two/c.md"), "aside").unwrap();
+            let trash = Arc::new(FakeTrash::new());
+            let mut app = App::with_trash(t.path().into(), t.path().into(), trash);
+            settle(&mut app);
+            find(&mut app, "*.txt");
+            press(&mut app, KeyCode::Tab);
+            settle(&mut app);
+            assert!(app.panels[0].is_list());
+            (t, app)
+        }
+
+        #[test]
+        fn a_list_renames_files_of_many_folders_at_once_and_back_in_one_step() {
+            let (t, mut app) = same_names();
+            let read = |p: &str| fs::read_to_string(t.path().join(p)).ok();
+            let before = list_keys(&app);
+            rename_form(&mut app, "a", "b");
+            press(&mut app, KeyCode::Enter);
+            settle_task(&mut app);
+            settle(&mut app);
+            for d in ["", "one/", "two/"] {
+                let was = format!("{d}a.txt");
+                assert_eq!(read(&format!("{d}b.txt")), Some(was.clone()));
+                assert_eq!(read(&was), None);
+            }
+            // the entries (and the selection) follow the names
+            let now = [
+                rel(&["b.txt"]),
+                rel(&["one", "b.txt"]),
+                rel(&["two", "b.txt"]),
+            ];
+            assert_eq!(list_keys(&app), now, "{:?}", app.status);
+            assert_eq!(app.panels[0].selected.len(), 3);
+
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            settle_task(&mut app);
+            settle(&mut app);
+            for f in ["a.txt", "one/a.txt", "two/a.txt"] {
+                assert_eq!(read(f).as_deref(), Some(f));
+            }
+            assert_eq!(list_keys(&app), before, "{:?}", app.status);
+        }
+
+        #[test]
+        fn files_shown_from_inside_a_renamed_folder_stay_in_the_list() {
+            let (t, mut app) = same_names();
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Esc);
+            let p = &mut app.panels[0];
+            let root = p.cwd.clone();
+            let swap = |a: &str, b: &str| (root.join(a), root.join(b));
+            // a swap, all at once: neither entry takes the other one along
+            p.selected = [rel(&["one", "a.txt"]).into_os_string()].into();
+            p.list_moved(&[swap("one", "two"), swap("two", "one")]);
+            assert_eq!(p.selected, [rel(&["two", "a.txt"]).into_os_string()].into());
+            let keys = [
+                rel(&["a.txt"]),
+                rel(&["one", "a.txt"]),
+                rel(&["two", "a.txt"]),
+            ];
+            assert_eq!(list_keys(&app), keys);
+            app.panels[0].list_moved(&[swap("one", "new")]);
+            let keys = [
+                rel(&["a.txt"]),
+                rel(&["new", "a.txt"]),
+                rel(&["two", "a.txt"]),
+            ];
+            assert_eq!(list_keys(&app), keys);
+            drop(t);
+        }
+
+        #[test]
+        fn a_list_follows_the_renames_done_in_the_folder_beside_it() {
+            let (_t, mut app) = same_names();
+            press(&mut app, KeyCode::Tab); // the root, as a folder
+            assert!(!app.active_panel().is_list());
+            let one = |app: &mut App, name: &str| {
+                let p = app.active_panel_mut();
+                p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+                p.selected.clear();
+            };
+            // F2 on a folder, then Ctrl+R on a file
+            one(&mut app, "one");
+            press(&mut app, KeyCode::F(2));
+            type_str(&mut app, "x");
+            press(&mut app, KeyCode::Enter);
+            settle_task(&mut app);
+            settle(&mut app);
+            let inside: Vec<_> = list_keys(&app)
+                .into_iter()
+                .filter(|k| k.starts_with("onex"))
+                .collect();
+            assert_eq!(inside, [rel(&["onex", "a.txt"])], "{:?}", app.status);
+            one(&mut app, "a.txt");
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Tab);
+            type_str(&mut app, "a");
+            press(&mut app, KeyCode::Tab);
+            type_str(&mut app, "b");
+            press(&mut app, KeyCode::Enter);
+            settle_task(&mut app);
+            settle(&mut app);
+            assert!(
+                list_keys(&app).contains(&rel(&["b.txt"])),
+                "{:?}",
+                app.status
+            );
+            for _ in 0..2 {
+                press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+                settle_task(&mut app);
+                settle(&mut app);
+            }
+            let keys = [
+                rel(&["a.txt"]),
+                rel(&["one", "a.txt"]),
+                rel(&["two", "a.txt"]),
+            ];
+            assert_eq!(list_keys(&app), keys, "{:?}", app.status);
+        }
+
+        #[test]
+        fn a_name_taken_in_one_of_the_folders_stops_the_rename_of_a_list() {
+            let (t, mut app) = same_names();
+            rename_form(&mut app, "a.txt", "c.md");
+            press(&mut app, KeyCode::Enter);
+            // the form stays: `two/c.md` is not in the list, but it is there
+            let form = app.rename.as_ref().expect("still open");
+            let bad = form.plan.rows.iter().filter(|r| r.problem.is_some());
+            assert_eq!(bad.count(), 1);
+            assert!(t.path().join("a.txt").exists());
+
+            // one that came later is not replaced, and the others go back
+            press(&mut app, KeyCode::Esc);
+            rename_form(&mut app, "a", "late");
+            fs::write(t.path().join("two/late.txt"), "late").unwrap();
+            press(&mut app, KeyCode::Enter);
+            settle_task(&mut app);
+            settle(&mut app);
+            for f in ["a.txt", "one/a.txt", "two/a.txt"] {
+                let text = fs::read_to_string(t.path().join(f));
+                assert_eq!(text.ok().as_deref(), Some(f), "{:?}", app.status);
+            }
+            let late = fs::read_to_string(t.path().join("two/late.txt")).unwrap();
+            assert_eq!(late, "late");
+            assert_eq!(list_keys(&app).len(), 3);
+        }
+
         fn alt(app: &mut App, c: char) {
             press_mods(app, KeyCode::Char(c), KeyModifiers::ALT);
         }
@@ -45619,7 +45925,6 @@ mod tests {
                 Action::TrashView,
                 Action::CompareDirs,
                 Action::ToggleHidden,
-                Action::MultiRename,
             ] {
                 f.app.status = None;
                 f.app.panel_action(a);
@@ -45627,14 +45932,12 @@ mod tests {
                 assert!(f.app.status.is_some(), "{a:?} says why");
                 assert!(f.app.panels[0].is_list(), "{a:?}");
             }
-            // the leader menu runs the same check: \ x n
+            // (the leader menu has the keys that need Ctrl elsewhere: \ n)
             f.app.status = None;
-            for c in ['\\', 'x', 'n'] {
+            for c in ['\\', 'n'] {
                 press(&mut f.app, KeyCode::Char(c));
             }
-            assert!(f.app.dialog.is_none(), "no new file in a list");
-            assert!(f.app.status.is_some(), "says why");
-            assert!(f.app.task.is_none() && f.app.compare.is_none() && f.app.dircmp.is_none());
+            assert!(f.app.rename.is_some(), "{:?}", f.app.status);
         }
 
         #[test]

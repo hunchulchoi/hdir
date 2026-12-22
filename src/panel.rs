@@ -936,23 +936,44 @@ impl Panel {
             return None;
         }
         let (old, new) = (self.key_of(from)?, self.key_of(to)?);
-        let name = Path::new(&new)
-            .file_name()
-            .unwrap_or(new.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        let mut found = false;
+        let mut all = self.entries.iter().chain(&self.all);
+        let found = all.any(|e| e.os_name == old);
+        self.list_moved(&[(from.to_path_buf(), to.to_path_buf())]);
+        found.then_some(new)
+    }
+
+    /// Files and folders were renamed, all at once, from the first path of
+    /// each pair to the second: the entries of this list (and what it shows
+    /// from inside such a folder) take the new paths, and the selection too.
+    pub fn list_moved(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        if !self.is_list() {
+            return;
+        }
+        let to: std::collections::HashMap<PathBuf, PathBuf> = pairs
+            .iter()
+            .filter_map(|(f, t)| Some((self.key_of(f)?.into(), self.key_of(t)?.into())))
+            .collect();
+        let moved = |key: &OsStr| -> Option<OsString> {
+            let key = Path::new(key);
+            let old = key.ancestors().find(|a| to.contains_key(*a))?;
+            let below = key.strip_prefix(old).ok()?;
+            let new = &to[old];
+            Some(match below.as_os_str().is_empty() {
+                true => new.clone().into_os_string(),
+                false => new.join(below).into_os_string(),
+            })
+        };
         for e in self.entries.iter_mut().chain(self.all.iter_mut()) {
-            if e.os_name == old {
-                e.os_name = new.clone();
-                e.name = name.clone();
-                found = true;
+            if let Some(new) = moved(&e.os_name) {
+                let name = Path::new(&new).file_name().unwrap_or(&new);
+                e.name = name.to_string_lossy().into_owned();
+                e.os_name = new;
             }
         }
-        if self.selected.remove(&old) {
-            self.selected.insert(new.clone());
-        }
-        found.then_some(new)
+        self.selected = std::mem::take(&mut self.selected)
+            .into_iter()
+            .map(|k| moved(&k).unwrap_or(k))
+            .collect();
     }
 
     /// The paths (below `cwd`) of the files of a list, the whole list even

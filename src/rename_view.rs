@@ -3,7 +3,8 @@
 //! (no terminal), the rules and the plan are in [`crate::rename`].
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
@@ -56,8 +57,11 @@ pub struct RenameForm {
     /// The name the panel's cursor was on, to put it back after the rename.
     pub cursor_name: Option<OsString>,
     items: Vec<Item>,
-    /// Every name in the folder, as listed.
-    existing: Vec<OsString>,
+    /// The items of a list of found files, by folder.
+    list: Option<ListItems>,
+    /// Every name in the folder, as listed (a list: in each folder, as read).
+    /// Made ready to compare ([`rename::name_set`]).
+    existing: Vec<NameSet>,
     pub fields: [Field; FIELDS],
     pub focus: usize,
     pub regex: bool,
@@ -67,6 +71,48 @@ pub struct RenameForm {
     pub scroll: usize,
     /// Rows the preview showed at the last draw (page size for PageUp/Down).
     page: usize,
+}
+
+/// Where the items of a list of found files are.
+struct ListItems {
+    /// The folder of each item: a place in `dirs`.
+    folder: Vec<usize>,
+    dirs: Vec<PathBuf>,
+    /// The path of each item below the folder that was searched.
+    rels: Vec<PathBuf>,
+    /// The names in the folders, while they are being read.
+    names: Option<mpsc::Receiver<FolderNames>>,
+}
+
+type NameSet = std::collections::HashSet<String>;
+
+/// The names in the folder with this number.
+pub type FolderNames = (usize, NameSet);
+
+fn name_set(names: &[OsString]) -> NameSet {
+    rename::name_set(names, Rules::default().fold_case)
+}
+
+/// Read the names in `dirs` on a worker. A folder that cannot be read has
+/// none: a rename never replaces anything, it only fails later then. Ends
+/// when nobody listens any more.
+pub fn read_names(dirs: Vec<PathBuf>) -> mpsc::Receiver<FolderNames> {
+    let (tx, rx) = mpsc::channel();
+    let read = move || {
+        for (i, dir) in dirs.iter().enumerate() {
+            let names: Vec<OsString> = std::fs::read_dir(dir)
+                .map(|d| d.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            if tx.send((i, name_set(&names))).is_err() {
+                return;
+            }
+        }
+    };
+    // (no thread to be had: as if no folder could be read)
+    let _ = std::thread::Builder::new()
+        .name("hdir-rename-names".into())
+        .spawn(read);
+    rx
 }
 
 fn default_fields() -> [Field; FIELDS] {
@@ -94,7 +140,8 @@ impl RenameForm {
             dir,
             cursor_name,
             items,
-            existing,
+            list: None,
+            existing: vec![name_set(&existing)],
             fields: default_fields(),
             focus: TEMPLATE,
             regex: false,
@@ -105,6 +152,131 @@ impl RenameForm {
         };
         f.refresh();
         f
+    }
+
+    /// The form for a list of found files: `items` are the paths below `root`
+    /// (and whether each is a folder), `dir_of` gives the path of a folder of
+    /// theirs, `read` starts reading the names in the folders.
+    pub fn for_list(
+        panel: usize,
+        root: PathBuf,
+        items: Vec<(PathBuf, bool)>,
+        dir_of: impl Fn(&Path) -> PathBuf,
+        read: impl FnOnce(Vec<PathBuf>) -> mpsc::Receiver<FolderNames>,
+    ) -> RenameForm {
+        let mut numbers: std::collections::HashMap<PathBuf, usize> = Default::default();
+        let (mut folder, mut dirs) = (Vec::new(), Vec::new());
+        let (mut names, mut rels) = (Vec::new(), Vec::new());
+        for (rel, is_dir) in items {
+            let Some(name) = rel.file_name().map(OsString::from) else {
+                continue;
+            };
+            let parent = rel.parent().unwrap_or(Path::new(""));
+            let n = *numbers.entry(parent.to_path_buf()).or_insert_with(|| {
+                dirs.push(dir_of(parent));
+                dirs.len() - 1
+            });
+            folder.push(n);
+            names.push(Item { name, is_dir });
+            rels.push(rel);
+        }
+        let mut f = RenameForm::new(panel, root, names, Vec::new(), None);
+        f.existing = vec![NameSet::new(); dirs.len()];
+        f.list = Some(ListItems {
+            names: Some(read(dirs.clone())),
+            folder,
+            dirs,
+            rels,
+        });
+        f.refresh();
+        f
+    }
+
+    /// Whether the names in the folders of a list are still being read.
+    pub fn is_waiting(&self) -> bool {
+        self.list.as_ref().is_some_and(|l| l.names.is_some())
+    }
+
+    /// Take in the names read so far; true when something changed.
+    pub fn poll(&mut self) -> bool {
+        let Some(l) = self.list.as_mut() else {
+            return false;
+        };
+        let Some(rx) = &l.names else {
+            return false;
+        };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok((i, names)) => {
+                    self.existing[i] = names;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    l.names = None;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.refresh();
+        }
+        changed
+    }
+
+    /// The preview for `rules`.
+    fn plan_with(&self, rules: &Rules) -> Plan {
+        let Some(l) = &self.list else {
+            let folder = vec![0; self.items.len()];
+            return rename::plan_in(&self.items, &folder, rules, &self.existing);
+        };
+        let mut plan = rename::plan_in(&self.items, &l.folder, rules, &self.existing);
+        // renaming a folder and something in it: the second path is gone
+        // after the first rename
+        let moved: std::collections::HashSet<&Path> = plan
+            .rows
+            .iter()
+            .zip(&l.rels)
+            .filter(|(r, _)| r.changed())
+            .map(|(_, p)| p.as_path())
+            .collect();
+        for (r, p) in plan.rows.iter_mut().zip(&l.rels) {
+            if r.changed()
+                && r.problem.is_none()
+                && p.ancestors().skip(1).any(|a| moved.contains(a))
+            {
+                r.problem = Some(rename::Problem::Nested);
+            }
+        }
+        plan
+    }
+
+    /// The renames in each folder of a list; `None` for a folder's own form.
+    pub fn groups(&self) -> Option<Vec<rename::Group>> {
+        let l = self.list.as_ref()?;
+        let mut groups: Vec<rename::Group> = l
+            .dirs
+            .iter()
+            .map(|d| rename::Group {
+                dir: d.clone(),
+                pairs: Vec::new(),
+            })
+            .collect();
+        for (r, &n) in self.plan.rows.iter().zip(&l.folder) {
+            if r.changed() {
+                groups[n].pairs.push((r.old.clone(), r.new.clone()));
+            }
+        }
+        groups.retain(|g| !g.pairs.is_empty());
+        Some(groups)
+    }
+
+    /// The folder of row `i` for the preview of a list.
+    fn place(&self, i: usize) -> Option<String> {
+        let parent = self.list.as_ref()?.rels.get(i)?.parent()?;
+        (!parent.as_os_str().is_empty()).then(|| parent.to_string_lossy().into_owned())
     }
 
     /// The rules the fields describe; the error names the field that is not a
@@ -139,10 +311,10 @@ impl RenameForm {
     /// Work the preview out again (after any change of a field).
     pub fn refresh(&mut self) {
         self.plan = match self.rules() {
-            Ok(rules) => rename::plan(&self.items, &rules, &self.existing),
+            Ok(rules) => self.plan_with(&rules),
             Err(e) => {
                 // show the names as they are, and why nothing can happen
-                let mut p = rename::plan(&self.items, &Rules::default(), &self.existing);
+                let mut p = self.plan_with(&Rules::default());
                 p.error = Some(e);
                 p
             }
@@ -169,7 +341,15 @@ impl RenameForm {
                 first.label()
             ));
         }
-        (self.plan.changes() == 0).then(|| crate::tr!("바뀌는 이름 없음", "No name changes"))
+        if self.plan.changes() == 0 {
+            return Some(crate::tr!("바뀌는 이름 없음", "No name changes"));
+        }
+        self.is_waiting().then(|| {
+            crate::tr!(
+                "폴더에 있는 이름을 읽는 중…",
+                "Reading the names in the folders…"
+            )
+        })
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -183,7 +363,7 @@ impl RenameForm {
         match key.code {
             KeyCode::Esc => return FormEvent::Cancel,
             KeyCode::Enter => {
-                return if self.plan.ready() {
+                return if self.plan.ready() && !self.is_waiting() {
                     FormEvent::Apply
                 } else {
                     FormEvent::None
@@ -431,9 +611,10 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
         .plan
         .rows
         .iter()
+        .enumerate()
         .skip(form.scroll)
         .take(rows_h)
-        .map(|r| {
+        .map(|(i, r)| {
             let (mark, style) = match (r.problem, r.changed()) {
                 (Some(_), _) => ("✗", Style::default().fg(theme.error).bg(theme.bg)),
                 (None, true) => (" ", base),
@@ -442,6 +623,9 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
             let mut text = format!("{mark} {} → {}", clean(&r.old), clean(&r.new));
             if let Some(p) = r.problem {
                 text.push_str(&format!("   ({})", p.label()));
+            }
+            if let Some(place) = form.place(i) {
+                text.push_str(&format!("   · {}", clean(&place)));
             }
             Line::styled(fit_width(&text, w), style)
         })
@@ -802,5 +986,87 @@ mod tests {
             f.plan.rows[0].old.contains('\n'),
             "the plan keeps the real name"
         );
+    }
+
+    /// A form for the paths `rels` (a folder ends in `/`); the names in the
+    /// folders come through the sender.
+    fn list_form(rels: &[&str]) -> (RenameForm, mpsc::Sender<FolderNames>) {
+        let (tx, rx) = mpsc::channel();
+        let items = rels
+            .iter()
+            .map(|r| (PathBuf::from(r.trim_end_matches('/')), r.ends_with('/')))
+            .collect();
+        let root = PathBuf::from("/w");
+        let f = RenameForm::for_list(0, root, items, |d| Path::new("/w").join(d), |_| rx);
+        (f, tx)
+    }
+
+    #[test]
+    fn a_list_waits_for_the_names_in_its_folders() {
+        let (mut f, tx) = list_form(&["a.txt", "d/a.txt"]);
+        set(&mut f, "n.[E]");
+        assert!(f.plan.ready(), "{:?}", f.plan);
+        assert_eq!(press(&mut f, KeyCode::Enter), FormEvent::None);
+        assert!(f.blocker().is_some_and(|b| b.contains("읽는 중")));
+        tx.send((0, name_set(&["a.txt".into()]))).unwrap();
+        assert!(f.poll() && !f.poll() && f.is_waiting());
+        tx.send((1, name_set(&["n.txt".into()]))).unwrap();
+        drop(tx);
+        assert!(f.poll() && !f.is_waiting());
+        assert_eq!(f.plan.rows[0].problem, None);
+        assert_eq!(f.plan.rows[1].problem, Some(Problem::Exists));
+    }
+
+    #[test]
+    fn a_list_groups_the_renames_by_folder_and_counts_through() {
+        let (mut f, tx) = list_form(&["d/x.txt", "e/y.txt", "d/z.txt", "k.md"]);
+        drop(tx);
+        f.poll();
+        set(&mut f, "[C].txt");
+        let groups = f.groups().unwrap();
+        let of = |d: &str| {
+            let dir = Path::new("/w").join(d);
+            let g = groups.iter().find(|g| g.dir == dir).unwrap();
+            g.pairs.iter().map(|p| p.1.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(of("d"), ["1.txt", "3.txt"]);
+        assert_eq!(of("e"), ["2.txt"]);
+        assert_eq!(press(&mut f, KeyCode::Enter), FormEvent::Apply);
+        assert_eq!(form(&["a"]).groups(), None);
+    }
+
+    #[test]
+    fn a_folder_and_something_in_it_do_not_both_get_new_names() {
+        let (mut f, tx) = list_form(&["d/", "d/sub/x.txt", "e/d.txt"]);
+        drop(tx);
+        f.poll();
+        set(&mut f, "[N]-[E]");
+        let nested: Vec<bool> = f
+            .plan
+            .rows
+            .iter()
+            .map(|r| r.problem == Some(Problem::Nested))
+            .collect();
+        assert_eq!(nested, [false, true, false]);
+        assert_eq!(press(&mut f, KeyCode::Enter), FormEvent::None);
+        // the folder keeps its name: what is in it may have a new one
+        set(&mut f, "[N].[E]");
+        press(&mut f, KeyCode::Tab);
+        type_str(&mut f, "x");
+        press(&mut f, KeyCode::Tab);
+        type_str(&mut f, "y");
+        assert!(!f.plan.rows[0].changed() && f.plan.rows[1].changed());
+        assert!(f.plan.ready(), "{:?}", f.plan);
+    }
+
+    #[test]
+    fn the_preview_of_a_list_shows_the_folder_of_each_item() {
+        let (mut f, _tx) = list_form(&["a.txt", "d/a.txt"]);
+        let text = drawn(&mut f, 70, 12).join(
+            "
+",
+        );
+        assert_eq!(text.matches("a.txt → a.txt").count(), 2, "{text}");
+        assert_eq!(text.matches("a.txt → a.txt   · d").count(), 1, "{text}");
     }
 }
