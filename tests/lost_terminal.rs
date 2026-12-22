@@ -1140,8 +1140,9 @@ fn temp_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// hdir copying a file that takes long: 4 GB without data on the disk, of
-/// which only what is copied until the signal is written.
+/// hdir in the middle of a copy: a source of 4 GB (sparse) takes seconds. The
+/// copy is written in full as far as it gets. Had it been done by the time of
+/// the signal, it would be in `to` under its own name.
 fn copying(home: &Home) -> Pty {
     std::fs::create_dir(home.path("work/to")).unwrap();
     let big = File::create(home.path("work/zz-big")).unwrap();
@@ -1191,4 +1192,70 @@ fn a_copy_cut_by_a_closed_terminal_leaves_no_temporary_file() {
     let left: Vec<_> = std::fs::read_dir(home.path("work/to")).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
     assert!(home.path("cwd").exists(), "the end was cut short");
+}
+
+/// An `ssh` and an `scp` that take this computer for the server. The upload
+/// (a copy to the server) says when it starts and takes 4 s.
+fn fake_ssh(home: &Home) {
+    std::fs::create_dir_all(home.path("bin")).unwrap();
+    std::fs::create_dir_all(home.path(".ssh")).unwrap();
+    std::fs::write(home.path(".ssh/config"), "Host fakebox\n").unwrap();
+    // the options up to `--`, the host, then the command
+    home.script(
+        "bin/ssh",
+        r#"while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift 2 || exit 0
+[ $# -gt 0 ] || exit 0
+exec /bin/sh -c "$*""#,
+    );
+    let started = home.path("uploading");
+    home.script(
+        "bin/scp",
+        &format!(
+            r#"while [ "$1" != -- ]; do shift; done
+from=${{2#fakebox:}} to=${{3#fakebox:}}
+if [ "$to" != "$3" ]; then : > '{}'; sleep 4; fi
+exec cp -p -- "$from" "$to""#,
+            started.display()
+        ),
+    );
+}
+
+/// An edited file of a server is saved there though the window is closed in
+/// the middle of its upload.
+#[test]
+fn an_upload_survives_the_terminal() {
+    let home = Home::new();
+    fake_ssh(&home);
+    let edited = home.path("work/zqmark");
+    let editor = home.script("editor.sh", "printf editor-is-on; echo edited >> \"$1\"");
+    let mut cmd = home.hdir("cwd");
+    cmd.env("EDITOR", editor);
+    let path = format!("{}:/usr/bin:/bin", home.path("bin").display());
+    cmd.env("PATH", path);
+    let mut p = spawn(cmd, false).drawn();
+    p.send(b"\x1b[1;3P");
+    p.wait_text("fakebox");
+    p.drain(Duration::from_millis(600));
+    // below `Local`
+    p.send(b"\x1b[B");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\r");
+    p.wait_text("fakebox:");
+    p.drain(Duration::from_secs(1));
+    // down from `..` to the file, F4
+    p.send(b"\x1b[B");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\x1bOS");
+    p.wait_text("editor-is-on");
+    p.wait_for("upload", |_| home.path("uploading").exists());
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "x");
+    // as from a shell whose window closes: to all of hdir's process group
+    // SAFETY: the group this test's own child leads
+    unsafe {
+        libc::kill(-(p.child.id() as libc::pid_t), libc::SIGHUP);
+    }
+    p.close();
+    p.ended_cleanly(&home);
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "xedited\n");
 }

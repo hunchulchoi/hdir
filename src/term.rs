@@ -343,8 +343,8 @@ impl Drop for SignalsCaught {
 /// its handler during the child: the default would kill it. A child started
 /// by `exec` has the default handlers and takes the Ctrl+C its own way.)
 /// So a deliberate `kill -INT` sent to hdir while an editor or shell runs is
-/// dropped as well: during a child SIGINT goes to that program; use SIGTERM
-/// to end hdir.
+/// dropped as well: during a child SIGINT goes to that program. A SIGTERM is
+/// kept, and ends hdir once the child is over.
 pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
