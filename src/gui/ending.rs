@@ -6,8 +6,9 @@
 
 use std::path::PathBuf;
 
+use super::picture::{Close, Redraws};
 use crate::app::App;
-use crate::startup;
+use crate::startup::{self, Leave};
 
 /// The app until it ends, then only the exit code.
 pub struct Session {
@@ -34,6 +35,15 @@ impl Session {
     /// [`startup::finish`], drop the app (its downloaded copies go with it).
     /// Returns the exit code.
     pub fn end(&mut self, result: anyhow::Result<()>, kill_hooks: impl FnOnce()) -> u8 {
+        self.end_as(Leave::Asked, result, kill_hooks)
+    }
+
+    fn end_as(
+        &mut self,
+        leave: Leave,
+        result: anyhow::Result<()>,
+        kill_hooks: impl FnOnce(),
+    ) -> u8 {
         if self.app.is_none() {
             // an error that came after the steps still fails the run
             if let Err(e) = result {
@@ -43,33 +53,78 @@ impl Session {
             }
             return self.code;
         }
-        kill_hooks();
+        // nothing may unwind out of here: see `exiting`
+        let hooks_ended = caught(kill_hooks);
         if let Some(mut app) = self.app.take() {
-            // should the steps panic, that is no success
-            self.code = 1;
-            self.code = startup::finish(&mut app, self.cwd_file.as_deref(), result);
+            let cwd_file = self.cwd_file.as_deref();
+            let code = startup::finish_as(leave, &mut app, cwd_file, result);
+            let dropped = caught(move || drop(app));
+            let failed = code != 0 || !hooks_ended || !dropped;
+            self.code = self.code.max(u8::from(failed));
         }
         self.code
     }
 
     /// The loop's last call. `process_ends_here`: it may be the last code of
-    /// the process (macOS).
+    /// the process (macOS). There it may be called from Objective-C, where a
+    /// panic aborts: none leaves this function. `loop_asked`: the loop ends
+    /// because hdir told it to.
     pub fn exiting(
         &mut self,
         result: anyhow::Result<()>,
         process_ends_here: bool,
+        loop_asked: bool,
         signalled: bool,
         kill_hooks: impl FnOnce(),
     ) {
         if !process_ends_here {
             // the loop returns, and `main` runs the steps
-            kill_hooks();
+            if !caught(kill_hooks) {
+                self.code = 1;
+            }
             return;
         }
-        if let Some(app) = self.app.as_mut() {
-            stop(app, signalled);
+        let (stop_as, leave) = outside_end(loop_asked, signalled);
+        let mut stopped = true;
+        if let (Some(signalled), Some(app)) = (stop_as, self.app.as_mut()) {
+            stopped = caught(|| stop(app, signalled));
         }
-        self.end(result, kill_hooks);
+        self.end_as(leave, result, kill_hooks);
+        if !stopped {
+            self.code = 1;
+        }
+    }
+}
+
+/// False when `f` panicked (the panic hook has said what happened).
+fn caught(f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
+}
+
+/// Who asked the window to close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitFrom {
+    CloseButton,
+    /// Cmd+Q and the application menu's Quit (macOS).
+    MenuQuit,
+}
+
+/// What to do when the window is asked to close.
+pub fn quit_asked(from: QuitFrom, redraws: &mut Redraws, minimized: bool) -> Close {
+    // one answer for both, spelled out so that a new way in has to choose
+    match from {
+        QuitFrom::CloseButton | QuitFrom::MenuQuit => redraws.close(minimized),
+    }
+}
+
+/// How the loop's last call ends the app: whether it still has to be stopped
+/// (`Some(signalled)`), and how long the steps may take. `loop_asked`: the
+/// loop ends because hdir told it to.
+fn outside_end(loop_asked: bool, signalled: bool) -> (Option<bool>, Leave) {
+    match (loop_asked, signalled) {
+        (true, _) => (None, Leave::Asked),
+        (false, true) => (Some(true), Leave::Asked),
+        (false, false) => (Some(false), Leave::Unasked),
     }
 }
 
@@ -140,7 +195,7 @@ mod tests {
     #[test]
     fn a_process_that_ends_in_the_loop_has_run_the_quit_steps() {
         let (e, mut s) = env();
-        s.exiting(Ok(()), true, false, || {});
+        s.exiting(Ok(()), true, false, false, || {});
         assert!(take_written(&e), "nothing runs after this call");
         assert!(s.app().is_none(), "the app is dropped too");
     }
@@ -148,9 +203,9 @@ mod tests {
     #[test]
     fn the_steps_run_once_when_two_ends_come_together() {
         let (e, mut s) = env();
-        s.exiting(Ok(()), true, false, || {});
+        s.exiting(Ok(()), true, false, false, || {});
         assert!(take_written(&e));
-        s.exiting(Ok(()), true, false, || {});
+        s.exiting(Ok(()), true, false, false, || {});
         assert_eq!(s.end(Ok(()), || {}), 0);
         assert!(!take_written(&e), "not a second time");
     }
@@ -158,7 +213,7 @@ mod tests {
     #[test]
     fn where_the_loop_returns_the_steps_wait_for_it() {
         let (e, mut s) = env();
-        s.exiting(Ok(()), false, false, || {});
+        s.exiting(Ok(()), false, false, false, || {});
         assert!(!take_written(&e));
         assert!(s.app().is_some());
         assert_eq!(s.end(Ok(()), || {}), 0);
@@ -173,7 +228,7 @@ mod tests {
             let seen = RefCell::new(Vec::new());
             let hooks = || seen.borrow_mut().push(e.cwd_file.exists());
             if in_loop {
-                s.exiting(Ok(()), true, false, hooks);
+                s.exiting(Ok(()), true, false, false, hooks);
             } else {
                 s.end(Ok(()), hooks);
             }
@@ -185,25 +240,64 @@ mod tests {
     #[test]
     fn a_failure_keeps_its_exit_code() {
         let (e, mut s) = env();
-        s.exiting(Err(anyhow::anyhow!("no picture")), true, false, || {});
+        s.exiting(
+            Err(anyhow::anyhow!("no picture")),
+            true,
+            false,
+            false,
+            || {},
+        );
         assert_eq!(s.end(Ok(()), || {}), 1);
         // no last place after a failure
         assert!(!restore::file(&e.cfg).exists());
         let (_e, mut s) = env();
-        s.exiting(Ok(()), true, false, || {});
+        s.exiting(Ok(()), true, false, false, || {});
         assert_eq!(s.end(Err(anyhow::anyhow!("late")), || {}), 1);
     }
 
     #[test]
-    fn a_panic_while_ending_the_hooks_does_not_lose_the_other_steps() {
+    fn a_panic_in_the_loops_last_call_stays_in_it() {
+        for process_ends_here in [true, false] {
+            let (e, mut s) = env();
+            s.exiting(Ok(()), process_ends_here, false, false, || panic!("boom"));
+            assert_eq!(s.end(Ok(()), || {}), 1);
+            assert!(take_written(&e), "the other steps ran");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_window_code_is_followed_by_the_ending() {
         let (e, mut s) = env();
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            s.exiting(Ok(()), true, false, || panic!("boom"));
-        }));
-        assert!(unwound.is_err());
-        // the hooks come first: the steps are still to run
-        assert_eq!(s.end(Ok(()), || {}), 0);
-        assert!(take_written(&e));
+        let result = crate::gui::guard::guarded(|| panic!("boom"));
+        assert_eq!(s.end(result, || {}), 1);
+        // after a failure: no last place, and the shell stays where it is
+        assert!(e.cwd_file.exists() && !restore::file(&e.cfg).exists());
+        assert!(s.app().is_none());
+    }
+
+    #[test]
+    fn the_menus_quit_is_the_close_button() {
+        use std::time::Instant;
+        for minimized in [false, true] {
+            let ask = |from| {
+                let mut r = Redraws::new();
+                r.shown();
+                let _ = r.begin(Instant::now(), true);
+                quit_asked(from, &mut r, minimized)
+            };
+            assert_eq!(ask(QuitFrom::MenuQuit), ask(QuitFrom::CloseButton));
+        }
+    }
+
+    #[test]
+    fn only_an_end_hdir_did_not_ask_for_stops_the_app_and_hurries() {
+        // our own exit (a quit, no working picture, an error): as ever
+        assert_eq!(outside_end(true, false), (None, Leave::Asked));
+        assert_eq!(outside_end(true, true), (None, Leave::Asked));
+        // a signal keeps the normal limits
+        assert_eq!(outside_end(false, true), (Some(true), Leave::Asked));
+        // Quit in the Dock, log-out
+        assert_eq!(outside_end(false, false), (Some(false), Leave::Unasked));
     }
 
     #[test]

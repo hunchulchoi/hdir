@@ -11,7 +11,7 @@ use std::cell::Cell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{ClassType, DeclaredClass, declare_class, msg_send_id, mutability, sel};
-use objc2_app_kit::NSApplication;
+use objc2_app_kit::{NSApplication, NSMenuItem};
 use objc2_foundation::MainThreadMarker;
 
 declare_class!(
@@ -36,8 +36,12 @@ declare_class!(
     }
 );
 
-/// The menu item's target; the item does not keep it alive.
-pub struct MenuQuit(Retained<QuitTarget>);
+/// The menu item's target and the items that point at it: an item does not
+/// keep its target alive.
+pub struct MenuQuit {
+    target: Retained<QuitTarget>,
+    items: Vec<Retained<NSMenuItem>>,
+}
 
 impl MenuQuit {
     /// Point Quit at a new target. `None` off the main thread or when the
@@ -48,12 +52,12 @@ impl MenuQuit {
         let this = mtm.alloc::<QuitTarget>().set_ivars(Cell::new(false));
         // SAFETY: `init` of an NSObject subclass whose ivars are set
         let target: Retained<QuitTarget> = unsafe { msg_send_id![super(this), init] };
-        let mut found = false;
+        let mut items = Vec::new();
         for top in unsafe { menubar.itemArray() }.iter() {
             let Some(menu) = (unsafe { top.submenu() }) else {
                 continue;
             };
-            for item in unsafe { menu.itemArray() }.iter() {
+            for item in unsafe { menu.itemArray() }.iter_retained() {
                 if unsafe { item.action() } == Some(sel!(terminate:)) {
                     // SAFETY: the target has this method, with the one
                     // argument (the sender) a menu action takes
@@ -61,15 +65,24 @@ impl MenuQuit {
                         item.setTarget(Some(&target));
                         item.setAction(Some(sel!(hdirQuit:)));
                     }
-                    found = true;
+                    items.push(item);
                 }
             }
         }
-        found.then_some(Self(target))
+        (!items.is_empty()).then_some(Self { target, items })
     }
 
     /// True once for each time Quit was chosen.
     pub fn take(&self) -> bool {
-        self.0.ivars().replace(false)
+        self.target.ivars().replace(false)
+    }
+}
+
+impl Drop for MenuQuit {
+    fn drop(&mut self) {
+        for item in &self.items {
+            // SAFETY: no target is always a valid one
+            unsafe { item.setTarget(None) };
+        }
     }
 }

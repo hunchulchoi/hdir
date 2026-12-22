@@ -18,7 +18,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
-use super::ending::Session;
+use super::ending::{QuitFrom, Session, quit_asked};
 use super::font::{self, FONT_ENV, FontChoice};
 use super::fontset::FontSet;
 use super::grid::{self, CellSize};
@@ -231,12 +231,12 @@ impl Gui<'_> {
     }
 
     /// The window's close button, or the application menu's Quit (macOS).
-    fn close_asked(&mut self, event_loop: &ActiveEventLoop) {
+    fn close_asked(&mut self, from: QuitFrom, event_loop: &ActiveEventLoop) {
         let minimized = self
             .window
             .as_ref()
             .is_some_and(|w| w.is_minimized() == Some(true));
-        match self.redraws.close(minimized) {
+        match quit_asked(from, &mut self.redraws, minimized) {
             // asks like F10; `about_to_wait` closes once it is answered
             Close::Ask { restore } => {
                 if let Some(app) = self.session.app() {
@@ -429,7 +429,7 @@ impl ApplicationHandler for Gui<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.close_asked(event_loop),
+            WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
             WindowEvent::Occluded(false) => self.redraws.uncovered(),
             WindowEvent::Resized(size) => {
                 let can_draw = grid::can_draw(size.width, size.height, self.cell);
@@ -494,12 +494,15 @@ impl ApplicationHandler for Gui<'_> {
 
     /// The last call of the loop. On macOS the Dock's Quit and log-out end
     /// the process without `run_app` returning: this is all that still runs.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // false when AppKit ends the process: the Dock's Quit, log-out
+        let loop_asked = event_loop.exiting();
         let process_ends_here = cfg!(target_os = "macos");
         let signalled = term::termination_requested();
         if process_ends_here {
-            // the steps may wait (jobs, uploads): no dead window meanwhile,
-            // and a second signal can cut the wait short
+            // the steps may wait (jobs, uploads): no dead window meanwhile.
+            // The signal handlers go first, as when the loop returns: a
+            // signal during these steps ends the process at once
             if let Some(w) = &self.window {
                 w.set_visible(false);
             }
@@ -516,6 +519,7 @@ impl ApplicationHandler for Gui<'_> {
         self.session.exiting(
             result,
             process_ends_here,
+            loop_asked,
             signalled,
             crate::preview_hook::kill_live,
         );
@@ -524,7 +528,7 @@ impl ApplicationHandler for Gui<'_> {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if self.menu_quit.as_ref().is_some_and(MenuQuit::take) {
-            self.close_asked(event_loop);
+            self.close_asked(QuitFrom::MenuQuit, event_loop);
         }
         let Some(app) = self.session.app() else {
             return;

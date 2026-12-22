@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::cli::{self, Cli};
@@ -102,15 +102,81 @@ macro_rules! say {
     };
 }
 
-/// After the loop: wait for the folder history and favorites to be saved, stopped jobs to clean up and
-/// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
-pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
-    if result.is_err() {
-        // an error ends the run too: stop the jobs before waiting for them
-        app.abort_jobs();
+/// How hdir was ended, which sets how long the end may take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leave {
+    /// A quit key, the window's close, a signal or an error.
+    Asked,
+    /// Ended from outside with no question (macOS: Quit in the Dock,
+    /// log-out): the system waits, with nothing on screen.
+    Unasked,
+}
+
+/// All an [`Leave::Unasked`] end waits for jobs and uploads together.
+pub const UNASKED_WAIT: Duration = Duration::from_secs(10);
+
+/// What the quit steps work on.
+struct Quit<'a> {
+    app: &'a mut App,
+    cwd_file: Option<&'a Path>,
+    /// How the run ended, until the `result` step reports it.
+    result: anyhow::Result<()>,
+    leave: Leave,
+    /// When an [`Leave::Unasked`] end stops waiting.
+    by: Option<Instant>,
+    ok: bool,
+}
+
+type Step = (&'static str, fn(&mut Quit));
+
+/// The quit steps in order. An unasked end writes the cwd file before it
+/// waits for anything that can take long: the system may not let it finish.
+fn steps(leave: Leave) -> Vec<Step> {
+    let mut steps: Vec<Step> = vec![
+        ("abort", abort),
+        ("visits", visits),
+        ("favorites", favorites),
+        ("aliases", aliases),
+        ("place", place),
+        ("jobs", jobs),
+        ("notices", notices),
+        ("uploads", uploads),
+        ("result", report),
+    ];
+    let cwd: Step = ("cwd", cwd);
+    match leave {
+        Leave::Asked => steps.push(cwd),
+        Leave::Unasked => steps.insert(5, cwd),
     }
-    app.finish_visits();
-    if !app.flush_visits(Duration::from_secs(2)) {
+    steps
+}
+
+/// Run every step: one that panics fails the exit code, not the others.
+fn run_steps(q: &mut Quit, steps: &[Step]) {
+    for (_, step) in steps {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(q))).is_err() {
+            q.ok = false;
+        }
+    }
+}
+
+/// `normal`, or what is left until `by` when that is less.
+fn wait_left(by: Option<Instant>, normal: Duration) -> Duration {
+    by.map_or(normal, |by| {
+        normal.min(by.saturating_duration_since(Instant::now()))
+    })
+}
+
+fn abort(q: &mut Quit) {
+    if q.result.is_err() {
+        // an error ends the run too: stop the jobs before waiting for them
+        q.app.abort_jobs();
+    }
+}
+
+fn visits(q: &mut Quit) {
+    q.app.finish_visits();
+    if !q.app.flush_visits(Duration::from_secs(2)) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -119,7 +185,10 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
-    if !app.flush_favorites(Duration::from_secs(2)) {
+}
+
+fn favorites(q: &mut Quit) {
+    if !q.app.flush_favorites(Duration::from_secs(2)) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -128,7 +197,10 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
-    if !app.flush_aliases(crate::aliases::SAVE_WAIT) {
+}
+
+fn aliases(q: &mut Quit) {
+    if !q.app.flush_aliases(crate::aliases::SAVE_WAIT) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -137,10 +209,13 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
-    // The place both panels were at (`restore`): only after a normal end, and
-    // a failure never stops the exit.
-    if result.is_ok()
-        && let Some((dir, saved)) = app.place_to_save()
+}
+
+/// The place both panels were at (`restore`): only after a normal end, and
+/// a failure never stops the exit.
+fn place(q: &mut Quit) {
+    if q.result.is_ok()
+        && let Some((dir, saved)) = q.app.place_to_save()
         && let Err(e) = crate::restore::save_within(crate::restore::SAVE_WAIT, move || {
             crate::restore::save(&dir, &saved)
         })
@@ -150,33 +225,76 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             crate::tr!("마지막 위치를 저장하지 못함", "last place not saved")
         );
     }
-    // One wait for everything the quit stopped: a cancelled copy removes its
-    // temporary files before it ends, a running delete is waited for within
-    // the same limit, and what could not finish is reported once. This
-    // comes before the uploads so the job is not still working during them.
-    let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
-    // Rename failures that never got their turn on screen.
-    for line in app.leftover_notices() {
+}
+
+/// One wait for everything the quit stopped: a cancelled copy removes its
+/// temporary files before it ends, a running delete is waited for within
+/// the same limit, and what could not finish is reported once. This
+/// comes before the uploads so the job is not still working during them.
+fn jobs(q: &mut Quit) {
+    if q.leave == Leave::Unasked {
+        q.by = Some(Instant::now() + UNASKED_WAIT);
+    }
+    let limit = wait_left(q.by, Duration::from_secs(5));
+    q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
+}
+
+/// Rename failures that never got their turn on screen.
+fn notices(q: &mut Quit) {
+    for line in q.app.leftover_notices() {
         say!(
             "hdir: {}: {line}",
             crate::tr!("이름 변경 실패", "rename failed")
         );
     }
-    // An edited remote file may still be uploading.
-    // The UI is gone here, so the report is visible.
-    let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
-    let mut ok = uploaded && job_clean;
-    if let Err(e) = result {
+}
+
+/// An edited remote file may still be uploading; what does not arrive in
+/// time keeps its copy. The UI is gone here, so the report is visible.
+fn uploads(q: &mut Quit) {
+    let limit = wait_left(q.by, Duration::from_secs(120));
+    q.ok &= q.app.quit_uploads(limit, &mut std::io::stderr());
+}
+
+fn report(q: &mut Quit) {
+    if let Err(e) = std::mem::replace(&mut q.result, Ok(())) {
         say!("hdir: {e}");
-        ok = false;
+        q.ok = false;
     }
-    if let Some(path) = cwd_file
-        && let Err(e) = cli::write_cwd_file(path, app.exit_cwd())
+}
+
+fn cwd(q: &mut Quit) {
+    if let Some(path) = q.cwd_file
+        && let Err(e) = cli::write_cwd_file(path, q.app.exit_cwd())
     {
         say!("hdir: --cwd-file {}: {e}", path.display());
-        ok = false;
+        q.ok = false;
     }
-    u8::from(!ok)
+}
+
+/// After the loop: wait for the folder history and favorites to be saved, stopped jobs to clean up and
+/// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
+pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
+    finish_as(Leave::Asked, app, cwd_file, result)
+}
+
+/// [`finish`], within the limits of `leave`.
+pub fn finish_as(
+    leave: Leave,
+    app: &mut App,
+    cwd_file: Option<&Path>,
+    result: anyhow::Result<()>,
+) -> u8 {
+    let mut q = Quit {
+        app,
+        cwd_file,
+        result,
+        leave,
+        by: None,
+        ok: true,
+    };
+    run_steps(&mut q, &steps(leave));
+    u8::from(!q.ok)
 }
 
 #[cfg(test)]
@@ -280,6 +398,84 @@ mod tests {
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
         let bad = t.path().join("no/such dir/cwd.txt");
         assert_eq!(finish(&mut app, Some(&bad), Ok(())), 1);
+    }
+
+    // ---- HDIR-280: the quit steps ----
+
+    fn names(leave: Leave) -> Vec<&'static str> {
+        steps(leave).iter().map(|s| s.0).collect()
+    }
+
+    #[test]
+    fn an_asked_end_keeps_its_order() {
+        assert_eq!(
+            names(Leave::Asked),
+            [
+                "abort",
+                "visits",
+                "favorites",
+                "aliases",
+                "place",
+                "jobs",
+                "notices",
+                "uploads",
+                "result",
+                "cwd"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unasked_end_writes_everything_quick_before_it_waits() {
+        assert_eq!(
+            names(Leave::Unasked),
+            [
+                "abort",
+                "visits",
+                "favorites",
+                "aliases",
+                "place",
+                "cwd",
+                "jobs",
+                "notices",
+                "uploads",
+                "result"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_that_panics_does_not_stop_the_others() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("cwd.txt");
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        let cwd = *steps(Leave::Asked)
+            .iter()
+            .find(|s| s.0 == "cwd")
+            .expect("the cwd step");
+        let mut q = Quit {
+            app: &mut app,
+            cwd_file: Some(&out),
+            result: Ok(()),
+            leave: Leave::Asked,
+            by: None,
+            ok: true,
+        };
+        run_steps(&mut q, &[("boom", |_| panic!("boom")), cwd]);
+        assert!(!q.ok, "exit code 1");
+        assert!(out.exists(), "the step after it ran");
+    }
+
+    #[test]
+    fn the_waits_of_an_unasked_end_share_one_short_limit() {
+        let long = Duration::from_secs(120);
+        assert_eq!(wait_left(None, long), long);
+        let by = Instant::now() + UNASKED_WAIT;
+        assert!(wait_left(Some(by), long) <= UNASKED_WAIT);
+        assert!(wait_left(Some(by), long) > Duration::from_secs(9));
+        let five = Duration::from_secs(5);
+        assert_eq!(wait_left(Some(by), five), five);
+        assert_eq!(wait_left(Some(Instant::now()), long), Duration::ZERO);
     }
 
     // ---- HDIR-215: the last place ----
