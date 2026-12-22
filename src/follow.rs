@@ -14,8 +14,11 @@ pub const MAX_LINES: usize = 10_000;
 /// Text kept, over all lines.
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// One line is cut here (the cut is marked with `…`); the rest up to the
-/// newline is dropped.
+/// newline is dropped. A line that looks like a JSON object gets
+/// [`crate::ndjson::MAX_JSON_LINE_BYTES`] instead, so a long record still parses.
 pub const MAX_LINE_BYTES: usize = 4096;
+/// Lines looked at to tell whether a log is mostly plain text.
+const PLAIN_SAMPLE: usize = 200;
 const TAB: usize = 8;
 /// What a pattern may cost to compile (bytes).
 const REGEX_LIMIT: usize = 1 << 20;
@@ -115,6 +118,8 @@ pub struct Follow {
 
     pub hscroll: usize,
     pub notice: Option<String>,
+    /// The "field filters are for JSON lines" notice was given already.
+    plain_notice_done: bool,
     pub input: Option<Input>,
     /// Lines looked at by the filter (tests: new lines only).
     pub scans: usize,
@@ -191,6 +196,7 @@ impl Follow {
             mark: 0,
             hscroll: 0,
             notice: None,
+            plain_notice_done: false,
             input: None,
             scans: 0,
         }
@@ -481,7 +487,11 @@ impl Follow {
         let Some(line) = self.lines.back_mut() else {
             return;
         };
-        if line.text.len() + piece.len() + '…'.len_utf8() > MAX_LINE_BYTES {
+        let used = line.text.len() + piece.len() + '…'.len_utf8();
+        if used > MAX_LINE_BYTES
+            && (used > crate::ndjson::MAX_JSON_LINE_BYTES
+                || !crate::ndjson::looks_like_json_object(&line.text))
+        {
             line.text.push('…');
             self.cut = true;
             return;
@@ -642,8 +652,10 @@ impl Follow {
 
     // -------------------------------------------------------------- filter
 
-    /// A new filter (empty: none). A pattern that does not compile is
-    /// refused and the old filter stays. This only compiles and starts:
+    /// A new filter (empty: none). A pattern for a plain filter that does not
+    /// compile is refused and the old filter stays. A field filter (`key=value`)
+    /// is always taken; when its pattern is no valid regex, plain lines can
+    /// never match it and `notice` says so. This only compiles and starts:
     /// [`Follow::refilter`] looks through the lines a little at a time.
     pub fn set_filter(&mut self, pat: &str) -> Result<(), String> {
         if pat.is_empty() {
@@ -655,16 +667,50 @@ impl Follow {
             return Ok(());
         }
         let compiled = match crate::ndjson::parse_filter(pat) {
-            Some(filter) => LineFilter::Json {
-                filter,
-                fallback: crate::ndjson::compile_plain_fallback(pat),
-            },
+            Some(filter) => {
+                let fallback = crate::ndjson::compile_plain_fallback(pat);
+                self.notice = if fallback.is_none() {
+                    Some(crate::tr!(
+                        "'{pat}'는 올바른 정규식이 아님: 일반 줄은 걸러지지 않음",
+                        "'{pat}' is not a valid regex: plain lines never match"
+                    ))
+                } else {
+                    self.plain_field_notice()
+                };
+                LineFilter::Json { filter, fallback }
+            }
             None => LineFilter::Regex(build(pat)?),
         };
         self.filter = Some((pat.to_string(), compiled));
         self.shown.clear();
         self.scan_low = Some(self.next_seq());
         Ok(())
+    }
+
+    /// Once per pane: when a field filter meets a log that is mostly plain
+    /// text, say how plain lines are treated.
+    fn plain_field_notice(&mut self) -> Option<String> {
+        if self.plain_notice_done {
+            return None;
+        }
+        let sample = self
+            .lines
+            .iter()
+            .rev()
+            .filter(|l| l.kind == LineKind::Text)
+            .take(PLAIN_SAMPLE)
+            .map(|l| l.text.as_str());
+        if !crate::ndjson::mostly_plain(sample) {
+            return None;
+        }
+        self.plain_notice_done = true;
+        Some(
+            crate::i18n::t(
+                "필드 필터는 JSON 줄에만 적용됨: 일반 줄은 글자 그대로 찾음 (예: level!=debug도 글자로)",
+                "Field filters apply to JSON lines: plain lines are matched as text (even level!=debug)",
+            )
+            .to_string(),
+        )
     }
 
     /// Look at up to `max` more lines for the filter, newest first, so the
@@ -718,7 +764,11 @@ impl Follow {
                 LineFilter::Json {
                     fallback: Some(re), ..
                 },
-            )) if crate::ndjson::parse_line(text).is_none() => ranges(re, text),
+            )) if !crate::ndjson::is_cut_json(text)
+                && crate::ndjson::parse_line(text).is_none() =>
+            {
+                ranges(re, text)
+            }
             _ => Vec::new(),
         }
     }
@@ -820,15 +870,15 @@ impl Follow {
                     text: String::new(),
                 });
                 match kind {
-                    InputKind::Filter => match self.set_filter(&text) {
-                        Ok(()) => self.notice = None,
-                        Err(e) => {
+                    InputKind::Filter => {
+                        self.notice = None;
+                        if let Err(e) = self.set_filter(&text) {
                             self.notice = Some(crate::tr!(
                                 "잘못된 패턴 (이전 필터 유지): {e}",
                                 "Bad pattern (old filter kept): {e}"
                             ));
                         }
-                    },
+                    }
                     InputKind::Search if !text.is_empty() => {
                         self.search(&text);
                     }
@@ -1515,5 +1565,90 @@ mod tests {
             ]
         );
         assert!(!f.filter_ranges("ts=2 STATUS=500 path=/boom").is_empty());
+    }
+
+    #[test]
+    fn follow_a_json_record_is_kept_whole_up_to_the_json_limit() {
+        let mut f = Follow::new();
+        let body = "x".repeat(10_000);
+        feed_str(&mut f, &format!("  {{\"req_id\":\"{body}\"}}\n"));
+        let t = f.shown(0).unwrap().text.clone();
+        assert!(t.len() > MAX_LINE_BYTES && !t.ends_with('…'), "{}", t.len());
+        assert!(crate::ndjson::parse_line(&t).is_some());
+        // too long even for JSON: cut, visibly, and memory stays bounded
+        let mut g = Follow::new();
+        feed_str(&mut g, "{\"a\":\"");
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..8 {
+            g.feed(&chunk);
+        }
+        let t = g.shown(0).unwrap().text.clone();
+        assert!(t.ends_with('…'));
+        assert!(t.len() <= crate::ndjson::MAX_JSON_LINE_BYTES, "{}", t.len());
+        assert!(g.text_bytes() <= crate::ndjson::MAX_JSON_LINE_BYTES);
+        // plain text keeps the old cut
+        let mut p = Follow::new();
+        feed_str(&mut p, &format!("{}\n", "y".repeat(10_000)));
+        assert!(p.shown(0).unwrap().text.len() <= MAX_LINE_BYTES);
+        assert!(p.shown(0).unwrap().text.ends_with('…'));
+    }
+
+    #[test]
+    fn follow_a_cut_json_record_does_not_match_a_field_filter_and_has_no_highlight() {
+        let mut f = Follow::new();
+        let long = format!("{{\"a\":\"{}\"}}\n", "z".repeat(70_000));
+        feed_str(&mut f, &long);
+        feed_str(&mut f, "{\"req_id\":null}\nplain req_id\n");
+        f.set_filter(".req_id").unwrap();
+        while f.filtering() {
+            f.refilter(100);
+        }
+        assert_eq!(f.texts(), vec!["plain req_id"]);
+        assert!(f.filter_ranges("{\"msg\":\"req_id…").is_empty());
+    }
+
+    #[test]
+    fn follow_a_field_filter_that_is_no_valid_regex_says_so() {
+        let mut f = Follow::new();
+        feed_str(&mut f, "{\"a\":1}\n");
+        assert!(f.set_filter("msg~[").is_ok());
+        let n = f.notice.clone().expect("notice");
+        assert!(n.contains('['), "{n}");
+        f.notice = None;
+        f.set_filter("msg~ok").unwrap();
+        assert!(f.notice.is_none());
+    }
+
+    #[test]
+    fn follow_a_field_filter_on_mostly_plain_lines_tells_once() {
+        let mut f = Follow::new();
+        feed_str(&mut f, "a=1\nb=2\n{\"a\":1}\n");
+        f.set_filter("level!=debug").unwrap();
+        assert!(f.notice.is_some());
+        f.notice = None;
+        f.set_filter("level=error").unwrap();
+        assert!(f.notice.is_none(), "only once");
+        // mostly JSON: nothing to say
+        let mut g = Follow::new();
+        feed_str(&mut g, "{\"a\":1}\n{\"a\":2}\nx\n");
+        g.set_filter("a=1").unwrap();
+        assert!(g.notice.is_none());
+        // a plain regex filter never tells
+        let mut h = Follow::new();
+        feed_str(&mut h, "a\nb\n");
+        h.set_filter("a|b").unwrap();
+        assert!(h.notice.is_none());
+    }
+
+    #[test]
+    fn follow_a_short_plain_line_starting_with_a_brace_is_matched_as_text() {
+        let mut f = Follow::new();
+        feed_str(&mut f, "{req} failed\n{\"a\":1}\n");
+        f.set_filter(".req").unwrap();
+        while f.filtering() {
+            f.refilter(100);
+        }
+        assert_eq!(f.texts(), vec!["{req} failed"]);
+        assert!(!f.filter_ranges("{req} failed").is_empty());
     }
 }

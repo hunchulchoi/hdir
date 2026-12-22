@@ -11414,6 +11414,8 @@ impl App {
     fn open_viewer_help(&mut self) {
         let mut lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
         self.add_leader_help(&mut lines, Context::Viewer);
+        lines.push(String::new());
+        lines.extend(screen::log_filter_help_lines());
         self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
     }
 

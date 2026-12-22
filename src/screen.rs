@@ -679,6 +679,61 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(update_help_lines());
     out.push(String::new());
     out.extend(pane_help_lines());
+    out.push(String::new());
+    out.extend(log_filter_help_lines());
+    out
+}
+
+/// The log filter (`f` in the follow pane and the F3 viewer), for the help
+/// pages: what the field syntax is and how plain lines are treated.
+pub fn log_filter_help_lines() -> Vec<String> {
+    let mut out = vec![format!("[{}]", t("로그 필터 (f)", "Log filter (f)"))];
+    let rows: [(&str, &str); 7] = [
+        (
+            "level=error req_id",
+            t(
+                "JSON 줄의 필드 조건 (공백은 모두 만족)",
+                "JSON fields (a space means all of them)",
+            ),
+        ),
+        (
+            "key=v  key!=v  key~part",
+            t("같음 / 다름 / 포함", "equal / not equal / contains"),
+        ),
+        (
+            ".key  !key",
+            t("필드가 있음 / 없음", "field is set / unset"),
+        ),
+        (
+            "tags=db",
+            t(
+                "배열은 원소 하나만 같아도 맞음",
+                "an array matches if any element equals",
+            ),
+        ),
+        (
+            "level!=debug  !health",
+            t(
+                "일반(JSON 아닌) 줄은 글자로만 찾음",
+                "plain (non-JSON) lines are matched as text",
+            ),
+        ),
+        (
+            "",
+            t(
+                "(식 전체를 글자로 봄. JSON 줄과 다름)",
+                "(the whole pattern; unlike JSON lines)",
+            ),
+        ),
+        (
+            "{ ...",
+            t(
+                "필드 조건에 맞지 않음 (64KiB 초과도)",
+                "never matches a field (nor over 64 KiB)",
+            ),
+        ),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
@@ -1242,6 +1297,28 @@ mod tests {
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
+    }
+
+    #[test]
+    fn the_help_explains_how_plain_lines_meet_a_field_filter_in_both_languages() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let h = crate::i18n::with_lang(lang, || {
+                (
+                    log_filter_help_lines(),
+                    help_lines(&Keymap::preset("mdir").unwrap()),
+                )
+            });
+            let (own, all) = h;
+            let text = own.join("\n");
+            assert!(text.contains("level!=debug"), "{lang:?}");
+            assert!(
+                text.contains("글자") || text.contains("as text"),
+                "{lang:?}: {text}"
+            );
+            assert!(own.iter().all(|l| l.width() <= 78), "{lang:?}: {text}");
+            assert!(all.join("\n").contains(&text), "{lang:?}");
+        }
     }
 
     #[test]
