@@ -69,11 +69,16 @@ fn surely<T>(
         return got;
     };
     loop {
-        if let Ok(before) = content(dir, &file(dir)) {
-            let got = load();
-            if content(dir, &file(dir)).is_ok_and(|after| after == before) {
-                return got;
+        match content(dir, &file(dir)) {
+            Ok(before) => {
+                let got = load();
+                if content(dir, &file(dir)).is_ok_and(|after| after == before) {
+                    return got;
+                }
             }
+            // it will not be another
+            Err(e) if blocks(&e) => return load(),
+            Err(_) => {}
         }
         std::thread::sleep(RETRY);
     }
@@ -87,7 +92,12 @@ fn content(dir: &Path, file: &Path) -> io::Result<Option<Vec<u8>>> {
             f.take(MAX_BYTES).read_to_end(&mut bytes)?;
             Ok(Some(bytes))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound && way(dir) == Way::Open => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match way(dir) {
+            Way::Open => Ok(None),
+            Way::Lost => Err(e),
+            // (Windows does not say it)
+            Way::Blocked => Err(io::ErrorKind::NotADirectory.into()),
+        },
         Err(e) => Err(e),
     }
 }
@@ -118,6 +128,8 @@ struct Mounts {
     real: Ask<PathBuf>,
     /// This user can make a folder in it.
     writable: Ask<bool>,
+    /// The name of this user.
+    user: String,
 }
 
 #[cfg(unix)]
@@ -133,8 +145,8 @@ impl Mounts {
             ["Volumes", _] => "/Volumes",
             ["mnt", _] => "/mnt",
             ["media", _] => "/media",
-            // of a user, whose folder is root's; or in a folder like any other
-            ["media", _, _] if !(self.writable)(parent) => "/media",
+            // `/media/<user>`, mostly root's; or a folder like any other
+            ["media", user, _] if user == self.user || !(self.writable)(parent) => "/media",
             ["run", "media"] | ["run", "media", _] | ["run", "media", _, _] => "/run/media",
             _ => return false,
         };
@@ -168,6 +180,7 @@ fn on_missing_drive(missing: &Path) -> bool {
         dev: Box::new(|p| p.metadata().ok().map(|m| m.dev())),
         real: Box::new(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())),
         writable: Box::new(writable),
+        user: std::env::var("USER").unwrap_or_default(),
     };
     system.unplugged(missing)
 }
@@ -188,6 +201,11 @@ enum Way {
     Lost,
     /// Something that is no folder is surely in the way.
     Blocked,
+}
+
+/// Whether the drive of `dir` is not there. Blocking.
+pub(crate) fn is_lost(dir: &Path) -> bool {
+    way(dir) == Way::Lost
 }
 
 fn way(dir: &Path) -> Way {
@@ -407,10 +425,9 @@ mod tests {
     #[test]
     fn a_slow_folder_that_fails_is_not_read() {
         let t = tempfile::tempdir().unwrap();
-        // no folder can be here: every way to it fails
-        let dir = t.path().join("cfg");
-        fs::write(&dir, "").unwrap();
-        let rx = slow(&dir);
+        // a folder for the file: an error that may pass, for all hdir knows
+        fs::create_dir(config::config_file(t.path())).unwrap();
+        let rx = slow(t.path());
         nothing(&rx);
     }
 
@@ -418,14 +435,14 @@ mod tests {
     #[test]
     fn a_slow_folder_is_read_when_it_is_back() {
         let t = tempfile::tempdir().unwrap();
-        let dir = t.path().join("cfg");
-        fs::write(&dir, "").unwrap();
+        let dir = t.path().to_path_buf();
+        // (reading a folder fails)
+        fs::create_dir(config::config_file(&dir)).unwrap();
         let looks = std::cell::Cell::new(0);
         let file = |d: &Path| {
             looks.set(looks.get() + 1);
             if looks.get() == 3 {
-                fs::remove_file(d).unwrap();
-                fs::create_dir(d).unwrap();
+                fs::remove_dir(config::config_file(d)).unwrap();
                 fs::write(config::config_file(d), "confirm_quit = false\n").unwrap();
             }
             config::config_file(d)
@@ -480,21 +497,35 @@ mod tests {
         assert_eq!(way(Path::new("no/such")), Way::Open);
     }
 
+    /// Nor does a slow start wait for ever for what will not change.
     #[cfg(unix)]
     #[test]
-    fn files_without_permission_stay_unread() {
+    fn a_file_without_permission_is_broken_also_on_a_slow_start() {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let file = places::favorites_file(t.path());
         fs::write(&file, "").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        let mut files = Files::default();
-        let rx = slow(t.path());
-        for _ in ["settings", "place"] {
-            files.put(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
         }
-        nothing(&rx);
-        assert!(files.settings.is_some() && files.place.is_some());
+        let mut files = Files::default();
+        files.collect(&slow(t.path()), Instant::now() + Duration::from_secs(30));
+        let favorites = files.favorites.unwrap();
+        assert!(favorites.broken && !favorites.absent && files.visits.is_some());
+    }
+
+    #[test]
+    fn a_slow_start_with_a_file_for_a_folder_goes_on() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("file");
+        fs::write(&file, "").unwrap();
+        for dir in [file.clone(), file.join("hdir")] {
+            let mut files = Files::default();
+            files.collect(&slow(&dir), Instant::now() + Duration::from_secs(30));
+            assert!(files.visits.is_some(), "{dir:?}");
+        }
     }
 
     /// A path that will never be a folder: said at once, not waited for.
@@ -536,13 +567,19 @@ mod tests {
                 "/media" if ostree => "/run/media".into(),
                 _ => p.to_path_buf(),
             }),
-            writable: Box::new(|p| p == Path::new("/media/data")),
+            writable: Box::new(|p| {
+                ["/media/data", "/media/open"]
+                    .iter()
+                    .any(|w| p == Path::new(w))
+            }),
+            user: "open".into(),
         };
         for p in [
             "/Volumes/X",
             "/mnt/X",
             "/media/X",
             "/media/me/X",
+            "/media/open/X", // the user's, where the user may write
             "/run/media",
             "/run/media/me",
             "/run/media/me/큰 디스크",

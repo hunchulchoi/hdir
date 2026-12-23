@@ -675,10 +675,14 @@ pub fn backup_broken(dir: &Path) -> Result<PathBuf, String> {
 
 /// [`backup_broken`] for any file of the config folder (`visits.toml`...).
 pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    let src = dir.join(file);
-    let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
-    let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+    use std::io::{Read, Write};
+    // one handle: the copy gets the access of the very file it is of
+    let dir = crate::config::real_dir(dir)?;
+    let src = crate::config::real_config_path(&dir.join(file))?;
+    let mut src = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = src.metadata().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    src.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     for n in 0..1000 {
         let name = if n == 0 {
             format!("{file}.bak")
@@ -688,11 +692,19 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
         let to = dir.join(name);
         match crate::platform::create_private_file(&to) {
             Ok(mut f) => {
-                f.write_all(&bytes)
+                let written = f
+                    .write_all(&bytes)
                     .and_then(|()| crate::platform::same_access(&f, &meta))
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                return Ok(to);
+                    .and_then(|()| f.sync_all());
+                drop(f);
+                return match written {
+                    Ok(()) => Ok(to),
+                    Err(e) => {
+                        // half a copy is none
+                        let _ = std::fs::remove_file(&to);
+                        Err(e.to_string())
+                    }
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
@@ -725,7 +737,7 @@ pub fn keep_unknown(dir: &Path, known: &mut Option<Vec<u8>>) -> Result<Option<Pa
 /// worth a retry. Blocking: run off the UI thread.
 pub fn save_favorites(dir: &Path, list: &Hotlist) -> Result<usize, String> {
     let (text, skipped) = favorites_toml(list);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::config::make_dir(dir)?;
     crate::config::write_through(&favorites_file(dir), &text)?;
     Ok(skipped)
 }
@@ -1360,7 +1372,7 @@ mod tests {
 /// A dotfiles folder: the links stay, and what they lead to is replaced.
 #[cfg(all(test, unix))]
 #[test]
-fn linked_files_are_written_through_and_copies_are_as_private() {
+fn saves_keep_links_and_copies_keep_permissions() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let t = tempfile::tempdir().unwrap();
     let (dir, dots) = (t.path().join("cfg"), t.path().join("dot 파일's"));

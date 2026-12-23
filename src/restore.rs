@@ -547,10 +547,7 @@ fn save_noted(
             if *saved {
                 return Ok(());
             }
-            if let Some(dir) = report.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&report, text).map_err(|e| e.to_string())
+            write_note(&report, &text)
         });
     }
     result
@@ -569,10 +566,27 @@ pub fn take_report(report: &Path) -> Option<String> {
     )
 }
 
+/// A new file each time: a link with that name is replaced, not followed.
+fn write_note(note: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let (Some(dir), Some(name)) = (note.parent(), note.file_name()) else {
+        return Err("no name".into());
+    };
+    crate::config::make_dir(dir)?;
+    let note = crate::config::real_dir(dir)?.join(name);
+    let err = |e: std::io::Error| e.to_string();
+    match std::fs::remove_file(&note) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
+        _ => {}
+    }
+    let mut file = crate::platform::create_private_file(&note).map_err(err)?;
+    file.write_all(text.as_bytes()).map_err(err)
+}
+
 /// Write the file atomically (a temporary file, then a rename: two windows
 /// closing together leave the last one's text, never half of one). Blocking.
 pub fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::config::make_dir(dir)?;
     crate::config::write_through(&file(dir), &encode(saved))
 }
 
@@ -1213,6 +1227,22 @@ mod tests {
             std::fs::set_permissions(file(t.path()), none).unwrap();
             assert_eq!(found(), (false, true, false));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_does_not_go_where_a_link_leads() {
+        let t = tempfile::tempdir().unwrap();
+        let (note, other) = (t.path().join("cache/note"), t.path().join("other"));
+        write_note(&note, "one").unwrap();
+        std::fs::write(&other, "theirs").unwrap();
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&other, &note).unwrap();
+        for text in ["two", "three"] {
+            write_note(&note, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
     }
 
     #[test]

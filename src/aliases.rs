@@ -602,7 +602,7 @@ fn file_label(path: &Path) -> String {
 /// (`aliases.sh`, `aliases.fish`, `aliases.ps1`) atomically. A symlinked
 /// file is written through, the link stays.
 pub fn save_and_export(dir: &Path, store: &AliasStore) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::config::make_dir(dir)?;
     crate::config::write_through(&aliases_file(dir), &aliases_toml(store))?;
     write_shell_files(dir, store, false).map(|_| ())
 }

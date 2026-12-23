@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_config_folder_is_waited_for_once() {
+    fn the_waits_for_the_config_folder_have_a_common_limit() {
         let began = Instant::now();
         let mut now = began;
         for normal in [2, 2, 3, 2] {
