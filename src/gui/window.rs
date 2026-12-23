@@ -3,6 +3,7 @@
 //! terminal shows. Thin on purpose; the logic that can be tested without a
 //! window lives in the sibling modules.
 
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +53,8 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let os = font::Os::current();
     let home = env("HOME").map(PathBuf::from);
     let roots = font::font_dirs(os, &env, home.as_deref());
-    let dirs = fontwalk::search_folders(os, &roots);
+    let mut warn = |note| eprintln!("hdir-gui: {note}");
+    let dirs = fontwalk::search_folders(os, &roots, &mut warn);
     let custom = env(FONT_ENV).map(PathBuf::from);
     fontset::load_choice(
         os,
@@ -60,9 +62,15 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
         custom.as_deref(),
         &fontwalk::finder(os),
         &fontset::read_file,
-        &mut |note| eprintln!("hdir-gui: {note}"),
+        &mut warn,
     )
     .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))
+}
+
+/// A line for stderr from the middle of a paint: unlike `eprintln!`, no panic
+/// when nobody can read it.
+fn note(line: String) {
+    let _ = writeln!(std::io::stderr(), "hdir-gui: {line}");
 }
 
 /// Open the window and run the app until it quits or the window closes. The
@@ -221,14 +229,8 @@ impl Gui<'_> {
             fonts.bold,
             grid::font_px(window.scale_factor()),
         )?;
-        if let Some(path) = fonts.lazy {
-            set = set.with_fallback(Box::new(move || match std::fs::read(&path) {
-                Ok(data) => Some(data),
-                Err(e) => {
-                    eprintln!("hdir-gui: {}: {e}", path.display());
-                    None
-                }
-            }));
+        if !fonts.lazy.is_empty() {
+            set = set.with_fallback(fonts.lazy, Box::new(fontset::read_file), Box::new(note));
         }
         self.cell = set.cell_size();
         if self.cell.w == 0 {

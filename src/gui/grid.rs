@@ -57,6 +57,9 @@ pub fn can_draw(px_w: u32, px_h: u32, cell: CellSize) -> bool {
 }
 
 const BASE_FONT_PX: f64 = 20.0;
+/// The smallest and the largest font height, whatever the display scale.
+pub const MIN_FONT_PX: u32 = 10;
+const MAX_FONT_PX: u32 = 96;
 
 /// Font height in pixels for a display scale factor (1.0 = 96 dpi).
 pub fn font_px(scale_factor: f64) -> u32 {
@@ -65,7 +68,7 @@ pub fn font_px(scale_factor: f64) -> u32 {
     } else {
         1.0
     };
-    ((BASE_FONT_PX * scale).round() as u32).clamp(10, 96)
+    ((BASE_FONT_PX * scale).round() as u32).clamp(MIN_FONT_PX, MAX_FONT_PX)
 }
 
 #[cfg(test)]

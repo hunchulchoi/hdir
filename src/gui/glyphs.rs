@@ -4,7 +4,9 @@
 //! There is no shaping. Every character is drawn on its own, in a box
 //! `unicode_width * cell_w` wide, whatever advance the font claims.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
@@ -51,6 +53,10 @@ const NEXT_CELL: u64 = 8;
 /// degrees).
 const SLANT: f32 = 0.2;
 
+/// The key in [`Glyphs::broken`] of the question whether a font has a
+/// character (no mask key has this bit).
+const ASKED: u64 = 1 << 63;
+
 /// Turns characters into masks and keeps them. The cache is bounded in bytes:
 /// when a new mask would go over the limit the whole cache is dropped
 /// (browsing Hangul fills it with thousands of glyphs, most of which are never
@@ -62,6 +68,11 @@ pub struct Glyphs {
     map: HashMap<u64, Mask>,
     bytes: usize,
     limit: usize,
+    /// Masks and questions that made the source panic: not tried again.
+    broken: HashSet<u64>,
+    /// The panic has been reported.
+    noted: bool,
+    note: Box<dyn FnMut(String)>,
 }
 
 impl Glyphs {
@@ -73,7 +84,18 @@ impl Glyphs {
             map: HashMap::new(),
             bytes: 0,
             limit,
+            broken: HashSet::new(),
+            noted: false,
+            // not `eprintln!`, which panics when nobody can read
+            note: Box::new(|line| {
+                let _ = writeln!(std::io::stderr(), "hdir-gui: {line}");
+            }),
         }
+    }
+
+    /// Where the note about a glyph that could not be drawn goes.
+    pub fn on_fault(&mut self, note: Box<dyn FnMut(String)>) {
+        self.note = note;
     }
 
     /// The font is now `px` pixels high: masks of the old size are dropped.
@@ -83,6 +105,8 @@ impl Glyphs {
         (self.cell_w, self.cell_h) = (cell.w, cell.h);
         self.map.clear();
         self.bytes = 0;
+        // another size may well work
+        self.broken.clear();
         Some(cell)
     }
 
@@ -107,7 +131,9 @@ impl Glyphs {
                 let mut composed: Vec<char> = symbol.nfc().collect();
                 // unless no font has the composed character: then lay the parts
                 if composed.iter().any(|&c| {
-                    !symbol.contains(c) && boxdraw::mask(c, 1, 1).is_none() && !self.src.has(c)
+                    !symbol.contains(c)
+                        && boxdraw::mask(c, 1, 1).is_none()
+                        && !self.has(c).unwrap_or(false)
                 }) {
                     composed = symbol.chars().collect();
                 }
@@ -148,8 +174,19 @@ impl Glyphs {
         let slot = if next_cell { slot } else { 0 };
         let key = u64::from(ch) | u64::from(cells) << 24 | flags << 40 | u64::from(slot) << 48;
         if !self.map.contains_key(&key) {
-            let m = self.build(ch, cells, slot, flags);
-            if mark && m.is_empty() && !self.src.has(ch) {
+            let m = self
+                .guarded(key, ch, |g| g.build(ch, cells, slot, flags))
+                .unwrap_or_else(|| {
+                    // a replacement cell; nothing where it would cover the base
+                    if mark || next_cell {
+                        Mask::empty()
+                    } else {
+                        placeholder(cells * self.cell_w, self.cell_h)
+                    }
+                });
+            // a font that panics on the question is taken to have the glyph:
+            // the mask is kept
+            if mark && m.is_empty() && !self.has(ch).unwrap_or(true) {
                 f(&m); // not kept: the fallback font may be read later
                 return;
             }
@@ -166,6 +203,33 @@ impl Glyphs {
             self.map.insert(key, m);
         }
         f(&self.map[&key]);
+    }
+
+    /// What `f` asks of the source, or `None` when it panics (a font that
+    /// parses can still fail on one of its outlines): one bad glyph must not
+    /// end the window in the middle of a paint. The first panic is noted, and
+    /// `key` is not tried again.
+    fn guarded<T>(&mut self, key: u64, ch: char, f: impl FnOnce(&Self) -> T) -> Option<T> {
+        if self.broken.contains(&key) {
+            return None;
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| f(self))).ok();
+        if result.is_none() {
+            self.broken.insert(key);
+            if !std::mem::replace(&mut self.noted, true) {
+                let code = u32::from(ch);
+                (self.note)(crate::tr!(
+                    "글꼴이 U+{code:04X} 글자를 그리지 못합니다. 빈 상자로 표시합니다",
+                    "the font fails to draw U+{code:04X}, shown as an empty box"
+                ));
+            }
+        }
+        result
+    }
+
+    /// Whether a font has `ch`; `None` when asking panics.
+    fn has(&mut self, ch: char) -> Option<bool> {
+        self.guarded(ASKED | u64::from(ch), ch, |g| g.src.has(ch))
     }
 
     /// Pixels from the top of the cell to the baseline.
@@ -816,6 +880,100 @@ mod tests {
         let ms = masks(&mut g, "█", 1, false, false);
         assert_eq!((ms[0].w, ms[0].h), (10, 20));
         assert!(g.cache_bytes() <= 10);
+    }
+
+    /// [`FakeFont`] that panics on `X`, `한` and U+0301, and counts the calls
+    /// that do.
+    struct Bomb {
+        font: FakeFont,
+        blasts: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl GlyphSource for Bomb {
+        fn baseline(&self) -> i32 {
+            self.font.baseline()
+        }
+
+        fn glyph(&self, ch: char, bold: bool, scale: f32) -> Option<Glyph> {
+            if matches!(ch, 'X' | '한' | '\u{301}') {
+                self.blasts.set(self.blasts.get() + 1);
+                panic!("bad outline");
+            }
+            self.font.glyph(ch, bold, scale)
+        }
+    }
+
+    type Counts = (
+        std::rc::Rc<std::cell::Cell<usize>>,
+        std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    );
+
+    fn bomb(limit: usize) -> (Glyphs, Counts) {
+        let blasts = std::rc::Rc::default();
+        let notes = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
+        let src = Bomb {
+            font: FakeFont::new(10, 20),
+            blasts: std::rc::Rc::clone(&blasts),
+        };
+        let mut g = Glyphs::new(Box::new(src), 10, 20, limit);
+        let sink = notes.clone();
+        g.on_fault(Box::new(move |n| sink.borrow_mut().push(n)));
+        (g, (blasts, notes))
+    }
+
+    #[test]
+    fn a_glyph_that_panics_is_shown_as_the_box_of_a_missing_one() {
+        let (mut g, (_, notes)) = bomb(1 << 20);
+        let missing = masks(&mut g, "😀", 1, false, false);
+        assert_eq!(masks(&mut g, "X", 1, false, false), missing);
+        // the others are drawn as before
+        assert_eq!(
+            masks(&mut g, "a", 1, false, false),
+            masks(&mut glyphs(10, 20), "a", 1, false, false)
+        );
+        assert_eq!(masks(&mut g, "X", 1, true, true), missing);
+        assert_eq!(notes.borrow().len(), 1, "{:?}", notes.borrow());
+        assert!(notes.borrow()[0].contains("U+0058"), "{:?}", notes.borrow());
+    }
+
+    #[test]
+    fn a_mark_that_panics_is_left_off() {
+        let (mut g, _) = bomb(1 << 20);
+        let base = masks(&mut g, "q", 1, false, false);
+        // alone, and laid over a base (no font can be asked about the composed
+        // character either)
+        assert!(masks(&mut g, "\u{301}", 1, false, false)[0].is_empty());
+        let both = masks(&mut g, "q\u{301}", 1, false, false);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], base[0]);
+        assert!(both[1].is_empty());
+    }
+
+    #[test]
+    fn a_panic_while_asking_for_a_composed_character_lays_the_parts() {
+        let (mut g, _) = bomb(1 << 20);
+        let ms = masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
+        assert_eq!(ms.len(), 3);
+    }
+
+    #[test]
+    fn a_glyph_that_panicked_is_not_tried_again() {
+        // nothing fits the cache: every paint rebuilds
+        let (mut g, (blasts, notes)) = bomb(0);
+        for _ in 0..3 {
+            masks(&mut g, "X", 1, false, false);
+            masks(&mut g, "q\u{301}", 1, false, false);
+            masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
+        }
+        // `X`, the mark, and the question about the composed syllable and
+        // about U+0301 on the mark's way
+        let once = blasts.get();
+        masks(&mut g, "X", 1, false, false);
+        masks(&mut g, "q\u{301}", 1, false, false);
+        masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
+        assert_eq!(blasts.get(), once);
+        assert_eq!(once, 4);
+        assert_eq!(notes.borrow().len(), 1);
     }
 
     #[test]
