@@ -6673,8 +6673,8 @@ impl App {
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
         let over = self.finish_jobs_by(end);
-        // a box made during the waits repeats what was printed here
-        self.fail_box.clear();
+        // what else failed during the waits
+        self.say_waiting_failures(err);
         let problems = std::mem::take(&mut self.quit_problems);
         let clean = clean && problems.is_empty();
         for p in &problems {
@@ -6689,7 +6689,7 @@ impl App {
         }
         // the file job's own timeout message is already out; a delete that
         // is still going gets its line
-        if self.task_job.is_some() && self.task.is_some() {
+        if (self.task_job.is_some() && self.task.is_some()) || self.remote_deleting() {
             let _ = writeln!(
                 err,
                 "hdir: {}: {}",
@@ -6747,11 +6747,15 @@ impl App {
                 false,
             ),
         };
-        let _ = writeln!(
-            err,
-            "hdir: {}",
-            crate::compare_view::sanitize(&text.replace('\n', " "))
-        );
+        // one line for each item, as for a waiting box
+        let mut lines = text.lines();
+        let head = lines.next().unwrap_or_default();
+        let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(head));
+        let mut rows: Vec<String> = lines.map(str::to_string).collect();
+        if !clean && let Ok(mut log) = self.perm_failed.lock() {
+            rows.append(&mut log);
+        }
+        fail_glue::say_rows(err, rows.iter().map(String::as_str));
         clean
     }
 
@@ -7046,11 +7050,12 @@ impl App {
         loop {
             // a running delete cannot be stopped: it is waited for, within
             // the same limit, and its end is taken in
-            if self.task_job.is_some() {
+            if self.task_job.is_some() || self.remote_deleting() {
                 self.tick_task();
             }
             let job_over = self.job.as_ref().is_none_or(|j| j.handle.is_finished());
-            let delete_over = self.task_job.is_none() || self.task.is_none();
+            let delete_over =
+                (self.task_job.is_none() || self.task.is_none()) && !self.remote_deleting();
             if job_over && delete_over {
                 return true;
             }
@@ -7059,6 +7064,13 @@ impl App {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A delete on a server is under way (it is not a job of the queue).
+    fn remote_deleting(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, BgKind::RemoteDelete { .. }))
     }
 
     // ---- aliases ----
@@ -13446,7 +13458,28 @@ impl App {
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
-                if !failed.is_empty() {
+                // quitting: no box is seen, `quit_jobs` prints the lines
+                if !self.running && !failed.is_empty() {
+                    let n = failed.len();
+                    if n == 1 {
+                        self.quit_problems.push(status.clone());
+                    } else {
+                        self.quit_problems.push(crate::tr!(
+                            "휴지통: {ok}개, 실패 {n}개",
+                            "Trash: {ok} items, {n} failed"
+                        ));
+                        let rows = failed.iter().filter_map(|(p, r)| {
+                            let why = r.as_ref().err()?;
+                            Some(format!("{}: {why}", p.display()))
+                        });
+                        self.quit_problems.extend(rows.take(fail_glue::EXIT_ITEMS));
+                        let more = n.saturating_sub(fail_glue::EXIT_ITEMS);
+                        if more > 0 {
+                            self.quit_problems
+                                .push(crate::tr!("외 {more}개", "and {more} more"));
+                        }
+                    }
+                } else if !failed.is_empty() {
                     let n = failed.len();
                     let details = failed
                         .iter()
@@ -13463,10 +13496,6 @@ impl App {
                         ),
                         details,
                     ));
-                }
-                if !self.running && !failed.is_empty() {
-                    // nobody will see the status line: `quit_jobs` prints it
-                    self.quit_problems.push(status.clone());
                 }
                 let state = if failed.is_empty() {
                     tasks::State::Done
@@ -13720,7 +13749,14 @@ impl App {
                     self.follow_removed(Some(&host), &paths);
                 }
                 self.reload_both();
-                if let Err(e) = &res {
+                if let Err(e) = &res
+                    && !self.running
+                {
+                    self.quit_problems.push(crate::tr!(
+                        "원격 영구 삭제 실패: {e} · 일부는 이미 지워졌을 수 있음",
+                        "Remote delete failed: {e} · part of it may already be deleted"
+                    ));
+                } else if let Err(e) = &res {
                     let n = paths.len();
                     let mut details = vec![e.clone()];
                     details.extend(paths.iter().map(|p| p.display().to_string()));
@@ -13932,7 +13968,7 @@ impl App {
                         self.quit_problems.push(msg.clone());
                     }
                 }
-                if changes {
+                if changes && (self.running || queued.is_none()) {
                     self.tell_failure(Failure::new(
                         crate::i18n::t("작업 실패", "Operation failed"),
                         msg.clone(),
@@ -18109,11 +18145,12 @@ mod tests {
             // stopped, as asked for: how far it got
             let (clean, text) = end(Some(Ok(PermEnd::Cancelled("chmod: 3".into()))));
             assert!(clean && text == "hdir: chmod: 3\n", "{text}");
-            // failed: safe for a terminal, on one line, and a non-zero exit
+            // failed: safe for a terminal, further lines indented under the
+            // first (none of them can pass for one of ours), a non-zero exit
             let (clean, text) = end(Some(Err("a\nb\u{1b}[31m".into())));
             assert!(!clean, "{text}");
             assert!(
-                text.starts_with("hdir: a b") && !text.contains('\u{1b}'),
+                text.starts_with("hdir: a\n  b") && !text.contains('\u{1b}'),
                 "{text:?}"
             );
             // still going when the time is up
@@ -44089,6 +44126,42 @@ mod tests {
             assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
             let said = String::from_utf8(out).unwrap();
             assert_eq!(said.matches("파일 작업 오류").count(), 1, "{said}");
+        }
+
+        #[test]
+        fn a_trash_job_that_fails_during_the_exit_wait_lists_every_item_once() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let meta = tasks::Meta {
+                kind: tasks::Kind::Trash,
+                destructive: true,
+                ..Default::default()
+            };
+            let id = app.queue.enqueue(meta, dummy_queued()).id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            tx.send(BgResult::Trash(crate::trash::TrackedDelete {
+                results: vec![
+                    (PathBuf::from("a b"), Err("busy one".into())),
+                    (PathBuf::from("한"), Err("busy two".into())),
+                ],
+                undo: vec![],
+                lost: 0,
+            }))
+            .unwrap();
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            for want in ["a b: busy one", "한: busy two", "실패 2개"] {
+                assert_eq!(said.matches(want).count(), 1, "{want}: {said}");
+            }
+            assert_eq!(said.matches("busy one").count(), 1, "{said}");
+            assert_eq!(said.lines().count(), 3, "{said}");
         }
 
         #[test]

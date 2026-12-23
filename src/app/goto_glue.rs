@@ -196,6 +196,10 @@ impl App {
     /// [`App::cancel_cd_on_input`] for input that nothing else is done with;
     /// true when the screen needs a redraw.
     pub(super) fn cancel_cd_on_click(&mut self) -> bool {
+        // the box is what is being looked at
+        if self.fail_box_visible() {
+            return false;
+        }
         let waited = self.move_waits();
         self.cancel_cd_on_input();
         waited

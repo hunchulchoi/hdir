@@ -9,7 +9,7 @@ use crate::fail_box::Failure;
 const LISTS: u32 = 0b11111 | 1 << 10 | 1 << 14 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 24;
 
 /// Lines of one box printed at exit.
-const EXIT_ITEMS: usize = 20;
+pub(super) const EXIT_ITEMS: usize = 20;
 
 impl App {
     /// Every failure that gets a box comes through here. The status line is
@@ -21,7 +21,7 @@ impl App {
 
     /// The box is on screen: there is one and nothing else is in front. A
     /// dialog, a form, a menu or a full screen view is not covered.
-    fn fail_box_visible(&self) -> bool {
+    pub(super) fn fail_box_visible(&self) -> bool {
         !self.fail_box.is_empty()
             && self.running
             // over a screen that only lists, where the action may have been
@@ -74,14 +74,7 @@ impl App {
         let safe = crate::compare_view::sanitize;
         for f in boxes.iter().filter(|f| !f.said_at_exit) {
             let _ = writeln!(err, "hdir: {}: {}", safe(&f.title), safe(&f.summary));
-            let rows = f.details.iter().flat_map(|d| d.lines());
-            for row in rows.clone().take(EXIT_ITEMS) {
-                let _ = writeln!(err, "  {}", safe(row));
-            }
-            let more = rows.count().saturating_sub(EXIT_ITEMS);
-            if more > 0 {
-                let _ = writeln!(err, "  {}", crate::tr!("외 {more}개", "and {more} more"));
-            }
+            say_rows(err, f.details.iter().flat_map(|d| d.lines()));
             if let Some(note) = &f.note {
                 let _ = writeln!(err, "  {}", safe(note));
             }
@@ -152,6 +145,21 @@ impl App {
     #[cfg(test)]
     pub(super) fn dismiss_failures(&mut self) {
         self.fail_box.clear();
+    }
+}
+
+/// Item lines printed at exit, bounded.
+pub(super) fn say_rows<'a>(err: &mut dyn std::io::Write, rows: impl Iterator<Item = &'a str>) {
+    let mut more = 0;
+    for (i, row) in rows.enumerate() {
+        if i < EXIT_ITEMS {
+            let _ = writeln!(err, "  {}", crate::compare_view::sanitize(row));
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        let _ = writeln!(err, "  {}", crate::tr!("외 {more}개", "and {more} more"));
     }
 }
 

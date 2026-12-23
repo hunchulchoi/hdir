@@ -1061,6 +1061,8 @@ pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
     let out = cmd.run_interactive(&master_argv(t));
     match out.code {
         Some(0) => Ok(()),
+        // ssh that caught the Ctrl+C itself
+        Some(130) => Err(cancelled_msg().to_string()),
         Some(c) => Err(crate::tr!(
             "ssh 연결 실패 (종료 코드 {c})",
             "ssh connection failed (exit code {c})"
@@ -2311,6 +2313,12 @@ mod tests {
     #[test]
     fn a_master_ended_by_a_signal_was_broken_off() {
         let f = Fake::new(|_| CmdOutput::default());
+        assert_eq!(
+            start_master(&*f, &target()),
+            Err(cancelled_msg().to_string())
+        );
+        // ssh that caught the Ctrl+C itself
+        let f = Fake::new(|_| out(130, ""));
         assert_eq!(
             start_master(&*f, &target()),
             Err(cancelled_msg().to_string())

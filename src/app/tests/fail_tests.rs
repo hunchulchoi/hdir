@@ -1,15 +1,9 @@
 //! Which failed work opens the box, from what was asked to the box. Temporary
 //! folders, a fake trash, fake ssh and fake programs.
 
-use super::ssh_panels::{
-    connect_prod, edit_env, edit_with, env as ssh_env, env_with, out, run_master_ok, scp_hook,
-    script, wait_remote, wait_uploads,
-};
 use super::*;
 use crate::fail_box::Failure;
 use crate::launcher::Launcher;
-use crate::session::CmdOutput;
-use crate::testutil::FakeCmd;
 use std::sync::Mutex;
 
 fn wait(app: &mut App) {
@@ -126,57 +120,6 @@ fn a_permanent_delete_stopped_inside_a_folder_names_the_item_in_it() {
 }
 
 #[test]
-fn a_failed_upload_opens_the_box() {
-    let (_t, mut app, f) = edit_env();
-    scp_hook(&f, "orig", out(0, ""));
-    edit_with(&mut app, Some("edited"));
-    app.uploader =
-        Arc::new(|_: &RemoteSession, _: &Path, _: &Path, _: &[u8]| Err("no space left".into()));
-    press(&mut app, KeyCode::F(4));
-    wait(&mut app);
-    app.run_edit(|f| Ok(f()));
-    wait_uploads(&mut app);
-    let b = failure(&app);
-    assert_eq!(b.title, "업로드 실패");
-    assert!(b.said_at_exit, "printed with the kept copy at exit");
-    assert!(b.details.iter().any(|d| d == "no space left"), "{b:?}");
-    let kept = b
-        .details
-        .iter()
-        .find_map(|d| d.strip_prefix("편집한 복사본: "))
-        .expect("names the copy");
-    let _ = fs::remove_dir_all(Path::new(kept).parent().unwrap());
-}
-
-#[test]
-fn a_failed_remote_delete_opens_the_box() {
-    let (_t, mut app, f) = ssh_env();
-    script(&f, |a| {
-        crate::testutil::remote_cmd(a)
-            .filter(|c| c.contains("rm -rf"))
-            .map(|_| CmdOutput {
-                code: Some(1),
-                stdout: Vec::new(),
-                stderr: b"rm: Permission denied\n".to_vec(),
-            })
-    });
-    connect_prod(&mut app);
-    perm_delete::use_fake_time(&mut app);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::F(8));
-    perm_delete::later(1000);
-    press(&mut app, KeyCode::Left);
-    perm_delete::later(1000);
-    press(&mut app, KeyCode::Enter);
-    wait(&mut app);
-    let b = failure(&app);
-    assert_eq!(b.title, "원격 영구 삭제 실패");
-    assert!(b.details[0].contains("Permission denied"), "{b:?}");
-    assert!(b.note.is_some());
-}
-
-#[test]
 fn a_failed_pack_opens_the_box() {
     let (_t, mut app) = fixture();
     cursor_to(&mut app, "f.txt");
@@ -255,41 +198,6 @@ fn a_failed_permanent_delete_in_the_trash_view_opens_the_box() {
 }
 
 #[test]
-fn a_failed_login_opens_the_box_once_no_prompt_is_due() {
-    let (_t, mut app, f) = env_with(false);
-    f.auth_ok.store(false, std::sync::atomic::Ordering::SeqCst);
-    connect_prod(&mut app);
-    assert!(app.has_pending_master());
-    app.tell_failure(Failure::new("먼저 실패", "x", vec![]));
-    assert!(!text(&mut app).contains("먼저실패"), "a prompt is due");
-    run_master_ok(&mut app);
-    wait_remote(&mut app);
-    app.dismiss_failures();
-    connect_prod(&mut app);
-    run_master_ok(&mut app);
-    let b = failure(&app);
-    assert_eq!(b.title, "서버 연결 실패");
-    assert!(b.details[0].contains("255"), "{b:?}");
-    assert!(text(&mut app).contains("서버연결실패"));
-}
-
-#[test]
-fn a_login_the_user_broke_off_opens_no_box() {
-    let (_t, mut app, _f) = env_with(false);
-    // ssh ended by a signal (Ctrl+C at the prompt): no exit code, no words
-    app.cmd = FakeCmd::new(|_| CmdOutput::default());
-    connect_prod(&mut app);
-    assert!(app.has_pending_master());
-    run_master_ok(&mut app);
-    assert!(
-        app.status.as_deref().unwrap().contains("취소"),
-        "{:?}",
-        app.status
-    );
-    none(&app);
-}
-
-#[test]
 fn an_editor_that_could_not_be_started_opens_the_box_and_one_that_failed_does_not() {
     let (_t, mut app) = fixture();
     app.editor_vars = (None, Some("ed".into()));
@@ -356,46 +264,70 @@ fn rule(mode: &str) -> crate::assoc::AssocRule {
     .unwrap()
 }
 
+/// Runs `result` as a program that has the terminal; was it boxed?
+fn terminal_boxed(result: Result<(), String>) -> bool {
+    let (_t, mut app) = fixture();
+    let path = app.panels[0].cwd.join("f.txt");
+    app.launcher = programs(result, Ok(()), None);
+    app.run_rule(&rule("wait"), path);
+    app.run_pending(|f| Ok(f()));
+    !app.fail_box.is_empty()
+}
+
+/// Starts a program in the background; was it boxed?
+fn background_boxed(spawn: Result<(), String>, exit: Option<i32>) -> bool {
+    let (_t, mut app) = fixture();
+    let path = app.panels[0].cwd.join("f.txt");
+    app.launcher = programs(Ok(()), spawn, exit);
+    app.run_rule(&rule("background"), path);
+    let start = Instant::now();
+    // the worker says it started (or why not) once it is done
+    while app.status.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no word");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+    !app.fail_box.is_empty()
+}
+
 #[test]
 fn a_program_in_the_terminal_that_could_not_be_started_opens_the_box() {
-    for (result, boxed) in [
-        (Ok(()), false),
-        (Err("종료 코드 3".to_string()), false),
-        (Err("신호로 종료됨".to_string()), false),
-        (Err("종료 코드 127".to_string()), cfg!(unix)),
-        (Err("No such file or directory".to_string()), true),
-    ] {
-        let (_t, mut app) = fixture();
-        let path = app.panels[0].cwd.join("f.txt");
-        app.launcher = programs(result.clone(), Ok(()), None);
-        app.run_rule(&rule("wait"), path);
-        app.run_pending(|f| Ok(f()));
-        assert_eq!(!app.fail_box.is_empty(), boxed, "{result:?}");
-    }
+    assert!(!terminal_boxed(Ok(())));
+    assert!(!terminal_boxed(Err("종료 코드 3".into())));
+    assert!(!terminal_boxed(Err("신호로 종료됨".into())));
+    assert!(terminal_boxed(Err("No such file or directory".into())));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_that_did_not_find_the_program_in_the_terminal_opens_the_box() {
+    assert!(terminal_boxed(Err("종료 코드 127".into())));
+}
+
+#[cfg(windows)]
+#[test]
+fn exit_127_in_the_terminal_is_the_programs_own_on_windows() {
+    assert!(!terminal_boxed(Err("종료 코드 127".into())));
 }
 
 #[test]
 fn a_background_program_that_could_not_be_started_opens_the_box() {
-    for (spawn, exit, boxed) in [
-        (Ok(()), Some(0), false),
-        (Ok(()), Some(1), false),
-        (Ok(()), Some(127), cfg!(unix)),
-        (Err("No such file".to_string()), None, true),
-    ] {
-        let (_t, mut app) = fixture();
-        let path = app.panels[0].cwd.join("f.txt");
-        app.launcher = programs(Ok(()), spawn.clone(), exit);
-        app.run_rule(&rule("background"), path);
-        let start = Instant::now();
-        // the worker says it started (or why not) once it is done
-        while app.status.is_none() {
-            assert!(start.elapsed() < Duration::from_secs(30), "no word");
-            app.tick();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        app.tick();
-        assert_eq!(!app.fail_box.is_empty(), boxed, "{spawn:?} {exit:?}");
-    }
+    assert!(!background_boxed(Ok(()), Some(0)));
+    assert!(!background_boxed(Ok(()), Some(1)));
+    assert!(background_boxed(Err("No such file".into()), None));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_that_did_not_find_the_program_in_the_background_opens_the_box() {
+    assert!(background_boxed(Ok(()), Some(127)));
+}
+
+#[cfg(windows)]
+#[test]
+fn exit_127_in_the_background_is_the_programs_own_on_windows() {
+    assert!(!background_boxed(Ok(()), Some(127)));
 }
 
 #[test]
@@ -470,6 +402,8 @@ fn quitting_prints_the_boxes_left_once() {
     let mut out = Vec::new();
     app.quit_jobs(Duration::from_secs(1), &mut out);
     let out = String::from_utf8(out).unwrap();
+    // two boxes of the three, each with one heading
+    assert_eq!(out.matches("hdir: ").count(), 2, "{out}");
     for want in [
         "첫 실패: 요약 하나",
         "item 0",
@@ -487,4 +421,173 @@ fn quitting_prints_the_boxes_left_once() {
     let mut again = Vec::new();
     app.quit_jobs(Duration::from_secs(1), &mut again);
     assert!(again.is_empty());
+}
+
+/// A remote delete still running when hdir quits, answered by `answer`.
+fn quit_during_a_remote_delete(answer: Option<Result<(), String>>) -> (bool, String) {
+    let (_t, mut app) = fixture();
+    let (tx, rx) = mpsc::channel::<BgResult>();
+    app.task = Some(BgTask {
+        rx,
+        kind: BgKind::RemoteDelete {
+            panel: 0,
+            cwd: PathBuf::from("/srv"),
+            paths: vec![PathBuf::from("/srv/a b"), PathBuf::from("/srv/한")],
+        },
+    });
+    app.quit(true);
+    if let Some(a) = answer {
+        tx.send(BgResult::RemoteDelete(a)).unwrap();
+    }
+    let mut out = Vec::new();
+    let clean = app.quit_jobs(Duration::from_millis(60), &mut out);
+    (clean, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn a_remote_delete_that_ends_badly_while_quitting_is_told_once() {
+    let (clean, said) = quit_during_a_remote_delete(Some(Err("rm: denied".into())));
+    assert!(!clean);
+    assert_eq!(said.matches("rm: denied").count(), 1, "{said}");
+    assert!(said.contains("이미 지워졌을 수 있음"), "{said}");
+    let (clean, said) = quit_during_a_remote_delete(None);
+    assert!(!clean);
+    assert!(said.contains("일부만 끝났을 수 있음"), "{said}");
+    let (clean, said) = quit_during_a_remote_delete(Some(Ok(())));
+    assert!(clean && said.is_empty(), "{said}");
+}
+
+#[test]
+fn quitting_prints_the_items_of_a_permission_change_one_per_line() {
+    let (_t, mut app) = fixture();
+    let many: String = (0..40).map(|i| format!("\nf '{i}': no")).collect();
+    app.spawn_perm("…".into(), "chmod".into(), move |_| {
+        Err(format!("머리{many}"))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    app.quit(true);
+    let mut out = Vec::new();
+    assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with("hdir: 머리\n  f '0': no\n  f '1': no\n"),
+        "{out}"
+    );
+    assert!(!out.contains("f '39'") && out.contains("외 "), "{out}");
+}
+
+#[test]
+fn a_paste_or_a_click_while_the_box_is_up_does_not_cancel_a_pending_cd() {
+    let (_t, mut app) = fixture();
+    super::late_answers::hold_lookups(&mut app);
+    press(&mut app, KeyCode::Char(':'));
+    type_str(&mut app, "cd adir");
+    press(&mut app, KeyCode::Enter);
+    shown_box(&mut app, "실패함");
+    app.handle_event(Event::Paste("x".into()));
+    app.handle_event(Event::Mouse(ratatui::crossterm::event::MouseEvent {
+        kind: ratatui::crossterm::event::MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.cd_waiting(), "{:?}", app.status);
+}
+
+#[cfg(unix)]
+mod over_ssh {
+    use super::super::ssh_panels::{
+        connect_prod, edit_env, edit_with, env as ssh_env, env_with, out, run_master_ok, scp_hook,
+        script, wait_remote, wait_uploads,
+    };
+    use super::*;
+    use crate::session::CmdOutput;
+    use crate::testutil::FakeCmd;
+
+    #[test]
+    fn a_failed_upload_opens_the_box() {
+        let (_t, mut app, f) = edit_env();
+        scp_hook(&f, "orig", out(0, ""));
+        edit_with(&mut app, Some("edited"));
+        app.uploader =
+            Arc::new(|_: &RemoteSession, _: &Path, _: &Path, _: &[u8]| Err("no space left".into()));
+        press(&mut app, KeyCode::F(4));
+        wait(&mut app);
+        app.run_edit(|f| Ok(f()));
+        wait_uploads(&mut app);
+        let b = failure(&app);
+        assert_eq!(b.title, "업로드 실패");
+        assert!(b.said_at_exit, "printed with the kept copy at exit");
+        assert!(b.details.iter().any(|d| d == "no space left"), "{b:?}");
+        let kept = b
+            .details
+            .iter()
+            .find_map(|d| d.strip_prefix("편집한 복사본: "))
+            .expect("names the copy");
+        let _ = fs::remove_dir_all(Path::new(kept).parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_remote_delete_opens_the_box() {
+        let (_t, mut app, f) = ssh_env();
+        script(&f, |a| {
+            crate::testutil::remote_cmd(a)
+                .filter(|c| c.contains("rm -rf"))
+                .map(|_| CmdOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"rm: Permission denied\n".to_vec(),
+                })
+        });
+        connect_prod(&mut app);
+        perm_delete::use_fake_time(&mut app);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(8));
+        perm_delete::later(1000);
+        press(&mut app, KeyCode::Left);
+        perm_delete::later(1000);
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app);
+        let b = failure(&app);
+        assert_eq!(b.title, "원격 영구 삭제 실패");
+        assert!(b.details[0].contains("Permission denied"), "{b:?}");
+        assert!(b.note.is_some());
+    }
+
+    #[test]
+    fn a_failed_login_opens_the_box_once_no_prompt_is_due() {
+        let (_t, mut app, f) = env_with(false);
+        f.auth_ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        connect_prod(&mut app);
+        assert!(app.has_pending_master());
+        app.tell_failure(Failure::new("먼저 실패", "x", vec![]));
+        assert!(!text(&mut app).contains("먼저실패"), "a prompt is due");
+        run_master_ok(&mut app);
+        wait_remote(&mut app);
+        app.dismiss_failures();
+        connect_prod(&mut app);
+        run_master_ok(&mut app);
+        let b = failure(&app);
+        assert_eq!(app.fail_box.waiting().count(), 1);
+        assert_eq!(b.title, "서버 연결 실패");
+        assert!(b.details[0].contains("255"), "{b:?}");
+        assert!(text(&mut app).contains("서버연결실패"));
+    }
+
+    #[test]
+    fn a_login_the_user_broke_off_opens_no_box() {
+        let (_t, mut app, _f) = env_with(false);
+        // ssh ended by a signal (Ctrl+C at the prompt): no exit code, no words
+        app.cmd = FakeCmd::new(|_| CmdOutput::default());
+        connect_prod(&mut app);
+        assert!(app.has_pending_master());
+        run_master_ok(&mut app);
+        assert!(
+            app.status.as_deref().unwrap().contains("취소"),
+            "{:?}",
+            app.status
+        );
+        none(&app);
+    }
 }

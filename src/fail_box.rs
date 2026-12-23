@@ -96,6 +96,8 @@ pub struct FailBox {
     seen: bool,
     /// When it came up, or the last key since.
     since: Option<Instant>,
+    /// The screen has no room to draw it: its keys still close it.
+    tiny: bool,
     /// Goes up whenever what waits changes, for the redraw.
     rev: u64,
     /// The front box wrapped to a width: done once, not on every frame.
@@ -148,7 +150,11 @@ impl FailBox {
             f.details.truncate(MAX_ITEMS);
             f.details.push(crate::tr!("외 {more}개", "and {more} more"));
         }
-        for d in &mut f.details {
+        let texts = [&mut f.title, &mut f.summary]
+            .into_iter()
+            .chain(f.note.as_mut())
+            .chain(f.details.iter_mut());
+        for d in texts {
             if let Some((at, _)) = d.char_indices().nth(MAX_ITEM_CHARS) {
                 d.truncate(at);
                 d.push('…');
@@ -196,7 +202,7 @@ impl FailBox {
             .since
             .is_none_or(|at| now.saturating_duration_since(at) >= settle);
         self.since = Some(now);
-        if !(self.seen && settled && closes(key)) {
+        if !((self.seen || self.tiny) && settled && closes(key)) {
             return false;
         }
         self.rev += 1;
@@ -215,8 +221,10 @@ impl FailBox {
         };
         if area.width < 8 || area.height < 3 {
             self.seen = false;
+            self.tiny = true;
             return;
         }
+        self.tiny = false;
         let title = match self.queue.len() {
             1 => clean(&f.title),
             n => format!("{} (1/{n})", clean(&f.title)),
@@ -511,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn line_breaks_become_rows_and_an_undrawn_small_box_is_not_closed() {
+    fn line_breaks_become_rows_and_a_screen_too_small_still_closes() {
         let theme = crate::theme::builtin("mdir").unwrap();
         let t0 = Instant::now();
         let mut b = FailBox::default();
@@ -526,11 +534,26 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!text.contains('?'), "{text}");
-        // shrunk below the smallest size: not on screen any more
+        // shrunk below the smallest size: its keys still close it there
         let mut small = Terminal::new(TestBackend::new(7, 2)).unwrap();
         small.draw(|f| b.render(f, &theme, t0)).unwrap();
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let late = t0 + Duration::from_secs(5);
-        assert!(!b.key(&esc, late, Duration::ZERO));
+        assert!(b.key(&esc, late, Duration::ZERO));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn a_long_title_summary_and_note_are_cut() {
+        let long = "가".repeat(MAX_ITEM_CHARS + 10);
+        let mut b = FailBox::default();
+        b.push(
+            Failure::new(long.clone(), long.clone(), vec![]).note(long),
+            Instant::now(),
+        );
+        let f = b.waiting().next().unwrap();
+        for text in [&f.title, &f.summary, f.note.as_ref().unwrap()] {
+            assert_eq!(text.chars().count(), MAX_ITEM_CHARS + 1);
+        }
     }
 }

@@ -722,18 +722,21 @@ pub fn partly_note() -> &'static str {
 
 /// Carried in the error of a removal: the path, inside the folder being
 /// emptied, that it failed on. It reads as the error alone.
+#[cfg(unix)]
 #[derive(Debug)]
 struct At {
     path: PathBuf,
     cause: io::Error,
 }
 
+#[cfg(unix)]
 impl std::fmt::Display for At {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.cause.fmt(f)
     }
 }
 
+#[cfg(unix)]
 impl std::error::Error for At {}
 
 enum Stop {
@@ -931,10 +934,14 @@ fn delete_one(
         )),
         // a file or a link goes in one step; a folder goes piece by piece
         RemoveAt::Io(e) if t.kind == Kind::Dir => {
+            // only the unix walk knows what inside stopped it
+            #[cfg(unix)]
             let inside = e
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<At>())
                 .map(|at| at.path.clone());
+            #[cfg(not(unix))]
+            let inside = None;
             Stop::FailedPartly(format!("{e}{}", partly_note()), inside)
         }
         RemoveAt::Io(e) | RemoveAt::Unopened(e) => io_failed(e),
