@@ -523,6 +523,12 @@ pub fn compare_files(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Resul
     if da.len() as u64 > cap || db.len() as u64 > cap {
         return stream((fa, la, a), (fb, lb, b), Why::Large, cancel);
     }
+    compare_data(da, db, cancel)
+}
+
+/// Compare two contents that are in memory (each within [`MAX_BYTES`]), with
+/// the outcomes of [`compare_files`].
+pub fn compare_data(da: Vec<u8>, db: Vec<u8>, cancel: &AtomicBool) -> Result<Outcome, String> {
     let binary = |d: &[u8]| d[..d.len().min(SNIFF)].contains(&0);
     let lines = |d: &[u8]| d.iter().filter(|&&c| c == b'\n').count();
     if binary(&da) || binary(&db) {
@@ -566,6 +572,30 @@ pub fn compare_files(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Resul
         (out, _) => out,
     })
 }
+
+/// What [`read_here`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Bytes(Vec<u8>),
+    /// Over the limit.
+    TooLarge,
+    Cancelled,
+}
+
+/// The content of a regular file that is on this computer (a cloud file is
+/// not downloaded for it), up to `cap` bytes.
+pub(crate) fn read_here(p: &Path, cap: u64, cancel: &AtomicBool) -> Result<Taken, String> {
+    let (f, len) = open_regular(p)?;
+    if len > cap {
+        return Ok(Taken::TooLarge);
+    }
+    Ok(match read_capped(&f, p, cap, cancel)? {
+        None => Taken::Cancelled,
+        Some(d) if d.len() as u64 > cap => Taken::TooLarge,
+        Some(d) => Taken::Bytes(d),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +631,48 @@ mod tests {
 
     fn kinds(d: &LineDiff) -> Vec<Kind> {
         d.rows.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn contents_in_memory_compare_like_files() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        for (x, y) in [
+            (&b"one\ntwo\n"[..], &b"one\nTWO\n"[..]),
+            (b"same\n", b"same\n"),
+            (b"", b"new\n"),
+            (b"a\nb\n", b"a\r\nb\r\n"),
+            (b"a\0b", b"a\0c"),
+            (b"\xff\n", b"\xfe\n"),
+        ] {
+            std::fs::write(&a, x).unwrap();
+            std::fs::write(&b, y).unwrap();
+            assert_eq!(
+                compare_data(x.to_vec(), y.to_vec(), &nc()),
+                cf(&a, &b, MAX_BYTES),
+                "{x:?} {y:?}"
+            );
+        }
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            compare_data(b"a\n".to_vec(), b"b\n".to_vec(), &stop),
+            Ok(Outcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_file_is_read_up_to_a_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a");
+        std::fs::write(&p, b"12345").unwrap();
+        assert_eq!(read_here(&p, 5, &nc()), Ok(Taken::Bytes(b"12345".to_vec())));
+        assert_eq!(read_here(&p, 4, &nc()), Ok(Taken::TooLarge));
+        assert_eq!(
+            read_here(&p, 5, &AtomicBool::new(true)),
+            Ok(Taken::Cancelled)
+        );
+        assert!(read_here(t.path(), 5, &nc()).is_err(), "a folder");
+        assert!(read_here(&t.path().join("no"), 5, &nc()).is_err());
     }
 
     #[test]

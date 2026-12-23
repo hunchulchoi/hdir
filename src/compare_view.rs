@@ -183,9 +183,14 @@ pub fn compute(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Result<Comp
     Ok(Computed::new(outcome))
 }
 
+/// What a view's worker does; the flag is set when nobody waits any more.
+pub type Work = Box<dyn FnOnce(&AtomicBool) -> Result<Computed, String> + Send>;
+
 pub struct CompareView {
     pub left: PathBuf,
     pub right: PathBuf,
+    /// What the two sides are called, where they are not files.
+    names: Option<[String; 2]>,
     pub state: State,
     rx: Receiver<Result<Computed, String>>,
     cancel: Arc<AtomicBool>,
@@ -214,14 +219,27 @@ impl CompareView {
     }
 
     pub fn spawn_capped(left: PathBuf, right: PathBuf, cap: u64) -> CompareView {
+        let (a, b) = (left.clone(), right.clone());
+        let work = Box::new(move |flag: &AtomicBool| compute(&a, &b, cap, flag));
+        Self::spawn_work(left, right, work)
+    }
+
+    /// Two contents that `work` gets and compares, on a worker thread.
+    pub fn spawn_named(names: [String; 2], work: Work) -> CompareView {
+        let mut v = Self::spawn_work(PathBuf::new(), PathBuf::new(), work);
+        v.names = Some(names);
+        v
+    }
+
+    fn spawn_work(left: PathBuf, right: PathBuf, work: Work) -> CompareView {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (a, b, flag) = (left.clone(), right.clone(), Arc::clone(&cancel));
+        let flag = Arc::clone(&cancel);
         let started = std::thread::Builder::new()
             .name("hdir-compare".into())
             .spawn(move || {
                 // the view may be gone (Esc): then nobody reads the result
-                let _ = tx.send(compute(&a, &b, cap, &flag));
+                let _ = tx.send(work(&flag));
             });
         let mut v = CompareView::new(left, right, rx, cancel);
         if let Err(e) = started {
@@ -239,6 +257,7 @@ impl CompareView {
         CompareView {
             left,
             right,
+            names: None,
             state: State::Running,
             rx,
             cancel,
@@ -431,6 +450,15 @@ impl CompareView {
         self.scroll = pos;
         self.cur = Some(i);
         true
+    }
+
+    /// The two sides as the header names them (not yet cut to its width).
+    fn sides(&self) -> [String; 2] {
+        let shown = |p: &Path| crate::search_view::clean(&crate::ui::tilde_path(p));
+        match &self.names {
+            Some(names) => names.each_ref().map(|n| crate::search_view::clean(n)),
+            None => [shown(&self.left), shown(&self.right)],
+        }
     }
 
     /// The header: "같음" / "3곳 다름 · +4 −2" / ...
@@ -654,10 +682,7 @@ pub fn render(
     let w = inner.width as usize;
     let unified = w < NARROW;
     view.set_unified(unified);
-    let (lp, rp) = (
-        crate::search_view::clean(&crate::ui::tilde_path(&view.left)),
-        crate::search_view::clean(&crate::ui::tilde_path(&view.right)),
-    );
+    let [lp, rp] = view.sides();
     let dim = base.fg(theme.hidden);
     let title = base.fg(theme.title);
     let mut lines: Vec<Line> = Vec::new();
@@ -809,6 +834,46 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(30), "compare timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_view_of_two_contents_names_them_and_stops_its_worker() {
+        let work: Work = Box::new(|cancel| {
+            crate::diff::compare_data(b"a\n".to_vec(), b"b\n".to_vec(), cancel).map(Computed::new)
+        });
+        let names = ["x.rs (HEAD)".to_string(), "x.rs (\u{1b}index)".to_string()];
+        let mut v = CompareView::spawn_named(names, work);
+        let start = std::time::Instant::now();
+        while !v.poll() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut t = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        t.draw(|f| render(f, &mut v, &crate::theme::builtin("mdir").unwrap(), ""))
+            .unwrap();
+        let text = t.backend().to_string();
+        assert!(text.contains("x.rs (HEAD)"), "{text}");
+        assert!(
+            text.contains("index)") && !text.contains('\u{1b}'),
+            "{text}"
+        );
+        assert_eq!(v.layout().unwrap().hunk_pos, [0]);
+
+        // closing the view tells the worker
+        let (tx, rx) = mpsc::channel();
+        let v = CompareView::spawn_named(
+            [String::new(), String::new()],
+            Box::new(move |cancel| {
+                let start = std::time::Instant::now();
+                while !cancel.load(Ordering::Relaxed) && start.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _ = tx.send(cancel.load(Ordering::Relaxed));
+                Err("late".into())
+            }),
+        );
+        drop(v);
+        assert_eq!(rx.recv(), Ok(true));
     }
 
     #[test]

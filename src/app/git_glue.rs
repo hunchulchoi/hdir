@@ -1,0 +1,257 @@
+//! The Git pane in the app (HDIR-329): opening it for the active panel's
+//! folder, the keys it takes, the question before a repository with unknown
+//! settings is opened, and going to a file. The pane is `git_view`, reading
+//! the repository `git_run`.
+
+use super::docker_glue::no_docker_by_env;
+use super::*;
+use crate::git_run::{Reader, Refused};
+use crate::git_view::{self, Outcome};
+use crate::i18n::t;
+
+/// How many keys the question names.
+const NAMED: usize = 6;
+
+/// What a new app reads repositories with: the real git, except in a test
+/// build, where nothing may start it (as with `HDIR_NO_GIT`).
+pub(super) fn default_reader() -> Option<Arc<Reader>> {
+    if cfg!(test) || no_docker_by_env(std::env::var_os("HDIR_NO_GIT").as_deref()) {
+        let none: crate::git_run::Run = Arc::new(|_, _, _| Err(crate::gitstat::RunError::Missing));
+        Some(Arc::new(Reader::new(none, None)))
+    } else {
+        None
+    }
+}
+
+impl App {
+    /// The pane is on screen: it hides while a log follow has its place.
+    fn git_visible(&self) -> bool {
+        self.git.is_some() && self.follow.is_none()
+    }
+
+    /// Full screen: asked for, or the window is too narrow for two halves.
+    pub(super) fn git_full(&self) -> bool {
+        self.git_visible()
+            && self
+                .git
+                .as_ref()
+                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
+    }
+
+    /// The pane has the keys: full screen, or the focus is on it.
+    pub(super) fn git_takes_keys(&self) -> bool {
+        self.git_visible() && (self.git_full() || self.git.as_ref().is_some_and(|p| p.focused))
+    }
+
+    /// Keys go into the pane's filter.
+    pub(super) fn git_typing(&self) -> bool {
+        self.git_takes_keys() && self.git.as_ref().is_some_and(GitPane::typing)
+    }
+
+    /// The pane in the other panel's place, on the repository of the active
+    /// panel's folder, or close it.
+    pub(super) fn toggle_git(&mut self) {
+        if self.git.take().is_some() {
+            return;
+        }
+        let panel = &self.panels[self.active];
+        if !matches!(panel.location, Location::Local) {
+            self.status = Some(
+                t(
+                    "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
+                    "Only in a folder of this computer (no server, archive or list)",
+                )
+                .into(),
+            );
+            return;
+        }
+        let dir = panel.cwd.clone();
+        let reader = self
+            .git_reader
+            .get_or_insert_with(|| Arc::new(Reader::system()));
+        let mut pane = GitPane::open(Arc::clone(reader), dir, self.config_dir.clone());
+        self.status = None;
+        self.follow = None;
+        self.du = None;
+        self.monitor = None;
+        self.docker = None;
+        self.services = None;
+        self.close_cron();
+        pane.focused = true;
+        self.git = Some(pane);
+    }
+
+    /// Something may have changed the repository: a program that had the
+    /// terminal.
+    pub(super) fn reload_git(&mut self) {
+        if let Some(pane) = self.git.as_mut() {
+            pane.reload();
+        }
+    }
+
+    /// While the focus is on the file panel and the pane is beside it: Tab,
+    /// and the arrow towards the pane, move the focus to the pane.
+    pub(super) fn git_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if !self.git_visible() || self.git.as_ref().is_none_or(|p| p.focused) {
+            return false;
+        }
+        let ctx = if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        };
+        let towards = match self.settings.keymap.lookup(ctx, key) {
+            Some(Action::SwitchPanel) => true,
+            Some(Action::FocusRight) => self.active == 0,
+            Some(Action::FocusLeft) => self.active == 1,
+            _ => false,
+        };
+        if towards && let Some(p) = self.git.as_mut() {
+            p.focused = true;
+        }
+        towards
+    }
+
+    pub(super) fn handle_git_key(&mut self, key: KeyEvent) {
+        if !self.git_typing()
+            && self.settings.keymap.lookup(Context::Panel, &key).is_none()
+            && self.open_leader(&key, Context::Git)
+        {
+            return;
+        }
+        let Some(pane) = self.git.as_mut() else {
+            return;
+        };
+        // what an earlier key was told is about another file, or another read
+        self.status = None;
+        let out = pane.key(key, &self.settings.keymap);
+        self.git_outcome(out);
+        self.guard_new_question(key.code);
+    }
+
+    /// An entry of the pane's leader menu: its action, or its F key.
+    pub(super) fn git_command(&mut self, cmd: crate::leader::Cmd) {
+        use crate::leader::Cmd;
+        let Some(pane) = self.git.as_mut() else {
+            return;
+        };
+        let out = match cmd {
+            Cmd::Action(a) => pane.act(a),
+            Cmd::Key(n) => pane.key(
+                KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
+            _ => return,
+        };
+        self.git_outcome(out);
+    }
+
+    fn git_outcome(&mut self, out: Outcome) {
+        match out {
+            Outcome::None => {}
+            Outcome::Close => self.git = None,
+            Outcome::Unfocus => self.leave_git(),
+            Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
+            Outcome::Diff(view) => {
+                self.status = None;
+                self.compare = Some(*view);
+            }
+            Outcome::GoTo(path) => {
+                self.leave_git();
+                if self.git_full() {
+                    // it would go on covering the panel
+                    self.git = None;
+                }
+                self.trash_views[self.active] = None;
+                self.go_to_found(&path);
+            }
+            Outcome::Edit(path) => {
+                self.status = None;
+                self.edit_or_sudoedit(path);
+            }
+            Outcome::AskTrust(refused) => self.ask_git_trust(refused),
+        }
+    }
+
+    /// The keys go back to the panel.
+    fn leave_git(&mut self) {
+        if let Some(pane) = self.git.as_mut() {
+            pane.focused = false;
+            pane.full = false;
+        }
+    }
+
+    /// Red, and a bare Enter cancels.
+    fn ask_git_trust(&mut self, refused: Refused) {
+        let Some((own, seal)) = refused.ask else {
+            return;
+        };
+        // the box cuts a line that is too long, and none of this may be lost
+        let room = usize::from(self.term_width.saturating_sub(8)).clamp(16, 64);
+        let mut message = crate::dialog::wrap_line(
+            t(
+                "저장소의 설정에 hdir가 모르는 키가 있습니다:",
+                "The repository's settings have keys hdir does not know:",
+            ),
+            room,
+        );
+        let keys = refused.keys.iter().take(NAMED);
+        message.extend(keys.map(|k| format!("  {}", crate::compare_view::sanitize(k))));
+        if let Some(more) = refused.keys.len().checked_sub(NAMED).filter(|n| *n > 0) {
+            message.push(crate::tr!("  외 {more}개", "  and {more} more"));
+        }
+        for text in [
+            t(
+                "저장소를 만든 사람을 믿을 때만 여세요. 모르는 키가 하는 일은 알 수 없습니다.",
+                "Open it only if you trust who made it: what an unknown key does cannot be told.",
+            ),
+            t(
+                "이 설정이 바뀌면 다시 묻습니다.",
+                "When these settings change, hdir asks again.",
+            ),
+        ] {
+            message.extend(crate::dialog::wrap_line(text, room));
+        }
+        let dialog = Dialog::danger_choice(
+            t(
+                "모르는 설정이 있는 저장소",
+                "Repository with unknown settings",
+            ),
+            message,
+            t("믿고 열기", "Open"),
+            t("취소", "Cancel"),
+        );
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitTrust(Box::new((own, seal)))));
+    }
+
+    /// Take what the worker sent; true when something changed.
+    pub(super) fn tick_git(&mut self) -> bool {
+        self.git.as_mut().is_some_and(GitPane::tick)
+    }
+
+    /// Where the pane is drawn this frame: full screen, the half beside the
+    /// panel, or nowhere; and its key hint.
+    pub(super) fn git_layout(
+        &self,
+        area: ratatui::layout::Rect,
+        notice: &Option<String>,
+    ) -> (bool, Option<ratatui::layout::Rect>, String) {
+        let full = self.git_full();
+        let rect = (self.git_visible() && !full && !(self.no_side() && self.follow_makes_way()))
+            .then(|| ui::follow_area(self.mode, area, self.active));
+        let width = rect.unwrap_or(area).width.saturating_sub(3);
+        let menu = self.settings.leader.keys.first().copied();
+        let asks = self.git.as_ref().is_some_and(GitPane::asks);
+        let hint = git_view::hint(width.into(), menu, asks);
+        // full screen covers the status bar: what it says goes in front
+        let said = self
+            .status_with_notice(self.status.as_deref())
+            .or_else(|| notice.clone());
+        let hint = match said {
+            Some(said) if full => format!("{said} · {hint}"),
+            _ => hint,
+        };
+        (full, rect, hint)
+    }
+}

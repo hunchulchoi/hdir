@@ -3,8 +3,8 @@
 //! of the repository (a branch, a remote, a path) is ever an argument: they
 //! are given by hash ([`Oid`]), so none can be taken for an option.
 
-use std::ffi::OsString;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
 
 use crate::platform::os_from_bytes;
 
@@ -141,6 +141,29 @@ fn read_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
     a.extend(crate::gitstat::base_args(dir));
     a.extend(crate::gitstat::neutralize_args(filters));
     a
+}
+
+/// The file `path` (as git names it) below `top`, for this computer: `None`
+/// when the name means something else here (`..`, or `C:` on Windows).
+pub fn on_disk(top: &Path, path: &OsStr) -> Option<PathBuf> {
+    // git writes `/` everywhere; its parts are joined the way this system does
+    let mut out: PathBuf = top.components().collect();
+    #[cfg(unix)]
+    let parts: Vec<&OsStr> = {
+        use std::os::unix::ffi::OsStrExt;
+        let parts = path.as_bytes().split(|b| *b == b'/');
+        parts.map(OsStr::from_bytes).collect()
+    };
+    #[cfg(not(unix))]
+    let parts: Vec<&OsStr> = path.to_str()?.split('/').map(OsStr::new).collect();
+    for part in parts {
+        let mut inside = Path::new(part).components();
+        match (inside.next(), inside.next()) {
+            (Some(Component::Normal(name)), None) if name == part => out.push(name),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Where the work tree of `dir` and git's own folder are.
@@ -682,6 +705,32 @@ mod tests {
             branch_names_args(top),
             stashes_args(top),
         ]
+    }
+
+    #[test]
+    fn a_path_of_git_on_this_computer() {
+        let top = Path::new("/r/top");
+        let there = |p: &str| on_disk(top, OsStr::new(p));
+        let want: PathBuf = ["/", "r", "top", "sub", "한글 이름.txt"].iter().collect();
+        assert_eq!(there("sub/한글 이름.txt"), Some(want.clone()));
+        // the separators are this system's, those of `top` too
+        assert_eq!(
+            there("sub/한글 이름.txt").unwrap().as_os_str(),
+            want.as_os_str()
+        );
+        for odd in ["../x", "a/../x", "/x", "a//b", "", "."] {
+            assert_eq!(there(odd), None, "{odd:?}");
+        }
+        #[cfg(windows)]
+        for odd in ["C:", "C:x", "a/C:/x", "a\\..\\x", "a\\b"] {
+            assert_eq!(there(odd), None, "{odd:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"\xff\\C:");
+            assert_eq!(on_disk(top, raw), Some(top.join(raw)));
+        }
     }
 
     #[test]
