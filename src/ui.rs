@@ -13,6 +13,7 @@ use crate::assoc::AssocTable;
 use crate::classic::Columns;
 use crate::config::Mode;
 use crate::gitstat::Badge;
+use crate::host_name::{Host, Owners};
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::preview::Preview;
@@ -945,7 +946,7 @@ pub fn panel_rows(mode: Mode, total_height: u16) -> usize {
 
 pub fn draw(frame: &mut Frame, view: &View) {
     if view.mode == Mode::Classic {
-        return draw_classic(frame, view);
+        return draw_classic(frame, view, None, &Default::default());
     }
     let area = frame.area();
     let theme = view.theme;
@@ -1319,7 +1320,13 @@ pub fn classic_status(panel: &Panel) -> String {
 
 /// The bottom bar: the current entry's kind, date, time and mode, today and
 /// the clock, then the F1 / F10 slots.
-fn info_line(view: &View, entry: Option<&Entry>, width: usize, theme: &Theme) -> Line<'static> {
+fn info_line(
+    view: &View,
+    entry: Option<&Entry>,
+    owners: &Owners,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let bar = Style::default()
         .fg(theme.fkey_label_fg)
         .bg(theme.fkey_label_bg);
@@ -1328,6 +1335,7 @@ fn info_line(view: &View, entry: Option<&Entry>, width: usize, theme: &Theme) ->
         .bg(theme.fkey_label_bg);
     let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
     let mut left: Vec<String> = Vec::new();
+    let mut owner = None;
     if let Some(e) = entry {
         left.push(kind_text(e, theme).to_string());
         let when = (e.kind != EntryKind::Parent)
@@ -1340,13 +1348,16 @@ fn info_line(view: &View, entry: Option<&Entry>, width: usize, theme: &Theme) ->
         }
         if e.kind != EntryKind::Parent {
             left.push(mode_text(e.mode));
+            owner = owners.of(e).and_then(crate::host_name::owner_label);
         }
     }
-    if let Some(now) = view.now {
-        left.push(now.short_date());
-        left.push(now.weekday_name().to_string());
-        left.push(format!("{}m", now.short_time()));
-    }
+    let today = view.now.map_or_else(Vec::new, |now| {
+        vec![
+            now.short_date(),
+            now.weekday_name().to_string(),
+            format!("{}m", now.short_time()),
+        ]
+    });
     // F1 and F10, as `F1=도움`
     let hint = |i: usize| {
         view.fkeys
@@ -1366,7 +1377,7 @@ fn info_line(view: &View, entry: Option<&Entry>, width: usize, theme: &Theme) ->
     let mut spans = Vec::new();
     let mut used = 0;
     let room = width.saturating_sub(hints_w);
-    for part in left {
+    for part in crate::host_name::info_cells(left, owner, today, room) {
         let piece = format!(" {part} ");
         if used + piece.width() + 1 > room {
             break;
@@ -1390,6 +1401,24 @@ fn info_line(view: &View, entry: Option<&Entry>, width: usize, theme: &Theme) ->
     Line::from(spans)
 }
 
+/// The computer's cell and its divider: the bar's colours turned round
+/// (title on background), so that it does not read as a key.
+fn host_spans(text: String, theme: &Theme) -> Vec<Span<'static>> {
+    let name = Style::default().fg(theme.bg).bg(theme.title);
+    let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
+    vec![Span::styled(text, name), Span::styled("│", sep)]
+}
+
+/// The columns for key and label in each of `n` slots of a bar `width` wide:
+/// the divider takes a slot's last cell, and the last slot the remainder.
+pub(crate) fn fkey_bodies(width: usize, n: usize) -> impl Iterator<Item = usize> {
+    let slot = width / n.max(1);
+    (0..n).map(move |i| match i + 1 == n {
+        true => width - slot * i,
+        false => slot.saturating_sub(1),
+    })
+}
+
 /// Mdir's top bar: `2이름│3보기│…`, each slot a number and its label
 /// with a divider between slots.
 fn classic_fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> Line<'static> {
@@ -1400,18 +1429,13 @@ fn classic_fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> 
         .fg(theme.fkey_num_fg)
         .bg(theme.fkey_label_bg);
     let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
-    let n = keys.len().max(1);
-    let slot = width / n;
     let mut spans = Vec::new();
-    for (i, (k, l)) in keys.iter().enumerate() {
+    for (i, ((k, l), body)) in keys.iter().zip(fkey_bodies(width, keys.len())).enumerate() {
         let last = i + 1 == keys.len();
-        let w = if last { width - slot * i } else { slot };
-        // the divider takes the slot's last cell
-        let body = if last { w } else { w.saturating_sub(1) };
         let key_w = k.width().min(body);
         spans.push(Span::styled(fit_width(k, key_w), num));
         spans.push(Span::styled(fit_width(l, body - key_w), label));
-        if !last && w > 0 {
+        if !last && width >= keys.len() {
             spans.push(Span::styled("│", sep));
         }
     }
@@ -1467,15 +1491,29 @@ fn with_mark(status: &str, mark: &str, width: usize) -> String {
     format!("{}{mark} ", fit_width(&text, width - end))
 }
 
+/// [`draw`] with the computer named in front of the Classic F-key bar, and
+/// owners in the bottom bar.
+pub fn draw_hosted(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Owners) {
+    if view.mode != Mode::Classic {
+        return draw(frame, view);
+    }
+    draw_classic(frame, view, host, owners)
+}
+
 /// The Classic (Mdir) screen.
-fn draw_classic(frame: &mut Frame, view: &View) {
+fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Owners) {
     let area = frame.area();
     let theme = view.theme;
     let a = classic_areas_with(area, view.third.map_or(0, |t| t.width));
     let w = area.width as usize;
 
     let top: Vec<(String, String)> = view.fkeys.iter().skip(1).take(8).cloned().collect();
-    frame.render_widget(Paragraph::new(classic_fkey_line(w, &top, theme)), a.fkeys);
+    let mut named = host
+        .and_then(|h| crate::host_name::cell(h, w, &top))
+        .map_or_else(Vec::new, |text| host_spans(text, theme));
+    let used: usize = named.iter().map(Span::width).sum();
+    named.extend(classic_fkey_line(w - used, &top, theme).spans);
+    frame.render_widget(Paragraph::new(Line::from(named)), a.fkeys);
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     for (i, r) in halves(a.path).into_iter().enumerate() {
@@ -1595,7 +1633,10 @@ fn draw_classic(frame: &mut Frame, view: &View) {
         Some(_) => None,
         None => view.panels[active].current(),
     };
-    frame.render_widget(Paragraph::new(info_line(view, current, w, theme)), a.info);
+    frame.render_widget(
+        Paragraph::new(info_line(view, current, owners, w, theme)),
+        a.info,
+    );
     if view.cmdline.is_some() {
         let x = 1 + UnicodeWidthStr::width(prompt.as_str()) + cursor_col;
         let x = a.status.x + (x as u16).min(a.status.width.saturating_sub(1));

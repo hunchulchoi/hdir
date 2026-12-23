@@ -17,6 +17,7 @@ impl App {
             || self.palette.is_some()
             || self.job_list.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.props.open.is_some()
             || self.tree.is_some()
             || self.screen.is_some()
@@ -57,6 +58,7 @@ impl App {
         if self.palette.is_some()
             || self.job_list.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.props.open.is_some()
         {
             return None;
@@ -135,6 +137,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.as_ref().is_some_and(|v| v.input.is_some())
             || self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
+            || self.server_ui.form.is_some()
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }
 

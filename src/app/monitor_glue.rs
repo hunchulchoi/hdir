@@ -166,6 +166,13 @@ impl App {
                     self.status = Some(crate::compare_view::sanitize(&why));
                 }
                 Reply::Killed { pid, result } => {
+                    if let Err(why) = &result {
+                        self.tell_item_failure(
+                            crate::i18n::t("프로세스 종료 실패", "Process not ended"),
+                            &format!("PID {pid}"),
+                            why,
+                        );
+                    }
                     self.status = Some(match result {
                         Ok(()) => crate::tr!("PID {pid}에 종료를 요청함", "Asked PID {pid} to end"),
                         Err(why) => crate::compare_view::sanitize(&why),

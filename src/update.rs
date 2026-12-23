@@ -603,12 +603,22 @@ fn read_kept(path: &Path, source: Source) -> Option<Kept> {
 fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
     let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
     file.persist(path)?;
     Ok(())
+}
+
+/// Keep an answer in the cache folder `dir`, as a first start does.
+#[cfg(all(test, unix))]
+pub fn keep_answer_in(dir: &Path) {
+    let kept = Kept {
+        checked: 1,
+        latest: None,
+    };
+    write_kept(&dir.join("update-check-site"), Source::Site, kept).unwrap();
 }
 
 /// What a check found.

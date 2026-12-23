@@ -178,6 +178,19 @@ fn line_style(prog: &str) -> LineStyle {
     }
 }
 
+/// The text of an editor that did not start.
+pub fn not_started_msg(program: &str, why: &str) -> String {
+    crate::tr!(
+        "편집기 실행 실패: {program} ({why})",
+        "Could not run editor: {program} ({why})"
+    )
+}
+
+/// Was `error` an editor that did not start (not one that ran and failed)?
+pub fn did_not_start(error: &str) -> bool {
+    error.starts_with(crate::i18n::t("편집기 실행 실패", "Could not run editor"))
+}
+
 /// Spawn `argv[0]` with the rest as arguments and wait for it.
 pub fn run_argv(argv: &[OsString]) -> EditResult {
     let (prog, args) = argv
@@ -186,13 +199,7 @@ pub fn run_argv(argv: &[OsString]) -> EditResult {
     let status = std::process::Command::new(prog)
         .args(args)
         .status()
-        .map_err(|e| {
-            crate::tr!(
-                "편집기 실행 실패: {} ({e})",
-                "Could not run editor: {} ({e})",
-                prog.to_string_lossy()
-            )
-        })?;
+        .map_err(|e| not_started_msg(&prog.to_string_lossy(), &e.to_string()))?;
     if status.success() {
         Ok(())
     } else {

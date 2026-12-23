@@ -327,6 +327,14 @@ pub enum PendingAction {
         cwd: PathBuf,
         names: Vec<OsString>,
     },
+    /// Delete this `Host` of the ssh config? (Cancel is the default.)
+    ServerDelete {
+        panel: usize,
+        name: String,
+        file: PathBuf,
+        /// The file as it was when the question was asked.
+        seen: Vec<u8>,
+    },
     /// The aliases popup asked: delete this alias? (Cancel is the default.)
     AliasDelete {
         name: String,
@@ -486,6 +494,13 @@ enum MenuKind {
         panel: usize,
         query: String,
         rows: Vec<crate::locations::Row>,
+    },
+    /// What can be done with a row of that list (Tab).
+    ServerActions {
+        panel: usize,
+        query: String,
+        row: Option<crate::locations::Row>,
+        acts: Vec<server_glue::Act>,
     },
 }
 
@@ -928,6 +943,8 @@ struct ShellJob {
 /// A system monitor waiting for the main loop to suspend the TUI.
 #[derive(Default)]
 struct MonitorJob {
+    /// A change the user asked for (`sudo systemctl`): its failure is told.
+    action: bool,
     /// Added to the program's environment (`SUDO_EDITOR`).
     env: Vec<(OsString, OsString)>,
     /// The panels are read again when it ends (an edit changed files).
@@ -1810,6 +1827,14 @@ pub struct App {
     held_no: Option<KeyCode>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
+    /// What ended badly, until it is read (`app/fail_glue.rs`).
+    fail_box: crate::fail_box::FailBox,
+    /// The undo that runs only answers that it cannot be done.
+    undo_refused: bool,
+    /// Programs that did not start, noted by the threads that start them.
+    launch_failures: Arc<std::sync::Mutex<Vec<Failure>>>,
+    /// Every item the running permission change could not do.
+    perm_failed: Arc<std::sync::Mutex<Vec<String>>>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -1932,6 +1957,11 @@ pub struct App {
     pub settings: Settings,
     /// Whether the lists show file icons: the `icons` setting resolved.
     icons_on: bool,
+    /// Named in front of the Classic F-key bar; none until
+    /// [`App::enable_host_info`], so tests look the same on every computer.
+    pub(crate) host: Option<crate::host_name::Host>,
+    /// Owner names for the bottom bar, none asked for until then either.
+    pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
     icons_resolve: fn(crate::icons::IconMode) -> bool,
     /// What `auto` means when the front end knows its font (see
@@ -2085,12 +2115,16 @@ pub struct App {
     /// The drives as last read.
     pub drives: Vec<crate::drives::Drive>,
     places: location_glue::Places,
+    /// The server form and its worker (HDIR-307).
+    pub(crate) server_ui: server_glue::ServerUi,
     pub drive_source: crate::drives::Source,
     pub drive_slow_after: Duration,
     /// Per panel: the local directory to return to with `:local`.
     local_cwds: [Option<PathBuf>; 2],
     /// Per panel: generation of the connect attempt in flight.
     connecting: [Option<u64>; 2],
+    /// The server that attempt is for.
+    connect_host: [String; 2],
     connect_gen: u64,
     connect_tx: Sender<ConnectMsg>,
     connect_rx: Receiver<ConnectMsg>,
@@ -2434,6 +2468,10 @@ impl App {
             under_quit: None,
             held_no: None,
             hangul_notice: None,
+            fail_box: Default::default(),
+            launch_failures: Default::default(),
+            undo_refused: false,
+            perm_failed: Default::default(),
             job: None,
             task: None,
             queue: tasks::Queue::new(),
@@ -2494,6 +2532,8 @@ impl App {
             start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
+            host: None,
+            owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
                 |m| m == crate::icons::IconMode::Nerd
@@ -2596,9 +2636,11 @@ impl App {
             drives: Vec::new(),
             places: Default::default(),
             drive_source: crate::drives::Source::none(),
+            server_ui: Default::default(),
             drive_slow_after: Duration::from_millis(1500),
             local_cwds: [None, None],
             connecting: [None, None],
+            connect_host: Default::default(),
             connect_gen: 0,
             connect_tx,
             connect_rx,
@@ -4614,6 +4656,7 @@ impl App {
             || self.jump.is_some()
             || self.job_list.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.props.open.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
@@ -5997,7 +6040,10 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
-        if self.location_menu_typed(&key) {
+        if self.server_actions_left(&key) {
+            return;
+        }
+        if self.server_list_key(&key) || self.location_menu_typed(&key) {
             return;
         }
         let in_favorites = matches!(
@@ -6101,6 +6147,10 @@ impl App {
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
                 }
+                return;
+            }
+            MenuKind::ServerActions { .. } => {
+                self.server_actions_event(event);
                 return;
             }
             MenuKind::Location { panel, rows, .. } => {
@@ -6348,6 +6398,7 @@ impl App {
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
             && !matches!(key.code, KeyCode::Modifier(_))
+            && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
         self.handle_user_key(key);
         if cancelled {
@@ -6391,7 +6442,7 @@ impl App {
         }
         // also a key the box below takes is one between two closes
         self.close_again_quits = None;
-        if self.hangul_notice_key(&key) {
+        if self.fail_box_key(&key) || self.hangul_notice_key(&key) {
             return;
         }
         self.sync_filter();
@@ -6429,6 +6480,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
@@ -6478,6 +6530,10 @@ impl App {
         }
         if self.dialog.is_some() {
             self.handle_dialog_key(key);
+            return;
+        }
+        if self.server_ui.form.is_some() {
+            self.handle_server_form_key(key);
             return;
         }
         // drawn over everything but a dialog, so it takes keys before the rest
@@ -6643,6 +6699,8 @@ impl App {
     /// once. `false` = something did not end cleanly (exit non-zero).
     pub fn quit_jobs(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
         let end = Instant::now() + timeout;
+        // before the waits: what ends during them is said by its own line
+        self.say_waiting_failures(err);
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
         if let Some(pk) = self.pack.take() {
@@ -6653,6 +6711,8 @@ impl App {
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
         let over = self.finish_jobs_by(end);
+        // what else failed during the waits
+        self.say_waiting_failures(err);
         let problems = std::mem::take(&mut self.quit_problems);
         let clean = clean && problems.is_empty();
         for p in &problems {
@@ -6667,7 +6727,7 @@ impl App {
         }
         // the file job's own timeout message is already out; a delete that
         // is still going gets its line
-        if self.task_job.is_some() && self.task.is_some() {
+        if (self.task_job.is_some() && self.task.is_some()) || self.remote_deleting() {
             let _ = writeln!(
                 err,
                 "hdir: {}: {}",
@@ -6725,11 +6785,15 @@ impl App {
                 false,
             ),
         };
-        let _ = writeln!(
-            err,
-            "hdir: {}",
-            crate::compare_view::sanitize(&text.replace('\n', " "))
-        );
+        // one line for each item, as for a waiting box
+        let mut lines = text.lines();
+        let head = lines.next().unwrap_or_default();
+        let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(head));
+        let mut rows: Vec<String> = lines.map(str::to_string).collect();
+        if !clean && let Ok(mut log) = self.perm_failed.lock() {
+            rows.append(&mut log);
+        }
+        fail_glue::say_rows(err, rows.iter().map(String::as_str));
         clean
     }
 
@@ -6834,6 +6898,7 @@ impl App {
                 .is_some_and(|t| t.kind.changes_something())
             || self.pack.is_some()
             || self.perm.is_some()
+            || self.server_ui.saving()
             || self.has_uploads()
     }
 
@@ -6860,6 +6925,11 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.server_ui.saving() {
+            lines.push(
+                crate::i18n::t("ssh 설정을 저장하는 중", "The ssh config is being saved").into(),
+            );
+        }
         let (running, waiting) = (
             self.queue.running().is_some() as usize,
             self.queue.waiting(),
@@ -7024,11 +7094,12 @@ impl App {
         loop {
             // a running delete cannot be stopped: it is waited for, within
             // the same limit, and its end is taken in
-            if self.task_job.is_some() {
+            if self.task_job.is_some() || self.remote_deleting() {
                 self.tick_task();
             }
             let job_over = self.job.as_ref().is_none_or(|j| j.handle.is_finished());
-            let delete_over = self.task_job.is_none() || self.task.is_none();
+            let delete_over =
+                (self.task_job.is_none() || self.task.is_none()) && !self.remote_deleting();
             if job_over && delete_over {
                 return true;
             }
@@ -7037,6 +7108,13 @@ impl App {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A delete on a server is under way (it is not a job of the queue).
+    fn remote_deleting(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, BgKind::RemoteDelete { .. }))
     }
 
     // ---- aliases ----
@@ -7833,6 +7911,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
@@ -8084,6 +8163,7 @@ impl App {
             target,
         };
         self.connecting[idx] = Some(job.attempt);
+        self.connect_host[idx] = job.target.host.clone();
         self.pending_master.retain(|j| j.idx != idx);
         self.note_connect(idx, job.attempt, &job.kind);
         self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
@@ -8237,6 +8317,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let job = loop {
             let Some(job) = self.pending_master.pop_front() else {
                 return;
@@ -8267,6 +8348,7 @@ impl App {
             }
             (Ok(_), Err(e)) => {
                 self.connecting[job.idx] = None;
+                self.tell_connect_failure(job.idx, &e);
                 self.status = Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"));
             }
         }
@@ -8312,6 +8394,7 @@ impl App {
                             self.reload_remote_panels();
                         }
                         Err(e) => {
+                            self.tell_connect_failure(idx, &e);
                             self.status =
                                 Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"))
                         }
@@ -8446,6 +8529,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let Some(job) = self.pending_shell.take() else {
             return;
         };
@@ -8478,6 +8562,11 @@ impl App {
             out
         });
         self.reload_both();
+        if let Err(e) = &result
+            && outcome.is_ok()
+        {
+            self.tell_not_started(&job.cmd, e);
+        }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
             (Ok(_), Ok(code)) => {
@@ -8572,6 +8661,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let Some(job) = self.pending_monitor.take() else {
             return;
         };
@@ -8593,6 +8683,26 @@ impl App {
         });
         if job.reload {
             self.reload_both();
+        }
+        if outcome.is_ok() {
+            match &result {
+                Err(e) => self.tell_not_started(&job.label, e),
+                // (130 and no code at all: the user broke it off)
+                Ok(code) if job.action && *code > 0 && *code != 130 => {
+                    let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
+                    self.tell_item_failure(
+                        crate::i18n::t("서비스 작업 실패", "Service action failed"),
+                        &job.label,
+                        &why,
+                    );
+                }
+                // the monitor itself was not there
+                Ok(code) if job.done.is_none() && launcher::shell_could_not_start(*code) => {
+                    let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
+                    self.tell_not_started(&job.label, &why);
+                }
+                Ok(_) => {}
+            }
         }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
@@ -9020,6 +9130,7 @@ impl App {
         else {
             return;
         };
+        self.server_ui.editing = false;
         let (visual, editor) = &self.editor_vars;
         match editor::editor_argv_at(visual.as_deref(), editor.as_deref(), path, line) {
             Ok(argv) => {
@@ -9392,6 +9503,9 @@ impl App {
             );
             return;
         }
+        if let Ok(mut log) = self.perm_failed.lock() {
+            log.clear();
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -9456,6 +9570,34 @@ impl App {
             msg.clone(),
             left,
         );
+        // taken however it ended: a cancelled one leaves nothing behind
+        let mut details = self
+            .perm_failed
+            .lock()
+            .map(|mut l| std::mem::take(&mut *l))
+            .unwrap_or_default();
+        // a server's answer with a line for each item: the rest are rows
+        let msg = match msg.split_once('\n') {
+            Some((first, rest)) => {
+                details.extend(rest.lines().map(str::to_string));
+                first.to_string()
+            }
+            None => msg,
+        };
+        if matches!(state, tasks::State::Failed | tasks::State::Partial) {
+            let mut failure = Failure::new(
+                crate::i18n::t("권한·소유자·링크 작업 실패", "Permission/owner/link failed"),
+                msg.clone(),
+                details,
+            );
+            if state == tasks::State::Partial {
+                failure = failure.note(crate::i18n::t(
+                    "일부만 처리되었을 수 있음",
+                    "Part of it may be done already",
+                ));
+            }
+            self.tell_failure(failure);
+        }
         self.status = Some(msg);
         // also after a failure: the other items may be changed
         self.perm_reload = [true; 2];
@@ -9512,6 +9654,7 @@ impl App {
         }
         let n = paths.len();
         let what = perm_what("+x/-x", &paths);
+        let log = Arc::clone(&self.perm_failed);
         self.spawn_perm(
             crate::i18n::t("실행 권한 변경 중…", "Toggling execute permission…").into(),
             what,
@@ -9527,7 +9670,11 @@ impl App {
                             "Toggled execute permission on {n} item(s)"
                         ),
                     ),
-                    None => local_perm_end(crate::perms::local_toggle_exec(&paths)?, ko, en),
+                    None => local_perm_end(
+                        fail_glue::keep_failed(&log, crate::perms::local_toggle_exec(&paths)?),
+                        ko,
+                        en,
+                    ),
                 }
             },
         );
@@ -9758,7 +9905,9 @@ impl App {
                 );
             }
             Err(e) => {
-                self.status = Some(crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}"));
+                let msg = crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}");
+                self.tell_failure(Failure::new(pack_failed_title(), msg.clone(), Vec::new()));
+                self.status = Some(msg);
             }
         }
     }
@@ -9827,6 +9976,9 @@ impl App {
             msg.clone(),
             left,
         );
+        if matches!(state, tasks::State::Failed | tasks::State::Partial) {
+            self.tell_failure(Failure::new(pack_failed_title(), msg.clone(), Vec::new()));
+        }
         self.status = Some(msg);
         true
     }
@@ -9881,7 +10033,11 @@ impl App {
                 return;
             }
         };
-        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+        let started = self.launcher.spawn_detached(&argv, &cwd);
+        if let Err(e) = &started {
+            self.tell_not_started(&cmd, e);
+        }
+        self.status = Some(match started {
             Ok(()) => crate::tr!("IDE로 열기: {cmd}", "Opened in IDE: {cmd}"),
             Err(e) => crate::tr!("IDE 실행 실패: {e}", "Failed to open IDE: {e}"),
         });
@@ -9929,7 +10085,11 @@ impl App {
             }
         };
         let name = argv[0].to_string_lossy().into_owned();
-        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+        let started = self.launcher.spawn_detached(&argv, &cwd);
+        if let Err(e) = &started {
+            self.tell_not_started(&name, e);
+        }
+        self.status = Some(match started {
             Ok(()) => crate::tr!("새 터미널 열기: {name}", "Opened terminal: {name}"),
             Err(e) => crate::tr!("터미널 실행 실패: {e}", "Failed to open terminal: {e}"),
         });
@@ -10125,6 +10285,13 @@ impl App {
         let (state, note) = checksum_end(msg.as_ref());
         self.record_beside(row, tasks::Kind::Checksum, state, &note);
         // a result is shown in its window; anything else in the status line
+        if state == tasks::State::Failed {
+            self.tell_failure(Failure::new(
+                crate::i18n::t("체크섬 실패", "Checksum failed"),
+                note.clone(),
+                Vec::new(),
+            ));
+        }
         if state != tasks::State::Done {
             self.status = Some(note.clone());
         }
@@ -11052,6 +11219,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let (job, remote) = if let Some(job) = self.pending_edit.take() {
             (job, None)
         } else if let Some(w) = self.waiting_edit.take() {
@@ -11059,6 +11227,10 @@ impl App {
         } else {
             return;
         };
+        if std::mem::take(&mut self.server_ui.editing) {
+            // (after the editor: the list is read as it was saved)
+            self.server_ui.reread = true;
+        }
         let runner = Arc::clone(&self.editor_runner);
         let argv = job.argv;
         let discard = remote.is_some().then(|| Arc::clone(&self.discard_input));
@@ -11075,6 +11247,15 @@ impl App {
             self.reload_after_op(1 - job.panel, None);
         }
         let name = job.name.to_string_lossy().into_owned();
+        if let Ok(Err(e)) = &outcome
+            && crate::editor::did_not_start(e)
+        {
+            self.tell_item_failure(
+                crate::i18n::t("편집기 실행 실패", "Editor not started"),
+                &name,
+                e,
+            );
+        }
         if let Some(path) = self.viewer.as_ref().map(|v| v.path.clone()) {
             self.start_viewer_load(path); // show what the editor saved
         }
@@ -11087,7 +11268,12 @@ impl App {
                 .is_some_and(|s| s.name == ctx.session.name)
                 && ctx.remote.parent() == Some(p.cwd.as_path())
         });
-        self.reload_after_op(job.panel, focus.then_some(job.name));
+        // (a server's file is not an entry to stand on)
+        let server = self.server_ui.reread;
+        self.reload_after_op(job.panel, (focus && !server).then_some(job.name));
+        if std::mem::take(&mut self.server_ui.reread) {
+            self.read_hosts_anew();
+        }
         let edited = outcome.as_ref().is_ok_and(Result::is_ok);
         let mut status = match outcome {
             Ok(Ok(())) => crate::tr!("편집 완료: {name}", "Edited: {name}"),
@@ -11191,6 +11377,7 @@ impl App {
         }
         self.uploads = pending;
         let changed = !done.is_empty();
+        let mut failures = Vec::new();
         for (u, d) in done {
             let Upload {
                 name,
@@ -11224,6 +11411,28 @@ impl App {
                             crate::search_view::clean(&remote.display().to_string())
                         ));
                     }
+                    let mut details = vec![e.clone()];
+                    if let Some(k) = &d.kept {
+                        details.push(crate::tr!(
+                            "편집한 복사본: {}",
+                            "Edited copy: {}",
+                            k.display()
+                        ));
+                    }
+                    details.push(crate::tr!(
+                        "원격 대상: {}:{}",
+                        "Remote target: {}:{}",
+                        session.target.host,
+                        remote.display()
+                    ));
+                    let mut failure = Failure::new(
+                        crate::i18n::t("업로드 실패", "Upload failed"),
+                        name.clone(),
+                        details,
+                    );
+                    // the kept copy is named again at exit
+                    failure.said_at_exit = d.kept.is_some();
+                    failures.push(failure);
                     crate::tr!(
                         "업로드 실패: {name}: {e}{kept}",
                         "Upload failed: {name}: {e}{kept}"
@@ -11248,6 +11457,9 @@ impl App {
             if viewing && d.result.is_ok() {
                 self.start_viewer_load(remote);
             }
+        }
+        for failure in failures {
+            self.tell_failure(failure);
         }
         changed
     }
@@ -11783,15 +11995,24 @@ impl App {
             let tx = self.spawn_tx.clone();
             let shown = name.to_string_lossy().into_owned();
             let err_label = label.clone();
+            let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()
                 .name("hdir-spawn".into())
                 .spawn(move || {
                     let started = plan.prepare().and_then(|(argv, script)| {
                         let (tx, label, left) = (tx.clone(), err_label.clone(), script.clone());
+                        let failures = Arc::clone(&failures);
                         let on_exit = move |code: Option<i32>| {
                             assoc::remove_script(left);
                             // a background program has no screen to say it on
-                            if let Some(e) = code.and_then(assoc::guard_msg) {
+                            let why = code.and_then(|c| {
+                                assoc::guard_msg(c).map(str::to_string).or_else(|| {
+                                    launcher::shell_could_not_start(c)
+                                        .then(|| crate::tr!("종료 코드 {c}", "Exit code {c}"))
+                                })
+                            });
+                            if let Some(e) = why {
+                                fail_glue::note_not_started(&failures, &label, &e);
                                 let _ = tx
                                     .send(crate::tr!("오류: {label}: {e}", "Error: {label}: {e}"));
                             }
@@ -11802,11 +12023,15 @@ impl App {
                     });
                     let msg = match started {
                         Ok(()) => crate::tr!("실행: {shown}", "Run: {shown}"),
-                        Err(e) => crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}"),
+                        Err(e) => {
+                            fail_glue::note_not_started(&failures, &err_label, &e);
+                            crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}")
+                        }
                     };
                     let _ = tx.send(msg);
                 });
             if let Err(e) = spawned {
+                self.tell_not_started(&label, &e.to_string());
                 self.status = Some(crate::tr!("오류: {label}: {e}", "Error: {label}: {e}"));
                 return false;
             }
@@ -11908,6 +12133,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let late = self.run_is_late();
         let (job, discard) = if let Some(job) = self.pending_run.take() {
             (job, None)
@@ -11918,6 +12144,7 @@ impl App {
         };
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
+        let mut not_started = None;
         let outcome = suspend(&mut || {
             if let Some(discard) = &discard {
                 discard();
@@ -11925,11 +12152,19 @@ impl App {
             // nothing ran: no output to wait for
             let (argv, script) = match job.plan.clone().prepare() {
                 Ok(a) => a,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    not_started = Some(e.clone());
+                    return Err(e);
+                }
             };
             let r = launcher.run(&argv, &job.cwd).map_err(|e| {
+                let never_ran = launcher::did_not_start(&e);
                 let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
-                guard.map_or(e, str::to_string)
+                let said = guard.map_or(e, str::to_string);
+                if never_ran {
+                    not_started = Some(said.clone());
+                }
+                said
             });
             assoc::remove_script(script);
             if wait {
@@ -11947,6 +12182,9 @@ impl App {
             }
         }
         let name = job.name.to_string_lossy();
+        if let Some(why) = not_started {
+            self.tell_not_started(&job.label, &why);
+        }
         self.status = Some(match outcome {
             Ok(Ok(())) => crate::tr!("실행 완료: {name}", "Finished: {name}"),
             Ok(Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
@@ -12584,6 +12822,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
         {
             // the popup takes every key: the list opens after it is closed
             return Some(crate::tr!(
@@ -12681,6 +12920,11 @@ impl App {
             self.give_back_selection(*id, &[]);
         }
         if !failed.is_empty() {
+            let names: Vec<String> = failed
+                .iter()
+                .filter_map(|id| self.queue.get(*id))
+                .map(|j| format!("{} → {}", j.meta.from, j.meta.to))
+                .collect();
             let mut status = crate::tr!(
                 "서버 연결이 끊겨 대기 작업 {}개가 실패함 (Alt+J)",
                 "Connection lost: {} waiting jobs failed (Alt+J)",
@@ -12689,6 +12933,11 @@ impl App {
             if !held.is_empty() {
                 status.push_str(&held_note(held.len()));
             }
+            self.tell_failure(Failure::new(
+                crate::i18n::t("작업 실패", "Operation failed"),
+                status.clone(),
+                names,
+            ));
             self.status = Some(status);
         }
     }
@@ -12705,6 +12954,11 @@ impl App {
                 "서버 연결이 끊겨 시작하지 않음: {name}",
                 "Not started, connection lost: {name}"
             );
+            self.tell_failure(Failure::new(
+                crate::i18n::t("작업 실패", "Operation failed"),
+                note.clone(),
+                Vec::new(),
+            ));
             self.status = Some(note.clone());
             let held = self.queue.finish(id, tasks::State::Failed, Some(note));
             self.give_back_selection(id, &[]);
@@ -13049,6 +13303,7 @@ impl App {
 
     /// Poll background loads and the job; returns true when the screen needs a redraw.
     pub fn tick(&mut self) -> bool {
+        let boxes = self.fail_box.rev();
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
@@ -13064,6 +13319,8 @@ impl App {
             | self.tick_restore()
             | self.tick_start_files()
             | self.tick_locations()
+            | self.tick_owner()
+            | self.tick_servers()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.tick_pack()
@@ -13109,7 +13366,17 @@ impl App {
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
         let asking = self.refresh_quit_question();
-        job || asking || loaded || task || preview || spawned || minute || asked || pumped || splash
+        let told = self.fail_box.rev() != boxes;
+        job || asking
+            || loaded
+            || task
+            || preview
+            || spawned
+            || minute
+            || asked
+            || pumped
+            || splash
+            || told
     }
 
     /// Drop the start screen when something else is open: that wins, and the
@@ -13194,6 +13461,7 @@ impl App {
             self.status = Some(msg);
             changed = true;
         }
+        changed |= self.take_launch_failures();
         changed
     }
 
@@ -13210,6 +13478,7 @@ impl App {
             return false;
         };
         let queued = self.task_job.take();
+        let changes = task.kind.changes_something();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
                 self.du_changed();
@@ -13247,9 +13516,44 @@ impl App {
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
+                // quitting: no box is seen, `quit_jobs` prints the lines
                 if !self.running && !failed.is_empty() {
-                    // nobody will see the status line: `quit_jobs` prints it
-                    self.quit_problems.push(status.clone());
+                    let n = failed.len();
+                    if n == 1 {
+                        self.quit_problems.push(status.clone());
+                    } else {
+                        self.quit_problems.push(crate::tr!(
+                            "휴지통: {ok}개, 실패 {n}개",
+                            "Trash: {ok} items, {n} failed"
+                        ));
+                        let rows = failed.iter().filter_map(|(p, r)| {
+                            let why = r.as_ref().err()?;
+                            Some(format!("{}: {why}", p.display()))
+                        });
+                        self.quit_problems.extend(rows.take(fail_glue::EXIT_ITEMS));
+                        let more = n.saturating_sub(fail_glue::EXIT_ITEMS);
+                        if more > 0 {
+                            self.quit_problems
+                                .push(crate::tr!("외 {more}개", "and {more} more"));
+                        }
+                    }
+                } else if !failed.is_empty() {
+                    let n = failed.len();
+                    let details = failed
+                        .iter()
+                        .filter_map(|(p, r)| {
+                            let why = r.as_ref().err()?;
+                            Some(format!("{}: {why}", p.display()))
+                        })
+                        .collect();
+                    self.tell_failure(Failure::new(
+                        crate::i18n::t("삭제 실패", "Delete failed"),
+                        crate::tr!(
+                            "휴지통: {ok}개, 실패 {n}개",
+                            "Trash: {ok} items, {n} failed"
+                        ),
+                        details,
+                    ));
                 }
                 let state = if failed.is_empty() {
                     tasks::State::Done
@@ -13290,6 +13594,11 @@ impl App {
                 }
                 Err(e) => {
                     self.reload_both();
+                    self.tell_item_failure(
+                        crate::i18n::t("폴더 만들기 실패", "New folder failed"),
+                        &name,
+                        &e.to_string(),
+                    );
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
@@ -13316,6 +13625,11 @@ impl App {
                 }
                 Err(e) => {
                     self.reload_both();
+                    self.tell_item_failure(
+                        crate::i18n::t("이름 변경 실패", "Rename failed"),
+                        &format!("{} → {name}", from.display()),
+                        &e.to_string(),
+                    );
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
@@ -13416,6 +13730,11 @@ impl App {
                 }
                 Err(e) => {
                     self.reload_both();
+                    self.tell_item_failure(
+                        crate::i18n::t("폴더 만들기 실패", "New folder failed"),
+                        &name,
+                        &e.to_string(),
+                    );
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
@@ -13442,6 +13761,11 @@ impl App {
                 }
                 Err(e) => {
                     self.reload_both();
+                    self.tell_item_failure(
+                        crate::i18n::t("파일 만들기 실패", "New file failed"),
+                        &name,
+                        &e.to_string(),
+                    );
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
@@ -13466,6 +13790,11 @@ impl App {
                 }
                 Err(e) => {
                     self.reload_both();
+                    self.tell_item_failure(
+                        crate::i18n::t("이름 변경 실패", "Rename failed"),
+                        &format!("{} → {name}", from.display()),
+                        &e.to_string(),
+                    );
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
@@ -13478,6 +13807,29 @@ impl App {
                     self.follow_removed(Some(&host), &paths);
                 }
                 self.reload_both();
+                if let Err(e) = &res
+                    && !self.running
+                {
+                    self.quit_problems.push(crate::tr!(
+                        "원격 영구 삭제 실패: {e} · 일부는 이미 지워졌을 수 있음",
+                        "Remote delete failed: {e} · part of it may already be deleted"
+                    ));
+                } else if let Err(e) = &res {
+                    let n = paths.len();
+                    let mut details = vec![e.clone()];
+                    details.extend(paths.iter().map(|p| p.display().to_string()));
+                    self.tell_failure(
+                        Failure::new(
+                            crate::i18n::t("원격 영구 삭제 실패", "Remote delete failed"),
+                            crate::tr!("지우려던 항목 {n}개", "{n} items were to be deleted"),
+                            details,
+                        )
+                        .note(crate::i18n::t(
+                            "일부는 이미 지워졌을 수 있음",
+                            "Part of it may already be deleted",
+                        )),
+                    );
+                }
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
                         "영구 삭제: {}개 (원격 삭제는 되돌릴 수 없음)",
@@ -13543,6 +13895,31 @@ impl App {
                 self.du_changed();
                 let _ = self.apply_trash_listing_all(panel, &list);
                 let skipped = report.skipped;
+                if report.error.is_some() || skipped > 0 {
+                    let purged = report.purged;
+                    let mut details: Vec<String> = report.error.iter().cloned().collect();
+                    if skipped > 0 {
+                        details.push(crate::tr!(
+                            "휴지통 항목이 바뀌어 건너뜀 {skipped}개",
+                            "{skipped} skipped (trash changed)"
+                        ));
+                    }
+                    let mut failure = Failure::new(
+                        crate::i18n::t("휴지통에서 영구 삭제 실패", "Delete from trash failed"),
+                        crate::tr!(
+                            "영구 삭제: {purged}개",
+                            "Permanently deleted: {purged} items"
+                        ),
+                        details,
+                    );
+                    if report.error.is_some() {
+                        failure = failure.note(crate::i18n::t(
+                            "일부는 이미 지워졌을 수 있음",
+                            "Part of it may already be deleted",
+                        ));
+                    }
+                    self.tell_failure(failure);
+                }
                 self.status = Some(match report.error {
                     Some(e) => crate::tr!("오류: {e}", "Error: {e}"),
                     None if skipped > 0 => crate::tr!(
@@ -13610,8 +13987,17 @@ impl App {
                 self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 // (names in it may hold a line break)
+                let failed = done.message.is_err();
                 let (Ok(msg) | Err(msg)) = done.message;
                 let msg = crate::search_view::clean(&msg);
+                // names left behind have a dialog of their own
+                if failed && !self.undo_refused && done.stranded.is_empty() {
+                    self.tell_failure(Failure::new(
+                        crate::i18n::t("되돌리기 실패", "Undo failed"),
+                        msg.clone(),
+                        Vec::new(),
+                    ));
+                }
                 self.status = Some(msg.clone());
                 self.notice_stranded(&msg, &done.stranded);
             }
@@ -13640,6 +14026,13 @@ impl App {
                         self.quit_problems.push(msg.clone());
                     }
                 }
+                if changes && (self.running || queued.is_none()) {
+                    self.tell_failure(Failure::new(
+                        crate::i18n::t("작업 실패", "Operation failed"),
+                        msg.clone(),
+                        Vec::new(),
+                    ));
+                }
                 self.older_undo_back();
                 // an undo's worker died: what it was to take away may be gone
                 let (host, gone) = std::mem::take(&mut self.undone_gone);
@@ -13664,6 +14057,13 @@ impl App {
             msg.push_str(crate::i18n::t(
                 " · 모두 원래대로 되돌림",
                 " · everything put back",
+            ));
+        }
+        if e.stranded.is_empty() {
+            self.tell_failure(Failure::new(
+                crate::i18n::t("이름 변경 실패", "Rename failed"),
+                msg.clone(),
+                Vec::new(),
             ));
         }
         self.status = Some(msg);
@@ -13735,6 +14135,12 @@ impl App {
         let copy = match res {
             Ok(c) => c,
             Err(e) => {
+                let name = remote.display().to_string();
+                self.tell_item_failure(
+                    crate::i18n::t("내려받기 실패", "Download failed"),
+                    &name,
+                    &e,
+                );
                 self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 return;
             }
@@ -14003,6 +14409,10 @@ impl App {
             status.push_str(&held_note(held.len()));
         }
         self.reload_both();
+        let label = self.queue.get(job.id).map_or("", |j| j.meta.kind.label());
+        if let Some(failure) = fail_glue::job_failure(job.kind, label, &report, &status) {
+            self.tell_failure(failure);
+        }
         self.status = Some(status);
         self.pump_queue();
     }
@@ -14057,6 +14467,7 @@ impl App {
             self.job_list.is_some(),
             self.alias_view.is_some(),
             self.props.open.is_some(),
+            self.server_ui.form.is_some(),
         ]
         .iter()
         .rev()
@@ -14782,6 +15193,9 @@ impl App {
                 " · skipped, original location unknown: {unknown}"
             ));
         }
+        if let Some(failure) = fail_glue::restore_failure(&result, unknown) {
+            self.tell_failure(failure);
+        }
         self.status = Some(status);
     }
 
@@ -14809,6 +15223,19 @@ impl App {
         if self.quit_guarded(&key) {
             return;
         }
+        // the delete question lies on the servers list: ← goes back to it,
+        // as Esc does (the buttons are reached with →, Tab or `y`)
+        let key = match self.dialog {
+            Some((_, PendingAction::ServerDelete { .. }))
+                if key.code == KeyCode::Left && key.modifiers.is_empty() =>
+            {
+                KeyEvent {
+                    code: KeyCode::Esc,
+                    ..key
+                }
+            }
+            _ => key,
+        };
         let before = self.ask_answered;
         self.dispatch_dialog_key(key);
         if self.ask_answered != before {
@@ -15291,6 +15718,7 @@ impl App {
                 let mode = spec.mode;
                 let rec = spec.recursive;
                 let what = perm_what(&format!("chmod {mode:04o}"), &paths);
+                let log = Arc::clone(&self.perm_failed);
                 self.spawn_perm(
                     crate::tr!(
                         "권한 변경 중 ({:04o})…",
@@ -15310,7 +15738,10 @@ impl App {
                             ),
                         ),
                         None => local_perm_end(
-                            crate::perms::local_chmod(&paths, mode, rec, &cancel)?,
+                            fail_glue::keep_failed(
+                                &log,
+                                crate::perms::local_chmod(&paths, mode, rec, &cancel)?,
+                            ),
                             "권한 변경",
                             "chmod",
                         ),
@@ -15329,6 +15760,7 @@ impl App {
                 let rec = spec.recursive;
                 let n = paths.len();
                 let what = perm_what(&format!("chown {arg}"), &paths);
+                let log = Arc::clone(&self.perm_failed);
                 self.spawn_perm(
                     crate::tr!("소유자 변경 중 ({arg})…", "Changing owner ({arg})…"),
                     what,
@@ -15343,7 +15775,10 @@ impl App {
                             ),
                         ),
                         None => local_perm_end(
-                            crate::perms::local_chown(&paths, &spec, &cancel)?,
+                            fail_glue::keep_failed(
+                                &log,
+                                crate::perms::local_chown(&paths, &spec, &cancel)?,
+                            ),
                             "소유자 변경",
                             "chown",
                         ),
@@ -15549,6 +15984,18 @@ impl App {
                 self.delete_alias(&name);
             }
             (PendingAction::AliasDelete { .. }, _) => {}
+            (
+                PendingAction::ServerDelete {
+                    panel,
+                    name,
+                    file,
+                    seen,
+                },
+                result,
+            ) => {
+                let delete = result == DialogResult::Chosen(0);
+                self.answer_server_delete(panel, name, file, seen, delete);
+            }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Skip,
@@ -15585,6 +16032,8 @@ impl App {
             self.status = Some(crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into());
             return;
         };
+        // saying that nothing brings a permanent delete back is no failure
+        self.undo_refused = matches!(op, UndoOp::PermanentDelete { .. });
         self.undone_rename = match &op {
             UndoOp::Rename { from, to, .. } => Some((from.clone(), to.clone())),
             _ => None,
@@ -15957,7 +16406,8 @@ impl App {
         } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
             crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
         } else {
-            ui::draw(frame, &view);
+            let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
+            ui::draw_hosted(frame, &view, host, &self.owners);
             if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
                 monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
                 let label = crate::i18n::t("시스템 모니터", "System monitor");
@@ -16026,6 +16476,9 @@ impl App {
                 &self.theme,
             );
         }
+        if let Some(form) = &self.server_ui.form {
+            crate::server_form::render(frame, form, &self.theme);
+        }
         let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {
             let mut keys = crate::alias_view::Keys::of(&self.settings.keymap);
@@ -16051,6 +16504,7 @@ impl App {
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
+        self.draw_fail_box(frame);
         self.draw_hints(frame);
         self.draw_leader(frame);
         self.draw_hangul_notice(frame);
@@ -16430,14 +16884,18 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
 
 mod cleanup_glue;
 mod docker_glue;
+mod fail_glue;
 mod fetch_glue;
 mod goto_glue;
 mod hangul_glue;
+use crate::fail_box::Failure;
+use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
 mod hint_glue;
 mod leader_glue;
 mod location_glue;
 mod monitor_glue;
+mod server_glue;
 mod services_glue;
 mod start_glue;
 mod sudoedit_glue;
@@ -17776,11 +18234,12 @@ mod tests {
             // stopped, as asked for: how far it got
             let (clean, text) = end(Some(Ok(PermEnd::Cancelled("chmod: 3".into()))));
             assert!(clean && text == "hdir: chmod: 3\n", "{text}");
-            // failed: safe for a terminal, on one line, and a non-zero exit
+            // failed: safe for a terminal, further lines indented under the
+            // first (none of them can pass for one of ours), a non-zero exit
             let (clean, text) = end(Some(Err("a\nb\u{1b}[31m".into())));
             assert!(!clean, "{text}");
             assert!(
-                text.starts_with("hdir: a b") && !text.contains('\u{1b}'),
+                text.starts_with("hdir: a\n  b") && !text.contains('\u{1b}'),
                 "{text:?}"
             );
             // still going when the time is up
@@ -33151,7 +33610,7 @@ mod tests {
 
         pub(super) struct FakeSsh {
             master_up: AtomicBool,
-            auth_ok: AtomicBool,
+            pub(super) auth_ok: AtomicBool,
             down: AtomicBool,
             pub(super) interactive: Mutex<Vec<Vec<String>>>,
             checks: Mutex<usize>,
@@ -35872,6 +36331,8 @@ mod tests {
             assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
             let note = app.queue.get(1).unwrap().note.clone().unwrap();
             assert!(note.contains("서버 연결이 끊겨"), "{note}");
+            let b = app.fail_box.waiting().next().expect("a box");
+            assert!(b.details.iter().any(|d| d.contains("f.txt")), "{b:?}");
             assert_eq!(app.queue.waiting(), 0);
             // even when the connection is back (the same session revived),
             // the failed job does not run
@@ -40460,11 +40921,13 @@ mod tests {
             focus(app, name);
             confirm_to(app, KeyCode::F(5), "no-such-folder");
             wait_idle(app);
+            app.dismiss_failures(); // its box is read
         }
 
         /// F8 on `cursor`, with `more` added to what is asked about, then
         /// yes: the second question's text.
         fn ask_trash(app: &mut App, cursor: &str, more: &[PathBuf]) -> String {
+            app.dismiss_failures(); // its box is read
             focus(app, cursor);
             press(app, KeyCode::F(8));
             let Some((_, PendingAction::Trash { paths })) = app.dialog.as_mut() else {
@@ -40612,6 +41075,7 @@ mod tests {
         /// F8 with what is asked about replaced by `paths`.
         #[cfg(unix)]
         fn f8_on(app: &mut App, paths: &[PathBuf]) {
+            app.dismiss_failures(); // its box is read
             focus(app, "d");
             press(app, KeyCode::F(8));
             let Some((_, PendingAction::Trash { paths: asked })) = app.dialog.as_mut() else {
@@ -41269,6 +41733,7 @@ mod tests {
                 "x · 문제 2",
                 "the skip counts too"
             );
+            app.dismiss_failures(); // its box is read
             // the running line says so while jobs go on; the list shows it
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             press(&mut app, KeyCode::Char('j')); // not a list key: ignored
@@ -41770,6 +42235,7 @@ mod tests {
             focus(&mut app, "a.txt");
             confirm_to(&mut app, KeyCode::F(5), "no-such-folder"); // copy a.txt: fails
             wait_idle(&mut app);
+            app.dismiss_failures(); // its box is read
             assert_eq!(state_of(&app, 1), State::Failed);
             focus(&mut app, "a.txt");
             press(&mut app, KeyCode::F(8));
@@ -41806,6 +42272,7 @@ mod tests {
             focus(&mut app, "a.txt");
             confirm_to(&mut app, KeyCode::F(5), "no-such-folder");
             wait_idle(&mut app);
+            app.dismiss_failures(); // its box is read
             assert_eq!(state_of(&app, 1), State::Failed);
             focus(&mut app, "d");
             press(&mut app, KeyCode::F(8));
@@ -42825,6 +43292,9 @@ mod tests {
             fs::remove_file(tmp.path().join("src/b.txt")).unwrap();
             release(&mut app);
             wait_idle(&mut app);
+            let b = app.fail_box.waiting().next().expect("a box waits");
+            assert!(b.title.contains("실패"), "{b:?}");
+            app.dismiss_failures(); // its box is read
             press(&mut app, KeyCode::Esc); // closed without ever drawing the failure
             assert!(app.queue.has_problem(), "still there to be seen");
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
@@ -43745,6 +44215,42 @@ mod tests {
             assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
             let said = String::from_utf8(out).unwrap();
             assert_eq!(said.matches("파일 작업 오류").count(), 1, "{said}");
+        }
+
+        #[test]
+        fn a_trash_job_that_fails_during_the_exit_wait_lists_every_item_once() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let meta = tasks::Meta {
+                kind: tasks::Kind::Trash,
+                destructive: true,
+                ..Default::default()
+            };
+            let id = app.queue.enqueue(meta, dummy_queued()).id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            tx.send(BgResult::Trash(crate::trash::TrackedDelete {
+                results: vec![
+                    (PathBuf::from("a b"), Err("busy one".into())),
+                    (PathBuf::from("한"), Err("busy two".into())),
+                ],
+                undo: vec![],
+                lost: 0,
+            }))
+            .unwrap();
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            for want in ["a b: busy one", "한: busy two", "실패 2개"] {
+                assert_eq!(said.matches(want).count(), 1, "{want}: {said}");
+            }
+            assert_eq!(said.matches("busy one").count(), 1, "{said}");
+            assert_eq!(said.lines().count(), 3, "{said}");
         }
 
         #[test]
@@ -47057,6 +47563,7 @@ mod tests {
             }
             press(app, KeyCode::Enter);
             wait_idle(app);
+            app.dismiss_failures(); // its box is read
             assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
         }
 
@@ -47199,6 +47706,7 @@ mod tests {
         /// with it, then yes to both questions.
         #[cfg(unix)]
         fn purge_with(app: &mut App, cursor: &str, more: &[(PathBuf, PermKind)]) {
+            app.dismiss_failures(); // its box is read
             cursor_to(app, cursor);
             shift(app, KeyCode::F(8));
             calm(app);
@@ -47294,6 +47802,7 @@ mod tests {
         /// Shift+F8 on `cursor` (with `targets` instead, when given), yes: the
         /// job lines of the second question.
         fn ask_purge(app: &mut App, cursor: &str, instead: &[PathBuf]) -> Vec<String> {
+            app.dismiss_failures(); // its box is read
             cursor_to(app, cursor);
             shift(app, KeyCode::F(8));
             calm(app);
@@ -47345,6 +47854,7 @@ mod tests {
             }
             press(app, KeyCode::Enter);
             wait_idle(app);
+            app.dismiss_failures(); // its box is read
             app.panels[0] = Panel::new(back);
         }
 
@@ -47671,6 +48181,7 @@ mod tests {
             wait_job(&mut app);
             assert!(root.join("adir").join("inner.txt").exists());
             assert!(root.join("f.txt").exists(), "the whole batch is refused");
+            app.dismiss_failures(); // its box is read
             let st = app.status.clone().unwrap();
             assert!(
                 st.contains("시스템 폴더는 영구 삭제할 수 없음: ") && st.contains("adir"),
@@ -49328,6 +49839,9 @@ mod tests {
     #[path = "update_tests.rs"]
     mod update_tests;
 
+    #[path = "fail_tests.rs"]
+    mod failed_work;
+
     #[path = "cleanup_tests.rs"]
     mod cleanup_view_app;
 
@@ -49357,6 +49871,8 @@ mod tests {
     mod leader_views;
     #[path = "location_tests.rs"]
     mod location_list;
+    #[path = "server_tests.rs"]
+    mod server_list;
     #[path = "third_tests.rs"]
     mod third_column;
     #[path = "trash_select_tests.rs"]

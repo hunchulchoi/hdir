@@ -1,0 +1,361 @@
+use super::*;
+use crate::assoc::AssocTable;
+use crate::classic::Columns;
+use crate::keymap::{Context, Keymap};
+use crate::panel::{Entry, EntryKind, Extra, Panel};
+use crate::theme::Theme;
+use crate::ui::{View, draw_hosted, fkey_bar};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+use unicode_width::UnicodeWidthStr;
+
+fn mac() -> Host {
+    Host::new("macOS", "macbook.local").unwrap()
+}
+
+fn keys(labels: &[&str]) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| ((i + 2).to_string(), l.to_string()))
+        .collect()
+}
+
+fn english() -> Vec<(String, String)> {
+    keys(&[
+        "Rename", "View", "Edit", "Copy", "Move", "Mkdir", "Del", "Menu",
+    ])
+}
+
+fn entry(name: &str, kind: EntryKind, owner: Option<&str>) -> Entry {
+    Entry {
+        name: name.into(),
+        os_name: name.into(),
+        kind,
+        size: 1,
+        modified: None,
+        mode: 0o600,
+        hidden: false,
+        extra: Extra {
+            owner: owner.map(Into::into),
+            ..Extra::default()
+        },
+    }
+}
+
+fn panel(owner: Option<&str>) -> Panel {
+    let mut p = Panel::new("/nowhere-hdir-test");
+    p.entries = vec![entry("secret.txt", EntryKind::File, owner)];
+    p.cursor = 0;
+    p
+}
+
+fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
+    let d = Columns::default_set();
+    let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
+    let view = View {
+        columns: [&d, &d],
+        third: None,
+        panels: [p, p],
+        active: 0,
+        status: None,
+        shell: "zsh",
+        assoc: &AssocTable::default(),
+        os: "macos",
+        mode: crate::config::Mode::Classic,
+        preview: None,
+        quick: false,
+        trash: [None, None],
+        theme,
+        panel_themes: [theme, theme],
+        fkeys: &bar,
+        cmdline: None,
+        now: None,
+        update: None,
+        icons: false,
+    };
+    let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
+    t.draw(|f| draw_hosted(f, &view, host, &Owners::default()))
+        .unwrap();
+    t.backend().buffer().clone()
+}
+
+/// A row as text; the second cell of a wide character is left out.
+fn row(b: &Buffer, y: u16) -> String {
+    let mut out = String::new();
+    let mut skip = 0;
+    for x in 0..b.area.width {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let s = b[(x, y)].symbol();
+        skip = s.width().saturating_sub(1);
+        out.push_str(s);
+    }
+    out
+}
+
+fn mdir() -> Theme {
+    crate::theme::builtin("mdir").unwrap()
+}
+
+#[test]
+fn linux_is_named_by_os_release() {
+    assert_eq!(
+        linux_name("PRETTY_NAME=\"Ubuntu 24.04\"\nNAME=\"Ubuntu\"\n"),
+        "Ubuntu"
+    );
+    assert_eq!(linux_name("NAME=\"Rocky Linux\"\n"), "Rocky Linux");
+    assert_eq!(linux_name("NAME=Fedora\n"), "Fedora");
+    assert_eq!(linux_name("NAME='Arch Linux'"), "Arch Linux");
+    assert_eq!(linux_name("ID=x\n"), "Linux");
+    assert_eq!(linux_name("NAME=\"\"\n"), "Linux");
+}
+
+#[test]
+fn the_computer_name_is_its_first_label_cleaned_and_cut() {
+    let k = english();
+    let shown = |n: &str| cell(&Host::new("macOS", n).unwrap(), 160, &k).unwrap();
+    assert_eq!(shown("macbook.local"), " macOS macbook ");
+    assert_eq!(shown("web.example.com"), " macOS web ");
+    assert_eq!(shown("a\x1bb"), " macOS a?b ");
+    let long = shown(&"x".repeat(60));
+    assert_eq!(long, format!(" macOS {}… ", "x".repeat(23)));
+    let wide = shown(&"한".repeat(30));
+    assert_eq!(wide, format!(" macOS {}… ", "한".repeat(11)));
+    assert_eq!(Host::new("macOS", ""), None);
+    assert_eq!(Host::new("macOS", ".local"), None);
+    let address = Host::new("macOS", "192.168.0.5").unwrap();
+    assert_eq!(address.name, "192.168.0.5");
+}
+
+#[test]
+fn the_os_goes_first_and_then_the_cell_when_room_is_short() {
+    let k = english();
+    let h = mac();
+    assert_eq!(cell(&h, 80, &k).as_deref(), Some(" macOS macbook "));
+    // "2Rename" needs 7 columns: 16 are spare for the cell and its divider
+    let long_name = Host::new("macOS", &"m".repeat(13)).unwrap();
+    let got = cell(&long_name, 80, &k).unwrap();
+    assert_eq!(got, format!(" {} ", "m".repeat(13)));
+    let longest = Host::new("macOS", &"m".repeat(40)).unwrap();
+    assert_eq!(cell(&longest, 70, &k), None);
+}
+
+#[test]
+fn an_owner_is_cleaned_and_cut_to_twelve_columns() {
+    assert_eq!(owner_label("choi").as_deref(), Some("choi"));
+    assert_eq!(
+        owner_label("abcdefghijklmnop").as_deref(),
+        Some("abcdefghijk…")
+    );
+    assert_eq!(
+        owner_label("가나다라마바사").as_deref(),
+        Some("가나다라마…")
+    );
+    assert_eq!(owner_label("a\nb").as_deref(), Some("a?b"));
+    assert_eq!(owner_label(""), None);
+}
+
+#[test]
+fn the_top_line_names_the_computer_and_keeps_every_key_label() {
+    let p = panel(None);
+    let theme = mdir();
+    let plain = screen(&p, None, &theme, 80);
+    let b = screen(&p, Some(&mac()), &theme, 80);
+    let top = row(&b, 0);
+    assert!(top.starts_with(" macOS macbook │2"), "{top}");
+    let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
+    for (k, l) in &bar[1..9] {
+        assert!(top.contains(&format!("{k}{l}")), "{k}{l}: {top}");
+    }
+    assert_eq!(top.width(), 80, "{top}");
+    for y in 1..12 {
+        assert_eq!(row(&b, y), row(&plain, y), "no other line moves");
+    }
+}
+
+#[test]
+fn without_a_host_the_top_line_is_the_old_one() {
+    let b = screen(&panel(None), None, &mdir(), 80);
+    assert!(row(&b, 0).starts_with('2'), "{}", row(&b, 0));
+}
+
+#[test]
+fn the_owner_follows_the_permissions() {
+    let theme = mdir();
+    let b = screen(&panel(Some("choi")), None, &theme, 80);
+    let info = row(&b, 11);
+    assert!(info.contains(" rw------- │ choi │"), "{info}");
+    let b = screen(&panel(None), None, &theme, 80);
+    assert!(row(&b, 11).contains(" rw------- │   "), "{}", row(&b, 11));
+}
+
+#[test]
+fn the_owner_is_left_out_before_anything_else() {
+    let theme = mdir();
+    let cells = |line: &str| -> Vec<String> {
+        line.split('│')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    let mut shown = 0;
+    for w in 20..80 {
+        let with = row(&screen(&panel(Some("choi")), None, &theme, w), 11);
+        let mut got = cells(&with);
+        let before = got.len();
+        got.retain(|c| c != "choi");
+        shown += before - got.len();
+        let without = row(&screen(&panel(None), None, &theme, w), 11);
+        assert_eq!(got, cells(&without), "{w}: {with}");
+    }
+    assert!(shown > 0 && shown < 60, "{shown}");
+}
+
+#[test]
+fn the_parent_row_has_no_owner() {
+    let mut p = panel(Some("choi"));
+    p.entries[0] = entry("..", EntryKind::Parent, Some("choi"));
+    let b = screen(&p, None, &mdir(), 80);
+    assert!(!row(&b, 11).contains("choi"), "{}", row(&b, 11));
+}
+
+#[test]
+fn the_name_stands_out_from_the_keys_and_reads_in_every_theme() {
+    for name in [
+        "mdir",
+        "mdir-blue",
+        "mdir-red",
+        "mdir-green",
+        "dark",
+        "light",
+    ] {
+        let theme = crate::theme::builtin(name).unwrap();
+        let b = screen(&panel(None), Some(&mac()), &theme, 80);
+        let cell = &b[(1, 0)];
+        assert_ne!(cell.bg, theme.fkey_label_bg, "{name}");
+        assert_ne!(cell.bg, theme.fkey_num_bg, "{name}");
+        let c = crate::compare_view::contrast(cell.fg, cell.bg).unwrap();
+        assert!(c >= 3.0, "{name}: {c}");
+    }
+}
+
+/// The real program, with a config of its own and a made-up computer name.
+fn app_screen(config: &str) -> (tempfile::TempDir, tempfile::TempDir, crate::app::App) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("한글 'q' d.txt"), b"x").unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(cfg.path().join("config.toml"), config).unwrap();
+    let mut app = crate::app::App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    app.enable_host_info();
+    app.set_host(Some(mac()));
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.tick();
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let listed = (0..20).any(|y| row(t.backend().buffer(), y).contains("한글"));
+        if listed || std::time::Instant::now() > end {
+            assert!(listed, "not listed");
+            return (dir, cfg, app);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn top_and_info(app: &mut crate::app::App) -> (String, String) {
+    app.handle_key(crossterm::event::KeyEvent::from(
+        crossterm::event::KeyCode::Down,
+    ));
+    bars(app)
+}
+
+fn bars(app: &mut crate::app::App) -> (String, String) {
+    let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    (row(t.backend().buffer(), 0), row(t.backend().buffer(), 19))
+}
+
+#[test]
+fn the_app_shows_host_and_owner_and_the_setting_hides_the_host() {
+    let (_d, _c, mut app) = app_screen("");
+    let (top, info) = top_and_info(&mut app);
+    assert!(top.starts_with(" macOS macbook │"), "{top}");
+    #[cfg(unix)]
+    {
+        let me = crate::panel::owner_for(unsafe { libc::getuid() });
+        let me = format!("│ {} │", owner_label(&me).unwrap());
+        assert!(!info.contains(&me), "nobody was asked yet: {info}");
+        let start = std::time::Instant::now();
+        while !bars(&mut app).1.contains(&me) {
+            assert!(start.elapsed().as_secs() < 30, "{me}: {}", bars(&mut app).1);
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = info;
+
+    let (_d, _c, mut app) = app_screen("[ui]\nshow_host = false\n");
+    let (top, _) = top_and_info(&mut app);
+    assert!(top.starts_with('2'), "{top}");
+}
+
+#[test]
+fn today_makes_way_for_the_owner_and_the_entry_never_does() {
+    let list = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let entry = "File 26-12-23 16:38 rw-------";
+    // each cell takes its text and three columns: 38 the entry, 7 the owner,
+    // 11 the date, 6 the weekday, 9 the clock
+    let cells = |owner: Option<&str>, room| {
+        let today = list("26-12-24 Wed 4:38pm");
+        info_cells(list(entry), owner.map(String::from), today, room).join(" ")
+    };
+    let all = format!("{entry} choi 26-12-24 Wed 4:38pm");
+    assert_eq!(cells(Some("choi"), 71), all);
+    assert_eq!(
+        cells(Some("choi"), 70),
+        format!("{entry} choi 26-12-24 4:38pm")
+    );
+    assert_eq!(cells(Some("choi"), 64), format!("{entry} choi 4:38pm"));
+    assert_eq!(cells(Some("choi"), 54), format!("{entry} choi 4:38pm"));
+    assert_eq!(cells(Some("choi"), 53), format!("{entry} choi"));
+    assert_eq!(cells(Some("choi"), 45), format!("{entry} choi"));
+    // no room at all: as without an owner
+    let without = format!("{entry} 26-12-24 Wed 4:38pm");
+    assert_eq!(cells(Some("choi"), 44), without);
+    assert_eq!(cells(None, 74), without);
+}
+
+/// A directory service that does not answer.
+#[cfg(unix)]
+#[test]
+fn a_lookup_that_hangs_holds_up_neither_the_listing_nor_the_screen() {
+    let (_d, _c, mut app) = app_screen("");
+    let (release, hold) = channel::<()>();
+    let hold = std::sync::Mutex::new(hold);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    app.owners = Owners::start(Arc::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = hold.lock().unwrap().recv();
+        "late".into()
+    }));
+    let start = std::time::Instant::now();
+    let (_, info) = top_and_info(&mut app);
+    for _ in 0..50 {
+        app.tick();
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert!(info.contains("rw-"), "the rest is there: {info}");
+    release.send(()).unwrap();
+    while !bars(&mut app).1.contains("│ late │") {
+        assert!(start.elapsed().as_secs() < 30, "{}", bars(&mut app).1);
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(asked, 1, "once for each user");
+}

@@ -144,22 +144,38 @@ fn run_runs(
     cancel: &AtomicBool,
     build: impl Fn(&[&[u8]]) -> Vec<u8>,
 ) -> Result<(), String> {
-    let mut first = Ok(());
+    // every line the server said, one per item it could not change
+    let mut said: Vec<String> = Vec::new();
+    let joined = |said: Vec<String>| match said.is_empty() {
+        true => Ok(()),
+        false => Err(said.join("\n")),
+    };
     for run in crate::remote::batches(paths, &build) {
         if cancel.load(Ordering::Relaxed) {
-            return first.and_then(|()| Err(crate::session::cancelled_msg().into()));
+            return joined(said).and_then(|()| Err(crate::session::cancelled_msg().into()));
         }
-        let ran = s
-            .exec_cancellable(&build(&run), cancel)
-            .map_err(|e| e.message())
-            .and_then(ok_or_stderr);
-        if let Err(e) = ran
-            && first.is_ok()
-        {
-            first = Err(e);
+        match s.exec_cancellable(&build(&run), cancel) {
+            Err(e) => said.push(e.message()),
+            Ok(out) if out.code == Some(0) => {}
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stderr);
+                let before = said.len();
+                said.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string),
+                );
+                if said.len() == before
+                    && let Err(e) = ok_or_stderr(out)
+                {
+                    said.push(e);
+                }
+            }
         }
+        said.truncate(crate::fail_box::MAX_ITEMS);
     }
-    first
+    joined(said)
 }
 
 /// Run `cmd`; a non-zero exit becomes the first stderr line.
@@ -3026,5 +3042,21 @@ mod tests {
                 "exit code 5"
             );
         });
+    }
+
+    #[test]
+    fn chmod_keeps_every_line_the_server_says() {
+        let fake = crate::testutil::FakeCmd::new(|_| {
+            crate::testutil::fail(1, "chmod: a b: no\nchmod: 한 'c': no\n")
+        });
+        let s = crate::testutil::session(fake);
+        let e = chmod(
+            &s,
+            0o644,
+            false,
+            &[PathBuf::from("/a b")],
+            &AtomicBool::new(false),
+        );
+        assert_eq!(e, Err("chmod: a b: no\nchmod: 한 'c': no".into()));
     }
 }

@@ -310,6 +310,8 @@ fn confirming_sends_the_kill_command_and_refreshes() {
     press(&mut app, KeyCode::Enter);
     wait_status(&mut app, "no error", |a| a.status.is_some());
     assert!(app.status.as_deref().unwrap().contains("not permitted"));
+    let b = app.fail_box.waiting().next().expect("a box");
+    assert!(b.details[0].contains("not permitted"), "{b:?}");
 }
 
 #[test]
@@ -394,6 +396,7 @@ fn a_process_that_is_not_the_listed_one_any_more_is_not_ended() {
     assert!(!app.status.as_deref().unwrap().is_empty());
     // gone: the same
     app.status = None;
+    app.dismiss_failures(); // its box is read
     spy.answer("ps", Ok(String::new()));
     press(&mut app, KeyCode::F(8));
     later(&mut app);
@@ -562,6 +565,7 @@ fn confirming_in_the_process_list_rechecks_the_name_then_sends_the_signal() {
     assert!(!spy.ran("kill"), "no signal for a reused pid");
     // the same process: the signal goes
     app.status = None;
+    app.dismiss_failures(); // its box is read
     spy.answer("ps", Ok("beta\n".into()));
     press(&mut app, KeyCode::F(8));
     later(&mut app);

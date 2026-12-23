@@ -470,6 +470,8 @@ pub struct UiConfig {
     pub third_column_min_width: u16,
     /// Git status badges in the panel rows (local folders in a repository).
     pub git_status: bool,
+    /// The OS and the computer name in front of the Classic F-key bar.
+    pub show_host: bool,
 }
 
 impl Default for UiConfig {
@@ -479,6 +481,7 @@ impl Default for UiConfig {
             third_column: ThirdColumn::default(),
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
+            show_host: true,
         }
     }
 }
@@ -525,6 +528,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
                     "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
+                )),
+            },
+            "show_host" => match val.as_bool() {
+                Some(b) => out.show_host = b,
+                None => warnings.push(crate::tr!(
+                    "config: [ui] show_host는 true/false여야 함, 무시",
+                    "config: [ui] show_host must be true or false, ignored"
                 )),
             },
             "git_status" => match val.as_bool() {
@@ -1048,7 +1058,7 @@ pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
 /// [`real_config_path`] for the user `euid`. Root goes exactly where the
 /// links that were looked at lead: asked again, they could be others.
 #[cfg(unix)]
-fn real_path_as(path: &Path, euid: u32) -> Result<PathBuf, String> {
+pub(crate) fn real_path_as(path: &Path, euid: u32) -> Result<PathBuf, String> {
     if euid != 0 {
         return followed(path);
     }
@@ -1137,9 +1147,7 @@ fn too_many_links(path: &Path) -> String {
     )
 }
 
-/// Make the config folder for a save, but not where its drive is missing.
-/// Blocking.
-pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
+fn not_lost(dir: &Path) -> Result<(), String> {
     if crate::start_files::is_lost(dir) {
         return Err(crate::tr!(
             "{}: 드라이브가 빠져 있음",
@@ -1147,7 +1155,39 @@ pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    Ok(())
+}
+
+/// Make the config folder for a save, but not where its drive is missing.
+/// Blocking.
+pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
+    not_lost(dir)?;
     std::fs::create_dir_all(real_dir(dir)?).map_err(|e| e.to_string())
+}
+
+/// Make hdir's folder in the cache, for this user alone: whichever part of
+/// hdir makes it, ssh's control sockets go there too, and need that (see
+/// [`crate::session::ensure_control_dir`]). Blocking.
+pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    if !dir.is_dir() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        // (what is made on the way is as private)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        not_lost(dir)?;
+        let dir = real_dir(dir)?;
+        let made = builder.create(&dir).and_then(|()| {
+            // (an odd umask takes from what this user may do, too)
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&dir)?
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+        });
+        return made.map_err(|e| e.to_string());
+    }
+    make_dir(dir)
 }
 
 /// The config folder to write in: for root where its links were seen to lead.
@@ -2332,6 +2372,16 @@ cmd = "x {}"
             assert_eq!(ui.keyboard_enhancement, want, "{text}");
             assert!(w.is_empty(), "{text}: {w:?}");
         }
+    }
+
+    #[test]
+    fn ui_show_host_is_on_unless_turned_off() {
+        assert!(ui_of("").0.show_host);
+        let (ui, w) = ui_of("[ui]\nshow_host = false\n");
+        assert!(!ui.show_host && w.is_empty(), "{w:?}");
+        let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
+        assert!(ui.show_host);
+        assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
     }
 
     #[test]
