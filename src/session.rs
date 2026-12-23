@@ -2767,7 +2767,8 @@ mod tests {
         let out = SystemCmd.run_logged(&argv);
         assert_eq!(out.code, Some(255));
         let why = last_words(&out.stderr).join("\n");
-        assert!(why.contains("127.0.0.1") && why.contains(&port), "{why:?}");
+        // (ssh.exe does not say where)
+        assert!(why.contains("Connection refused"), "{why:?}");
     }
 
     #[test]
