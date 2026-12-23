@@ -80,7 +80,7 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 | apt (Debian·Ubuntu) | `sudo apt-get update`, `sudo apt-get install --only-upgrade hdir` |
 | dnf (Fedora·RHEL 계열) | `sudo dnf upgrade --refresh hdir` |
 | `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir`는 `hdir-gui`가 함께 있으면 `--features gui`, `hdir-gui`에서는 `--features gui --bin hdir-gui`로 자신만) |
-| Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir를 끝낸 뒤 실행하세요. |
+| Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. |
 | winget (Windows, 등록된 뒤부터) | `winget upgrade --id hunchulchoi.hdir --exact --source winget`. 실행 중인 exe는 바꿀 수 없어 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. winget 심사를 거쳐 올라온 버전만 알립니다(릴리스보다 며칠 늦을 수 있음). 막 올라온 버전은 winget 목록에 나올 때까지 조금 더 걸릴 수 있습니다. |
 | 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
 

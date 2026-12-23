@@ -344,7 +344,7 @@ jobs:
           zip=hdir-${TAG#v}-x86_64-pc-windows-msvc.zip
           names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
           # winget knows the zip by its checksum, and one built again has
-          # another: the zip that is out stays
+          # another: the zip that is out stays, also when the tag has moved
           if printf '%s\n' "$names" | grep -Fxq -- "$zip"; then
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$zip" -D out
           else
