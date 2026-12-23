@@ -508,6 +508,7 @@ fn run_walk(
         device: Arc::clone(&cfg.env.device),
         alias: Arc::clone(&cfg.env.alias),
         keep: root.to_path_buf(),
+        away: cfg.env.folder.clone(),
         cancel: Arc::clone(cancel),
         threads: cfg.env.threads,
         files: true,
@@ -896,6 +897,8 @@ mod tests {
                 alias: Arc::new(|_| false),
                 threads: 2,
                 away: Arc::new(|_| false),
+                opened: Arc::new(|_| false),
+                folder: None,
             },
         }
     }

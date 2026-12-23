@@ -414,19 +414,15 @@ fn open_regular_with(
             p.display()
         )
     };
-    if before(p) {
-        return Err(cloud());
-    }
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let f = open.open(p).map_err(|e| err(&e))?;
-    let meta = f.metadata().map_err(|e| err(&e))?;
-    let gone = away(&meta);
-    if let Some(why) = reject(meta.is_file(), gone) {
-        return Err(if meta.is_file() { cloud() } else { err(&why) });
-    }
+    let asks = crate::cloud::Asks {
+        path: before,
+        opened: away,
+    };
+    let (f, meta) = crate::cloud::open_here(p, &asks).map_err(|why| match why {
+        crate::cloud::Refused::NotDownloaded => cloud(),
+        crate::cloud::Refused::NotRegular => err(&reject(false, false).unwrap_or_default()),
+        crate::cloud::Refused::Io(e) => err(&e),
+    })?;
     // a regular file: reads may block again like any other
     #[cfg(unix)]
     clear_nonblock(&f).map_err(|e| err(&e))?;

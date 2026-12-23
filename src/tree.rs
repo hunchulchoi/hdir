@@ -1634,6 +1634,8 @@ pub struct FindEnv {
     pub cap: usize,
     /// See [`WalkEnv::alias`].
     pub alias: crate::pwalk::AliasFn,
+    /// See [`crate::pwalk::Rules::away`].
+    pub away: Option<crate::cloud::AwayEntry>,
     /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
     pub threads: usize,
     pub counts: Arc<FindCounts>,
@@ -2218,6 +2220,7 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
             Arc::new(move |p: &Path| alias(&crate::platform::exact(p)))
         },
         keep: crate::platform::walk_root(&env.home),
+        away: env.away.clone(),
         cancel: Arc::clone(&env.cancel),
         threads: env.threads,
         files: false,
@@ -3996,6 +3999,7 @@ mod tests {
             home: q.home.clone(),
             cap: q.cap,
             alias,
+            away: None,
             threads: q.threads,
             counts: Arc::default(),
         };
@@ -4297,6 +4301,7 @@ mod tests {
             home: home.clone(),
             cap: 10,
             alias: alias_none(),
+            away: None,
             threads: 1,
             counts,
         };
@@ -5814,6 +5819,7 @@ mod tests {
             home: home.to_path_buf(),
             cap,
             alias: alias_none(),
+            away: None,
             threads,
             counts: Arc::clone(&counts),
         };
@@ -5952,6 +5958,7 @@ mod tests {
             home: root.join("h"),
             cap: 10,
             alias: alias_none(),
+            away: None,
             threads: 2,
             counts: Arc::default(),
         };
@@ -6013,6 +6020,7 @@ mod tests {
             home: home.to_path_buf(),
             cap,
             alias: alias_none(),
+            away: None,
             threads: 4,
             counts: Arc::clone(&counts),
         };

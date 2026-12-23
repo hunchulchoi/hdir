@@ -619,6 +619,7 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
 fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
     collect_marked(
         path,
+        &crate::cloud::listed_away,
         &crate::cloud::is_not_downloaded,
         &crate::cloud::path_not_downloaded,
         hashed,
@@ -629,19 +630,36 @@ fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, Strin
 /// leads to, is not downloaded (tests give their own).
 fn collect_marked(
     path: &Path,
+    listed: &dyn Fn(&Path) -> Option<crate::cloud::ListedEntry>,
     away: &dyn Fn(&std::fs::Metadata) -> bool,
     leads_away: &dyn Fn(&Path) -> bool,
     hashed: &mut dyn FnMut(u64),
 ) -> Result<Facts, String> {
-    let p = fs_path(path);
-    let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
-    let kind = kind_of(meta.file_type());
-    let mut f = Facts {
+    let named = || Facts {
         name: path
             .file_name()
             .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
             .into_owned(),
         path: Some(crate::platform::shown(path)),
+        ..Facts::default()
+    };
+    // any other look at it opens it, which may download it
+    if let Some(e) = listed(path) {
+        return Ok(Facts {
+            kind: if e.dir { Kind::Dir } else { Kind::File },
+            size: (!e.dir).then_some(e.size),
+            modified: e.modified,
+            accessed: e.accessed,
+            created: e.created,
+            attrs: Some(e.attributes),
+            not_downloaded: true,
+            ..named()
+        });
+    }
+    let p = fs_path(path);
+    let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+    let kind = kind_of(meta.file_type());
+    let mut f = Facts {
         kind,
         size: (kind != Kind::Dir).then_some(meta.len()),
         modified: meta.modified().ok(),
@@ -649,7 +667,7 @@ fn collect_marked(
         created: meta.created().ok(),
         // reading it would start a download: asked before anything is read
         not_downloaded: away(&meta),
-        ..Facts::default()
+        ..named()
     };
     #[cfg(unix)]
     {
@@ -1473,7 +1491,7 @@ mod tests {
                 };
                 path_marked(os, p, &attrs)
             };
-            let f = collect_marked(&link, &|_| false, &asked, &mut |_| {}).unwrap();
+            let f = collect_marked(&link, &|_| None, &|_| false, &asked, &mut |_| {}).unwrap();
             assert!(!f.not_downloaded);
             for (lang, label, want) in [
                 (Lang::En, "Target type", "cloud file, not downloaded"),
@@ -1484,7 +1502,7 @@ mod tests {
                 });
             }
         }
-        let here = collect_marked(&link, &|_| false, &|_| false, &mut |_| {}).unwrap();
+        let here = collect_marked(&link, &|_| None, &|_| false, &|_| false, &mut |_| {}).unwrap();
         en(|| assert_eq!(get(&rows(&here, &time), "Target type"), Some("File")));
     }
 
@@ -1981,7 +1999,7 @@ mod tests {
             assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         }
         let mut read = 0;
-        let f = collect_marked(&p, &|_| true, &|_| false, &mut |n| read += n).unwrap();
+        let f = collect_marked(&p, &|_| None, &|_| true, &|_| false, &mut |n| read += n).unwrap();
         assert_eq!(read, 0, "hashed");
         assert_eq!((f.content.as_ref(), f.sha256.as_ref()), (None, None));
         assert!(f.archive.is_none() && f.archive_note.is_none(), "{f:?}");
@@ -1996,8 +2014,33 @@ mod tests {
             });
         }
         // a downloaded one is read as before
-        let f = collect_marked(&p, &|_| false, &|_| false, &mut |_| {}).unwrap();
+        let f = collect_marked(&p, &|_| None, &|_| false, &|_| false, &mut |_| {}).unwrap();
         assert!(f.sha256.is_some() && f.content.is_some(), "{f:?}");
+    }
+
+    /// An entry that must not even be opened: what the listing told is all.
+    #[test]
+    fn what_the_listing_says_is_not_downloaded_is_not_opened() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(9_000_000);
+        // there is no such file: any look at it would fail
+        let p = Path::new("no-such-folder").join("한 글 it's.zip");
+        for dir in [false, true] {
+            let entry = crate::cloud::ListedEntry {
+                dir,
+                size: 7,
+                attributes: 0x4_0000,
+                modified: Some(at),
+                ..Default::default()
+            };
+            let never = |_: &std::fs::Metadata| -> bool { panic!("opened") };
+            let f = collect_marked(&p, &|_| Some(entry), &never, &|_| false, &mut |_| {});
+            let f = f.unwrap();
+            assert!(f.not_downloaded);
+            assert_eq!(f.name, "한 글 it's.zip");
+            assert_eq!(f.kind, if dir { Kind::Dir } else { Kind::File });
+            assert_eq!(f.size, (!dir).then_some(7));
+            assert_eq!((f.modified, f.attrs), (Some(at), Some(0x4_0000)));
+        }
     }
 
     #[test]

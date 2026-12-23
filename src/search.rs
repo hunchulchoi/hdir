@@ -6,6 +6,7 @@
 //! in no fixed order: [`sort_hits`] gives the order of a depth-first walk
 //! with names sorted in each folder.
 
+use crate::cloud::{Asks, Refused};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -187,7 +188,8 @@ pub struct Summary {
     pub skipped: usize,
     /// Files with more than [`PER_FILE`] matching lines (the rest not shown).
     pub trimmed: usize,
-    /// Files whose text was not searched: not downloaded.
+    /// Files whose text was not searched and folders not looked into: not
+    /// downloaded.
     pub not_downloaded: usize,
 }
 
@@ -247,26 +249,22 @@ enum Scan {
     Stopped,
     /// Could not be read, or is too big to read.
     Skipped,
+    /// Reading it would download it.
+    Away,
 }
 
 /// The lines of `path` that `needle` matches.
-fn scan(path: &Path, needle: &Needle, stop: &dyn Fn() -> bool) -> Scan {
+fn scan(path: &Path, needle: &Needle, asks: &Asks, stop: &dyn Fn() -> bool) -> Scan {
     use std::io::{BufRead, BufReader, Read};
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    // a file swapped for a FIFO since it was listed must not hold the open
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let Ok(file) = open.open(path) else {
-        return Scan::Skipped;
-    };
-    match file.metadata() {
-        Ok(m) if m.len() > MAX_FILE_BYTES => return Scan::Skipped,
+    // a file swapped for a FIFO since it was listed does not hold the open
+    let file = match crate::cloud::open_here(path, asks) {
+        Ok((_, m)) if m.len() > MAX_FILE_BYTES => return Scan::Skipped,
+        Ok((file, _)) => file,
+        Err(Refused::NotDownloaded) => return Scan::Away,
         // not a regular file after all: never read it
-        Ok(m) if !m.is_file() => return Scan::Miss,
-        Err(_) => return Scan::Skipped,
-        _ => {}
-    }
+        Err(Refused::NotRegular) => return Scan::Miss,
+        Err(Refused::Io(_)) => return Scan::Skipped,
+    };
     let mut reader = BufReader::with_capacity(MAX_CHUNK as usize, file);
     match reader.fill_buf() {
         Ok(head) if head[..head.len().min(SNIFF)].contains(&0) => return Scan::Miss,
@@ -348,6 +346,10 @@ pub struct Env {
     pub threads: usize,
     /// Files whose text is not read: reading would download them.
     pub away: crate::cloud::AwayPath,
+    /// [`Env::away`], asked of the opened file.
+    pub opened: crate::cloud::AwayOpened,
+    /// See [`crate::pwalk::Rules::away`].
+    pub folder: Option<crate::cloud::AwayEntry>,
 }
 
 impl Env {
@@ -357,6 +359,8 @@ impl Env {
             alias: Arc::new(crate::tree::volume_alias),
             threads: crate::pwalk::MAX_THREADS,
             away: Arc::new(crate::cloud::path_not_downloaded),
+            opened: Arc::new(crate::cloud::is_not_downloaded),
+            folder: crate::cloud::entry_rule(crate::cloud::here()),
         }
     }
 }
@@ -371,6 +375,7 @@ struct Finder {
     cancel: Arc<AtomicBool>,
     sink: Sink,
     away: crate::cloud::AwayPath,
+    opened: crate::cloud::AwayOpened,
     /// Hits reserved (at most [`MAX_RESULTS`]).
     found: AtomicUsize,
     skipped: AtomicUsize,
@@ -389,7 +394,7 @@ impl Finder {
         needle: Option<Needle>,
         cancel: Arc<AtomicBool>,
         sink: Sink,
-        away: crate::cloud::AwayPath,
+        env: &Env,
     ) -> Finder {
         Finder {
             root: root.to_path_buf(),
@@ -397,7 +402,8 @@ impl Finder {
             needle,
             cancel,
             sink,
-            away,
+            away: Arc::clone(&env.away),
+            opened: Arc::clone(&env.opened),
             found: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
             not_downloaded: AtomicUsize::new(0),
@@ -483,7 +489,11 @@ impl crate::pwalk::Visit for Finder {
         use crate::pwalk::Flow;
         // a folder (or a link to one) is a hit by its name, in a name search
         if self.needle.is_none() && self.name.filters(f.name, true) {
-            return self.emit(f.path, true);
+            return match f.away {
+                // what the listing told: the folder is not looked at
+                Some(md) => self.emit_line(f.path, true, None, (None, md.modified().ok())),
+                None => self.emit(f.path, true),
+            };
         }
         Flow::Continue
     }
@@ -515,11 +525,6 @@ impl crate::pwalk::Visit for Finder {
         if leaf.kind != LeafKind::File {
             return Flow::Skip;
         }
-        if (self.away)(leaf.path) {
-            // reading would download it
-            self.not_downloaded.fetch_add(1, Ordering::Relaxed);
-            return Flow::Skip;
-        }
         Flow::Continue
     }
 
@@ -534,7 +539,11 @@ impl crate::pwalk::Visit for Finder {
         let Some(needle) = &self.needle else {
             return Flow::Continue;
         };
-        match scan(path, needle, &|| self.stopped()) {
+        let asks = Asks {
+            path: &*self.away,
+            opened: &*self.opened,
+        };
+        match scan(path, needle, &asks, &|| self.stopped()) {
             Scan::Hits(lines, more) => {
                 let stat = stat_of(path, false);
                 for line in lines {
@@ -550,6 +559,10 @@ impl crate::pwalk::Visit for Finder {
             }
             Scan::Miss => Flow::Continue,
             Scan::Stopped => Flow::Quit,
+            Scan::Away => {
+                self.not_downloaded.fetch_add(1, Ordering::Relaxed);
+                Flow::Continue
+            }
             Scan::Skipped => {
                 self.skip();
                 Flow::Continue
@@ -559,6 +572,10 @@ impl crate::pwalk::Visit for Finder {
 
     fn failed(&self) {
         self.skip();
+    }
+
+    fn not_downloaded(&self, _path: &Path) {
+        self.not_downloaded.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -596,7 +613,7 @@ pub fn run_with(
         needle,
         Arc::clone(cancel),
         sink,
-        Arc::clone(&env.away),
+        env,
     ));
     let rules = crate::pwalk::Rules {
         hidden: query.show_hidden,
@@ -605,6 +622,7 @@ pub fn run_with(
         device: Arc::clone(&env.device),
         alias: Arc::clone(&env.alias),
         keep: root.to_path_buf(),
+        away: env.folder.clone(),
         cancel: Arc::clone(cancel),
         threads: env.threads,
         files: true,
@@ -861,6 +879,8 @@ mod tests {
             alias: Arc::new(|_| false),
             threads,
             away: Arc::new(|_| false),
+            opened: Arc::new(|_| false),
+            folder: None,
         }
     }
 
@@ -1115,6 +1135,44 @@ mod tests {
         let (hits, s) = search_arrival(t.path(), &q("*", None), &away);
         assert_eq!(hits.len(), 2);
         assert_eq!((s.skipped, s.not_downloaded), (0, 0));
+    }
+
+    #[test]
+    fn a_file_that_left_since_its_path_was_asked_about_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("here.txt"), "needle\n").unwrap();
+        fs::write(t.path().join("gone.txt"), "a needle\n").unwrap();
+        let env = Env {
+            opened: Arc::new(|m| m.len() == 9),
+            ..env(Arc::new(|_| None), 2)
+        };
+        let (hits, s) = search_arrival(t.path(), &q("*", Some("needle")), &env);
+        assert_eq!(rels(&hits), ["here.txt"]);
+        assert_eq!((s.skipped, s.not_downloaded), (0, 1));
+    }
+
+    #[test]
+    fn folders_that_are_not_downloaded_are_found_and_counted_but_not_entered() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["here", "한 글 it's"] {
+            fs::create_dir(t.path().join(d)).unwrap();
+            fs::write(t.path().join(d).join("in.txt"), "needle\n").unwrap();
+        }
+        let env = Env {
+            folder: Some(Arc::new(|p, _| p.ends_with("한 글 it's"))),
+            ..env(Arc::new(|_| None), 2)
+        };
+        for text in [None, Some("needle")] {
+            let (mut hits, s) = search_arrival(t.path(), &q("*", text), &env);
+            sort_hits(&mut hits);
+            let want: &[&str] = match text {
+                None => &["here", "here/in.txt", "한 글 it's"],
+                Some(_) => &["here/in.txt"],
+            };
+            let got: Vec<String> = rels(&hits).iter().map(|r| r.replace('\\', "/")).collect();
+            assert_eq!(got, want);
+            assert_eq!((s.skipped, s.not_downloaded), (0, 1));
+        }
     }
 
     #[test]
@@ -1388,10 +1446,20 @@ mod tests {
         fs::write(t.path().join("big.txt"), line.repeat(500)).unwrap();
         let polls = AtomicUsize::new(0);
         let stop = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
-        let r = scan(&t.path().join("big.txt"), &folded("needle"), &stop);
+        let r = scan(
+            &t.path().join("big.txt"),
+            &folded("needle"),
+            &Asks::BIDDEN,
+            &stop,
+        );
         assert!(matches!(r, Scan::Stopped));
         assert!(polls.load(Ordering::SeqCst) <= 5, "stopped inside the file");
-        let r = scan(&t.path().join("big.txt"), &folded("needle"), &|| false);
+        let r = scan(
+            &t.path().join("big.txt"),
+            &folded("needle"),
+            &Asks::BIDDEN,
+            &|| false,
+        );
         assert!(matches!(r, Scan::Miss));
     }
 
@@ -1463,7 +1531,7 @@ mod tests {
                     .map(|t| Needle::compile(t, false, false).unwrap()),
                 Arc::new(AtomicBool::new(false)),
                 Arc::clone(&sink),
-                Arc::new(|_| false),
+                &env(Arc::new(|_| None), 1),
             )
         };
         let leaf = |name: &'static str, path: &'static str, kind| Leaf {
@@ -1616,7 +1684,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             sink,
-            Arc::new(|_| false),
+            &env(Arc::new(|_| None), 1),
         );
         finder.emit(&gone, false);
         let got = got.lock().unwrap();

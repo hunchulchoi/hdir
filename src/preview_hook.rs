@@ -447,6 +447,10 @@ fn run_argv_with(
         // its own group, so the kill reaches what the command started
         cmd.process_group(0);
     }
+    // it runs because the cursor moved: the file may have gone to the cloud
+    // since it was asked about
+    #[cfg(target_os = "macos")]
+    crate::gitstat::no_downloads::in_child(&mut cmd);
     let spawn_error = |e: std::io::Error| RunError::Spawn(e.to_string());
     #[cfg(not(windows))]
     let mut child = cmd.spawn().map_err(spawn_error)?;
@@ -1269,5 +1273,43 @@ cmd = "cat"
                 ["abc"]
             );
         }
+    }
+
+    /// The command opens the file itself, after the last question about it.
+    /// In a process of its own that may download, as the test's own may have
+    /// started without.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hook_downloads_nothing() {
+        unsafe extern "C" {
+            fn setiopolicy_np(t: libc::c_int, s: libc::c_int, p: libc::c_int) -> libc::c_int;
+        }
+        const STAGE: &str = "HDIR_TEST_HOOK_IOPOLICY";
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(STAGE).is_none() {
+            let name = "preview_hook::tests::a_hook_downloads_nothing";
+            let mut c = std::process::Command::new(exe);
+            let out = c.args(["--exact", name, "--nocapture"]).env(STAGE, "1");
+            let out = out.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        // SAFETY: a plain call with constants of sys/resource.h.
+        assert_eq!(unsafe { setiopolicy_np(3, 0, 2) }, 0);
+        // (that test prints the policy when it is started this way)
+        let argv = [
+            "env".into(),
+            "HDIR_TEST_IOPOLICY=child".into(),
+            exe.into_os_string(),
+            "--exact".into(),
+            "gitstat::tests::a_child_downloads_nothing_and_hdir_keeps_its_policy".into(),
+            "--nocapture".into(),
+        ];
+        let wait = Duration::from_secs(60);
+        let c = run_argv(&argv, wait, Caps::DEFAULT, &AtomicBool::new(false)).unwrap();
+        let out = String::from_utf8_lossy(&c.bytes).into_owned();
+        assert!(out.contains("policy=1"), "{out}");
     }
 }
