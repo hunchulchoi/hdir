@@ -87,7 +87,7 @@ fn settings(cfg: &Path) -> Part {
     Part::Settings(Box::new(config::load_settings(Some(cfg))))
 }
 fn place(cfg: &Path) -> Part {
-    Part::Place(crate::restore::load(cfg))
+    Part::Place(crate::restore::find(cfg))
 }
 fn favorites(cfg: &Path) -> Part {
     Part::Favorites(crate::places::load_favorites_checked(Some(cfg)))
@@ -441,6 +441,60 @@ fn favorites_that_come_back_after_a_save_are_kept_aside_too() {
         assert_eq!(l.text("favorites.toml.bak"), FAVORITES, "{saved_first}");
         assert!(l.text("favorites.toml").contains("/more"));
     }
+}
+
+#[test]
+fn a_last_place_that_could_not_be_read_is_not_replaced() {
+    let newer = |_: &Path| {
+        Part::Place(crate::restore::Found {
+            unread: true,
+            ..Default::default()
+        })
+    };
+    let l = start(&[settings, newer, favorites, aliases, visits], true);
+    assert!(l.app.place_to_save().is_none());
+    let none = |_: &Path| {
+        Part::Place(crate::restore::Found {
+            absent: true,
+            ..Default::default()
+        })
+    };
+    let l = start(&[settings, none, favorites, aliases, visits], true);
+    assert!(l.app.place_to_save().is_some() && l.app.place_absent().is_some());
+    let l = start(&ALL, true);
+    assert!(l.app.place_to_save().is_some() && l.app.place_absent().is_none());
+}
+
+#[test]
+fn the_warnings_of_late_settings_are_shown() {
+    let mut l = late();
+    fs::write(l.cfg.join("config.toml"), "splash = 3\n").unwrap();
+    l.arrive(&ALL);
+    let about = |w: &str| w.contains("splash");
+    assert!(about(l.status()), "{:?}", l.app.status);
+    assert!(l.app.settings.warnings.iter().any(|w| about(w)));
+}
+
+#[test]
+fn a_reader_that_died_is_said_and_no_save_is_promised() {
+    let mut l = late();
+    l.add_favorite("/mine");
+    assert!(l.status().contains("읽은 뒤에 저장"));
+    l.config = channel().0;
+    assert!(l.app.tick(), "to be drawn");
+    let promised = |l: &Late| l.status().contains("읽은 뒤에 저장");
+    assert!(
+        !promised(&l) && l.status().contains("저장하지 않음"),
+        "{:?}",
+        l.app.status
+    );
+    l.app.status = None;
+    l.add_favorite("/other");
+    assert!(
+        !promised(&l) && l.status().contains("저장하지 않음"),
+        "{:?}",
+        l.app.status
+    );
 }
 
 #[test]

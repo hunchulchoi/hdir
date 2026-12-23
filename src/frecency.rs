@@ -345,12 +345,12 @@ pub fn load(dir: &Path) -> Loaded {
     match std::fs::metadata(&file) {
         Ok(m) if m.len() > MAX_FILE_BYTES => return broken,
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::default(),
+        Err(e) if crate::config::no_file(&file, &e) => return Loaded::default(),
         Err(_) => return broken,
     }
     match std::fs::read(&file).map(String::from_utf8) {
         Ok(Ok(text)) => parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
+        Err(e) if crate::config::no_file(&file, &e) => Loaded::default(),
         _ => broken,
     }
 }
