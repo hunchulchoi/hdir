@@ -295,14 +295,13 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
     checked_folders(dir, ask, b).map(|_| ())
 }
 
-/// [`check_repository`], and what the history and the lists of branches and
-/// stashes read as well: every ref, the log of the stash, and what each
-/// other work tree has checked out.
-pub fn check_refs(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+/// [`check_repository`], and what the list of branches reads as well: the
+/// branches (not the tags, of which there may be thousands), and what each
+/// work tree has checked out.
+pub fn check_branches(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
     let Some(common) = checked_folders(dir, ask, b)? else {
         return Ok(());
     };
-    b.need_way(ask, &common, Path::new("logs/refs/stash"))?;
     b.need(ask, &common.join("HEAD"))?;
     let trees = common.join("worktrees");
     b.need(ask, &trees)?;
@@ -311,11 +310,38 @@ pub fn check_refs(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
             b.need_way(ask, &trees, &Path::new(&name).join(file))?;
         }
     }
-    let mut left = vec![common.join("refs"), common.join("reftable")];
+    for refs in ["refs/heads", "refs/remotes", "reftable"] {
+        check_below(&common, refs, ask, b)?;
+    }
+    Ok(())
+}
+
+/// [`check_repository`], and what the list of stashes reads as well.
+pub fn check_stashes(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    let Some(common) = checked_folders(dir, ask, b)? else {
+        return Ok(());
+    };
+    for file in ["refs/stash", "logs/refs/stash"] {
+        b.need_way(ask, &common, Path::new(file))?;
+    }
+    check_below(&common, "reftable", ask, b)
+}
+
+/// Everything in the folder `rel` of `common`. A link in it is an error: git
+/// goes on behind it, to a place that nobody asked about (or in a circle).
+fn check_below(common: &Path, rel: &str, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    b.need_way(ask, common, Path::new(rel))?;
+    let mut left = vec![common.join(rel)];
     while let Some(at) = left.pop() {
         b.need(ask, &at)?;
-        // (a file has no names in it)
-        left.extend(names_in(&at)?.iter().map(|n| at.join(n)));
+        match std::fs::symlink_metadata(&at) {
+            Ok(md) if md.is_symlink() => return Err(Halt::Unknown),
+            // (a file has no names in it)
+            Ok(md) if md.is_dir() => left.extend(names_in(&at)?.iter().map(|n| at.join(n))),
+            Ok(_) => {}
+            Err(e) if nothing_there(&e) => {}
+            Err(_) => return Err(Halt::Unknown),
+        }
     }
     Ok(())
 }

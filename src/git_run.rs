@@ -50,9 +50,13 @@ pub fn system_run() -> Run {
 }
 
 fn run_with(more: Vec<(OsString, OsString)>) -> Run {
-    let mut envs: Vec<(OsString, OsString)> = [("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")]
-        .map(|(k, v)| (k.into(), v.into()))
-        .into();
+    let envs = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("LC_ALL", "C"),
+        // no `info/grafts`, which gives commits other parents
+        ("GIT_GRAFT_FILE", "/dev/null"),
+    ];
+    let mut envs: Vec<(OsString, OsString)> = envs.map(|(k, v)| (k.into(), v.into())).into();
     envs.extend(more);
     Arc::new(move |args, limits, stop| {
         let program = gitstat::git_program().ok_or(RunError::Missing)?;
@@ -284,6 +288,7 @@ impl Reader {
         }
         let filters = (self.run)(&gitstat::filters_args(dir), PLAIN, stop)?;
         let names = match filters.code {
+            _ if filters.truncated => None,
             // no such key
             Some(1) => Some(Vec::new()),
             Some(0) => gitstat::parse_filter_names(&filters.out),
@@ -341,26 +346,33 @@ impl Reader {
         skip: usize,
         stop: Stop,
     ) -> Result<Listed<Commit>, Trouble> {
-        self.refs_there(repo, stop)?;
+        self.there(repo, stop, gitcloud::check_repository)?;
         let done = self.ok(&git::log_args(&repo.top, tip, skip), PLAIN, stop)?;
         let items = git::parse_log(&done.out, done.truncated);
         let more = done.truncated || items.len() >= git::LOG_PAGE;
         Ok(Listed { items, more })
     }
 
-    /// The files a commit changed, against its first parent.
+    /// The files a commit changed, against its first parent; `None` when
+    /// that is not on this computer (the end of a shallow clone).
     pub fn commit_files(
         &self,
         repo: &Repo,
         commit: &Commit,
         stop: Stop,
-    ) -> Result<Listed<Change>, Trouble> {
+    ) -> Result<Option<Listed<Change>>, Trouble> {
+        if commit.parents.is_empty() {
+            let done = self.ok(&git::commit_args(&repo.top, &commit.oid), PLAIN, stop)?;
+            if git::has_parent(&done.out) {
+                return Ok(None);
+            }
+        }
         let args = git::changes_args(&repo.top, commit.parents.first(), &commit.oid);
         let done = self.ok(&args, PLAIN, stop)?;
-        Ok(Listed {
+        Ok(Some(Listed {
             items: git::parse_changes(&done.out, done.truncated),
             more: done.truncated,
-        })
+        }))
     }
 
     /// The files of a stash, those that were not tracked last.
@@ -383,7 +395,7 @@ impl Reader {
     }
 
     pub fn branches(&self, repo: &Repo, stop: Stop) -> Result<Listed<Branch>, Trouble> {
-        self.refs_there(repo, stop)?;
+        self.there(repo, stop, gitcloud::check_branches)?;
         // one branch to a commit that is gone fails the whole list, or keeps
         // git from ending: then their names alone
         let done = match self.ok(&git::branches_args(&repo.top), PLAIN, stop) {
@@ -399,7 +411,7 @@ impl Reader {
     }
 
     pub fn stashes(&self, repo: &Repo, stop: Stop) -> Result<Listed<Stash>, Trouble> {
-        self.refs_there(repo, stop)?;
+        self.there(repo, stop, gitcloud::check_stashes)?;
         let done = self.ok(&git::stashes_args(&repo.top), PLAIN, stop)?;
         Ok(Listed {
             items: git::parse_stashes(&done.out, done.truncated),
@@ -411,7 +423,13 @@ impl Reader {
     pub fn content(&self, repo: &Repo, oid: &Oid, stop: Stop) -> Result<Content, Trouble> {
         let done = (self.run)(&git::blob_args(&repo.top, oid), CONTENT, stop)?;
         if done.truncated {
-            return Ok(Content::TooLarge);
+            // (less than the limit: only its end did not come)
+            let full = done.out.len() >= CONTENT.out;
+            return if full {
+                Ok(Content::TooLarge)
+            } else {
+                Err(Trouble::TimedOut)
+            };
         }
         if done.code == Some(0) {
             return Ok(Content::Bytes(done.out));
@@ -425,12 +443,17 @@ impl Reader {
         Err(Trouble::Failed(reason(&done)))
     }
 
-    /// In a cloud folder: the files that name commits are downloaded.
-    fn refs_there(&self, repo: &Repo, stop: Stop) -> Result<(), Trouble> {
+    /// In a cloud folder: what `check` asks about is downloaded.
+    fn there(
+        &self,
+        repo: &Repo,
+        stop: Stop,
+        check: fn(&Path, &Ask, &mut Budget) -> Result<(), Halt>,
+    ) -> Result<(), Trouble> {
         if !repo.synced {
             return Ok(());
         }
-        self.asked(stop, |ask, b| gitcloud::check_refs(&repo.top, ask, b))
+        self.asked(stop, |ask, b| check(&repo.top, ask, b))
     }
 
     /// Ask about files, with a new allowance.
@@ -577,14 +600,22 @@ mod tests {
         let subjects: Vec<_> = log.items.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!((subjects, log.more), (vec!["second", "첫 커밋"], false));
         assert_eq!(r.log(&repo, &tip, 1, NEVER).unwrap().items, log.items[1..]);
-        let files = r.commit_files(&repo, &log.items[0], NEVER).unwrap().items;
+        let files = r
+            .commit_files(&repo, &log.items[0], NEVER)
+            .unwrap()
+            .unwrap()
+            .items;
         assert_eq!(files.len(), 1);
         assert_eq!(
             (files[0].path.to_str(), files[0].letter),
             (Some("한글 이름.txt"), 'M')
         );
         // the first commit has no parent: all its files are new
-        let files = r.commit_files(&repo, &log.items[1], NEVER).unwrap().items;
+        let files = r
+            .commit_files(&repo, &log.items[1], NEVER)
+            .unwrap()
+            .unwrap()
+            .items;
         assert_eq!(files.iter().map(|f| f.letter).collect::<String>(), "AA");
     }
 
@@ -642,7 +673,9 @@ mod tests {
         write(d, ".git/refs/heads/gone", &format!("{}\n", "a".repeat(40)));
         let run = run_with(alone());
         let brief: Run = Arc::new(move |args, limits, stop| {
-            let time = Duration::from_secs(3);
+            // the first form of the list alone may not end
+            let first = args.iter().any(|a| a.to_string_lossy().contains("subject"));
+            let time = Duration::from_secs(if first { 3 } else { 40 });
             run(args, Limits { time, ..limits }, stop)
         });
         let r = Reader::new(brief, None);
@@ -653,6 +686,110 @@ mod tests {
             .map(|b| (b.name.as_str(), b.current))
             .collect();
         assert_eq!(got, [("gone", false), ("main", true)]);
+    }
+
+    #[test]
+    fn what_was_committed_is_shown_and_not_a_replacement() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        for n in ["1", "2", "3"] {
+            write(d, "f", &format!("{n}\n"));
+            commit_all(d, n);
+        }
+        let r = reader();
+        let repo = r.open(d, NEVER).unwrap();
+        let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
+        let before = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let files = |c| r.commit_files(&repo, c, NEVER).unwrap().unwrap().items;
+        let last = files(&before.items[0]);
+        let Side::Blob { oid, .. } = &last[0].new else {
+            panic!("{last:?}")
+        };
+        let old = before.items[2].oid.as_str();
+        let first = files(&before.items[2]);
+        let Side::Blob { oid: other, .. } = &first[0].new else {
+            panic!("{first:?}")
+        };
+        git(d, &["replace", oid.as_str(), other.as_str()]);
+        git(d, &["replace", before.items[1].oid.as_str(), old]);
+        assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("3\n"));
+        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+        assert_eq!(files(&before.items[0]), last);
+        // the older way to say that a commit has other parents
+        git(d, &["replace", "-d", before.items[1].oid.as_str()]);
+        let graft = format!("{} {old}\n", tip.as_str());
+        write(d, ".git/info/grafts", &graft);
+        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+    }
+
+    #[test]
+    fn the_oldest_commit_of_a_shallow_clone_does_not_look_like_the_first() {
+        let Some(tmp) = repo() else { return };
+        let (d, other) = (tmp.path(), tempfile::tempdir().unwrap());
+        write(d, "f", "1\n");
+        commit_all(d, "one");
+        write(d, "g", "1\n");
+        commit_all(d, "two");
+        let r = reader();
+        let slashes = d.to_str().unwrap().replace('\\', "/");
+        let from = format!("file:///{}", slashes.trim_start_matches('/'));
+        let copy = other.path().join("copy");
+        let to = copy.to_str().unwrap();
+        git(other.path(), &["clone", "-q", "--depth=1", &from, to]);
+        for (at, known) in [(&copy, false), (&d.to_path_buf(), true)] {
+            let repo = r.open(at, NEVER).unwrap();
+            let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
+            let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+            assert_eq!(log.len(), if known { 2 } else { 1 });
+            let oldest = log.last().unwrap();
+            assert!(oldest.parents.is_empty());
+            let files = r.commit_files(&repo, oldest, NEVER).unwrap();
+            assert_eq!(files.map(|f| f.items.len()), known.then_some(1));
+        }
+    }
+
+    #[test]
+    fn a_repository_with_the_longer_hashes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+        write(d, "f", "1\n");
+        commit_all(d, "one");
+        write(d, "f", "2\n");
+        let r = reader();
+        let repo = r.open(d, NEVER).unwrap();
+        let (st, _) = r.status(&repo, NEVER).unwrap();
+        let tip = st.head.unwrap();
+        assert_eq!(tip.as_str().len(), 64);
+        let Side::Blob { oid, .. } = &st.items[0].change.old else {
+            panic!("{:?}", st.items)
+        };
+        assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("1\n"));
+        let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+        let files = r.commit_files(&repo, &log[0], NEVER).unwrap().unwrap();
+        assert_eq!(files.items.len(), 1);
+        assert_eq!(r.branches(&repo, NEVER).unwrap().items[0].oid, tip);
+    }
+
+    /// git goes through such a link, to a place nobody asked about.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_among_the_refs_is_not_followed() {
+        let tmp = git_folder();
+        let heads = tmp.path().join(".git/refs/heads");
+        std::fs::create_dir_all(&heads).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(elsewhere.path(), "b", "");
+        std::os::unix::fs::symlink(elsewhere.path(), heads.join("link")).unwrap();
+        let (r, calls) = cloudy(&[], TRACKED);
+        let repo = r.open(tmp.path(), NEVER).unwrap();
+        let before = calls.lock().unwrap().len();
+        let got = r.branches(&repo, NEVER).unwrap_err();
+        assert_eq!(got, Trouble::Cloud(Halt::Unknown));
+        assert_eq!(calls.lock().unwrap().len(), before);
     }
 
     #[test]
@@ -734,7 +871,11 @@ mod tests {
         git(d, &["commit", "-q", "-m", "later lib"]);
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
         let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
-        let files = r.commit_files(&repo, &log[0], NEVER).unwrap().items;
+        let files = r
+            .commit_files(&repo, &log[0], NEVER)
+            .unwrap()
+            .unwrap()
+            .items;
         let paths: Vec<_> = files.iter().map(|f| f.path.to_str().unwrap()).collect();
         assert_eq!(paths, [".gitmodules", "lib"]);
     }
@@ -873,29 +1014,37 @@ mod tests {
     }
 
     #[test]
-    fn the_history_and_the_lists_ask_about_every_ref() {
+    fn the_lists_ask_about_the_refs_they_read() {
         let tmp = git_folder();
         let tip = Oid::parse("a".repeat(40).as_bytes()).unwrap();
         write(tmp.path(), ".git/worktrees/w/HEAD", "ref: refs/heads/w\n");
         write(tmp.path(), ".git/worktrees/w/gitdir", "/w/.git\n");
-        for file in [
-            &["deep/v1"],
-            &["logs/refs/stash"],
-            &["worktrees/w/HEAD"],
-            &["worktrees/w/gitdir"],
+        write(tmp.path(), ".git/refs/heads/deep/b", "");
+        write(tmp.path(), ".git/refs/remotes/o/m", "");
+        // who reads the file: the list of branches, the stashes
+        for (file, branches, stashes) in [
+            (&["heads/deep/b"], true, false),
+            (&["remotes/o/m"], true, false),
+            (&["worktrees/w/HEAD"], true, false),
+            (&["worktrees/w/gitdir"], true, false),
+            (&["logs/refs/stash"], false, true),
+            (&["refs/stash"], false, true),
+            // (there may be thousands)
+            (&["deep/v1"], false, false),
         ] {
             let (r, calls) = cloudy(file, TRACKED);
             let repo = r.open(tmp.path(), NEVER).unwrap();
             let before = calls.lock().unwrap().len();
-            let away = Trouble::Cloud(Halt::NotDownloaded);
-            assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap_err(), away);
-            assert_eq!(r.branches(&repo, NEVER).unwrap_err(), away);
-            assert_eq!(r.stashes(&repo, NEVER).unwrap_err(), away);
-            assert_eq!(calls.lock().unwrap().len(), before, "{file:?}");
+            let away = Some(Trouble::Cloud(Halt::NotDownloaded));
+            let got = r.branches(&repo, NEVER).err();
+            assert_eq!(got, away.clone().filter(|_| branches), "{file:?}");
+            let got = r.stashes(&repo, NEVER).err();
+            assert_eq!(got, away.filter(|_| stashes), "{file:?}");
+            let ran = calls.lock().unwrap().len() - before;
+            assert_eq!(ran, usize::from(!branches) + usize::from(!stashes));
+            // the history starts at a hash
+            assert!(r.log(&repo, &tip, 0, NEVER).is_ok(), "{file:?}");
         }
-        let (r, _) = cloudy(&[], TRACKED);
-        let repo = r.open(tmp.path(), NEVER).unwrap();
-        assert!(r.log(&repo, &tip, 0, NEVER).is_ok());
         // from a linked work tree: what the main one has checked out
         let own = tmp.path().join(".git/worktrees/w");
         write(&own, "commondir", "../..\n");
@@ -924,11 +1073,15 @@ mod tests {
             let oid = Oid::parse("a".repeat(40).as_bytes()).unwrap();
             Reader::new(run, None).content(&repo, &oid, NEVER)
         };
-        let cut = Done {
+        let cut = |len: usize| Done {
+            code: Some(0),
+            out: vec![b'a'; len],
             truncated: true,
             ..Done::default()
         };
-        assert_eq!(one(cut), Ok(Content::TooLarge));
+        assert_eq!(one(cut(CONTENT.out)), Ok(Content::TooLarge));
+        // (its end did not come: not shown as if it were all)
+        assert_eq!(one(cut(3)), Err(Trouble::TimedOut));
         let failed = |err: &str| Done {
             code: Some(128),
             err: err.into(),
@@ -1134,7 +1287,11 @@ mod tests {
         let r = reader();
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
         let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
-        let files = r.commit_files(&repo, &log[0], NEVER).unwrap().items;
+        let files = r
+            .commit_files(&repo, &log[0], NEVER)
+            .unwrap()
+            .unwrap()
+            .items;
         let Side::Blob { oid, .. } = &files[0].old else {
             panic!("{files:?}")
         };

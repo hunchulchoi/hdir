@@ -107,12 +107,14 @@
   - 부분 복제 저장소에서 내용이 아직 없으면 `cat-file`이 실패한다(측정). 받아 오지 않는다. 손상된 내용도 git이 같은 말을 하므로 "이 컴퓨터에 없거나 읽을 수 없는 내용"이라고 보인다.
 - 저장소의 `.gitmodules`에 `ignore = all`이 있으면 `diff-tree`가 하위 저장소 변경을 말없이 뺀다(측정). `--ignore-submodules=none`으로 되살린다. 두 트리의 비교라 하위 저장소 안을 보지 않는다.
 - 없는 커밋을 가리키는 브랜치가 하나라도 있으면 `for-each-ref`가 목록 전체를 실패하거나, Windows에서는 끝나지 않는다(측정). 그때는 날짜와 제목 없이 이름만 다시 읽는다. 객체를 읽지 않아 실패하지 않는다.
+- **얕은 복제**(`--depth`)의 가장 오래된 커밋은 `%P`가 비어 첫 커밋처럼 보이고 `diff-tree --root`는 모든 파일을 추가로 낸다(측정). 부모가 없는 커밋은 `cat-file commit <oid>`로 원래 부모가 적혀 있는지 본다. 적혀 있으면 파일 목록 대신 "부모가 이 컴퓨터에 없음"이라고 보인다.
+- **SHA-256 저장소**도 연다(`extensions.objectformat`을 허용 목록에 넣음, 테스트로 고정). `extensions.refstorage`(reftable)는 아직 "모르는 설정"이다.
 - 특별한 항목: 하위 저장소(모드 160000)는 해시만, 심볼릭 링크(120000)는 가리키는 경로를 비교한다. 내용이 같고 모드만 다르면 "권한만 바뀜"이다. 충돌은 우리 쪽(2단계)과 작업 폴더를 비교한다. 추적 안 하는 파일은 빈 내용과 비교한다.
 - 병합 커밋: `diff-tree`는 병합에 아무것도 내지 않는다(측정). 첫 부모와 비교하고 화면에 그렇게 적는다.
 - stash의 추적 안 하던 파일은 셋째 부모에 있다(측정). `ls-tree -r -z <stash>^3`을 더한다.
 - `%aN`은 `--no-mailmap`을 줘도 mailmap을 적용한다(측정). `%an`만 쓴다.
 - 이름 바꾸기 찾기는 끈다. 옛 내용을 읽어야 해서 큰 저장소에서 느리고, 부분 복제에서는 없는 내용을 원격에 찾는다.
-- **기록 나눠 읽기**: 200개씩, 커서가 끝에 가까워지면 다음을 읽는다. 시작점은 창이 읽은 HEAD의 해시로 고정해 도중에 커밋이 생겨도 어긋나지 않는다. 첫 커밋 전이면 `log`를 부르지 않는다(오류로 끝난다, 측정).
+- **기록 나눠 읽기**: 200개씩, 커서가 끝에 가까워지면 다음을 읽는다. 시작점은 창이 읽은 HEAD의 해시로 고정해 도중에 커밋이 생겨도 어긋나지 않는다. 첫 커밋 전이면 `log`를 부르지 않는다(오류로 끝난다, 측정). 시작점이 해시라 브랜치와 태그를 읽지 않는다. `--no-decorate`를 준다.
   - 커밋 10만 개(Linux, 측정): 처음 7 ms, 1만 뒤 44 ms, 5만 뒤 187 ms, 9만 9천 뒤 361 ms. 직선 기록에 빈 커밋이라 실제 저장소는 더 느릴 수 있다. `--topo-order`는 첫 쪽부터 376 ms라 쓰지 않는다.
 - **취소**: 창을 닫거나 목록을 바꾸거나 다른 파일의 diff를 열면 앞의 명령을 끝낸다. 늦게 온 답은 요청 번호로 버린다.
 - 다시 읽는 때: 열 때, `r`, 창에서 한 동작 뒤, 터미널에서 돌아온 뒤. 주기로는 읽지 않는다.
@@ -120,7 +122,7 @@
 
 ### 실행기
 
-`gitstat::run_capture_env`는 취소가 없고 stderr를 버린다. `gitstat::Git`은 git이 도는 동안 잠금을 잡으므로 창이 함께 쓰면 배지와 서로 기다린다. 창은 `Git`을 거치지 않고, 이 함수에 취소 깃발과 stderr(64 KiB)를 더한 것을 쓴다. 배지 쪽 동작은 그대로다.
+`gitstat::run_capture_env`는 취소가 없고 stderr를 버린다. `gitstat::Git`은 git이 도는 동안 잠금을 잡으므로 창이 함께 쓰면 배지와 서로 기다린다. 창은 `Git`을 거치지 않고, 이 함수에 취소 깃발과 stderr(64 KiB)를 더한 것을 쓴다. 배지 쪽 동작은 그대로다. 다만 git이 끝났는데 200 ms 안에 출력의 끝이 오지 않으면 잘린 것으로 표시한다. Windows에서는 git을 job에 넣어 취소나 시간 초과 때 자식도 함께 끝낸다. 시작한 직후에 넣으므로 그 사이에 뜬 자식은 남을 수 있다(미리보기 훅의 방식은 시작마다 0.1초가 걸려 쓰지 않는다. 스레드 4,300개인 PC에서 측정).
 
 ## 4. 안전: 보기
 
@@ -132,7 +134,7 @@
 2. **끄기**: 공통 인자와 환경.
    - `-c core.fsmonitor=false -c protocol.allow=never --no-optional-locks`, 모든 필터 끄기(`neutralize_args`), `GIT_NO_LAZY_FETCH=1`, `GIT_DIR` 등 지우기: 지금 그대로.
    - 1a에서 배지에도 더한 것: `-c core.hooksPath=/dev/null`, `GIT_ALLOW_PROTOCOL=`(빈 값).
-   - 창에서 더하는 것: `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
+   - 창에서 더하는 것: `--no-replace-objects`와 `GIT_GRAFT_FILE=/dev/null`(`refs/replace`와 `info/grafts`가 있으면 커밋된 것과 다른 내용이나 부모를 보인다. 측정), `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
 
 확인한 것(측정):
 
@@ -159,7 +161,7 @@
 1. **목록 넓히기** (PR 1a, 이 문서와 함께): `branch.*.{base,description,pushremote,vscode-merge-base,gh-merge-base}`, `push.autosetupremote`, `remote.*.gh-resolved`, `fetch.prune`, `commit.gpgsign`, `core.hookspath`(훅 폴더를 끄는 인자와 함께). 값이 프로그램 이름이 아니거나 보기에서 쓰이지 않는 키만이다. 배지도 함께 좋아진다. 키마다 테스트를 둔다.
 2. **믿고 열기**: 그래도 걸리면 키 이름을 보이고 묻는다. 믿으면 허용 목록만 건너뛰고 "끄기"는 그대로 한다. 위 표가 그 경우다. 허용 목록은 우리가 모르는 키에 대비한 겹이므로 저절로 건너뛰지 않는다.
    - 믿은 저장소는 상태 폴더의 파일(0600)에 경로와 걸린 설정의 해시로 적는다. 해시는 키 이름과 **값**을 함께 넣어 만들고 값 자체는 적지 않는다. 키가 늘거나 `core.sshCommand` 같은 키의 값이 바뀌면 다시 묻는다. 배지는 이 기록을 쓰지 않는다.
-   - `core.worktree`가 저장소 밖을 가리키면 믿어도 열지 않는다. 저장소가 고른 다른 폴더의 파일을 보고 바꾸게 되기 때문이다. `rev-parse --show-toplevel`이 패널 폴더를 담고 있지 않으면 거절한다.
+   - `core.worktree`가 저장소 밖을 가리키면 믿어도 열지 않는다. 저장소가 고른 다른 폴더의 파일을 보고 바꾸게 되기 때문이다. `rev-parse --show-toplevel`이 패널 폴더를 담고 있지 않으면 거절한다. 이 검사는 1b-2에서 넣는다. 그 전에는 `core.worktree`가 허용 목록에 없어 그런 저장소가 열리지 않는다.
 
 ## 5. 단계 2: 바꾸기
 
@@ -186,7 +188,7 @@
 
 - `-`로 시작하는 이름은 쓰지 않는다. 목록에는 보이고, 고르면 이유를 알린다.
 - 원격은 `git remote`의 목록에 있고 url이 있는 이름만 쓴다. 사용자가 친 이름이나 `branch.*.remote`의 값(주소일 수 있음)을 그대로 넘기지 않는다.
-- 그래도 이름 앞에 `--`를 둔다. 하나를 빠뜨려도 다른 하나가 막는다. `fetch -- <이름>`은 실행하지 않았다(측정).
+- 이름 앞에 `--`도 둔다. 이것만으로는 막지 못하는 명령이 있다(`pull`, §6). 위의 거절이 먼저다.
 - 커밋과 stash는 이름이 아니라 해시로 넘긴다. 해시는 16진수 40자 또는 64자만 받는다. `stash drop`에는 hdir가 만든 `stash@{숫자}`만 넘긴다.
 - push의 대상은 `refs/heads/`로 시작하는 전체 이름이다.
 - 단계 1의 명령에는 이름이 들어가지 않는다. 모두 해시와 고정된 글자다.
@@ -242,7 +244,7 @@
 
 - 확인 창에 파일 이름(많으면 10개와 나머지 수)을 보이고, 기본 선택은 취소다.
 - **지금 내용을 휴지통으로 옮긴 뒤 되돌린다.** git에는 stage하지 않은 내용의 사본이 없어 그냥 되돌리면 찾을 수 없다. 추적 안 하는 파일은 휴지통으로 가는 것이 전부다.
-- 추적 안 하는 폴더(`notes/` 한 줄)에는 `.env` 같은 **무시된 파일**이 함께 있을 수 있고, 폴더를 옮기면 그것도 간다. 확인 창에 폴더 안의 파일 수와, 무시된 파일의 수와 이름을 따로 보인다(`status --ignored=matching --untracked-files=all -- <폴더>`).
+- 추적 안 하는 폴더(`notes/` 한 줄)에는 `.env` 같은 **무시된 파일**이 함께 있을 수 있고, 폴더를 옮기면 그것도 간다. 확인 창에 폴더 안의 파일 수와, 무시된 파일의 수와 이름을 따로 보인다(`status --ignored=matching --untracked-files=all -- <폴더>`). 목록이 한도(8 MiB)에서 잘리면 수 대신 "더 있음"을 보인다.
 - 휴지통에 넣지 못하면 버리지 않는다. 되돌리기에 실패하면 휴지통에 있다고 알린다.
 - stage한 변경과 충돌은 버리지 않는다. 먼저 unstage하게 한다.
 - stash 버리기도 묻고, 버린 stash의 해시를 상태 줄에 남긴다. `git stash apply <해시>`로 한동안 되살릴 수 있다.
@@ -252,11 +254,13 @@
 | 동작 | 명령 |
 |---|---|
 | fetch | `fetch --no-recurse-submodules -- <원격>` |
-| pull | `pull --ff-only --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>` |
+| pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only <해시>` |
 | push | `push --no-follow-tags --recurse-submodules=no -- <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위에 `-u`. 원격이 여럿이면 고른다 |
 
-- pull: 사용자 설정이 `pull.rebase=true`여도 `--ff-only`는 갈라진 기록을 바꾸지 않고 거절했다(측정).
+- **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
+- `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
+- 이 merge도 쓰기다. clean·smudge 필터와 `post-merge`, `post-index-change`, `reference-transaction` 훅을 실행했다(측정). §5의 "첫 쓰기 전에 한 번" 묻는 대상이다.
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
 - 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).
 - push 전에 원격 이름, **실제로 가는 주소**, 브랜치, 커밋 수를 보이고 묻는다. push는 `url`이 아니라 `pushurl`로 가고 여러 곳일 수 있다. `remote get-url --push --all -- <원격>`(`pushInsteadOf` 포함)의 결과를 모두 보이고, fetch 주소와 다르면 다르다고 적는다. 주소의 비밀번호 부분은 가린다. 측정에서도 `pushurl`이 둘이면 두 곳 모두에 올라갔다.

@@ -132,7 +132,7 @@ fn key_is_inert(key: &str) -> bool {
         ("push", None, v) => matches!(v, "default" | "autosetupremote"),
         ("fetch", None, v) => v == "prune",
         ("commit", None, v) => v == "gpgsign",
-        ("extensions", None, v) => v == "worktreeconfig",
+        ("extensions", None, v) => matches!(v, "worktreeconfig" | "objectformat"),
         ("gui", _, _) | ("color", _, _) => true,
         _ => false,
     }
@@ -474,6 +474,7 @@ pub struct Done {
     /// See [`Ran::code`].
     pub code: Option<i32>,
     pub out: Vec<u8>,
+    /// Over the limit, or its end did not come after the process was gone.
     pub truncated: bool,
     /// The start of what it said on stderr, when that was asked for.
     pub err: Vec<u8>,
@@ -562,6 +563,9 @@ pub fn run_until(
         std::io::ErrorKind::NotFound => RunError::Missing,
         _ => RunError::NotStarted(e.to_string()),
     })?;
+    // what it starts goes with it (unix: the group)
+    #[cfg(windows)]
+    let job = crate::preview_hook::contain_running(&child);
     let pid = child.id();
     crate::preview_hook::register_live(pid);
     let _live = crate::preview_hook::Live(pid);
@@ -613,8 +617,10 @@ pub fn run_until(
         match exited {
             Some(_) if eof => break,
             Some(at) if now >= at + GRACE => {
-                // a stray child still holds the pipe: end it
+                // a stray child still holds the pipe: end it. What is here
+                // may not be all
                 crate::preview_hook::kill_pids(&[pid]);
+                truncated = true;
                 break;
             }
             None if now >= end => {
@@ -632,6 +638,10 @@ pub fn run_until(
         };
         let room = ERR_CAP.saturating_sub(err.len());
         err.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.release();
     }
     Ok(Done {
         code,
@@ -950,13 +960,14 @@ impl Git {
             return Some(Verdict::NotRepo);
         };
         let cfg = (self.runner)(&config_args(dir))?;
-        if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
+        if cfg.code != Some(0) || cfg.truncated || !config_is_inert(&cfg.out) {
             return Some(Verdict::Unsafe);
         }
         // the user's own filters (global, system) are switched off for the
         // read: the allowlist has made sure there are none in the repository
         let filters = (self.runner)(&filters_args(dir))?;
         let names = match filters.code {
+            _ if filters.truncated => None,
             // 1: no such key
             Some(1) => Some(Vec::new()),
             Some(0) => parse_filter_names(&filters.out),
@@ -1315,6 +1326,8 @@ mod tests {
         .unwrap();
         assert_eq!(r.out, b"hi\n");
         assert_eq!(r.code, Some(0));
+        // nobody knows whether that was all
+        assert!(r.truncated);
         assert!(
             start.elapsed() < Duration::from_secs(4),
             "{:?}",
@@ -1815,6 +1828,7 @@ mod tests {
             "color.ui",
             "color.status.added",
             "extensions.worktreeconfig",
+            "extensions.objectformat",
             "branch.feat/x.base",
             "branch.main.description",
             "branch.main.pushremote",
@@ -1841,7 +1855,6 @@ mod tests {
             "core.attributesfile",
             "core.untrackedcache",
             "extensions.partialclone",
-            "extensions.objectformat",
             "lfs.extension.x.clean",
             "lfs.url",
             "filter.x.clean",
@@ -2024,13 +2037,30 @@ mod tests {
             ("out".into(), "why".into())
         );
         // a command that takes a minute, through another that waits for it
-        let slow = ["/C", "ping -n 60 127.0.0.1"];
+        // (which has the file open, and so keeps it from being removed)
+        let tmp = tempfile::tempdir().unwrap();
+        let held = tmp.path().join("held");
+        let ping = format!("ping -n 60 127.0.0.1>{}", held.display());
+        let slow = ["/C", ping.as_str()];
+        let gone = || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while std::fs::remove_file(&held).is_err() {
+                assert!(Instant::now() < end, "ping still runs");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
         let start = Instant::now();
-        let brief = Duration::from_millis(300);
+        let brief = Duration::from_secs(2);
         assert_eq!(run("cmd", &slow, brief, &|| false), Err(RunError::TimedOut));
+        gone();
         let begun = Instant::now();
-        let stop = || begun.elapsed() > brief;
+        let stop = || {
+            let now = begun.elapsed() > brief;
+            assert!(!now || std::fs::remove_file(&held).is_err(), "the control");
+            now
+        };
         assert_eq!(run("cmd", &slow, long, &stop), Err(RunError::Stopped));
+        gone();
         assert!(start.elapsed() < Duration::from_secs(30));
         let got = run("hdir-no-such-program", &[], long, &|| false);
         assert_eq!(got, Err(RunError::Missing));
@@ -2180,6 +2210,30 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         files_args: Arc<Mutex<Vec<Vec<String>>>>,
         /// What the status commands were given.
         status_args: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    /// Its end may name a program.
+    #[test]
+    fn settings_that_were_not_read_to_their_end_refuse() {
+        for cut in ["", "--list", "--get-regexp"] {
+            let asked = Arc::new(Mutex::new(false));
+            let status = Arc::clone(&asked);
+            let runner: Runner = Arc::new(move |args| {
+                let has = |name: &str| args.iter().any(|a| a == name);
+                let mut r = if has("rev-parse") {
+                    ran(0, b"true\n\n/r\n")
+                } else if has("status") {
+                    *status.lock().unwrap() = true;
+                    ran(0, b"## main\0")
+                } else {
+                    ran(0, b"")
+                };
+                r.truncated = has(cut);
+                Some(r)
+            });
+            Git::new(runner, Arc::new(Instant::now)).fetch(Path::new("/r"));
+            assert_eq!(*asked.lock().unwrap(), cut.is_empty(), "{cut}");
+        }
     }
 
     fn ran(code: i32, out: &[u8]) -> Ran {

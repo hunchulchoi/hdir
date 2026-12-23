@@ -133,9 +133,12 @@ fn words<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> + us
 }
 
 /// The start of every command that reads: what the badges give, in `dir`,
-/// with the filter drivers `filters` switched off, and no pager.
+/// with the filter drivers `filters` switched off, no pager, and every
+/// object as it is stored: `refs/replace` would put another in its place.
 fn read_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
-    let mut a = vec![OsString::from("--no-pager")];
+    let mut a: Vec<OsString> = words(["--no-pager", "--no-replace-objects"]).collect();
+    // (git tells of `info/grafts` even when [`crate::git_run`] has it off)
+    a.extend(words(["-c", "advice.graftFileDeprecated=false"]));
     a.extend(crate::gitstat::base_args(dir));
     a.extend(crate::gitstat::neutralize_args(filters));
     a
@@ -190,10 +193,12 @@ pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
 
 /// What keeps `log` and `stash list` from running a signature program,
 /// reading a mailmap or notes, or writing colours.
-const PLAIN_LOG: [&str; 5] = [
+/// (No decoration: it would read every ref.)
+const PLAIN_LOG: [&str; 6] = [
     "--no-show-signature",
     "--no-mailmap",
     "--no-notes",
+    "--no-decorate",
     "--no-color",
     "--encoding=UTF-8",
 ];
@@ -233,6 +238,21 @@ pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsStr
     a
 }
 
+/// `commit` as it is stored.
+pub fn commit_args(top: &Path, commit: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["cat-file", "commit", commit.as_str()]));
+    a
+}
+
+/// Does the answer to [`commit_args`] name a parent? [`Commit::parents`] is
+/// empty too for the oldest commit of a shallow clone.
+pub fn has_parent(out: &[u8]) -> bool {
+    out.split(|b| *b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.starts_with(b"parent "))
+}
+
 /// Every file of `commit` (the untracked files of a stash are one).
 pub fn tree_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
@@ -258,9 +278,10 @@ pub fn branch_names_args(top: &Path) -> Vec<OsString> {
 }
 
 fn for_each_ref(top: &Path, commit: &str) -> Vec<OsString> {
-    // (a flag for the work tree: its path may hold a newline)
+    // (a flag for the work tree: its path may hold a newline. The whole
+    // name of the upstream: for a short one git looks for tags of that name)
     let format = "--format=%(refname)%00%(objectname)%00%(HEAD)%00\
-                  %(if)%(worktreepath)%(then)+%(end)%00%(symref)%00%(upstream:short)%00";
+                  %(if)%(worktreepath)%(then)+%(end)%00%(symref)%00%(upstream)%00";
     let mut a = read_args(top, &[]);
     a.push("for-each-ref".into());
     a.push(format!("{format}{commit}").into());
@@ -532,6 +553,9 @@ pub fn parse_tree(out: &[u8], cut: bool) -> Vec<Change> {
 pub struct Branch {
     /// Without `refs/heads/` or `refs/remotes/`.
     pub name: String,
+    /// The whole name as git has it, which need not be UTF-8: what a
+    /// command is to be given, never [`Branch::name`].
+    pub refname: Vec<u8>,
     pub remote: bool,
     pub oid: Oid,
     pub current: bool,
@@ -540,6 +564,12 @@ pub struct Branch {
     pub upstream: Option<String>,
     pub time: i64,
     pub subject: String,
+}
+
+/// The name of a branch without the part that all have.
+fn bare(refname: &[u8]) -> Option<&[u8]> {
+    let local = refname.strip_prefix(b"refs/heads/");
+    local.or_else(|| refname.strip_prefix(b"refs/remotes/"))
 }
 
 /// The answer to [`branches_args`]: a line each, its fields with NULs
@@ -561,15 +591,14 @@ pub fn parse_branches(out: &[u8], cut: bool) -> Vec<Branch> {
             if !link.is_empty() {
                 return None;
             }
-            let local = name.strip_prefix(b"refs/heads/");
-            let bare = local.or_else(|| name.strip_prefix(b"refs/remotes/"))?;
             Some(Branch {
-                name: text(bare),
-                remote: local.is_none(),
+                name: text(bare(name)?),
+                refname: name.to_vec(),
+                remote: !name.starts_with(b"refs/heads/"),
                 oid: Oid::parse(oid)?,
                 current: head == b"*",
                 in_worktree: tree == b"+",
-                upstream: (!upstream.is_empty()).then(|| text(upstream)),
+                upstream: (!upstream.is_empty()).then(|| text(bare(upstream).unwrap_or(upstream))),
                 time: number(time).unwrap_or(0),
                 subject: text(subject),
             })
@@ -648,6 +677,7 @@ mod tests {
             blob_args(top, &o),
             log_args(top, &o, 400),
             changes_args(top, Some(&oid(B)), &o),
+            commit_args(top, &o),
             tree_args(top, &o),
             branches_args(top),
             branch_names_args(top),
@@ -674,6 +704,7 @@ mod tests {
             let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
             assert_eq!(a[0], "--no-pager");
             for guard in [
+                "--no-replace-objects",
                 "core.fsmonitor=false",
                 "protocol.allow=never",
                 "core.hooksPath=/dev/null",
@@ -961,7 +992,7 @@ mod tests {
                 "*",
                 "+",
                 "",
-                "origin/feat/x",
+                "refs/remotes/origin/feat/x",
                 "9",
                 "제목 | 글",
             ]),
@@ -993,6 +1024,29 @@ mod tests {
             2
         );
         assert!(parse_branches(b"", false).is_empty());
+        assert_eq!(b[2].refname, b"refs/remotes/origin/main");
+        // two names that look the same are still two
+        let odd = |c: u8| {
+            [
+                b"refs/heads/",
+                &[c][..],
+                b"\0",
+                A.as_bytes(),
+                b"\0\0\0\0\0\0\n",
+            ]
+            .concat()
+        };
+        let b = parse_branches(&[odd(0xfe), odd(0xff)].concat(), false);
+        assert_eq!(b[0].name, b[1].name);
+        assert_eq!(b[1].refname, b"refs/heads/\xff");
+    }
+
+    #[test]
+    fn a_parent_is_named_in_the_head_of_a_commit() {
+        let root = format!("tree {A}\nauthor a <b> 1 +0000\n\nparent {B}\n");
+        assert!(!has_parent(root.as_bytes()));
+        assert!(has_parent(format!("tree {A}\nparent {B}\n\n").as_bytes()));
+        assert!(!has_parent(b""));
     }
 
     #[test]
