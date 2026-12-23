@@ -423,37 +423,153 @@ fn unknown_settings_are_asked_about_once() {
     assert!(app.compare.is_none() && app.dialog.is_some());
 }
 
+/// What is inside the box whose title starts with `title`, without spaces.
+fn inside(shown: &str, title: &str) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let mut lines = shown.lines().skip_while(|l| !l.contains(title));
+    let head = lines.next().unwrap_or_else(|| panic!("{title}\n{shown}"));
+    let at = head.find(title).unwrap();
+    let left = head[..at].width();
+    let right = left + head[at..at + head[at..].find('┐').unwrap()].width();
+    let mut text = String::new();
+    for line in lines {
+        let mut x = 0;
+        for c in line.chars() {
+            if x == left && c == '└' {
+                return text;
+            }
+            if x > left && x < right && c != ' ' {
+                text.push(c);
+            }
+            x += c.width().unwrap_or(0);
+        }
+    }
+    panic!("the box has no end\n{shown}");
+}
+
 #[test]
 fn the_question_is_read_whole_at_every_width() {
     let Some(tmp) = odd() else { return };
+    let long = format!("strange.{}.end", "long-name-".repeat(10));
+    git(tmp.path(), &["config", &long, "1"]);
     for width in [40, 60, 80, 120] {
         let mut app = app_at(tmp.path());
-        screen(&mut app, width, 24);
+        screen(&mut app, width, 30);
         app.panel_action(Action::Git);
         loaded(&mut app);
-        let shown = screen(&mut app, width, 24);
+        let shown = screen(&mut app, width, 30);
         assert!(shown.contains("Enter 믿고 열기") && !shown.contains("Enter diff"));
         press(&mut app, KeyCode::Enter);
-        let shown = screen(&mut app, width, 24);
-        let squashed: String = shown
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '│' | '\n'))
-            .collect();
+        let shown = screen(&mut app, width, 30);
+        let text = inside(&shown, "┌ 모르는 설정이");
         for want in [
             "strange.key",
+            long.as_str(),
             "저장소를만든사람을믿을때만여세요.",
             "모르는키가하는일은알수없습니다.",
             "이설정이바뀌면다시묻습니다.",
             "[취소]",
         ] {
-            // (beside the box is the panel under it)
-            assert!(
-                width > 60 || squashed.contains(want),
-                "{width}: {want}\n{shown}"
-            );
+            assert!(text.contains(want), "{width}: {want}\n{shown}");
         }
-        assert!(width > 60 || !shown.contains("…"), "{width}\n{shown}");
+        assert!(!text.contains('…'), "{width}\n{shown}");
     }
+}
+
+/// The list is longer than the pane: what it lacks is said where it is seen.
+#[test]
+fn a_list_that_is_not_whole_says_so_at_the_top_and_in_the_title() {
+    let Some(tmp) = changed() else { return };
+    for i in 0..40 {
+        write(tmp.path(), &format!("new-{i:02}"), "1\n");
+    }
+    let mut app = open(tmp.path());
+    app.git.as_mut().unwrap().partial_for_test(3);
+    for key in [KeyCode::Home, KeyCode::End] {
+        press(&mut app, key);
+        let shown = screen(&mut app, 120, 24);
+        for want in ["45+", "더 있음", "내려받지 않은 파일 3개"] {
+            assert!(shown.contains(want), "{key:?}: {want}\n{shown}");
+        }
+    }
+}
+
+/// The folder it was opened on may go, and a repository inside another one
+/// may lose its `.git`: the pane is about the same repository.
+#[test]
+fn the_pane_stays_with_its_repository() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    let mut app = open(&d.join("src"));
+    std::fs::remove_dir_all(d.join("src")).unwrap();
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("D  src/a.rs"), "{shown}");
+
+    let inner = d.join("notes");
+    git(&inner, &["init", "-q"]);
+    let mut app = open(&inner);
+    assert!(screen(&mut app, 120, 24).contains("?  x"));
+    std::fs::rename(inner.join(".git"), inner.join("moved")).unwrap();
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("?  x") && !shown.contains("gone.txt"));
+    assert!(shown.contains("저장소가 없어졌습니다"), "{shown}");
+}
+
+#[test]
+fn the_cursor_follows_a_file_that_was_staged_elsewhere() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    git(tmp.path(), &["add", "한글 이름.txt"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("한글 이름.txt · stage됨"), "{shown}");
+}
+
+#[test]
+fn a_staged_file_that_is_gone_is_not_edited() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    write(d, "short-lived", "1\n");
+    git(d, &["add", "short-lived"]);
+    std::fs::remove_file(d.join("short-lived")).unwrap();
+    let mut app = open(d);
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "short-lived · stage됨");
+    press(&mut app, KeyCode::Char('e'));
+    assert!(!app.has_pending_edit());
+    assert!(app.status.as_ref().unwrap().contains("지워진"));
+}
+
+#[test]
+fn editing_a_file_elsewhere_leaves_the_cursor_of_the_panel() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    write(d, "tests/a.rs", "1\n");
+    write(d, "tests/z.rs", "1\n");
+    let mut app = open(&d.join("tests"));
+    app.editor_vars = (None, Some("vim".into()));
+    app.editor_runner = Arc::new(|_| Ok(()));
+    let place = |app: &App| {
+        let p = &app.panels[0];
+        p.entries[p.cursor].name.clone()
+    };
+    app.panels[0].cursor = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "z.rs")
+        .unwrap();
+    stand_on(&mut app, "src/a.rs · 바뀜");
+    press(&mut app, KeyCode::Char('e'));
+    app.run_edit(|f| Ok(f()));
+    settle(&mut app);
+    loaded(&mut app);
+    assert_eq!(place(&app), "z.rs");
 }
 
 #[test]
@@ -477,9 +593,10 @@ fn a_yes_that_cannot_be_kept_opens_this_once() {
         let shown = screen(&mut app, width, 40);
         let squashed: String = shown
             .lines()
-            .map(|l| l.rsplit('│').nth(1).unwrap_or_default().trim())
+            .flat_map(|l| l.rsplit('│').nth(1).unwrap_or_default().chars())
+            .filter(|c| *c != ' ')
             .collect();
-        for want in ["이번에만", "git-trust.toml", "읽기 실패"] {
+        for want in ["이번에만", "git-trust.toml", "읽기실패"] {
             assert!(squashed.contains(want), "{width}: {want}\n{shown}");
         }
         assert!(shown.contains("D  gone.txt"), "{shown}");
@@ -511,6 +628,7 @@ fn settings_that_come_later_are_asked_about_before_anything_is_read() {
     });
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("filter.late.clean") && !shown.contains("three"));
+    assert!(shown.contains("r: 다시 읽고 묻기"), "{shown}");
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
@@ -527,6 +645,9 @@ fn settings_that_come_later_are_asked_about_before_anything_is_read() {
     loaded(&mut app);
     assert!(screen(&mut app, 120, 24).contains("M  gone.txt"));
     assert!(!ran.exists());
+    // the program does run when git is asked the plain way
+    git(d, &["status"]);
+    assert!(ran.exists(), "the filter of this test");
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::compare_view::{CompareView, Computed};
 use crate::diff::{self, Outcome, Taken};
 use crate::git::{self, Item, Section, Side};
-use crate::git_run::{Content, Reader, Repo, Trouble};
+use crate::git_run::{Content, Reader, Refused, Repo, Trouble};
 use crate::i18n::t;
 
 /// How a git-lfs pointer starts, which git stores in place of the file.
@@ -47,6 +47,13 @@ pub fn view(
             let outcome = match open(&|| cancel.load(Ordering::Relaxed)) {
                 Ok(repo) => compare(&reader, &repo, &item, cancel)?,
                 Err(Trouble::Stopped) => Outcome::Cancelled,
+                Err(why @ Trouble::Settings(Refused { ask: Some(_), .. })) => {
+                    return Err(crate::tr!(
+                        "Git 창에서 r: 다시 읽고 묻기 · {}",
+                        "r in the Git pane: read again and ask · {}",
+                        why.text()
+                    ));
+                }
                 Err(why) => return Err(why.text()),
             };
             Ok(Computed::new(outcome))
@@ -87,8 +94,7 @@ fn compare(
     let [Some(old), Some(new)] = both else {
         return Ok(Outcome::Cancelled);
     };
-    let there = change.old != Side::None && change.new != Side::None;
-    if there && old.starts_with(LFS) != new.starts_with(LFS) {
+    if (old.starts_with(LFS) || new.starts_with(LFS)) && old != new {
         return Err(t(
             "git-lfs 파일: 저장소에는 포인터만 있어 비교할 수 없음",
             "A git-lfs file: git stores only a pointer, nothing to compare",
@@ -274,6 +280,21 @@ mod tests {
             .unwrap()
             .set_len(diff::MAX_BYTES + 1)
             .unwrap();
+        write(
+            d,
+            "new-film",
+            "version https://git-lfs.github.com/spec/v1\nx\n",
+        );
+        git(d, &["add", "new-film"]);
+        let new = compared(d, Section::Staged, "new-film").unwrap_err();
+        assert!(new.contains("git-lfs"), "{new}");
+        write(
+            d,
+            "film",
+            "version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 1\n",
+        );
+        let both = compared(d, Section::Changed, "film").unwrap_err();
+        assert!(both.contains("git-lfs"), "{both}");
         write(d, "film", "the film itself\n");
         let large = compared(d, Section::Changed, "big").unwrap_err();
         assert!(large.contains('8'), "{large}");

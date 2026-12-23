@@ -711,7 +711,8 @@ mod tests {
     fn a_path_of_git_on_this_computer() {
         let top = Path::new("/r/top");
         let there = |p: &str| on_disk(top, OsStr::new(p));
-        let want: PathBuf = ["/", "r", "top", "sub", "한글 이름.txt"].iter().collect();
+        let root = std::path::MAIN_SEPARATOR_STR;
+        let want: PathBuf = [root, "r", "top", "sub", "한글 이름.txt"].iter().collect();
         assert_eq!(there("sub/한글 이름.txt"), Some(want.clone()));
         // the separators are this system's, those of `top` too
         assert_eq!(

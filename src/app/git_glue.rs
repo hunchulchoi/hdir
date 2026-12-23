@@ -196,7 +196,11 @@ impl App {
             room,
         );
         let keys = refused.keys.iter().take(NAMED);
-        message.extend(keys.map(|k| format!("  {}", crate::compare_view::sanitize(k))));
+        for key in keys {
+            let key = crate::compare_view::sanitize(key);
+            let lines = crate::dialog::wrap_line(&key, room - 2);
+            message.extend(lines.iter().map(|l| format!("  {l}")));
+        }
         if let Some(more) = refused.keys.len().checked_sub(NAMED).filter(|n| *n > 0) {
             message.push(crate::tr!("  외 {more}개", "  and {more} more"));
         }

@@ -54,8 +54,10 @@ struct Shown {
 #[derive(Clone)]
 struct Opener {
     reader: Arc<Reader>,
-    /// The folder the pane was opened on: it stays with its repository.
+    /// The folder the pane was opened on, then the top of its repository.
     dir: PathBuf,
+    /// `dir` is the top of the repository the pane is about.
+    known: bool,
     /// The folder of `git-trust.toml`; `None`: a yes is for this pane only.
     trust: Option<PathBuf>,
     /// What the user said yes to in this pane.
@@ -72,7 +74,16 @@ impl Opener {
                     .as_deref()
                     .is_some_and(|folder| git_trust::load(folder).contains(seal))
         };
-        self.reader.open(&self.dir, &trusted, stop)
+        let repo = self.reader.open(&self.dir, &trusted, stop)?;
+        // another one around it, when its own `.git` is gone
+        if self.known && repo.top != self.dir {
+            return Err(Trouble::Failed(crate::tr!(
+                "저장소가 없어졌습니다. 그 자리는 이제 다른 저장소의 안입니다: {}",
+                "The repository is gone, and its folder is inside another one now: {}",
+                repo.top.display()
+            )));
+        }
+        Ok(repo)
     }
 
     fn look(&self, stop: &AtomicBool) -> Result<Shown, Trouble> {
@@ -142,6 +153,7 @@ impl GitPane {
             opener: Opener {
                 reader,
                 dir,
+                known: false,
                 trust,
                 yes: None,
             },
@@ -232,6 +244,8 @@ impl GitPane {
             Ok(shown) => {
                 let here = self.selected().map(place);
                 self.trouble = None;
+                self.opener.dir.clone_from(&shown.repo.top);
+                self.opener.known = true;
                 self.shown = Some(shown);
                 self.build(here);
             }
@@ -254,6 +268,16 @@ impl GitPane {
     pub fn rows_for_test(&self) -> usize {
         let items = self.rows.iter().filter(|r| matches!(r, Row::Item(_)));
         items.count()
+    }
+
+    /// As if git had more to tell than was read.
+    #[cfg(test)]
+    pub fn partial_for_test(&mut self, left_out: usize) {
+        if let Some(shown) = &mut self.shown {
+            shown.status.cut = true;
+            shown.left_out = left_out;
+        }
+        self.build(None);
     }
 
     fn items(&self) -> &[Item] {
@@ -297,22 +321,6 @@ impl GitPane {
                     t("맞는 파일 없음", "No file matches")
                 };
                 rows.push(Row::Note(text.into()));
-            }
-            if st.cut {
-                rows.push(Row::Note(
-                    t(
-                        "더 있음: 변경이 많아 일부만 읽음",
-                        "There are more: too many changes, some read",
-                    )
-                    .into(),
-                ));
-            }
-            if shown.left_out > 0 {
-                rows.push(Row::Note(crate::tr!(
-                    "내려받지 않은 파일 {}개는 확인하지 않음",
-                    "{} files that are not downloaded were not looked at",
-                    shown.left_out
-                )));
             }
         }
         self.rows = rows;
@@ -366,7 +374,7 @@ impl GitPane {
             Some(why) => return Outcome::Notice(why.text()),
             None => {}
         }
-        let (Some(item), Some(shown)) = (self.selected(), &self.shown) else {
+        let Some(item) = self.selected() else {
             return Outcome::None;
         };
         if item.folder {
@@ -378,15 +386,8 @@ impl GitPane {
                 .into(),
             );
         }
-        let (opener, was) = (self.opener.clone(), shown.repo.top.clone());
-        let open = move |stop: &dyn Fn() -> bool| {
-            let repo = opener.open(stop)?;
-            if repo.top == was {
-                Ok(repo)
-            } else {
-                Err(Trouble::Elsewhere(repo.top))
-            }
-        };
+        let opener = self.opener.clone();
+        let open = move |stop: &dyn Fn() -> bool| opener.open(stop);
         let reader = Arc::clone(&self.opener.reader);
         Outcome::Diff(Box::new(crate::git_diff::view(reader, open, item.clone())))
     }
@@ -422,11 +423,21 @@ impl GitPane {
         };
         if item.folder || item.change.is_submodule() {
             Outcome::Notice(t("폴더는 편집할 수 없음", "A folder cannot be edited").into())
-        } else if item.change.new == Side::None {
+        } else if item.change.new == Side::None || self.gone_since(item) {
             Outcome::Notice(t("지워진 파일", "The file is deleted").into())
         } else {
             Outcome::Edit(path)
         }
+    }
+
+    /// Staged, and then deleted in the work tree.
+    fn gone_since(&self, item: &Item) -> bool {
+        let gone = |i: &Item| {
+            i.section == Section::Changed
+                && i.change.new == Side::None
+                && i.change.path == item.change.path
+        };
+        item.section == Section::Staged && self.items().iter().any(gone)
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
@@ -594,7 +605,9 @@ impl GitPane {
             title += &format!(" · {head}");
         }
         if self.shown.is_some() {
-            title += &crate::tr!(" · 변경 {}", " · {} changed", self.items().len());
+            let more = self.shown.as_ref().is_some_and(|s| s.status.cut);
+            let n = format!("{}{}", self.items().len(), if more { "+" } else { "" });
+            title += &crate::tr!(" · 변경 {n}", " · {n} changed");
         }
         if !self.filter.is_empty() {
             title += &format!(" · /{}", self.filter);
@@ -649,7 +662,7 @@ impl GitPane {
     }
 
     /// What is told above the list: why it is not there or old, what to do,
-    /// and that a yes was not kept. Whether it is trouble comes with it.
+    /// that a yes was not kept, and what the list lacks. Whether it is trouble comes with it.
     fn told(&self, width: usize) -> Vec<(bool, String)> {
         let room = width.saturating_sub(2);
         let mut said = Vec::new();
@@ -668,6 +681,25 @@ impl GitPane {
                     "Open this time only, the answer was not kept: {why}"
                 ),
             ));
+        }
+        if let Some(shown) = &self.shown {
+            if shown.status.cut {
+                let text = t(
+                    "더 있음: 변경이 많아 일부만 읽음",
+                    "There are more: too many changes, some read",
+                );
+                said.push((false, text.into()));
+            }
+            if shown.left_out > 0 {
+                said.push((
+                    false,
+                    crate::tr!(
+                        "내려받지 않은 파일 {}개는 확인하지 않음",
+                        "{} files that are not downloaded were not looked at",
+                        shown.left_out
+                    ),
+                ));
+            }
         }
         let lines = |(bad, text): (bool, String)| {
             wrap(&sanitize(&text), room)

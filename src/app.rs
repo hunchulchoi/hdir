@@ -1239,6 +1239,9 @@ pub struct EditJob {
     pub argv: Vec<OsString>,
     pub panel: usize,
     pub name: OsString,
+    /// The file is one of the panel's: the cursor goes back to it. (Another
+    /// one, from the Git pane, may only have the name of one.)
+    pub listed: bool,
 }
 
 /// Whether icons are on for `mode`: a front end's own answer for `auto`,
@@ -9417,7 +9420,12 @@ impl App {
                 self.waiting_edit = Some(WaitingEdit {
                     ticket,
                     from_viewer,
-                    job: EditJob { argv, panel, name },
+                    job: EditJob {
+                        argv,
+                        panel,
+                        name,
+                        listed: true,
+                    },
                     ctx: RemoteEditCtx {
                         session,
                         remote,
@@ -9443,11 +9451,9 @@ impl App {
         }
         // the cursor goes back to the entry by its key: in a list that is
         // the path below the searched folder, not the bare name
-        let Some(name) = self
-            .active_panel()
-            .key_of(path)
-            .or_else(|| path.file_name().map(OsString::from))
-        else {
+        let key = self.active_panel().key_of(path);
+        let listed = key.is_some();
+        let Some(name) = key.or_else(|| path.file_name().map(OsString::from)) else {
             return;
         };
         self.server_ui.editing = false;
@@ -9466,6 +9472,7 @@ impl App {
                     argv,
                     panel: self.active,
                     name,
+                    listed,
                 });
             }
             Err(e) => self.status = Some(e),
@@ -11681,7 +11688,7 @@ impl App {
         self.reload_git();
         // a late editor: the panel may have moved on since the key, and a
         // file of the same name elsewhere is not the one that was edited
-        let focus = remote.as_ref().is_none_or(|ctx| {
+        let focus = remote.as_ref().map_or(job.listed, |ctx| {
             let p = &self.panels[job.panel];
             p.location
                 .session()
@@ -18231,6 +18238,7 @@ mod tests {
             argv: vec!["vim".into(), "a b.txt".into()],
             panel: 0,
             name: "a b.txt".into(),
+            listed: true,
         });
         app.pending_shell = Some(ShellJob {
             cmd: "ls".into(),
@@ -18296,6 +18304,7 @@ mod tests {
             argv: vec!["vim".into()],
             panel: 0,
             name: "a b.txt".into(),
+            listed: true,
         });
         app.waiting_edit = Some(WaitingEdit {
             ticket: 0,
@@ -18304,6 +18313,7 @@ mod tests {
                 argv: vec!["vim".into()],
                 panel: 0,
                 name: "a b.txt".into(),
+                listed: true,
             },
             ctx: RemoteEditCtx {
                 session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
@@ -19634,6 +19644,7 @@ mod tests {
                 argv: vec!["ed".into()],
                 panel: 0,
                 name: "f.txt".into(),
+                listed: true,
             });
             app.pending_shell = Some(ShellJob {
                 cmd: "ls".into(),
@@ -19869,6 +19880,7 @@ mod tests {
                 argv: vec!["ed".into()],
                 panel: 0,
                 name: "f.txt".into(),
+                listed: true,
             });
             app.pending_shell = Some(ShellJob {
                 cmd: "ls".into(),

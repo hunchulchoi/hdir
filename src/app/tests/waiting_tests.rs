@@ -135,6 +135,7 @@ fn plant_waiting_edit(app: &mut App) -> PathBuf {
             argv: vec!["ed".into()],
             panel: 0,
             name: "here 한글's.txt".into(),
+            listed: true,
         },
         ctx: RemoteEditCtx {
             session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
