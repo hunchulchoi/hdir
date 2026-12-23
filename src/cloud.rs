@@ -334,6 +334,32 @@ pub fn is_not_downloaded(md: &Metadata) -> bool {
     }
 }
 
+/// Asked of a path before its content is read unbidden; tests give their own.
+pub type AwayPath = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// [`is_not_downloaded`] of what `path` leads to (blocking; no content read).
+/// Only a link is followed: anything else is asked about as it is.
+pub fn path_not_downloaded(path: &Path) -> bool {
+    let md = std::fs::symlink_metadata(path).and_then(|md| match md.is_symlink() {
+        true => std::fs::metadata(path),
+        false => Ok(md),
+    });
+    md.is_ok_and(|md| is_not_downloaded(&md))
+}
+
+/// What a preview shows in place of content that is not downloaded.
+pub fn not_downloaded_note(dir: bool) -> String {
+    if dir {
+        crate::i18n::t(
+            "내려받지 않은 클라우드 폴더",
+            "cloud folder, not downloaded",
+        )
+    } else {
+        crate::i18n::t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

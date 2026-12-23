@@ -40,6 +40,8 @@ pub struct DirCmpView {
     cancel: Arc<AtomicBool>,
     progress: Arc<Progress>,
     rx: Receiver<Option<Outcome>>,
+    /// Pairs not compared by content: a side is not downloaded.
+    not_downloaded: usize,
 }
 
 impl Drop for DirCmpView {
@@ -80,6 +82,7 @@ impl DirCmpView {
             cancel,
             progress,
             rx,
+            not_downloaded: 0,
         }
     }
 
@@ -99,6 +102,7 @@ impl DirCmpView {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Progress::default()),
             rx,
+            not_downloaded: 0,
         }
     }
 
@@ -128,6 +132,7 @@ impl DirCmpView {
         match self.rx.try_recv() {
             Ok(Some(out)) => {
                 self.rows = out.rows;
+                self.not_downloaded = out.not_downloaded;
                 self.state = match out.error {
                     Some(msg) => State::Failed(msg),
                     None => State::Done {
@@ -272,6 +277,13 @@ impl DirCmpView {
                 let mut out = crate::tr!("{n}개 항목", "{n} rows");
                 if skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
+                }
+                if self.not_downloaded > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 내려받지 않아 내용 비교 안 함 {}",
+                        " · {} not downloaded, content not compared",
+                        self.not_downloaded
+                    ));
                 }
                 out
             }
@@ -643,6 +655,15 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         assert!(!v.poll(), "a cancelled view takes nothing more");
         drop(v);
+    }
+
+    #[test]
+    fn the_status_counts_the_files_not_compared_by_content() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = sample();
+        assert!(!v.status().contains("not downloaded"), "{}", v.status());
+        v.not_downloaded = 3;
+        assert!(v.status().contains("3 not downloaded"), "{}", v.status());
     }
 
     #[test]

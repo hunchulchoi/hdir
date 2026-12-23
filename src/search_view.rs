@@ -118,6 +118,8 @@ pub struct SearchView {
     /// A content search: the other half of a wide page shows the lines
     /// around the hit under the cursor.
     pub preview_on: bool,
+    /// Hits whose lines are not read for the preview (it would download).
+    pub away: crate::cloud::AwayPath,
     /// The preview on the whole page (Alt+Q).
     pub preview_full: bool,
     /// The results on the left half (the active panel's side).
@@ -180,6 +182,7 @@ fn preview_reader(
     newest: Arc<std::sync::atomic::AtomicU64>,
     closed: Arc<AtomicBool>,
     tx: mpsc::Sender<Read>,
+    away: crate::cloud::AwayPath,
 ) {
     loop {
         let (num, key, path) = {
@@ -196,14 +199,19 @@ fn preview_reader(
             }
         };
         let stale = || closed.load(Ordering::Relaxed) || newest.load(Ordering::Relaxed) != num;
-        let got = read_window_until(
-            &path,
-            key.1,
-            PREVIEW_BEFORE,
-            PREVIEW_AFTER,
-            (usize::MAX, usize::MAX),
-            &stale,
-        )
+        // evicted since the search read it: not fetched just to be shown
+        let got = if away(&path) {
+            Err(crate::cloud::not_downloaded_note(false))
+        } else {
+            read_window_until(
+                &path,
+                key.1,
+                PREVIEW_BEFORE,
+                PREVIEW_AFTER,
+                (usize::MAX, usize::MAX),
+                &stale,
+            )
+        }
         .map(|w| Window {
             key: key.clone(),
             ..w
@@ -406,6 +414,7 @@ impl SearchView {
             tool: None,
             kill: None,
             preview_on: false,
+            away: Arc::new(crate::cloud::path_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState::default(),
@@ -530,6 +539,7 @@ impl SearchView {
                 tx,
             }),
             preview_on: text_given,
+            away: Arc::new(crate::cloud::path_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState {
@@ -652,7 +662,8 @@ impl SearchView {
             Arc::clone(&self.pv.newest),
             Arc::clone(&self.pv.closed),
         );
-        std::thread::spawn(move || preview_reader(slot, newest, closed, tx));
+        let away = Arc::clone(&self.away);
+        std::thread::spawn(move || preview_reader(slot, newest, closed, tx, away));
         self.pv.threads += 1;
     }
 
@@ -879,6 +890,7 @@ impl SearchView {
             tool: None,
             kill: Some(Arc::clone(&kill)),
             preview_on: false,
+            away: Arc::new(crate::cloud::path_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState {
@@ -1322,6 +1334,7 @@ mod tests {
             tool: None,
             kill: None,
             preview_on: false,
+            away: Arc::new(crate::cloud::path_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState::default(),
@@ -1473,6 +1486,35 @@ mod tests {
         std::fs::write(&p, b"a\0b").unwrap();
         assert!(read_window(&p, 1, 1, 1).is_err(), "binary");
         assert!(read_window(&t.path().join("gone"), 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn the_preview_does_not_read_a_hit_that_is_not_downloaded() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a.txt"), "needle a\n").unwrap();
+        let mut v = SearchView::spawn_flagged(
+            t.path().to_path_buf(),
+            "*".into(),
+            Some("needle".into()),
+            false,
+            Flags::default(),
+            slots(2).0,
+        )
+        .unwrap();
+        // gone to the cloud after the search read it (before any poll, which
+        // is what asks for the preview)
+        v.away = Arc::new(|p| p.ends_with("a.txt"));
+        wait(&mut v);
+        let start = Instant::now();
+        let got = loop {
+            v.poll();
+            if let Some(got) = v.preview_result() {
+                break got.clone().map(|w| w.lines);
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "no preview");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(got, Err(crate::cloud::not_downloaded_note(false)));
     }
 
     #[test]

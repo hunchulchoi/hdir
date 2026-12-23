@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::dircmp::{self, Blocked, Entry, Kind, NameRule, Opts, Row, Why};
+use crate::dircmp::{self, Blocked, Entry, Kind, NameRule, Opts, Row, State, Why};
 
 /// What the user chose besides the folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +54,26 @@ pub struct Progress {
     pub content_done: AtomicUsize,
 }
 
+/// Asked of a file before its bytes are read: would that download it?
+pub type AwayFn<'a> = &'a dyn Fn(&Path, &std::fs::Metadata) -> bool;
+
 /// The device a folder is on; `None` when there is no such thing.
 pub type DeviceFn<'a> = &'a dyn Fn(&Path) -> Option<u64>;
+
+/// What a compare asks the computer about, replaceable by tests.
+pub struct World<'a> {
+    pub device: DeviceFn<'a>,
+    pub away: AwayFn<'a>,
+}
+
+impl World<'static> {
+    pub fn real() -> Self {
+        World {
+            device: &crate::search::device_of,
+            away: &|_, md| crate::cloud::is_not_downloaded(md),
+        }
+    }
+}
 
 /// List `root` below. `None` when cancelled. `seen` counts the entries listed
 /// (for a progress text).
@@ -65,17 +83,18 @@ pub fn list_tree(
     cancel: &AtomicBool,
     seen: &AtomicUsize,
 ) -> Option<Listing> {
-    list_tree_with(root, opts, cancel, seen, &crate::search::device_of)
+    list_tree_with(root, opts, cancel, seen, &World::real())
 }
 
-/// [`list_tree`] with the device lookup replaceable (tests).
+/// [`list_tree`] with the [`World`] replaceable (tests).
 pub fn list_tree_with(
     root: &Path,
     opts: Options,
     cancel: &AtomicBool,
     seen: &AtomicUsize,
-    device: DeviceFn,
+    world: &World,
 ) -> Option<Listing> {
+    let World { device, away } = world;
     let mut out = Listing::default();
     let root_dev = device(root);
     // folders still to read: where they are, and their path below the root
@@ -143,7 +162,7 @@ pub fn list_tree_with(
             } else if ft.is_dir() {
                 (Kind::Dir, 0)
             } else if ft.is_file() {
-                if crate::search::offline_entry(&e) {
+                if meta.as_ref().is_some_and(|m| away(&path, m)) {
                     out.offline.insert(entry_rel.clone());
                 }
                 (Kind::File, meta.as_ref().map_or(0, |m| m.len()))
@@ -206,6 +225,8 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
 pub struct Outcome {
     pub rows: Vec<Row>,
     pub skipped: usize,
+    /// Pairs not compared by content: a side is not downloaded.
+    pub not_downloaded: usize,
     /// Nothing could be compared: a root that cannot be read, or roots that
     /// are one folder.
     pub error: Option<String>,
@@ -216,6 +237,7 @@ impl Outcome {
         Outcome {
             rows: Vec::new(),
             skipped: 0,
+            not_downloaded: 0,
             error: Some(msg),
         }
     }
@@ -230,18 +252,10 @@ pub fn run(
     cancel: &AtomicBool,
     progress: &Progress,
 ) -> Option<Outcome> {
-    run_with(
-        left,
-        right,
-        opts,
-        rule,
-        cancel,
-        progress,
-        &crate::search::device_of,
-    )
+    run_with(left, right, opts, rule, cancel, progress, &World::real())
 }
 
-/// [`run`] with the device lookup replaceable (tests).
+/// [`run`] with the [`World`] replaceable (tests).
 pub fn run_with(
     left: &Path,
     right: &Path,
@@ -249,7 +263,7 @@ pub fn run_with(
     rule: NameRule,
     cancel: &AtomicBool,
     progress: &Progress,
-    device: DeviceFn,
+    world: &World,
 ) -> Option<Outcome> {
     // resolved here, on the worker (it may touch a slow mount); a root that
     // cannot be resolved is refused rather than compared by its raw spelling
@@ -274,8 +288,8 @@ pub fn run_with(
             .to_string(),
         ));
     }
-    let l = list_tree_with(left, opts, cancel, &progress.seen, device)?;
-    let r = list_tree_with(right, opts, cancel, &progress.seen, device)?;
+    let l = list_tree_with(left, opts, cancel, &progress.seen, world)?;
+    let r = list_tree_with(right, opts, cancel, &progress.seen, world)?;
     if let Some(e) = l.root_error.clone().or_else(|| r.root_error.clone()) {
         return Some(Outcome::failed(e));
     }
@@ -285,17 +299,20 @@ pub fn run_with(
         content: opts.content,
         tolerance: dircmp::TOLERANCE,
     };
-    let rows = dircmp::compare_with(
+    // left paths of the pairs whose bytes were left in the cloud
+    let mut unread = HashSet::new();
+    let mut rows = dircmp::compare_with(
         &l.entries,
         &r.entries,
         (&l.blocked, &r.blocked),
         &cmp_opts,
         &mut |a, b| {
             // after a cancel the pairs still to do are not even opened
-            if cancel.load(Ordering::Relaxed)
-                || l.offline.contains(&a.rel)
-                || r.offline.contains(&b.rel)
-            {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if l.offline.contains(&a.rel) || r.offline.contains(&b.rel) {
+                unread.insert(a.rel.clone());
                 return None;
             }
             let same = same_bytes(
@@ -311,9 +328,21 @@ pub fn run_with(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    for row in &mut rows {
+        if !row.left.as_ref().is_some_and(|e| unread.contains(&e.rel)) {
+            continue;
+        }
+        row.why = Some(Why::NotDownloaded);
+        // size and time agree, but the bytes asked about were not seen
+        if row.state == State::Same {
+            row.state = State::Unknown;
+            row.plan = dircmp::default_plan(State::Unknown);
+        }
+    }
     Some(Outcome {
         rows,
         skipped: l.skipped + r.skipped,
+        not_downloaded: unread.len(),
         error: None,
     })
 }
@@ -683,6 +712,60 @@ mod tests {
     }
 
     #[test]
+    fn content_mode_does_not_read_a_file_that_is_not_downloaded_and_marks_it() {
+        let (l, r) = pair();
+        // same size and time: only the bytes could tell (and they differ)
+        for name in ["한 글 it's.txt", "here.txt"] {
+            put(l.path(), name, "AAA", 9_000_000);
+            put(r.path(), name, "BBB", 9_000_000);
+        }
+        // newer on the left: the times still tell, only the bytes are left
+        put(l.path(), "newer", "AAA", 9_000_100);
+        put(r.path(), "newer", "BBB", 9_000_000);
+        let opts = Options {
+            content: true,
+            ..Options::default()
+        };
+        let progress = Progress::default();
+        // the right side of one and the left side of the other are away
+        let away = |p: &Path, _: &fs::Metadata| {
+            (p.starts_with(r.path()) && p.ends_with("한 글 it's.txt"))
+                || (p.starts_with(l.path()) && p.ends_with("newer"))
+        };
+        let out = run_with(
+            l.path(),
+            r.path(),
+            opts,
+            NameRule::EXACT,
+            &no(),
+            &progress,
+            &World {
+                device: &crate::search::device_of,
+                away: &away,
+            },
+        )
+        .unwrap();
+        let row = |name: &str| {
+            out.rows
+                .iter()
+                .find(|row| row.rel() == Path::new(name))
+                .unwrap()
+        };
+        assert_eq!(row("한 글 it's.txt").state, State::Unknown);
+        assert_eq!(row("한 글 it's.txt").why, Some(Why::NotDownloaded));
+        assert_eq!(row("newer").state, State::LeftNewer);
+        assert_eq!(row("newer").why, Some(Why::NotDownloaded));
+        assert_eq!(row("here.txt").state, State::Differs);
+        assert_eq!(row("here.txt").why, None);
+        assert_eq!(out.not_downloaded, 2);
+        assert_eq!(
+            progress.content_done.load(Ordering::Relaxed),
+            1,
+            "only the pair on this computer was read"
+        );
+    }
+
+    #[test]
     fn a_folder_on_another_device_is_listed_blocked_and_never_entered() {
         let (l, r) = pair();
         put(l.path(), "mnt/x", "NEW", 9_000_100);
@@ -700,7 +783,10 @@ mod tests {
             Options::default(),
             &no(),
             &AtomicUsize::new(0),
-            &dev,
+            &World {
+                device: &dev,
+                away: &|_, _| false,
+            },
         )
         .unwrap();
         assert_eq!(rels(&lst), ["mnt"], "listed, not entered");
@@ -712,7 +798,10 @@ mod tests {
             NameRule::EXACT,
             &no(),
             &Progress::default(),
-            &dev,
+            &World {
+                device: &dev,
+                away: &|_, _| false,
+            },
         )
         .unwrap();
         assert_eq!(out.rows.len(), 1);
