@@ -95,7 +95,7 @@ pub fn prepare_with(
             return Prepared::Exit(0);
         }
         Ok(Cli::Version) => {
-            println!("{} {}", crate::APP_NAME, crate::VERSION);
+            println!("{}", cli::version_line());
             return Prepared::Exit(0);
         }
         Err(e) => {
