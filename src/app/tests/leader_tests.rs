@@ -170,6 +170,27 @@ fn arrows_keep_the_menu_open_and_move_nothing() {
 }
 
 #[test]
+fn arrows_act_the_same_with_shift_ctrl_or_alt() {
+    for held in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    ] {
+        let (_t, mut app) = fixture();
+        leader(&mut app);
+        keys(&mut app, "s");
+        app.handle_key(KeyEvent::new(KeyCode::Left, held));
+        assert!(open(&app), "{held:?}");
+        assert!(app.leader.as_ref().unwrap().1.path.is_empty(), "{held:?}");
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+            app.handle_key(KeyEvent::new(code, held));
+            assert!(open(&app), "{held:?} {code:?}");
+            assert!(app.status.is_none(), "{:?}", app.status);
+        }
+    }
+}
+
+#[test]
 fn an_unknown_key_closes_says_so_and_is_not_handled_as_a_key() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();

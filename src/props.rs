@@ -12,8 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -120,6 +120,8 @@ pub struct Facts {
     pub xattrs: Vec<crate::props_xattr::Xattr>,
     /// Attributes left out past the cap.
     pub xattrs_more: usize,
+    /// Its content is not on this computer: nothing of it was read.
+    pub not_downloaded: bool,
     /// What an archive file holds.
     pub archive: Option<crate::props_archive::Stats>,
     /// Why an archive file's contents are not shown.
@@ -234,7 +236,12 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(p) = &f.path {
         put(t("경로", "Path"), clean(p));
     }
-    put(t("종류", "Type"), kind_text(f.kind).to_string());
+    let kind = if f.not_downloaded && f.kind == Kind::File {
+        t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
+    } else {
+        kind_text(f.kind)
+    };
+    put(t("종류", "Type"), kind.to_string());
     if let Some(c) = &f.content {
         put(t("내용", "Content"), clean(c));
     }
@@ -604,6 +611,16 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
 
 /// [`collect`], telling `hashed` how many bytes the checksum has read.
 fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
+    collect_marked(path, &crate::cloud::is_not_downloaded, hashed)
+}
+
+/// [`collect_with`], with what tells that an entry is not downloaded (tests
+/// give their own).
+fn collect_marked(
+    path: &Path,
+    away: &dyn Fn(&std::fs::Metadata) -> bool,
+    hashed: &mut dyn FnMut(u64),
+) -> Result<Facts, String> {
     let p = fs_path(path);
     let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
     let kind = kind_of(meta.file_type());
@@ -618,6 +635,8 @@ fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, Strin
         modified: meta.modified().ok(),
         accessed: meta.accessed().ok(),
         created: meta.created().ok(),
+        // reading it would start a download: asked before anything is read
+        not_downloaded: away(&meta),
         ..Facts::default()
     };
     #[cfg(unix)]
@@ -645,14 +664,14 @@ fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, Strin
         use std::os::windows::fs::MetadataExt;
         f.attrs = Some(meta.file_attributes());
     }
-    if matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
+    if !f.not_downloaded && matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
         let x = crate::props_xattr::list(&p);
         f.xattrs = x.attrs;
         f.xattrs_more = x.more;
     }
     match kind {
         Kind::Symlink => f.link = Some(link_info(&p)),
-        Kind::File => {
+        Kind::File if !f.not_downloaded => {
             f.content = content_kind(&p, meta.len());
             if let Some(k) = crate::props_archive::kind_of(path)
                 && scan_archive(k, meta.len())
@@ -863,11 +882,17 @@ pub struct Props {
     pub open: Option<Popup>,
     serial: u64,
     live: Arc<AtomicUsize>,
+    /// A cancelled count may run this long before it counts as stuck.
+    pub stuck_after: std::time::Duration,
     /// The count behind the open popup.
     counting: Option<Running>,
-    /// Count threads alive. A budget of its own (of `max_workers` too): a
-    /// count can take minutes or hang on a dead mount, and must not keep
-    /// the next popup from reading its ordinary facts.
+    /// Counts that were stopped, whose threads may still run.
+    lingering: Vec<(Weak<()>, Instant)>,
+    /// Count threads alive (tests look). Counts are not in the readers'
+    /// budget: one can take minutes or hang on a dead mount, and must not
+    /// keep the next popup from reading its ordinary facts. They have the
+    /// disk usage pane's rule instead: none is started while
+    /// [`crate::du_view::MAX_STUCK`] stopped ones still run.
     counts: Arc<AtomicUsize>,
     tx: Sender<Msg>,
     rx: Mutex<Receiver<Msg>>,
@@ -891,7 +916,9 @@ impl Props {
             open: None,
             serial: 0,
             live: Arc::new(AtomicUsize::new(0)),
+            stuck_after: crate::du_view::STUCK_AFTER,
             counting: None,
+            lingering: Vec::new(),
             counts: Arc::new(AtomicUsize::new(0)),
             tx,
             rx: Mutex::new(rx),
@@ -941,7 +968,7 @@ impl Props {
     pub fn show_job(&mut self, base: Facts, read: Option<Job>) {
         self.serial += 1;
         // the count of the popup this one replaces
-        self.counting = None;
+        self.stop_count();
         let folder = base.kind == Kind::Dir;
         let mut popup = Popup {
             serial: self.serial,
@@ -993,9 +1020,23 @@ impl Props {
         popup.count = Some(shown);
     }
 
-    /// `None` while all count slots are taken.
-    fn count_local(&self, path: &Path) -> Option<Result<Running, String>> {
-        if self.counting_workers() >= self.max_workers {
+    /// Stop the count in progress, and remember it while its thread runs.
+    fn stop_count(&mut self) {
+        if let Some(Running::Local { live, .. }) = &self.counting {
+            self.lingering.push((live.clone(), Instant::now()));
+        }
+        self.counting = None;
+    }
+
+    /// `None` while too many stopped counts are stuck.
+    fn count_local(&mut self, path: &Path) -> Option<Result<Running, String>> {
+        self.lingering.retain(|(live, _)| live.strong_count() > 0);
+        let stuck = self
+            .lingering
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= self.stuck_after)
+            .count();
+        if stuck >= crate::du_view::MAX_STUCK {
             return None;
         }
         let slot = Slot::take(&self.counts);
@@ -1078,7 +1119,7 @@ impl Props {
     pub fn close(&mut self) {
         // an unfinished read of this popup must not land in the next one
         self.serial += 1;
-        self.counting = None;
+        self.stop_count();
         self.open = None;
     }
 
@@ -1090,6 +1131,8 @@ impl Props {
             Ok(rx) => rx.try_iter().collect(),
             Err(_) => return false,
         };
+        // the count goes once the popup is no longer borrowed
+        let mut stop = false;
         for (serial, res) in done {
             let Some(p) = self.open.as_mut().filter(|p| p.serial == serial) else {
                 continue;
@@ -1101,7 +1144,7 @@ impl Props {
                     if f.kind != Kind::Dir {
                         p.count = None;
                         p.uncounted = None;
-                        self.counting = None;
+                        stop = true;
                     }
                     p.rows = rows(&f, &self.time_fmt);
                 }
@@ -1110,6 +1153,9 @@ impl Props {
                 }
             }
             changed = true;
+        }
+        if stop {
+            self.stop_count();
         }
         let waiting = self.open.as_ref().and_then(|p| p.pending.clone());
         if let Some(job) = waiting {
@@ -1819,6 +1865,59 @@ mod tests {
         let f = collect(&p).unwrap();
         let x = f.xattrs.iter().find(|x| x.name == "user.test").unwrap();
         assert_eq!(x.value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_downloaded_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        // an archive by its name, with something in it to hash and sniff
+        let p = t.path().join("한 글 it's.zip");
+        std::fs::write(&p, "not really a zip").unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: both strings are NUL-terminated and the value is 1 byte.
+            let rc = unsafe {
+                #[cfg(target_os = "macos")]
+                let rc = libc::setxattr(
+                    c.as_ptr(),
+                    c"user.test".as_ptr(),
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                    0,
+                );
+                #[cfg(target_os = "linux")]
+                let rc = libc::setxattr(
+                    c.as_ptr(),
+                    c"user.test".as_ptr(),
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                );
+                rc
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        }
+        let mut read = 0;
+        let f = collect_marked(&p, &|_| true, &mut |n| read += n).unwrap();
+        assert_eq!(read, 0, "hashed");
+        assert_eq!((f.content.as_ref(), f.sha256.as_ref()), (None, None));
+        assert!(f.archive.is_none() && f.archive_note.is_none(), "{f:?}");
+        assert!(f.xattrs.is_empty(), "{:?}", f.xattrs);
+        assert_eq!(f.size, Some(16), "what the listing tells stays");
+        for (lang, label, want) in [
+            (Lang::Ko, "종류", "내려받지 않은 클라우드 파일"),
+            (Lang::En, "Type", "cloud file, not downloaded"),
+        ] {
+            with_lang(lang, || {
+                assert_eq!(get(&rows(&f, &time), label), Some(want))
+            });
+        }
+        // a downloaded one is read as before
+        let f = collect_marked(&p, &|_| false, &mut |_| {}).unwrap();
+        assert!(f.sha256.is_some() && f.content.is_some(), "{f:?}");
     }
 
     #[test]

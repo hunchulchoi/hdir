@@ -455,12 +455,19 @@ fn walk(
         )));
     }
     // a cloud folder is left out of a count made from above, not of its own
-    let leave_cloud = !watch.rules.inside_cloud(root);
+    // decided on the real paths: a link to a folder is that folder
+    let real_root = crate::cloud::resolved(root);
+    let real = |path: &Path| {
+        path.strip_prefix(root)
+            .map_or_else(|_| path.to_path_buf(), |rest| real_root.join(rest))
+    };
+    let leave_cloud = !watch.rules.inside_cloud(&real_root);
     let skip = |path: &Path, md: &Metadata| {
         if watch.rules.not_downloaded(path, md) {
             Some(Skip::NotDownloaded)
         } else {
-            (leave_cloud && watch.rules.is_cloud_below(path, root)).then_some(Skip::Cloud)
+            (leave_cloud && watch.rules.is_cloud_below(&real(path), &real_root))
+                .then_some(Skip::Cloud)
         }
     };
     let listing = match list(root) {
@@ -1144,8 +1151,98 @@ mod tests {
         (t, r)
     }
 
+    /// A home with a cloud folder where a Mac keeps them.
+    #[cfg(unix)]
+    fn mac_home() -> (tempfile::TempDir, PathBuf, Rules) {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir_all(r.join("home/Library/CloudStorage/OneDrive/in")).unwrap();
+        write(&r.join("home/Library/CloudStorage/OneDrive/in/f"), 100_000);
+        write(&r.join("home/kept"), 10);
+        let rules = mac_rules(r.join("home"));
+        (t, r, rules)
+    }
+
+    #[cfg(unix)]
+    fn mac_rules(home: PathBuf) -> Rules {
+        Rules::new(
+            crate::cloud::Os::Mac,
+            Some(home),
+            Arc::new(|_| Default::default()),
+            Arc::new(|_, _| false),
+        )
+    }
+
+    /// `target` through a link to it, spelled without and with a slash.
+    #[cfg(unix)]
+    fn through_link(at: &Path, target: &Path) -> [PathBuf; 2] {
+        std::os::unix::fs::symlink(target, at).unwrap();
+        let mut slashed = at.as_os_str().to_os_string();
+        slashed.push("/");
+        [at.to_path_buf(), PathBuf::from(slashed)]
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn a_cloud_folder_is_listed_but_not_entered_and_counts_nothing() {
+    fn a_cloud_folder_is_known_however_the_folder_counted_is_spelled() {
+        let (_t, r, rules) = mac_home();
+        for root in through_link(&r.join("lnk"), &r.join("home")) {
+            let (rows, _) = count_ruled(&root, &rules, &["OneDrive", "in"]);
+            assert_eq!(by_name(&rows, "Library").cloud, 1, "{root:?}");
+            let tot = Totals::default();
+            count_under(&root, &AtomicBool::new(false), 2, &tot, &rules).unwrap();
+            assert_eq!(tot.cloud.load(Relaxed), 1, "{root:?}");
+        }
+        let storage = r.join("home/Library/CloudStorage");
+        for root in through_link(&r.join("storage"), &storage) {
+            let (rows, _) = count_ruled(&root, &rules, &["OneDrive", "in"]);
+            assert_eq!(
+                by_name(&rows, "OneDrive").skip,
+                Some(Skip::Cloud),
+                "{root:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_cloud_folder_is_inside_it() {
+        let (_t, r, rules) = mac_home();
+        let drive = r.join("home/Library/CloudStorage/OneDrive");
+        for root in through_link(&r.join("drive"), &drive) {
+            let (rows, _) = count_ruled(&root, &rules, &[]);
+            let inside = by_name(&rows, "in");
+            assert_eq!((inside.skip, inside.cloud), (None, 0), "{root:?}");
+            assert!(inside.size >= 100_000, "{root:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_left_out_of_a_cloud_folder_counted_through_a_link() {
+        let (_t, r) = clouds();
+        fs::create_dir(r.join("drive/other")).unwrap();
+        write(&r.join("drive/other/f"), 10);
+        // cloud by their own names, as marked folders are
+        let rules = named(&["drive", "other"], &[]);
+        for root in through_link(&r.join("lnk"), &r.join("drive")) {
+            let (rows, _) = count_ruled(&root, &rules, &[]);
+            assert_eq!(by_name(&rows, "other").skip, None, "{root:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_is_a_link_is_resolved_too() {
+        let (_t, r, _) = mac_home();
+        through_link(&r.join("me"), &r.join("home"));
+        let rules = mac_rules(r.join("me"));
+        let (rows, _) = count_ruled(&r.join("home"), &rules, &["OneDrive", "in"]);
+        assert_eq!(by_name(&rows, "Library").cloud, 1);
+    }
+
+    #[test]
+    fn a_cloud_folder_has_its_row_but_is_not_read_and_counts_nothing() {
         let (_t, r) = clouds();
         let never = ["drive", "drive/sub", "away"];
         let (rows, _) = count_ruled(&r, &named(&["drive"], &["away"]), &never);

@@ -208,10 +208,12 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// `home` is resolved here (blocking), as the folders asked about are to
+    /// be.
     pub fn new(os: Os, home: Option<std::path::PathBuf>, marks: ReadMarks, away: Away) -> Rules {
         Rules {
             os,
-            home,
+            home: home.map(|h| resolved(&h)),
             marks,
             away,
         }
@@ -219,10 +221,7 @@ impl Rules {
 
     /// The rules of this computer (blocking).
     pub fn real() -> Rules {
-        // as the panels spell paths: the real one
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         Rules::new(
             here(),
             home,
@@ -275,6 +274,19 @@ impl Rules {
 
     pub fn not_downloaded(&self, path: &Path, md: &Metadata) -> bool {
         (self.away)(path, md)
+    }
+}
+
+/// `path` with its links followed, for the cloud decision only (what is shown
+/// keeps the user's spelling); as it is when that fails. Blocking.
+pub fn resolved(path: &Path) -> std::path::PathBuf {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    // without the `\\?\` of Windows; a name that is not text stays as it is
+    match real.to_str() {
+        Some(text) => crate::props::strip_verbatim(text).into(),
+        None => real,
     }
 }
 

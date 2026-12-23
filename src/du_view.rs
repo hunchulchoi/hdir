@@ -26,10 +26,10 @@ use crate::ui::{fit_width, human_size, tail_width};
 
 /// So many scans (dropped, or about to be) may still be stuck in a folder
 /// that does not answer: no new one starts while that many are.
-const MAX_STUCK: usize = 2;
+pub(crate) const MAX_STUCK: usize = 2;
 
 /// A cancelled scan may run this long before it counts as stuck.
-const STUCK_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(2);
 
 /// One `tick` works about this long, so the screen keeps answering keys.
 const TICK_BUDGET: Duration = Duration::from_millis(15);
@@ -618,7 +618,7 @@ fn left_out_text(rows: &[Row]) -> Option<String> {
 }
 
 /// The title's words when new counts are refused.
-fn stuck_text() -> String {
+pub(crate) fn stuck_text() -> String {
     t(
         "이전 계산이 멈춰 있음 (응답 없는 폴더?)",
         "an earlier count is stuck (a folder that does not answer?)",

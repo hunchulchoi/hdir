@@ -3,10 +3,10 @@
 //! ([`crate::du::count`], [`crate::du_remote`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Weak};
 
 use crate::du::{self, Msg, Totals};
 use crate::du_remote::Whole;
@@ -123,13 +123,7 @@ fn notes(c: &Shown) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     match &c.state {
         State::Counting => return notes,
-        State::Waiting => notes.push(
-            t(
-                "이전 계산이 끝나지 않음",
-                "an earlier count has not finished",
-            )
-            .into(),
-        ),
+        State::Waiting => notes.push(crate::du_view::stuck_text()),
         State::Failed(why) => {
             notes.push(crate::tr!("(읽지 못함: {why})", "(Could not read: {why})"));
         }
@@ -212,6 +206,8 @@ pub(crate) enum Running {
         totals: Arc<Totals>,
         cancel: Arc<AtomicBool>,
         done: Receiver<Result<(), String>>,
+        /// Alive as long as the thread is.
+        live: Weak<()>,
     },
     /// Dropping the scan kills its `ssh`.
     Remote {
@@ -246,6 +242,8 @@ impl Running {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
         let (tot, flag) = (Arc::clone(&totals), Arc::clone(&cancel));
+        let token = Arc::new(());
+        let live = Arc::downgrade(&token);
         std::thread::Builder::new()
             .name("hdir-props-count".into())
             .spawn(move || {
@@ -254,7 +252,7 @@ impl Running {
                 }))
                 .unwrap_or_else(|_| Err(unexpected()));
                 // free before the answer: who sees it may start the next one
-                drop(slot);
+                drop((slot, token));
                 let _ = tx.send(res);
             })
             .map_err(|e| crate::tr!("스레드를 만들 수 없음: {e}", "Cannot start a thread: {e}"))?;
@@ -262,6 +260,7 @@ impl Running {
             totals,
             cancel,
             done,
+            live,
         })
     }
 
@@ -849,6 +848,28 @@ mod tests {
     }
 
     #[test]
+    fn a_count_only_just_cancelled_does_not_hold_the_next_one() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let mut p = props();
+        p.stuck_after = Duration::from_secs(3600);
+        p.counter = Arc::new(move |path, _, _| {
+            if path.starts_with("/slow") {
+                let _ = held.lock().unwrap().recv();
+            }
+            Ok(())
+        });
+        for dir in ["/slow/1", "/slow/2"] {
+            open(&mut p, Path::new(dir), Kind::Dir);
+        }
+        // /slow/2 may still wait for the counter's lock: that is as good
+        open(&mut p, Path::new("/fine"), Kind::Dir);
+        assert_eq!(state(&p), Some(State::Counting), "not refused");
+        wait(&mut p, "counted", |p| state(p) == Some(State::Done));
+        drop(release);
+    }
+
+    #[test]
     fn a_count_that_never_answers_does_not_hold_the_box_or_the_next_one() {
         with_lang(Lang::En, || {
             let (release, held) = mpsc::channel::<()>();
@@ -862,6 +883,8 @@ mod tests {
                     ..Facts::default()
                 })
             });
+            // a cancelled count that still runs is stuck at once
+            p.stuck_after = Duration::ZERO;
             // two counters that ignore the cancel flag, as a dead mount would
             p.counter = Arc::new(move |path, _, _| {
                 if path.starts_with("/dead") {
@@ -875,12 +898,12 @@ mod tests {
                     value(p, "Name").as_deref() == Some("read")
                 });
             }
-            assert_eq!(p.counting_workers(), p.max_workers, "no more threads");
+            assert_eq!(p.counting_workers(), 2, "no more threads");
             assert_eq!(state(&p), Some(State::Waiting));
             assert_eq!(value(&p, "Size").as_deref(), Some("-"));
             assert_eq!(
                 value(&p, "").as_deref(),
-                Some("an earlier count has not finished")
+                Some("an earlier count is stuck (a folder that does not answer?)")
             );
             drop(release);
             wait(&mut p, "the waiting count runs", |p| {
