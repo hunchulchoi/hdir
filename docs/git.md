@@ -134,7 +134,8 @@
 2. **끄기**: 공통 인자와 환경.
    - `-c core.fsmonitor=false -c protocol.allow=never --no-optional-locks`, 모든 필터 끄기(`neutralize_args`), `GIT_NO_LAZY_FETCH=1`, `GIT_DIR` 등 지우기: 지금 그대로.
    - 1a에서 배지에도 더한 것: `-c core.hooksPath=/dev/null`, `GIT_ALLOW_PROTOCOL=`(빈 값).
-   - 창에서 더하는 것: `--no-replace-objects`와 `GIT_GRAFT_FILE=/dev/null`(`refs/replace`와 `info/grafts`가 있으면 커밋된 것과 다른 내용이나 부모를 보인다. 측정), `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
+   - 배지와 창 모두: `--no-replace-objects`. `refs/replace`가 있으면 커밋된 것과 다른 내용을 보이고, 배지에는 가짜 stage 변경이 나왔다(측정).
+   - 창에서 더하는 것: `GIT_GRAFT_FILE=/dev/null`(`info/grafts`가 있으면 다른 부모를 보인다. 측정), `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
 
 확인한 것(측정):
 
