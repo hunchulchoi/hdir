@@ -1,0 +1,1009 @@
+//! What the Git pane asks git and how the answers are read (HDIR-329): pure
+//! functions, see `docs/git.md`. Every command here only reads, and no name
+//! of the repository (a branch, a remote, a path) is ever an argument: they
+//! are given by hash ([`Oid`]), so none can be taken for an option.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::platform::os_from_bytes;
+
+/// Commits read at a time.
+pub const LOG_PAGE: usize = 200;
+
+/// The hash of an object: 40 or 64 hex digits, nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Oid(String);
+
+impl Oid {
+    /// `None` for anything else, and for the hash of zeros, which stands for
+    /// "no object".
+    pub fn parse(text: &[u8]) -> Option<Oid> {
+        let hex = |c: &u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+        if !matches!(text.len(), 40 | 64) || !text.iter().all(hex) {
+            return None;
+        }
+        let some = text.iter().any(|c| *c != b'0');
+        some.then(|| Oid(String::from_utf8_lossy(text).into_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn short(&self) -> &str {
+        &self.0[..7]
+    }
+}
+
+/// One side of a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Side {
+    /// The file is not there.
+    None,
+    /// Stored by git.
+    Blob { oid: Oid, mode: u32 },
+    /// In the work tree (`mode` 0: not told).
+    File { mode: u32 },
+}
+
+pub const MODE_LINK: u32 = 0o120_000;
+pub const MODE_SUBMODULE: u32 = 0o160_000;
+
+impl Side {
+    /// `mode` 0 is git's word for "not there".
+    fn blob(oid: &[u8], mode: u32) -> Side {
+        match Oid::parse(oid) {
+            Some(oid) if mode != 0 => Side::Blob { oid, mode },
+            _ => Side::None,
+        }
+    }
+
+    fn file(mode: u32) -> Side {
+        if mode == 0 {
+            Side::None
+        } else {
+            Side::File { mode }
+        }
+    }
+
+    pub fn mode(&self) -> Option<u32> {
+        match self {
+            Side::None => None,
+            Side::Blob { mode, .. } | Side::File { mode } => Some(*mode),
+        }
+    }
+}
+
+/// A changed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// Below the top of the work tree.
+    pub path: OsString,
+    /// git's letter: `M`, `A`, `D`, `T`, `U`, `?`.
+    pub letter: char,
+    pub old: Side,
+    pub new: Side,
+}
+
+impl Change {
+    pub fn is_submodule(&self) -> bool {
+        let is = |s: &Side| s.mode() == Some(MODE_SUBMODULE);
+        is(&self.old) || is(&self.new)
+    }
+}
+
+/// The parts of the list of changes, in the order shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    Conflict,
+    Staged,
+    Changed,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub section: Section,
+    pub change: Change,
+    /// A folder with nothing tracked in it, told as one line.
+    pub folder: bool,
+}
+
+/// What `git status` said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The commit checked out; `None` before the first one.
+    pub head: Option<Oid>,
+    /// `None`: a detached HEAD.
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    /// Commits ahead of and behind the upstream (`None`: it is gone, or
+    /// there is none).
+    pub ahead_behind: Option<(usize, usize)>,
+    /// By [`Section`], in git's order within each.
+    pub items: Vec<Item>,
+    /// The output was cut: there are more.
+    pub cut: bool,
+}
+
+/// `args`, as arguments.
+fn words<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> + use<N> {
+    args.map(OsString::from).into_iter()
+}
+
+/// The start of every command that reads: what the badges give, in `dir`,
+/// with the filter drivers `filters` switched off, and no pager.
+fn read_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
+    let mut a = vec![OsString::from("--no-pager")];
+    a.extend(crate::gitstat::base_args(dir));
+    a.extend(crate::gitstat::neutralize_args(filters));
+    a
+}
+
+/// Where the work tree of `dir` and git's own folder are.
+pub fn probe_args(dir: &Path) -> Vec<OsString> {
+    let mut a = read_args(dir, &[]);
+    a.extend(words([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--absolute-git-dir",
+    ]));
+    a
+}
+
+/// The status of the whole work tree at `top` without the files `left_out`.
+/// Submodules are told by their commit alone: `all` would hide one that is
+/// staged, `none` runs the filters in it.
+pub fn status_args(top: &Path, filters: &[String], left_out: &[OsString]) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words(["-c", "status.renames=false"]));
+    a.extend(words([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--no-renames",
+        "--untracked-files=normal",
+        "--ignore-submodules=dirty",
+        "--",
+        ".",
+    ]));
+    a.extend(left_out.iter().map(|p| crate::gitcloud::left_out_arg(p)));
+    a
+}
+
+/// The tracked files with their modes (which tell a submodule).
+pub fn tracked_args(top: &Path, filters: &[String]) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words(["ls-files", "--stage", "-z", "--", "."]));
+    a
+}
+
+/// The content of `oid`, as git stores it (no filter, no textconv).
+pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["cat-file", "blob", oid.as_str()]));
+    a
+}
+
+/// What keeps `log` and `stash list` from running a signature program,
+/// reading a mailmap or notes, or writing colours.
+const PLAIN_LOG: [&str; 5] = [
+    "--no-show-signature",
+    "--no-mailmap",
+    "--no-notes",
+    "--no-color",
+    "--encoding=UTF-8",
+];
+
+/// [`LOG_PAGE`] commits from `tip` back, after the first `skip`. (`%aN` and
+/// `%G?` are not used: the first applies a mailmap whatever is said, the
+/// second runs the signature program.)
+pub fn log_args(top: &Path, tip: &Oid, skip: usize) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["log", "-z"]));
+    a.extend(words(PLAIN_LOG));
+    a.push("--format=%H%x00%P%x00%an%x00%at%x00%s".into());
+    a.push(format!("--max-count={LOG_PAGE}").into());
+    a.push(format!("--skip={skip}").into());
+    a.extend(words([tip.as_str(), "--"]));
+    a
+}
+
+/// The files `commit` changed, against `parent` (`None`: it has none).
+pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        "diff-tree",
+        "-r",
+        "-z",
+        "--root",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--no-commit-id",
+    ]));
+    a.extend(parent.map(|p| OsString::from(p.as_str())));
+    a.push(commit.as_str().into());
+    a
+}
+
+/// Every file of `commit` (the untracked files of a stash are one).
+pub fn tree_args(top: &Path, commit: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        commit.as_str(),
+    ]));
+    a
+}
+
+pub fn branches_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        "for-each-ref",
+        // (a flag for the work tree: its path may hold a newline)
+        "--format=%(refname)%00%(objectname)%00%(HEAD)%00\
+         %(if)%(worktreepath)%(then)+%(end)%00%(symref)%00%(upstream:short)%00\
+         %(committerdate:unix)%00%(contents:subject)",
+        "refs/heads",
+        "refs/remotes",
+    ]));
+    a
+}
+
+pub fn stashes_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["stash", "list", "-z"]));
+    a.extend(words(PLAIN_LOG));
+    a.push("--format=%gd%x00%H%x00%P%x00%ct%x00%gs".into());
+    a
+}
+
+/// The answer to [`probe_args`]: the top of the work tree and git's own
+/// folder. `None` when the folder is in no work tree (a bare repository, or
+/// inside `.git`), or a path holds a newline.
+pub fn parse_probe(out: &[u8]) -> Option<(OsString, OsString)> {
+    let lines: Vec<&[u8]> = out.strip_suffix(b"\n")?.split(|b| *b == b'\n').collect();
+    let [b"true", top, own] = lines[..] else {
+        return None;
+    };
+    Some((os_from_bytes(top.to_vec()), os_from_bytes(own.to_vec())))
+}
+
+/// The whole records of a `-z` output; `cut`: the last one is not whole.
+fn records(out: &[u8], cut: bool) -> impl Iterator<Item = &[u8]> {
+    let end = match out.iter().rposition(|b| *b == 0) {
+        Some(end) => end,
+        None if cut => 0,
+        None => out.len(),
+    };
+    let whole = &out[..end];
+    whole
+        .split(|b| *b == 0)
+        .take(if whole.is_empty() { 0 } else { usize::MAX })
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn mode(b: &[u8]) -> Option<u32> {
+    u32::from_str_radix(std::str::from_utf8(b).ok()?, 8).ok()
+}
+
+fn number<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// The `n` fields before the path, and the path (which may hold spaces).
+fn fields(record: &[u8], n: usize) -> Option<(Vec<&[u8]>, &[u8])> {
+    let mut parts: Vec<&[u8]> = record.splitn(n + 1, |b| *b == b' ').collect();
+    let path = parts.pop().filter(|p| !p.is_empty())?;
+    (parts.len() == n).then_some((parts, path))
+}
+
+/// Read the answer to [`status_args`]; a line that is not understood is
+/// passed over (a later git may add some).
+pub fn parse_status(out: &[u8], cut: bool) -> Status {
+    let mut st = Status {
+        cut,
+        ..Status::default()
+    };
+    let mut records = records(out, cut);
+    while let Some(r) = records.next() {
+        match r {
+            [b'#', b' ', head @ ..] => read_head(&mut st, head),
+            [b'1', b' ', ..] => {
+                if let Some((f, path)) = fields(r, 8) {
+                    add_ordinary(&mut st.items, &f, path);
+                }
+            }
+            // a rename, though none is asked for: the path it came from
+            // follows
+            [b'2', b' ', ..] => {
+                records.next();
+                if let Some((f, path)) = fields(r, 9) {
+                    add_ordinary(&mut st.items, &f, path);
+                }
+            }
+            [b'u', b' ', ..] => {
+                if let Some((f, path)) = fields(r, 10) {
+                    let m = |i: usize| mode(f[i]).unwrap_or(0);
+                    add(
+                        &mut st.items,
+                        Section::Conflict,
+                        'U',
+                        path,
+                        // (stage 2 is this branch's side)
+                        (Side::blob(f[8], m(4)), Side::file(m(6))),
+                    );
+                }
+            }
+            [b'?', b' ', path @ ..] if !path.is_empty() => {
+                let new = Side::File { mode: 0 };
+                add(
+                    &mut st.items,
+                    Section::Untracked,
+                    '?',
+                    path,
+                    (Side::None, new),
+                );
+            }
+            _ => {}
+        }
+    }
+    st.items.sort_by_key(|i| i.section);
+    st
+}
+
+fn read_head(st: &mut Status, line: &[u8]) {
+    let Some(at) = line.iter().position(|b| *b == b' ') else {
+        return;
+    };
+    let value = &line[at + 1..];
+    match &line[..at] {
+        b"branch.oid" => st.head = Oid::parse(value),
+        b"branch.head" => st.branch = (value != b"(detached)").then(|| text(value)),
+        b"branch.upstream" => st.upstream = Some(text(value)),
+        b"branch.ab" => {
+            let mut n = value.split(|b| *b == b' ');
+            let mut next = |sign| number(n.next()?.strip_prefix(&[sign])?);
+            st.ahead_behind = next(b'+').zip(next(b'-'));
+        }
+        _ => {}
+    }
+}
+
+/// `1 XY sub mH mI mW hH hI`, and the path: up to two lines of the list.
+fn add_ordinary(items: &mut Vec<Item>, f: &[&[u8]], path: &[u8]) {
+    let [x, y] = f[1] else {
+        return;
+    };
+    let m = |i: usize| mode(f[i]).unwrap_or(0);
+    let (head, index, file) = (
+        Side::blob(f[6], m(3)),
+        Side::blob(f[7], m(4)),
+        Side::file(m(5)),
+    );
+    if *x != b'.' {
+        add(
+            items,
+            Section::Staged,
+            *x as char,
+            path,
+            (head, index.clone()),
+        );
+    }
+    if *y != b'.' {
+        add(items, Section::Changed, *y as char, path, (index, file));
+    }
+}
+
+fn add(items: &mut Vec<Item>, section: Section, letter: char, path: &[u8], sides: (Side, Side)) {
+    let bare = path.strip_suffix(b"/");
+    items.push(Item {
+        section,
+        folder: section == Section::Untracked && bare.is_some(),
+        change: Change {
+            path: os_from_bytes(bare.unwrap_or(path).to_vec()),
+            letter,
+            old: sides.0,
+            new: sides.1,
+        },
+    });
+}
+
+/// The answer to [`tracked_args`]: the paths, each with a NUL behind it as
+/// `ls-files -z` gives them, and the submodules.
+pub fn parse_tracked(out: &[u8]) -> (Vec<u8>, Vec<OsString>) {
+    let (mut paths, mut submodules) = (Vec::with_capacity(out.len()), Vec::new());
+    for r in records(out, false) {
+        let Some(tab) = r.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let path = &r[tab + 1..];
+        if r.starts_with(b"160000 ") {
+            submodules.push(os_from_bytes(path.to_vec()));
+        }
+        paths.extend_from_slice(path);
+        paths.push(0);
+    }
+    (paths, submodules)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub oid: Oid,
+    pub parents: Vec<Oid>,
+    pub author: String,
+    /// Seconds since 1970.
+    pub time: i64,
+    pub subject: String,
+}
+
+fn oids(b: &[u8]) -> Vec<Oid> {
+    b.split(|b| *b == b' ').filter_map(Oid::parse).collect()
+}
+
+/// `out` in groups of `N` fields; a group that is not whole is left out.
+fn groups<const N: usize>(out: &[u8], cut: bool) -> Vec<[&[u8]; N]> {
+    let all: Vec<&[u8]> = records(out, cut).collect();
+    all.as_chunks::<N>().0.to_vec()
+}
+
+pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
+    groups(out, cut)
+        .into_iter()
+        .filter_map(|[oid, parents, author, time, subject]| {
+            Some(Commit {
+                oid: Oid::parse(oid)?,
+                parents: oids(parents),
+                author: text(author),
+                time: number(time)?,
+                subject: text(subject),
+            })
+        })
+        .collect()
+}
+
+/// The answer to [`changes_args`]: `:mode mode oid oid letter`, then the path.
+pub fn parse_changes(out: &[u8], cut: bool) -> Vec<Change> {
+    let mut found = Vec::new();
+    let mut records = records(out, cut);
+    while let (Some(head), Some(path)) = (records.next(), records.next()) {
+        let f: Vec<&[u8]> = head.split(|b| *b == b' ').collect();
+        let [m1, m2, o1, o2, [letter, ..]] = f[..] else {
+            continue;
+        };
+        // (a rename or copy, which is not asked for, has two paths)
+        let path = match letter {
+            b'R' | b'C' => records.next().unwrap_or(path),
+            _ => path,
+        };
+        let m1 = m1.strip_prefix(b":").and_then(mode).unwrap_or(0);
+        found.push(Change {
+            path: os_from_bytes(path.to_vec()),
+            letter: *letter as char,
+            old: Side::blob(o1, m1),
+            new: Side::blob(o2, mode(m2).unwrap_or(0)),
+        });
+    }
+    found
+}
+
+/// The answer to [`tree_args`], every file as one that is new.
+pub fn parse_tree(out: &[u8], cut: bool) -> Vec<Change> {
+    records(out, cut)
+        .filter_map(|r| {
+            let tab = r.iter().position(|b| *b == b'\t')?;
+            let f: Vec<&[u8]> = r[..tab].split(|b| *b == b' ').collect();
+            let [m, _, oid] = f[..] else {
+                return None;
+            };
+            Some(Change {
+                path: os_from_bytes(r[tab + 1..].to_vec()),
+                letter: 'A',
+                old: Side::None,
+                new: Side::blob(oid, mode(m)?),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    /// Without `refs/heads/` or `refs/remotes/`.
+    pub name: String,
+    pub remote: bool,
+    pub oid: Oid,
+    pub current: bool,
+    /// Checked out in some work tree (also this one).
+    pub in_worktree: bool,
+    pub upstream: Option<String>,
+    pub time: i64,
+    pub subject: String,
+}
+
+/// The answer to [`branches_args`]: a line each, its fields with NULs
+/// between (neither a name nor a subject holds a newline).
+pub fn parse_branches(out: &[u8], cut: bool) -> Vec<Branch> {
+    let end = match out.iter().rposition(|b| *b == b'\n') {
+        Some(end) => end,
+        None if cut => 0,
+        None => out.len(),
+    };
+    out[..end]
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let f: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+            let [name, oid, head, tree, link, upstream, time, subject] = f[..] else {
+                return None;
+            };
+            // `origin/HEAD` only names another
+            if !link.is_empty() {
+                return None;
+            }
+            let local = name.strip_prefix(b"refs/heads/");
+            let bare = local.or_else(|| name.strip_prefix(b"refs/remotes/"))?;
+            Some(Branch {
+                name: text(bare),
+                remote: local.is_none(),
+                oid: Oid::parse(oid)?,
+                current: head == b"*",
+                in_worktree: tree == b"+",
+                upstream: (!upstream.is_empty()).then(|| text(upstream)),
+                time: number(time).unwrap_or(0),
+                subject: text(subject),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stash {
+    /// `stash@{0}`: its place now, which changes when another is dropped.
+    pub place: String,
+    pub oid: Oid,
+    /// The commit it was made on.
+    pub base: Oid,
+    /// The commit with the files that were not tracked.
+    pub untracked: Option<Oid>,
+    pub time: i64,
+    pub message: String,
+}
+
+pub fn parse_stashes(out: &[u8], cut: bool) -> Vec<Stash> {
+    groups(out, cut)
+        .into_iter()
+        .filter_map(|[place, oid, parents, time, message]| {
+            let mut parents = oids(parents).into_iter();
+            Some(Stash {
+                place: text(place),
+                oid: Oid::parse(oid)?,
+                base: parents.next()?,
+                // the second is the index
+                untracked: parents.nth(1),
+                time: number(time)?,
+                message: text(message),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    fn oid(s: &str) -> Oid {
+        Oid::parse(s.as_bytes()).unwrap()
+    }
+
+    fn blob(s: &str) -> Side {
+        Side::Blob {
+            oid: oid(s),
+            mode: 0o100_644,
+        }
+    }
+
+    const FILE: Side = Side::File { mode: 0o100_644 };
+
+    /// The records, each with a NUL behind it.
+    fn z(records: &[&str]) -> Vec<u8> {
+        records
+            .iter()
+            .flat_map(|r| [r.as_bytes(), b"\0"].concat())
+            .collect()
+    }
+
+    fn all_commands() -> Vec<Vec<OsString>> {
+        let (top, o) = (Path::new("/r"), oid(A));
+        let filters = ["lfs".to_string()];
+        vec![
+            probe_args(top),
+            status_args(top, &filters, &[OsString::from("a b")]),
+            tracked_args(top, &filters),
+            blob_args(top, &o),
+            log_args(top, &o, 400),
+            changes_args(top, Some(&oid(B)), &o),
+            tree_args(top, &o),
+            branches_args(top),
+            stashes_args(top),
+        ]
+    }
+
+    #[test]
+    fn a_hash_is_hex_digits_and_nothing_else() {
+        assert_eq!(oid(A).short(), "aaaaaaa");
+        assert!(Oid::parse("f".repeat(64).as_bytes()).is_some(), "SHA-256");
+        let short = &A[1..];
+        let long = format!("{A}a");
+        let option = format!("--{}", &A[2..]);
+        let upper = A.to_uppercase();
+        for bad in ["", short, &long, &option, &upper, ZERO, "HEAD"] {
+            assert_eq!(Oid::parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_command_is_guarded_and_has_no_pager() {
+        for args in all_commands() {
+            let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(a[0], "--no-pager");
+            for guard in [
+                "core.fsmonitor=false",
+                "protocol.allow=never",
+                "core.hooksPath=/dev/null",
+                "--no-optional-locks",
+            ] {
+                assert!(a.contains(&guard), "{guard}: {a:?}");
+            }
+            for runs_programs in ["diff", "show", "--ext-diff", "--textconv"] {
+                assert!(!a.contains(&runs_programs), "{a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_reads_files_has_the_filters_off_and_shows_staged_submodules() {
+        let args = status_args(Path::new("/r"), &["lfs".into()], &["a b".into()]);
+        let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert!(a.contains(&"filter.lfs.clean="));
+        assert!(a.contains(&"--ignore-submodules=dirty"));
+        assert!(a.ends_with(&["--", ".", ":(exclude,literal)a b"]));
+    }
+
+    #[test]
+    fn the_history_runs_no_signature_program_and_starts_at_a_hash() {
+        for args in [
+            log_args(Path::new("/r"), &oid(A), 400),
+            stashes_args(Path::new("/r")),
+        ] {
+            let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+            assert!(a.contains(&"--no-show-signature"), "{a:?}");
+            assert!(!a.iter().any(|a| a.contains("%G") || a.contains("%aN")));
+        }
+        let args = log_args(Path::new("/r"), &oid(A), 400);
+        let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert!(a.ends_with(&["--max-count=200", "--skip=400", A, "--"]));
+    }
+
+    #[test]
+    fn the_probe_gives_the_top_and_gits_folder() {
+        let got = parse_probe(b"true\n/home/u/my repo\n/home/u/my repo/.git\n");
+        assert_eq!(
+            got,
+            Some(("/home/u/my repo".into(), "/home/u/my repo/.git".into()))
+        );
+        for bad in [
+            &b"false\n/a\n"[..],
+            b"true\n",
+            b"",
+            b"true\n/a\nb\n/a\nb/.git\n",
+        ] {
+            assert_eq!(parse_probe(bad), None);
+        }
+    }
+
+    fn line(kind: &str, xy: &str, rest: &str) -> String {
+        format!("{kind} {xy} N... {rest}")
+    }
+
+    #[test]
+    fn a_file_staged_and_changed_again_is_in_both_parts() {
+        let files = format!("100644 100644 100644 {A} {B} src/한글 \"q\"\n.rs");
+        let st = parse_status(&z(&[&line("1", "MM", &files)]), false);
+        let path = OsString::from("src/한글 \"q\"\n.rs");
+        let item = |section, old, new| Item {
+            section,
+            folder: false,
+            change: Change {
+                path: path.clone(),
+                letter: 'M',
+                old,
+                new,
+            },
+        };
+        assert_eq!(
+            st.items,
+            [
+                item(Section::Staged, blob(A), blob(B)),
+                item(Section::Changed, blob(B), FILE),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_parts_are_in_order_and_a_side_that_is_not_there_is_none() {
+        let st = parse_status(
+            &z(&[
+                &line("1", ".D", &format!("100644 100644 000000 {A} {A} gone")),
+                &line("1", "A.", &format!("000000 100644 100644 {ZERO} {B} new")),
+                &line(
+                    "1",
+                    "D.",
+                    &format!("100644 000000 000000 {A} {ZERO} dropped"),
+                ),
+                &line("1", "M.", &format!("160000 160000 160000 {A} {B} sub")),
+                &format!("u UU N... 100644 100644 100644 100644 {A} {B} {C} both"),
+                "? notes/",
+                "? -n",
+                "! ignored",
+                "x something of a later git",
+            ]),
+            false,
+        );
+        let got: Vec<_> = st
+            .items
+            .iter()
+            .map(|i| {
+                let c = &i.change;
+                (
+                    i.section,
+                    c.letter,
+                    c.path.to_str().unwrap(),
+                    c.old.clone(),
+                    c.new.clone(),
+                )
+            })
+            .collect();
+        let sub = |s| Side::Blob {
+            oid: oid(s),
+            mode: MODE_SUBMODULE,
+        };
+        assert_eq!(
+            got,
+            [
+                (Section::Conflict, 'U', "both", blob(B), FILE),
+                (Section::Staged, 'A', "new", Side::None, blob(B)),
+                (Section::Staged, 'D', "dropped", blob(A), Side::None),
+                (Section::Staged, 'M', "sub", sub(A), sub(B)),
+                (Section::Changed, 'D', "gone", blob(A), Side::None),
+                (
+                    Section::Untracked,
+                    '?',
+                    "notes",
+                    Side::None,
+                    Side::File { mode: 0 }
+                ),
+                (
+                    Section::Untracked,
+                    '?',
+                    "-n",
+                    Side::None,
+                    Side::File { mode: 0 }
+                ),
+            ]
+        );
+        let folders: Vec<bool> = st.items.iter().map(|i| i.folder).collect();
+        assert_eq!(folders, [false, false, false, false, false, true, false]);
+        assert!(st.items[3].change.is_submodule() && !st.items[0].change.is_submodule());
+    }
+
+    #[test]
+    fn the_head_of_the_status() {
+        let head = |lines: &[&str]| parse_status(&z(lines), false);
+        let st = head(&[
+            &format!("# branch.oid {A}"),
+            "# branch.head feat/한글",
+            "# branch.upstream origin/feat",
+            "# branch.ab +2 -13",
+        ]);
+        assert_eq!(st.head, Some(oid(A)));
+        assert_eq!(st.branch.as_deref(), Some("feat/한글"));
+        assert_eq!(st.upstream.as_deref(), Some("origin/feat"));
+        assert_eq!(st.ahead_behind, Some((2, 13)));
+        let first = head(&["# branch.oid (initial)", "# branch.head main"]);
+        assert_eq!((first.head, first.branch.as_deref()), (None, Some("main")));
+        let loose = head(&[&format!("# branch.oid {A}"), "# branch.head (detached)"]);
+        assert_eq!((loose.head, loose.branch), (Some(oid(A)), None));
+        assert_eq!(
+            head(&["# branch.ab nonsense", "#", "# x"]).ahead_behind,
+            None
+        );
+    }
+
+    #[test]
+    fn an_output_that_was_cut_gives_its_whole_records() {
+        let mut out = z(&["? one", "? two"]);
+        out.extend(b"? thr");
+        let st = parse_status(&out, true);
+        assert_eq!(st.items.len(), 2);
+        assert!(st.cut);
+        assert_eq!(parse_status(b"? on", true).items.len(), 0);
+        for empty in [parse_status(b"", false), parse_status(b"", true)] {
+            assert!(empty.items.is_empty());
+        }
+        let mut log = z(&[A, "", "me", "1", "first", B, "", "me"]);
+        log.extend(b"2");
+        assert_eq!(parse_log(&log, true).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_text_is_kept_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let st = parse_status(b"? \xff\xfe x\0", false);
+        assert_eq!(st.items[0].change.path.as_bytes(), b"\xff\xfe x");
+    }
+
+    #[test]
+    fn tracked_files_and_submodules() {
+        let one = format!("100644 {A} 0\ta b");
+        let sub = format!("160000 {B} 0\tdeps/x");
+        let (paths, submodules) = parse_tracked(&z(&[&one, &sub]));
+        assert_eq!(paths, b"a b\0deps/x\0");
+        assert_eq!(submodules, [OsString::from("deps/x")]);
+        assert_eq!(parse_tracked(b""), (vec![], vec![]));
+    }
+
+    #[test]
+    fn commits_with_none_one_and_two_parents() {
+        let two = format!("{A} {B}");
+        let out = z(&[
+            C,
+            &two,
+            "김 철수",
+            "1700000000",
+            "병합",
+            B,
+            A,
+            "a",
+            "2",
+            "",
+            A,
+            "",
+            "",
+            "1",
+            "처음",
+        ]);
+        let log = parse_log(&out, false);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].parents, [oid(A), oid(B)]);
+        assert_eq!(
+            (log[0].author.as_str(), log[0].time),
+            ("김 철수", 1_700_000_000)
+        );
+        assert_eq!((log[1].subject.as_str(), log[1].parents.len()), ("", 1));
+        assert!(log[2].parents.is_empty());
+        assert!(parse_log(b"", false).is_empty());
+    }
+
+    #[test]
+    fn the_files_of_a_commit() {
+        let out = z(&[
+            &format!(":100644 100755 {A} {B} M"),
+            "run me",
+            &format!(":000000 120000 {ZERO} {C} A"),
+            "link",
+            &format!(":100644 000000 {A} {ZERO} D"),
+            "old",
+        ]);
+        let c = parse_changes(&out, false);
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            (c[0].letter, c[0].old.mode(), c[0].new.mode()),
+            ('M', Some(0o100_644), Some(0o100_755))
+        );
+        assert_eq!(
+            (c[1].old.clone(), c[1].new.mode()),
+            (Side::None, Some(MODE_LINK))
+        );
+        assert_eq!(
+            (c[2].path.clone(), c[2].new.clone()),
+            ("old".into(), Side::None)
+        );
+        let tree = parse_tree(&z(&[&format!("100644 blob {A}\tu v")]), false);
+        assert_eq!(
+            tree,
+            [Change {
+                path: "u v".into(),
+                letter: 'A',
+                old: Side::None,
+                new: blob(A)
+            }]
+        );
+    }
+
+    #[test]
+    fn branches_of_both_kinds_without_the_one_that_names_another() {
+        let l = |f: [&str; 8]| format!("{}\n", f.join("\0"));
+        let out = [
+            l([
+                "refs/heads/feat/x",
+                A,
+                "*",
+                "+",
+                "",
+                "origin/feat/x",
+                "9",
+                "제목 | 글",
+            ]),
+            l(["refs/heads/-x", B, " ", "", "", "", "8", ""]),
+            l([
+                "refs/remotes/origin/HEAD",
+                A,
+                " ",
+                "",
+                "refs/remotes/origin/main",
+                "",
+                "7",
+                "s",
+            ]),
+            l(["refs/remotes/origin/main", A, " ", "", "", "", "7", "s"]),
+        ]
+        .concat();
+        let b = parse_branches(out.as_bytes(), false);
+        let names: Vec<_> = b.iter().map(|b| (b.name.as_str(), b.remote)).collect();
+        assert_eq!(
+            names,
+            [("feat/x", false), ("-x", false), ("origin/main", true)]
+        );
+        assert!(b[0].current && b[0].in_worktree && !b[1].current && !b[1].in_worktree);
+        assert_eq!(b[0].upstream.as_deref(), Some("origin/feat/x"));
+        assert_eq!((b[0].subject.as_str(), b[0].time), ("제목 | 글", 9));
+        assert_eq!(
+            parse_branches(&out.as_bytes()[..out.len() - 3], true).len(),
+            2
+        );
+        assert!(parse_branches(b"", false).is_empty());
+    }
+
+    #[test]
+    fn a_stash_with_and_without_untracked_files() {
+        let three = format!("{A} {B} {C}");
+        let two = format!("{A} {B}");
+        let out = z(&[
+            "stash@{0}",
+            C,
+            &three,
+            "5",
+            "On main: 메시지",
+            "stash@{1}",
+            B,
+            &two,
+            "4",
+            "WIP",
+        ]);
+        let s = parse_stashes(&out, false);
+        assert_eq!(
+            (s[0].base.clone(), s[0].untracked.clone()),
+            (oid(A), Some(oid(C)))
+        );
+        assert_eq!(
+            (s[1].place.as_str(), s[1].untracked.clone()),
+            ("stash@{1}", None)
+        );
+        assert_eq!(s[0].message, "On main: 메시지");
+    }
+}

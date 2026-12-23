@@ -292,6 +292,28 @@ fn share(path: &Path) -> Option<String> {
 /// `dir` (a path without links) and above. Loose objects are not asked about
 /// (there may be thousands, each of them small).
 pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    checked_folders(dir, ask, b).map(|_| ())
+}
+
+/// [`check_repository`], and what the history and the lists of branches and
+/// stashes read as well: every ref, and the log of the stash.
+pub fn check_refs(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    let Some(common) = checked_folders(dir, ask, b)? else {
+        return Ok(());
+    };
+    b.need_way(ask, &common, Path::new("logs/refs/stash"))?;
+    let mut left = vec![common.join("refs"), common.join("reftable")];
+    while let Some(at) = left.pop() {
+        b.need(ask, &at)?;
+        // (a file has no names in it)
+        left.extend(names_in(&at)?.iter().map(|n| at.join(n)));
+    }
+    Ok(())
+}
+
+/// [`check_repository`]; the folder that the work trees of a repository
+/// share (`None`: there is no repository).
+fn checked_folders(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<Option<PathBuf>, Halt> {
     let mut found = None;
     for d in dir.ancestors() {
         // asked first: any other look at it could open it
@@ -306,7 +328,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
                 continue;
             };
             let Some(to) = line.strip_prefix("gitdir: ") else {
-                return Ok(());
+                return Ok(None);
             };
             found = Some((d, named_folder(d, to, ask, b)?));
             break;
@@ -319,7 +341,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
         }
     }
     let Some((top, own)) = found else {
-        return Ok(());
+        return Ok(None);
     };
     for name in ["HEAD", "config.worktree", "index", "commondir"] {
         b.need(ask, &own.join(name))?;
@@ -369,7 +391,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
             break;
         }
     }
-    Ok(())
+    Ok(Some(common))
 }
 
 /// Asks about the tracked files below `dir`, by folder where that is quicker.
