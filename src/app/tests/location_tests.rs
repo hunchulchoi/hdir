@@ -510,7 +510,7 @@ fn a_drive_that_went_and_came_back_is_asked_again() {
     tick_until(&mut app, |a| all_text(a).contains("4.0G"));
     // the answer of the thread from before the drive went is not taken
     release.send(()).unwrap();
-    tick_until(&mut app, |a| a.places.received == 2);
+    tick_until(&mut app, |a| a.places.received >= 2);
     assert!(!all_text(&app).contains("9.0G"), "{}", all_text(&app));
 }
 
@@ -639,9 +639,20 @@ fn a_hung_ssh_config_takes_two_threads_and_leaves_the_drives_their_own() {
     open(&mut app);
     tick_until(&mut app, |a| all_text(a).contains("two"));
     assert_eq!(app.places.live_reads(), (0, 2));
-    // one writer ends both waiting reads (a second one could find no reader
-    // left, and wait for ever)
-    drop(writer_of(&cfg));
+    // end the waiting reads: one may still be on its way to the open, so
+    // write ends are opened until none is left
+    let start = Instant::now();
+    while app.places.live_reads().1 != 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "a read hangs");
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        // (no reader at this moment: the open fails, try again)
+        let _ = options
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&cfg);
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[test]
@@ -849,4 +860,25 @@ fn old_stuck_drives_still_have_a_hard_limit_of_threads() {
     // they answer: the rest are asked
     drop(release);
     tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+}
+
+#[test]
+fn a_panicking_folder_check_still_answers_and_frees_its_slot() {
+    let (t, mut app) = fixture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    app.place_check = Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        panic!("check blew up")
+    });
+    app.cd_wait = Duration::ZERO;
+    let from = app.panels[0].cwd.clone();
+    let dir = t.path().join("망가진 '드라이브'");
+    for n in 1..=2 {
+        app.go_to_drive(0, dir.clone());
+        tick_until(&mut app, |a| a.place_asked.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), n, "asked again");
+        assert_eq!(app.place_wanted, None);
+        assert_eq!(app.panels[0].cwd, from);
+    }
 }

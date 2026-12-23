@@ -685,7 +685,7 @@ pub type CdLookup = Arc<dyn Fn(&Path, &Path) -> Result<cmdline::Reached, String>
 
 /// Checks of chosen folders (drives, and local folders for a remote panel)
 /// that may be young (under `drive_slow_after`) at once; after that only the
-/// latest choice waits. F11 pairs are counted apart, and against this alone.
+/// latest choice waits. F11 pairs are counted apart, under the same limits.
 const PLACE_CHECKS: usize = 4;
 /// Folder checks alive at once, the old ones that still hang included (a dead
 /// mount never piles up threads).
@@ -2298,7 +2298,7 @@ pub struct App {
     pair_wanted: Option<PairChoice>,
     pair_seq: u64,
     /// Pair checks started and not answered yet.
-    pair_running: usize,
+    pair_running: Vec<(u64, Instant)>,
     /// The time source of the Classic clock (fixed in tests).
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
@@ -2728,7 +2728,7 @@ impl App {
             pair_rx,
             pair_wanted: None,
             pair_seq: 0,
-            pair_running: 0,
+            pair_running: Vec::new(),
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| {
                 crate::platform::without_disk_dialog(|| {
@@ -3258,12 +3258,33 @@ impl App {
         self.clear_cd_note();
     }
 
+    /// Whether one more check may start beside those started at `alive`.
+    fn may_check(&self, alive: impl Iterator<Item = Instant>) -> bool {
+        let now = (self.mono)();
+        let (mut all, mut young) = (0, 0);
+        for at in alive {
+            all += 1;
+            young += usize::from(now.saturating_duration_since(at) < self.drive_slow_after);
+        }
+        young < PLACE_CHECKS && all < PLACE_CHECKS_MAX
+    }
+
+    /// Start the pair that waits once the checks ahead of it grew old.
+    fn start_queued_pair(&mut self) -> bool {
+        if !self.pair_waits() {
+            return false;
+        }
+        self.start_pair_check();
+        !self.pair_waits()
+    }
+
     /// Ask about the latest pair on a worker, unless that is already under
     /// way or too many checks are running.
     fn start_pair_check(&mut self) {
-        if self.pair_running >= PLACE_CHECKS {
+        if !self.may_check(self.pair_running.iter().map(|c| c.1)) {
             return;
         }
+        let now = (self.mono)();
         let Some(w) = self.pair_wanted.as_mut().filter(|w| !w.asked) else {
             return;
         };
@@ -3285,7 +3306,7 @@ impl App {
         match started {
             Ok(_) => {
                 w.asked = true;
-                self.pair_running += 1;
+                self.pair_running.push((id, now));
                 if self.status.as_deref() == Some(place_wait_msg()) {
                     // it was queued, now it runs
                     self.status = Some(goto_glue::cd_waiting_note().into());
@@ -3341,7 +3362,7 @@ impl App {
 
     fn apply_pair_answer(&mut self, (id, left_ok, right_ok): PairAnswer) -> bool {
         let mut changed = false;
-        self.pair_running = self.pair_running.saturating_sub(1);
+        self.pair_running.retain(|c| c.0 != id);
         if self.pair_wanted.as_ref().is_some_and(|w| self.pair_void(w)) {
             self.cancel_pair();
             changed = true;
@@ -3882,16 +3903,10 @@ impl App {
     /// Ask about the latest choice on a worker, unless that is already under
     /// way or too many are; the answer arrives in `tick_place`.
     fn check_place(&mut self) {
-        let now = (self.mono)();
-        let young = (self.place_asked.iter())
-            .filter(|(_, at)| now.saturating_duration_since(*at) < self.drive_slow_after)
-            .count();
-        if !self.place_waits()
-            || young >= PLACE_CHECKS
-            || self.place_asked.len() >= PLACE_CHECKS_MAX
-        {
+        if !self.place_waits() || !self.may_check(self.place_asked.iter().map(|c| c.1)) {
             return;
         }
+        let now = (self.mono)();
         let Some(dir) = self.place_wanted.as_ref().map(|w| w.dir.clone()) else {
             return;
         };
@@ -3900,7 +3915,9 @@ impl App {
         let started = std::thread::Builder::new()
             .name("hdir-place".into())
             .spawn(move || {
-                let ok = check(&asked);
+                // a check that panics still answers (as a failure)
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&asked)))
+                    .unwrap_or(false);
                 let _ = tx.send((asked, ok));
             });
         match started {
@@ -13339,6 +13356,7 @@ impl App {
             | self.tick_place()
             | self.start_queued_place()
             | self.tick_pair()
+            | self.start_queued_pair()
             | self.tick_tree()
             | self.tick_search()
             | self.tick_jump()
@@ -21766,6 +21784,8 @@ mod tests {
     fn only_a_queued_pair_says_it_waits() {
         let (_t, mut app, _root, _l, _r) = pair_ready();
         let (open, started) = hold_checks(&mut app);
+        // (none of them grows old meanwhile)
+        app.drive_slow_after = Duration::from_secs(600);
         app.go_to_entry(app.favorites.entries()[0].clone());
         assert_ne!(app.status.as_deref(), Some(place_wait_msg()), "started");
         for _ in 1..PLACE_CHECKS {
@@ -21788,13 +21808,40 @@ mod tests {
     }
 
     #[test]
+    fn old_pair_checks_make_room_up_to_a_hard_limit() {
+        let (_t, mut app, _root, _l, _r) = pair_ready();
+        let (open, started) = hold_checks(&mut app);
+        app.drive_slow_after = Duration::from_secs(600);
+        let pick = |app: &mut App| app.go_to_entry(app.favorites.entries()[0].clone());
+        for _ in 0..=PLACE_CHECKS {
+            pick(&mut app);
+        }
+        app.tick();
+        assert_eq!(app.status.as_deref(), Some(place_wait_msg()), "still young");
+        app.drive_slow_after = Duration::ZERO;
+        app.tick();
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()), "started");
+        for _ in 0..PLACE_CHECKS_MAX {
+            pick(&mut app);
+        }
+        wait_for("checks start", || {
+            started.load(Ordering::SeqCst) >= PLACE_CHECKS_MAX
+        });
+        app.tick();
+        assert_eq!(app.status.as_deref(), Some(place_wait_msg()), "hard limit");
+        assert_eq!(started.load(Ordering::SeqCst), PLACE_CHECKS_MAX);
+        open();
+        settle_pair(&mut app);
+    }
+
+    #[test]
     fn a_panicking_pair_check_still_answers_and_frees_its_slot() {
         let (_t, mut app, root, _l, _r) = pair_ready();
         app.cd_wait = Duration::ZERO;
         app.place_check = Arc::new(|_| panic!("check blew up"));
         app.go_to_entry(app.favorites.entries()[0].clone());
         settle_pair(&mut app);
-        assert_eq!(app.pair_running, 0);
+        assert!(app.pair_running.is_empty());
         assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&root, &root));
         assert!(app.status.as_deref().unwrap().contains("열 수 없음"));
     }

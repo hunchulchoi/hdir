@@ -26,7 +26,7 @@ pub struct MacMount {
 }
 
 /// Filesystems that hold no files of the user.
-const PSEUDO: [&str; 25] = [
+const PSEUDO: [&str; 26] = [
     "proc",
     "sysfs",
     "tmpfs",
@@ -52,10 +52,11 @@ const PSEUDO: [&str; 25] = [
     "nsfs",
     "rpc_pipefs",
     "fuse.portal",
+    "fuse.gvfsd-fuse",
 ];
 
 /// Network filesystems: listed wherever they are mounted.
-const NETWORK: [&str; 21] = [
+const NETWORK: [&str; 20] = [
     "nfs",
     "nfs4",
     "cifs",
@@ -76,8 +77,6 @@ const NETWORK: [&str; 21] = [
     "fuse.juicefs",
     "lustre",
     "afs",
-    // (a login's own is under /run, a system folder, and stays out)
-    "fuse.gvfsd-fuse",
 ];
 
 fn path_of(bytes: Vec<u8>) -> PathBuf {
@@ -538,7 +537,6 @@ mod tests {
             "fuse.juicefs",
             "lustre",
             "afs",
-            "fuse.gvfsd-fuse",
         ] {
             let line = format!("9 1 0:9 / /srv/x\\040'공유' rw - {fstype} src rw\n");
             assert_eq!(
@@ -550,8 +548,11 @@ mod tests {
     }
 
     #[test]
-    fn the_gvfs_folder_of_a_login_stays_out() {
-        let t = "9 1 0:9 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n";
-        assert!(linux_drives(t.as_bytes()).is_empty());
+    fn a_gvfs_bridge_is_never_a_drive() {
+        // it holds every gvfs share at once: a space of it would mean nothing
+        for point in ["/run/user/1000/gvfs", "/home/me/.gvfs", "/mnt/gvfs"] {
+            let line = format!("9 1 0:9 / {point} rw - fuse.gvfsd-fuse gvfsd-fuse rw\n");
+            assert!(linux_drives(line.as_bytes()).is_empty(), "{point}");
+        }
     }
 }
