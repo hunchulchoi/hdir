@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::cloud::{Rules, Skip};
 use crate::pwalk;
 
 /// The sizes are allocated blocks (else the apparent length).
@@ -60,6 +61,12 @@ pub struct Row {
     /// A folder seen before in this run (a bind mount, a loop): not
     /// entered, counted as 0.
     pub dup: bool,
+    /// The folder itself was left out: not entered, counted as 0.
+    pub skip: Option<Skip>,
+    /// Cloud folders left out inside it.
+    pub cloud: u32,
+    /// Folders inside it that are not downloaded, left out too.
+    pub away: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +80,8 @@ pub enum Msg {
         errors: u32,
         done: bool,
     },
+    /// Folders left out inside a child, so far (only grows).
+    Skipped { id: usize, cloud: u32, away: u32 },
     /// Entries of the folder itself that could not be read.
     Unreadable(u32),
     /// The run is over: everything counted, or `cancelled`, or the folder
@@ -94,6 +103,21 @@ pub fn entry_size(md: &Metadata) -> u64 {
     {
         md.len()
     }
+}
+
+/// What an entry that is no folder takes. A Windows placeholder that is not
+/// downloaded takes what is on disk (nothing when that is not told), not its
+/// length.
+fn file_size(path: &Path, md: &Metadata) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if crate::cloud::recall_attributes(md.file_attributes()) {
+            return crate::cloud::size_on_disk(path).unwrap_or(0);
+        }
+    }
+    let _ = path;
+    entry_size(md)
 }
 
 /// The device of an entry (None where there is no such thing).
@@ -179,6 +203,12 @@ pub fn apply(rows: &mut Vec<Row>, msg: &Msg) {
                 }
             }
         }
+        Msg::Skipped { id, cloud, away } => {
+            if let Some(r) = rows.get_mut(*id) {
+                r.cloud = r.cloud.max(*cloud);
+                r.away = r.away.max(*away);
+            }
+        }
         Msg::Unreadable(_) | Msg::End { .. } => {}
     }
 }
@@ -195,9 +225,12 @@ pub fn apply_owned(rows: &mut Vec<Row>, msg: Msg) {
 pub fn sort_order(rows: &[Row]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&a, &b| {
-        rows[b]
-            .size
-            .cmp(&rows[a].size)
+        // what was left out has no size: not among the small ones
+        rows[a]
+            .skip
+            .is_some()
+            .cmp(&rows[b].skip.is_some())
+            .then_with(|| rows[b].size.cmp(&rows[a].size))
             .then_with(|| rows[a].name.cmp(&rows[b].name))
     });
     order
@@ -228,6 +261,97 @@ pub fn bar_text(size: u64, max: u64, width: usize) -> String {
     let mut s = "█".repeat(filled);
     s.push_str(&"░".repeat(width - filled));
     s
+}
+
+/// What a whole folder holds, kept while a walk goes (the properties box);
+/// the disk usage pane keeps none.
+#[derive(Debug, Default)]
+pub struct Totals {
+    /// The lengths of the regular files.
+    pub bytes: AtomicU64,
+    /// [`entry_size`] of everything, the folder itself included.
+    pub disk: AtomicU64,
+    /// Entries that are not folders (links too).
+    pub files: AtomicU64,
+    /// Folders below the one counted.
+    pub folders: AtomicU64,
+    /// Folders that could not be read, in whole or in part.
+    pub unreadable: AtomicU64,
+    /// A folder on another file system was not entered.
+    pub other_dev: AtomicBool,
+    /// Cloud folders left out.
+    pub cloud: AtomicU64,
+    /// Folders not downloaded, left out.
+    pub away: AtomicU64,
+}
+
+/// Count all of `root` into `totals`, which can be read while it goes.
+pub fn count(
+    root: &Path,
+    cancel: &AtomicBool,
+    threads: usize,
+    totals: &Totals,
+) -> Result<(), String> {
+    count_under(root, cancel, threads, totals, &Rules::real())
+}
+
+/// [`count`] with the rules given (tests feed their own).
+pub fn count_under(
+    root: &Path,
+    cancel: &AtomicBool,
+    threads: usize,
+    totals: &Totals,
+    rules: &Rules,
+) -> Result<(), String> {
+    let failed = Mutex::new(None);
+    walk(
+        root,
+        cancel,
+        threads,
+        &|m| {
+            if let Msg::End { error: Some(e), .. } = m {
+                *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+            }
+        },
+        &|md, _| dir_key(md),
+        &read_ents,
+        &Watch {
+            idle: &AtomicUsize::new(0),
+            totals: Some(totals),
+            rules,
+        },
+    );
+    match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+impl Totals {
+    fn skipped(&self, why: Skip) {
+        match why {
+            Skip::Cloud => &self.cloud,
+            Skip::NotDownloaded => &self.away,
+        }
+        .fetch_add(1, Relaxed);
+    }
+
+    /// A folder below the one counted, seen for the first time.
+    fn folder(&self, md: &Metadata) {
+        self.folders.fetch_add(1, Relaxed);
+        self.disk.fetch_add(entry_size(md), Relaxed);
+    }
+
+    /// An entry that is no folder; `first`: not counted under another name.
+    fn file(&self, md: &Metadata, first: bool) {
+        self.files.fetch_add(1, Relaxed);
+        if first {
+            self.disk.fetch_add(entry_size(md), Relaxed);
+            if md.is_file() {
+                self.bytes.fetch_add(md.len(), Relaxed);
+            }
+        }
+    }
 }
 
 /// Count the children of `root`, sending what is found to `send` (called
@@ -288,12 +412,24 @@ pub fn run_with(
         send,
         dir_key,
         list,
-        &AtomicUsize::new(0),
+        &Watch {
+            idle: &AtomicUsize::new(0),
+            totals: None,
+            rules: &Rules::real(),
+        },
     );
 }
 
-/// [`run_with`] that counts in `idle` how often a worker woke with nothing
-/// to do.
+/// What a walk reports besides its messages.
+struct Watch<'a> {
+    /// How often a worker woke with nothing to do (tests look).
+    idle: &'a AtomicUsize,
+    totals: Option<&'a Totals>,
+    /// What is left out of the walk.
+    rules: &'a Rules,
+}
+
+/// [`run_with`] with something to watch it by.
 fn walk(
     root: &Path,
     cancel: &AtomicBool,
@@ -301,13 +437,39 @@ fn walk(
     send: &(dyn Fn(Msg) + Sync),
     dir_key: &DirKeyFn,
     list: &ListFn,
-    idle: &AtomicUsize,
+    watch: &Watch,
 ) {
     let end = |error: Option<String>| Msg::End {
         cancelled: cancel.load(Relaxed),
         error,
     };
     let root_md = std::fs::symlink_metadata(root);
+    // listing it would start a download, even when it is the one asked for
+    if std::fs::metadata(root).is_ok_and(|md| watch.rules.not_downloaded(root, &md)) {
+        return send(end(Some(
+            crate::i18n::t(
+                "내려받지 않은 폴더라 세지 않음",
+                "not downloaded: not counted",
+            )
+            .into(),
+        )));
+    }
+    // a cloud folder is left out of a count made from above, not of its own
+    // decided on the real paths: a link to a folder is that folder
+    let real_root = crate::cloud::resolved(root);
+    let real = |path: &Path| {
+        path.strip_prefix(root)
+            .map_or_else(|_| path.to_path_buf(), |rest| real_root.join(rest))
+    };
+    let leave_cloud = !watch.rules.inside_cloud(&real_root);
+    let skip = |path: &Path, md: &Metadata| {
+        if watch.rules.not_downloaded(path, md) {
+            Some(Skip::NotDownloaded)
+        } else {
+            (leave_cloud && watch.rules.is_cloud_below(&real(path), &real_root))
+                .then_some(Skip::Cloud)
+        }
+    };
     let listing = match list(root) {
         Ok(l) => l,
         Err(e) => return send(end(Some(e.to_string()))),
@@ -318,6 +480,9 @@ fn walk(
     // the root itself: a bind mount of it below it is a loop
     if let Ok(md) = &root_md {
         seen.first(dir_key(md, root));
+        if let Some(t) = watch.totals {
+            t.disk.fetch_add(entry_size(md), Relaxed);
+        }
     }
     let first_sight = |md: &Metadata| seen.first(link_key(md));
     let mut root_errors = 0u32;
@@ -340,6 +505,9 @@ fn walk(
             done: true,
             other_dev: false,
             dup: false,
+            skip: None,
+            cloud: 0,
+            away: 0,
         };
         match ent.md {
             Err(_) => row.errors = 1,
@@ -349,12 +517,23 @@ fn walk(
                     // a folder seen before (a bind mount, a loop) counts once
                     let new = seen.first(dir_key(&md, &path));
                     row.dup = !new;
-                    row.size = if new { entry_size(&md) } else { 0 };
                     let enter = new && pwalk::may_enter(&allowed, &|_| dev_of(&md), &path);
-                    row.other_dev = new && !enter;
-                    row.done = !enter;
-                    if enter {
-                        dirs.push((rows.len(), path));
+                    row.skip = enter.then(|| skip(&path, &md)).flatten();
+                    if let Some(why) = row.skip {
+                        if let Some(t) = watch.totals {
+                            t.skipped(why);
+                        }
+                    } else {
+                        row.size = if new { entry_size(&md) } else { 0 };
+                        row.other_dev = new && !enter;
+                        if let Some(t) = watch.totals.filter(|_| new) {
+                            t.folder(&md);
+                            t.other_dev.fetch_or(!enter, Relaxed);
+                        }
+                        row.done = !enter;
+                        if enter {
+                            dirs.push((rows.len(), path));
+                        }
                     }
                 } else {
                     row.kind = if md.file_type().is_symlink() {
@@ -364,7 +543,11 @@ fn walk(
                     } else {
                         Kind::Other
                     };
-                    row.size = if first_sight(&md) { entry_size(&md) } else { 0 };
+                    let first = first_sight(&md);
+                    row.size = if first { file_size(&path, &md) } else { 0 };
+                    if let Some(t) = watch.totals {
+                        t.file(&md, first);
+                    }
                 }
             }
         }
@@ -372,6 +555,8 @@ fn walk(
     }
     let sizes: Vec<AtomicU64> = rows.iter().map(|r| AtomicU64::new(r.size)).collect();
     let errors: Vec<AtomicU32> = rows.iter().map(|r| AtomicU32::new(r.errors)).collect();
+    // folders left out below each child
+    let left_out: Vec<(AtomicU32, AtomicU32)> = rows.iter().map(|_| Default::default()).collect();
     let open: Vec<AtomicUsize> = rows
         .iter()
         .map(|r| AtomicUsize::new(usize::from(r.kind == Kind::Dir && !r.done)))
@@ -380,6 +565,11 @@ fn walk(
     let stack = Mutex::new(dirs);
     // idle workers wait here for a job (or the end), not poll
     let more = Condvar::new();
+    if let Some(t) = watch.totals
+        && (root_errors > 0 || rows.iter().any(|r| r.errors > 0))
+    {
+        t.unreadable.fetch_add(1, Relaxed);
+    }
     send(Msg::Listed(rows));
     if root_errors > 0 {
         send(Msg::Unreadable(root_errors));
@@ -397,7 +587,7 @@ fn walk(
             if outstanding.load(Acquire) == 0 {
                 return None;
             }
-            idle.fetch_add(1, Relaxed);
+            watch.idle.fetch_add(1, Relaxed);
             // a cancel is only a flag: look at it now and then
             jobs = more
                 .wait_timeout(jobs, IDLE_LOOK)
@@ -413,6 +603,7 @@ fn walk(
             };
             let mut size = 0u64;
             let mut bad = 0u32;
+            let (mut cloud, mut away) = (0u32, 0u32);
             let mut sub: Vec<(usize, PathBuf)> = Vec::new();
             match list(&path) {
                 Err(_) => bad += 1,
@@ -448,15 +639,47 @@ fn walk(
                             if !seen.first(dir_key(&md, &ent.path)) {
                                 continue;
                             }
+                            let enter = pwalk::may_enter(&allowed, &|_| dev_of(&md), &ent.path);
+                            if let Some(why) = enter.then(|| skip(&ent.path, &md)).flatten() {
+                                match why {
+                                    Skip::Cloud => cloud += 1,
+                                    Skip::NotDownloaded => away += 1,
+                                }
+                                if let Some(t) = watch.totals {
+                                    t.skipped(why);
+                                }
+                                continue;
+                            }
                             size += entry_size(&md);
-                            if pwalk::may_enter(&allowed, &|_| dev_of(&md), &ent.path) {
+                            if let Some(t) = watch.totals {
+                                t.folder(&md);
+                                t.other_dev.fetch_or(!enter, Relaxed);
+                            }
+                            if enter {
                                 sub.push((id, ent.path));
                             }
-                        } else if first_sight(&md) {
-                            size += entry_size(&md);
+                        } else {
+                            let first = first_sight(&md);
+                            if first {
+                                size += file_size(&ent.path, &md);
+                            }
+                            if let Some(t) = watch.totals {
+                                t.file(&md, first);
+                            }
                         }
                     }
                 }
+            }
+            if let Some(t) = watch.totals
+                && bad > 0
+            {
+                t.unreadable.fetch_add(1, Relaxed);
+            }
+            if cloud + away > 0 {
+                let (c, a) = &left_out[id];
+                let cloud = c.fetch_add(cloud, AcqRel) + cloud;
+                let away = a.fetch_add(away, AcqRel) + away;
+                send(Msg::Skipped { id, cloud, away });
             }
             // counted before the folder itself ends, so `open` never
             // reaches zero while a part of it is still queued
@@ -621,6 +844,9 @@ mod tests {
             done: true,
             other_dev: false,
             dup: false,
+            skip: None,
+            cloud: 0,
+            away: 0,
         }
     }
 
@@ -688,6 +914,397 @@ mod tests {
             let e = by_name(&rows, "empty");
             assert_eq!(e.size, own(&r.join("empty")), "an empty folder is itself");
         }
+    }
+
+    fn totals(root: &Path, threads: usize) -> (Totals, Result<(), String>) {
+        let totals = Totals::default();
+        let res = super::count(root, &AtomicBool::new(false), threads, &totals);
+        (totals, res)
+    }
+
+    /// (lengths, disk, files, folders, unreadable)
+    fn read(t: &Totals) -> (u64, u64, u64, u64, u64) {
+        (
+            t.bytes.load(Relaxed),
+            t.disk.load(Relaxed),
+            t.files.load(Relaxed),
+            t.folders.load(Relaxed),
+            t.unreadable.load(Relaxed),
+        )
+    }
+
+    #[test]
+    fn the_totals_of_nested_folders_are_lengths_blocks_and_entry_counts() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        write(&r.join("top"), 7);
+        fs::create_dir_all(r.join("a/b/c")).unwrap();
+        write(&r.join("a/한 글 it's"), 10_000);
+        write(&r.join("a/b/two"), 20_000);
+        write(&r.join("a/b/c/three"), 30_000);
+        fs::create_dir(r.join("empty")).unwrap();
+        let disk: u64 = [
+            "",
+            "top",
+            "a",
+            "a/한 글 it's",
+            "a/b",
+            "a/b/two",
+            "a/b/c",
+            "a/b/c/three",
+            "empty",
+        ]
+        .iter()
+        .map(|p| own(&r.join(p)))
+        .sum();
+        for threads in [1, 4] {
+            let (tot, res) = totals(&r, threads);
+            assert_eq!(res, Ok(()));
+            assert_eq!(read(&tot), (60_007, disk, 4, 4, 0), "{threads} threads");
+            assert!(!tot.other_dev.load(Relaxed));
+        }
+    }
+
+    #[test]
+    fn an_empty_folder_holds_nothing_but_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        let (tot, res) = totals(&r, 4);
+        assert_eq!(res, Ok(()));
+        assert_eq!(read(&tot), (0, own(&r), 0, 0, 0));
+    }
+
+    #[test]
+    fn a_missing_folder_is_an_error_of_the_count() {
+        let t = tempfile::tempdir().unwrap();
+        let (_, res) = totals(&root_of(&t).join("missing"), 2);
+        assert!(res.is_err(), "{res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_totals_take_a_hardlinked_file_once_and_its_two_names_twice() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir(r.join("a")).unwrap();
+        write(&r.join("a/x"), 200_000);
+        fs::hard_link(r.join("a/x"), r.join("y")).unwrap();
+        for threads in [1, 4] {
+            let (tot, _) = totals(&r, threads);
+            let disk = own(&r) + own(&r.join("a")) + own(&r.join("y"));
+            assert_eq!(read(&tot), (200_000, disk, 2, 1, 0), "{threads} threads");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_totals_do_not_follow_a_link_to_a_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir_all(r.join("out")).unwrap();
+        write(&r.join("out/payload"), 50_000);
+        fs::create_dir(r.join("in")).unwrap();
+        std::os::unix::fs::symlink(r.join("out"), r.join("in/link")).unwrap();
+        let (tot, _) = totals(&r.join("in"), 4);
+        let disk = own(&r.join("in")) + own(&r.join("in/link"));
+        assert_eq!(read(&tot), (0, disk, 1, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_counted_and_told() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        write(&r.join("seen"), 10);
+        fs::create_dir(r.join("shut")).unwrap();
+        write(&r.join("shut/hidden"), 1000);
+        fs::set_permissions(r.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        let (tot, res) = totals(&r, 4);
+        fs::set_permissions(r.join("shut"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(res, Ok(()));
+        let (bytes, _, files, folders, unreadable) = read(&tot);
+        assert_eq!((bytes, files, folders, unreadable), (10, 1, 1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_file_system_is_counted_not_entered_and_told() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        // /dev is a file system of its own wherever these tests run
+        let dev = fs::symlink_metadata("/dev").unwrap();
+        let other = r.join("mounted");
+        let at = r.clone();
+        let list = move |dir: &Path| -> std::io::Result<EntIter> {
+            assert_eq!(dir, at, "the other file system was entered");
+            Ok(Box::new(
+                vec![Ok(Ent {
+                    name: "mounted".into(),
+                    path: other.clone(),
+                    md: Ok(dev.clone()),
+                })]
+                .into_iter(),
+            ))
+        };
+        let tot = Totals::default();
+        let idle = AtomicUsize::new(0);
+        walk(
+            &r,
+            &AtomicBool::new(false),
+            2,
+            &|_| {},
+            &|md, _| dir_key(md),
+            &list,
+            &Watch {
+                idle: &idle,
+                totals: Some(&tot),
+                rules: &Rules::none(),
+            },
+        );
+        assert!(tot.other_dev.load(Relaxed));
+        assert_eq!(read(&tot).3, 1);
+    }
+
+    #[test]
+    fn a_cancelled_count_stops_without_walking_on() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        for i in 0..50 {
+            write(&r.join(format!("f{i}")), 1);
+        }
+        let tot = Totals::default();
+        let res = super::count(&r, &AtomicBool::new(true), 4, &tot);
+        assert_eq!(res, Ok(()));
+        assert_eq!(tot.files.load(Relaxed), 0);
+    }
+
+    /// Rules that call a folder of one of these names cloud, or not
+    /// downloaded.
+    fn named(cloud: &'static [&str], away: &'static [&str]) -> Rules {
+        let is =
+            |p: &Path, names: &[&str]| p.file_name().is_some_and(|f| names.iter().any(|n| f == *n));
+        Rules::new(
+            crate::cloud::Os::Windows,
+            None,
+            Arc::new(move |p| crate::cloud::Marks {
+                onedrive_env: is(p, cloud),
+                ..Default::default()
+            }),
+            Arc::new(move |p, _| is(p, away)),
+        )
+    }
+
+    /// The pane's run with `rules`; listing `never` is a failure.
+    fn count_ruled(root: &Path, rules: &Rules, never: &[&str]) -> (Vec<Row>, Msg) {
+        let rows = Mutex::new(Vec::new());
+        let end = Mutex::new(None);
+        // a panic inside a listing would leave the other workers waiting
+        let listed = Mutex::new(Vec::new());
+        let list = |dir: &Path| {
+            if never.iter().any(|n| dir.ends_with(n)) {
+                listed.lock().unwrap().push(dir.to_path_buf());
+            }
+            read_ents(dir)
+        };
+        walk(
+            root,
+            &AtomicBool::new(false),
+            4,
+            &|m| {
+                if matches!(m, Msg::End { .. }) {
+                    *end.lock().unwrap() = Some(m);
+                } else {
+                    apply(&mut rows.lock().unwrap(), &m);
+                }
+            },
+            &|md, _| dir_key(md),
+            &list,
+            &Watch {
+                idle: &AtomicUsize::new(0),
+                totals: None,
+                rules,
+            },
+        );
+        let listed = listed.into_inner().unwrap();
+        assert!(listed.is_empty(), "listed {listed:?}");
+        (
+            rows.into_inner().unwrap(),
+            end.into_inner().unwrap().expect("an End message"),
+        )
+    }
+
+    /// `drive/` and `deep/a/drive/`, `deep/b/drive/`, `deep/away/`, each
+    /// with a file, and `deep/kept`.
+    fn clouds() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        for d in ["drive/sub", "deep/a/drive", "deep/b/drive", "deep/away"] {
+            fs::create_dir_all(r.join(d)).unwrap();
+            write(&r.join(d).join("f"), 100_000);
+        }
+        write(&r.join("deep/kept"), 5_000);
+        (t, r)
+    }
+
+    /// A home with a cloud folder where a Mac keeps them.
+    #[cfg(unix)]
+    fn mac_home() -> (tempfile::TempDir, PathBuf, Rules) {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir_all(r.join("home/Library/CloudStorage/OneDrive/in")).unwrap();
+        write(&r.join("home/Library/CloudStorage/OneDrive/in/f"), 100_000);
+        write(&r.join("home/kept"), 10);
+        let rules = mac_rules(r.join("home"));
+        (t, r, rules)
+    }
+
+    #[cfg(unix)]
+    fn mac_rules(home: PathBuf) -> Rules {
+        Rules::new(
+            crate::cloud::Os::Mac,
+            Some(home),
+            Arc::new(|_| Default::default()),
+            Arc::new(|_, _| false),
+        )
+    }
+
+    /// `target` through a link to it, spelled without and with a slash.
+    #[cfg(unix)]
+    fn through_link(at: &Path, target: &Path) -> [PathBuf; 2] {
+        std::os::unix::fs::symlink(target, at).unwrap();
+        let mut slashed = at.as_os_str().to_os_string();
+        slashed.push("/");
+        [at.to_path_buf(), PathBuf::from(slashed)]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_folder_is_known_however_the_folder_counted_is_spelled() {
+        let (_t, r, rules) = mac_home();
+        for root in through_link(&r.join("lnk"), &r.join("home")) {
+            let (rows, _) = count_ruled(&root, &rules, &["OneDrive", "in"]);
+            assert_eq!(by_name(&rows, "Library").cloud, 1, "{root:?}");
+            let tot = Totals::default();
+            count_under(&root, &AtomicBool::new(false), 2, &tot, &rules).unwrap();
+            assert_eq!(tot.cloud.load(Relaxed), 1, "{root:?}");
+        }
+        let storage = r.join("home/Library/CloudStorage");
+        for root in through_link(&r.join("storage"), &storage) {
+            let (rows, _) = count_ruled(&root, &rules, &["OneDrive", "in"]);
+            assert_eq!(
+                by_name(&rows, "OneDrive").skip,
+                Some(Skip::Cloud),
+                "{root:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_cloud_folder_is_inside_it() {
+        let (_t, r, rules) = mac_home();
+        let drive = r.join("home/Library/CloudStorage/OneDrive");
+        for root in through_link(&r.join("drive"), &drive) {
+            let (rows, _) = count_ruled(&root, &rules, &[]);
+            let inside = by_name(&rows, "in");
+            assert_eq!((inside.skip, inside.cloud), (None, 0), "{root:?}");
+            assert!(inside.size >= 100_000, "{root:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_left_out_of_a_cloud_folder_counted_through_a_link() {
+        let (_t, r) = clouds();
+        fs::create_dir(r.join("drive/other")).unwrap();
+        write(&r.join("drive/other/f"), 10);
+        // cloud by their own names, as marked folders are
+        let rules = named(&["drive", "other"], &[]);
+        for root in through_link(&r.join("lnk"), &r.join("drive")) {
+            let (rows, _) = count_ruled(&root, &rules, &[]);
+            assert_eq!(by_name(&rows, "other").skip, None, "{root:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_is_a_link_is_resolved_too() {
+        let (_t, r, _) = mac_home();
+        through_link(&r.join("me"), &r.join("home"));
+        let rules = mac_rules(r.join("me"));
+        let (rows, _) = count_ruled(&r.join("home"), &rules, &["OneDrive", "in"]);
+        assert_eq!(by_name(&rows, "Library").cloud, 1);
+    }
+
+    #[test]
+    fn a_cloud_folder_has_its_row_but_is_not_read_and_counts_nothing() {
+        let (_t, r) = clouds();
+        let never = ["drive", "drive/sub", "away"];
+        let (rows, _) = count_ruled(&r, &named(&["drive"], &["away"]), &never);
+        let d = by_name(&rows, "drive");
+        assert_eq!((d.kind, d.size, d.done), (Kind::Dir, 0, true));
+        assert_eq!((d.skip, d.cloud, d.away), (Some(Skip::Cloud), 0, 0));
+        let deep = by_name(&rows, "deep");
+        assert_eq!((deep.skip, deep.cloud, deep.away), (None, 2, 1));
+        let want = own(&r.join("deep"))
+            + own(&r.join("deep/a"))
+            + own(&r.join("deep/b"))
+            + own(&r.join("deep/kept"));
+        assert_eq!(deep.size, want);
+    }
+
+    #[test]
+    fn inside_a_cloud_folder_everything_downloaded_is_counted() {
+        let (_t, r) = clouds();
+        fs::create_dir(r.join("drive/away")).unwrap();
+        fs::create_dir(r.join("drive/sub/drive")).unwrap();
+        write(&r.join("drive/sub/drive/f"), 10);
+        let rules = named(&["drive"], &["away"]);
+        for root in [r.join("drive"), r.join("drive/sub")] {
+            let (rows, _) = count_ruled(&root, &rules, &["away"]);
+            assert!(rows.iter().all(|x| x.cloud == 0), "{rows:?}");
+            assert!(rows.iter().all(|x| x.skip != Some(Skip::Cloud)));
+        }
+        let (rows, _) = count_ruled(&r.join("drive"), &rules, &["away"]);
+        assert_eq!(by_name(&rows, "away").skip, Some(Skip::NotDownloaded));
+        assert!(by_name(&rows, "sub").size > 100_000);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_downloaded_is_not_listed_even_by_itself() {
+        let (_t, r) = clouds();
+        let rules = named(&[], &["away"]);
+        let (rows, end) = count_ruled(&r.join("deep/away"), &rules, &["away"]);
+        assert!(rows.is_empty());
+        assert!(matches!(end, Msg::End { error: Some(_), .. }), "{end:?}");
+        let tot = Totals::default();
+        let res = count_under(
+            &r.join("deep/away"),
+            &AtomicBool::new(false),
+            2,
+            &tot,
+            &rules,
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn the_totals_leave_cloud_folders_out_and_say_how_many() {
+        let (_t, r) = clouds();
+        let tot = Totals::default();
+        let rules = named(&["drive"], &["away"]);
+        count_under(&r, &AtomicBool::new(false), 4, &tot, &rules).unwrap();
+        assert_eq!(tot.cloud.load(Relaxed), 3);
+        assert_eq!(tot.away.load(Relaxed), 1);
+        // deep, deep/a, deep/b; only deep/kept
+        assert_eq!(read(&tot).0, 5_000);
+        assert_eq!(read(&tot).2, 1);
+        assert_eq!(read(&tot).3, 3);
     }
 
     #[test]
@@ -785,7 +1402,7 @@ mod tests {
                 // cancelled as soon as the children are known
                 Msg::Listed(_) => cancel.store(true, Relaxed),
                 Msg::End { .. } => *last.lock().unwrap() = Some(m.clone()),
-                Msg::Size { .. } | Msg::Unreadable(_) => {}
+                Msg::Size { .. } | Msg::Unreadable(_) | Msg::Skipped { .. } => {}
             }
             apply(&mut rows.lock().unwrap(), &m);
         });
@@ -966,6 +1583,9 @@ mod tests {
     #[test]
     fn errors_found_after_a_row_is_done_still_count() {
         let row = |done| Row {
+            skip: None,
+            cloud: 0,
+            away: 0,
             name: "a".into(),
             kind: Kind::Dir,
             size: 4096,
@@ -1095,7 +1715,11 @@ mod tests {
             &|_| {},
             &|md, _| dir_key(md),
             &list,
-            &idle,
+            &Watch {
+                idle: &idle,
+                totals: None,
+                rules: &Rules::none(),
+            },
         );
         let woke = idle.load(Relaxed);
         assert!(woke < 100, "{woke} wake-ups of idle workers in 300 ms");
