@@ -36,6 +36,8 @@ pub enum Event {
 pub struct ServerForm {
     pub target: Target,
     values: [String; 5],
+    /// The values it opened with.
+    opened: [String; 5],
     cursors: [usize; 5],
     pub field: usize,
     /// Why it was not saved; stays until the text changes.
@@ -63,6 +65,7 @@ impl ServerForm {
         let cursors = std::array::from_fn(|i| values[i].chars().count());
         ServerForm {
             target,
+            opened: values.clone(),
             values,
             cursors,
             field: 0,
@@ -73,6 +76,16 @@ impl ServerForm {
 
     pub fn value(&self, i: usize) -> &str {
         &self.values[i]
+    }
+
+    /// The cursor is before the first character of its field.
+    pub fn at_start(&self) -> bool {
+        self.cursors[self.field] == 0
+    }
+
+    /// Something was typed that is not saved.
+    pub fn changed(&self) -> bool {
+        self.values != self.opened
     }
 
     fn step(&mut self, by: usize) {

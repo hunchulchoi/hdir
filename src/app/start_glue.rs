@@ -28,6 +28,9 @@ pub(super) struct Start {
     aliases_changed: bool,
     /// Folders visited meanwhile.
     visited: Vec<crate::frecency::Change>,
+    /// The servers were read again since the start: what the start still
+    /// sends of them is older.
+    hosts_reread: bool,
     /// Reading began before the app was made, from this config folder.
     early: Option<(Option<PathBuf>, Reads)>,
 }
@@ -78,6 +81,18 @@ impl App {
             ..self.read_job(None)
         };
         Reads::home_on_worker(job, done)
+    }
+
+    /// [`take_hosts`](Self::take_hosts) for a read that began after the
+    /// start's: the start's late answer is not taken over it.
+    pub(super) fn take_newer_hosts(
+        &mut self,
+        hosts: Vec<crate::servers::SshHost>,
+        warnings: Vec<String>,
+    ) {
+        // (a file that could not be read replaced nothing)
+        self.start.hosts_reread |= !hosts.is_empty() || warnings.is_empty();
+        self.take_hosts(hosts, warnings);
     }
 
     /// The servers of the ssh config as read just now.
@@ -360,7 +375,11 @@ impl App {
                     }
                 }
             }
-            Part::Hosts(hosts, warnings) => self.take_hosts(hosts, warnings),
+            Part::Hosts(hosts, warnings) => {
+                if !self.start.hosts_reread {
+                    self.take_hosts(hosts, warnings);
+                }
+            }
             Part::Report(report) => {
                 if let Some(e) = report {
                     self.say_place_unsaved(&e);

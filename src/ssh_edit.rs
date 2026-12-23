@@ -24,6 +24,7 @@ pub enum Refuse {
     Several,
     Include,
     Repeated,
+    Duplicate,
     Unclear,
 }
 
@@ -228,6 +229,12 @@ fn read_block(p: &[Parsed], name: &str, head: usize, end: usize) -> Block {
         ];
         slot.into_iter().nth(i).unwrap().clone_from(value);
     }
+    if p[end..]
+        .iter()
+        .any(|l| l.keyword == "host" && l.args.iter().any(|a| a.0 == name))
+    {
+        note(Refuse::Duplicate);
+    }
     Block {
         line: head + 1,
         fields,
@@ -266,6 +273,10 @@ impl Refuse {
             Refuse::Several => t("Host 줄에 이름이 여럿", "the Host line has several names"),
             Refuse::Include => t("블록 안에 Include가 있음", "the block has an Include"),
             Refuse::Repeated => t("같은 설정이 두 번 이상", "a setting is there twice"),
+            Refuse::Duplicate => t(
+                "같은 이름의 Host 블록이 둘 이상 (뒤의 것도 적용됨)",
+                "several Host blocks name it (the later ones count too)",
+            ),
             Refuse::Unclear => t("해석하기 어려운 줄이 있음", "a line is not clear"),
         }
     }
@@ -432,6 +443,17 @@ pub fn validate(f: &Fields) -> Result<(), (usize, String)> {
             t(
                 "이름에 공백·따옴표·와일드카드 등은 못 씀",
                 "A name has no spaces, quotes, wildcards or the like",
+            )
+            .into(),
+        ));
+    }
+    let shell = |v: &str| v.contains(|c: char| "$;&|<>(){}`@".contains(c));
+    if let Some(i) = [&f.name, &f.address].iter().position(|v| shell(v)) {
+        return Err((
+            i,
+            t(
+                "이름·주소에 $ ; & | < > ( ) { } ` @는 못 씀",
+                "A name or address cannot have $ ; & | < > ( ) { } ` @",
             )
             .into(),
         ));
@@ -709,5 +731,23 @@ mod tests {
         assert!(has_match_exec("Match=Exec true\n"));
         assert!(!has_match_exec("# Match exec\nMatch host exec.example\n"));
         assert!(!has_match_exec("Host exec\n"));
+    }
+
+    #[test]
+    fn a_name_with_two_blocks_is_left_to_the_editor() {
+        let text = "Host web\n HostName a\n\nHost web\n User b\n";
+        assert_eq!(find(text, "web").unwrap().refuse, Some(Refuse::Duplicate));
+        assert!(delete(text, "web").is_err());
+    }
+
+    #[test]
+    fn names_and_addresses_have_no_shell_characters() {
+        for c in ['$', ';', '&', '|', '<', '>', '(', ')', '{', '}', '`', '@'] {
+            let v = format!("a{c}b");
+            for (at, fields) in [(0, f(&v, "", "", "", "")), (1, f("a", &v, "", "", ""))] {
+                assert_eq!(validate(&fields).err().map(|e| e.0), Some(at), "{v}");
+            }
+        }
+        assert!(validate(&f("a", "%h.lan", "me@corp", "", "${HOME}/k")).is_ok());
     }
 }

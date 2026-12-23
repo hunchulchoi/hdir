@@ -561,3 +561,81 @@ fn the_workers_read_what_the_app_would() {
     assert_eq!(app.aliases.entries().len(), 1);
     assert!(app.restore.pending.is_some());
 }
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn listed_host(name: &str) -> SshHost {
+    SshHost {
+        alias: name.into(),
+        hostname: None,
+        user: None,
+        port: None,
+        source: PathBuf::new(),
+        line: 1,
+    }
+}
+
+fn aliases_of(app: &App) -> Vec<&str> {
+    app.ssh_hosts.iter().map(|h| h.alias.as_str()).collect()
+}
+
+fn tick_while(app: &mut App, waiting: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while waiting(app) {
+        assert!(start.elapsed() < LONG, "timed out: {:?}", app.status);
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An app whose startup read of the ssh config is still out, with the list
+/// open on what was read again since.
+fn listed_late() -> Late {
+    let mut l = late();
+    let ssh = l._tmp.path().join(".ssh/config");
+    fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+    fs::write(&ssh, "Host newer\n").unwrap();
+    for c in "\\gd".chars() {
+        press(&mut l.app, KeyCode::Char(c));
+    }
+    tick_while(&mut l.app, |a| !aliases_of(a).contains(&"newer"));
+    l
+}
+
+#[test]
+fn the_late_answer_of_the_start_does_not_bring_back_old_servers() {
+    let mut l = listed_late();
+    press(&mut l.app, KeyCode::Esc);
+    l.home
+        .send(Part::Hosts(vec![listed_host("older")], Vec::new()))
+        .unwrap();
+    l.home.send(Part::Report(None)).unwrap();
+    for _ in 0..5 {
+        l.app.tick();
+    }
+    assert_eq!(aliases_of(&l.app), ["newer"]);
+}
+
+#[test]
+fn a_server_added_is_not_undone_by_the_late_answer_of_the_start() {
+    let mut l = listed_late();
+    // Tab on the local row, "add"
+    press(&mut l.app, KeyCode::Tab);
+    press(&mut l.app, KeyCode::Enter);
+    for c in "added".chars() {
+        press(&mut l.app, KeyCode::Char(c));
+    }
+    l.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    tick_while(&mut l.app, |a| a.server_ui.form.is_some());
+    press(&mut l.app, KeyCode::Esc);
+    l.home
+        .send(Part::Hosts(vec![listed_host("newer")], Vec::new()))
+        .unwrap();
+    for _ in 0..5 {
+        l.app.tick();
+    }
+    assert_eq!(aliases_of(&l.app), ["newer", "added"]);
+}

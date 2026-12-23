@@ -6016,6 +6016,9 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.server_actions_left(&key) {
+            return;
+        }
         if self.server_list_key(&key) || self.location_menu_typed(&key) {
             return;
         }
@@ -14850,6 +14853,19 @@ impl App {
         if self.quit_guarded(&key) {
             return;
         }
+        // the delete question lies on the servers list: ← goes back to it,
+        // as Esc does (the buttons are reached with →, Tab or `y`)
+        let key = match self.dialog {
+            Some((_, PendingAction::ServerDelete { .. }))
+                if key.code == KeyCode::Left && key.modifiers.is_empty() =>
+            {
+                KeyEvent {
+                    code: KeyCode::Esc,
+                    ..key
+                }
+            }
+            _ => key,
+        };
         let before = self.ask_answered;
         self.dispatch_dialog_key(key);
         if self.ask_answered != before {

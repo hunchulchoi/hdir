@@ -76,6 +76,14 @@ pub(crate) struct ServerUi {
     pub(super) reread: bool,
 }
 
+impl ServerUi {
+    /// A job is under way.
+    #[cfg(test)]
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 impl Default for ServerUi {
     fn default() -> Self {
         ServerUi {
@@ -184,6 +192,18 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// ← goes back from the action menu to the list, as Esc does.
+    pub(super) fn server_actions_left(&mut self, key: &KeyEvent) -> bool {
+        let open = self.menu.as_ref().map(|m| &m.kind);
+        let left = key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && matches!(open, Some(MenuKind::ServerActions { .. }));
+        if left {
+            self.server_actions_event(MenuEvent::Cancelled);
+        }
+        left
     }
 
     /// Tab: what can be done with `row`. A host is read first.
@@ -316,6 +336,13 @@ impl App {
         let Some(form) = self.server_ui.form.as_mut() else {
             return;
         };
+        // (← where it has nowhere to go, and nothing typed would be lost)
+        let back = key.code == KeyCode::Left && key.modifiers.is_empty() && form.at_start();
+        let key = if back && !form.changed() {
+            KeyEvent::new(KeyCode::Esc, key.modifiers)
+        } else {
+            key
+        };
         match form.key(key) {
             FormEvent::None => {}
             FormEvent::Cancel => {
@@ -423,8 +450,11 @@ impl App {
     /// The list is still open on the row `name`: an answer that comes after
     /// the user moved on is dropped.
     fn answer_is_wanted(&self, name: &str) -> bool {
-        self.location_under_cursor()
-            .is_some_and(|(_, _, row)| row.as_ref().and_then(row_name) == Some(name))
+        // (never in the place of a question that came meanwhile)
+        self.dialog.is_none()
+            && self
+                .location_under_cursor()
+                .is_some_and(|(_, _, row)| row.as_ref().and_then(row_name) == Some(name))
     }
 
     fn host_found(&mut self, want: Want, name: &str, found: Option<Box<Located>>) {
@@ -515,7 +545,7 @@ impl App {
     ) {
         // (a read that began before the write must not come after it)
         self.drop_hosts_read();
-        self.take_hosts(hosts, warnings);
+        self.take_newer_hosts(hosts, warnings);
         let ok = result.is_ok();
         let status = match result {
             Ok(note) => {

@@ -2,16 +2,21 @@
 //! files, change one of them safely, and ask `ssh -G` whether it still reads.
 //! Everything here blocks; call it on a worker.
 //!
-//! A write backs the file up (`config.bak`; an included file gets
-//! `.<name>.bak`, which no `Include *` picks up), then replaces it with a
-//! temporary file of the same folder. A file that changed since it was read
-//! is left alone.
+//! A write backs the file up, then replaces it with a temporary file of the
+//! same folder. A file that changed since it was read is left alone.
+//!
+//! Backups: `config.hdir-bak` is the file as it was before hdir first wrote
+//! it, and is never written again; `config.hdir-bak.1` is the file before the
+//! last change. An included file has `.<name>.hdir-bak` and
+//! `.<name>.hdir-bak.1`, which no `Include *` picks up.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::ssh_edit::{self, Block, Fields};
 
@@ -22,6 +27,7 @@ pub enum Ran {
     Failed(String),
     /// There is no ssh here.
     Missing,
+    TimedOut,
 }
 
 /// Runs an argv; tests inject fakes.
@@ -175,7 +181,8 @@ fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
 }
 
 /// Windows: `ReplaceFileW` keeps the access list of the file that was there
-/// (OpenSSH refuses a config others may write).
+/// (OpenSSH refuses a config others may write). It is given a name for the
+/// old file, so that no failure leaves neither.
 #[cfg(windows)]
 fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -183,25 +190,66 @@ fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
     if !target.exists() {
         return tmp.persist(target).map(drop).map_err(|e| e.error);
     }
+    let dir = target.parent().unwrap_or(Path::new("."));
+    // a free name; the file made to find it is removed at once
+    let old = tempfile::Builder::new()
+        .prefix(".hdir-old-")
+        .tempfile_in(dir)?
+        .into_temp_path()
+        .to_path_buf();
+    // closed (or it cannot be moved), no longer FILE_ATTRIBUTE_TEMPORARY,
+    // and not deleted when dropped: it may be all there is
+    let new = tmp.into_temp_path().keep().map_err(|e| e.error)?;
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-    // (closed, or it cannot be moved)
-    let tmp = tmp.into_temp_path();
-    let (to, from) = (wide(target), wide(&tmp));
-    // SAFETY: both are NUL terminated and outlive the call; the rest is unused
+    let (to, from, aside) = (wide(target), wide(&new), wide(&old));
+    // SAFETY: all are NUL terminated and outlive the call; the rest is unused
     let done = unsafe {
         ReplaceFileW(
             to.as_ptr(),
             from.as_ptr(),
-            std::ptr::null(),
+            aside.as_ptr(),
             0,
             std::ptr::null(),
             std::ptr::null(),
         )
     };
     if done == 0 {
-        return Err(io::Error::last_os_error());
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return after_failed_replace(code as u32, target, &new, &old);
     }
+    let _ = fs::remove_file(&old);
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+const UNABLE_TO_MOVE: u32 = 1176;
+#[cfg(any(windows, test))]
+const UNABLE_TO_MOVE_2: u32 = 1177;
+
+/// `ReplaceFileW` failed with `code`: see that `target` is there, going by
+/// what is on the disk. `new` holds the new content, `old` is the name the old
+/// file was to take. `Ok`: the new content is in place after all.
+#[cfg(any(windows, test))]
+fn after_failed_replace(code: u32, target: &Path, new: &Path, old: &Path) -> io::Result<()> {
+    let what = match code {
+        // both files still have their own names
+        UNABLE_TO_MOVE => "ReplaceFileW 1176 (ERROR_UNABLE_TO_MOVE_REPLACEMENT)".to_string(),
+        // the old file has the name of `old`
+        UNABLE_TO_MOVE_2 => "ReplaceFileW 1177 (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)".to_string(),
+        code => format!("ReplaceFileW {code}"),
+    };
+    if target.exists() || (old.exists() && fs::rename(old, target).is_ok()) {
+        let _ = fs::remove_file(new);
+        return Err(io::Error::other(what));
+    }
+    if !old.exists() && fs::rename(new, target).is_ok() {
+        return Ok(());
+    }
+    let (old_at, new_at) = (old.display(), new.display());
+    Err(io::Error::other(crate::tr!(
+        "{what}: 설정 파일이 없음. 이전 내용: {old_at}, 새 내용: {new_at}",
+        "{what}: the config is not there. Old content: {old_at}, new content: {new_at}"
+    )))
 }
 
 /// Write `new` over the file of `snap`, unless it changed since. What it
@@ -220,8 +268,15 @@ pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8]) -> Result<(), String>
     make_folder(real).map_err(at)?;
     let old = fs::metadata(real).ok();
     if let Some(bytes) = &snap.bytes {
-        let saved = prepared(backup, bytes, None).and_then(|t| put(t, backup));
-        saved.map_err(|e| failed(backup, e))?;
+        let save = |to: &Path| {
+            let saved = prepared(to, bytes, None).and_then(|t| put(t, to));
+            saved.map_err(|e| failed(to, e))
+        };
+        // the first one is never written again
+        if fs::symlink_metadata(backup).is_err() {
+            save(backup)?;
+        }
+        save(&rolling(backup))?;
     }
     let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
     // (as late as can be)
@@ -245,15 +300,22 @@ fn undo(snap: &Snapshot, written: &[u8]) -> Result<(), String> {
     }
 }
 
-/// `config.bak` beside the config; an included file's is hidden, so that no
-/// `Include *` reads it.
+/// The backup of the file as it was before the last change.
+fn rolling(first: &Path) -> PathBuf {
+    let mut name = first.as_os_str().to_owned();
+    name.push(".1");
+    name.into()
+}
+
+/// `config.hdir-bak` beside the config; an included file's is hidden, so that
+/// no `Include *` reads it.
 fn backup_path(file: &Path, root: &Path) -> PathBuf {
     let mut name = OsString::new();
     if file != root {
         name.push(".");
     }
     name.push(file.file_name().unwrap_or_default());
-    name.push(".bak");
+    name.push(".hdir-bak");
     file.with_file_name(name)
 }
 
@@ -284,12 +346,23 @@ impl Walk<'_> {
             block.refuse.get_or_insert(ssh_edit::Refuse::Unclear);
         }
         let take = |walk: &mut Self, block| {
-            walk.found.get_or_insert_with(|| Located {
-                file: path.to_path_buf(),
-                block,
-                conditional,
-                bytes: bytes.clone(),
-            });
+            match &mut walk.found {
+                // a later block still says things of the name
+                Some(first) => {
+                    first
+                        .block
+                        .refuse
+                        .get_or_insert(ssh_edit::Refuse::Duplicate);
+                }
+                None => {
+                    walk.found = Some(Located {
+                        file: path.to_path_buf(),
+                        block,
+                        conditional,
+                        bytes: bytes.clone(),
+                    });
+                }
+            }
         };
         for inc in ssh_edit::includes(&text) {
             // ssh reads in order: the block above this line comes first
@@ -374,16 +447,47 @@ pub fn overridden(said: &str, new: &Fields) -> Vec<&'static str> {
     out
 }
 
-pub fn system_runner() -> Runner {
-    Arc::new(|argv| {
-        let mut cmd = std::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]).stdin(std::process::Stdio::null());
-        match cmd.output() {
-            Ok(o) if o.status.success() => Ran::Said(String::from_utf8_lossy(&o.stdout).into()),
-            Ok(o) => Ran::Failed(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-            Err(_) => Ran::Missing,
+/// How long `ssh -G` may take (a canonical host name is looked up).
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
+
+/// Run `argv`, and kill it when it takes longer than `limit`. What it says
+/// goes to files, so that it never waits for a reader.
+fn run_bounded(argv: &[OsString], limit: Duration) -> Ran {
+    let (Ok(out), Ok(err)) = (tempfile::tempfile(), tempfile::tempfile()) else {
+        return Ran::Missing;
+    };
+    let said = |mut f: fs::File| {
+        let mut bytes = Vec::new();
+        let _ = f.rewind().and_then(|()| f.read_to_end(&mut bytes));
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let (Ok(to_out), Ok(to_err)) = (out.try_clone(), err.try_clone()) else {
+        return Ran::Missing;
+    };
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::null());
+    let Ok(mut child) = cmd.stdout(to_out).stderr(to_err).spawn() else {
+        return Ran::Missing;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ran::Said(said(out)),
+            Ok(Some(_)) => return Ran::Failed(said(err).trim().to_string()),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::TimedOut;
+            }
         }
-    })
+    }
+}
+
+pub fn system_runner() -> Runner {
+    Arc::new(|argv| run_bounded(argv, CHECK_LIMIT))
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str, String> {
@@ -404,6 +508,9 @@ fn as_seen(root: &Path, name: &str, file: &Path, seen: &[u8]) -> Result<(Snapsho
     let found = found.ok_or_else(changed)?;
     if found.conditional {
         return Err(conditional_text().into());
+    }
+    if let Some(why) = found.block.refuse {
+        return Err(why.text().into());
     }
     let snap = read(file)?;
     if found.file != file || snap.bytes.as_deref() != Some(seen) {
@@ -463,13 +570,29 @@ pub fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, Strin
     let (name, new) = checked;
     match run(&check_argv(root, name)) {
         Ran::Missing => Ok(skipped(crate::i18n::t("ssh 없음", "no ssh here"))),
-        Ran::Failed(why) => {
-            undo(&snap, text.as_bytes())?;
-            Err(crate::tr!(
+        Ran::TimedOut => Ok(skipped(crate::i18n::t(
+            "ssh가 제때 답하지 않음",
+            "ssh did not answer in time",
+        ))),
+        Ran::Failed(why) => Err(match undo(&snap, text.as_bytes()) {
+            Ok(()) => crate::tr!(
                 "ssh가 읽지 못해 되돌림: {why}",
                 "Put back, ssh cannot read it: {why}"
-            ))
-        }
+            ),
+            Err(back) => {
+                let file = snap.real.display();
+                let before = match snap.bytes {
+                    Some(_) => rolling(&backup_path(&snap.path, root))
+                        .display()
+                        .to_string(),
+                    None => crate::i18n::t("(없던 파일)", "(there was no file)").to_string(),
+                };
+                crate::tr!(
+                    "{file}에 썼고 ssh가 읽지 못하는데 되돌리지 못함 ({back}). ssh: {why}. 이전 내용: {before}",
+                    "{file} was written and ssh cannot read it, and it was not put back ({back}). ssh: {why}. Before: {before}"
+                )
+            }
+        }),
         Ran::Said(said) => {
             let keys = new.map(|n| overridden(&said, n)).unwrap_or_default();
             Ok((!keys.is_empty()).then(|| {
@@ -548,13 +671,31 @@ mod tests {
         fs::write(&root, "old").unwrap();
         #[cfg(unix)]
         chmod(&root, 0o640);
-        let bak = root.with_file_name("config.bak");
-        fs::write(&bak, "older").unwrap();
+        let bak = root.with_file_name("config.hdir-bak");
+        let last = root.with_file_name("config.hdir-bak.1");
+        // one of the user's own is none of hdir's
+        fs::write(root.with_file_name("config.bak"), "mine").unwrap();
         replace(&read(&root).unwrap(), &bak, b"new").unwrap();
         assert_eq!((text(&root), text(&bak)), ("new".into(), "old".into()));
+        assert_eq!(text(&last), "old");
+        replace(&read(&root).unwrap(), &bak, b"newer").unwrap();
+        // the first is kept for good, the last one rolls
+        assert_eq!((text(&bak), text(&last)), ("old".into(), "new".into()));
         #[cfg(unix)]
-        assert_eq!((mode(&root), mode(&bak)), (0o640, 0o600));
-        assert_eq!(names(root.parent().unwrap()), ["config", "config.bak"]);
+        assert_eq!(
+            (mode(&root), mode(&bak), mode(&last)),
+            (0o640, 0o600, 0o600)
+        );
+        assert_eq!(text(&root.with_file_name("config.bak")), "mine");
+        assert_eq!(
+            names(root.parent().unwrap()),
+            [
+                "config",
+                "config.bak",
+                "config.hdir-bak",
+                "config.hdir-bak.1"
+            ]
+        );
     }
 
     #[test]
@@ -610,7 +751,7 @@ mod tests {
         let (_t, root) = home();
         let dir = root.parent().unwrap();
         fs::create_dir(dir.join("d")).unwrap();
-        fs::write(&root, "Include d/*\nHost web\n HostName second\n").unwrap();
+        fs::write(&root, "Include d/*\nHost other\n HostName second\n").unwrap();
         let work = dir.join("d/work");
         fs::write(&work, "Host web\r\n HostName first\r\n").unwrap();
         let found = locate(&root, "web").0.unwrap();
@@ -626,9 +767,12 @@ mod tests {
         };
         apply(&root, &fine(), &op).unwrap();
         assert_eq!(text(&work), "Host web\r\n HostName new\r\n");
-        assert_eq!(text(&root), "Include d/*\nHost web\n HostName second\n");
+        assert_eq!(text(&root), "Include d/*\nHost other\n HostName second\n");
         // no Include picks the backup up
-        assert_eq!(names(&dir.join("d")), [".work.bak", "work"]);
+        assert_eq!(
+            names(&dir.join("d")),
+            [".work.hdir-bak", ".work.hdir-bak.1", "work"]
+        );
         assert_eq!(crate::servers::load_ssh_config(&root).0.len(), 2);
     }
 
@@ -742,5 +886,130 @@ mod tests {
     fn the_check_names_the_file_and_the_host() {
         let got = check_argv(Path::new("/a b/'c'/config"), "web");
         assert_eq!(got, ["ssh", "-G", "-F", "/a b/'c'/config", "--", "web"]);
+    }
+
+    #[test]
+    fn a_name_two_files_define_is_left_to_the_editor() {
+        let (_t, root) = home();
+        fs::write(&root, "Include more\nHost web\n User b\n").unwrap();
+        fs::write(root.with_file_name("more"), "Host web\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        assert_eq!(found.block.refuse, Some(ssh_edit::Refuse::Duplicate));
+        let op = Op::Delete {
+            name: "web".into(),
+            file: found.file,
+            seen: found.bytes,
+        };
+        assert!(apply(&root, &fine(), &op).is_err());
+        assert_eq!(text(&root.with_file_name("more")), "Host web\n");
+    }
+
+    #[test]
+    fn a_restore_that_fails_keeps_what_ssh_said_and_names_the_backup() {
+        let (_t, root) = home();
+        fs::write(&root, "Host a\n").unwrap();
+        let file = root.clone();
+        // another program writes while ssh reads
+        let run: Runner = Arc::new(move |_| {
+            fs::write(&file, "theirs").unwrap();
+            Ran::Failed("line 3: bad".into())
+        });
+        let why = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap_err();
+        for part in ["line 3: bad", "config.hdir-bak.1"] {
+            assert!(why.contains(part), "{why}");
+        }
+        assert_eq!(text(&root), "theirs");
+    }
+
+    #[test]
+    fn an_ssh_that_does_not_answer_keeps_the_file_with_a_note() {
+        let (_t, root) = home();
+        let note = apply(&root, &says(Ran::TimedOut).0, &Op::Add(fields("a", "")));
+        assert!(note.unwrap().is_some());
+        assert_eq!(text(&root), "Host a\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_given_up_after_its_time() {
+        let argv = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let long = std::time::Duration::from_secs(30);
+        let started = std::time::Instant::now();
+        let got = run_bounded(
+            &argv(&["sleep", "20"]),
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(got, Ran::TimedOut);
+        assert!(started.elapsed() < long / 3);
+        assert_eq!(
+            run_bounded(&argv(&["sh", "-c", "echo out"]), long),
+            Ran::Said("out\n".into())
+        );
+        assert_eq!(
+            run_bounded(&argv(&["sh", "-c", "echo why >&2; exit 1"]), long),
+            Ran::Failed("why".into())
+        );
+        assert_eq!(run_bounded(&argv(&["/no/such/ssh"]), long), Ran::Missing);
+    }
+
+    /// Whatever `ReplaceFileW` left behind: the config is there, or the error
+    /// says where its content is.
+    #[test]
+    fn a_failed_windows_replace_never_loses_the_config() {
+        let t = tempfile::tempdir().unwrap();
+        let (target, new, old) = (
+            t.path().join("config"),
+            t.path().join("n"),
+            t.path().join("o"),
+        );
+        let setup = |has_target: bool, has_old: bool| {
+            for (p, there, content) in [
+                (&target, has_target, "was"),
+                (&new, true, "new"),
+                (&old, has_old, "was"),
+            ] {
+                let _ = fs::remove_file(p);
+                if there {
+                    fs::write(p, content).unwrap();
+                }
+            }
+        };
+        // 1176 with a backup name: nothing moved
+        setup(true, false);
+        let e = after_failed_replace(UNABLE_TO_MOVE, &target, &new, &old).unwrap_err();
+        assert!(e.to_string().contains("1176"), "{e}");
+        assert_eq!(text(&target), "was");
+        assert!(!new.exists());
+        // 1177: the old file has the backup name: put it back
+        setup(false, true);
+        let e = after_failed_replace(UNABLE_TO_MOVE_2, &target, &new, &old).unwrap_err();
+        assert!(e.to_string().contains("1177"), "{e}");
+        assert_eq!(text(&target), "was");
+        assert!(!old.exists() && !new.exists());
+        // the config is gone and there is no old file: the new one goes in
+        setup(false, false);
+        after_failed_replace(UNABLE_TO_MOVE, &target, &new, &old).unwrap();
+        assert_eq!(text(&target), "new");
+        // and when nothing can be moved, both stay and are named
+        setup(false, true);
+        let gone = t.path().join("no/config");
+        let e = after_failed_replace(UNABLE_TO_MOVE_2, &gone, &new, &old).unwrap_err();
+        for p in [&old, &new] {
+            assert!(
+                p.exists() && e.to_string().contains(&p.display().to_string()),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_left_to_the_editor() {
+        let (_t, root) = home();
+        let bytes = b"# \xff\nHost web\n";
+        fs::write(&root, bytes).unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        assert_eq!(found.block.refuse, Some(ssh_edit::Refuse::Unclear));
+        assert!(apply(&root, &fine(), &Op::Add(fields("b", ""))).is_err());
+        assert_eq!(fs::read(&root).unwrap(), bytes);
     }
 }

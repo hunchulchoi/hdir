@@ -250,7 +250,7 @@ fn delete_asks_with_cancel_first() {
     assert_eq!(h.text(), TWO);
     press(&mut h.app, KeyCode::Delete);
     until(&mut h.app, |a| a.dialog.is_some());
-    press(&mut h.app, KeyCode::Left);
+    press(&mut h.app, KeyCode::Char('y'));
     std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
     press(&mut h.app, KeyCode::Enter);
     until(&mut h.app, |a| {
@@ -443,4 +443,86 @@ fn the_panel_cursor_stays_after_the_editor() {
     edited(&mut h.app, KeyCode::F(4), || {});
     settle(&mut h.app);
     assert_eq!(name_at(&h.app, 0), "..");
+}
+
+#[test]
+fn esc_and_left_go_back_one_level_to_the_list() {
+    let mut h = home(TWO);
+    on(&mut h.app, "web");
+    let row = h.app.menu.as_ref().unwrap().menu.cursor;
+    let in_list = |app: &App| {
+        app.dialog.is_none()
+            && app.server_ui.form.is_none()
+            && app.menu.as_ref().is_some_and(|m| {
+                matches!(m.kind, MenuKind::Location { .. }) && m.menu.cursor == row
+            })
+    };
+    for back in [KeyCode::Esc, KeyCode::Left] {
+        // the action menu
+        actions(&mut h.app);
+        press(&mut h.app, back);
+        assert!(in_list(&h.app), "menu, {back:?}");
+        // the form
+        choose(&mut h.app, "편집");
+        form(&mut h.app);
+        press(&mut h.app, KeyCode::Home);
+        press(&mut h.app, back);
+        assert!(in_list(&h.app), "form, {back:?}");
+        // the delete question
+        press(&mut h.app, KeyCode::Delete);
+        until(&mut h.app, |a| a.dialog.is_some());
+        press(&mut h.app, back);
+        assert!(in_list(&h.app), "delete, {back:?}");
+    }
+    assert_eq!(h.text(), TWO);
+}
+
+#[test]
+fn left_moves_in_a_field_and_keeps_what_was_typed() {
+    let mut h = home("");
+    on(&mut h.app, "로컬");
+    choose(&mut h.app, "추가");
+    form(&mut h.app);
+    keys(&mut h.app, "ab");
+    for _ in 0..4 {
+        press(&mut h.app, KeyCode::Left);
+    }
+    let shown = h.app.server_ui.form.as_ref().expect("still there");
+    assert_eq!(shown.value(0), "ab");
+}
+
+#[test]
+fn an_answer_does_not_replace_a_dialog_that_came_meanwhile() {
+    let mut h = home(TWO);
+    on(&mut h.app, "web");
+    press(&mut h.app, KeyCode::Delete);
+    let other = Dialog::confirm("other", Vec::new());
+    h.app.dialog = Some((other.clone(), PendingAction::Notice));
+    until(&mut h.app, |a| !a.server_ui.busy());
+    assert_eq!(h.app.dialog, Some((other, PendingAction::Notice)));
+}
+
+#[test]
+fn a_save_does_not_wait_on_the_ui_thread() {
+    let mut h = home("");
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    h.app.server_ui.run = Arc::new(move |_| {
+        let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        Ran::Said(String::new())
+    });
+    on(&mut h.app, "로컬");
+    choose(&mut h.app, "추가");
+    form(&mut h.app);
+    keys(&mut h.app, "web");
+    let started = Instant::now();
+    h.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    h.app.tick();
+    assert!(h.app.server_ui.form.as_ref().is_some_and(|f| f.saving));
+    press(&mut h.app, KeyCode::Esc);
+    assert!(h.app.server_ui.form.is_none() && h.app.menu.is_some());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    release.send(()).unwrap();
+    until(&mut h.app, |a| !a.server_ui.busy());
 }
