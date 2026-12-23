@@ -4,7 +4,7 @@
 
 use std::cell::OnceCell;
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use anyhow::anyhow;
 use unicode_width::UnicodeWidthChar;
 
@@ -31,10 +31,15 @@ fn draws(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && ch.width().is_some_and(|w| w > 0)
 }
 
-/// Parse a font file; of a collection, the face [`pick_face`] names.
+/// Parse a font file; of a collection, the face [`pick_face`] names; of a
+/// variable font, the regular weight.
 fn parse_font(data: Vec<u8>) -> Option<FontVec> {
     let index = face_index(&data);
-    FontVec::try_from_vec_and_index(data, index).ok()
+    let mut font = FontVec::try_from_vec_and_index(data, index).ok()?;
+    // a variable font's default instance need not be the regular one; a
+    // static font has no such axis and stays as it is
+    font.set_variation(b"wght", 400.0);
+    Some(font)
 }
 
 /// 0 for a plain font file.
@@ -408,6 +413,75 @@ mod tests {
             out.resize(out.len().div_ceil(4) * 4, 0);
         }
         out
+    }
+
+    /// `tiny_font` as a variable font: its `wght` axis runs from 100 (the
+    /// default) to 900, where the square is 800 units wider.
+    fn tiny_variable_font() -> Vec<u8> {
+        let be = |values: &[i32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|&v| (v as u16).to_be_bytes())
+                .collect()
+        };
+        let mut fvar = be(&[1, 0, 16, 2, 1, 20, 0, 8]);
+        fvar.extend_from_slice(b"wght");
+        // min, default, max as 16.16; flags, name
+        fvar.extend(be(&[100, 0, 100, 0, 900, 0, 0, 256]));
+        // version, one axis, no shared tuples, 3 glyphs, short offsets
+        let mut gvar = be(&[1, 0, 1, 0, 0, 28, 3, 0, 0, 28]);
+        // only glyph 1 varies: 30 bytes
+        gvar.extend(be(&[0, 0, 15, 15]));
+        // one tuple at the axis maximum, with its own (all) points
+        gvar.extend(be(&[1, 10, 19, 0xA000, 0x4000]));
+        gvar.push(0);
+        // 4 points and 4 phantom points: x deltas as words, y deltas zero
+        gvar.push(0x47);
+        gvar.extend(be(&[0, 800, 800, 0, 0, 0, 0, 0]));
+        gvar.extend([0x87, 0]);
+        with_tables(tiny_font(), &[(*b"fvar", fvar), (*b"gvar", gvar)])
+    }
+
+    /// `font` with more tables.
+    fn with_tables(font: Vec<u8>, more: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let word = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap()) as usize;
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..count)
+            .map(|i| {
+                let at = 12 + 16 * i;
+                let (offset, len) = (word(at + 8), word(at + 12));
+                let tag = font[at..at + 4].try_into().unwrap();
+                (tag, font[offset..offset + len].to_vec())
+            })
+            .collect();
+        tables.extend_from_slice(more);
+        tables.sort_by_key(|t| t.0);
+        let mut out = font[..4].to_vec();
+        for v in [tables.len() as u16, 0, 0, 0] {
+            out.extend(v.to_be_bytes());
+        }
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            for v in [0, offset as u32, data.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            offset += data.len().div_ceil(4) * 4;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(4) * 4, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn a_variable_font_is_drawn_at_the_regular_weight() {
+        let width = |s: &FontSet| s.glyph('m', false, 1.0).unwrap().bitmap.w;
+        // wght 400 is 3/8 of the way: 500 + 300 units at 20 / 1000
+        let s = FontSet::new(vec![tiny_variable_font()], vec![], 20).unwrap();
+        assert_eq!(width(&s), 16);
+        assert_eq!(width(&set(20)), 10, "a static font is untouched");
     }
 
     /// A font collection of the given fonts.

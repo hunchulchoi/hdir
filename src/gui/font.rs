@@ -1,5 +1,6 @@
 //! Which font files the GUI loads. Pure: the caller says which files exist.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::{Lang, lang};
@@ -81,6 +82,15 @@ pub fn pick_face(faces: &[Face]) -> u32 {
         .zip(0u32..)
         .min_by_key(|(f, _)| (f.italic, f.weight.abs_diff(400), !korean(f)))
         .map_or(0, |(_, i)| i)
+}
+
+/// The entry of `listing` that is `name`: spelled the same, else the first
+/// that differs only in ASCII case.
+pub fn match_name<'a>(name: &str, listing: &'a [OsString]) -> Option<&'a OsString> {
+    listing
+        .iter()
+        .find(|entry| *entry == name)
+        .or_else(|| listing.iter().find(|e| e.eq_ignore_ascii_case(name)))
 }
 
 /// The message when no font is found: where it looked and for what.
@@ -217,10 +227,17 @@ fn hangul_fonts(os: Os) -> &'static [&'static str] {
     match os {
         Os::Windows => &[],
         Os::Mac => &["AppleSDGothicNeo.ttc", "AppleGothic.ttf"],
+        // Regular files and collections, then variable ones (drawn at
+        // weight 400), then the per-language files
         Os::Linux => &[
             "NotoSansCJK-Regular.ttc",
             "NotoSansCJK.ttc",
+            "NotoSansCJK-VF.ttc",
+            "NotoSansCJK-VF.otf.ttc",
+            "NotoSansCJKkr-VF.otf",
+            "NotoSansKR-VF.otf",
             "NotoSansCJKkr-Regular.otf",
+            "NotoSansKR-Regular.otf",
             "NotoSansMonoCJK-Regular.ttc",
             "NotoSansMonoCJKkr-Regular.otf",
             "NanumGothicCoding.ttf",
@@ -231,18 +248,25 @@ fn hangul_fonts(os: Os) -> &'static [&'static str] {
 
 const HANGUL_FALLBACK: &str = "malgun.ttf";
 
+/// Where the installed font `name` of folder `dir` is, if there is one.
+pub type Find<'a> = &'a dyn Fn(&Path, &str) -> Option<PathBuf>;
+
 /// Pick fonts. `dirs` are the folders to look in, in order of preference
-/// (see [`font_dirs`]), `custom` is a file the user named, `exists` tells
-/// whether a path is a readable file.
+/// (see [`font_dirs`]), `custom` is a file the user named (taken as spelled),
+/// `exists` tells whether a path is a readable file and `find` looks up an
+/// installed font.
 pub fn choose_fonts(
     os: Os,
     dirs: &[PathBuf],
     custom: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
+    find: Find,
 ) -> Option<FontChoice> {
-    let find = |name: &str| dirs.iter().map(|d| d.join(name)).find(|p| exists(p));
-    let malgun = (os == Os::Windows).then(|| find(HANGUL_FALLBACK)).flatten();
-    let hangul = hangul_fonts(os).iter().find_map(|n| find(n));
+    let find_in = |name: &str| dirs.iter().find_map(|d| find(d, name));
+    let malgun = (os == Os::Windows)
+        .then(|| find_in(HANGUL_FALLBACK))
+        .flatten();
+    let hangul = hangul_fonts(os).iter().find_map(|n| find_in(n));
     // Malgun Gothic comes last for everything (even D2Coding lacks some
     // Hangul). Where the main font has none it is part of the list; otherwise
     // it is only named, and read when a character needs it.
@@ -272,15 +296,10 @@ pub fn choose_fonts(
     }
     for fam in families(os) {
         for dir in dirs {
-            let Some(regular) = fam.regular.iter().map(|n| dir.join(n)).find(|p| exists(p)) else {
+            let Some(regular) = fam.regular.iter().find_map(|n| find(dir, n)) else {
                 continue;
             };
-            let bold = fam
-                .bold
-                .iter()
-                .map(|n| dir.join(n))
-                .filter(|p| exists(p))
-                .collect();
+            let bold = fam.bold.iter().filter_map(|n| find(dir, n)).collect();
             let (regular, lazy) = with_fallback(regular, fam.hangul);
             return Some(FontChoice {
                 regular,
@@ -366,6 +385,10 @@ mod tests {
         move |path| set.contains(path)
     }
 
+    fn probe(exists: &dyn Fn(&Path) -> bool) -> impl Fn(&Path, &str) -> Option<PathBuf> {
+        move |dir, name| Some(dir.join(name)).filter(|p| exists(p))
+    }
+
     const LOCAL: &str = "L/Fonts";
     const SYS: &str = "C:/Windows/Fonts";
 
@@ -376,6 +399,7 @@ mod tests {
             &[p(LOCAL), p(SYS)],
             custom.as_deref(),
             &files(have),
+            &probe(&files(have)),
         )
     }
 
@@ -626,9 +650,14 @@ mod tests {
         let custom = custom.map(p);
         let have: HashSet<PathBuf> = have.iter().map(|f| in_dir(f)).collect();
         let custom_path = custom.clone();
-        choose_fonts(os, &[p("a"), p("b")], custom.as_deref(), &move |path| {
-            have.contains(path) || custom_path.as_deref() == Some(path)
-        })
+        let exists = move |path: &Path| have.contains(path) || custom_path.as_deref() == Some(path);
+        choose_fonts(
+            os,
+            &[p("a"), p("b")],
+            custom.as_deref(),
+            &exists,
+            &probe(&exists),
+        )
     }
 
     /// `"a/x.ttf"` the way the chooser joins it.
@@ -839,5 +868,46 @@ mod tests {
         );
         let msg = not_found_message(Os::Linux, &[]);
         assert!(msg.contains("DejaVuSansMono.ttf"), "{msg}");
+    }
+
+    #[test]
+    fn a_name_matches_whatever_its_ascii_case() {
+        let os = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        let listing = os(&["DEJAVUSANSMONO.TTF", "dejavusansmono.ttf", "맑은.ttf"]);
+        assert_eq!(
+            match_name("DejaVuSansMono.ttf", &listing),
+            Some(&listing[0])
+        );
+        // the exact spelling first
+        assert_eq!(
+            match_name("dejavusansmono.ttf", &listing),
+            Some(&listing[1])
+        );
+        assert_eq!(match_name("DejaVuSans.ttf", &listing), None);
+    }
+
+    #[test]
+    fn the_linux_hangul_fallbacks_are_preferred_in_this_order() {
+        let names = [
+            "NotoSansCJK-Regular.ttc",
+            "NotoSansCJK.ttc",
+            "NotoSansCJK-VF.ttc",
+            "NotoSansCJK-VF.otf.ttc",
+            "NotoSansCJKkr-VF.otf",
+            "NotoSansKR-VF.otf",
+            "NotoSansCJKkr-Regular.otf",
+            "NotoSansKR-Regular.otf",
+            "NotoSansMonoCJK-Regular.ttc",
+            "NotoSansMonoCJKkr-Regular.otf",
+            "NanumGothicCoding.ttf",
+            "NanumGothic.ttf",
+        ];
+        for i in 0..names.len() {
+            let mut have: Vec<String> = names[i..].iter().map(|n| format!("a/{n}")).collect();
+            have.push("a/DejaVuSansMono.ttf".to_string());
+            let have: Vec<&str> = have.iter().map(String::as_str).collect();
+            let c = choose_on(Os::Linux, &have, None).unwrap();
+            assert_eq!(c.lazy_for(false), Some(in_dir(have[0])), "{}", names[i]);
+        }
     }
 }

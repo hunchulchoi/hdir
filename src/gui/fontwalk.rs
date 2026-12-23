@@ -1,10 +1,12 @@
 //! The folders to look for fonts in: the one part of the search that lists
 //! directories. Which file wins is [`super::font`]'s business.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
-use super::font::Os;
+use super::font::{Os, match_name};
 
 /// Levels of subfolders looked into below a root.
 pub const MAX_DEPTH: usize = 4;
@@ -50,12 +52,41 @@ pub fn search_folders(os: Os, roots: &[PathBuf]) -> Vec<PathBuf> {
     }
 }
 
+/// The lookup [`super::font::choose_fonts`] uses on the real file system.
+/// Windows asks for the name (its file system ignores case); elsewhere the
+/// folder is listed, once, so that the file is found however it is spelled.
+pub fn finder(os: Os) -> impl Fn(&Path, &str) -> Option<PathBuf> {
+    let listings: RefCell<HashMap<PathBuf, Vec<OsString>>> = RefCell::default();
+    move |dir, name| {
+        let path = match os {
+            Os::Windows => dir.join(name),
+            Os::Mac | Os::Linux => {
+                let mut listings = listings.borrow_mut();
+                let listing = listings
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| file_names(dir));
+                dir.join(match_name(name, listing)?)
+            }
+        };
+        path.is_file().then_some(path)
+    }
+}
+
+/// The names in `dir`, sorted; empty when it cannot be read.
+fn file_names(dir: &Path) -> Vec<OsString> {
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = listing.flatten().map(|e| e.file_name()).collect();
+    names.sort();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::font::choose_fonts;
     use super::*;
     use std::fs;
-    use std::path::Path;
 
     fn fake(root: &Path, file: &str) {
         let path = root.join(file);
@@ -79,7 +110,7 @@ mod tests {
             MAX_ENTRIES,
         );
         assert_eq!(dirs[0], root);
-        let c = choose_fonts(Os::Linux, &dirs, None, &|p| p.is_file()).unwrap();
+        let c = choose_fonts(Os::Linux, &dirs, None, &|p| p.is_file(), &finder(Os::Linux)).unwrap();
         assert_eq!(
             c.regular,
             vec![root.join("truetype/dejavu").join("DejaVuSansMono.ttf")]
@@ -88,6 +119,43 @@ mod tests {
             c.lazy_for(false),
             Some(root.join("opentype/noto").join("NotoSansCJK-Regular.ttc"))
         );
+    }
+
+    fn choose_in(root: &Path, os: Os) -> Option<super::super::font::FontChoice> {
+        let dirs = search_folders(os, &[root.to_path_buf()]);
+        choose_fonts(os, &dirs, None, &|p| p.is_file(), &finder(os))
+    }
+
+    #[test]
+    fn a_font_is_found_whatever_the_case_of_its_file_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        fake(tmp.path(), "dejavu/dejavusansmono.ttf");
+        fake(tmp.path(), "dejavu/DEJAVUSANSMONO-BOLD.TTF");
+        let c = choose_in(tmp.path(), Os::Linux).expect("found");
+        // as the file is spelled: Linux cannot open it by another spelling
+        let dir = tmp.path().join("dejavu");
+        assert_eq!(c.regular, vec![dir.join("dejavusansmono.ttf")]);
+        assert_eq!(c.bold, vec![dir.join("DEJAVUSANSMONO-BOLD.TTF")]);
+    }
+
+    #[test]
+    fn a_separate_korean_noto_file_is_the_hangul_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        fake(tmp.path(), "dejavu/DejaVuSansMono.ttf");
+        fake(tmp.path(), "noto/NotoSansCJKkr-Regular.otf");
+        let c = choose_in(tmp.path(), Os::Linux).unwrap();
+        assert_eq!(
+            c.lazy_for(false),
+            Some(tmp.path().join("noto").join("NotoSansCJKkr-Regular.otf"))
+        );
+    }
+
+    #[test]
+    fn windows_asks_for_the_name_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        fake(tmp.path(), "consola.ttf");
+        let c = choose_in(tmp.path(), Os::Windows).unwrap();
+        assert_eq!(c.regular, vec![tmp.path().join("consola.ttf")]);
     }
 
     #[test]

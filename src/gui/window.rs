@@ -66,8 +66,14 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     if let Some(note) = font::custom_font_problem(custom.as_deref(), &is_file) {
         eprintln!("hdir-gui: {note}");
     }
-    let choice = font::choose_fonts(os, &dirs, custom.as_deref(), &is_file)
-        .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))?;
+    let choice = font::choose_fonts(
+        os,
+        &dirs,
+        custom.as_deref(),
+        &is_file,
+        &fontwalk::finder(os),
+    )
+    .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))?;
     let FontChoice {
         regular,
         bold,
