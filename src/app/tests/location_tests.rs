@@ -360,3 +360,115 @@ fn the_action_has_a_config_name() {
     assert_eq!(Action::from_name("locations"), Some(Action::Locations));
     assert_eq!(Action::Locations.name(), "locations");
 }
+
+#[test]
+fn an_app_starts_without_the_drives_of_this_machine() {
+    // (on Windows the drive letters would otherwise be rows in every test)
+    let (_t, app) = fixture();
+    assert!(app.drives.is_empty(), "{:?}", app.drives);
+}
+
+#[test]
+fn a_reread_that_only_warns_keeps_the_servers() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host kept\n").unwrap();
+    app.ssh_config_path = Some(cfg.clone());
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("kept"));
+    press(&mut app, KeyCode::Esc);
+    // a folder where the file was: it cannot be read
+    fs::remove_file(&cfg).unwrap();
+    fs::create_dir(&cfg).unwrap();
+    let before = app.settings.warnings.len();
+    open(&mut app);
+    tick_until(&mut app, |a| a.settings.warnings.len() > before);
+    assert!(all_text(&app).contains("kept"), "{}", all_text(&app));
+    assert_eq!(app.ssh_hosts.len(), 1);
+}
+
+/// An app with a drive check that waits to be released.
+fn slow_check() -> (TempDir, App, PathBuf, std::sync::mpsc::Sender<()>) {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.place_check = Arc::new(move |_| hold.lock().unwrap().recv().is_ok());
+    app.cd_wait = Duration::ZERO;
+    (t, app, a, release)
+}
+
+#[track_caller]
+fn stays(app: &mut App, release: std::sync::mpsc::Sender<()>) {
+    let from = app.panels[0].cwd.clone();
+    release.send(()).unwrap();
+    for _ in 0..100 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    settle(app);
+    assert_eq!(app.panels[0].cwd, from, "the old check moved the panel");
+}
+
+#[test]
+fn local_picked_after_a_slow_drive_cancels_it() {
+    let (_t, mut app, a, release) = slow_check();
+    let shown = a.clone();
+    app.drive_source = source(move || vec![drive("a", &shown)], |_| Info::default());
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 2);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    open(&mut app);
+    press(&mut app, KeyCode::Enter);
+    stays(&mut app, release);
+}
+
+#[test]
+fn every_newer_pick_cancels_the_older_check() {
+    // without a key in between, as nothing else would cancel it
+    let (_t, mut app, a, release) = slow_check();
+    app.go_to_drive(0, a.clone());
+    app.switch_local(0);
+    stays(&mut app, release);
+    let (_t, mut app, a, release) = slow_check();
+    app.go_to_drive(0, a.clone());
+    app.go_to_place_on(0, app.panels[0].cwd.clone(), false);
+    stays(&mut app, release);
+    let (_t, mut app, a, release) = slow_check();
+    app.cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+    app.go_to_drive(0, a);
+    app.connect_by_name(0, "somewhere", None);
+    assert!(app.place_wanted.is_none());
+    drop(release);
+}
+
+#[test]
+fn a_mount_list_that_never_returns_leaves_the_space_blank() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let calls = AtomicUsize::new(0);
+    let (_release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.drive_source = source(
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = hold.lock().unwrap().recv();
+            }
+            vec![drive("a", &a)]
+        },
+        |_| space(),
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    press(&mut app, KeyCode::Esc);
+    open(&mut app);
+    let note = |a: &App| a.menu.as_ref().unwrap().menu.notes[1].trim().to_string();
+    assert_eq!(note(&app), "…");
+    app.drive_slow_after = Duration::ZERO;
+    for _ in 0..50 {
+        app.tick();
+    }
+    assert_eq!(note(&app), "");
+}

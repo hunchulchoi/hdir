@@ -2592,13 +2592,8 @@ impl App {
             control_path: PathBuf::new(),
             ssh_hosts: Vec::new(),
             ssh_config_path: None,
-            drives: crate::platform::drive_roots()
-                .into_iter()
-                .map(|root| crate::drives::Drive {
-                    name: String::new(),
-                    root,
-                })
-                .collect(),
+            // the programs fill it at start (see `startup`); tests have none
+            drives: Vec::new(),
             places: Default::default(),
             drive_source: crate::drives::Source::none(),
             drive_slow_after: Duration::from_millis(1500),
@@ -3198,6 +3193,13 @@ impl App {
         }
     }
 
+    /// Forget a folder still being checked: something newer was chosen.
+    fn cancel_place(&mut self) {
+        if self.place_wanted.take().is_some() {
+            self.clear_wait_note();
+        }
+    }
+
     /// Take down the note of a folder choice that no longer waits.
     fn clear_wait_note(&mut self) {
         if self.status.as_deref() == Some(place_wait_msg()) {
@@ -3777,6 +3779,7 @@ impl App {
 
     fn go_to_place_on(&mut self, idx: usize, dir: PathBuf, check: bool) {
         self.cancel_pair();
+        self.cancel_place();
         let remote = self.panels[idx].location.is_remote();
         if !remote && !check {
             // a local panel loads it on the loader and keeps its folder on error
@@ -8058,6 +8061,7 @@ impl App {
     }
 
     fn connect_server(&mut self, idx: usize, server: Server, path: Option<String>) {
+        self.cancel_place();
         let path = path.or_else(|| server.start_path.clone());
         let target = SshTarget {
             host: server.host.clone(),
@@ -8372,6 +8376,7 @@ impl App {
     }
 
     fn switch_local(&mut self, idx: usize) {
+        self.cancel_place();
         self.drop_cd(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);

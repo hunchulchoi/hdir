@@ -92,9 +92,25 @@ fn drive_at(root: PathBuf) -> Drive {
     Drive { name, root }
 }
 
-/// The drives in the text of Linux's `/proc/self/mountinfo`. `removable`
-/// tells whether the device (`/dev/sdb1`) is a removable disk.
-pub fn linux_drives(text: &[u8], removable: &dyn Fn(&str) -> bool) -> Vec<Drive> {
+/// Filesystems of real disks whose source is not a device.
+const DISKS: [&str; 4] = ["zfs", "btrfs", "9p", "virtiofs"];
+
+/// Folders of the system (and what is under them), never a drive. Container
+/// and kubelet volumes are under `/var`.
+const SYSTEM: [&str; 12] = [
+    "/boot", "/efi", "/etc", "/usr", "/var", "/opt", "/tmp", "/snap", "/run", "/proc", "/sys",
+    "/dev",
+];
+
+fn under(point: &[u8], top: &str) -> bool {
+    let rest = point.strip_prefix(top.as_bytes());
+    rest.is_some_and(|r| r.is_empty() || r.first() == Some(&b'/'))
+}
+
+/// The drives in the text of Linux's `/proc/self/mountinfo`: `/`, what is
+/// mounted under `/media`, `/run/media` and `/mnt`, and real disks and
+/// network filesystems anywhere but in the system's folders.
+pub fn linux_drives(text: &[u8]) -> Vec<Drive> {
     // one entry per mount point, the last: it covers the ones before it
     let mut mounts = BTreeMap::new();
     for line in text.split(|&b| b == b'\n') {
@@ -108,53 +124,65 @@ pub fn linux_drives(text: &[u8], removable: &dyn Fn(&str) -> bool) -> Vec<Drive>
         else {
             continue;
         };
-        let (Ok(point), Ok(source)) = (unescape_mount_field(point), unescape_mount_field(source))
-        else {
+        let Ok(point) = unescape_mount_field(point) else {
             continue;
         };
         if point.first() == Some(&b'/') {
-            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-            mounts.insert(point, (text(fstype), text(&source)));
+            let fstype = String::from_utf8_lossy(fstype).into_owned();
+            mounts.insert(point, (fstype, source.starts_with(b"/dev/")));
         }
     }
-    let under = |point: &[u8], top: &str| {
-        let rest = point.strip_prefix(top.as_bytes());
-        rest.is_some_and(|r| r.is_empty() || r.first() == Some(&b'/'))
-    };
     mounts
         .into_iter()
-        .filter(|(point, (fstype, source))| {
-            let under = |top| under(point, top);
+        .filter(|(point, (fstype, device))| {
             if point == b"/" {
                 return true;
             }
-            if PSEUDO.contains(&fstype.as_str())
-                || ["/boot", "/snap", "/proc", "/sys", "/dev"]
-                    .into_iter()
-                    .any(under)
-            {
+            if PSEUDO.contains(&fstype.as_str()) {
                 return false;
             }
-            ["/media", "/run/media", "/mnt"].into_iter().any(under)
-                || NETWORK.contains(&fstype.as_str())
-                || source.starts_with("/dev/") && removable(source)
+            if ["/media", "/run/media", "/mnt"]
+                .into_iter()
+                .any(|top| under(point, top))
+            {
+                return true;
+            }
+            !SYSTEM.into_iter().any(|top| under(point, top))
+                && (*device
+                    || DISKS.contains(&fstype.as_str())
+                    || NETWORK.contains(&fstype.as_str()))
         })
         .map(|(point, _)| drive_at(path_of(point)))
         .collect()
 }
 
-/// The drives in the macOS mount list: `/` and what is under `/Volumes`.
+/// Network and FUSE filesystems of macOS: listed wherever they are mounted.
+const MAC_NETWORK: [&str; 6] = ["nfs", "smbfs", "afpfs", "webdav", "macfuse", "osxfuse"];
+
+/// The drives in the macOS mount list: `/`, what is under `/Volumes`, and
+/// network and FUSE mounts outside the system's folders.
 pub fn mac_drives(mounts: &[MacMount]) -> Vec<Drive> {
+    let shown = |m: &MacMount| {
+        if m.point == Path::new("/") {
+            return true;
+        }
+        if m.hidden {
+            return false;
+        }
+        if let Ok(below) = m.point.strip_prefix("/Volumes") {
+            return below
+                .iter()
+                .next()
+                .is_some_and(|first| !first.to_string_lossy().starts_with('.'));
+        }
+        MAC_NETWORK.contains(&m.fstype.as_str())
+            && !["/System", "/private", "/dev"]
+                .into_iter()
+                .any(|top| m.point.starts_with(top))
+    };
     let roots: BTreeSet<&PathBuf> = mounts
         .iter()
-        .filter(|m| {
-            let below = m.point.strip_prefix("/Volumes").ok();
-            m.point == Path::new("/")
-                || !m.hidden
-                    && below
-                        .and_then(|b| b.iter().next())
-                        .is_some_and(|first| !first.to_string_lossy().starts_with('.'))
-        })
+        .filter(|m| shown(m))
         .map(|m| &m.point)
         .collect();
     roots.into_iter().map(|r| drive_at(r.clone())).collect()
@@ -165,17 +193,7 @@ pub fn mac_drives(mounts: &[MacMount]) -> Vec<Drive> {
 #[cfg(target_os = "linux")]
 fn system_drives() -> Option<Vec<Drive>> {
     let text = std::fs::read("/proc/self/mountinfo").ok()?;
-    let removable = |dev: &str| {
-        let Some(name) = dev.strip_prefix("/dev/").filter(|n| !n.contains('/')) else {
-            return false;
-        };
-        // a partition has the flag on its disk, one folder up
-        ["removable", "../removable"].iter().any(|file| {
-            std::fs::read_to_string(format!("/sys/class/block/{name}/{file}"))
-                .is_ok_and(|t| t.trim() == "1")
-        })
-    };
-    Some(linux_drives(&text, &removable))
+    Some(linux_drives(&text))
 }
 
 #[cfg(target_os = "macos")]
@@ -211,16 +229,7 @@ fn system_drives() -> Option<Vec<Drive>> {
 
 #[cfg(windows)]
 fn system_drives() -> Option<Vec<Drive>> {
-    let drive = |root| Drive {
-        name: String::new(),
-        root,
-    };
-    Some(
-        crate::platform::drive_roots()
-            .into_iter()
-            .map(drive)
-            .collect(),
-    )
+    Some(at_start())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -265,6 +274,18 @@ pub struct Info {
     /// `(available, total)` bytes.
     pub space: Option<(u64, u64)>,
     pub name: Option<String>,
+}
+
+/// The drives known before the first read, without asking any of them: the
+/// Windows drive letters.
+pub fn at_start() -> Vec<Drive> {
+    crate::platform::drive_roots()
+        .into_iter()
+        .map(|root| Drive {
+            name: String::new(),
+            root,
+        })
+        .collect()
 }
 
 /// Where the drives come from; a test replaces it. Both calls run on workers.
@@ -329,15 +350,24 @@ mod tests {
 44 22 0:53 / /mnt/wsl rw - tmpfs none rw
 45 22 0:54 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
 46 22 0:55 / /mnt/auto rw - autofs systemd-1 rw
+47 22 259:3 / /home rw - ext4 /dev/nvme0n1p3 rw
+48 22 0:60 / /tank rw - zfs tank rw
+49 22 0:61 /@data /data rw - btrfs /dev/sdg1 rw,subvol=/@data
+50 22 0:62 / /var/lib/kubelet/pods/p/volumes/nfs rw - nfs4 server:/k rw
+51 22 0:63 / /vm/host rw - 9p hostshare rw
+52 22 0:64 / /vm/shared rw - virtiofs myfs rw
+53 22 259:3 / /home rw - ext4 /dev/nvme0n1p3 rw
 "#;
 
     #[test]
     fn linux_keeps_the_mounts_a_user_cares_about() {
-        let got = linux_drives(TABLE.as_bytes(), &|dev| dev == "/dev/sde1");
+        let got = linux_drives(TABLE.as_bytes());
         assert_eq!(
             paths(&got),
             [
                 "/",
+                "/data",
+                "/home",
                 "/home/me/share",
                 "/home/me/stick",
                 "/media/me/USB STICK",
@@ -345,10 +375,42 @@ mod tests {
                 "/run/media/me/한글 '디스크'",
                 "/srv/nfs",
                 "/srv/win",
+                "/tank",
+                "/vm/host",
+                "/vm/shared",
             ]
         );
-        assert_eq!(got[3].name, "USB STICK");
-        assert_eq!(got[5].name, "한글 '디스크'");
+        assert_eq!(got[5].name, "USB STICK");
+        assert_eq!(got[7].name, "한글 '디스크'");
+    }
+
+    #[test]
+    fn system_paths_are_never_drives() {
+        let points = [
+            "/boot",
+            "/boot/efi",
+            "/efi",
+            "/usr",
+            "/usr/lib/wsl/drivers",
+            "/var",
+            "/var/log",
+            "/var/lib/kubelet/pods/x/volumes/v",
+            "/var/lib/docker/volumes/v",
+            "/opt",
+            "/tmp",
+            "/snap/x",
+            "/run/user/1000",
+            "/etc/hosts",
+            "/proc/x",
+            "/sys/x",
+            "/dev/x",
+        ];
+        for point in points {
+            for (fstype, source) in [("ext4", "/dev/sda9"), ("nfs4", "h:/x")] {
+                let line = format!("9 1 8:9 / {point} rw - {fstype} {source} rw\n");
+                assert!(linux_drives(line.as_bytes()).is_empty(), "{point} {fstype}");
+            }
+        }
     }
 
     #[test]
@@ -359,10 +421,7 @@ mod tests {
                  4 1 8:1 / /mnt/b rw - ext4 /dev/sda1 rw\n\
                  5 4 0:4 / /mnt/b rw - tmpfs tmpfs rw\n\
                  broken line\n";
-        assert_eq!(
-            paths(&linux_drives(t.as_bytes(), &|_| false)),
-            ["/", "/mnt/a"]
-        );
+        assert_eq!(paths(&linux_drives(t.as_bytes())), ["/", "/mnt/a"]);
     }
 
     fn mac(point: &str, fstype: &str, hidden: bool) -> MacMount {
@@ -387,8 +446,30 @@ mod tests {
         ]);
         assert_eq!(
             paths(&got),
-            ["/", "/Volumes/My Disk '한글'", "/Volumes/share"]
+            [
+                "/",
+                "/Users/me/mnt",
+                "/Volumes/My Disk '한글'",
+                "/Volumes/share"
+            ]
         );
-        assert_eq!(got[1].name, "My Disk '한글'");
+        assert_eq!(got[2].name, "My Disk '한글'");
+    }
+
+    #[test]
+    fn mac_lists_network_and_fuse_mounts_wherever_they_are() {
+        let types = ["nfs", "smbfs", "afpfs", "webdav", "macfuse", "osxfuse"];
+        let mut mounts: Vec<MacMount> = types
+            .iter()
+            .map(|t| mac(&format!("/Users/me/{t}"), t, false))
+            .collect();
+        for system in ["/System/x", "/private/x", "/dev/x"] {
+            mounts.push(mac(system, "nfs", false));
+        }
+        mounts.push(mac("/Users/me/disk", "apfs", false));
+        mounts.push(mac("/Users/me/hidden", "nfs", true));
+        let mut want: Vec<String> = types.iter().map(|t| format!("/Users/me/{t}")).collect();
+        want.sort();
+        assert_eq!(paths(&mac_drives(&mounts)), want);
     }
 }

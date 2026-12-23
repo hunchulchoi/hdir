@@ -13,7 +13,7 @@ use crate::start_files::Part;
 /// What is being read for the list, and what has come.
 pub(super) struct Places {
     /// The one read of the mount table under way.
-    list: Option<Receiver<Option<Vec<Drive>>>>,
+    list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
     hosts: Option<Receiver<Part>>,
     info_tx: Sender<(PathBuf, Info)>,
@@ -88,8 +88,11 @@ impl App {
                 Row::Drive(d) => {
                     let slow = self.drive_slow_after;
                     let asked = self.places.asking.get(&d.root);
-                    // (one not asked yet is about to be)
-                    let pending = asked.is_none_or(|at| at.elapsed() < slow)
+                    // (one not asked yet is, once the mounts are read: that
+                    // too can be slow)
+                    let list = self.places.list.as_ref().map(|(_, since)| since);
+                    let since = asked.or(list);
+                    let pending = since.is_none_or(|at| at.elapsed() < slow)
                         && !self.places.info.contains_key(&d.root);
                     locations::space_text(self.places.info.get(&d.root), pending)
                 }
@@ -192,7 +195,7 @@ impl App {
             let _ = tx.send(list());
         });
         if started.is_ok() {
-            self.places.list = Some(rx);
+            self.places.list = Some((rx, Instant::now()));
         }
     }
 
@@ -231,7 +234,7 @@ impl App {
             Some(MenuKind::Location { .. })
         );
         let mut came = false;
-        if let Some(rx) = &self.places.list {
+        if let Some((rx, _)) = &self.places.list {
             match rx.try_recv() {
                 Ok(drives) => {
                     self.places.list = None;
@@ -266,7 +269,8 @@ impl App {
             }
             self.places.info.insert(root, info);
         }
-        // (a drive still asked turns from pending to slow by the clock)
-        (came || !self.places.asking.is_empty()) && self.refresh_location_menu(None)
+        // (what is still waited for turns from pending to slow by the clock)
+        let waiting = !self.places.asking.is_empty() || self.places.list.is_some();
+        (came || waiting) && self.refresh_location_menu(None)
     }
 }
