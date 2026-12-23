@@ -2581,6 +2581,65 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         }
     }
 
+    #[test]
+    fn a_junction_git_would_go_into_stops_it() {
+        for (names, note) in [
+            (["a.txt", "sub/b"], Some(UNKNOWN)),
+            // nothing tracked is in it
+            (["a.txt", "b"], None),
+        ] {
+            let c = cloudy(true, &names);
+            let got = ask_with(&c, |ask| {
+                ask.listed = Some(Arc::new(|_| Ok([("sub".into(), Look::Junction)].into())));
+            });
+            assert_eq!(got.note.as_deref(), note, "{names:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_junction_is_told_from_the_folders_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["dir", "to"] {
+            std::fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", "Jump", "to"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let ask = Ask::on(crate::cloud::Os::Windows).unwrap();
+        let got = ask.listed.unwrap()(tmp.path()).unwrap();
+        assert_eq!(got, [("jump".to_string(), Look::Junction)].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_git_is_judged_by_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        // to nothing: git passes over it, as if it were not there
+        for synced in [true, false] {
+            let c = cloudy(synced, &["a.txt"]);
+            let below = c.dir.join("below");
+            std::fs::create_dir(&below).unwrap();
+            symlink("gone", below.join(".git")).unwrap();
+            let got = c.git.fetch(&below);
+            assert!(has_a(&got) && got.note.is_none(), "{got:?}");
+        }
+        // into a cloud folder
+        let c = cloudy(true, &["a.txt"]);
+        let cloud = c.dir.parent().unwrap().join("cloud");
+        std::fs::create_dir(&cloud).unwrap();
+        std::fs::rename(c.dir.join(".git"), cloud.join("git")).unwrap();
+        symlink("../cloud/git", c.dir.join(".git")).unwrap();
+        let got = ask_with(&c, |ask| {
+            ask.synced = Arc::new(move |p| p.starts_with(&cloud));
+            ask.away = Arc::new(|p| p.ends_with("index"));
+        });
+        assert_eq!(got.note.as_deref(), Some(AWAY));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_of_git_that_cannot_be_listed_stops_it() {
@@ -2677,7 +2736,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             });
         });
         assert!(has_a(&got) && got.note.is_none());
-        assert_eq!(*asked.lock().unwrap(), [c.dir.clone()]);
+        assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&c.dir));
         assert!(c.asked.lock().unwrap().is_empty());
     }
 
@@ -2752,7 +2811,11 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
                 f.unwrap().set_modified(old).unwrap();
             }
             let _ = std::fs::remove_file(repo.join(".git/read"));
-            let r = system_runner()(&status_args(&repo, &[], left_out)).unwrap();
+            // (each file starts a shell: longer than a panel waits)
+            let program = git_program().unwrap();
+            let args = status_args(&repo, &[], left_out);
+            let wait = Duration::from_secs(60);
+            let r = run_capture(program.as_os_str(), &args, wait, OUTPUT_CAP).unwrap();
             assert_eq!(r.code, Some(0));
             let text = std::fs::read_to_string(repo.join(".git/read")).unwrap_or_default();
             let mut all: Vec<String> = text.lines().map(String::from).collect();

@@ -212,10 +212,14 @@ impl<T: Send + 'static> Fetcher<T> {
         }
     }
 
-    /// Only the panels before `count` are there.
+    /// Only the panels before `count` are there: the others show nothing.
     pub fn keep(&self, count: usize) {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.retain(|key, _| *key < count);
+        for (key, dir) in shown.iter_mut() {
+            if *key >= count {
+                *dir = None;
+            }
+        }
     }
 
     /// Ask for `names` of panel `key`'s folder; never blocks.
@@ -487,8 +491,10 @@ mod tests {
             f.look(key, Some(Path::new("/a")));
         }
         f.keep(2);
-        let mut keys: Vec<usize> = f.shown.lock().unwrap().keys().copied().collect();
-        keys.sort_unstable();
-        assert_eq!(keys, [0, 1]);
+        let shown = f.shown.lock().unwrap();
+        let at = |key: usize| shown.get(&key).cloned().flatten();
+        assert_eq!([0, 1, 2].map(|k| at(k).is_some()), [true, true, false]);
+        // known to show nothing, so that work for it is given up
+        assert!(shown.contains_key(&2));
     }
 }

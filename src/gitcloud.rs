@@ -38,6 +38,8 @@ pub enum Look {
     There,
     /// git reads the link itself and goes no further.
     Link,
+    /// Windows: a folder that is somewhere else, and git goes into it.
+    Junction,
     AwayFile,
     AwayFolder,
 }
@@ -53,13 +55,18 @@ pub fn key(name: &OsStr) -> String {
 #[cfg(windows)]
 fn listed_away(dir: &Path) -> std::io::Result<HashMap<String, Look>> {
     use std::os::windows::fs::MetadataExt;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
     let mut out = HashMap::new();
     for e in std::fs::read_dir(crate::platform::exact(dir))? {
         // (what the listing gave: the entry is not opened)
         let e = e?;
         let md = e.metadata()?;
         let look = if md.is_symlink() {
-            Look::Link
+            // (std says so of a junction too, which git goes through)
+            match crate::cloud::reparse_tag(&e.path()) {
+                Some(IO_REPARSE_TAG_SYMLINK) => Look::Link,
+                _ => Look::Junction,
+            }
         } else if !crate::cloud::recall_attributes(md.file_attributes()) {
             continue;
         } else if md.is_dir() {
@@ -169,10 +176,11 @@ fn first_line(path: &Path) -> Option<String> {
     Some(text.trim_end_matches('\r').to_string())
 }
 
-/// [`first_line`]; `None` when there is no such file. One that cannot be
+/// [`first_line`]; `None` when there is no such file (or a link to none:
+/// git passes over it). One that cannot be
 /// read may still be read by git: an error.
 fn line_if_there(path: &Path) -> Result<Option<String>, Halt> {
-    match std::fs::symlink_metadata(path) {
+    match std::fs::metadata(path) {
         Err(e) if nothing_there(&e) => Ok(None),
         _ => first_line(path).map(Some).ok_or(Halt::Unknown),
     }
@@ -197,7 +205,7 @@ fn names_in(dir: &Path) -> Result<Vec<OsString>, Halt> {
 
 /// The folder that a file of git in `from` names; `None` when it is on
 /// another computer, which may not answer (nothing ends that wait).
-fn named(from: &Path, to: &str) -> Option<PathBuf> {
+fn named(from: &Path, to: impl AsRef<Path>) -> Option<PathBuf> {
     let mut at = PathBuf::new();
     for part in from.join(to).components() {
         match part {
@@ -235,13 +243,25 @@ pub fn in_cloud(dir: &Path, ask: &Ask) -> Result<bool, Halt> {
         let Ok(md) = std::fs::symlink_metadata(&dot) else {
             continue;
         };
+        if md.is_symlink() {
+            // judged before anything looks at what it leads to
+            let to = std::fs::read_link(&dot).ok();
+            let Some(to) = to.and_then(|to| named(d, to)) else {
+                return Ok(false);
+            };
+            if (ask.synced)(&to) {
+                return Ok(true);
+            }
+        }
         if dot.is_dir() {
             if std::fs::symlink_metadata(dot.join("HEAD")).is_ok() {
-                return Ok(md.is_symlink() && (ask.synced)(&dot));
+                return Ok(false);
             }
             continue;
         }
-        let line = line_if_there(&dot)?.unwrap_or_default();
+        let Some(line) = line_if_there(&dot)? else {
+            continue;
+        };
         let own = line.strip_prefix("gitdir: ").and_then(|to| named(d, to));
         let Some(own) = own else {
             return Ok(false);
@@ -250,7 +270,7 @@ pub fn in_cloud(dir: &Path, ask: &Ask) -> Result<bool, Halt> {
             return Ok(true);
         }
         let common = line_if_there(&own.join("commondir"))?;
-        let common = common.and_then(|to| named(&own, &to));
+        let common = common.and_then(|to| named(&own, to));
         return Ok(common.is_some_and(|c| (ask.synced)(&c)));
     }
     Ok(false)
@@ -282,7 +302,9 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
         }
         if !dot.is_dir() {
             // a linked work tree or a submodule: a file names the folder
-            let line = line_if_there(&dot)?.unwrap_or_default();
+            let Some(line) = line_if_there(&dot)? else {
+                continue;
+            };
             let Some(to) = line.strip_prefix("gitdir: ") else {
                 return Ok(());
             };
@@ -431,8 +453,10 @@ pub fn tracked_away(
         }
         while let Some(folder) = above.pop() {
             let look = tracked.look(folder, b)?;
-            if matches!(look, Look::AwayFile | Look::AwayFolder) {
-                return Err(Halt::NotDownloaded);
+            match look {
+                Look::AwayFile | Look::AwayFolder => return Err(Halt::NotDownloaded),
+                Look::Junction => return Err(Halt::Unknown),
+                Look::There | Look::Link => {}
             }
             folders.insert(folder.to_path_buf(), look == Look::There);
             if look == Look::Link {
@@ -441,6 +465,7 @@ pub fn tracked_away(
         }
         match tracked.look(rel, b)? {
             Look::There | Look::Link => continue,
+            Look::Junction => return Err(Halt::Unknown),
             // a submodule: git opens it though it is left out
             Look::AwayFolder => return Err(Halt::NotDownloaded),
             Look::AwayFile => {}

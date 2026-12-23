@@ -177,7 +177,7 @@ fn has_attr(path: &Path, name: &str) -> bool {
 
 /// The reparse tag of a folder that is a reparse point.
 #[cfg(windows)]
-fn reparse_tag(path: &Path) -> Option<u32> {
+pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
