@@ -16,7 +16,8 @@ pub struct FontChoice<T> {
     /// The last fallback, read only when a character is missing from every
     /// font before it: Malgun Gothic (13 MB) on Windows for a family that has
     /// Hangul itself; elsewhere the OS Hangul font, whatever the main font.
-    pub lazy: Option<PathBuf>,
+    /// Best first: the next one is read when one before it is unfit.
+    pub lazy: Vec<PathBuf>,
     /// The main font is a Nerd Font, so `icons = auto` means on.
     pub nerd: bool,
 }
@@ -258,7 +259,10 @@ pub fn choose_fonts<T>(
     let malgun = (os == Os::Windows)
         .then(|| find_in(HANGUL_FALLBACK))
         .flatten();
-    let hangul = hangul_fonts(os).iter().find_map(|n| find_in(n));
+    let hangul: Vec<PathBuf> = hangul_fonts(os)
+        .iter()
+        .flat_map(|n| dirs.iter().filter_map(move |d| find(d, n)))
+        .collect();
 
     let mut broken = HashSet::new();
     let mut attempt = |path: &Path, how: Load| -> Option<T> {
@@ -269,10 +273,13 @@ pub fn choose_fonts<T>(
             .map_err(|why| {
                 let file = path.display();
                 warn(match how {
-                    Load::AsIs => {
-                        format!("{FONT_ENV}: {file}: {why}, using the installed fonts")
+                    Load::AsIs => crate::tr!(
+                        "{FONT_ENV}: {file}: {why}, 설치된 글꼴을 씁니다",
+                        "{FONT_ENV}: {file}: {why}, using the installed fonts"
+                    ),
+                    Load::Searched => {
+                        crate::tr!("{file}: {why}, 건너뜁니다", "{file}: {why}, skipped")
                     }
-                    Load::Searched => format!("{file}: {why}, skipped"),
                 });
                 broken.insert(path.to_path_buf());
             })
@@ -313,18 +320,20 @@ pub fn choose_fonts<T>(
     // some glyphs); it costs nothing until a glyph is missing. Malgun Gothic
     // (Windows) comes last for everything: part of the list where the main
     // font has no Hangul, else only named.
-    let lazy = if has_hangul {
-        malgun.or(hangul)
+    let mut lazy: Vec<PathBuf> = if has_hangul {
+        malgun.into_iter().chain(hangul).collect()
     } else {
         let eager = malgun.filter(|m| *m != path);
         regular.extend(eager.and_then(|p| attempt(&p, Load::Searched)));
         hangul
     };
+    // the main font again would add nothing; a folder may be listed twice
+    let mut seen = HashSet::new();
+    lazy.retain(|l| *l != path && !broken.contains(l) && seen.insert(l.clone()));
     Some(FontChoice {
         regular,
         bold,
-        // the main font again would add nothing
-        lazy: lazy.filter(|l| *l != path && !broken.contains(l)),
+        lazy,
         nerd,
     })
 }
@@ -466,7 +475,7 @@ mod tests {
         );
         // D2Coding has Hangul, but Malgun Gothic still comes last for what it lacks
         assert_eq!(c.regular.len(), 1, "no Malgun installed: nothing to add");
-        assert_eq!(c.lazy, None);
+        assert!(c.lazy.is_empty());
         let c = choose(
             &[
                 "L/Fonts/D2Coding-Ver1.3.2-20180524-all.ttc",
@@ -480,7 +489,7 @@ mod tests {
             c.regular,
             vec![p("L/Fonts/D2Coding-Ver1.3.2-20180524-all.ttc")]
         );
-        assert_eq!(c.lazy, Some(p("C:/Windows/Fonts/malgun.ttf")));
+        assert_eq!(c.lazy, vec![p("C:/Windows/Fonts/malgun.ttf")]);
     }
 
     #[test]
@@ -495,7 +504,7 @@ mod tests {
         .unwrap();
         assert!(c.nerd);
         assert_eq!(c.regular.len(), 1);
-        assert_eq!(c.lazy, Some(p("C:/Windows/Fonts/malgun.ttf")));
+        assert_eq!(c.lazy, vec![p("C:/Windows/Fonts/malgun.ttf")]);
     }
 
     #[test]
@@ -518,7 +527,7 @@ mod tests {
                 p("C:/Windows/Fonts/malgun.ttf")
             ]
         );
-        assert_eq!(c.lazy, None);
+        assert!(c.lazy.is_empty());
         assert_eq!(c.bold, vec![p("C:/Windows/Fonts/consolab.ttf")]);
     }
 
@@ -740,12 +749,16 @@ mod tests {
             let c = choose_on(os, &[main, fallbacks[0], fallbacks[1]], None).unwrap();
             // never in the eager list: it would take part in the cell width
             assert_eq!(c.regular, vec![in_dir(main)]);
-            assert_eq!(c.lazy, Some(in_dir(fallbacks[0])), "{os:?} {main}");
+            assert_eq!(
+                c.lazy,
+                [in_dir(fallbacks[0]), in_dir(fallbacks[1])],
+                "{os:?} {main}"
+            );
             // the second choice when the first is not installed
             let c = choose_on(os, &[main, fallbacks[1]], None).unwrap();
-            assert_eq!(c.lazy, Some(in_dir(fallbacks[1])), "{os:?} {main}");
+            assert_eq!(c.lazy, [in_dir(fallbacks[1])], "{os:?} {main}");
             let c = choose_on(os, &[main], None).unwrap();
-            assert_eq!(c.lazy, None);
+            assert!(c.lazy.is_empty());
         }
     }
 
@@ -778,7 +791,7 @@ mod tests {
         }
         // it gets the Hangul fallback too
         let c = choose_on(Os::Mac, &["a/AppleSDGothicNeo.ttc"], Some("z/My.ttf")).unwrap();
-        assert_eq!(c.lazy, Some(in_dir("a/AppleSDGothicNeo.ttc")));
+        assert_eq!(c.lazy, vec![in_dir("a/AppleSDGothicNeo.ttc")]);
     }
 
     fn face(family: &str, weight: u16, italic: bool) -> Face {
@@ -888,7 +901,7 @@ mod tests {
             have.push("a/DejaVuSansMono.ttf".to_string());
             let have: Vec<&str> = have.iter().map(String::as_str).collect();
             let c = choose_on(Os::Linux, &have, None).unwrap();
-            assert_eq!(c.lazy, Some(in_dir(have[0])), "{}", names[i]);
+            assert_eq!(c.lazy[0], in_dir(have[0]), "{}", names[i]);
         }
     }
 
@@ -949,6 +962,23 @@ mod tests {
     }
 
     #[test]
+    fn the_skip_and_refuse_notes_follow_the_language() {
+        use crate::i18n::{Lang, with_lang};
+        let have = ["a/My.ttf", "a/D2Coding.ttf", "a/Menlo.ttc"];
+        for (lang, refused, skipped) in [
+            (Lang::Ko, "설치된 글꼴을 씁니다", "건너뜁니다"),
+            (Lang::En, "using the installed fonts", "skipped"),
+        ] {
+            let (_, _, warnings) =
+                with_lang(lang, || traced(Os::Mac, &have, &have[..2], Some(have[0])));
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].starts_with(FONT_ENV), "{warnings:?}");
+            assert!(warnings[0].ends_with(refused), "{warnings:?}");
+            assert!(warnings[1].ends_with(skipped), "{warnings:?}");
+        }
+    }
+
+    #[test]
     fn a_broken_nerd_font_does_not_turn_the_icons_on() {
         let nerd = "a/D2KodingLigatureNerdFontMono-Regular.ttf";
         let (c, _, _) = traced(Os::Linux, &[nerd, "a/DejaVuSansMono.ttf"], &[nerd], None);
@@ -962,15 +992,63 @@ mod tests {
         let c = c.unwrap();
         assert_eq!(c.regular, vec![in_dir("a/consola.ttf")]);
         assert!(c.bold.is_empty());
-        assert_eq!(c.lazy, None);
+        assert!(c.lazy.is_empty());
         assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn every_hangul_font_is_named_in_order_to_fall_back_on() {
+        let have = [
+            "a/DejaVuSansMono.ttf",
+            "b/NotoSansCJK-Regular.ttc",
+            "a/NanumGothic.ttf",
+            "b/NanumGothic.ttf",
+        ];
+        let c = choose_on(Os::Linux, &have, None).unwrap();
+        // by name first, then by folder
+        assert_eq!(
+            c.lazy,
+            vec![
+                in_dir("b/NotoSansCJK-Regular.ttc"),
+                in_dir("a/NanumGothic.ttf"),
+                in_dir("b/NanumGothic.ttf"),
+            ]
+        );
+        // not the main font, nor a file that already failed
+        let custom = "a/NanumGothic.ttf";
+        let (c, _, _) = traced(Os::Linux, &have, &[], Some(custom));
+        assert_eq!(
+            c.unwrap().lazy,
+            vec![
+                in_dir("b/NotoSansCJK-Regular.ttc"),
+                in_dir("b/NanumGothic.ttf")
+            ]
+        );
+        let (c, _, _) = traced(Os::Linux, &have, &[custom], Some(custom));
+        assert_eq!(c.unwrap().lazy.len(), 2);
+        // Windows names Malgun Gothic alone, from the first folder that has it
+        let have = ["a/D2Coding.ttf", "a/malgun.ttf", "b/malgun.ttf"];
+        let c = choose_on(Os::Windows, &have, None).unwrap();
+        assert_eq!(c.lazy, vec![in_dir("a/malgun.ttf")]);
+    }
+
+    #[test]
+    fn a_folder_named_twice_names_its_fallback_once() {
+        let c = run(
+            Os::Linux,
+            &[p("a"), p("a")],
+            None,
+            &files(&["a/DejaVuSansMono.ttf", "a/NanumGothic.ttf"]),
+        )
+        .unwrap();
+        assert_eq!(c.lazy, vec![in_dir("a/NanumGothic.ttf")]);
     }
 
     #[test]
     fn the_lazy_fallback_is_named_but_not_loaded() {
         let have = ["a/Menlo.ttc", "a/AppleSDGothicNeo.ttc"];
         let (c, loads, _) = traced(Os::Mac, &have, &[], None);
-        assert_eq!(c.unwrap().lazy, Some(in_dir(have[1])));
+        assert_eq!(c.unwrap().lazy, vec![in_dir(have[1])]);
         assert_eq!(loads, vec![(in_dir(have[0]), Load::Searched)]);
     }
 
@@ -1010,7 +1088,7 @@ mod tests {
         ] {
             let (c, loads, _) = traced(os, &[file], &[], Some(file));
             let c = c.unwrap();
-            assert_eq!((c.regular.len(), c.lazy), (1, None), "{os:?}");
+            assert_eq!((c.regular.len(), c.lazy.len()), (1, 0), "{os:?}");
             assert_eq!(loads.len(), 1, "{os:?}");
         }
     }

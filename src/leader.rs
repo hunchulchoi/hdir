@@ -7,6 +7,7 @@
 
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};
+use crate::leader_table::Band;
 use crate::panel::SortKey;
 use unicode_width::UnicodeWidthStr;
 
@@ -1123,7 +1124,31 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
     (l, warns)
 }
 
-/// Draw the menu popup over the bottom of the screen.
+/// The bands of a menu's table: the F-key digits, the commands, the
+/// sub-menus, each in menu order.
+fn bands(group: &Group) -> Vec<Band> {
+    let band = |name: &str, wanted: fn(&Item) -> bool| Band {
+        name: name.to_string(),
+        items: group
+            .items
+            .iter()
+            .filter(|i| wanted(i))
+            .map(|i| (i.key.to_string(), i.text()))
+            .collect(),
+    };
+    vec![
+        band(t("F키", "F keys"), |i| i.fkey),
+        band(t("명령", "Commands"), |i| {
+            !i.fkey && matches!(i.node, Node::Cmd(_))
+        }),
+        band(t("하위 메뉴", "Submenus"), |i| {
+            !i.fkey && matches!(i.node, Node::Group(_))
+        }),
+    ]
+}
+
+/// Draw the menu popup: a table in the middle of the screen, or on a screen
+/// too small for it the compact list over the bottom.
 pub fn render(
     frame: &mut ratatui::Frame,
     nav: &Nav,
@@ -1136,18 +1161,23 @@ pub fn render(
     } else {
         t("Backspace 뒤로 · Esc 닫기", "Backspace back · Esc closes")
     };
+    let title = nav.title(root, leader);
     let group = nav.group(root);
+    let bands = bands(group);
+    if crate::leader_table::render(frame, &title, hint, &bands, theme) {
+        return;
+    }
+    let row = |i: &Item| (i.key.to_string(), i.text());
     let (fkeys, others): (Vec<&Item>, Vec<&Item>) = group.items.iter().partition(|i| i.fkey);
-    let row = |i: &&Item| (i.key.to_string(), i.text());
     crate::key_hints::render_box_with_head(
         frame,
-        &nav.title(root, leader),
+        &title,
         hint,
         (
             t("F키", "F keys"),
-            &fkeys.iter().map(row).collect::<Vec<_>>(),
+            &fkeys.into_iter().map(row).collect::<Vec<_>>(),
         ),
-        &others.iter().map(row).collect::<Vec<_>>(),
+        &others.into_iter().map(row).collect::<Vec<_>>(),
         t("항목 없음", "No entries"),
         theme,
     );
@@ -1246,6 +1276,7 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::leader_table::squeeze;
     use std::collections::HashSet;
 
     fn cfg(src: &str) -> KeysConfig {
@@ -1865,14 +1896,28 @@ mod tests {
     #[test]
     fn the_top_level_popup_snapshot() {
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
-            let rows = draw(80, 14, &Nav::default(), &panel());
-            let text = rows.join("\n");
+            let rows = draw(80, 24, &Nav::default(), &panel());
+            let text = squeeze(&rows.join("\n"));
             assert!(text.contains("\\ Menu"), "{text}");
             assert!(text.contains("m Monitor"), "{text}");
             assert!(text.contains("/ Find"), "{text}");
             assert!(text.contains("s Sort \u{25b8}"), "{text}");
             assert!(text.contains("Esc"), "{text}");
-            // bottom anchored: the last row (the key bar) stays free
+            // in the middle: the last row (the key bar) stays free
+            assert_eq!(rows[23], "");
+            let top = rows.iter().position(|r| r.contains('\u{250c}')).unwrap();
+            let bottom = rows.iter().position(|r| r.contains('\u{2514}')).unwrap();
+            assert!(top.abs_diff(22 - bottom) <= 1, "{text}");
+        });
+    }
+
+    #[test]
+    fn a_screen_too_low_for_the_table_keeps_the_compact_list_at_the_bottom() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let rows = draw(80, 14, &Nav::default(), &panel());
+            let text = rows.join("\n");
+            assert!(text.contains("m Monitor"), "one blank: {text}");
+            assert!(!text.contains('\u{253c}'), "no table: {text}");
             assert_eq!(rows[13], "");
             assert!(rows[12].contains('\u{2514}'), "{text}");
         });
@@ -1884,12 +1929,99 @@ mod tests {
             let root = panel();
             let mut nav = Nav::default();
             nav.press(&root, &DEFAULT_KEYS, NavKey::Char('s'));
-            let text = draw(80, 14, &nav, &root).join("\n");
+            let text = squeeze(&draw(80, 14, &nav, &root).join("\n"));
             assert!(text.contains("\\ s Sort"), "{text}");
             assert!(text.contains("n Name"), "{text}");
             assert!(text.contains("r Reverse"), "{text}");
             assert!(!text.contains("Monitor"), "only the group: {text}");
             assert!(text.contains("Backspace"), "{text}");
+            assert!(text.contains('\u{2534}'), "the same table: {text}");
+        });
+    }
+
+    /// Lines of the box, borders and rows alike.
+    fn box_lines(text: &str) -> usize {
+        let edge = ['\u{2502}', '\u{250c}', '\u{251c}', '\u{2514}'];
+        text.lines()
+            .filter(|s| s.trim_start().starts_with(edge))
+            .count()
+    }
+
+    #[test]
+    fn the_main_menu_is_a_table_with_bands() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        with_lang(Lang::Ko, || {
+            // 80x24: three columns, too many rows for lines between them
+            let text = screen(&l, Context::Panel, "", 80, 24);
+            let at = |s: &str| {
+                text.find(s)
+                    .unwrap_or_else(|| panic!("{s} missing:\n{text}"))
+            };
+            assert!(at("\u{251c}\u{2500} F키 ") < at("\u{251c}\u{2500} 명령 "));
+            assert!(at("\u{251c}\u{2500} 명령 ") < at("\u{251c}\u{2500} 하위 메뉴 "));
+            // 12 rows of entries, 3 band names, the top and the bottom
+            assert_eq!(box_lines(&text), 17, "{text}");
+            // 100x30: 10 rows, with a line between each two
+            let text = screen(&l, Context::Panel, "", 100, 30);
+            assert_eq!(box_lines(&text), 22, "{text}");
+        });
+        with_lang(Lang::En, || {
+            let text = screen(&l, Context::Panel, "", 100, 30);
+            for name in ["F keys", "Commands", "Submenus"] {
+                let band = format!("\u{251c}\u{2500} {name} ");
+                assert!(text.contains(&band), "{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_60x18_screen_drops_the_row_lines_then_the_table() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        with_lang(Lang::Ko, || {
+            // 20 tools in two columns: the table, without row lines
+            let text = screen(&l, Context::Panel, "x", 60, 18);
+            assert_eq!(box_lines(&text), 10 + 2, "{text}");
+            assert!(text.contains('\u{252c}'), "{text}");
+            // the main menu is too long even so: the compact list
+            let text = screen(&l, Context::Panel, "", 60, 18);
+            assert!(!text.contains('\u{253c}'), "{text}");
+            assert!(text.contains("m 모니터"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_very_small_screen_does_not_panic() {
+        for w in [0, 1, 2, 3, 5, 12, 20, 40] {
+            for h in [0, 1, 2, 3, 5, 12, 40] {
+                let _ = draw(w.max(1), h.max(1), &Nav::default(), &panel());
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_menu_with_one_entry_and_with_sixty() {
+        let one = root(vec![act('m', Action::Monitor)]);
+        let keys = ('a'..='z').chain('A'..='Z').chain('0'..='7');
+        let sixty = root(keys.map(|k| act(k, Action::Monitor)).collect());
+        assert_eq!(sixty.items.len(), 60);
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let text = squeeze(&draw(80, 24, &Nav::default(), &one).join("\n"));
+            assert!(
+                text.contains("m System monitor") || text.contains("m Monitor"),
+                "{text}"
+            );
+            assert!(text.contains("a key runs it"), "{text}");
+            let text = squeeze(&draw(160, 24, &Nav::default(), &sixty).join("\n"));
+            for it in &sixty.items {
+                let want = format!("{} {}", it.key, it.text());
+                assert!(text.contains(&want), "{want}\n{text}");
+            }
+            assert!(
+                text.contains('\u{253c}') || text.contains('\u{252c}'),
+                "{text}"
+            );
         });
     }
 
@@ -2406,7 +2538,7 @@ d = "none"
                                 .map(|i| i.key.to_string()),
                         );
                         for path in paths {
-                            let text = screen(&l, ctx, &path, w, h);
+                            let text = squeeze(&screen(&l, ctx, &path, w, h));
                             let chars: Vec<char> = path.chars().collect();
                             for it in &root.at(&chars).unwrap().items {
                                 let want = format!("{} {}", it.key, it.text());
@@ -2428,9 +2560,18 @@ d = "none"
         let l = Leader::default();
         for (lang, tag) in [(Lang::Ko, "F키"), (Lang::En, "F keys")] {
             with_lang(lang, || {
-                let text = screen(&l, Context::Panel, "", 80, 24);
-                let first = text.lines().find(|s| s.contains(tag)).unwrap();
-                assert!(first.contains("1 ") && first.contains("2 "), "{text}");
+                let text = squeeze(&screen(&l, Context::Panel, "", 80, 24));
+                // the digits stand under the tag, up to the next band
+                let from = text.find(tag).unwrap();
+                let band = &text[from..from + text[from..].find('\u{251c}').unwrap_or(0)];
+                let band = if band.contains("0 ") {
+                    band
+                } else {
+                    &text[from..]
+                };
+                for digit in "1234567890".chars() {
+                    assert!(band.contains(&format!("\u{2502} {digit} ")), "{text}");
+                }
                 // in a group the digits are not F keys
                 assert!(!screen(&l, Context::Panel, "g", 80, 24).contains(tag));
             });

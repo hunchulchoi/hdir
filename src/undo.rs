@@ -1,5 +1,6 @@
 //! Undo stack for reversible file operations (no terminal IO).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -136,18 +137,26 @@ impl UndoStack {
     }
 
     /// hdir itself made what is at `paths` anew (or below them). The older
-    /// entries must not take that for another file: they know no more about it.
+    /// entries must not take that for another file: they look at it again.
+    /// Blocking.
     pub fn made_anew(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
         let mut paths: HashSet<PathBuf> = paths.iter().cloned().collect();
         // An entry knows its files by the folder names of its time: going
-        // back, the paths get the names from before each entry.
+        // back, the paths get the names from before each entry. The entries
+        // seen so far say where such a file is now.
+        let mut newer: Vec<HashMap<Cow<Path>, Cow<Path>>> = Vec::new();
         for op in self.ops.iter_mut().rev() {
-            let (marks, pairs) = match op {
-                UndoOp::Rename { from, to, marks } => (marks, vec![(from.clone(), to.clone())]),
-                UndoOp::Move { pairs, marks, .. } => (marks, pairs.clone()),
+            let (marks, pairs): (_, Pairs) = match op {
+                UndoOp::Rename { from, to, marks } => {
+                    (marks, vec![((&*from).into(), (&*to).into())])
+                }
+                UndoOp::Move { pairs, marks, .. } => {
+                    let pairs = pairs.iter().map(|(old, new)| (old.into(), new.into()));
+                    (marks, pairs.collect())
+                }
                 UndoOp::BatchRename { dir, pairs, marks } => (marks, exact(dir, pairs)),
                 UndoOp::BatchRenameIn { groups, marks, .. } => {
                     let all = groups.iter().flat_map(|g| exact(&g.dir, &g.pairs));
@@ -155,14 +164,25 @@ impl UndoStack {
                 }
                 _ => continue,
             };
-            marks.forget_under(&paths);
+            marks.look_again(&paths, |p| {
+                let there = newer.iter().rev();
+                there.fold(p.to_path_buf(), renamed)
+            });
             paths = names_before(paths, &pairs);
+            newer.push(pairs.into_iter().collect());
         }
     }
 
     /// Remove and return the latest op without touching the filesystem.
     pub fn pop(&mut self) -> Option<UndoOp> {
         self.ops.pop()
+    }
+
+    /// Take the `newer` entries on top.
+    pub fn extend(&mut self, newer: UndoStack) {
+        for op in newer.ops {
+            self.push(op);
+        }
     }
 
     /// Pop and reverse the latest op. The op is consumed, even on error, except
@@ -200,37 +220,40 @@ impl UndoStack {
     }
 }
 
+/// `(old, new)` paths of an entry.
+type Pairs<'a> = Vec<(Cow<'a, Path>, Cow<'a, Path>)>;
+
 /// The `(old, new)` names in `dir` as paths, spelled as the marks have them.
-fn exact(dir: &Path, pairs: &[(String, String)]) -> Vec<(PathBuf, PathBuf)> {
-    let path = |n: &String| crate::platform::join_exact(dir, OsStr::new(n));
+fn exact(dir: &Path, pairs: &[(String, String)]) -> Pairs<'static> {
+    let path = |n: &String| crate::platform::join_exact(dir, OsStr::new(n)).into();
     let pairs = pairs.iter().map(|(old, new)| (path(old), path(new)));
     pairs.collect()
 }
 
+/// `path` with the new name of the nearest folder (or itself) in `names`.
+fn renamed(path: PathBuf, names: &HashMap<Cow<Path>, Cow<Path>>) -> PathBuf {
+    match path.ancestors().find_map(|a| Some((a, names.get(a)?))) {
+        // (joining an empty rest would add a separator)
+        Some((from, to)) => match path.strip_prefix(from) {
+            Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+            _ => to.to_path_buf(),
+        },
+        None => path,
+    }
+}
+
 /// Where `paths` (and all below them) are once the `(old, new)` `pairs` are
 /// undone.
-fn names_before(paths: HashSet<PathBuf>, pairs: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
+fn names_before(paths: HashSet<PathBuf>, pairs: &Pairs) -> HashSet<PathBuf> {
     // moved out of one of the paths by the undo: on its own from then on
     let mut before: HashSet<PathBuf> = pairs
         .iter()
         .filter(|(_, new)| new.ancestors().any(|a| paths.contains(a)))
-        .map(|(old, _)| old.clone())
+        .map(|(old, _)| old.to_path_buf())
         .collect();
-    let olds: HashMap<&Path, &Path> = pairs
-        .iter()
-        .map(|(old, new)| (new.as_path(), old.as_path()))
-        .collect();
-    for path in paths {
-        let moved = path.ancestors().find_map(|a| Some((a, olds.get(a)?)));
-        before.insert(match moved {
-            // (joining an empty rest would add a separator)
-            Some((new, old)) => match path.strip_prefix(new) {
-                Ok(rest) if !rest.as_os_str().is_empty() => old.join(rest),
-                _ => old.to_path_buf(),
-            },
-            None => path,
-        });
-    }
+    let back = pairs.iter().map(|(old, new)| (new.clone(), old.clone()));
+    let olds: HashMap<Cow<Path>, Cow<Path>> = back.collect();
+    before.extend(paths.into_iter().map(|p| renamed(p, &olds)));
     before
 }
 
@@ -853,8 +876,21 @@ fn first_missing(path: &Path) -> Option<PathBuf> {
 /// Move `current` back to `target`, refusing to overwrite. What had to be
 /// made for it goes to `anew`.
 fn restore(current: &Path, target: &Path, anew: &mut Vec<PathBuf>) -> Result<(), Restore> {
+    restore_with(current, target, anew, &crate::fs_ops::recase)
+}
+
+/// `recase`: see [`crate::fs_ops::recase`].
+fn restore_with(
+    current: &Path,
+    target: &Path,
+    anew: &mut Vec<PathBuf>,
+    recase: &dyn Fn(&Path, &Path) -> Option<std::io::Result<()>>,
+) -> Result<(), Restore> {
     let fail = |m: String| Restore::Failed(m);
     if target.symlink_metadata().is_ok() {
+        if let Some(done) = recase(current, target) {
+            return done.map_err(|e| fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")));
+        }
         return Err(fail(crate::tr!(
             "되돌릴 수 없음: {} 이미 존재",
             "Cannot undo: {} already exists",
@@ -1212,6 +1248,65 @@ mod tests {
         });
         assert_eq!(u.undo().unwrap(), "되돌림: 이름 변경 b → a");
         assert!(a.exists() && !b.exists());
+    }
+
+    /// Where names ignore case, the old name "exists": as the file itself.
+    #[test]
+    fn a_rename_that_changed_only_the_case_is_undone() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        let mut names = Vec::new();
+        for (old, new, dir) in [("foo", "Foo", false), ("sub", "SUB", true)] {
+            match dir {
+                true => fs::create_dir(at(old)).unwrap(),
+                false => fs::write(at(old), "1").unwrap(),
+            }
+            let to = crate::fs_ops::rename(&at(old), new).unwrap();
+            let mut marks = Marks::default();
+            marks.note(&to);
+            let (from, moved) = (at(old), old == "sub");
+            let mut u = UndoStack::default();
+            u.push(match moved {
+                true => UndoOp::Move {
+                    pairs: vec![(from, to)],
+                    removed_dirs: Vec::new(),
+                    marks,
+                },
+                false => UndoOp::Rename { from, to, marks },
+            });
+            u.undo().unwrap();
+            names.push(old.to_string());
+            let mut now: Vec<String> = fs::read_dir(t.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            now.sort();
+            assert_eq!(now, names);
+        }
+    }
+
+    /// The same without such a drive: the name that is there is asked about.
+    #[test]
+    fn a_name_in_the_way_may_be_the_file_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let (now, old) = (t.path().join("now"), t.path().join("old"));
+        fs::write(&now, "").unwrap();
+        fs::write(&old, "").unwrap();
+        let go = |answer: fn() -> Option<std::io::Result<()>>| {
+            let asked = std::cell::Cell::new(false);
+            let res = restore_with(&now, &old, &mut Vec::new(), &|a, b| {
+                assert_eq!((a, b), (now.as_path(), old.as_path()));
+                asked.set(true);
+                answer()
+            });
+            assert!(asked.get());
+            res.map_err(Restore::into_msg)
+        };
+        assert_eq!(go(|| Some(Ok(()))), Ok(()));
+        assert!(go(|| None).unwrap_err().contains("이미 존재"));
+        let no = go(|| Some(Err(std::io::Error::other("no"))));
+        assert!(no.unwrap_err().ends_with(": no"));
+        assert!(now.exists() && old.exists());
     }
 
     #[test]
@@ -1694,8 +1789,71 @@ mod tests {
         assert!(at("was/y").exists() && at("e/one").exists());
     }
 
+    /// What was made anew is known again by what it is now, wherever the newer
+    /// entries have brought it: a file put there later is another.
     #[test]
-    fn what_is_made_anew_is_not_known_any_more_nor_is_what_is_in_it() {
+    fn what_was_made_anew_is_known_again() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        fs::create_dir(at("was")).unwrap();
+        let mut u = UndoStack::default();
+        let mut go = |from: &str, to: &str| {
+            fs::rename(at(from), at(to)).unwrap();
+            let mut marks = Marks::default();
+            marks.note(&at(to));
+            u.push(UndoOp::Rename {
+                from: at(from),
+                to: at(to),
+                marks,
+            });
+        };
+        for f in ["was/a", "was/c"] {
+            fs::write(at(f), f).unwrap();
+        }
+        go("was/a", "was/b");
+        go("was/c", "was/d");
+        go("was", "now");
+        for f in ["now/b", "now/d"] {
+            replace(&at(f));
+        }
+        u.made_anew(&[at("now")]);
+        // the user's own, after it
+        fs::write(at("now/d"), "written later, by the user").unwrap();
+        fs::rename(at("now/b"), at("now/kept")).unwrap();
+        fs::write(at("now/b"), "the user's own").unwrap();
+        u.undo().unwrap();
+        u.undo().unwrap();
+        assert!(at("was/c").exists(), "edited in place");
+        assert!(u.undo().unwrap_err().ends_with(": b"));
+        assert!(!at("was/a").exists());
+    }
+
+    /// Its folder is made anew while the file is still in the trash.
+    #[test]
+    fn what_comes_back_later_is_known_again_too() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        fs::create_dir(at("d")).unwrap();
+        fs::write(at("d/b"), "the file").unwrap();
+        let mut marks = Marks::default();
+        marks.note(&at("d/b"));
+        let mut u = UndoStack::default();
+        u.push(UndoOp::Rename {
+            from: at("d/a"),
+            to: at("d/b"),
+            marks,
+        });
+        fs::rename(at("d/b"), at("trash")).unwrap();
+        u.made_anew(&[at("d")]);
+        fs::copy(at("trash"), at("d/b")).unwrap();
+        u.made_anew(&[at("d/b")]);
+        fs::rename(at("d/b"), at("d/kept")).unwrap();
+        fs::write(at("d/b"), "the user's own file").unwrap();
+        assert!(u.undo().unwrap_err().ends_with(": b"));
+    }
+
+    #[test]
+    fn what_is_made_anew_is_no_other_file_nor_is_what_is_in_it() {
         let t = tempfile::tempdir().unwrap();
         let at = |n: &str| t.path().join(n);
         fs::create_dir(at("k")).unwrap();
@@ -1731,25 +1889,34 @@ mod tests {
     #[test]
     fn a_move_undo_leaves_another_folder_alone() {
         let t = tempfile::tempdir().unwrap();
-        let (from, to) = (t.path().join("a"), t.path().join("b"));
-        fs::create_dir(&to).unwrap();
-        if fs::metadata(&to).unwrap().created().is_err() {
-            return; // a drive that cannot tell folders apart
+        // (a drive that keeps no time of creation cannot tell folders apart:
+        // a file in the place of the folder is another everywhere)
+        let tells = fs::metadata(t.path()).unwrap().created().is_ok();
+        for folder in [true, false] {
+            if folder && !tells {
+                continue;
+            }
+            let dir = t.path().join(folder.to_string());
+            let (from, to) = (dir.join("a"), dir.join("b"));
+            fs::create_dir_all(&to).unwrap();
+            let mut marks = Marks::default();
+            marks.note(&to);
+            fs::rename(&to, dir.join("kept")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            match folder {
+                true => fs::create_dir(&to).unwrap(),
+                false => fs::write(&to, "").unwrap(),
+            }
+            let done = UndoStack::apply(UndoOp::Move {
+                pairs: vec![(from.clone(), to.clone())],
+                // a source folder is not made again for nothing
+                removed_dirs: vec![dir.join("src")],
+                marks,
+            });
+            let said = done.message.unwrap_err();
+            assert!(said.contains("되돌릴 것이 없음"), "{said}");
+            assert!(to.exists() && !from.exists() && !dir.join("src").exists());
         }
-        let mut marks = Marks::default();
-        marks.note(&to);
-        fs::rename(&to, t.path().join("kept")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::create_dir(&to).unwrap();
-        let done = UndoStack::apply(UndoOp::Move {
-            pairs: vec![(from.clone(), to.clone())],
-            // a source folder is not made again for nothing
-            removed_dirs: vec![t.path().join("src")],
-            marks,
-        });
-        let said = done.message.unwrap_err();
-        assert!(said.contains("되돌릴 것이 없음"), "{said}");
-        assert!(to.exists() && !from.exists() && !t.path().join("src").exists());
     }
 
     #[test]

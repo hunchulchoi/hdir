@@ -52,15 +52,16 @@ impl Mark {
     }
 }
 
-/// What was moved or renamed, by its new path (see [`Mark`]).
+/// What was moved or renamed, by its new path (see [`Mark`]). `None`: it was
+/// not there when it was looked at again, and may be the next time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Marks(HashMap<PathBuf, Mark>);
+pub struct Marks(HashMap<PathBuf, Option<Mark>>);
 
 impl Marks {
     /// Look at what has just come to `path`. Blocking.
     pub fn note(&mut self, path: &Path) {
         if let Some(mark) = Mark::of(path) {
-            self.0.insert(path.to_path_buf(), mark);
+            self.0.insert(path.to_path_buf(), Some(mark));
         }
     }
 
@@ -69,10 +70,15 @@ impl Marks {
         self.0.remove(path);
     }
 
-    /// The same for all that was at one of `paths` or below it.
-    pub fn forget_under(&mut self, paths: &HashSet<PathBuf>) {
-        self.0
-            .retain(|p, _| !p.ancestors().any(|a| paths.contains(a)));
+    /// All that was at one of `paths` or below it is a new file since: know it
+    /// by what it is now, at `now(path)`. (Whose file that is cannot be told:
+    /// one replaced before is taken for hdir's, too.) Blocking.
+    pub fn look_again(&mut self, paths: &HashSet<PathBuf>, now: impl Fn(&Path) -> PathBuf) {
+        for (path, mark) in &mut self.0 {
+            if path.ancestors().any(|a| paths.contains(a)) {
+                *mark = Mark::of(&now(path));
+            }
+        }
     }
 
     pub fn extend(&mut self, more: Marks) {
@@ -81,7 +87,8 @@ impl Marks {
 
     /// Is another file at `path` now? Not when nothing is known. Blocking.
     pub fn other_at(&self, path: &Path) -> bool {
-        let known = self.0.get(path).zip(Mark::of(path));
+        let known = self.0.get(path).and_then(Option::as_ref);
+        let known = known.zip(Mark::of(path));
         known.is_some_and(|(then, now)| then.is_other(&now))
     }
 }

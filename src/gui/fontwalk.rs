@@ -15,11 +15,18 @@ pub const MAX_ENTRIES: usize = 5000;
 
 /// `roots` and their subfolders, root by root, the shallow ones first. A root
 /// that cannot be read is left out. Symlinked subfolders are not followed (no
-/// loops).
-pub fn font_folders(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> Vec<PathBuf> {
+/// loops). `capped` is told, once, each root that has more folders than
+/// `max_entries`.
+pub fn font_folders(
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_entries: usize,
+    capped: &mut dyn FnMut(&Path),
+) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in roots {
         let mut left = max_entries;
+        let mut cut = false;
         let mut queue = VecDeque::from([(root.clone(), 0)]);
         while let Some((dir, depth)) = queue.pop_front() {
             let Ok(listing) = std::fs::read_dir(&dir) else {
@@ -31,11 +38,18 @@ pub fn font_folders(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> 
                 let subfolders = listing
                     .flatten()
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
-                let subfolders = first_by(subfolders, left, |e| e.file_name());
+                // one more than fits tells whether any is left out
+                let mut subfolders =
+                    first_by(subfolders, left.saturating_add(1), |e| e.file_name());
+                cut |= subfolders.len() > left;
+                subfolders.truncate(left);
                 left -= subfolders.len();
                 queue.extend(subfolders.iter().map(|e| (e.path(), depth + 1)));
             }
             found.push(dir);
+        }
+        if cut {
+            capped(root);
         }
     }
     found
@@ -55,10 +69,17 @@ fn first_by<T, K: Ord>(
 
 /// The folders to choose from: Windows fonts sit in the roots themselves,
 /// elsewhere the subfolders count too.
-pub fn search_folders(os: Os, roots: &[PathBuf]) -> Vec<PathBuf> {
+/// `warn` is told of a root that was too large to search completely.
+pub fn search_folders(os: Os, roots: &[PathBuf], warn: &mut dyn FnMut(String)) -> Vec<PathBuf> {
     match os {
         Os::Windows => roots.to_vec(),
-        Os::Mac | Os::Linux => font_folders(roots, MAX_DEPTH, MAX_ENTRIES),
+        Os::Mac | Os::Linux => font_folders(roots, MAX_DEPTH, MAX_ENTRIES, &mut |root| {
+            let root = root.display();
+            warn(crate::tr!(
+                "{root}: 글꼴 폴더는 {MAX_ENTRIES}개까지만 찾습니다. 나머지는 건너뜁니다",
+                "{root}: only {MAX_ENTRIES} font folders are searched, the rest is skipped"
+            ));
+        }),
     }
 }
 
@@ -108,7 +129,7 @@ mod tests {
     }
 
     fn walk(root: &Path, depth: usize, entries: usize) -> Vec<PathBuf> {
-        font_folders(&[root.to_path_buf()], depth, entries)
+        font_folders(&[root.to_path_buf()], depth, entries, &mut |_| {})
     }
 
     #[test]
@@ -121,6 +142,7 @@ mod tests {
             &[tmp.path().join("missing"), root.clone()],
             MAX_DEPTH,
             MAX_ENTRIES,
+            &mut |_| {},
         );
         assert_eq!(dirs[0], root);
         let c = choose(&dirs, Os::Linux).unwrap();
@@ -130,12 +152,12 @@ mod tests {
         );
         assert_eq!(
             c.lazy,
-            Some(root.join("opentype/noto").join("NotoSansCJK-Regular.ttc"))
+            vec![root.join("opentype/noto").join("NotoSansCJK-Regular.ttc")]
         );
     }
 
     fn choose_in(root: &Path, os: Os) -> Option<FontChoice<PathBuf>> {
-        choose(&search_folders(os, &[root.to_path_buf()]), os)
+        choose(&search_folders(os, &[root.to_path_buf()], &mut |_| {}), os)
     }
 
     /// Every file found counts as a good font.
@@ -170,7 +192,7 @@ mod tests {
         let c = choose_in(tmp.path(), Os::Linux).unwrap();
         assert_eq!(
             c.lazy,
-            Some(tmp.path().join("noto").join("NotoSansCJKkr-Regular.otf"))
+            vec![tmp.path().join("noto").join("NotoSansCJKkr-Regular.otf")]
         );
     }
 
@@ -229,10 +251,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         fake(tmp.path(), "sub/D2Coding.ttf");
         let roots = vec![tmp.path().to_path_buf(), tmp.path().join("missing")];
-        assert_eq!(search_folders(Os::Windows, &roots), roots);
+        assert_eq!(search_folders(Os::Windows, &roots, &mut |_| {}), roots);
         for os in [Os::Mac, Os::Linux] {
             assert_eq!(
-                search_folders(os, &roots),
+                search_folders(os, &roots, &mut |_| {}),
                 vec![tmp.path().to_path_buf(), tmp.path().join("sub")]
             );
         }
@@ -263,7 +285,47 @@ mod tests {
         assert_eq!(walk(tmp.path(), 4, 0).len(), 1);
         // the limit is per root: a full one does not starve the next
         let roots = [tmp.path().to_path_buf(), tmp.path().join("d00")];
-        assert_eq!(font_folders(&roots, 4, 3).len(), 5);
+        assert_eq!(font_folders(&roots, 4, 3, &mut |_| {}).len(), 5);
+    }
+
+    #[test]
+    fn a_root_that_hits_the_folder_limit_is_named_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let full = tmp.path().join("가득 'full'");
+        let exact = tmp.path().join("exact");
+        // two folders of the full root are past the limit
+        for i in 0..5 {
+            fake(&full, &format!("d{i}/sub/x.ttf"));
+        }
+        for i in 0..3 {
+            fake(&exact, &format!("d{i}/x.ttf"));
+        }
+        let mut capped = Vec::new();
+        font_folders(&[full.clone(), exact], 4, 3, &mut |r| {
+            capped.push(r.to_path_buf())
+        });
+        assert_eq!(capped, vec![full]);
+    }
+
+    #[test]
+    fn the_search_says_which_root_was_cut_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_ENTRIES {
+            fs::create_dir(tmp.path().join(format!("d{i:04}"))).unwrap();
+        }
+        let roots = [tmp.path().to_path_buf()];
+        let mut notes = Vec::new();
+        search_folders(Os::Linux, &roots, &mut |n| notes.push(n));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(&tmp.path().display().to_string()),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("5000"), "{notes:?}");
+        // Windows is not walked
+        notes.clear();
+        search_folders(Os::Windows, &roots, &mut |n| notes.push(n));
+        assert!(notes.is_empty());
     }
 
     #[cfg(unix)]
