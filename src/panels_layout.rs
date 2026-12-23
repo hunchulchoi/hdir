@@ -76,6 +76,22 @@ pub enum Place {
     Hidden,
 }
 
+/// What decides one panel or two, besides the width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    /// `[ui] single_panel_width`; 0: no switch by width.
+    pub threshold: u16,
+    pub user: Override,
+}
+
+impl Rule {
+    /// Two panels at every width.
+    pub const TWO: Rule = Rule {
+        threshold: 0,
+        user: Override::Auto,
+    };
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Input {
     /// The whole terminal's width: what the thresholds are about.

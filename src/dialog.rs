@@ -763,6 +763,31 @@ fn danger_plan(
 
 /// Whether a red two-button question can be shown whole enough to be
 /// answered in `area` (see [`danger_plan`]); other dialogs always can.
+/// Whether every row of a choice with cut lines is on a screen of `area`:
+/// a text the user is asked to approve must not lose any of it.
+pub fn shows_whole(dialog: &Dialog, area: Rect) -> bool {
+    let Dialog::Choice {
+        message,
+        options,
+        selected,
+        cut,
+        ..
+    } = dialog
+    else {
+        return true;
+    };
+    let theme = theme::builtin("mdir").expect("mdir is built in");
+    let colors = Colors::from_theme(&theme);
+    let (box_w, _) = plain_plan(dialog, area, Style::default(), &colors);
+    let inner_w = (box_w as usize).saturating_sub(4);
+    let text: usize = fit_message(message, cut, inner_w)
+        .iter()
+        .map(Vec::len)
+        .sum();
+    let buttons = buttons_lines(options, *selected, Style::default(), inner_w, &colors).len();
+    text + buttons <= (area.height as usize).saturating_sub(2)
+}
+
 pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
     match dialog {
         Dialog::Choice {
@@ -829,10 +854,17 @@ fn plain_plan(
             value,
             cursor,
             ..
-        } => vec![
-            Line::styled(prompt.clone(), base),
-            input_line(value, *cursor, inner_w, base),
-        ],
+        } => {
+            // a long prompt wraps: it names where the thing goes. On a low
+            // screen its end stays, and the input line with it
+            let mut text = wrap_line(prompt, inner_w);
+            let room = (area.height as usize).saturating_sub(3).max(1);
+            text.drain(..text.len().saturating_sub(room));
+            text.into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain([input_line(value, *cursor, inner_w, base)])
+                .collect()
+        }
         Dialog::Confirm { message, wrap, .. } => {
             let mut text: Vec<String> = if *wrap {
                 message.iter().flat_map(|m| wrap_line(m, inner_w)).collect()

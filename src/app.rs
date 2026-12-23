@@ -28,6 +28,7 @@ use crate::launcher::{self, SharedLauncher};
 use crate::loader::Loader;
 use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
+use crate::panels_layout::{Rule, is_single};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
 use crate::docker_view::DockerPane;
@@ -238,6 +239,12 @@ enum ChecksumResult {
 /// What a currently open dialog will do once answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
+    /// An alias that uses the panel not on screen: the expanded command line,
+    /// run exactly as shown.
+    RunAlias {
+        cmd: String,
+        at: PanelsAt,
+    },
     /// A message to read; Enter or Esc closes it.
     Notice,
     /// The cleanup view: these go to the trash, each checked again first.
@@ -1927,6 +1934,8 @@ pub struct App {
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
+    /// One panel or two, as the menu last said; this run only.
+    panel_count: crate::panels_layout::Override,
     /// The info column toggle of this run (`ThirdColumn`): `None` follows
     /// `[ui] third_column`.
     third_override: Option<bool>,
@@ -2518,6 +2527,7 @@ impl App {
                 Some(crate::fetcher::Fetcher::new(crate::gitstat::provider()))
             },
             quick_view: false,
+            panel_count: Default::default(),
             third_override: None,
             term_width: 80,
             term_height: 24,
@@ -3349,8 +3359,15 @@ impl App {
         changed = true;
         self.clear_wait_note();
         if left_ok && right_ok {
+            let both = self
+                .one_panel()
+                .then(|| pair_text(&choice.left, &choice.right));
             self.go_local_dir(0, choice.left);
             self.go_local_dir(1, choice.right);
+            // one of them changed out of sight
+            if let Some(both) = both {
+                self.status = Some(both);
+            }
         } else {
             let bad: Vec<String> = [(left_ok, &choice.left), (right_ok, &choice.right)]
                 .iter()
@@ -7996,6 +8013,8 @@ impl App {
         }
         self.cmd_history.push(cmd);
         self.status = None;
+        let hidden = crate::aliases::split_call(cmd, &self.aliases)
+            .is_some_and(|(e, _)| crate::aliases::names_other_panel(&e.cmd));
         // an alias is expanded once (its first word); the history keeps what
         // was typed, and the cd / ssh / shell handling below sees the result
         let expanded =
@@ -8007,6 +8026,40 @@ impl App {
                 }
             };
         let cmd = expanded.as_deref().unwrap_or(cmd);
+        // what it acts on is out of sight: show the command before it runs
+        if hidden && self.one_panel() {
+            self.ask_alias(cmd);
+        } else {
+            self.run_expanded(cmd);
+        }
+    }
+
+    /// The question before an alias runs on the panel that is not shown.
+    fn ask_alias(&mut self, cmd: &str) {
+        let head = crate::i18n::t("실행할 명령:", "Command to run:");
+        let options = [
+            crate::i18n::t("실행", "Run"),
+            crate::i18n::t("취소", "Cancel"),
+        ];
+        let dialog = Dialog::choice(
+            crate::i18n::t("별칭 실행", "Run alias"),
+            vec![head.to_string(), crate::search_view::clean(cmd)],
+            options.map(String::from).to_vec(),
+        )
+        // (the first line is cut, the command wraps: all of it shows)
+        .cut_lines(vec![0]);
+        let at = self.panels_at();
+        self.dialog = Some((
+            dialog,
+            PendingAction::RunAlias {
+                cmd: cmd.to_string(),
+                at,
+            },
+        ));
+    }
+
+    /// Run a command line whose alias, if it was one, is already expanded.
+    fn run_expanded(&mut self, cmd: &str) {
         if let Some(lc) = cmdline::parse_location_cmd(cmd) {
             match lc {
                 LocationCmd::Local => self.switch_local(self.active),
@@ -8893,8 +8946,8 @@ impl App {
                 self.status = None;
                 self.cmdline = Some(CmdLine::default());
             }
-            Action::ConnectLeft => self.open_location_menu(0),
-            Action::ConnectRight => self.open_location_menu(1),
+            Action::ConnectLeft => self.connect_side(0),
+            Action::ConnectRight => self.connect_side(1),
             Action::Locations => self.open_location_menu(self.active),
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),
@@ -8924,6 +8977,7 @@ impl App {
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
             Action::ThirdColumn => self.toggle_third_column(),
+            Action::PanelCount => self.toggle_panel_count(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),
@@ -9161,6 +9215,32 @@ impl App {
     #[cfg(test)]
     fn preview_cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.preview.cancel)
+    }
+
+    /// Only the active panel is on screen (narrow window, or the menu).
+    fn one_panel(&self) -> bool {
+        is_single(
+            self.term_width,
+            self.settings.ui.single_panel_width,
+            self.panel_count,
+        )
+    }
+
+    /// No room for a pane beside the panel: it takes the whole screen.
+    fn no_side(&self) -> bool {
+        self.one_panel() || self.term_width < ui::QUICK_VIEW_MIN_WIDTH
+    }
+
+    /// `\ v p`: the other number of panels than is on screen.
+    fn toggle_panel_count(&mut self) {
+        self.panel_count = self
+            .panel_count
+            .toggled(self.term_width, self.settings.ui.single_panel_width);
+        self.status = Some(if self.one_panel() {
+            crate::i18n::t("패널 한 개", "One panel").into()
+        } else {
+            crate::i18n::t("패널 두 개", "Two panels").into()
+        });
     }
 
     /// Quick View is on and the window is wide enough to show it.
@@ -10226,9 +10306,16 @@ impl App {
             "Comparing file checksums… (Esc to cancel)",
         );
         let what = format!("{left_name} ↔ {right_name}");
+        // one of the two is out of sight: the names first, they must show
+        let status = if self.one_panel() {
+            let short = |name: &str| crate::dialog::middle(name, 22);
+            format!("{} ↔ {} · {status}", short(&left_name), short(&right_name))
+        } else {
+            status.to_string()
+        };
         let left = Self::checksum_source(left_name, &left_path);
         let right = Self::checksum_source(right_name, &right_path);
-        self.spawn_checksum(status.into(), what, move |cancel| {
+        self.spawn_checksum(status, what, move |cancel| {
             use crate::checksum::Side;
             let result = crate::checksum::compare_files(&left_path, &right_path, cancel, |_, _| {});
             let result = result.map_err(|failed| {
@@ -10939,9 +11026,9 @@ impl App {
     /// (then the panels show while the command line or the quick filter,
     /// which have the keys, are open).
     fn follow_full(&self) -> bool {
-        self.follow.as_ref().is_some_and(|f| {
-            f.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
-        })
+        self.follow
+            .as_ref()
+            .is_some_and(|f| f.full || (self.no_side() && !self.follow_makes_way()))
     }
 
     /// A narrow window shows the panels, not the pane, while an input line
@@ -11064,9 +11151,9 @@ impl App {
 
     /// Full screen: asked for, or the window is too narrow for two halves.
     fn du_full(&self) -> bool {
-        self.du.as_ref().is_some_and(|d| {
-            d.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
-        })
+        self.du
+            .as_ref()
+            .is_some_and(|d| d.full || (self.no_side() && !self.follow_makes_way()))
     }
 
     /// The pane has the keys: full screen, or the focus is on it.
@@ -14787,6 +14874,14 @@ impl App {
     // ---- trash view ----
 
     /// Make panel `i` (0 left, 1 right) the active one, as Tab would.
+    /// The location menu of a side; one that is not on screen comes first.
+    fn connect_side(&mut self, i: usize) {
+        if self.one_panel() {
+            self.focus_panel(i);
+        }
+        self.open_location_menu(i);
+    }
+
     fn focus_panel(&mut self, i: usize) {
         if self.active != i {
             self.invalidate_probe();
@@ -14857,6 +14952,7 @@ impl App {
         match action {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
             Action::SwitchPanel => self.active = 1 - self.active,
+            Action::PanelCount => self.toggle_panel_count(),
             Action::FocusLeft => self.focus_panel(0),
             Action::FocusRight => self.focus_panel(1),
             Action::Quit | Action::QuitNoCd => {
@@ -15459,8 +15555,13 @@ impl App {
         let seen = ratatui::layout::Rect::new(0, 0, self.term_width, self.term_height);
         let red_yes =
             result == DialogResult::Chosen(0) && matches!(dlg, Dialog::Choice { danger: true, .. });
+        // nor is a command of which only a part shows
+        let cut_command = result == DialogResult::Chosen(0)
+            && matches!(act, PendingAction::RunAlias { .. })
+            && !dialog::shows_whole(dlg, seen);
         if (red_yes || (is_update && result == DialogResult::Confirmed))
             && !dialog::can_answer_in(dlg, seen)
+            || cut_command
         {
             result = DialogResult::Pending;
             self.status = Some(crate::tr!(
@@ -15490,6 +15591,14 @@ impl App {
             self.esc_guard = Some((self.mono)() + self.ask_guard);
         }
         match (action, result) {
+            (PendingAction::RunAlias { cmd, at }, DialogResult::Chosen(0)) => {
+                if at == self.panels_at() {
+                    self.run_expanded(&cmd);
+                } else {
+                    self.status = Some(panels_changed_msg().into());
+                }
+            }
+            (PendingAction::RunAlias { .. }, _) => {}
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
             | (PendingAction::NewFile { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))
@@ -16182,6 +16291,10 @@ impl App {
             mode: self.mode,
             preview: preview_view,
             quick,
+            rule: Rule {
+                threshold: self.settings.ui.single_panel_width,
+                user: self.panel_count,
+            },
             trash: [self.trash_views[0].as_ref(), self.trash_views[1].as_ref()],
             theme: &themes[self.active],
             panel_themes: [&themes[0], &themes[1]],
@@ -16215,10 +16328,9 @@ impl App {
         let feed = self.search_feed_keys();
         let leader_key = self.leader_hint_key(Context::Search);
         let follow_full = self.follow_full();
-        let follow_rect = (self.follow.is_some()
-            && !follow_full
-            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
-        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+        let follow_rect =
+            (self.follow.is_some() && !follow_full && !(self.no_side() && self.follow_makes_way()))
+                .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
         let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into());
@@ -16228,10 +16340,9 @@ impl App {
             _ => follow_hint,
         };
         let du_full = self.du_full();
-        let du_rect = (self.du.is_some()
-            && !du_full
-            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
-        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+        let du_rect =
+            (self.du.is_some() && !du_full && !(self.no_side() && self.follow_makes_way()))
+                .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         let du_width = du_rect.unwrap_or(frame.area()).width.saturating_sub(3);
         let du_hint = du_view::hint(&self.settings.keymap, du_width.into());
         let du_hint = match (&notice, du_full) {
@@ -16241,7 +16352,7 @@ impl App {
         let monitor_full = self.monitor_full();
         let monitor_rect = (self.monitor.is_some()
             && !monitor_full
-            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
+            && !(self.no_side() && self.follow_makes_way()))
         .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         let monitor_width = monitor_rect.unwrap_or(frame.area()).width.saturating_sub(3);
         let monitor_tab = self
@@ -22082,7 +22193,9 @@ mod tests {
             cursor_to(&mut app, "f.txt");
             toggle(&mut app);
             let rows = draw_text(&mut app, 50, 20);
-            assert_eq!(rows.matches("bdir").count(), 2, "both lists: {rows}");
+            // the quick view has no room under 60; under 80 one panel shows
+            // (HDIR-323)
+            assert_eq!(rows.matches("bdir").count(), 1, "the list: {rows}");
             for _ in 0..5 {
                 app.tick();
                 std::thread::sleep(Duration::from_millis(3));
@@ -37335,18 +37448,19 @@ mod tests {
                     " Parent │ 00-00-00 │ Wed │ 00:00pm │                           │F0=Help│F00=Quit",
                 ]
                 .join("\n"));
+            // under 80 columns: the active panel alone, numbered (HDIR-323)
             assert_eq!(
                 stable_text(&mut app, 40, 12),
                 [
                     "0Re…│0Vi…│0Ed…│0Co…│0Mo…│0Mk…│0Del│0Menu",
-                    " Path /w             Path /w",
+                    " 0/0 Path /w",
                     "────────────────────────────────────────",
-                    "..        [ UpDir ]▲..        [ UpDir ]▲",
-                    "adir     [ SubDir ] adir     [ SubDir ]",
-                    "f.txt            0B f.txt            0B",
-                    "g.txt            0B g.txt            0B",
+                    "..            [ UpDir ]                ▲",
+                    "adir         [ SubDir ]",
+                    "f        txt         0B",
+                    "g        txt         0B",
                     "",
-                    "                   ▼                   ▼",
+                    "                                       ▼",
                     "────────────────────────────────────────",
                     " Nothing to undo",
                     " Parent │ 00-00-00 │   │F0=Help│F00=Quit",
@@ -37389,14 +37503,14 @@ mod tests {
                 stable_text(&mut app, 40, 12),
                 [
                     "0   │0   │0   │0Re…│0   │0Em…│0Pu…│EscB…",
-                    " Path Trash          Path /w",
+                    " 0/0 Path Trash · newest first · Esc ← w",
                     "────────────────────────────────────────",
-                    " f.txt             ▲..        [ UpDir ]▲",
-                    "                    adir     [ SubDir ]",
-                    "                    f.txt            0B",
-                    "                    g.txt            0B",
+                    " f.txt         0000-00-00 00:00      0B▲",
                     "",
-                    "                   ▼                   ▼",
+                    "",
+                    "",
+                    "",
+                    "                                       ▼",
                     "────────────────────────────────────────",
                     " Original: <path>",
                     " 00-00-00 │ Wed │ 00:00pm │    │F00=Quit",
@@ -49873,6 +49987,8 @@ mod tests {
     mod location_list;
     #[path = "server_tests.rs"]
     mod server_list;
+    #[path = "single_panel_tests.rs"]
+    mod single_panel;
     #[path = "third_tests.rs"]
     mod third_column;
     #[path = "trash_select_tests.rs"]

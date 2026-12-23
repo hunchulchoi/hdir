@@ -736,3 +736,12 @@ fn a_failed_docker_action_opens_the_box() {
     let b = app.fail_box.waiting().next().unwrap();
     assert!(b.details[0].contains("no such container"), "{b:?}");
 }
+
+#[test]
+fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
+    let (_fake, _t, mut app) = env();
+    screen(&mut app, 79, 20);
+    assert!(app.docker_full());
+    screen(&mut app, 80, 20);
+    assert!(!app.docker_full());
+}
