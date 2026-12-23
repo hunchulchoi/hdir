@@ -3,6 +3,7 @@
 //! space are read again on workers.
 
 use std::collections::HashMap;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -11,12 +12,15 @@ use crate::drives::{Drive, Info};
 use crate::locations::{self, Row};
 use crate::start_files::Part;
 
-/// Reads of the mount list, and of the ssh config, alive at once, those given
-/// up that still hang included. Past that none is started, and what was read
+/// Reads of the mount list, and as many of the ssh config, alive at once,
+/// those given up that still hang included. Past that none is started, and what was read
 /// last is shown.
 const MAX_READS: usize = 2;
-/// Threads asking drives at once: hung drives never pile up more than this.
+/// Questions to drives that may be young (under `drive_slow_after`) at once.
 const MAX_DRIVE_WORKERS: usize = 6;
+/// Threads asking drives alive at once, the old ones that still hang
+/// included: hung drives never pile up more than this.
+const MAX_DRIVE_THREADS: usize = 12;
 
 /// A thread counted while it lives.
 pub(super) struct Worker(Arc<AtomicUsize>);
@@ -41,24 +45,32 @@ impl Drop for Worker {
 /// What is being read for the list, and what has come.
 pub(super) struct Places {
     /// The one read of the mount table under way.
-    list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
+    pub(super) list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
-    hosts: Option<(Receiver<Part>, Instant)>,
-    /// The threads alive: reading the mount list, the ssh config, a drive.
+    pub(super) hosts: Option<(Receiver<Part>, Instant)>,
+    /// The threads alive: reading the mount list, the ssh config.
     list_reads: Arc<AtomicUsize>,
     host_reads: Arc<AtomicUsize>,
-    drive_asks: Arc<AtomicUsize>,
+    /// The thread asking each drive, one at most, and since when. It stays
+    /// here while it lives, whether or not the drive is still mounted.
+    threads: HashMap<PathBuf, (Weak<()>, Instant)>,
     /// The number of the latest question to a drive.
     asked: u64,
     info_tx: Sender<(PathBuf, u64, Info)>,
     info_rx: Receiver<(PathBuf, u64, Info)>,
     /// Drives asked that have not answered: the question's number and since
-    /// when. A drive is not asked again while it stays in the mount list.
-    asking: HashMap<PathBuf, (u64, Instant)>,
+    /// when.
+    pub(super) asking: HashMap<PathBuf, (u64, Instant)>,
     /// The answers of this opening of the list.
     info: HashMap<PathBuf, Info>,
     /// Volume names asked for (Windows): kept, a volume keeps its name.
     names: HashMap<PathBuf, String>,
+    /// How often the rows of the list were built.
+    #[cfg(test)]
+    pub(super) builds: std::cell::Cell<usize>,
+    /// Answers of drives taken from the channel, stale ones too.
+    #[cfg(test)]
+    pub(super) received: usize,
 }
 
 impl Default for Places {
@@ -69,13 +81,17 @@ impl Default for Places {
             hosts: None,
             list_reads: Default::default(),
             host_reads: Default::default(),
-            drive_asks: Default::default(),
+            threads: HashMap::new(),
             asked: 0,
             info_tx,
             info_rx,
             asking: HashMap::new(),
             info: HashMap::new(),
             names: HashMap::new(),
+            #[cfg(test)]
+            builds: Default::default(),
+            #[cfg(test)]
+            received: 0,
         }
     }
 }
@@ -99,6 +115,15 @@ impl Places {
     pub(super) fn live_reads(&self) -> (usize, usize) {
         let count = |c: &Arc<AtomicUsize>| c.load(Ordering::SeqCst);
         (count(&self.list_reads), count(&self.host_reads))
+    }
+
+    /// The drives whose thread has not ended.
+    #[cfg(test)]
+    pub(super) fn live_drive_threads(&self) -> usize {
+        let threads = self.threads.values();
+        threads
+            .filter(|(alive, _)| alive.strong_count() > 0)
+            .count()
     }
 
     /// A drive that left the mount list is another one when it comes back:
@@ -142,6 +167,8 @@ impl App {
     }
 
     pub(super) fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
+        #[cfg(test)]
+        self.places.builds.set(self.places.builds.get() + 1);
         let mut drives = self.drives.clone();
         for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
             if let Some(name) = self.places.names.get(&d.root) {
@@ -156,23 +183,7 @@ impl App {
             config_file.as_deref(),
             &query,
         );
-        let notes = rows
-            .iter()
-            .map(|r| match r {
-                Row::Drive(d) => {
-                    let slow = self.drive_slow_after;
-                    let asked = self.places.asking.get(&d.root).map(|(_, at)| at);
-                    // (one not asked yet is, once the mounts are read: that
-                    // too can be slow. One over the cap shows nothing)
-                    let list = self.places.list.as_ref().map(|(_, since)| since);
-                    let since = asked.or(list);
-                    let pending = since.is_some_and(|at| at.elapsed() < slow)
-                        && !self.places.info.contains_key(&d.root);
-                    locations::space_text(self.places.info.get(&d.root), pending)
-                }
-                _ => String::new(),
-            })
-            .collect();
+        let notes = self.drive_notes(&rows);
         let side = if panel == 0 {
             crate::i18n::t("왼쪽 패널", "Left panel")
         } else {
@@ -199,6 +210,33 @@ impl App {
                 .with_hint(Some(hint.to_string())),
             kind: MenuKind::Location { panel, query, rows },
         }
+    }
+
+    /// The space column of `rows` as things are now.
+    fn drive_notes(&self, rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Drive(d) => {
+                    let slow = self.drive_slow_after;
+                    let young = |at: Instant| at.elapsed() < slow;
+                    let asked = self.places.asking.get(&d.root).map(|(_, at)| *at);
+                    // (also a question from before the drive was replugged)
+                    let held = || {
+                        let thread = self.places.threads.get(&d.root);
+                        thread.filter(|t| t.0.strong_count() > 0).map(|t| t.1)
+                    };
+                    let waits = match asked.or_else(held) {
+                        Some(at) => young(at),
+                        // not asked yet: once the mounts are read (that too
+                        // can be slow), or once it is its turn
+                        None => (self.places.list.as_ref()).is_none_or(|l| young(l.1)),
+                    };
+                    let pending = waits && !self.places.info.contains_key(&d.root);
+                    locations::space_text(self.places.info.get(&d.root), pending)
+                }
+                _ => String::new(),
+            })
+            .collect()
     }
 
     /// Show the open list as things are now, narrowed by `query` (`None`: as
@@ -311,30 +349,45 @@ impl App {
     }
 
     /// Ask every drive shown for its space, each on a thread of its own: one
-    /// that hangs holds up no other. Those over the cap are asked as others
-    /// answer.
+    /// that hangs holds up no other. Those over a cap are asked as others
+    /// answer or grow old.
     fn ask_drives(&mut self) {
+        let threads = &mut self.places.threads;
+        threads.retain(|_, (alive, _)| alive.strong_count() > 0);
         for drive in &self.drives {
             let root = &drive.root;
-            if self.places.asking.contains_key(root) || self.places.info.contains_key(root) {
+            if self.places.asking.contains_key(root)
+                || self.places.info.contains_key(root)
+                || self.places.threads.contains_key(root)
+            {
                 continue;
             }
-            let Some(done) = Worker::start(&self.places.drive_asks, MAX_DRIVE_WORKERS) else {
+            let slow = self.drive_slow_after;
+            let threads = self.places.threads.values();
+            if threads.filter(|(_, at)| at.elapsed() < slow).count() >= MAX_DRIVE_WORKERS
+                || self.places.threads.len() >= MAX_DRIVE_THREADS
+            {
                 return;
-            };
+            }
+            let done = Arc::new(());
+            let alive = Arc::downgrade(&done);
             self.places.asked += 1;
             let number = self.places.asked;
             let (tx, root) = (self.places.info_tx.clone(), root.clone());
             let ask = Arc::clone(&self.drive_source.info);
             let worker = std::thread::Builder::new().name("hdir-drive".into());
             let started = worker.spawn(move || {
-                let info = ask(&root);
+                // a drive that panics still answers (with nothing)
+                let info = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(&root)))
+                    .unwrap_or_default();
                 drop(done);
                 let _ = tx.send((root, number, info));
             });
             if started.is_ok() {
-                let asked = (number, Instant::now());
-                self.places.asking.insert(drive.root.clone(), asked);
+                let now = Instant::now();
+                let root = drive.root.clone();
+                self.places.threads.insert(root.clone(), (alive, now));
+                self.places.asking.insert(root, (number, now));
             }
         }
     }
@@ -374,9 +427,11 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let mut freed = false;
         while let Ok((root, number, info)) = self.places.info_rx.try_recv() {
-            freed = true;
+            #[cfg(test)]
+            {
+                self.places.received += 1;
+            }
             // (an answer about a drive that was gone since is not taken)
             if self.places.asking.get(&root).is_none_or(|a| a.0 != number) {
                 continue;
@@ -390,12 +445,15 @@ impl App {
             };
             self.places.info.insert(root, info);
         }
-        // a thread is free for a drive that was over the cap
-        if freed && open && self.places.list.is_none() {
+        // a drive over a cap: a thread is free, or those asked grew old
+        if open && self.places.list.is_none() {
             self.ask_drives();
         }
-        // (what is still waited for turns from pending to slow by the clock)
-        let waiting = !self.places.asking.is_empty() || self.places.list.is_some();
-        (came || waiting) && self.refresh_location_menu(None)
+        // a row also changes with no answer: by the clock, or when asked
+        let stale = |m: &OpenMenu| match &m.kind {
+            MenuKind::Location { rows, .. } => m.menu.notes != self.drive_notes(rows),
+            _ => false,
+        };
+        (came || self.menu.as_ref().is_some_and(stale)) && self.refresh_location_menu(None)
     }
 }

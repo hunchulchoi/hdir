@@ -125,6 +125,8 @@ pub enum Why {
     OtherDevice,
     /// It is hidden and hidden entries are off.
     Hidden,
+    /// A file whose bytes are only in the cloud: not compared by content.
+    NotDownloaded,
 }
 
 /// A folder the walk left unlooked, below its root.

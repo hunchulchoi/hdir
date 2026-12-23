@@ -666,6 +666,7 @@ pub(crate) fn run(
         capped,
         // an error line is a path that could not be read
         skipped: err_lines.len(),
+        not_downloaded: 0,
         cancelled: false,
         trimmed: builder.trimmed,
     }));

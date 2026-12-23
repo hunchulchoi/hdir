@@ -45,6 +45,8 @@ pub struct Sum {
 pub enum State {
     /// Earlier counts hold the workers.
     Waiting,
+    /// As many counts as may run are running.
+    Full,
     #[default]
     Counting,
     Done,
@@ -124,6 +126,7 @@ fn notes(c: &Shown) -> Vec<String> {
     match &c.state {
         State::Counting => return notes,
         State::Waiting => notes.push(crate::du_view::stuck_text()),
+        State::Full => notes.push(crate::du_view::full_text()),
         State::Failed(why) => {
             notes.push(crate::tr!("(읽지 못함: {why})", "(Could not read: {why})"));
         }
@@ -148,7 +151,7 @@ fn notes(c: &Shown) -> Vec<String> {
 pub fn rows(c: &Shown) -> Vec<CountRow> {
     let counting = c.state == State::Counting;
     // nothing was counted: no number to show
-    let none = matches!(c.state, State::Waiting | State::Failed(_));
+    let none = matches!(c.state, State::Waiting | State::Full | State::Failed(_));
     // (label, value, widest)
     let mut numbers = Vec::new();
     if let Some(n) = c.sum.bytes {
@@ -235,6 +238,7 @@ impl Running {
     /// Count `path` on a new thread, which holds `slot` while it lives.
     pub(crate) fn local(
         path: PathBuf,
+        prepare: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
         counter: Counter,
         slot: impl Send + 'static,
     ) -> Result<Running, String> {
@@ -248,7 +252,8 @@ impl Running {
             .name("hdir-props-count".into())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    counter(&path, &flag, &tot)
+                    // may look at the disk: a dead drive holds this thread
+                    counter(&prepare(&path), &flag, &tot)
                 }))
                 .unwrap_or_else(|_| Err(unexpected()));
                 // free before the answer: who sees it may start the next one
@@ -384,6 +389,7 @@ pub fn grouped(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::du_view::{DuPane, MAX_LIVE, MAX_STUCK};
     use crate::i18n::{Lang, with_lang};
     use crate::props::{Facts, Job, Kind, Props};
     use ratatui::Terminal;
@@ -832,6 +838,140 @@ mod tests {
     }
 
     #[test]
+    fn a_box_opened_again_and_again_starts_no_more_counts_than_the_cap() {
+        for (lang, want) in [
+            (
+                Lang::Ko,
+                "끝나지 않은 계산이 너무 많음 (응답 없는 드라이브일 수 있음)",
+            ),
+            (
+                Lang::En,
+                "too many counts are still running (a drive may not be answering)",
+            ),
+        ] {
+            with_lang(lang, || {
+                let (release, held) = mpsc::channel::<()>();
+                let held = Mutex::new(held);
+                let mut p = props();
+                // only just cancelled: not stuck yet
+                p.stuck_after = Duration::from_secs(3600);
+                p.counter = Arc::new(move |path, _, _| {
+                    if path.starts_with("/dead") {
+                        let _ = held.lock().unwrap().recv();
+                    }
+                    Ok(())
+                });
+                for i in 0..10 {
+                    open(&mut p, Path::new(&format!("/dead/{i}")), Kind::Dir);
+                    p.close();
+                }
+                open(&mut p, Path::new("/fine"), Kind::Dir);
+                assert_eq!(p.counting_workers(), MAX_LIVE, "no more threads");
+                assert_eq!(state(&p), Some(State::Full));
+                assert_eq!(notes(&p), [want]);
+                // the disk usage pane shares the cap
+                assert!(p.count_threads.full());
+                drop(release);
+                wait(&mut p, "the waiting count runs", |p| {
+                    state(p) == Some(State::Done)
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_waiting_box_says_what_it_waits_for_now() {
+        with_lang(Lang::En, || {
+            let (ends, held): (Vec<_>, Vec<_>) =
+                (0..MAX_STUCK).map(|_| mpsc::channel::<()>()).unzip();
+            let held: Vec<_> = held.into_iter().map(Mutex::new).collect();
+            let mut p = props();
+            p.stuck_after = Duration::ZERO;
+            p.counter = Arc::new(move |path, _, _| {
+                if let Some(i) = (0..MAX_STUCK).find(|i| path.ends_with(format!("{i}"))) {
+                    let _ = held[i].lock().unwrap().recv();
+                }
+                Ok(())
+            });
+            for i in 0..MAX_STUCK {
+                open(&mut p, Path::new(&format!("/dead/{i}")), Kind::Dir);
+            }
+            open(&mut p, Path::new("/fine"), Kind::Dir);
+            // the box's own reads are over: what changes next is the count
+            wait(&mut p, "facts", |p| {
+                let open = p.open.as_ref().unwrap();
+                !open.loading && open.pending.is_none() && p.live_workers() == 0
+            });
+            assert_eq!(state(&p), Some(State::Waiting));
+            // others take the room, then one stuck count ends
+            let others: Vec<_> = (0..MAX_LIVE).map(|_| Arc::new(())).collect();
+            for token in &others {
+                p.count_threads.add(Arc::downgrade(token));
+            }
+            let mut ends = ends.into_iter();
+            drop(ends.next());
+            let t = Instant::now();
+            while !p.tick() {
+                assert!(t.elapsed() < Duration::from_secs(30), "no change");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(state(&p), Some(State::Full));
+            assert_eq!(
+                notes(&p),
+                ["too many counts are still running (a drive may not be answering)"]
+            );
+            assert!(!p.tick(), "nothing new to draw");
+        });
+    }
+
+    #[test]
+    fn disk_usage_scans_make_the_box_wait() {
+        let mut p = props();
+        p.counter = Arc::new(|_, _, _| Ok(()));
+        let held = Mutex::new(Vec::new());
+        let panes: Vec<_> = (0..MAX_LIVE)
+            .map(|_| {
+                DuPane::open_with("/dead".into(), p.count_threads.clone(), |_| {
+                    let token = Arc::new(());
+                    let (_tx, rx) = mpsc::channel();
+                    let scan = crate::du::Scan::detached(rx).held_by(&token);
+                    held.lock().unwrap().push(token);
+                    scan
+                })
+            })
+            .collect();
+        open(&mut p, Path::new("/fine"), Kind::Dir);
+        assert_eq!(state(&p), Some(State::Full));
+        assert_eq!(p.counting_workers(), 0);
+        held.lock().unwrap().clear();
+        wait(&mut p, "counted", |p| state(p) == Some(State::Done));
+        drop(panes);
+    }
+
+    #[test]
+    fn the_path_of_a_count_is_made_on_the_counting_thread() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut p = props();
+        let log = Arc::clone(&asked);
+        p.count_path = Arc::new(move |path| {
+            log.lock().unwrap().push(std::thread::current().id());
+            path.join("made")
+        });
+        let log = Arc::clone(&got);
+        p.counter = Arc::new(move |path, _, _| {
+            log.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        });
+        open(&mut p, Path::new("/d"), Kind::Dir);
+        wait(&mut p, "counted", |p| state(p) == Some(State::Done));
+        assert_eq!(*got.lock().unwrap(), [Path::new("/d").join("made")]);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_ne!(asked[0], std::thread::current().id());
+    }
+
+    #[test]
     fn closing_the_box_or_opening_another_entry_stops_the_count() {
         for close in [true, false] {
             let mut p = props();
@@ -861,10 +1001,11 @@ mod tests {
             }
             Ok(())
         });
-        for dir in ["/slow/1", "/slow/2"] {
-            open(&mut p, Path::new(dir), Kind::Dir);
+        // as many as would be refused, were they stuck
+        for i in 0..MAX_STUCK {
+            open(&mut p, Path::new(&format!("/slow/{i}")), Kind::Dir);
         }
-        // /slow/2 may still wait for the counter's lock: that is as good
+        // the last of them may still wait for the counter's lock: that is as good
         open(&mut p, Path::new("/fine"), Kind::Dir);
         assert_eq!(state(&p), Some(State::Counting), "not refused");
         wait(&mut p, "counted", |p| state(p) == Some(State::Done));
@@ -887,20 +1028,21 @@ mod tests {
             });
             // a cancelled count that still runs is stuck at once
             p.stuck_after = Duration::ZERO;
-            // two counters that ignore the cancel flag, as a dead mount would
+            // counters that ignore the cancel flag, as a dead mount would
             p.counter = Arc::new(move |path, _, _| {
                 if path.starts_with("/dead") {
                     let _ = held.lock().unwrap().recv();
                 }
                 Ok(())
             });
-            for dir in ["/dead/1", "/dead/2", "/fine"] {
-                open(&mut p, Path::new(dir), Kind::Dir);
+            let dead = (0..MAX_STUCK).map(|i| format!("/dead/{i}"));
+            for dir in dead.chain(["/fine".to_string()]) {
+                open(&mut p, Path::new(&dir), Kind::Dir);
                 wait(&mut p, "the ordinary facts", |p| {
                     value(p, "Name").as_deref() == Some("read")
                 });
             }
-            assert_eq!(p.counting_workers(), 2, "no more threads");
+            assert_eq!(p.counting_workers(), MAX_STUCK, "no more threads");
             assert_eq!(state(&p), Some(State::Waiting));
             assert_eq!(value(&p, "Size").as_deref(), Some("-"));
             assert_eq!(

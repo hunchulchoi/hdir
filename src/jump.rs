@@ -895,6 +895,7 @@ mod tests {
                 device: Arc::new(|_| None),
                 alias: Arc::new(|_| false),
                 threads: 2,
+                away: Arc::new(|_| false),
             },
         }
     }

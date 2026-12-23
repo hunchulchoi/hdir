@@ -1231,6 +1231,22 @@ mod tests {
         }
     }
 
+    /// What is counted is the target: where the link to it lives does not
+    /// make it a cloud folder's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_cloud_folder_that_points_outside_is_counted_as_outside() {
+        let (_t, r) = clouds();
+        let rules = named(&["drive"], &[]);
+        for root in through_link(&r.join("drive/밖 it's"), &r.join("deep")) {
+            let (rows, _) = count_ruled(&root, &rules, &[]);
+            assert_eq!(by_name(&rows, "a").cloud, 1, "{root:?}");
+            let tot = Totals::default();
+            count_under(&root, &AtomicBool::new(false), 2, &tot, &rules).unwrap();
+            assert_eq!(tot.cloud.load(Relaxed), 2, "{root:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_home_that_is_a_link_is_resolved_too() {
