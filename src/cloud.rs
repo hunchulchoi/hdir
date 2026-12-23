@@ -1,0 +1,567 @@
+//! Cloud folders (OneDrive, iCloud Drive, Dropbox...) and content that is not
+//! on this computer. Disk usage leaves both out of a count made from above:
+//! what a cloud folder takes is not what the folder around it takes, and
+//! listing a folder that is not downloaded starts a download.
+//!
+//! The decision ([`is_cloud_folder`]) is pure; the marks it reads from the
+//! file system are read apart from it ([`read_marks`]).
+
+use std::fs::Metadata;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Mac,
+    Linux,
+    Windows,
+}
+
+/// Why a folder is left out of a count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    Cloud,
+    NotDownloaded,
+}
+
+/// What the file system says about a folder, besides its path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// macOS: a file provider's domain id.
+    pub provider: bool,
+    /// macOS: the marks of the user's own local folders that carry the
+    /// domain id all the same (iCloud "Desktop & Documents").
+    pub local: bool,
+    /// Windows: a reparse tag of the cloud family, on it and on its parent.
+    pub cloud_tag: bool,
+    pub parent_cloud_tag: bool,
+    /// Windows: the folder `%OneDrive%` and its kin name.
+    pub onedrive_env: bool,
+}
+
+/// Is `path` a cloud folder by its place or its marks?
+pub fn is_cloud_folder(os: Os, path: &Path, home: Option<&Path>, marks: &Marks) -> bool {
+    let parent = path.parent();
+    match os {
+        Os::Mac => {
+            let library = home.map(|h| h.join("Library"));
+            library.is_some_and(|l| {
+                parent == Some(&l.join("CloudStorage")) || path == l.join("Mobile Documents")
+            }) || (marks.provider && !marks.local)
+        }
+        Os::Linux => home.is_some() && parent == home && path.file_name().is_some_and(usual_name),
+        // only the root of a synced tree: below it every folder is tagged
+        Os::Windows => (marks.cloud_tag && !marks.parent_cloud_tag) || marks.onedrive_env,
+    }
+}
+
+/// The folders Linux clients sync into (they leave no mark of their own).
+const LINUX_NAMES: &[&str] = &[
+    "OneDrive",
+    "Dropbox",
+    "Google Drive",
+    "GoogleDrive",
+    "Nextcloud",
+    "ownCloud",
+    "MEGA",
+    "pCloudDrive",
+    "Box",
+];
+
+fn usual_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| LINUX_NAMES.contains(&n) || n.starts_with("OneDrive - "))
+}
+
+/// A reparse tag of the `IO_REPARSE_TAG_CLOUD` family.
+pub fn cloud_reparse_tag(tag: u32) -> bool {
+    // the twelve bits of the family vary
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// The marks of `path` (blocking); what cannot be read is not there.
+pub fn read_marks(path: &Path) -> Marks {
+    #[cfg(target_os = "macos")]
+    {
+        mac_marks(|name| has_attr(path, name))
+    }
+    #[cfg(windows)]
+    {
+        let tagged = |p: &Path| reparse_tag(p).is_some_and(cloud_reparse_tag);
+        let cloud_tag = tagged(path);
+        Marks {
+            cloud_tag,
+            parent_cloud_tag: cloud_tag && path.parent().is_some_and(tagged),
+            onedrive_env: ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .any(|v| !v.is_empty() && crate::platform::same_dir(path, Path::new(&v))),
+            ..Marks::default()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+        Marks::default()
+    }
+}
+
+/// The macOS marks, told by which attributes `has` finds.
+#[cfg(any(target_os = "macos", test))]
+fn mac_marks(has: impl Fn(&str) -> bool) -> Marks {
+    let provider = has("com.apple.file-provider-domain-id");
+    Marks {
+        provider,
+        // asked only where it matters: most folders carry neither
+        local: provider
+            && (has("com.apple.fileprovider.detached#B") || has("com.apple.icloud.desktop")),
+        ..Marks::default()
+    }
+}
+
+/// Does the folder itself (not a link's target) have the attribute `name`?
+#[cfg(target_os = "macos")]
+fn has_attr(path: &Path, name: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(path), Ok(name)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new(name),
+    ) else {
+        return false;
+    };
+    // SAFETY: both strings are NUL-terminated; a null value of size 0 only
+    // asks for the size.
+    let size = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    size >= 0
+}
+
+/// The reparse tag of a folder that is a reparse point.
+#[cfg(windows)]
+fn reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    const REPARSE_POINT: u32 = 0x400;
+    if std::fs::symlink_metadata(path).ok()?.file_attributes() & REPARSE_POINT == 0 {
+        return None;
+    }
+    let wide: Vec<u16> = crate::platform::long_path(path)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: plain data, for which all zero bytes are a value.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated and `data` lives over the call.
+    let found = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if found == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle `FindFirstFileW` gave, closed once.
+    unsafe { FindClose(found) };
+    // for a reparse point this holds the tag
+    Some(data.dwReserved0)
+}
+
+/// What a file takes on disk, as the file system tells without fetching it.
+#[cfg(windows)]
+pub fn size_on_disk(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+    let wide: Vec<u16> = crate::platform::long_path(path)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut high = 0u32;
+    // SAFETY: `wide` is NUL-terminated and `high` lives over the call.
+    let (low, error) = unsafe {
+        SetLastError(NO_ERROR);
+        let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+        (low, GetLastError())
+    };
+    (low != INVALID_FILE_SIZE || error == NO_ERROR)
+        .then(|| (u64::from(high) << 32) | u64::from(low))
+}
+
+type ReadMarks = Arc<dyn Fn(&Path) -> Marks + Send + Sync>;
+type Away = Arc<dyn Fn(&Path, &Metadata) -> bool + Send + Sync>;
+
+/// The rules of one walk, with what they read; tests give their own.
+#[derive(Clone)]
+pub struct Rules {
+    os: Os,
+    home: Option<std::path::PathBuf>,
+    marks: ReadMarks,
+    away: Away,
+}
+
+impl Rules {
+    pub fn new(os: Os, home: Option<std::path::PathBuf>, marks: ReadMarks, away: Away) -> Rules {
+        Rules {
+            os,
+            home,
+            marks,
+            away,
+        }
+    }
+
+    /// The rules of this computer (blocking).
+    pub fn real() -> Rules {
+        // as the panels spell paths: the real one
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+        Rules::new(
+            here(),
+            home,
+            Arc::new(read_marks),
+            Arc::new(|_, md| is_not_downloaded(md)),
+        )
+    }
+
+    /// Rules that leave nothing out.
+    pub fn none() -> Rules {
+        Rules::new(
+            here(),
+            None,
+            Arc::new(|_| Marks::default()),
+            Arc::new(|_, _| false),
+        )
+    }
+
+    pub fn is_cloud(&self, path: &Path) -> bool {
+        let is = |marks: &Marks| is_cloud_folder(self.os, path, self.home.as_deref(), marks);
+        let marks = (self.marks)(path);
+        if !is(&marks) {
+            return false;
+        }
+        // Cloud by the provider's mark alone: not below one of the user's
+        // own folders that carry it (whether their folders do is not known)
+        let by_place = is(&Marks {
+            provider: false,
+            ..marks
+        });
+        by_place || !path.ancestors().skip(1).any(|a| (self.marks)(a).local)
+    }
+
+    /// [`Rules::is_cloud`] for a folder met while counting `root`.
+    pub fn is_cloud_below(&self, path: &Path, root: &Path) -> bool {
+        // Reading the attribute of every folder made a count of 20,000
+        // folders a third to a half slower, so on a Mac it is asked only
+        // where a provider's folder can be expected
+        let parent = path.parent();
+        if self.os == Os::Mac && parent != Some(root) && parent != self.home.as_deref() {
+            return is_cloud_folder(self.os, path, self.home.as_deref(), &Marks::default());
+        }
+        self.is_cloud(path)
+    }
+
+    /// Is `path` a cloud folder, or inside one?
+    pub fn inside_cloud(&self, path: &Path) -> bool {
+        path.ancestors().any(|a| self.is_cloud(a))
+    }
+
+    pub fn not_downloaded(&self, path: &Path, md: &Metadata) -> bool {
+        (self.away)(path, md)
+    }
+}
+
+pub fn here() -> Os {
+    if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else {
+        Os::Linux
+    }
+}
+
+/// macOS `SF_DATALESS` (sys/stat.h, not in the libc crate): the content is
+/// held by a file provider (iCloud Drive and others) and reading fetches it.
+#[cfg(any(target_os = "macos", test))]
+fn dataless_flags(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
+/// Windows `FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` and
+/// `RECALL_ON_DATA_ACCESS`: reading fetches the content.
+#[cfg(any(windows, test))]
+pub fn recall_attributes(attributes: u32) -> bool {
+    attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+}
+
+/// Whether the content is not on this machine, so that reading it would
+/// download it. Told by the metadata alone; Linux has no such mark.
+pub fn is_not_downloaded(md: &Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        dataless_flags(md.st_flags())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        recall_attributes(md.file_attributes())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = md;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn home() -> PathBuf {
+        PathBuf::from("/home/u")
+    }
+
+    fn cloud(os: Os, path: &str, marks: Marks) -> bool {
+        is_cloud_folder(os, &home().join(path), Some(&home()), &marks)
+    }
+
+    const PLAIN: Marks = Marks {
+        provider: false,
+        local: false,
+        cloud_tag: false,
+        parent_cloud_tag: false,
+        onedrive_env: false,
+    };
+
+    fn provider(local: bool) -> Marks {
+        Marks {
+            provider: true,
+            local,
+            ..PLAIN
+        }
+    }
+
+    #[test]
+    fn mac_cloud_places_need_no_mark() {
+        for yes in [
+            "Library/CloudStorage/OneDrive-Personal",
+            "Library/CloudStorage/GoogleDrive-a b@x",
+            "Library/Mobile Documents",
+        ] {
+            assert!(cloud(Os::Mac, yes, PLAIN), "{yes}");
+        }
+        for no in [
+            "Library",
+            "Library/CloudStorage",
+            "Library/CloudStorage/x/sub",
+            "Mobile Documents",
+            "Documents",
+        ] {
+            assert!(!cloud(Os::Mac, no, PLAIN), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_provider_mark_is_cloud_except_on_the_users_own_folders() {
+        assert!(cloud(Os::Mac, "OneDrive", provider(false)));
+        assert!(!cloud(Os::Mac, "Desktop", provider(true)));
+        // the marks mean nothing on another system
+        assert!(!cloud(Os::Linux, "stuff", provider(false)));
+    }
+
+    #[test]
+    fn linux_knows_the_usual_names_directly_in_home() {
+        for yes in [
+            "OneDrive",
+            "OneDrive - 회사",
+            "Dropbox",
+            "Google Drive",
+            "GoogleDrive",
+            "Nextcloud",
+            "ownCloud",
+            "MEGA",
+            "pCloudDrive",
+            "Box",
+        ] {
+            assert!(cloud(Os::Linux, yes, PLAIN), "{yes}");
+        }
+        for no in ["onedrive-backup", "OneDrive2", "src/Dropbox", "Boxes"] {
+            assert!(!cloud(Os::Linux, no, PLAIN), "{no}");
+        }
+        assert!(!is_cloud_folder(
+            Os::Linux,
+            Path::new("/home/u/Box"),
+            None,
+            &PLAIN
+        ));
+    }
+
+    #[test]
+    fn windows_takes_a_sync_root_or_a_onedrive_folder() {
+        let tagged = |parent| Marks {
+            cloud_tag: true,
+            parent_cloud_tag: parent,
+            ..PLAIN
+        };
+        assert!(cloud(Os::Windows, "OneDrive", tagged(false)));
+        assert!(
+            !cloud(Os::Windows, "OneDrive/sub", tagged(true)),
+            "not a root"
+        );
+        let env = Marks {
+            onedrive_env: true,
+            ..PLAIN
+        };
+        assert!(cloud(Os::Windows, "anywhere", env));
+        assert!(!cloud(Os::Windows, "Dropbox", PLAIN));
+    }
+
+    #[test]
+    fn the_cloud_reparse_tags_differ_only_in_one_nibble() {
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_701A, 0x9000_F01A] {
+            assert!(cloud_reparse_tag(tag), "{tag:#x}");
+        }
+        // a junction, a symlink, a WSL link, one bit off
+        for tag in [
+            0xA000_0003,
+            0xA000_000C,
+            0xA000_001D,
+            0x9000_001B,
+            0x9001_001A,
+        ] {
+            assert!(!cloud_reparse_tag(tag), "{tag:#x}");
+        }
+    }
+
+    fn rules(marks: impl Fn(&Path) -> Marks + Send + Sync + 'static) -> Rules {
+        Rules::new(
+            Os::Mac,
+            Some(home()),
+            Arc::new(marks),
+            Arc::new(|_, _| false),
+        )
+    }
+
+    #[test]
+    fn inside_a_cloud_folder_counts_for_every_depth() {
+        let r = rules(|_| PLAIN);
+        let cloud = home().join("Library/CloudStorage/OneDrive");
+        assert!(r.inside_cloud(&cloud));
+        assert!(r.inside_cloud(&cloud.join("a/b")));
+        assert!(!r.inside_cloud(&home()));
+        assert!(!r.inside_cloud(&home().join("Library")));
+    }
+
+    #[test]
+    fn nothing_under_a_users_own_marked_folder_is_cloud_by_its_mark() {
+        // whether folders below Desktop carry the domain id too is not known
+        let r = rules(|p| {
+            if p.ends_with("Desktop") {
+                provider(true)
+            } else if p.starts_with("/home/u/Desktop") || p.ends_with("Provided") {
+                provider(false)
+            } else {
+                PLAIN
+            }
+        });
+        assert!(!r.is_cloud(&home().join("Desktop")));
+        assert!(!r.is_cloud(&home().join("Desktop/project")));
+        assert!(!r.inside_cloud(&home().join("Desktop/project/deep")));
+        assert!(r.is_cloud(&home().join("Provided")));
+    }
+
+    #[test]
+    fn on_a_mac_the_marks_are_asked_only_of_children_of_home_and_of_the_folder_counted() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let r = rules(move |p| {
+            log.lock().unwrap().push(p.to_path_buf());
+            PLAIN
+        });
+        let root = Path::new("/data/work");
+        for p in [
+            home().join("OneDrive"),
+            root.join("child"),
+            root.join("child/deeper"),
+            home().join("a/b"),
+        ] {
+            r.is_cloud_below(&p, root);
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [home().join("OneDrive"), root.join("child")]
+        );
+        // a place needs no mark, however deep the walk is
+        assert!(r.is_cloud_below(&home().join("Library/CloudStorage/x"), root));
+    }
+
+    #[test]
+    fn what_is_not_downloaded_is_read_from_the_flags_and_attributes() {
+        // SF_DATALESS
+        assert!(dataless_flags(0x4000_0000));
+        assert!(dataless_flags(0x4000_0020));
+        assert!(!dataless_flags(0));
+        assert!(!dataless_flags(0x8020));
+        // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+        for a in [0x1000, 0x4_0000, 0x40_0000] {
+            assert!(recall_attributes(a | 0x20), "{a:#x}");
+        }
+        // ARCHIVE, REPARSE_POINT, PINNED
+        assert!(!recall_attributes(0x20 | 0x400 | 0x8_0000));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    fn the_marks_follow_from_the_names_of_the_attributes() {
+        let with = |names: &'static [&str]| mac_marks(|n| names.contains(&n));
+        const ID: &str = "com.apple.file-provider-domain-id";
+        assert_eq!(with(&[]), PLAIN);
+        assert_eq!(with(&["com.apple.icloud.desktop"]), PLAIN);
+        assert_eq!(with(&[ID]), provider(false));
+        assert_eq!(with(&[ID, "com.apple.icloud.desktop"]), provider(true));
+        assert_eq!(
+            with(&[ID, "com.apple.fileprovider.detached#B"]),
+            provider(true)
+        );
+    }
+
+    /// macOS does not let a program set the provider's own attribute, so the
+    /// reading is tried with another name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_attribute_is_found_on_the_folder_itself() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("한 글 it's");
+        std::fs::create_dir(&dir).unwrap();
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both strings are NUL-terminated and the value is 1 byte.
+        let rc = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                c"hdir.test".as_ptr(),
+                b"x".as_ptr().cast(),
+                1,
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(has_attr(&dir, "hdir.test"));
+        assert!(!has_attr(&dir, "hdir.other"));
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!has_attr(&link, "hdir.test"), "a link is not followed");
+        assert_eq!(read_marks(&dir), PLAIN);
+    }
+}

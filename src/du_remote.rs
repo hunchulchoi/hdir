@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -362,6 +362,8 @@ pub struct Tally {
     /// length), for a `du` that does not list files.
     apparent: Vec<Option<u64>>,
     apparent_sent: bool,
+    /// The size of the line for the folder itself.
+    total: Option<u64>,
 }
 
 impl Tally {
@@ -387,6 +389,7 @@ impl Tally {
             kept: Vec::new(),
             apparent: vec![None; rows.len()],
             apparent_sent: false,
+            total: None,
         }
     }
 
@@ -446,7 +449,10 @@ impl Tally {
 
     fn take(&mut self, kib: u64, path: &[u8], msgs: &mut Vec<Msg>) {
         match locate(&self.dir, path) {
-            Located::Root => self.seen_any = true,
+            Located::Root => {
+                self.seen_any = true;
+                self.total = Some(kib.saturating_mul(1024));
+            }
             Located::Child(name) => {
                 if let Some(&id) = self.ids.get(name)
                     && !self.done[id]
@@ -587,6 +593,36 @@ fn row_of(e: &RemoteEntry) -> Row {
         done: false,
         other_dev: false,
         dup: false,
+        skip: None,
+        cloud: 0,
+        away: 0,
+    }
+}
+
+/// What a run says about the folder as a whole (the properties box).
+#[derive(Debug, Default)]
+pub struct Whole {
+    /// `du` lists folders only and is asked for apparent sizes (BSD).
+    lengths: AtomicBool,
+    /// The size of `du`'s line for the folder itself, plus one (0: none).
+    total: AtomicU64,
+}
+
+impl Whole {
+    pub fn lengths(&self) -> bool {
+        self.lengths.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> Option<u64> {
+        self.total.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    fn note(&self, tally: &Tally) {
+        self.lengths
+            .store(tally.records.dirs_only(), Ordering::Relaxed);
+        if let Some(n) = tally.total {
+            self.total.store(n.saturating_add(1), Ordering::Relaxed);
+        }
     }
 }
 
@@ -594,14 +630,21 @@ fn row_of(e: &RemoteEntry) -> Row {
 /// thread. Dropping the scan kills the `ssh` child (and with it, through the
 /// stdin of the script, `du` on the server).
 pub fn spawn(session: Arc<RemoteSession>, root: PathBuf) -> Scan {
+    spawn_whole(session, root).0
+}
+
+/// [`spawn`] that also tells about the folder as a whole.
+pub fn spawn_whole(session: Arc<RemoteSession>, root: PathBuf) -> (Scan, Arc<Whole>) {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let kill = Arc::new(Kill::default());
     let (flag, k) = (Arc::clone(&cancel), Arc::clone(&kill));
     let failed = tx.clone();
+    let whole = Arc::new(Whole::default());
+    let told = Arc::clone(&whole);
     let started = std::thread::Builder::new()
         .name("hdir-du-ssh".into())
-        .spawn(move || run(&session, &root, &tx, &flag, &k));
+        .spawn(move || run(&session, &root, &tx, &flag, &k, &told));
     if let Err(e) = started {
         let _ = failed.send(Msg::End {
             cancelled: false,
@@ -609,10 +652,11 @@ pub fn spawn(session: Arc<RemoteSession>, root: PathBuf) -> Scan {
         });
     }
     let flag = Arc::clone(&cancel);
-    Scan::with_stop(rx, cancel, move || {
+    let scan = Scan::with_stop(rx, cancel, move || {
         flag.store(true, Ordering::Relaxed);
         kill.close();
-    })
+    });
+    (scan, whole)
 }
 
 fn end_with(tx: &Sender<Msg>, error: String) {
@@ -657,6 +701,7 @@ fn run(
     tx: &Sender<Msg>,
     cancel: &AtomicBool,
     kill: &Arc<Kill>,
+    whole: &Whole,
 ) {
     let dir = normalize_dir(&crate::platform::remote_bytes(root.as_os_str()));
     let entries = match list_rows(session, &dir, cancel) {
@@ -706,7 +751,13 @@ fn run(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let msgs = lock(&tally).stdout(&buf[..n]);
+        let msgs = {
+            let mut t = lock(&tally);
+            let msgs = t.stdout(&buf[..n]);
+            // before the messages, so who reads them finds it
+            whole.note(&t);
+            msgs
+        };
         if !send_all(tx, msgs) {
             break;
         }
@@ -719,7 +770,12 @@ fn run(
     if let Ok(errs) = errs {
         let _ = errs.join();
     }
-    let msgs = lock(&tally).end(code, kill.is_closed());
+    let msgs = {
+        let mut t = lock(&tally);
+        let msgs = t.end(code, kill.is_closed());
+        whole.note(&t);
+        msgs
+    };
     send_all(tx, msgs);
 }
 
@@ -802,6 +858,9 @@ mod tests {
             done: false,
             other_dev: false,
             dup: false,
+            skip: None,
+            cloud: 0,
+            away: 0,
         }
     }
 

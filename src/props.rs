@@ -5,7 +5,8 @@
 //! `stat`, link target, owner and group names, the start of the file,
 //! extended attributes and (for an archive file) its statistics
 //! ([`collect`]); for a server entry one `stat` over ssh
-//! ([`crate::props_remote`]). Turning facts into table rows ([`rows`]) is
+//! ([`crate::props_remote`]). A folder's total size is counted beside that
+//! read ([`crate::props_count`]). Turning facts into table rows ([`rows`]) is
 //! pure. An entry inside an archive only shows what its list knows.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use crate::compare_view::sanitize_upto;
 use crate::i18n::t;
 use crate::panel::{Entry, EntryKind, Panel};
+use crate::props_count::{Counter, Room, Running, Shown, State};
 use crate::session::RemoteSession;
 use crate::vfs::Location;
 
@@ -174,7 +176,7 @@ fn type_char(k: Kind) -> char {
     }
 }
 
-fn size_text(n: u64) -> String {
+pub(crate) fn size_text(n: u64) -> String {
     if n < 1024 {
         crate::tr!("{n} 바이트", "{n} bytes")
     } else {
@@ -767,20 +769,45 @@ pub struct Popup {
     pub lines: usize,
     /// What to read once a worker slot is free.
     pub pending: Option<Job>,
+    /// A folder's total size (no rows without it).
+    pub count: Option<Shown>,
+    /// What to count once a count slot is free.
+    pub uncounted: Option<PathBuf>,
+    /// The screen line after the count rows (set when drawn).
+    pub counted_to: Option<usize>,
 }
 
 impl Popup {
-    /// `rows` plus the status rows ("reading...", a note).
+    /// `rows` plus a folder's count and the status rows ("reading...", a
+    /// note).
     pub fn display_rows(&self) -> Vec<Row> {
-        let mut r = self.rows.clone();
+        self.table().into_iter().map(|(row, _)| row).collect()
+    }
+
+    /// [`Popup::display_rows`], with the room of each count row.
+    pub fn table(&self) -> Vec<(Row, Option<Room>)> {
+        let mut r: Vec<(Row, Option<Room>)> = self.rows.iter().map(|r| (r.clone(), None)).collect();
+        if let Some(c) = &self.count {
+            let kind = t("종류", "Type");
+            let at = self
+                .rows
+                .iter()
+                .position(|(l, _)| l == kind)
+                .map_or(self.rows.len(), |i| i + 1);
+            let counted = crate::props_count::rows(c)
+                .into_iter()
+                .map(|c| (c.row, Some(c.room)));
+            r.splice(at..at, counted);
+        }
         if self.loading {
-            r.push((
+            let status = (
                 t("상태", "Status").to_string(),
                 t("읽는 중…", "Reading…").to_string(),
-            ));
+            );
+            r.push((status, None));
         }
         if let Some(n) = &self.note {
-            r.push((t("안내", "Note").to_string(), clean(n)));
+            r.push(((t("안내", "Note").to_string(), clean(n)), None));
         }
         r
     }
@@ -829,11 +856,19 @@ impl Drop for Slot {
 pub struct Props {
     pub collector: Collector,
     pub remote_collector: RemoteCollector,
+    /// Counts a local folder.
+    pub counter: Counter,
     pub time_fmt: fn(SystemTime) -> String,
     pub max_workers: usize,
     pub open: Option<Popup>,
     serial: u64,
     live: Arc<AtomicUsize>,
+    /// The count behind the open popup.
+    counting: Option<Running>,
+    /// Count threads alive. A budget of its own (of `max_workers` too): a
+    /// count can take minutes or hang on a dead mount, and must not keep
+    /// the next popup from reading its ordinary facts.
+    counts: Arc<AtomicUsize>,
     tx: Sender<Msg>,
     rx: Mutex<Receiver<Msg>>,
 }
@@ -850,11 +885,14 @@ impl Props {
         Props {
             collector: Arc::new(collect),
             remote_collector: Arc::new(crate::props_remote::collect_remote),
+            counter: crate::props_count::walk_counter(),
             time_fmt: crate::dircmp_view::local_time,
             max_workers: DEFAULT_MAX_WORKERS,
             open: None,
             serial: 0,
             live: Arc::new(AtomicUsize::new(0)),
+            counting: None,
+            counts: Arc::new(AtomicUsize::new(0)),
             tx,
             rx: Mutex::new(rx),
         }
@@ -863,6 +901,11 @@ impl Props {
     /// Collector threads running now.
     pub fn live_workers(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Folder counts running now.
+    pub fn counting_workers(&self) -> usize {
+        self.counts.load(Ordering::SeqCst)
     }
 
     /// Open the popup for the cursor entry of `panel` (nothing for `..`);
@@ -897,12 +940,18 @@ impl Props {
     /// Open the popup with `base`; `read` is what a worker reads in full.
     pub fn show_job(&mut self, base: Facts, read: Option<Job>) {
         self.serial += 1;
+        // the count of the popup this one replaces
+        self.counting = None;
+        let folder = base.kind == Kind::Dir;
         let mut popup = Popup {
             serial: self.serial,
             rows: rows(&base, &self.time_fmt),
             ..Popup::default()
         };
         if let Some(job) = read {
+            if folder {
+                self.start_count(&mut popup, &job);
+            }
             match self.spawn(job.clone()) {
                 Ok(()) => popup.loading = true,
                 Err(SpawnErr::Busy) => {
@@ -914,6 +963,82 @@ impl Props {
             }
         }
         self.open = Some(popup);
+    }
+
+    /// Count the folder `job` reads, for `popup`.
+    fn start_count(&mut self, popup: &mut Popup, job: &Job) {
+        let (running, remote) = match job {
+            Job::Local(path) => (self.count_local(path), false),
+            // not in a count slot: closing the box kills its `ssh`, so
+            // none is left behind
+            Job::Remote(session, path) => (
+                Some(Ok(Running::remote(Arc::clone(session), path.clone()))),
+                true,
+            ),
+        };
+        let mut shown = Shown {
+            sum: Running::nothing(remote),
+            state: State::Counting,
+        };
+        match running {
+            Some(Ok(running)) => self.counting = Some(running),
+            Some(Err(why)) => shown.state = State::Failed(why),
+            None => {
+                shown.state = State::Waiting;
+                if let Job::Local(path) = job {
+                    popup.uncounted = Some(path.clone());
+                }
+            }
+        }
+        popup.count = Some(shown);
+    }
+
+    /// `None` while all count slots are taken.
+    fn count_local(&self, path: &Path) -> Option<Result<Running, String>> {
+        if self.counting_workers() >= self.max_workers {
+            return None;
+        }
+        let slot = Slot::take(&self.counts);
+        Some(Running::local(
+            fs_path(path),
+            Arc::clone(&self.counter),
+            slot,
+        ))
+    }
+
+    /// Take what has been counted, and start a count that was waiting; true
+    /// when the popup changed.
+    fn tick_count(&mut self) -> bool {
+        let waiting = self.open.as_ref().and_then(|p| p.uncounted.clone());
+        if let Some(path) = waiting
+            && let Some(started) = self.count_local(&path)
+            && let Some(p) = self.open.as_mut()
+        {
+            p.uncounted = None;
+            match started {
+                Ok(running) => self.counting = Some(running),
+                Err(why) => {
+                    if let Some(c) = p.count.as_mut() {
+                        c.state = State::Failed(why);
+                    }
+                    return true;
+                }
+            }
+        }
+        let Some(running) = self.counting.as_mut() else {
+            return false;
+        };
+        let now = running.poll();
+        if now.state != State::Counting {
+            self.counting = None;
+        }
+        match self.open.as_mut() {
+            Some(p) if p.count.as_ref() != Some(&now) => {
+                p.count = Some(now);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Start a reader for the popup being opened, unless the pool is full.
@@ -953,13 +1078,14 @@ impl Props {
     pub fn close(&mut self) {
         // an unfinished read of this popup must not land in the next one
         self.serial += 1;
+        self.counting = None;
         self.open = None;
     }
 
     /// Apply finished reads and start a read that was waiting for a free
     /// worker; true when the popup changed.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.tick_count();
         let done: Vec<Msg> = match self.rx.lock() {
             Ok(rx) => rx.try_iter().collect(),
             Err(_) => return false,
@@ -970,7 +1096,15 @@ impl Props {
             };
             p.loading = false;
             match res {
-                Ok(f) => p.rows = rows(&f, &self.time_fmt),
+                Ok(f) => {
+                    // replaced since it was listed: nothing left to count
+                    if f.kind != Kind::Dir {
+                        p.count = None;
+                        p.uncounted = None;
+                        self.counting = None;
+                    }
+                    p.rows = rows(&f, &self.time_fmt);
+                }
                 Err(e) => {
                     p.note = Some(clean(&crate::tr!("읽지 못함: {e}", "Could not read: {e}")));
                 }
@@ -2464,6 +2598,13 @@ mod tests {
                 let (_t, mut app) = env();
                 let gate = PathGate::default();
                 app.props.collector = gate.collector();
+                // a folder's count that says nothing until it is stopped
+                app.props.counter = Arc::new(|_, cancel, _| {
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(())
+                });
                 cursor_to(&mut app, "a.txt");
                 alt_i(&mut app);
                 press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -2478,7 +2619,8 @@ mod tests {
                 assert!(open.loading, "the popup for sub is still reading");
                 let rows = display(&app);
                 assert_eq!(get(&rows, "Name"), Some("sub"));
-                assert_eq!(get(&rows, "Size"), None);
+                // the folder's own count so far, not the file's size
+                assert_eq!(get(&rows, "Size"), Some("0 bytes"));
                 gate.release("sub");
                 wait_until("sub filled in", || {
                     app.tick();

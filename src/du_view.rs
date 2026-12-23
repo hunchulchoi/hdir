@@ -15,6 +15,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use crate::cloud::Skip;
 use crate::compare_view::sanitize;
 use crate::du::{self, Kind, Msg, Row, Scan};
 use crate::i18n::t;
@@ -205,6 +206,7 @@ impl DuPane {
                         }
                         Msg::Unreadable(n) => self.root_errors = *n,
                         Msg::Size { .. } => self.needs_sort = true,
+                        Msg::Skipped { .. } => {}
                     }
                     du::apply_owned(&mut self.rows, msg);
                 }
@@ -568,13 +570,51 @@ pub fn row_text(row: &Row, total: u64, max: u64, width: usize) -> String {
     if row.errors > 0 {
         label.push_str(&format!(" !{}", row.errors));
     }
-    let tail = format!(
+    let inside = u64::from(row.cloud) + u64::from(row.away);
+    if inside > 0 {
+        label.push_str(&crate::tr!(" (제외 {inside})", " ({inside} skipped)"));
+    }
+    let mut tail = format!(
         " {:>7} {:>6}{bar}",
         human_size(row.size),
         du::percent_text(row.size, total)
     );
+    // left out: its size is not known, so none is shown (not even zero)
+    if let Some(why) = row.skip {
+        let note = match why {
+            Skip::Cloud => t("클라우드 (제외)", "cloud (skipped)"),
+            Skip::NotDownloaded => t("내려받지 않음 (제외)", "not downloaded (skipped)"),
+        };
+        let wide = tail.width().max(note.width() + 1);
+        tail = fit_width(&format!(" {note}"), wide);
+    }
     let room = width.saturating_sub(1 + tail.width());
     fit_width(&format!("{marker}{}{tail}", fit_width(&label, room)), width)
+}
+
+/// How many folders the count left out, when it did.
+fn left_out_text(rows: &[Row]) -> Option<String> {
+    let count = |why: Skip, inside: fn(&Row) -> u32| {
+        rows.iter()
+            .map(|r| u64::from(inside(r)) + u64::from(r.skip == Some(why)))
+            .sum::<u64>()
+    };
+    let cloud = count(Skip::Cloud, |r| r.cloud);
+    let away = count(Skip::NotDownloaded, |r| r.away);
+    let mut parts = Vec::new();
+    if cloud > 0 {
+        parts.push(crate::tr!(
+            "클라우드 폴더 {cloud}개 제외",
+            "{cloud} cloud folders skipped"
+        ));
+    }
+    if away > 0 {
+        parts.push(crate::tr!(
+            "내려받지 않은 폴더 {away}개 제외",
+            "{away} folders not downloaded, skipped"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The title's words when new counts are refused.
@@ -598,7 +638,7 @@ fn title_text(p: &DuPane, width: usize) -> String {
         let dirs = p
             .rows
             .iter()
-            .filter(|r| r.kind == Kind::Dir && !r.other_dev);
+            .filter(|r| r.kind == Kind::Dir && !r.other_dev && r.skip.is_none());
         let all = dirs.clone().count();
         let done = dirs.filter(|r| r.done).count();
         format!("{} {done}/{all}", t("계산 중", "counting"))
@@ -662,7 +702,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
         return;
     }
     let w = usize::from(inner.width);
-    let body = usize::from(inner.height).saturating_sub(1);
+    // a line of its own for what was left out, above the keys
+    let left_out = left_out_text(&pane.rows).filter(|_| inner.height > 2);
+    let body = usize::from(inner.height).saturating_sub(1 + usize::from(left_out.is_some()));
     pane.page = body.max(1);
     // no empty rows while there are entries above
     pane.top = crate::keep::end_scroll(pane.top, pane.order.len(), body);
@@ -690,6 +732,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
         lines.push(Line::styled(" ".repeat(w), base));
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    if let Some(text) = left_out {
+        lines.push(Line::styled(fit_width(&format!(" {text}"), w), base));
+    }
     let legend = legend(&pane.rows);
     let foot = if legend.is_empty() {
         format!(" {hint}")
@@ -705,6 +750,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
 mod tests {
     use super::*;
     use crate::du::{Kind, Msg};
+    use crate::i18n::{Lang, with_lang};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
@@ -729,6 +775,9 @@ mod tests {
             done,
             other_dev: false,
             dup: false,
+            skip: None,
+            cloud: 0,
+            away: 0,
         }
     }
 
@@ -759,6 +808,140 @@ mod tests {
         ]))
         .unwrap();
         assert!(p.tick());
+    }
+
+    fn skipped(name: &str, why: Skip) -> Row {
+        Row {
+            skip: Some(why),
+            ..row(name, Kind::Dir, 0, true)
+        }
+    }
+
+    /// A folder with two cloud folders and one not downloaded among its
+    /// children, and some left out inside `work`.
+    fn with_left_out() -> (DuPane, mpsc::Sender<Msg>) {
+        let (mut p, tx) = fed("/x");
+        tx.send(Msg::Listed(vec![
+            skipped("OneDrive", Skip::Cloud),
+            row("work", Kind::Dir, 4000, false),
+            row("empty", Kind::Dir, 0, true),
+            skipped("Dropbox", Skip::Cloud),
+            skipped("old", Skip::NotDownloaded),
+        ]))
+        .unwrap();
+        tx.send(Msg::Skipped {
+            id: 1,
+            cloud: 1,
+            away: 2,
+        })
+        .unwrap();
+        tx.send(Msg::Size {
+            id: 1,
+            size: 4000,
+            errors: 0,
+            done: true,
+        })
+        .unwrap();
+        tx.send(Msg::End {
+            cancelled: false,
+            error: None,
+        })
+        .unwrap();
+        p.tick();
+        (p, tx)
+    }
+
+    #[test]
+    fn what_was_left_out_comes_last_and_is_no_part_of_the_total() {
+        let (p, _tx) = with_left_out();
+        assert_eq!(names(&p), ["work", "empty", "Dropbox", "OneDrive", "old"]);
+        assert_eq!(p.total(), 4000);
+    }
+
+    #[test]
+    fn a_skipped_row_says_so_and_shows_no_size_share_or_bar() {
+        for (lang, cloud, away) in [
+            (Lang::Ko, "클라우드 (제외)", "내려받지 않음 (제외)"),
+            (Lang::En, "cloud (skipped)", "not downloaded (skipped)"),
+        ] {
+            with_lang(lang, || {
+                for width in [40, 58, 98] {
+                    for (why, want) in [(Skip::Cloud, cloud), (Skip::NotDownloaded, away)] {
+                        let text = row_text(&skipped("OneDrive - 회사", why), 4000, 4000, width);
+                        assert_eq!(text.width(), width, "{text}");
+                        assert!(text.contains(want), "{text}");
+                        assert!(!text.contains('%') && !text.contains('░'), "{text}");
+                        assert!(!text.contains("0B") && !text.contains(" 0 "), "{text}");
+                        assert!(text.contains("OneDrive"), "{text}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_folder_says_how_many_it_left_out_inside() {
+        let inside = Row {
+            cloud: 2,
+            away: 1,
+            ..row("work", Kind::Dir, 4000, true)
+        };
+        with_lang(Lang::En, || {
+            let text = row_text(&inside, 4000, 4000, 70);
+            assert!(text.contains("work/ (3 skipped)"), "{text}");
+        });
+        with_lang(Lang::Ko, || {
+            let text = row_text(&inside, 4000, 4000, 70);
+            assert!(text.contains("work/ (제외 3)"), "{text}");
+        });
+    }
+
+    #[test]
+    fn the_pane_says_how_many_folders_were_left_out() {
+        for (lang, cloud, away) in [
+            (
+                Lang::Ko,
+                "클라우드 폴더 3개 제외",
+                "내려받지 않은 폴더 3개 제외",
+            ),
+            (
+                Lang::En,
+                "3 cloud folders skipped",
+                "3 folders not downloaded",
+            ),
+        ] {
+            with_lang(lang, || {
+                let (mut p, _tx) = with_left_out();
+                let screen = draw(&mut p, 80, 12);
+                assert!(screen.contains(cloud), "{screen}");
+                assert!(screen.contains(away), "{screen}");
+                assert!(screen.contains("Esc close"), "the hint stays: {screen}");
+                assert_eq!(p.page, 8, "a line of the rows is used for it");
+            });
+        }
+        // nothing left out: no line for it
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        draw(&mut p, 80, 12);
+        assert_eq!(p.page, 9);
+    }
+
+    #[test]
+    fn enter_counts_a_skipped_folder_by_itself() {
+        let (mut p, tx) = fed("/x");
+        let runs: Senders = Default::default();
+        let sink = runs.clone();
+        p.make_scan = Some(Box::new(move |root| {
+            assert_eq!(root, PathBuf::from("/x/OneDrive"));
+            let (tx, rx) = mpsc::channel();
+            sink.borrow_mut().push(tx);
+            Scan::detached(rx)
+        }));
+        tx.send(Msg::Listed(vec![skipped("OneDrive", Skip::Cloud)]))
+            .unwrap();
+        p.tick();
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(runs.borrow().len(), 1);
     }
 
     /// A real folder, a real worker: wait until it ends.
@@ -974,6 +1157,9 @@ mod tests {
     fn a_folder_seen_before_is_marked_so_it_does_not_look_empty() {
         let dup = Row {
             dup: true,
+            skip: None,
+            cloud: 0,
+            away: 0,
             ..row("again", Kind::Dir, 0, true)
         };
         let t = row_text(&dup, 100, 100, 40);
@@ -1006,6 +1192,9 @@ mod tests {
         tx.send(Msg::Listed(vec![
             Row {
                 dup: true,
+                skip: None,
+                cloud: 0,
+                away: 0,
                 ..row("again", Kind::Dir, 0, true)
             },
             row("f", Kind::File, 5, true),

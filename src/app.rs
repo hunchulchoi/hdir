@@ -49421,6 +49421,43 @@ mod tests {
         }
 
         #[test]
+        fn deleting_a_skipped_row_asks_by_name_and_claims_no_size() {
+            let (t, mut app, _f) = env();
+            fs::create_dir(t.path().join("OneDrive")).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let root = app.panels[0].cwd.clone();
+            let mut pane = DuPane::with_scan(root, crate::du::Scan::detached(rx));
+            pane.focused = true;
+            tx.send(crate::du::Msg::Listed(vec![crate::du::Row {
+                name: "OneDrive".into(),
+                kind: crate::du::Kind::Dir,
+                size: 0,
+                errors: 0,
+                done: true,
+                other_dev: false,
+                dup: false,
+                skip: Some(crate::cloud::Skip::Cloud),
+                cloud: 0,
+                away: 0,
+            }]))
+            .unwrap();
+            app.du = Some(pane);
+            app.tick();
+            press(&mut app, KeyCode::Char('!'));
+            let Some((Dialog::Confirm { message, .. }, PendingAction::Trash { paths })) =
+                &app.dialog
+            else {
+                panic!("no trash question");
+            };
+            assert_eq!(paths.len(), 1);
+            let text = format!("{message:?}");
+            assert!(text.contains("OneDrive"), "{text}");
+            for size in ["0B", " 0 ", "bytes", "바이트"] {
+                assert!(!text.contains(size), "{text}");
+            }
+        }
+
+        #[test]
         fn alt_b_opens_the_pane_in_the_other_panels_place_and_it_has_the_keys() {
             let (_t, mut app, _f) = env();
             open(&mut app);
