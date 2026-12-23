@@ -25,7 +25,17 @@ pub(super) fn default_backups() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    dirs::cache_dir().map(|d| d.join(crate::APP_NAME).join("cron-backup"))
+    let dir = dirs::cache_dir()?.join(crate::APP_NAME).join("cron-backup");
+    #[cfg(unix)]
+    {
+        use crate::cron_run::{backups_dir, home_of, owners_along};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let owners = owners_along(&dir, dirs::home_dir().as_deref());
+        backups_dir(dir, || home_of(euid), euid, &owners)
+    }
+    #[cfg(not(unix))]
+    Some(dir)
 }
 
 impl App {

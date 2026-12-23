@@ -3,11 +3,12 @@
 //! sequence. Everything here blocks: a worker thread only.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::TryLockError;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cron_schedule::{Dst, parse_offset};
 use crate::cron_sys::{
@@ -74,7 +75,14 @@ pub trait Runner: Send + Sync {
     fn read_only(&self) -> Option<String> {
         None
     }
+    /// How long a write waits for another hdir's to end.
+    fn lock_wait(&self) -> Duration {
+        LOCK_WAIT
+    }
 }
+
+pub const LOCK_WAIT: Duration = Duration::from_secs(10);
+const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Reaches nothing: what tests get, so that none of them can start the real
 /// `crontab`.
@@ -436,6 +444,10 @@ pub enum WriteError {
     Refused(WriteRefusal),
     /// Nothing was written: the writing thread or `crontab` did not start.
     NotStarted(String),
+    /// Nothing was written: another hdir holds the lock.
+    Busy,
+    /// Nothing was written: the lock could not be made or taken.
+    Lock(String),
     /// Nothing was written: no backup could be made.
     Backup(String),
     /// The install failed; the crontab read back is as before.
@@ -451,6 +463,14 @@ impl WriteError {
             WriteError::NotStarted(why) => crate::tr!(
                 "쓰기를 시작하지 못해 쓰지 않음: {why}",
                 "The write could not start, nothing was written: {why}"
+            ),
+            WriteError::Busy => crate::tr!(
+                "다른 hdir가 이 crontab을 쓰는 중이라 쓰지 않음",
+                "not written: another hdir is writing this crontab"
+            ),
+            WriteError::Lock(why) => crate::tr!(
+                "잠금 폴더를 쓸 수 없어 쓰지 않음: {why}",
+                "not written: the lock folder cannot be used: {why}"
             ),
             WriteError::Backup(why) => crate::tr!(
                 "백업을 만들지 못해 쓰지 않음: {why}",
@@ -484,6 +504,72 @@ pub const KEEP_BACKUPS: usize = 20;
 const BACKUP_PREFIX: &str = "crontab-";
 
 /// The lock file of the writes of this user.
+/// Where backups go: `default` (in the user's cache folder) when `euid` owns
+/// all of `owners`, else a folder in `euid`'s own home, so that `sudo hdir`
+/// leaves none of root's files with the user. None when it has no home: what
+/// needs a backup is then not written.
+#[cfg(unix)]
+pub fn backups_dir(
+    default: PathBuf,
+    own_home: impl FnOnce() -> Option<PathBuf>,
+    euid: u32,
+    owners: &[u32],
+) -> Option<PathBuf> {
+    if !owners.is_empty() && owners.iter().all(|&o| o == euid) {
+        return Some(default);
+    }
+    own_home().map(|h| h.join(".cache").join(crate::APP_NAME).join("cron-backup"))
+}
+
+/// The owners of `home`, and of what there is of `dir`: each folder below
+/// `home`, or the nearest one when `dir` is elsewhere. A link counts as its
+/// maker's, not as what it leads to.
+#[cfg(unix)]
+pub fn owners_along(dir: &Path, home: Option<&Path>) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |p: &Path| p.symlink_metadata().ok().map(|m| m.uid());
+    match home.filter(|h| dir.starts_with(h)) {
+        Some(home) => dir
+            .ancestors()
+            .take_while(|p| p.starts_with(home))
+            .filter_map(owner)
+            .collect(),
+        None => home
+            .and_then(owner)
+            .into_iter()
+            .chain(dir.ancestors().find_map(owner))
+            .collect(),
+    }
+}
+
+/// The home of account `uid` as the system names it, not `$HOME`.
+#[cfg(unix)]
+pub fn home_of(uid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    crate::permdel::grow_buffer(libc::ERANGE, |buf| {
+        // SAFETY: `pwd` and `buf` outlive the call; `result` points into them.
+        unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            if result.is_null() || pwd.pw_dir.is_null() {
+                return Ok(None);
+            }
+            let dir = std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec();
+            Ok((!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(dir))))
+        }
+    })
+}
+
 /// One for each user: under `sudo` the folder may be the user's, and a file
 /// of root's there would stop the user's own writes. Their crontabs are not
 /// the same one anyway.
@@ -497,9 +583,11 @@ fn lock_path(dir: &Path) -> PathBuf {
 }
 
 /// Held for a whole write, so that two hdir take turns. It is let go when the
-/// file is closed. `crontab -e` knows nothing of it.
-fn lock(dir: &Path) -> Result<std::fs::File, String> {
-    crate::config::make_cache_dir(dir)?;
+/// file is closed. `crontab -e` knows nothing of it. Another's is waited for
+/// as long as `wait`, on the write thread.
+fn lock(dir: &Path, wait: Duration, cancel: &AtomicBool) -> Result<std::fs::File, WriteError> {
+    let failed = |why: String| WriteError::Lock(why);
+    crate::config::make_cache_dir(dir).map_err(failed)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -507,10 +595,21 @@ fn lock(dir: &Path) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(lock_path(dir)).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    file.lock().map_err(|e| e.to_string())?;
-    Ok(file)
+    let file = options
+        .open(lock_path(dir))
+        .map_err(|e| failed(e.to_string()))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(failed(e.to_string())),
+        }
+        if start.elapsed() >= wait || cancel.load(Ordering::Relaxed) {
+            return Err(WriteError::Busy);
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
 }
 
 /// The most that is read of a server's system files.
@@ -611,7 +710,7 @@ pub fn write(
     };
     writable(new)?;
     let _lock = match backups {
-        Some(dir) => Some(lock(dir).map_err(WriteError::Backup)?),
+        Some(dir) => Some(lock(dir, r.lock_wait(), cancel)?),
         None => None,
     };
     let current = read(r, cancel);
@@ -681,6 +780,7 @@ pub mod fake {
         pub no_stdin: Option<String>,
         pub calls: Vec<String>,
         pub read_only: Option<String>,
+        pub lock_wait: Option<Duration>,
         pub unsupported: Option<String>,
         pub host: Option<String>,
         pub system: System,
@@ -753,6 +853,10 @@ pub mod fake {
         }
         fn read_only(&self) -> Option<String> {
             self.state.lock().unwrap().read_only.clone()
+        }
+        fn lock_wait(&self) -> Duration {
+            let wait = self.state.lock().unwrap().lock_wait;
+            wait.unwrap_or(LOCK_WAIT)
         }
         fn unsupported(&self) -> Option<String> {
             self.state.lock().unwrap().unsupported.clone()
@@ -929,7 +1033,11 @@ mod tests {
                 &NO,
             )
             .unwrap_err();
-            assert!(matches!(e, WriteError::Backup(_)), "{e:?}");
+            // no folder: a backup cannot be made; a bad one: no lock
+            match backups {
+                None => assert!(matches!(e, WriteError::Backup(_)), "{e:?}"),
+                Some(_) => assert!(matches!(e, WriteError::Lock(_)), "{e:?}"),
+            }
         }
         assert!(!f.calls().contains(&"install".to_string()));
     }
@@ -1260,7 +1368,7 @@ esac
         std::os::unix::fs::symlink(&target, &name).unwrap();
         let f = Fake::with("x\n");
         let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
-        assert!(matches!(e, WriteError::Backup(_)), "{e:?}");
+        assert!(matches!(e, WriteError::Lock(_)), "{e:?}");
         assert!(!target.exists() && f.calls().is_empty());
     }
 
@@ -1321,5 +1429,102 @@ esac
                 .notes
                 .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_held_too_long_refuses_the_write_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::File::create(lock_path(dir.path())).unwrap();
+        held.lock().unwrap();
+        let f = Fake::with("x\n");
+        f.state.lock().unwrap().lock_wait = Some(Duration::from_millis(200));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (g, path) = (f.clone(), dir.path().to_path_buf());
+        let start = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(put(&g, &path, "x\n", "y\n", false));
+        });
+        let e = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap_err();
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(e, WriteError::Busy);
+        assert!(f.calls().is_empty() && f.tab().unwrap() == "x\n");
+        let ko = with_lang(Lang::Ko, || e.message());
+        let en = with_lang(Lang::En, || e.message());
+        assert!(ko.contains("다른 hdir"), "{ko}");
+        assert!(en.contains("another hdir is writing"), "{en}");
+        held.unlock().unwrap();
+        put(&f, dir.path(), "x\n", "y\n", false).unwrap();
+    }
+
+    #[test]
+    fn a_lock_folder_that_cannot_be_made_is_not_called_a_backup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "").unwrap();
+        // the first job needs no backup at all
+        let f = std::sync::Arc::new(Fake::default());
+        let e = write(
+            &*f,
+            Some(&file.join("sub")),
+            &Read::Empty,
+            b"a\n",
+            false,
+            0,
+            &NO,
+        )
+        .unwrap_err();
+        for (lang, word, not) in [(Lang::Ko, "잠금", "백업"), (Lang::En, "lock", "backup")] {
+            let m = with_lang(lang, || e.message());
+            assert!(m.contains(word) && !m.contains(not), "{m}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backups_move_to_the_effective_users_home_when_the_folder_is_anothers() {
+        let default = PathBuf::from("/home/choi/.cache/hdir/cron-backup");
+        let own = || Some(PathBuf::from("/root"));
+        // all ours: as it was
+        let got = backups_dir(default.clone(), own, 501, &[501, 501]);
+        assert_eq!(got, Some(default.clone()));
+        // `sudo hdir` with the user's HOME, or a folder of theirs
+        for owners in [[501, 501], [0, 501], [501, 0]] {
+            let got = backups_dir(default.clone(), own, 0, &owners).unwrap();
+            assert!(
+                got.starts_with("/root") && got.ends_with("hdir/cron-backup"),
+                "{got:?}"
+            );
+        }
+        // nothing could be looked at: not taken for ours
+        let got = backups_dir(default.clone(), own, 0, &[]).unwrap();
+        assert!(got.starts_with("/root"), "{got:?}");
+        // no home of its own: no folder, so nothing is written
+        assert_eq!(backups_dir(default, || None, 0, &[501]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_owners_and_the_home_are_the_systems() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let deep = dir.path().join("a/b/c");
+        // the home and "a"; what is not there has no owner
+        assert_eq!(owners_along(&deep, Some(dir.path())), [uid, uid]);
+        // elsewhere: the home, and the nearest folder there is
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(owners_along(&deep, Some(other.path())), [uid, uid]);
+        assert_eq!(owners_along(&deep, None), [uid]);
+        // a link is looked at, not what it leads to (here nothing)
+        std::os::unix::fs::symlink("/nowhere/at/all", dir.path().join("l")).unwrap();
+        let linked = dir.path().join("l/b");
+        assert_eq!(owners_along(&linked, Some(dir.path())), [uid, uid]);
+        let home = home_of(uid).unwrap();
+        assert!(home.is_absolute(), "{home:?}");
     }
 }
