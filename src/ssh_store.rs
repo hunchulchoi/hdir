@@ -16,6 +16,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ssh_edit::{self, Block, Fields};
@@ -89,6 +90,8 @@ fn failed(path: &Path, e: impl std::fmt::Display) -> String {
 }
 
 /// Where the links of `path` lead, whether or not a file is there.
+// TODO(HDIR-307): after PR #240, root must not follow another user's link:
+// wire this, replace() and the includes to its check.
 fn follow(path: &Path) -> io::Result<PathBuf> {
     let mut at = path.to_path_buf();
     for _ in 0..40 {
@@ -112,6 +115,50 @@ fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether the job may still write: it is given up once it takes too long,
+/// and a thread that comes back after that must not touch the file.
+#[derive(Debug, Default)]
+pub struct Gate(AtomicU8);
+
+const OPEN: u8 = 0;
+const WRITING: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+impl Gate {
+    fn turn(&self, to: u8) -> bool {
+        let set = self
+            .0
+            .compare_exchange(OPEN, to, Ordering::SeqCst, Ordering::SeqCst);
+        set.is_ok() || set == Err(to)
+    }
+
+    /// Right before writing: `false` when the job was given up.
+    pub fn begin_write(&self) -> bool {
+        self.turn(WRITING)
+    }
+
+    /// Give the job up: `false` when it is writing already.
+    pub fn cancel(&self) -> bool {
+        self.turn(GIVEN_UP)
+    }
+
+    pub fn writing(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WRITING
+    }
+
+    fn given_up(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == GIVEN_UP
+    }
+}
+
+fn gave_up() -> String {
+    crate::i18n::t(
+        "너무 오래 걸려 그만둠: 쓰지 않음",
+        "Given up, it took too long: not written",
+    )
+    .into()
 }
 
 pub fn read(path: &Path) -> Result<Snapshot, String> {
@@ -254,7 +301,18 @@ fn after_failed_replace(code: u32, target: &Path, new: &Path, old: &Path) -> io:
 
 /// Write `new` over the file of `snap`, unless it changed since. What it
 /// held goes to `backup` first.
-pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8]) -> Result<(), String> {
+pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8], gate: &Gate) -> Result<(), String> {
+    replace_after(snap, backup, new, gate, &|| {})
+}
+
+/// [`replace`]; `meanwhile` runs when the new content is ready to go in.
+fn replace_after(
+    snap: &Snapshot,
+    backup: &Path,
+    new: &[u8],
+    gate: &Gate,
+    meanwhile: &dyn Fn(),
+) -> Result<(), String> {
     let real = &snap.real;
     let same = || -> Result<(), String> {
         let now = read(&snap.path)?;
@@ -264,11 +322,20 @@ pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8]) -> Result<(), String>
         Ok(())
     };
     same()?;
+    // a job given up writes no backup either
+    let wanted = || -> Result<(), String> {
+        if gate.given_up() {
+            return Err(gave_up());
+        }
+        Ok(())
+    };
+    wanted()?;
     let at = |e| failed(real, e);
     make_folder(real).map_err(at)?;
     let old = fs::metadata(real).ok();
     if let Some(bytes) = &snap.bytes {
         let save = |to: &Path| {
+            wanted()?;
             let saved = prepared(to, bytes, None).and_then(|t| put(t, to));
             saved.map_err(|e| failed(to, e))
         };
@@ -279,22 +346,43 @@ pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8]) -> Result<(), String>
         save(&rolling(backup))?;
     }
     let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
+    meanwhile();
     // (as late as can be)
     same()?;
+    // from here on the job cannot be given up
+    if !gate.begin_write() {
+        return Err(gave_up());
+    }
     put(tmp, real).map_err(at)
 }
 
 /// Take back what [`replace`] wrote.
 fn undo(snap: &Snapshot, written: &[u8]) -> Result<(), String> {
+    undo_after(snap, written, &|| {})
+}
+
+/// [`undo`]; `meanwhile` runs when the old content is ready to go back.
+fn undo_after(snap: &Snapshot, written: &[u8], meanwhile: &dyn Fn()) -> Result<(), String> {
     let at = |e| failed(&snap.real, e);
-    if contents(&snap.real).map_err(at)?.as_deref() != Some(written) {
-        return Err(changed());
-    }
+    let ours = || -> Result<(), String> {
+        if contents(&snap.real).map_err(at)?.as_deref() != Some(written) {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    ours()?;
     match &snap.bytes {
-        None => fs::remove_file(&snap.real).map_err(at),
+        None => {
+            meanwhile();
+            ours()?;
+            fs::remove_file(&snap.real).map_err(at)
+        }
         Some(old) => {
             let now = fs::metadata(&snap.real).ok();
             let tmp = prepared(&snap.real, old, now.as_ref()).map_err(at)?;
+            meanwhile();
+            // (as late as can be)
+            ours()?;
             put(tmp, &snap.real).map_err(at)
         }
     }
@@ -448,7 +536,8 @@ pub fn overridden(said: &str, new: &Fields) -> Vec<&'static str> {
 }
 
 /// How long `ssh -G` may take (a canonical host name is looked up).
-const CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Under the 5 s a quit waits, so that a file can still be put back.
+const CHECK_LIMIT: Duration = Duration::from_secs(4);
 
 /// Run `argv`, and kill it when it takes longer than `limit`. What it says
 /// goes to files, so that it never waits for a reader.
@@ -520,7 +609,55 @@ fn as_seen(root: &Path, name: &str, file: &Path, seen: &[u8]) -> Result<(Snapsho
 }
 
 /// Make the change and check it. `Ok` with what there is to tell.
-pub fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, String> {
+/// [`check_argv`] of a copy of `config` that holds `bytes`, in the same
+/// folder. What ssh says names `config`.
+fn check_copy(config: &Path, run: &Runner, name: &str, bytes: &[u8]) -> Result<Ran, String> {
+    let at = |e| failed(config, e);
+    let dir = config.parent().filter(|d| !d.as_os_str().is_empty());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".hdir-check-")
+        .tempfile_in(dir.unwrap_or(Path::new(".")))
+        .map_err(at)?;
+    tmp.write_all(bytes).map_err(at)?;
+    // (closed: ssh reads it; removed when dropped)
+    let copy = tmp.into_temp_path();
+    Ok(match run(&check_argv(&copy, name)) {
+        Ran::Failed(why) => {
+            Ran::Failed(why.replace(&copy.display().to_string(), &config.display().to_string()))
+        }
+        other => other,
+    })
+}
+
+/// The first lines of what ssh said.
+fn first_lines(why: &str) -> String {
+    let lines = why.lines().map(str::trim).filter(|l| !l.is_empty());
+    let lines: Vec<String> = lines
+        .take(3)
+        .map(|l| l.chars().take(200).collect())
+        .collect();
+    lines.join(" / ")
+}
+
+fn already_unreadable(why: &str) -> String {
+    let why = first_lines(why);
+    crate::tr!(
+        "ssh가 이미 이 설정을 읽지 못함. 에디터로 열어(F4) 고치세요: {why}",
+        "ssh could not read the config as it was. Open it in the editor (F4): {why}"
+    )
+}
+
+#[cfg(test)]
+fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, String> {
+    apply_gated(root, run, op, &Gate::default())
+}
+
+pub fn apply_gated(
+    root: &Path,
+    run: &Runner,
+    op: &Op,
+    gate: &Gate,
+) -> Result<Option<String>, String> {
     let (snap, unsafe_to_run, text, checked) = match op {
         Op::Add(new) => {
             let (found, unsafe_to_run) = locate(root, &new.name);
@@ -554,7 +691,35 @@ pub fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, Strin
     if snap.bytes.as_deref() == Some(text.as_bytes()) {
         return Ok(None);
     }
-    replace(&snap, &backup_path(&snap.path, root), text.as_bytes())?;
+    let (name, new) = checked;
+    if gate.given_up() {
+        return Err(gave_up());
+    }
+    // The config itself is checked as a copy before anything is written. An
+    // included file cannot be: `-F` has to name the config.
+    let main = snap.path == root;
+    let mut said = None;
+    if main && !unsafe_to_run {
+        make_folder(&snap.real).map_err(|e| failed(&snap.real, e))?;
+        match check_copy(&snap.real, run, name, text.as_bytes())? {
+            Ran::Failed(why) => {
+                let was = snap.bytes.as_deref();
+                let was = was.map(|b| check_copy(&snap.real, run, name, b));
+                return Err(match was.transpose()? {
+                    Some(Ran::Failed(old)) => already_unreadable(&old),
+                    _ => {
+                        let why = first_lines(&why);
+                        crate::tr!(
+                            "ssh가 새 설정을 읽지 못해 쓰지 않음: {why}",
+                            "Not written, ssh cannot read it: {why}"
+                        )
+                    }
+                });
+            }
+            ran => said = Some(ran),
+        }
+    }
+    replace(&snap, &backup_path(&snap.path, root), text.as_bytes(), gate)?;
     let skipped = |why: &str| {
         Some(crate::tr!(
             "ssh -G 확인 건너뜀 ({why})",
@@ -567,20 +732,28 @@ pub fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, Strin
             "Match exec, or an Include hdir cannot follow",
         )));
     }
-    let (name, new) = checked;
-    match run(&check_argv(root, name)) {
+    let argv = check_argv(root, name);
+    match said.unwrap_or_else(|| run(&argv)) {
         Ran::Missing => Ok(skipped(crate::i18n::t("ssh 없음", "no ssh here"))),
         Ran::TimedOut => Ok(skipped(crate::i18n::t(
             "ssh가 제때 답하지 않음",
             "ssh did not answer in time",
         ))),
+        // (only an included file gets here)
         Ran::Failed(why) => Err(match undo(&snap, text.as_bytes()) {
-            Ok(()) => crate::tr!(
-                "ssh가 읽지 못해 되돌림: {why}",
-                "Put back, ssh cannot read it: {why}"
-            ),
+            Ok(()) => match run(&argv) {
+                Ran::Failed(old) => already_unreadable(&old),
+                _ => {
+                    let why = first_lines(&why);
+                    crate::tr!(
+                        "ssh가 읽지 못해 되돌림: {why}",
+                        "Put back, ssh cannot read it: {why}"
+                    )
+                }
+            },
             Err(back) => {
                 let file = snap.real.display();
+                let why = first_lines(&why);
                 let before = match snap.bytes {
                     Some(_) => rolling(&backup_path(&snap.path, root))
                         .display()
@@ -675,10 +848,10 @@ mod tests {
         let last = root.with_file_name("config.hdir-bak.1");
         // one of the user's own is none of hdir's
         fs::write(root.with_file_name("config.bak"), "mine").unwrap();
-        replace(&read(&root).unwrap(), &bak, b"new").unwrap();
+        replace(&read(&root).unwrap(), &bak, b"new", &Gate::default()).unwrap();
         assert_eq!((text(&root), text(&bak)), ("new".into(), "old".into()));
         assert_eq!(text(&last), "old");
-        replace(&read(&root).unwrap(), &bak, b"newer").unwrap();
+        replace(&read(&root).unwrap(), &bak, b"newer", &Gate::default()).unwrap();
         // the first is kept for good, the last one rolls
         assert_eq!((text(&bak), text(&last)), ("old".into(), "new".into()));
         #[cfg(unix)]
@@ -705,14 +878,14 @@ mod tests {
         let snap = read(&root).unwrap();
         fs::write(&root, "theirs").unwrap();
         let bak = root.with_file_name("config.bak");
-        assert!(replace(&snap, &bak, b"new").is_err());
+        assert!(replace(&snap, &bak, b"new", &Gate::default()).is_err());
         assert_eq!(text(&root), "theirs");
         assert!(!bak.exists());
         // made meanwhile
         fs::remove_file(&root).unwrap();
         let snap = read(&root).unwrap();
         fs::write(&root, "theirs").unwrap();
-        assert!(replace(&snap, &bak, b"new").is_err());
+        assert!(replace(&snap, &bak, b"new", &Gate::default()).is_err());
         assert_eq!(text(&root), "theirs");
     }
 
@@ -725,12 +898,12 @@ mod tests {
         fs::write(&target, "old").unwrap();
         std::os::unix::fs::symlink(&target, &root).unwrap();
         let bak = root.with_file_name("config.bak");
-        replace(&read(&root).unwrap(), &bak, b"new").unwrap();
+        replace(&read(&root).unwrap(), &bak, b"new", &Gate::default()).unwrap();
         assert!(fs::symlink_metadata(&root).unwrap().is_symlink());
         assert_eq!(text(&target), "new");
         // a link to a file not made yet
         fs::remove_file(&target).unwrap();
-        replace(&read(&root).unwrap(), &bak, b"made").unwrap();
+        replace(&read(&root).unwrap(), &bak, b"made", &Gate::default()).unwrap();
         assert!(fs::symlink_metadata(&root).unwrap().is_symlink());
         assert_eq!(text(&target), "made");
     }
@@ -825,19 +998,135 @@ mod tests {
         assert_eq!(text(&root), "Include more\n");
     }
 
+    /// An ssh that rejects a config (the `-F` file, and what `root` includes)
+    /// with a line `bad`.
+    fn rejects(bad: &'static str, more: Option<PathBuf>) -> Runner {
+        Arc::new(move |argv| {
+            let mut read = text(Path::new(&argv[3]));
+            if let Some(more) = &more {
+                read += &text(more);
+            }
+            if read.contains(bad) {
+                let file = Path::new(&argv[3]).display();
+                Ran::Failed(format!("{file} line 3: bad\nterminating\n"))
+            } else {
+                Ran::Said(String::new())
+            }
+        })
+    }
+
     #[test]
-    fn what_ssh_rejects_is_put_back() {
+    fn the_main_config_is_checked_on_a_copy_before_it_is_written() {
         let (_t, root) = home();
         fs::write(&root, "Host a\n").unwrap();
-        let (run, asked) = says(Ran::Failed("line 3: bad".into()));
-        let why = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap_err();
+        let (seen, log) = (Arc::new(Mutex::new(Vec::new())), root.clone());
+        let got = Arc::clone(&seen);
+        let run: Runner = Arc::new(move |argv| {
+            let copy = PathBuf::from(&argv[3]);
+            #[cfg(unix)]
+            assert_eq!(mode(&copy), 0o600);
+            got.lock()
+                .unwrap()
+                .push((copy.clone(), text(&copy), text(&log)));
+            Ran::Said(String::new())
+        });
+        apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap();
+        let seen = seen.lock().unwrap();
+        let (copy, new, at_that_time) = &seen[0];
+        assert_ne!(copy, &root);
+        assert_eq!(copy.parent(), root.parent());
+        assert!(new.contains("Host web"), "{new}");
+        assert_eq!(at_that_time, "Host a\n", "not written yet");
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn what_ssh_rejects_is_not_written() {
+        let (_t, root) = home();
+        fs::write(&root, "Host a\n").unwrap();
+        let why = apply(
+            &root,
+            &rejects("HostName w", None),
+            &Op::Add(fields("web", "w")),
+        );
+        let why = why.unwrap_err();
         assert!(why.contains("line 3: bad"), "{why}");
+        // named as the config, not as the copy
+        assert!(why.contains(&format!("{} line 3", root.display())), "{why}");
         assert_eq!(text(&root), "Host a\n");
-        assert_eq!(asked.lock().unwrap()[0], check_argv(&root, "web"));
-        // a file it made is taken away again
-        fs::remove_file(&root).unwrap();
-        assert!(apply(&root, &run, &Op::Add(fields("web", "w"))).is_err());
-        assert!(!root.exists());
+        assert_eq!(names(root.parent().unwrap()), ["config"]);
+    }
+
+    #[test]
+    fn a_config_ssh_could_not_read_before_is_said_to_be_so() {
+        let (_t, root) = home();
+        fs::write(&root, "Include more\nBroken\n").unwrap();
+        let more = root.with_file_name("more");
+        fs::write(&more, "Host web\n").unwrap();
+        let run = rejects("Broken", Some(more.clone()));
+        let found = locate(&root, "web").0.unwrap();
+        for op in [
+            Op::Add(fields("b", "")),
+            Op::Edit {
+                name: "web".into(),
+                new: fields("web", "x"),
+                file: found.file.clone(),
+                seen: found.bytes.clone(),
+            },
+        ] {
+            let why = apply(&root, &run, &op).unwrap_err();
+            for part in ["이미", "line 3: bad", "terminating", "에디터"] {
+                assert!(why.contains(part), "{why}");
+            }
+        }
+        assert_eq!(text(&root), "Include more\nBroken\n");
+        assert_eq!(text(&more), "Host web\n");
+    }
+
+    #[test]
+    fn an_included_file_ssh_rejects_is_put_back() {
+        let (_t, root) = home();
+        fs::write(&root, "Include more\n").unwrap();
+        let more = root.with_file_name("more");
+        fs::write(&more, "Host web\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        let op = Op::Edit {
+            name: "web".into(),
+            new: fields("web", "w"),
+            file: found.file,
+            seen: found.bytes,
+        };
+        let why = apply(&root, &rejects("HostName w", Some(more.clone())), &op).unwrap_err();
+        assert!(why.contains("line 3: bad"), "{why}");
+        assert_eq!(text(&more), "Host web\n");
+    }
+
+    #[test]
+    fn a_job_given_up_writes_nothing() {
+        let (_t, root) = home();
+        fs::write(&root, "Host a\n").unwrap();
+        let gate = Gate::default();
+        assert!(gate.cancel());
+        let op = Op::Add(fields("web", "w"));
+        assert!(apply_gated(&root, &fine(), &op, &gate).is_err());
+        assert_eq!(names(root.parent().unwrap()), ["config"]);
+        assert_eq!(text(&root), "Host a\n");
+        // one that is writing cannot be given up
+        let gate = Gate::default();
+        assert!(gate.begin_write() && gate.begin_write());
+        assert!(gate.writing() && !gate.cancel());
+    }
+
+    #[test]
+    fn a_change_while_the_old_content_is_got_ready_is_left_alone() {
+        let (_t, root) = home();
+        fs::write(&root, "old").unwrap();
+        let snap = read(&root).unwrap();
+        fs::write(&root, "ours").unwrap();
+        let theirs = || fs::write(&root, "theirs").unwrap();
+        assert!(undo_after(&snap, b"ours", &theirs).is_err());
+        assert_eq!(text(&root), "theirs");
+        assert_eq!(names(root.parent().unwrap()), ["config"]);
     }
 
     #[test]
@@ -907,18 +1196,27 @@ mod tests {
     #[test]
     fn a_restore_that_fails_keeps_what_ssh_said_and_names_the_backup() {
         let (_t, root) = home();
-        fs::write(&root, "Host a\n").unwrap();
-        let file = root.clone();
+        fs::write(&root, "Include more\n").unwrap();
+        let more = root.with_file_name("more");
+        fs::write(&more, "Host web\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        let file = more.clone();
         // another program writes while ssh reads
         let run: Runner = Arc::new(move |_| {
             fs::write(&file, "theirs").unwrap();
             Ran::Failed("line 3: bad".into())
         });
-        let why = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap_err();
-        for part in ["line 3: bad", "config.hdir-bak.1"] {
+        let op = Op::Edit {
+            name: "web".into(),
+            new: fields("web", "w"),
+            file: found.file,
+            seen: found.bytes,
+        };
+        let why = apply(&root, &run, &op).unwrap_err();
+        for part in ["line 3: bad", ".more.hdir-bak.1"] {
             assert!(why.contains(part), "{why}");
         }
-        assert_eq!(text(&root), "theirs");
+        assert_eq!(text(&more), "theirs");
     }
 
     #[test]
@@ -1011,5 +1309,19 @@ mod tests {
         assert_eq!(found.block.refuse, Some(ssh_edit::Refuse::Unclear));
         assert!(apply(&root, &fine(), &Op::Add(fields("b", ""))).is_err());
         assert_eq!(fs::read(&root).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_job_is_given_up_until_the_very_last_step() {
+        let (_t, root) = home();
+        fs::write(&root, "old").unwrap();
+        let bak = root.with_file_name("config.bak");
+        let gate = Gate::default();
+        let late = || assert!(gate.cancel(), "not writing yet");
+        let snap = read(&root).unwrap();
+        assert!(replace_after(&snap, &bak, b"new", &gate, &late).is_err());
+        assert_eq!(text(&root), "old");
+        let left = names(root.parent().unwrap());
+        assert_eq!(left, ["config", "config.bak", "config.bak.1"]);
     }
 }

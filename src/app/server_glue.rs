@@ -2,14 +2,16 @@
 //! Every read and write of the ssh config and of `config.toml` is on a
 //! worker, and the file is read again right before anything is done with it.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use super::location_glue::Worker;
 use super::*;
 use crate::locations::Row;
 use crate::server_form::{Event as FormEvent, ServerForm, Target};
 use crate::servers::SshHost;
 use crate::ssh_edit::Fields;
-use crate::ssh_store::{self, Located, Op, Ran, Runner};
+use crate::ssh_store::{self, Gate, Located, Op, Ran, Runner};
 
 /// What can be done with a row, in the order of the action menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,14 +36,14 @@ impl Act {
 
 /// Why a host is being looked up.
 #[derive(Debug, Clone, Copy)]
-enum Want {
+pub(super) enum Want {
     Menu,
     Edit,
     Delete,
     Open,
 }
 
-enum Done {
+pub(super) enum Done {
     Host {
         want: Want,
         name: String,
@@ -71,16 +73,38 @@ pub(crate) struct ServerUi {
     back: (usize, String),
     /// The one job under way.
     job: Option<Receiver<Done>>,
+    /// Of the job: since when, whether it writes, and whether it still may.
+    since: Instant,
+    saves: bool,
+    gate: Arc<Gate>,
+    /// Job threads alive, those given up that still hang included.
+    threads: Arc<AtomicUsize>,
     /// The editor queued is for a server: read the hosts again after it.
     pub(super) editing: bool,
     pub(super) reread: bool,
+    /// A job that takes longer is given up.
+    pub(super) limit: std::time::Duration,
 }
 
 impl ServerUi {
+    /// A save or delete is under way: quitting waits for it.
+    pub(super) fn saving(&self) -> bool {
+        self.saves && self.job.is_some()
+    }
+
     /// A job is under way.
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// As if a job were under way (the sender keeps it so).
+    #[cfg(test)]
+    pub(super) fn occupy(&mut self) -> impl Sized + use<> {
+        let (tx, rx) = mpsc::channel::<Done>();
+        self.job = Some(rx);
+        self.since = Instant::now();
+        tx
     }
 }
 
@@ -91,14 +115,26 @@ impl Default for ServerUi {
             run: Arc::new(|_| Ran::Missing),
             back: (0, String::new()),
             job: None,
+            since: Instant::now(),
+            saves: false,
+            gate: Default::default(),
+            threads: Default::default(),
             editing: false,
             reread: false,
+            limit: std::time::Duration::from_secs(15),
         }
     }
 }
 
 fn busy_text() -> &'static str {
     crate::i18n::t("작업 진행 중", "Operation in progress")
+}
+
+fn died_text() -> &'static str {
+    crate::i18n::t(
+        "작업이 갑자기 끝남: ssh 설정 파일을 확인하세요",
+        "The job ended all of a sudden: check the ssh config file",
+    )
 }
 
 fn entry_text() -> &'static str {
@@ -261,21 +297,93 @@ impl App {
         }
     }
 
-    fn spawn_server_job(&mut self, job: impl FnOnce() -> Done + Send + 'static) -> bool {
-        if self.server_ui.job.is_some() {
+    pub(super) fn spawn_server_job(
+        &mut self,
+        saves: bool,
+        job: impl FnOnce(&Gate) -> Done + Send + 'static,
+    ) -> bool {
+        let count = &self.server_ui.threads;
+        // (two: one given up, and one that still works)
+        let free = self.server_ui.job.is_none();
+        let Some(done) = free.then(|| Worker::start(count, 2)).flatten() else {
             self.status = Some(busy_text().into());
             return false;
-        }
+        };
         let (tx, rx) = mpsc::channel();
+        let lang = crate::i18n::lang();
+        let gate: Arc<Gate> = Default::default();
+        let own = Arc::clone(&gate);
         let worker = std::thread::Builder::new().name("hdir-servers".into());
         let started = worker.spawn(move || {
-            let _ = tx.send(job());
+            let sent = crate::i18n::with_lang(lang, || job(&own));
+            drop(done);
+            let _ = tx.send(sent);
         });
         match started {
-            Ok(_) => self.server_ui.job = Some(rx),
-            Err(e) => self.status = Some(e.to_string()),
+            Ok(_) => {
+                self.server_ui.job = Some(rx);
+                self.server_ui.since = Instant::now();
+                self.server_ui.saves = saves;
+                self.server_ui.gate = gate;
+                true
+            }
+            Err(e) => {
+                self.status = Some(e.to_string());
+                false
+            }
         }
-        self.server_ui.job.is_some()
+    }
+
+    /// The job ended without an answer: say why, in the form if it waits.
+    fn server_job_failed(&mut self, why: &str) {
+        self.status = Some(why.to_string());
+        if let Some(form) = self.server_ui.form.as_mut() {
+            form.saving = false;
+            form.error = Some(why.to_string());
+        }
+    }
+
+    /// For the quit: wait until `end` for a save or delete under way, so that
+    /// a file ssh rejects is still put back. `false` = it did not end well.
+    pub(super) fn finish_server_write(
+        &mut self,
+        end: Instant,
+        err: &mut dyn std::io::Write,
+    ) -> bool {
+        while self.server_ui.saving() {
+            let Some(rx) = &self.server_ui.job else {
+                break;
+            };
+            let trouble = match rx.try_recv() {
+                Ok(Done::Wrote { result, .. }) => result.err(),
+                Ok(_) | Err(TryRecvError::Disconnected) => Some(died_text().to_string()),
+                Err(TryRecvError::Empty) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(TryRecvError::Empty) if self.server_ui.gate.cancel() => Some(
+                    crate::i18n::t(
+                        "저장이 끝나지 않아 ssh 설정은 그대로 둠",
+                        "The save did not end: the ssh config is left as it was",
+                    )
+                    .to_string(),
+                ),
+                Err(TryRecvError::Empty) => Some(
+                    crate::i18n::t(
+                        "저장이 끝나기 전에 종료함: ssh 설정을 확인하세요",
+                        "Quit before the save ended: check the ssh config",
+                    )
+                    .to_string(),
+                ),
+            };
+            self.server_ui.job = None;
+            if let Some(why) = trouble {
+                let why = crate::compare_view::sanitize(&why.replace('\n', " "));
+                let _ = writeln!(err, "hdir: {why}");
+                return false;
+            }
+        }
+        true
     }
 
     fn look_for_host(&mut self, want: Want, name: String) {
@@ -283,7 +391,7 @@ impl App {
             self.status = Some(no_config().into());
             return;
         };
-        self.spawn_server_job(move || {
+        self.spawn_server_job(false, move |_| {
             let found = ssh_store::locate(&root, &name).0.map(Box::new);
             Done::Host { want, name, found }
         });
@@ -294,7 +402,7 @@ impl App {
         let Some(dir) = self.config_dir.clone() else {
             return;
         };
-        self.spawn_server_job(move || {
+        self.spawn_server_job(false, move |_| {
             let (config, _) = config::load_config(Some(&dir));
             let line = config
                 .servers
@@ -380,16 +488,13 @@ impl App {
             return false;
         };
         let run = Arc::clone(&self.server_ui.run);
-        let lang = crate::i18n::lang();
         let deleted = matches!(op, Op::Delete { .. });
-        self.spawn_server_job(move || {
-            crate::i18n::with_lang(lang, || Done::Wrote {
-                name,
-                panel,
-                deleted,
-                result: ssh_store::apply(&root, &run, &op),
-                hosts: crate::servers::load_ssh_config(&root),
-            })
+        self.spawn_server_job(true, move |gate| Done::Wrote {
+            name,
+            panel,
+            deleted,
+            result: ssh_store::apply_gated(&root, &run, &op, gate),
+            hosts: crate::servers::load_ssh_config(&root),
         })
     }
 
@@ -408,7 +513,13 @@ impl App {
                 file,
                 seen,
             };
-            self.write_servers(op, name.clone(), panel);
+            if !self.write_servers(op, name.clone(), panel) {
+                let shown = crate::search_view::clean(&name);
+                self.status = Some(crate::tr!(
+                    "다른 작업 중이라 삭제하지 않음: {shown}",
+                    "Another job is under way: {shown} was not deleted"
+                ));
+            }
         }
         let query = self.server_ui.back.1.clone();
         self.menu = Some(self.location_menu_on(panel, query, Some(&name)));
@@ -421,10 +532,22 @@ impl App {
         };
         let done = match rx.try_recv() {
             Ok(done) => done,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => {
+                let late = self.server_ui.since.elapsed() >= self.server_ui.limit;
+                // (one that is writing is waited for)
+                if !late || !self.server_ui.gate.cancel() {
+                    return false;
+                }
+                self.server_ui.job = None;
+                self.server_job_failed(crate::i18n::t(
+                    "설정을 읽지 못함 (응답 없음)",
+                    "Could not read the config (no answer)",
+                ));
+                return true;
+            }
             Err(TryRecvError::Disconnected) => {
                 self.server_ui.job = None;
-                self.server_ui.form = None;
+                self.server_job_failed(died_text());
                 return true;
             }
         };

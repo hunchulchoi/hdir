@@ -122,7 +122,9 @@ fn parse(line: &str) -> Parsed {
 
 /// `value` as it is written after a keyword.
 fn quoted(value: &str) -> String {
-    let quote = value.is_empty() || value.contains([' ', '\t', '#', '"', '\'']);
+    // (a `=` first would be taken for the one after the keyword)
+    let quote =
+        value.is_empty() || value.starts_with('=') || value.contains([' ', '\t', '#', '"', '\'']);
     let mut out = String::new();
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
@@ -602,6 +604,8 @@ mod tests {
             r"\\share\k",
             "a#b",
             r#"\""#,
+            "=x",
+            "= y",
         ] {
             let text = edit("Host w\n", "w", &f("w", "", "", "", value)).unwrap();
             assert_eq!(fields(&text, "w").key, value, "{text:?}");

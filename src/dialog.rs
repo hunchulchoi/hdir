@@ -439,7 +439,7 @@ fn cw(c: char) -> usize {
 
 /// `s` cut into lines of at most `width` columns (display width): at the last
 /// space that fits, else anywhere (Korean runs, long names).
-fn wrap_line(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if s.width() <= width {
         return vec![s.to_string()];

@@ -143,6 +143,8 @@ impl ServerForm {
     }
 }
 
+/// A longer error is cut after these.
+const NOTE_ROWS: usize = 6;
 const WIDTH: u16 = 72;
 
 /// The part of `value` that fits `room` columns with the cursor in it: what
@@ -169,11 +171,19 @@ fn window(value: &str, cursor: usize, room: usize) -> (String, String, String) {
 
 pub fn render(frame: &mut Frame, form: &ServerForm, theme: &Theme) {
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
-    let area = crate::dialog::centered(
-        frame.area(),
-        frame.area().width.min(WIDTH),
-        frame.area().height.min(LABELS as u16 + 4),
-    );
+    let width = frame.area().width.min(WIDTH);
+    let note = if form.saving {
+        Some(crate::i18n::t("저장 중…", "Saving…").to_string())
+    } else {
+        form.error.as_deref().map(crate::search_view::clean)
+    };
+    let note = note.map_or_else(Vec::new, |n| {
+        let mut rows = crate::dialog::wrap_line(&n, (width as usize).saturating_sub(3));
+        rows.truncate(NOTE_ROWS);
+        rows
+    });
+    let height = LABELS + 3 + note.len().max(1);
+    let area = crate::dialog::centered(frame.area(), width, frame.area().height.min(height as u16));
     crate::dialog::clear(frame, area);
     let title = match form.target {
         Target::Add => crate::i18n::t("서버 추가", "Add server"),
@@ -215,16 +225,8 @@ pub fn render(frame: &mut Frame, form: &ServerForm, theme: &Theme) {
             Line::from(spans)
         })
         .collect();
-    let note = if form.saving {
-        Some(crate::i18n::t("저장 중…", "Saving…").to_string())
-    } else {
-        form.error.clone()
-    };
     lines.push(Line::default());
-    if let Some(note) = note {
-        let note = crate::ui::tail_width(&note, inside.saturating_sub(1));
-        lines.push(Line::from(format!(" {note}")));
-    }
+    lines.extend(note.into_iter().map(|row| Line::from(format!(" {row}"))));
     // a low screen keeps the field typed into
     let shown = (area.height as usize).saturating_sub(2);
     let skip = (form.field + 1).saturating_sub(shown.max(1));
@@ -344,5 +346,12 @@ mod tests {
         for (w, h) in [(20, 5), (1, 1), (40, 3)] {
             drawn(&f, w, h);
         }
+    }
+    #[test]
+    fn a_long_error_is_shown_from_its_first_word_to_its_last() {
+        let mut f = ServerForm::new(Target::Add, Fields::default());
+        f.error = Some(format!("BEGIN {}END", "word ".repeat(30)));
+        let shown = drawn(&f, 80, 24);
+        assert!(shown.contains("BEGIN") && shown.contains("END"), "{shown}");
     }
 }

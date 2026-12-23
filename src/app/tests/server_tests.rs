@@ -526,3 +526,151 @@ fn a_save_does_not_wait_on_the_ui_thread() {
     release.send(()).unwrap();
     until(&mut h.app, |a| !a.server_ui.busy());
 }
+
+/// An `ssh -G` that waits to be told what to answer.
+fn held(app: &mut App) -> std::sync::mpsc::Sender<Ran> {
+    let (answer, hold) = std::sync::mpsc::channel::<Ran>();
+    let hold = Mutex::new(hold);
+    app.server_ui.run = Arc::new(move |_| {
+        let wait = Duration::from_secs(30);
+        hold.lock()
+            .unwrap()
+            .recv_timeout(wait)
+            .unwrap_or(Ran::Said(String::new()))
+    });
+    answer
+}
+
+/// The form of a new host `web`, saved and not answered yet.
+fn saving(h: &mut Home) -> std::sync::mpsc::Sender<Ran> {
+    let answer = held(&mut h.app);
+    on(&mut h.app, "로컬");
+    choose(&mut h.app, "추가");
+    form(&mut h.app);
+    keys(&mut h.app, "web");
+    h.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    answer
+}
+
+#[test]
+fn a_job_past_its_limit_is_given_up_and_never_writes() {
+    let mut h = home("Host a\n");
+    let answer = saving(&mut h);
+    // (only now: the reads that opened the form take as long as they take)
+    h.app.server_ui.limit = Duration::from_millis(50);
+    until(&mut h.app, |a| !a.server_ui.busy());
+    let shown = h.app.server_ui.form.as_ref().expect("the form stays");
+    assert!(!shown.saving);
+    assert!(
+        shown.error.as_deref().unwrap().contains("읽지 못"),
+        "{shown:?}"
+    );
+    answer.send(Ran::Said(String::new())).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(h.text(), "Host a\n");
+}
+
+#[test]
+fn quitting_in_the_check_of_the_main_config_writes_nothing() {
+    let mut h = home("Host a\n");
+    let answer = saving(&mut h);
+    let mut err = Vec::new();
+    h.app.quit_jobs(Duration::from_millis(50), &mut err);
+    answer.send(Ran::Said(String::new())).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(h.text(), "Host a\n");
+}
+
+#[test]
+fn quitting_waits_for_an_included_file_to_be_put_back() {
+    let mut h = home("Include more\n");
+    let more = h.ssh.with_file_name("more");
+    fs::write(&more, "Host web\n").unwrap();
+    let answer = held(&mut h.app);
+    on(&mut h.app, "web");
+    choose(&mut h.app, "편집");
+    form(&mut h.app);
+    press(&mut h.app, KeyCode::Tab);
+    keys(&mut h.app, "new");
+    h.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let start = Instant::now();
+    while fs::read_to_string(&more).unwrap() == "Host web\n" {
+        assert!(start.elapsed() < Duration::from_secs(30), "not written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // ssh rejects the new one, then reads the old one
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        answer.send(Ran::Failed("bad".into())).unwrap();
+        answer.send(Ran::Said(String::new())).unwrap();
+    });
+    let mut err = Vec::new();
+    h.app.quit_jobs(Duration::from_secs(30), &mut err);
+    assert_eq!(fs::read_to_string(&more).unwrap(), "Host web\n");
+    later.join().unwrap();
+}
+
+#[test]
+fn quitting_during_a_save_is_asked_about() {
+    let mut h = home("");
+    h.app.settings.confirm_quit = false;
+    let answer = saving(&mut h);
+    h.app.request_quit();
+    assert!(h.app.running, "asked first");
+    drop(answer);
+}
+
+#[test]
+fn a_worker_that_dies_leaves_the_form_to_say_so() {
+    let mut h = home("");
+    h.app.server_ui.run = Arc::new(|_| panic!("the check blew up"));
+    on(&mut h.app, "로컬");
+    choose(&mut h.app, "추가");
+    form(&mut h.app);
+    keys(&mut h.app, "web");
+    save(&mut h.app);
+    let shown = h.app.server_ui.form.as_ref().expect("the form stays");
+    assert!(
+        shown.error.as_deref().unwrap().contains("확인"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_delete_that_cannot_run_is_told() {
+    let mut h = home(TWO);
+    on(&mut h.app, "web");
+    press(&mut h.app, KeyCode::Delete);
+    until(&mut h.app, |a| a.dialog.is_some());
+    let _busy = h.app.server_ui.occupy();
+    press(&mut h.app, KeyCode::Char('y'));
+    std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
+    press(&mut h.app, KeyCode::Enter);
+    let status = h.app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("삭제하지") && status.contains("web"),
+        "{status}"
+    );
+    assert_eq!(h.text(), TWO);
+}
+
+#[test]
+fn a_job_speaks_the_language_of_the_screen() {
+    use crate::i18n::{Lang, with_lang};
+    let mut h = home("");
+    let (said, heard) = std::sync::mpsc::channel();
+    with_lang(Lang::En, || {
+        h.app.spawn_server_job(false, move |_| {
+            said.send(crate::i18n::lang()).unwrap();
+            crate::app::server_glue::Done::Entry {
+                name: String::new(),
+                file: PathBuf::new(),
+                line: None,
+            }
+        })
+    });
+    let lang = heard.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(lang == Lang::En);
+}

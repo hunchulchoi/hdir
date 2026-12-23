@@ -19,11 +19,11 @@ const MAX_READS: usize = 2;
 const MAX_DRIVE_WORKERS: usize = 6;
 
 /// A thread counted while it lives.
-struct Worker(Arc<AtomicUsize>);
+pub(super) struct Worker(Arc<AtomicUsize>);
 
 impl Worker {
     /// `None`: `count` is at `limit` already.
-    fn start(count: &Arc<AtomicUsize>, limit: usize) -> Option<Worker> {
+    pub(super) fn start(count: &Arc<AtomicUsize>, limit: usize) -> Option<Worker> {
         if count.load(Ordering::SeqCst) >= limit {
             return None;
         }

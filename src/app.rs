@@ -6683,9 +6683,10 @@ impl App {
         let left = end.saturating_duration_since(Instant::now());
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
+        let saved = self.finish_server_write(end, err);
         let over = self.finish_jobs_by(end);
         let problems = std::mem::take(&mut self.quit_problems);
-        let clean = clean && problems.is_empty();
+        let clean = saved && clean && problems.is_empty();
         for p in &problems {
             let _ = writeln!(
                 err,
@@ -6865,6 +6866,7 @@ impl App {
                 .is_some_and(|t| t.kind.changes_something())
             || self.pack.is_some()
             || self.perm.is_some()
+            || self.server_ui.saving()
             || self.has_uploads()
     }
 
@@ -6891,6 +6893,11 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.server_ui.saving() {
+            lines.push(
+                crate::i18n::t("ssh 설정을 저장하는 중", "The ssh config is being saved").into(),
+            );
+        }
         let (running, waiting) = (
             self.queue.running().is_some() as usize,
             self.queue.waiting(),
