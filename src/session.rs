@@ -997,8 +997,8 @@ pub fn control_path(cache_dir: Option<&Path>, uid: u32) -> PathBuf {
 /// Create the control socket directory with mode 0700. An existing directory
 /// is only accepted when it is a real directory (never a symlink) owned by the
 /// current user. One that is open to others is closed: older hdir made it so
-/// when the update check came first. If others could write in it and something
-/// of theirs is there, it is refused.
+/// when the update check came first. While something of another user is there
+/// it is refused, whatever its mode is now: that may be a socket.
 pub fn ensure_control_dir(path: &Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
@@ -1016,12 +1016,11 @@ pub fn ensure_control_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether nothing in a folder of mode `mode` can be from another user than
-/// `uid`: others could not write in it, or no owner of what is there is one
-/// (root is none: it can do anything anyway).
+/// Whether nothing is of another user than `uid` (root is none: it can do
+/// anything anyway).
 #[cfg(unix)]
-fn no_strangers(mode: u32, uid: u32, mut owners: impl Iterator<Item = u32>) -> bool {
-    mode & 0o022 == 0 || owners.all(|o| o == uid || o == 0)
+fn no_strangers(uid: u32, owners: &[u32]) -> bool {
+    owners.iter().all(|&o| o == uid || o == 0)
 }
 
 /// The owners of what is in `dir`. What goes away meanwhile is left out.
@@ -1043,15 +1042,24 @@ fn owners_in(dir: &Path) -> std::io::Result<Vec<u32>> {
 #[cfg(unix)]
 fn close_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let deny = |why: &str| {
+    let deny = |why: &str, what_to_do: &str| {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{}: {why}", dir.display()),
+            format!("{}: {why}. {what_to_do}", dir.display()),
         ))
     };
+    let made_anew = crate::i18n::t(
+        "이 폴더를 지우면 새로 만듭니다(sudo가 필요할 수 있음)",
+        "Remove this folder, and it is made anew (that may need sudo)",
+    );
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    let not_ours = || deny(crate::i18n::t("소유자가 다름", "owned by someone else"));
+    let not_ours = || {
+        deny(
+            crate::i18n::t("소유자가 다름", "owned by someone else"),
+            made_anew,
+        )
+    };
     // (one of another user may not even open)
     let seen = std::fs::symlink_metadata(dir)?;
     if seen.is_dir() && seen.uid() != uid {
@@ -1065,10 +1073,10 @@ fn close_dir(dir: &Path) -> std::io::Result<()> {
     let folder = match opened {
         Ok(f) => f,
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
-            return deny(crate::i18n::t(
-                "실제 디렉터리가 아님",
-                "not a real directory",
-            ));
+            return deny(
+                crate::i18n::t("실제 디렉터리가 아님", "not a real directory"),
+                made_anew,
+            );
         }
         Err(e) => return Err(e),
     };
@@ -1076,30 +1084,31 @@ fn close_dir(dir: &Path) -> std::io::Result<()> {
     if meta.uid() != uid {
         return not_ours();
     }
-    let mode = meta.permissions().mode() & 0o7777;
-    if mode & 0o077 == 0 {
-        return Ok(());
-    }
     // closed first: nothing can be put in after it was looked through
-    let set = |mode| folder.set_permissions(std::fs::Permissions::from_mode(mode));
-    set(mode & 0o700)?;
-    if folder.metadata()?.permissions().mode() & 0o077 != 0 {
-        return deny(crate::i18n::t(
-            "권한이 너무 넓음 (0700 필요)",
-            "permissions too open (0700 required)",
-        ));
+    let open = |m: &std::fs::Metadata| m.permissions().mode() & 0o077 != 0;
+    if open(&meta) {
+        let mode = meta.permissions().mode() & 0o700;
+        folder.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        if open(&folder.metadata()?) {
+            return deny(
+                crate::i18n::t(
+                    "권한이 너무 넓음 (0700 필요)",
+                    "permissions too open (0700 required)",
+                ),
+                crate::i18n::t(
+                    "이 디스크에서는 권한을 바꿀 수 없으니 XDG_CACHE_HOME을 로컬 디스크의 폴더로 정하세요",
+                    "This disk does not keep permissions: set XDG_CACHE_HOME to a folder on a local disk",
+                ),
+            );
+        }
     }
-    let owners = owners_in(dir);
-    if matches!(&owners, Ok(o) if no_strangers(mode, uid, o.iter().copied())) {
-        return Ok(());
+    if !no_strangers(uid, &owners_in(dir)?) {
+        return deny(
+            crate::i18n::t("다른 사용자의 파일이 있음", "has files of another user"),
+            made_anew,
+        );
     }
-    // open again, or the next time would take it for a good one
-    set(mode)?;
-    owners?;
-    deny(crate::i18n::t(
-        "다른 사용자의 파일이 있음 (폴더를 지우면 새로 만듦)",
-        "has files of another user (remove the folder, and it is made anew)",
-    ))
+    Ok(())
 }
 
 /// Is the ControlMaster for `t` alive (`ssh -O check` exits 0)?
@@ -1539,29 +1548,26 @@ mod tests {
         }
     }
 
-    /// In a folder that others could write in, a socket may be theirs.
+    /// A socket of another user would be trusted.
     #[cfg(unix)]
     #[test]
-    fn a_folder_with_a_file_of_another_user_is_refused_once_others_could_write() {
-        for (mode, owners, ok) in [
-            (0o755, [1000, 1000], true),
-            (0o775, [1000, 1000], true),
-            (0o775, [1000, 1001], false),
-            (0o757, [1002, 1000], false),
-            (0o775, [1000, 0], true),
-            (0o700, [1000, 1001], true),
-            (0o755, [1000, 1001], true),
+    fn only_files_of_this_user_and_root_are_accepted() {
+        for (owners, ok) in [
+            (&[][..], true),
+            (&[1000, 1000], true),
+            (&[1000, 0], true),
+            (&[1000, 1001], false),
+            (&[1002, 1000], false),
         ] {
-            let safe = no_strangers(mode, 1000, owners.into_iter());
-            assert_eq!(safe, ok, "{mode:o} {owners:?}");
+            assert_eq!(no_strangers(1000, owners), ok, "{owners:?}");
         }
     }
 
     /// Only root can make a file of another user: tried where the tests run as
-    /// root, and nothing is checked elsewhere.
+    /// root (or with `fakeroot`), and nothing is checked elsewhere.
     #[cfg(unix)]
     #[test]
-    fn a_refused_folder_is_left_open_as_it_was() {
+    fn a_folder_with_a_file_of_another_user_is_refused_until_it_is_gone() {
         use std::os::unix::fs::{PermissionsExt, chown};
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("d");
@@ -1571,16 +1577,23 @@ mod tests {
         if chown(&planted, Some(12345), None).is_err() {
             return;
         }
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        for _ in 0..2 {
-            assert!(ensure_control_dir(&dir.join("cm-%C")).is_err());
-            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o777);
+        let sock = dir.join("cm-%C");
+        // also once hdir, or the user, has closed the folder
+        for mode in [0o777, 0o755, 0o700] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            for _ in 0..2 {
+                let e = ensure_control_dir(&sock).unwrap_err().to_string();
+                assert!(e.contains("다른 사용자의 파일이 있음"), "{mode:o} {e}");
+                assert!(e.contains("지우면 새로 만듭니다"), "{e}");
+                assert!(e.starts_with(dir.to_str().unwrap()), "{e}");
+            }
         }
         std::fs::remove_file(&planted).unwrap();
-        ensure_control_dir(&dir.join("cm-%C")).unwrap();
+        ensure_control_dir(&sock).unwrap();
         chown(&dir, Some(12345), None).unwrap();
-        let e = ensure_control_dir(&dir.join("cm-%C")).unwrap_err();
-        assert!(e.to_string().contains("소유자가 다름"), "{e}");
+        let e = ensure_control_dir(&sock).unwrap_err().to_string();
+        assert!(e.contains("소유자가 다름"), "{e}");
+        assert!(e.contains("지우면 새로 만듭니다"), "{e}");
     }
 
     /// The order on a new computer: the first start checks for an update, and
@@ -1593,7 +1606,7 @@ mod tests {
         const CHILD: &str = "HDIR_TEST_UMASK_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = "session::tests::the_update_check_leaves_a_folder_that_ssh_can_use";
-            for umask in ["022", "002", "000"] {
+            for umask in ["022", "002", "000", "277"] {
                 let out = std::process::Command::new("sh")
                     .args([
                         "-c",
@@ -1613,12 +1626,16 @@ mod tests {
             return;
         }
         let t = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let writers: [fn(&Path); 2] = [
             crate::update::keep_answer_in,
             crate::restore::note_failure_in,
         ];
         for (n, write) in writers.iter().enumerate() {
-            let dir = t.path().join(format!("cache {n}/hdir"));
+            let cache = t.path().join(format!("cache {n}"));
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let dir = cache.join("hdir");
             write(&dir);
             assert!(dir.read_dir().unwrap().next().is_some());
             let mode = dir.metadata().unwrap().permissions().mode() & 0o777;
@@ -2340,6 +2357,7 @@ mod tests {
             close_dir(&link).unwrap_err().to_string()
         });
         assert!(e.contains("not a real directory"), "{e}");
+        assert!(e.contains("Remove this folder"), "{e}");
         let ko = close_dir(&link).unwrap_err().to_string();
         assert!(ko.contains("실제 디렉터리가 아님"), "{ko}");
     }

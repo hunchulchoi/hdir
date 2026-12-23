@@ -1161,12 +1161,21 @@ pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
 pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     if !dir.is_dir() {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         // (what is made on the way is as private)
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         not_lost(dir)?;
-        return builder.create(real_dir(dir)?).map_err(|e| e.to_string());
+        let dir = real_dir(dir)?;
+        let made = builder.create(&dir).and_then(|()| {
+            // (an odd umask takes from what this user may do, too)
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&dir)?
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+        });
+        return made.map_err(|e| e.to_string());
     }
     make_dir(dir)
 }
