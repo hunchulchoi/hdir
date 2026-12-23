@@ -1,5 +1,6 @@
-//! Which font files the GUI loads. Pure: the caller says which files exist.
+//! Which font files the GUI loads. Pure: the caller finds and loads them.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -7,19 +8,26 @@ use crate::i18n::{Lang, lang};
 
 /// The files to load and what they mean for the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FontChoice {
+pub struct FontChoice<T> {
     /// Regular faces in fallback order; the first one sets the cell size.
-    pub regular: Vec<PathBuf>,
+    pub regular: Vec<T>,
     /// Bold faces, may be empty (bold is then faked).
-    pub bold: Vec<PathBuf>,
+    pub bold: Vec<T>,
     /// The last fallback, read only when a character is missing from every
     /// font before it: Malgun Gothic (13 MB) on Windows for a family that has
     /// Hangul itself; elsewhere the OS Hangul font, whatever the main font.
     pub lazy: Option<PathBuf>,
     /// The main font is a Nerd Font, so `icons = auto` means on.
     pub nerd: bool,
-    /// The main font is the file the user named: it is loaded as it is.
-    pub users: bool,
+}
+
+/// How a file is to be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    /// The file the user named: taken as it is (face 0, default instance).
+    AsIs,
+    /// A file the search found: its regular face and weight.
+    Searched,
 }
 
 /// Which font folders and font names apply.
@@ -233,93 +241,96 @@ const HANGUL_FALLBACK: &str = "malgun.ttf";
 /// Where the installed font `name` of folder `dir` is, if there is one.
 pub type Find<'a> = &'a dyn Fn(&Path, &str) -> Option<PathBuf>;
 
-/// Pick fonts. `dirs` are the folders to look in, in order of preference
-/// (see [`font_dirs`]), `custom` is a file the user named (taken as spelled),
-/// `exists` tells whether a path is a readable file and `find` looks up an
-/// installed font.
-pub fn choose_fonts(
+/// Pick and load fonts. `dirs` are the folders to look in, in order of
+/// preference (see [`font_dirs`]), `custom` is a file the user named (taken as
+/// spelled), `find` looks up an installed font and `load` reads and checks a
+/// file. A file that will not load gives way to the next candidate and `warn`
+/// is told; no file is loaded twice.
+pub fn choose_fonts<T>(
     os: Os,
     dirs: &[PathBuf],
     custom: Option<&Path>,
-    exists: &dyn Fn(&Path) -> bool,
     find: Find,
-) -> Option<FontChoice> {
+    load: &mut dyn FnMut(&Path, Load) -> Result<T, String>,
+    warn: &mut dyn FnMut(String),
+) -> Option<FontChoice<T>> {
     let find_in = |name: &str| dirs.iter().find_map(|d| find(d, name));
     let malgun = (os == Os::Windows)
         .then(|| find_in(HANGUL_FALLBACK))
         .flatten();
     let hangul = hangul_fonts(os).iter().find_map(|n| find_in(n));
-    // macOS and Linux always name their Hangul font (even D2Coding lacks
-    // some glyphs); it costs nothing until a glyph is missing. Windows has no
-    // entry there and keeps to the Malgun Gothic rule below.
-    // Malgun Gothic comes last for everything (even D2Coding lacks some
-    // Hangul). Where the main font has none it is part of the list; otherwise
-    // it is only named, and read when a character needs it.
-    let with_fallback = |main: PathBuf, has_hangul: bool| {
-        let mut regular = vec![main];
-        if has_hangul {
-            (regular, malgun.clone().or_else(|| hangul.clone()))
-        } else {
-            regular.extend(malgun.clone());
-            (regular, hangul.clone())
+
+    let mut broken = HashSet::new();
+    let mut attempt = |path: &Path, how: Load| -> Option<T> {
+        if broken.contains(path) {
+            return None;
         }
+        load(path, how)
+            .map_err(|why| {
+                let file = path.display();
+                warn(match how {
+                    Load::AsIs => {
+                        format!("{FONT_ENV}: {file}: {why}, using the installed fonts")
+                    }
+                    Load::Searched => format!("{file}: {why}, skipped"),
+                });
+                broken.insert(path.to_path_buf());
+            })
+            .ok()
     };
 
-    if let Some(file) = custom.filter(|f| exists(f)) {
+    // the main font: its path, the font, its family's bold names, whether it
+    // is a Nerd Font and whether it has Hangul of its own
+    let users = custom.and_then(|file| {
+        let font = attempt(file, Load::AsIs)?;
         let nerd = file
             .file_name()
             .is_some_and(|n| n.to_string_lossy().to_lowercase().contains("nerd"));
         // an unknown font may lack Hangul, Nerd or not
-        let (regular, lazy) = with_fallback(file.to_path_buf(), false);
-        return Some(FontChoice {
-            regular,
-            bold: Vec::new(),
-            lazy,
-            nerd,
-            users: true,
-        });
-    }
-    for fam in families(os) {
-        for dir in dirs {
-            let Some(regular) = fam.regular.iter().find_map(|n| find(dir, n)) else {
-                continue;
-            };
-            let bold = fam.bold.iter().filter_map(|n| find(dir, n)).collect();
-            let (regular, lazy) = with_fallback(regular, fam.hangul);
-            return Some(FontChoice {
-                regular,
-                bold,
-                lazy,
-                nerd: fam.nerd,
-                users: false,
-            });
-        }
-    }
-    None
-}
+        let bold: (&Path, &[&str]) = (Path::new(""), &[]);
+        Some((file.to_path_buf(), font, bold, nerd, false))
+    });
+    let (path, main, (bold_dir, bold_names), nerd, has_hangul) = users.or_else(|| {
+        families(os)
+            .iter()
+            .flat_map(|fam| dirs.iter().map(move |dir| (fam, dir)))
+            .flat_map(|(fam, dir)| fam.regular.iter().map(move |name| (fam, dir, name)))
+            .find_map(|(fam, dir, name)| {
+                let path = find(dir, name)?;
+                let font = attempt(&path, Load::Searched)?;
+                let bold = (dir.as_path(), fam.bold);
+                Some((path, font, bold, fam.nerd, fam.hangul))
+            })
+    })?;
 
-/// Whether `icons = auto` may count the font as Nerd: only when the file that
-/// is the Nerd Font was actually read (else a fallback became the main font).
-pub fn effective_nerd(nerd: bool, main_loaded: bool) -> bool {
-    nerd && main_loaded
+    let mut regular = vec![main];
+    let bold = bold_names
+        .iter()
+        .filter_map(|n| find(bold_dir, n))
+        .filter_map(|p| attempt(&p, Load::Searched))
+        .collect();
+    // macOS and Linux always name their Hangul font (even D2Coding lacks
+    // some glyphs); it costs nothing until a glyph is missing. Malgun Gothic
+    // (Windows) comes last for everything: part of the list where the main
+    // font has no Hangul, else only named.
+    let lazy = if has_hangul {
+        malgun.or(hangul)
+    } else {
+        let eager = malgun.filter(|m| *m != path);
+        regular.extend(eager.and_then(|p| attempt(&p, Load::Searched)));
+        hangul
+    };
+    Some(FontChoice {
+        regular,
+        bold,
+        // the main font again would add nothing
+        lazy: lazy.filter(|l| *l != path && !broken.contains(l)),
+        nerd,
+    })
 }
 
 /// Env var naming a font file to use instead of the installed ones.
 pub const FONT_ENV: &str = "HDIR_GUI_FONT";
-
-/// A note for the user when the font they named is not a readable file.
-pub fn custom_font_problem(
-    custom: Option<&Path>,
-    exists: &dyn Fn(&Path) -> bool,
-) -> Option<String> {
-    let file = custom?;
-    (!exists(file)).then(|| {
-        format!(
-            "{FONT_ENV}: {}: not a readable font file, using the installed fonts",
-            file.display()
-        )
-    })
-}
 
 /// The font folders of `os`, in order of preference.
 pub fn font_dirs(
@@ -328,6 +339,8 @@ pub fn font_dirs(
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
     let get = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    // like XDG: a relative HOME is ignored
+    let home = home.filter(|h| h.to_string_lossy().starts_with('/'));
     let dirs = match os {
         Os::Windows => vec![
             get("LOCALAPPDATA").map(|d| d.join("Microsoft/Windows/Fonts")),
@@ -359,7 +372,6 @@ pub fn font_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -370,21 +382,38 @@ mod tests {
         move |path| set.contains(path)
     }
 
-    fn probe(exists: &dyn Fn(&Path) -> bool) -> impl Fn(&Path, &str) -> Option<PathBuf> {
-        move |dir, name| Some(dir.join(name)).filter(|p| exists(p))
+    /// Choose where the files that `exists` are all good fonts, each loaded
+    /// as its own path.
+    fn run(
+        os: Os,
+        dirs: &[PathBuf],
+        custom: Option<&Path>,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<FontChoice<PathBuf>> {
+        choose_fonts(
+            os,
+            dirs,
+            custom,
+            &|d, n| Some(d.join(n)).filter(|p| exists(p)),
+            &mut |path, _| {
+                exists(path)
+                    .then(|| path.to_path_buf())
+                    .ok_or_else(|| "missing".to_string())
+            },
+            &mut |_| {},
+        )
     }
 
     const LOCAL: &str = "L/Fonts";
     const SYS: &str = "C:/Windows/Fonts";
 
-    fn choose(have: &[&str], custom: Option<&str>) -> Option<FontChoice> {
+    fn choose(have: &[&str], custom: Option<&str>) -> Option<FontChoice<PathBuf>> {
         let custom = custom.map(p);
-        choose_fonts(
+        run(
             Os::Windows,
             &[p(LOCAL), p(SYS)],
             custom.as_deref(),
             &files(have),
-            &probe(&files(have)),
         )
     }
 
@@ -544,26 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn nerd_needs_the_main_font_to_be_read() {
-        assert!(effective_nerd(true, true));
-        assert!(!effective_nerd(true, false));
-        assert!(!effective_nerd(false, true));
-        assert!(!effective_nerd(false, false));
-    }
-
-    #[test]
-    fn a_missing_custom_font_is_reported() {
-        let have = files(&["D:/f/ok.ttf"]);
-        assert_eq!(custom_font_problem(None, &have), None);
-        assert_eq!(
-            custom_font_problem(Some(Path::new("D:/f/ok.ttf")), &have),
-            None
-        );
-        let msg = custom_font_problem(Some(Path::new("D:/f/없는 글꼴.ttf")), &have).unwrap();
-        assert!(msg.contains("없는 글꼴.ttf"), "{msg}");
-    }
-
-    #[test]
     fn a_missing_custom_file_falls_back_to_the_list() {
         let c = choose(&["C:/Windows/Fonts/consola.ttf"], Some("D:/gone/Font.ttf")).unwrap();
         assert_eq!(c.regular[0], p("C:/Windows/Fonts/consola.ttf"));
@@ -631,18 +640,12 @@ mod tests {
     }
 
     /// Choose among files in the folders `a` (preferred) and `b`.
-    fn choose_on(os: Os, have: &[&str], custom: Option<&str>) -> Option<FontChoice> {
+    fn choose_on(os: Os, have: &[&str], custom: Option<&str>) -> Option<FontChoice<PathBuf>> {
         let custom = custom.map(p);
         let have: HashSet<PathBuf> = have.iter().map(|f| in_dir(f)).collect();
         let custom_path = custom.clone();
         let exists = move |path: &Path| have.contains(path) || custom_path.as_deref() == Some(path);
-        choose_fonts(
-            os,
-            &[p("a"), p("b")],
-            custom.as_deref(),
-            &exists,
-            &probe(&exists),
-        )
+        run(os, &[p("a"), p("b")], custom.as_deref(), &exists)
     }
 
     /// `"a/x.ttf"` the way the chooser joins it.
@@ -743,16 +746,6 @@ mod tests {
             assert_eq!(c.lazy, Some(in_dir(fallbacks[1])), "{os:?} {main}");
             let c = choose_on(os, &[main], None).unwrap();
             assert_eq!(c.lazy, None);
-        }
-    }
-
-    #[test]
-    fn only_the_users_file_is_marked_as_theirs() {
-        for os in [Os::Windows, Os::Mac, Os::Linux] {
-            let c = choose_on(os, &["a/D2Coding.ttf"], Some("z/My.ttf")).unwrap();
-            assert!(c.users, "{os:?}");
-            let c = choose_on(os, &["a/D2Coding.ttf"], None).unwrap();
-            assert!(!c.users, "{os:?}");
         }
     }
 
@@ -896,6 +889,143 @@ mod tests {
             let have: Vec<&str> = have.iter().map(String::as_str).collect();
             let c = choose_on(Os::Linux, &have, None).unwrap();
             assert_eq!(c.lazy, Some(in_dir(have[0])), "{}", names[i]);
+        }
+    }
+
+    /// What a run did: the choice, the loads in order and the warnings.
+    type Traced = (
+        Option<FontChoice<PathBuf>>,
+        Vec<(PathBuf, Load)>,
+        Vec<String>,
+    );
+
+    /// Choose in folders `a` and `b` among `have`, of which `broken` cannot be
+    /// loaded.
+    fn traced(os: Os, have: &[&str], broken: &[&str], custom: Option<&str>) -> Traced {
+        let have: HashSet<PathBuf> = have.iter().map(|f| in_dir(f)).collect();
+        let broken: HashSet<PathBuf> = broken.iter().map(|f| in_dir(f)).collect();
+        let custom = custom.map(in_dir);
+        let (mut loads, mut warnings) = (Vec::new(), Vec::new());
+        let choice = choose_fonts(
+            os,
+            &[p("a"), p("b")],
+            custom.as_deref(),
+            &|d, n| Some(d.join(n)).filter(|p| have.contains(p)),
+            &mut |path, how| {
+                loads.push((path.to_path_buf(), how));
+                if broken.contains(path) || !have.contains(path) {
+                    Err("not a font".to_string())
+                } else {
+                    Ok(path.to_path_buf())
+                }
+            },
+            &mut |w| warnings.push(w),
+        );
+        (choice, loads, warnings)
+    }
+
+    #[test]
+    fn a_broken_font_is_passed_over_for_the_next_candidate() {
+        // the same family in another folder, the same family under another
+        // name, then another family
+        for (have, winner) in [
+            (vec!["a/D2Coding.ttf", "b/D2Coding.ttf"], "b/D2Coding.ttf"),
+            (
+                vec!["a/D2Coding.ttf", "a/D2Coding-Ver1.3.2-20180524.ttf"],
+                "a/D2Coding-Ver1.3.2-20180524.ttf",
+            ),
+            (vec!["a/D2Coding.ttf", "a/Menlo.ttc"], "a/Menlo.ttc"),
+        ] {
+            let (c, _, warnings) = traced(Os::Mac, &have, &["a/D2Coding.ttf"], None);
+            assert_eq!(c.unwrap().regular, vec![in_dir(winner)]);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let name = in_dir("a/D2Coding.ttf").display().to_string();
+            assert!(warnings[0].contains(&name), "{warnings:?}");
+            assert!(warnings[0].contains("not a font"), "{warnings:?}");
+        }
+        let (c, _, warnings) = traced(Os::Mac, &["a/Menlo.ttc"], &["a/Menlo.ttc"], None);
+        assert_eq!(c, None);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_broken_nerd_font_does_not_turn_the_icons_on() {
+        let nerd = "a/D2KodingLigatureNerdFontMono-Regular.ttf";
+        let (c, _, _) = traced(Os::Linux, &[nerd, "a/DejaVuSansMono.ttf"], &[nerd], None);
+        assert!(!c.unwrap().nerd);
+    }
+
+    #[test]
+    fn broken_bold_and_fallback_files_are_left_out() {
+        let have = ["a/consola.ttf", "a/consolab.ttf", "a/malgun.ttf"];
+        let (c, _, warnings) = traced(Os::Windows, &have, &have[1..], None);
+        let c = c.unwrap();
+        assert_eq!(c.regular, vec![in_dir("a/consola.ttf")]);
+        assert!(c.bold.is_empty());
+        assert_eq!(c.lazy, None);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn the_lazy_fallback_is_named_but_not_loaded() {
+        let have = ["a/Menlo.ttc", "a/AppleSDGothicNeo.ttc"];
+        let (c, loads, _) = traced(Os::Mac, &have, &[], None);
+        assert_eq!(c.unwrap().lazy, Some(in_dir(have[1])));
+        assert_eq!(loads, vec![(in_dir(have[0]), Load::Searched)]);
+    }
+
+    #[test]
+    fn a_users_file_that_will_not_load_gives_way_to_the_search() {
+        // not a font, and not there at all
+        for have in [vec!["a/My.ttf", "a/Menlo.ttc"], vec!["a/Menlo.ttc"]] {
+            let (c, loads, warnings) = traced(Os::Mac, &have, &["a/My.ttf"], Some("a/My.ttf"));
+            assert_eq!(c.unwrap().regular, vec![in_dir("a/Menlo.ttc")]);
+            assert_eq!(loads[0], (in_dir("a/My.ttf"), Load::AsIs));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].starts_with(FONT_ENV), "{warnings:?}");
+            assert!(warnings[0].contains("My.ttf"), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_users_file_is_loaded_as_it_is() {
+        for os in [Os::Windows, Os::Mac, Os::Linux] {
+            let have = ["a/My.ttf", "a/D2Coding.ttf"];
+            let (_, loads, _) = traced(os, &have, &[], Some("a/My.ttf"));
+            assert_eq!(loads, vec![(in_dir(have[0]), Load::AsIs)], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn no_file_is_loaded_twice() {
+        // the user's file is also an installed candidate, and it is broken
+        let d2 = "a/D2Coding.ttf";
+        let (_, loads, warnings) = traced(Os::Mac, &[d2, "a/Menlo.ttc"], &[d2], Some(d2));
+        assert_eq!(loads.len(), 2, "{loads:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // the user's file is also the fallback: it is not needed again
+        for (os, file) in [
+            (Os::Mac, "a/AppleGothic.ttf"),
+            (Os::Windows, "a/malgun.ttf"),
+        ] {
+            let (c, loads, _) = traced(os, &[file], &[], Some(file));
+            let c = c.unwrap();
+            assert_eq!((c.regular.len(), c.lazy), (1, None), "{os:?}");
+            assert_eq!(loads.len(), 1, "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_home_is_not_used() {
+        for home in ["", "me", "./me"] {
+            let home = Some(Path::new(home));
+            for os in [Os::Mac, Os::Linux] {
+                assert_eq!(
+                    font_dirs(os, &|_| None, home),
+                    font_dirs(os, &|_| None, None),
+                    "{os:?} {home:?}"
+                );
+            }
         }
     }
 }

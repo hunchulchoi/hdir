@@ -10,7 +10,7 @@ use super::font::{Os, match_name};
 
 /// Levels of subfolders looked into below a root.
 pub const MAX_DEPTH: usize = 4;
-/// Directory entries looked at below one root.
+/// Folders looked into below one root; also the names kept of one folder.
 pub const MAX_ENTRIES: usize = 5000;
 
 /// `roots` and their subfolders, root by root, the shallow ones first. A root
@@ -26,15 +26,14 @@ pub fn font_folders(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> 
                 continue;
             };
             if depth < max_depth {
-                let entries = first_by(listing.flatten(), left, |e| e.file_name());
-                left -= entries.len();
+                // only folders count: many files hide none of them.
                 // `file_type` does not follow links: no loops
-                queue.extend(
-                    entries
-                        .iter()
-                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| (e.path(), depth + 1)),
-                );
+                let subfolders = listing
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+                let subfolders = first_by(subfolders, left, |e| e.file_name());
+                left -= subfolders.len();
+                queue.extend(subfolders.iter().map(|e| (e.path(), depth + 1)));
             }
             found.push(dir);
         }
@@ -76,7 +75,12 @@ pub fn finder(os: Os) -> impl Fn(&Path, &str) -> Option<PathBuf> {
                 let listing = listings
                     .entry(dir.to_path_buf())
                     .or_insert_with(|| file_names(dir, MAX_ENTRIES));
-                dir.join(match_name(name, listing)?)
+                // a name past the listing's limit is still found as spelled
+                match match_name(name, listing) {
+                    Some(found) => dir.join(found),
+                    None if listing.len() >= MAX_ENTRIES => dir.join(name),
+                    None => return None,
+                }
             }
         };
         path.is_file().then_some(path)
@@ -93,7 +97,7 @@ fn file_names(dir: &Path, max: usize) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::font::choose_fonts;
+    use super::super::font::{FontChoice, choose_fonts};
     use super::*;
     use std::fs;
 
@@ -119,7 +123,7 @@ mod tests {
             MAX_ENTRIES,
         );
         assert_eq!(dirs[0], root);
-        let c = choose_fonts(Os::Linux, &dirs, None, &|p| p.is_file(), &finder(Os::Linux)).unwrap();
+        let c = choose(&dirs, Os::Linux).unwrap();
         assert_eq!(
             c.regular,
             vec![root.join("truetype/dejavu").join("DejaVuSansMono.ttf")]
@@ -130,9 +134,20 @@ mod tests {
         );
     }
 
-    fn choose_in(root: &Path, os: Os) -> Option<super::super::font::FontChoice> {
-        let dirs = search_folders(os, &[root.to_path_buf()]);
-        choose_fonts(os, &dirs, None, &|p| p.is_file(), &finder(os))
+    fn choose_in(root: &Path, os: Os) -> Option<FontChoice<PathBuf>> {
+        choose(&search_folders(os, &[root.to_path_buf()]), os)
+    }
+
+    /// Every file found counts as a good font.
+    fn choose(dirs: &[PathBuf], os: Os) -> Option<FontChoice<PathBuf>> {
+        choose_fonts(
+            os,
+            dirs,
+            None,
+            &finder(os),
+            &mut |p, _| Ok(p.to_path_buf()),
+            &mut |_| {},
+        )
     }
 
     #[test]
@@ -185,6 +200,31 @@ mod tests {
     }
 
     #[test]
+    fn many_files_do_not_hide_a_late_named_subfolder() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..6000 {
+            fs::write(tmp.path().join(format!("f{i:04}.ttf")), b"x").unwrap();
+        }
+        fake(tmp.path(), "zzz/DejaVuSansMono.ttf");
+        let c = choose_in(tmp.path(), Os::Linux).expect("found");
+        assert_eq!(
+            c.regular,
+            vec![tmp.path().join("zzz").join("DejaVuSansMono.ttf")]
+        );
+    }
+
+    #[test]
+    fn a_wanted_name_is_found_past_the_listing_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..MAX_ENTRIES {
+            fs::write(tmp.path().join(format!("A{i:04}.ttf")), b"x").unwrap();
+        }
+        fake(tmp.path(), "DejaVuSansMono.ttf");
+        let c = choose_in(tmp.path(), Os::Linux).expect("found");
+        assert_eq!(c.regular, vec![tmp.path().join("DejaVuSansMono.ttf")]);
+    }
+
+    #[test]
     fn windows_is_not_walked() {
         let tmp = tempfile::tempdir().unwrap();
         fake(tmp.path(), "sub/D2Coding.ttf");
@@ -210,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_stops_at_the_entry_limit() {
+    fn the_walk_stops_at_the_folder_limit() {
         let tmp = tempfile::tempdir().unwrap();
         for i in 0..20 {
             fake(tmp.path(), &format!("d{i:02}/x.ttf"));

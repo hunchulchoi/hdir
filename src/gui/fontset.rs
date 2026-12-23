@@ -3,12 +3,13 @@
 //! own units, with the baseline of the main font.
 
 use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use anyhow::anyhow;
 use unicode_width::UnicodeWidthChar;
 
-use super::font::{Face, pick_face};
+use super::font::{Face, Find, FontChoice, Load, Os, choose_fonts, pick_face};
 use super::glyphs::{Glyph, GlyphSource};
 use super::grid::{CellSize, cell_width_px};
 use super::mask::Mask;
@@ -34,12 +35,69 @@ fn draws(ch: char) -> bool {
 /// Parse a font file; of a collection, the face [`pick_face`] names; of a
 /// variable font, the regular weight.
 fn parse_font(data: Vec<u8>) -> Option<FontVec> {
-    let index = face_index(&data);
-    let mut font = FontVec::try_from_vec_and_index(data, index).ok()?;
-    // a variable font's default instance need not be the regular one; a
-    // static font has no such axis and stays as it is
-    font.set_variation(b"wght", 400.0);
-    Some(font)
+    unpanicked(|| {
+        let index = face_index(&data);
+        let mut font = FontVec::try_from_vec_and_index(data, index).ok()?;
+        // a variable font's default instance need not be the regular one; a
+        // static font has no such axis and stays as it is
+        font.set_variation(b"wght", 400.0);
+        Some(font)
+    })
+}
+
+/// A corrupt file must not take the window down: the font parser asserts on
+/// some of them (debug builds).
+fn unpanicked<T>(parse: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
+        .ok()
+        .flatten()
+}
+
+/// Whether `font` can size the cells: it has an `m` with a width and a shape.
+fn draws_text(font: &FontVec) -> bool {
+    let m = font.glyph_id('m');
+    m.0 != 0
+        && font.height_unscaled() > 0.0
+        && font.h_advance_unscaled(m) > 0.0
+        && font.outline(m).is_some()
+}
+
+/// A font from the bytes of a file, the way `how` says; the reason when it
+/// cannot draw text.
+pub fn load_font(data: Vec<u8>, how: Load) -> Result<FontVec, String> {
+    match how {
+        Load::AsIs => unpanicked(|| FontVec::try_from_vec_and_index(data, 0).ok()),
+        Load::Searched => parse_font(data),
+    }
+    .filter(|font| unpanicked(|| Some(draws_text(font))) == Some(true))
+    .ok_or_else(|| "not a font".to_string())
+}
+
+/// The bytes of a font file. A directory, a pipe or a device is not read.
+pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    // asked first: reading a pipe would wait for a writer
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a file"));
+    }
+    std::fs::read(path)
+}
+
+/// [`choose_fonts`] over real font data: each file is read by `read`, once,
+/// and the parsed font is what comes back.
+pub fn load_choice(
+    os: Os,
+    dirs: &[PathBuf],
+    custom: Option<&Path>,
+    find: Find,
+    read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+    warn: &mut dyn FnMut(String),
+) -> Option<FontChoice<FontVec>> {
+    let mut load = |path: &Path, how| {
+        read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| load_font(data, how))
+    };
+    choose_fonts(os, dirs, custom, find, &mut load, warn)
 }
 
 /// 0 for a plain font file.
@@ -101,29 +159,15 @@ impl FontSet {
     /// Parse the font files (a collection's regular face). Files that are not
     /// fonts are skipped; it is an error when no regular font is left.
     pub fn new(regular: Vec<Vec<u8>>, bold: Vec<Vec<u8>>, px: u32) -> anyhow::Result<Self> {
-        Self::with_main(regular, bold, px, false)
+        let parse = |files: Vec<Vec<u8>>| -> Vec<FontVec> {
+            files.into_iter().filter_map(parse_font).collect()
+        };
+        Self::from_fonts(parse(regular), parse(bold), px)
     }
 
-    /// [`FontSet::new`]; with `users`, the first regular file is the one the
-    /// user named and is loaded as it is (face 0, its default instance).
-    pub fn with_main(
-        regular: Vec<Vec<u8>>,
-        bold: Vec<Vec<u8>>,
-        px: u32,
-        users: bool,
-    ) -> anyhow::Result<Self> {
-        let regular: Vec<FontVec> = regular
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, data)| {
-                if users && i == 0 {
-                    FontVec::try_from_vec_and_index(data, 0).ok()
-                } else {
-                    parse_font(data)
-                }
-            })
-            .collect();
-        let bold: Vec<FontVec> = bold.into_iter().filter_map(parse_font).collect();
+    /// A set of fonts already loaded (see [`load_choice`]); it is an error
+    /// when there is no regular one.
+    pub fn from_fonts(regular: Vec<FontVec>, bold: Vec<FontVec>, px: u32) -> anyhow::Result<Self> {
         let main = regular
             .first()
             .ok_or_else(|| anyhow!("the main font cannot be parsed"))?;
@@ -544,30 +588,107 @@ mod tests {
             tiny_font_named(&['m'], '가', Some("Test CJK JP")),
             tiny_font_named(&['m', 'x'], '가', Some("Test CJK KR")),
         ]);
+        let set = |data: Vec<u8>, how| {
+            let font = load_font(data, how).expect("a font");
+            FontSet::from_fonts(vec![font], vec![], 20).unwrap()
+        };
         let width = |s: &FontSet| s.glyph('m', false, 1.0).unwrap().bitmap.w;
         // face 0 of a collection, the default instance of a variable font
-        let s = FontSet::with_main(vec![ttc.clone()], vec![], 20, true).unwrap();
-        assert!(!s.has('x'));
-        let s = FontSet::with_main(vec![tiny_variable_font()], vec![], 20, true).unwrap();
-        assert_eq!(width(&s), 10);
-        // a searched font is picked as before
-        let s = FontSet::with_main(vec![ttc.clone()], vec![], 20, false).unwrap();
+        assert!(!set(ttc.clone(), Load::AsIs).has('x'));
+        assert_eq!(width(&set(tiny_variable_font(), Load::AsIs)), 10);
+        // a searched font is picked
+        assert!(set(ttc.clone(), Load::Searched).has('x'));
+        assert_eq!(width(&set(tiny_variable_font(), Load::Searched)), 16);
+        // and so is the lazy fallback
+        let s = set(tiny_font(), Load::AsIs).with_fallback(Box::new(move || Some(ttc.clone())));
         assert!(s.has('x'));
-        let s = FontSet::with_main(vec![tiny_variable_font()], vec![], 20, false).unwrap();
-        assert_eq!(width(&s), 16);
-        // and so is what comes after the user's file
-        let s = FontSet::with_main(vec![tiny_font(), ttc.clone()], vec![], 20, true).unwrap();
-        assert!(s.has('x'), "an eager fallback");
-        let s = FontSet::with_main(vec![tiny_font()], vec![], 20, true)
-            .unwrap()
-            .with_fallback(Box::new(move || Some(ttc.clone())));
-        assert!(s.has('x'), "the lazy fallback");
+    }
+
+    #[test]
+    fn a_font_that_cannot_draw_text_is_refused() {
+        let mut truncated = tiny_font();
+        truncated.truncate(truncated.len() / 2);
+        for how in [Load::AsIs, Load::Searched] {
+            assert!(load_font(tiny_font(), how).is_ok());
+            for bad in [b"not a font".to_vec(), Vec::new(), truncated.clone()] {
+                assert!(load_font(bad, how).is_err());
+            }
+            // it parses, but there is no `m` to size the cells by
+            assert!(load_font(tiny_font_for('x'), how).is_err());
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_read_as_a_font() {
+        let tmp = tempfile::tempdir().unwrap();
+        let why = read_file(tmp.path()).unwrap_err().to_string();
+        assert!(why.contains("not a file"), "{why}");
+    }
+
+    /// Choose among the files of `dir` as on a Mac, counting the reads.
+    fn choose_in(
+        dir: &Path,
+        custom: Option<&Path>,
+    ) -> (Option<FontChoice<FontVec>>, Vec<PathBuf>, Vec<String>) {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let mut warnings = Vec::new();
+        let choice = load_choice(
+            Os::Mac,
+            &[dir.to_path_buf()],
+            custom,
+            &|d, n| Some(d.join(n)).filter(|p| p.is_file()),
+            &|path| {
+                reads.borrow_mut().push(path.to_path_buf());
+                read_file(path)
+            },
+            &mut |w| warnings.push(w),
+        );
+        (choice, reads.into_inner(), warnings)
+    }
+
+    #[test]
+    fn a_corrupt_d2coding_gives_way_to_menlo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d2 = tmp.path().join("D2Coding-Ver1.3.2-20180524-all.ttc");
+        let menlo = tmp.path().join("Menlo.ttc");
+        std::fs::write(&d2, b"ttcf garbage").unwrap();
+        std::fs::write(&menlo, collection(&[tiny_font()])).unwrap();
+        let (choice, reads, warnings) = choose_in(tmp.path(), None);
+        let choice = choice.expect("Menlo");
+        let set = FontSet::from_fonts(choice.regular, choice.bold, 20).unwrap();
+        assert!(set.has('m'));
+        // each once, and the bytes that were checked are the ones used
+        assert_eq!(reads, vec![d2.clone(), menlo]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&d2.display().to_string()),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_users_file_that_is_no_font_gives_way_to_the_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp.path().join("내 글꼴.ttf");
+        std::fs::write(&mine, b"hello").unwrap();
+        std::fs::write(tmp.path().join("Menlo.ttc"), tiny_font()).unwrap();
+        let (choice, reads, warnings) = choose_in(tmp.path(), Some(&mine));
+        assert_eq!(choice.expect("Menlo").regular.len(), 1);
+        assert_eq!(reads.len(), 2);
+        assert!(warnings[0].contains("내 글꼴.ttf"), "{warnings:?}");
+        assert!(warnings[0].contains("not a font"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_corrupt_lazy_fallback_leaves_boxes() {
+        let s = set(20).with_fallback(Box::new(|| Some(b"ttcf garbage".to_vec())));
+        assert!(!s.has('x'));
+        assert!(s.glyph('x', false, 1.0).is_none());
+        assert!(s.has('m'));
     }
 
     #[test]
     fn d2coding_on_a_mac_reads_the_hangul_font_only_for_a_missing_glyph() {
-        use super::super::font::{Os, choose_fonts};
-        use std::path::{Path, PathBuf};
         let have = [
             Path::new("f").join("D2Coding.ttf"),
             Path::new("f").join("AppleSDGothicNeo.ttc"),
@@ -575,7 +696,8 @@ mod tests {
         let exists = |p: &Path| have.iter().any(|h| h == p);
         let find = |d: &Path, n: &str| Some(d.join(n)).filter(|p| exists(p));
         let dirs = [PathBuf::from("f")];
-        let choice = choose_fonts(Os::Mac, &dirs, None, &exists, &find).unwrap();
+        let choice =
+            choose_fonts(Os::Mac, &dirs, None, &find, &mut |_, _| Ok(()), &mut |_| {}).unwrap();
         assert!(choice.lazy.is_some(), "attached");
         let loads = std::rc::Rc::new(std::cell::Cell::new(0));
         let counter = loads.clone();
@@ -779,7 +901,7 @@ mod tests {
     #[test]
     fn installed_fonts_give_sane_cells() {
         let env = |k: &str| std::env::var(k).ok();
-        use super::super::font::{Os, font_dirs};
+        use super::super::font::font_dirs;
         let mut checked = 0;
         for dir in font_dirs(Os::Windows, &env, None) {
             for name in ["D2KodingLigatureNerdFontMono-Regular.ttf", "consola.ttf"] {

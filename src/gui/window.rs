@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ab_glyph::FontVec;
 use anyhow::{Context, anyhow};
 use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
@@ -20,7 +21,7 @@ use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::ending::{QuitFrom, Session, quit_asked};
 use super::font::{self, FONT_ENV, FontChoice};
-use super::fontset::FontSet;
+use super::fontset::{self, FontSet};
 use super::fontwalk;
 use super::grid::{self, CellSize};
 use super::icon;
@@ -40,17 +41,8 @@ const TICK: Duration = Duration::from_millis(50);
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 
-/// Font files read into memory (the renderer owns them from then on).
-pub struct LoadedFonts {
-    regular: Vec<Vec<u8>>,
-    bold: Vec<Vec<u8>>,
-    /// Read only when a character needs it (see [`FontSet::with_fallback`]).
-    lazy: Option<PathBuf>,
-    /// The main font is a Nerd Font: `icons = auto` means on.
-    pub nerd: bool,
-    /// The main font is the file the user named (see [`FontSet::with_main`]).
-    users: bool,
-}
+/// The fonts read and parsed (the renderer owns them from then on).
+pub type LoadedFonts = FontChoice<FontVec>;
 
 /// Find and read the fonts (blocking file reads, once, before the window).
 /// The files are read, not memory-mapped: a mapping needs `unsafe` and breaks
@@ -58,56 +50,19 @@ pub struct LoadedFonts {
 pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let env = |k: &str| std::env::var(k).ok();
     let os = font::Os::current();
-    let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let home = env("HOME").map(PathBuf::from);
     let roots = font::font_dirs(os, &env, home.as_deref());
     let dirs = fontwalk::search_folders(os, &roots);
     let custom = env(FONT_ENV).map(PathBuf::from);
-    let is_file = |p: &std::path::Path| p.is_file();
-    if let Some(note) = font::custom_font_problem(custom.as_deref(), &is_file) {
-        eprintln!("hdir-gui: {note}");
-    }
-    let choice = font::choose_fonts(
+    fontset::load_choice(
         os,
         &dirs,
         custom.as_deref(),
-        &is_file,
         &fontwalk::finder(os),
+        &fontset::read_file,
+        &mut |note| eprintln!("hdir-gui: {note}"),
     )
-    .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))?;
-    let FontChoice {
-        regular,
-        bold,
-        lazy,
-        nerd,
-        users,
-    } = choice;
-    let read = |paths: Vec<PathBuf>| -> Vec<Option<Vec<u8>>> {
-        paths
-            .into_iter()
-            .map(|p| match std::fs::read(&p) {
-                Ok(data) => Some(data),
-                Err(e) => {
-                    eprintln!("hdir-gui: {}: {e}", p.display());
-                    None
-                }
-            })
-            .collect()
-    };
-    let regular = read(regular);
-    // when the main font cannot be read a fallback becomes the main font
-    let main_loaded = regular.first().is_some_and(Option::is_some);
-    let loaded = LoadedFonts {
-        regular: regular.into_iter().flatten().collect(),
-        bold: read(bold).into_iter().flatten().collect(),
-        lazy,
-        nerd: font::effective_nerd(nerd, main_loaded),
-        // else a fallback became the main font
-        users: users && main_loaded,
-    };
-    if loaded.regular.is_empty() {
-        return Err(anyhow!("could not read any font file"));
-    }
-    Ok(loaded)
+    .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))
 }
 
 /// Open the window and run the app until it quits or the window closes. The
@@ -261,11 +216,10 @@ impl Gui<'_> {
         let window = Arc::new(event_loop.create_window(attrs)?);
         window.set_ime_allowed(true);
         let fonts = self.fonts.take().context("the fonts were already used")?;
-        let mut set = FontSet::with_main(
+        let mut set = FontSet::from_fonts(
             fonts.regular,
             fonts.bold,
             grid::font_px(window.scale_factor()),
-            fonts.users,
         )?;
         if let Some(path) = fonts.lazy {
             set = set.with_fallback(Box::new(move || match std::fs::read(&path) {
