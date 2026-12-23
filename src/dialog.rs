@@ -66,9 +66,9 @@ pub enum Dialog {
         /// When (ms) the last key reached a red or guarded question; Enter on
         /// Delete (option 0) is ignored for [`SETTLE_MS`] after any key.
         last_key_ms: Option<u64>,
-        /// Option 0 waits like a red question's, without the red (see
-        /// [`Dialog::guarded`]).
-        guarded: bool,
+        /// Option 0 waits like a red question's, without the red, this many
+        /// milliseconds (see [`Dialog::guarded`]).
+        guarded: Option<u64>,
         /// Message lines that wrap at any character (see
         /// [`Dialog::exact_lines`]).
         exact: Vec<usize>,
@@ -87,6 +87,11 @@ pub enum Dialog {
 
 /// How long Enter on a red `Delete` button is ignored after the last key.
 pub const SETTLE_MS: u64 = 300;
+
+/// The alias question's wait: its yes is highlighted, and a terminal that
+/// does not report repeats sends a held Enter as more presses, the first one
+/// after the system's repeat delay (about 375 ms on macOS, or more).
+pub const ALIAS_SETTLE_MS: u64 = 700;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogResult {
@@ -164,7 +169,7 @@ impl Dialog {
             selected,
             danger: false,
             last_key_ms: None,
-            guarded: false,
+            guarded: None,
             exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
@@ -182,7 +187,7 @@ impl Dialog {
             selected: 1,
             danger: true,
             last_key_ms: None,
-            guarded: false,
+            guarded: None,
             exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
@@ -209,10 +214,11 @@ impl Dialog {
         self
     }
 
-    /// A yes that waits like a red one's, without the red.
-    pub fn guarded(mut self) -> Self {
+    /// A yes that waits like a red one's, without the red: `wait_ms` after
+    /// the key before it, and each key that comes sooner starts that over.
+    pub fn guarded(mut self, wait_ms: u64) -> Self {
         if let Dialog::Choice { guarded, .. } = &mut self {
-            *guarded = true;
+            *guarded = Some(wait_ms);
         }
         self
     }
@@ -221,7 +227,11 @@ impl Dialog {
     fn waits(&self) -> bool {
         matches!(
             self,
-            Dialog::Choice { danger: true, .. } | Dialog::Choice { guarded: true, .. }
+            Dialog::Choice { danger: true, .. }
+                | Dialog::Choice {
+                    guarded: Some(_),
+                    ..
+                }
         )
     }
 
@@ -286,8 +296,17 @@ impl Dialog {
         // A clock that went backwards counts as time passed.
         let mut settled = true;
         let waits = self.waits();
-        if waits && let (Some(n), Dialog::Choice { last_key_ms, .. }) = (now, &mut *self) {
-            settled = last_key_ms.is_none_or(|l| n < l || n - l >= SETTLE_MS);
+        if waits
+            && let (
+                Some(n),
+                Dialog::Choice {
+                    last_key_ms,
+                    guarded,
+                    ..
+                },
+            ) = (now, &mut *self)
+        {
+            settled = last_key_ms.is_none_or(|l| n < l || n - l >= guarded.unwrap_or(SETTLE_MS));
             if key.kind != KeyEventKind::Repeat {
                 *last_key_ms = Some(n);
             }
@@ -343,7 +362,8 @@ impl Dialog {
                     KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
                     // Enter on Delete right after other keys is a paste or a
                     // held key, not a decision: it changes nothing
-                    KeyCode::Enter if (*danger || *guarded) && *selected == 0 && !settled => {}
+                    KeyCode::Enter
+                        if (*danger || guarded.is_some()) && *selected == 0 && !settled => {}
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab if *wrap => *selected = (*selected + 1) % n,
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1).min(n - 1),
@@ -364,7 +384,8 @@ impl Dialog {
                                 .is_some_and(|f| f.to_lowercase().eq(c.to_lowercase()))
                         });
                         // (the letter of a guarded yes waits as Enter does)
-                        if let Some(i) = hit.filter(|&i| !(*guarded && i == 0 && !settled)) {
+                        if let Some(i) = hit.filter(|&i| !(guarded.is_some() && i == 0 && !settled))
+                        {
                             return DialogResult::Chosen(i);
                         }
                     }
@@ -2236,7 +2257,7 @@ mod wrap_tests {
         let ask = || {
             let mut d =
                 Dialog::choice("Run", vec!["x".into()], vec!["Run".into(), "Cancel".into()])
-                    .guarded();
+                    .guarded(ALIAS_SETTLE_MS);
             d.note_key(1000);
             d
         };
@@ -2253,7 +2274,7 @@ mod wrap_tests {
                 DialogResult::Pending
             );
             assert_eq!(
-                d.handle_key_at(key(code), Some(1300 + SETTLE_MS)),
+                d.handle_key_at(key(code), Some(1300 + ALIAS_SETTLE_MS)),
                 DialogResult::Chosen(0),
                 "{code:?}"
             );
@@ -2282,6 +2303,39 @@ mod wrap_tests {
         let mut d = ask();
         d.shown_again(5000);
         assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+    }
+
+    #[test]
+    fn a_guarded_choice_waits_as_long_as_it_was_told() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let mut d = Dialog::choice("Run", vec!["x".into()], vec!["Run".into(), "Cancel".into()])
+            .guarded(ALIAS_SETTLE_MS);
+        d.note_key(1000);
+        // too early, each time from the one before
+        for now in [1375, 2074, 2773] {
+            assert_eq!(
+                d.handle_key_at(enter, Some(now)),
+                DialogResult::Pending,
+                "{now}"
+            );
+        }
+        assert_eq!(d.handle_key_at(enter, Some(3473)), DialogResult::Chosen(0));
+    }
+
+    #[test]
+    fn a_red_question_still_waits_300_ms() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut d = Dialog::danger_choice("t", vec!["x".into()], "Delete", "Cancel");
+        // `y` moves to Delete and starts the wait
+        d.handle_key_at(key(KeyCode::Char('y')), Some(1000));
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1299)),
+            DialogResult::Pending
+        );
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1599)),
+            DialogResult::Chosen(0)
+        );
     }
 
     /// The rows of a box as text, on a screen `w` x `h`.

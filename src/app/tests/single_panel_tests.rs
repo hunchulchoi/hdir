@@ -449,6 +449,51 @@ fn a_held_or_hasty_enter_does_not_run_the_command() {
     assert_eq!(job(&mut app), Some(line));
 }
 
+/// A clock the test sets, in milliseconds.
+fn at(app: &mut App, ms: u64) {
+    thread_local! {
+        static BASE: Instant = Instant::now();
+        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    fn mono() -> Instant {
+        BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+    }
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    MS.with(|m| m.set(ms));
+}
+
+/// macOS does not tell iTerm's repeats apart from presses, and the first one
+/// comes later than a red question's wait.
+#[test]
+fn a_held_enter_keeps_putting_the_alias_off() {
+    let (_t, _cfg, mut app, _other) = alias_setup();
+    screen(&mut app, 60, 30);
+    let line = expected(&app);
+    let opened = 10_000;
+    at(&mut app, opened);
+    press(&mut app, KeyCode::Char(':'));
+    type_text(&mut app, "send -v");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some(), "asked: {:?}", app.status);
+    let mut now = opened + 375;
+    for gap in [0, 30, 80, 33, 70, 45].iter().cycle().take(60) {
+        now += gap;
+        at(&mut app, now);
+        app.status = None;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(job(&mut app), None, "{} ms after it opened", now - opened);
+        assert!(app.status.is_some(), "says why");
+    }
+    // let go: the wait counts from the last one
+    at(&mut app, now + 699);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(job(&mut app), None);
+    at(&mut app, now + 699 + 700);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(job(&mut app), Some(line));
+}
+
 #[test]
 fn cancelling_runs_nothing() {
     let (_t, _cfg, mut app, _other) = alias_setup();

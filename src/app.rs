@@ -8051,7 +8051,7 @@ impl App {
         // what is shown is what runs, its spaces too
         .exact_lines(vec![1])
         // the Enter that sent the line, held or repeated, is no answer
-        .guarded();
+        .guarded(dialog::ALIAS_SETTLE_MS);
         dialog.note_key(self.mono_ms());
         let at = self.panels_at();
         self.dialog = Some((
@@ -15576,7 +15576,7 @@ impl App {
                     selected: 0,
                     ..
                 } | Dialog::Choice {
-                    guarded: true,
+                    guarded: Some(_),
                     selected: 0,
                     ..
                 }
