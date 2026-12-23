@@ -176,3 +176,46 @@ fn a_bundle_that_does_not_verify_leaves_the_old_one() {
         .collect();
     assert_eq!(left, ["hdir.app"]);
 }
+
+/// The old bundle is only set aside until the new one is in place.
+#[test]
+fn a_new_bundle_that_cannot_be_moved_in_leaves_the_old_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = scratch();
+    let bin = t.path().join("bin");
+    fs::copy("/usr/bin/true", &bin).unwrap();
+    let out_dir = t.path().join("출력 'q'");
+    let old = out_dir.join("hdir.app/old");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "old").unwrap();
+    // an `mv` that cannot move the staged bundle to its name
+    let shims = t.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    let shim = shims.join("mv");
+    fs::write(
+        &shim,
+        "#!/bin/sh\ncase \"$1\" in\n*/.hdir.app.old.*) ;;\n*/.hdir.app.*) exit 1 ;;\nesac\n\
+         exec /bin/mv \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = shims.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+
+    let out = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build-app.sh"))
+        .args([&bin, &out_dir])
+        .env("TMPDIR", t.path())
+        .env("PATH", path)
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    let left: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["hdir.app"]);
+}

@@ -26,7 +26,18 @@ version=$(awk -F'"' '/^\[/ { package = ($0 == "[package]") }
 # (Homebrew) gives its own
 work=$(mktemp -d "${TMPDIR:-/tmp}/hdir-app.XXXXXX")
 staged=
-trap 'rm -rf "$work" ${staged:+"$staged"}' EXIT
+old=
+cleanup() {
+    rm -rf "$work" ${staged:+"$staged"}
+    [ -n "$old" ] && { [ -e "$old" ] || [ -L "$old" ]; } || return 0
+    # set aside, and the new one did not take its place: back it goes
+    if [ -e "$out/hdir.app" ] || [ -L "$out/hdir.app" ]; then
+        rm -rf "$old"
+    else
+        mv "$old" "$out/hdir.app"
+    fi
+}
+trap cleanup EXIT
 app=$work/hdir.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/hdir.iconset"
 
@@ -89,6 +100,11 @@ staged=$out/.hdir.app.$$
 rm -rf "$staged"
 mv "$app" "$staged"
 codesign --verify --strict "$staged"
-rm -rf "$out/hdir.app"
+if [ -e "$out/hdir.app" ] || [ -L "$out/hdir.app" ]; then
+    old=$out/.hdir.app.old.$$
+    rm -rf "$old"
+    mv "$out/hdir.app" "$old"
+fi
 mv "$staged" "$out/hdir.app"
+[ -z "$old" ] || rm -rf "$old"
 echo "$out/hdir.app"

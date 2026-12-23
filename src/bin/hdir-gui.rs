@@ -64,6 +64,7 @@ fn start_from_app() -> Started {
     if started.no_shell {
         let vars = bundle::environment(
             |k| std::env::var(k).ok(),
+            bundle::passwd_shell,
             home.as_deref(),
             |dir| dir.is_dir(),
             |argv| bundle::output_within(argv, bundle::COMMAND_WAIT),
@@ -108,6 +109,8 @@ fn run(session: &mut Session) -> anyhow::Result<()> {
     app.configure_within(config::default_config_dir(), Some("truecolor"), START_WAIT);
     app.enable_auto_refresh();
     app.enable_update_window();
+    // the window cannot take a password: ssh logs in with keys or not at all
+    app.log_in_without_a_terminal();
     // no `term::install_panic_hook`: there is no terminal to restore, and a
     // worker's panic prints to the console at once instead of after the run
     window::run(session, fonts)

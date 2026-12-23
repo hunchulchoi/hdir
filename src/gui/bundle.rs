@@ -1,5 +1,5 @@
 //! `hdir.app` (HDIR-304): what changes when macOS starts `hdir-gui` from
-//! Finder or the Dock. It then runs in `/` with a short `PATH`, none of the
+//! Finder or the Dock, that is, as the program of the bundle. It then runs in `/` with a short `PATH`, none of the
 //! shell's environment and a stderr nobody reads.
 //!
 //! The decisions and command lines are pure; [`output_within`] is the only
@@ -30,40 +30,97 @@ pub fn exe_in_bundle(exe: &Path) -> bool {
         && next().is_some_and(|n| Path::new(n).extension() == Some(OsStr::new("app")))
 }
 
-/// `tty`: stdin or stderr is a terminal.
+/// `tty`: stdin or stderr is a terminal. Only the program of a bundle counts
+/// as opened from Finder; run from a shell it keeps what the shell gave it.
 pub fn started(exe: Option<&Path>, cwd: Option<&Path>, tty: bool) -> Started {
     let bundle = exe.is_some_and(exe_in_bundle);
-    let at_root = cwd == Some(Path::new("/"));
     Started {
-        no_shell: !tty && (bundle || at_root),
-        go_home: at_root && (bundle || !tty),
+        no_shell: bundle && !tty,
+        go_home: bundle && cwd == Some(Path::new("/")),
     }
 }
-
-const BEFORE: &str = "__HDIR_PATH__";
-const AFTER: &str = "__HDIR_END__";
 
 /// The longest a start waits for the login shell, and for each other command.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(3);
 
-/// The command that prints the login shell's `PATH`.
-pub fn shell_argv(shell: Option<&OsStr>) -> Vec<OsString> {
-    let shell = shell
-        .filter(|s| Path::new(s).has_root())
-        .unwrap_or(OsStr::new("/bin/zsh"));
-    // fish joins a quoted `$PATH` with `:` too
-    let print = format!("printf '\\n{BEFORE}%s{AFTER}\\n' \"$PATH\"");
-    vec![shell.into(), "-l".into(), "-c".into(), print.into()]
+const BEFORE: &[u8] = b"__HDIR_ENV__";
+const AFTER: &[u8] = b"__HDIR_END__";
+
+/// The shell to ask: `SHELL`, else the user's own, else macOS's.
+pub fn login_shell(var: Option<&OsStr>, passwd: impl FnOnce() -> Option<OsString>) -> OsString {
+    let full = |s: &OsStr| Path::new(s).has_root();
+    var.filter(|s| full(s))
+        .map(OsStr::to_os_string)
+        .or_else(|| passwd().filter(|s| full(s)))
+        .unwrap_or_else(|| "/bin/zsh".into())
 }
 
-/// The `PATH` in the output of [`shell_argv`], whatever the rc files printed
-/// around it.
-pub fn marked_path(out: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(out);
-    let (_, rest) = text.rsplit_once(BEFORE)?;
-    let (path, _) = rest.split_once(AFTER)?;
-    // a lossy folder name would name another folder
-    (!path.is_empty() && !path.contains('\u{fffd}')).then(|| path.to_string())
+/// The shell of the user's entry in the password file.
+#[cfg(unix)]
+pub fn passwd_shell() -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut text = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the entry and the buffer for its strings live through the call,
+    // and the length given is the buffer's.
+    let failed = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            entry.as_mut_ptr(),
+            text.as_mut_ptr(),
+            text.len(),
+            &mut found,
+        )
+    };
+    if failed != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: `found` is the filled entry; its strings are in `text`.
+    let shell = unsafe { (*found).pw_shell };
+    // SAFETY: a field that is there is a string ending in NUL.
+    let shell = (!shell.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(shell) })?;
+    Some(OsString::from_vec(shell.to_bytes().to_vec()))
+}
+
+#[cfg(not(unix))]
+pub fn passwd_shell() -> Option<OsString> {
+    None
+}
+
+/// The command that prints the variables of the login shell.
+pub fn shell_argv(shell: &OsStr) -> Vec<OsString> {
+    // `env` rather than `$PATH`: every shell exports the same way (fish's
+    // lists too), and NUL keeps a value with line breaks whole
+    let print = "printf '\\n__HDIR_ENV__'; /usr/bin/env -0; printf '__HDIR_END__\\n'";
+    // interactive too: many set their variables in `.zshrc`
+    let mut argv = vec![shell.into()];
+    argv.extend(["-i", "-l", "-c", print].map(OsString::from));
+    argv
+}
+
+/// The variables hdir reads, from the output of [`shell_argv`], whatever the
+/// rc files printed around it. Nothing when the output is cut off.
+pub fn shell_variables(out: &[u8]) -> Vec<(String, String)> {
+    let start = out.windows(BEFORE.len()).position(|w| w == BEFORE);
+    let Some(rest) = start.map(|at| &out[at + BEFORE.len()..]) else {
+        return Vec::new();
+    };
+    let Some(end) = rest.windows(AFTER.len()).rposition(|w| w == AFTER) else {
+        return Vec::new();
+    };
+    rest[..end]
+        .split(|&b| b == 0)
+        // a value that is not UTF-8 would be changed by reading it as such
+        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('='))
+        .filter(|(name, value)| match *name {
+            "PATH" => !value.is_empty(),
+            // a relative folder would depend on where hdir happens to be
+            "XDG_CONFIG_HOME" | "XDG_DATA_HOME" => value.starts_with('/'),
+            _ => name.starts_with("HDIR_"),
+        })
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 /// What launchd gives, for when even that is missing.
@@ -128,35 +185,45 @@ pub fn locale_for(languages: &[u8]) -> &'static str {
 /// The variables to set for a start without a shell. `run` gives the output
 /// of a command, or `None` when it cannot be run or takes too long. Both
 /// commands run at once, and no thread of this is left when it returns.
+///
+/// From the login shell: `PATH`, merged with the one hdir was given, and the
+/// folders and `HDIR_*` settings hdir reads, where it has none of its own.
 pub fn environment(
     var: impl Fn(&str) -> Option<String>,
+    passwd: impl FnOnce() -> Option<OsString>,
     home: Option<&Path>,
     exists: impl Fn(&Path) -> bool,
     run: impl Fn(&[OsString]) -> Option<Vec<u8>> + Sync,
-) -> Vec<(&'static str, String)> {
+) -> Vec<(String, String)> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty());
-    let shell = set("SHELL").map(OsString::from);
+    let shell = login_shell(set("SHELL").as_deref().map(OsStr::new), passwd);
     // without a locale hdir would speak English, and so would what it runs
     let no_locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .all(|k| set(k).is_none_or(|v| crate::i18n::is_blank(&v)));
     let (login, languages) = std::thread::scope(|scope| {
         let languages = no_locale.then(|| scope.spawn(|| run(&languages_argv())));
-        let login = run(&shell_argv(shell.as_deref())).and_then(|out| marked_path(&out));
+        let login = run(&shell_argv(&shell)).map(|out| shell_variables(&out));
         // joined by hand: the scope alone does not wait for the thread's end
         (login, languages.and_then(|t| t.join().ok().flatten()))
     });
+    let (path, others): (Vec<_>, Vec<_>) = login
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|(name, _)| name == "PATH");
     let current = set("PATH").unwrap_or_else(|| SYSTEM_PATH.to_string());
-    let path = merged_path(&current, login.as_deref(), home, exists);
-    let mut vars = vec![("PATH", path)];
+    let login_path = path.first().map(|(_, value)| value.as_str());
+    let path = merged_path(&current, login_path, home, exists);
+    let mut vars = vec![("PATH".to_string(), path)];
+    vars.extend(others.into_iter().filter(|(name, _)| var(name).is_none()));
     if let Some(languages) = languages {
-        vars.push(("LANG", locale_for(&languages).to_string()));
+        vars.push(("LANG".to_string(), locale_for(&languages).to_string()));
     }
     vars
 }
 
 /// The most that is read of a command's output.
-const OUTPUT_LIMIT: u64 = 64 * 1024;
+const OUTPUT_LIMIT: u64 = 1024 * 1024;
 
 /// The standard output of `argv`, waiting at most `limit`. A command that
 /// takes longer is killed, and what it had printed is returned.
@@ -172,28 +239,45 @@ pub fn output_within(argv: &[OsString], limit: Duration) -> Option<Vec<u8>> {
         .stdin(Stdio::null())
         .stdout(out.try_clone().ok()?)
         .stderr(Stdio::null());
+    // a session of its own, so a process group too: an interactive shell
+    // finds no terminal to take (and to be stopped by)
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // SAFETY: `setsid` may be called between fork and exec, and nothing else
+    // is done there.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::setsid();
+            Ok(())
+        });
+    }
     let mut child = command.spawn().ok()?;
-    let until = Instant::now() + limit;
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= until {
-            #[cfg(unix)]
-            // SAFETY: no memory is passed; the group is the child's own, and
-            // the child is not yet waited for, so its id is not reused.
-            unsafe {
-                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
+    if !exited_within(|| child.try_wait().map(|status| status.is_some()), limit) {
+        #[cfg(unix)]
+        // SAFETY: no memory is passed; the group is the child's own, and
+        // the child is not yet waited for, so its id is not reused.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let _ = child.kill();
+        let _ = child.wait();
     }
     out.rewind().ok()?;
     let mut bytes = Vec::new();
     out.take(OUTPUT_LIMIT).read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Whether a command ended by itself within `limit`, as `poll` tells. Not
+/// when asking fails: it may still be running, and is ended then.
+fn exited_within(mut poll: impl FnMut() -> std::io::Result<bool>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        match poll() {
+            Ok(true) => return true,
+            Ok(false) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => return false,
+        }
+    }
 }
 
 /// The most of an error that an alert shows.
@@ -264,8 +348,6 @@ mod tests {
     #[test]
     fn a_start_from_finder_has_no_shell_and_goes_home() {
         assert_eq!(start(BUNDLE_EXE, "/", false), NO_SHELL);
-        // not from a bundle, but started the same way
-        assert_eq!(start("/opt/homebrew/bin/hdir-gui", "/", false), NO_SHELL);
     }
 
     #[test]
@@ -275,6 +357,8 @@ mod tests {
             go_home: false,
         };
         assert_eq!(start("/usr/local/bin/hdir-gui", "/", true), kept);
+        // only a bundle's program is an app launch, however it looks else
+        assert_eq!(start("/opt/homebrew/bin/hdir-gui", "/", false), kept);
         assert_eq!(start("/usr/local/bin/hdir-gui", "/tmp", false), kept);
         assert_eq!(start(BUNDLE_EXE, "/tmp", true), kept);
         assert_eq!(started(None, None, false), kept);
@@ -293,28 +377,88 @@ mod tests {
     }
 
     #[test]
-    fn the_login_shell_is_asked_for_its_path() {
-        let argv = shell_argv(Some(OsStr::new("/opt/my shell/fish")));
-        assert_eq!(words(&argv)[..3], ["/opt/my shell/fish", "-l", "-c"]);
-        assert!(words(&argv)[3].contains("\"$PATH\""));
-        // unset, empty or not a full path: the system's shell
-        for bad in [None, Some(""), Some("zsh")] {
-            assert_eq!(words(&shell_argv(bad.map(OsStr::new)))[0], "/bin/zsh");
+    fn the_login_shell_is_asked_for_its_variables() {
+        let argv = shell_argv(OsStr::new("/opt/my shell/fish"));
+        assert_eq!(words(&argv)[..4], ["/opt/my shell/fish", "-i", "-l", "-c"]);
+        assert!(words(&argv)[4].contains("/usr/bin/env -0"));
+    }
+
+    #[test]
+    fn without_shell_the_users_own_is_taken_then_zsh() {
+        let pick = |var: Option<&str>, passwd: Option<&str>| {
+            login_shell(var.map(OsStr::new), || passwd.map(OsString::from))
+        };
+        assert_eq!(pick(Some("/bin/fish"), Some("/bin/bash")), "/bin/fish");
+        for unusable in [None, Some(""), Some("zsh")] {
+            assert_eq!(pick(unusable, Some("/내 셸/bash")), "/내 셸/bash");
+            for none in [None, Some(""), Some("bash")] {
+                assert_eq!(pick(unusable, none), "/bin/zsh");
+            }
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_path_is_found_between_what_rc_files_print() {
-        let mut argv = shell_argv(Some(OsStr::new("/bin/sh")));
+    fn the_password_file_names_a_shell_by_its_full_path() {
+        assert!(passwd_shell().is_some_and(|s| Path::new(&s).has_root()));
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_variables_hdir_reads_are_taken_from_the_shell() {
+        let out = b"motd\n__HDIR_ENV__PATH=/a b:/x\0SECRET=s\0XDG_CONFIG_HOME=/c 'q'\0\
+XDG_DATA_HOME=rel/data\0XDG_CACHE_HOME=/cache\0HDIR_LANG=ko\0HDIR_X=two\nlines=2\0\
+HDIR_BAD=\xff\0NOVALUE\0__HDIR_END__\nbye";
+        assert_eq!(
+            shell_variables(out),
+            pairs(&[
+                ("PATH", "/a b:/x"),
+                ("XDG_CONFIG_HOME", "/c 'q'"),
+                ("HDIR_LANG", "ko"),
+                ("HDIR_X", "two\nlines=2"),
+            ])
+        );
+        assert_eq!(shell_variables(b"PATH=/a\0"), []);
+        // cut off: not all of it is there
+        assert_eq!(shell_variables(b"__HDIR_ENV__PATH=/a\0"), []);
+    }
+
+    /// Where many set what a terminal then has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_zshrc_exports_is_read_too() {
+        let t = tempfile::tempdir().unwrap();
+        let rc = "echo noise\nexport XDG_CONFIG_HOME='/from zshrc'\n";
+        std::fs::write(t.path().join(".zshrc"), rc).unwrap();
+        let mut zdotdir = OsString::from("ZDOTDIR=");
+        zdotdir.push(t.path());
+        let mut argv = vec![OsString::from("/usr/bin/env"), zdotdir];
+        argv.extend(shell_argv(OsStr::new("/bin/zsh")));
+        let got = shell_variables(&output_within(&argv, Duration::from_secs(20)).unwrap());
+        let want = ("XDG_CONFIG_HOME".to_string(), "/from zshrc".to_string());
+        assert!(got.contains(&want), "{got:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_shell_tells_its_variables() {
+        let mut argv = shell_argv(OsStr::new("/bin/sh"));
         argv[1] = "-c".into();
-        argv[2] = format!("echo hello; PATH='/a b:/한글'; {}", words(&argv)[3]).into();
+        argv[2] = format!(
+            "echo hello; export PATH='/a b:/한글' HDIR_T='1\n2'; {}",
+            words(&argv)[4]
+        )
+        .into();
         argv.truncate(3);
-        let out = output_within(&argv, Duration::from_secs(10)).unwrap();
-        assert_eq!(marked_path(&out).as_deref(), Some("/a b:/한글"));
-        assert_eq!(marked_path(b"/usr/bin:/bin"), None);
-        assert_eq!(marked_path(b"__HDIR_PATH__/usr/bin"), None);
-        assert_eq!(marked_path(b"__HDIR_PATH____HDIR_END__"), None);
+        let got = shell_variables(&output_within(&argv, Duration::from_secs(10)).unwrap());
+        for want in pairs(&[("PATH", "/a b:/한글"), ("HDIR_T", "1\n2")]) {
+            assert!(got.contains(&want), "{want:?} {got:?}");
+        }
     }
 
     #[test]
@@ -367,40 +511,72 @@ mod tests {
     fn fake(argv: &[OsString]) -> Option<Vec<u8>> {
         Some(match argv[0].to_str()? {
             "/usr/bin/defaults" => b"(\n \"ko-KR\"\n)".to_vec(),
-            _ => b"__HDIR_PATH__/login/bin__HDIR_END__".to_vec(),
+            _ => b"__HDIR_ENV__PATH=/login/bin\0XDG_CONFIG_HOME=/cfg\0HDIR_LANG=en\0\
+__HDIR_END__"
+                .to_vec(),
         })
     }
 
     #[test]
-    fn a_bare_environment_gets_a_path_and_a_locale() {
+    fn a_bare_environment_gets_the_shells_variables_and_a_locale() {
         let var = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
-        let got = environment(var, None, |_| false, fake);
+        let got = environment(var, || None, None, |_| false, fake);
         assert_eq!(
             got,
-            [
-                ("PATH", "/login/bin:/usr/bin".to_string()),
-                ("LANG", "ko_KR.UTF-8".to_string())
-            ]
+            pairs(&[
+                ("PATH", "/login/bin:/usr/bin"),
+                ("XDG_CONFIG_HOME", "/cfg"),
+                ("HDIR_LANG", "en"),
+                ("LANG", "ko_KR.UTF-8"),
+            ])
         );
+    }
+
+    #[test]
+    fn a_variable_that_is_set_is_not_replaced() {
+        let var = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some("/mine".to_string()),
+            // set, if to nothing
+            "HDIR_LANG" => Some(String::new()),
+            "LANG" => Some("C".to_string()),
+            _ => None,
+        };
+        let got = environment(var, || None, None, |_| false, fake);
+        let names: Vec<_> = got.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["PATH"]);
+    }
+
+    #[test]
+    fn a_failed_wait_ends_the_command_too() {
+        let soon = Duration::from_secs(5);
+        assert!(exited_within(|| Ok(true), soon));
+        assert!(!exited_within(|| Err(std::io::Error::other("wait")), soon));
+        assert!(!exited_within(|| Ok(false), Duration::from_millis(1)));
     }
 
     #[test]
     fn a_set_locale_is_kept_and_a_failed_shell_falls_back() {
         let var = |k: &str| (k == "LANG").then(|| "C".to_string());
-        let got = environment(var, None, |p| p == Path::new("/usr/local/bin"), |_| None);
+        let got = environment(
+            var,
+            || None,
+            None,
+            |p| p == Path::new("/usr/local/bin"),
+            |_| None,
+        );
         // no PATH at all: the system's folders too
         let path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-        assert_eq!(got, [("PATH", path.to_string())]);
+        assert_eq!(got, pairs(&[("PATH", path)]));
     }
 
     #[test]
     fn a_blank_locale_is_no_locale() {
         for blank in ["", "  ", "\t\n"] {
             let var = |k: &str| (k != "PATH" && k != "SHELL").then(|| blank.to_string());
-            let got = environment(var, None, |_| false, fake);
+            let got = environment(var, || None, None, |_| false, fake);
             assert_eq!(
                 got.last(),
-                Some(&("LANG", "ko_KR.UTF-8".to_string())),
+                Some(&("LANG".to_string(), "ko_KR.UTF-8".to_string())),
                 "{blank:?}"
             );
         }
@@ -412,6 +588,7 @@ mod tests {
         let (begun, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
         environment(
             |_| None,
+            || None,
             None,
             |_| false,
             |argv| {
@@ -479,6 +656,32 @@ mod tests {
         assert!(!file.exists(), "the background program was waited for");
         let none = [OsString::from("/nonexistent/셸")];
         assert_eq!(output_within(&none, Duration::from_secs(1)), None);
+    }
+
+    /// An interactive shell must find no terminal to take.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_has_a_session_of_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("pid");
+        let mut argv: Vec<OsString> = ["/bin/sh", "-c", "echo $$ > \"$0\"; sleep 30"]
+            .map(OsString::from)
+            .into();
+        argv.push(file.clone().into());
+        let run = std::thread::spawn(move || output_within(&argv, Duration::from_secs(5)));
+        let until = Instant::now() + Duration::from_secs(4);
+        let pid: libc::pid_t = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < until, "the command did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: asks about a process; nothing is passed.
+        let session = unsafe { libc::getsid(pid) };
+        run.join().unwrap();
+        assert_eq!(session, pid);
     }
 
     #[test]

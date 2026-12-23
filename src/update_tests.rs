@@ -324,6 +324,7 @@ fn the_package_database_must_name_hdir_as_the_owner() {
 
 fn lines(p: Plan) -> Vec<String> {
     match p {
+        Plan::Recopy => panic!("no commands"),
         Plan::Run(c) | Plan::AfterQuit(c) => c.iter().map(|a| shown(a)).collect(),
         Plan::Page => Vec::new(),
     }
@@ -428,7 +429,36 @@ fn the_apps_program_is_still_homebrews_through_links() {
     }
     // a copy is not Homebrew's any more: an upgrade would not reach it
     let copy = Path::new("/Applications").join(inside);
-    assert_eq!(installed_by_path(&copy, None), None);
+    assert_eq!(installed_by_path(&copy, None), Some(Installed::AppCopy));
+}
+
+#[test]
+fn a_copied_app_is_told_to_be_copied_again() {
+    let at = |p: &str| installed_by_path(Path::new(p), None);
+    let inside = "hdir.app/Contents/MacOS/hdir-gui";
+    for copy in ["/Applications", "/Users/홍 길동/Applications", "/x/dist"] {
+        assert_eq!(at(&format!("{copy}/{inside}")), Some(Installed::AppCopy));
+    }
+    // a build in a `target` folder stays one
+    assert_eq!(
+        at(&format!("/r/target/release/{inside}")),
+        Some(Installed::Dev)
+    );
+    let got = plan(Installed::AppCopy, v("0.1.3"), false, false);
+    assert_eq!(got, Plan::Recopy);
+    for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+        let text = crate::i18n::with_lang(lang, recopy_lines).join("\n");
+        assert!(
+            text.contains("brew upgrade hunchulchoi/tap/hdir-gui"),
+            "{text}"
+        );
+        assert!(
+            text.contains("$(brew --prefix hdir-gui)/hdir.app"),
+            "{text}"
+        );
+        assert!(text.contains("scripts/build-app.sh"), "{text}");
+        assert!(!text.contains(RELEASES_URL), "{text}");
+    }
 }
 
 #[test]
