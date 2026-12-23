@@ -248,10 +248,11 @@ pub fn filters_args(dir: &Path) -> Vec<OsString> {
 /// be passed on the command line.
 pub fn parse_filter_names(out: &[u8]) -> Option<Vec<String>> {
     let mut names = Vec::new();
-    for line in String::from_utf8_lossy(out)
-        .lines()
-        .filter(|l| !l.is_empty())
-    {
+    // (one that is not UTF-8 would be switched off under another name)
+    for line in std::str::from_utf8(out).ok()?.lines() {
+        if line.is_empty() {
+            continue;
+        }
         let (_scope, key) = line.split_once('\t')?;
         let rest = key.strip_prefix("filter.")?;
         let (name, _var) = rest.rsplit_once('.')?;
@@ -818,8 +819,8 @@ impl State {
 
 /// Why there is no verdict on a folder.
 enum Unanswered {
-    /// Its repository is left alone for now.
-    Resting,
+    /// Its repository, with this root, is left alone for now.
+    Resting(PathBuf),
     /// And what to leave alone: the repository, if that is known.
     Failed(PathBuf, RunError),
 }
@@ -947,8 +948,16 @@ impl Git {
             _ => {
                 let v = match self.judge(&st, dir, now) {
                     Ok(v) => v,
-                    Err(Unanswered::Resting) => return Self::stale(&st, dir),
+                    // the folder rests along with it, or it would be asked
+                    // where it is again and again
+                    Err(Unanswered::Resting(root)) => {
+                        if let Some(until) = st.backoff.get(&root).copied() {
+                            st.backoff.insert(dir.to_path_buf(), until);
+                        }
+                        return Self::stale(&st, dir);
+                    }
                     Err(Unanswered::Failed(place, why)) => {
+                        st.rest(dir.to_path_buf(), now, &why);
                         st.rest(place, now, &why);
                         return Self::stale(&st, dir);
                     }
@@ -1066,7 +1075,7 @@ impl Git {
         };
         // (another folder of it may have been asked about)
         if st.rests(&probe.root, now) {
-            return Err(Unanswered::Resting);
+            return Err(Unanswered::Resting(probe.root));
         }
         let root = &probe.root;
         let cfg = (self.runner)(&config_args(dir)).map_err(at(root))?;
@@ -2264,6 +2273,8 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert_eq!(parse_filter_names(b"global\tother.x.clean\n"), None);
         assert_eq!(parse_filter_names(b"global\tfilter.a=b.clean\n"), None);
         assert_eq!(parse_filter_names(b"global\tfilter.clean\n"), None);
+        // a name that is not UTF-8 would be switched off under another one
+        assert_eq!(parse_filter_names(b"local\tfilter.\xff.clean\n"), None);
     }
 
     #[test]
@@ -2560,6 +2571,11 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         git.fetch(Path::new("/repo"));
         git.fetch(Path::new("/repo/other"));
         assert_eq!(f.count("config"), 1);
+        // not even asked where it is, from any folder that was there
+        let probes = f.count("rev-parse");
+        git.fetch(Path::new("/repo/sub"));
+        git.fetch(Path::new("/repo/other"));
+        assert_eq!(f.count("rev-parse"), probes);
         f.advance(BACKOFF);
         git.fetch(Path::new("/repo/sub"));
         assert_eq!(f.count("config"), 2);

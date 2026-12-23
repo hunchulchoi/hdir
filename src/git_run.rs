@@ -235,18 +235,6 @@ fn shown_keys(settings: &[gitstat::Setting]) -> Vec<String> {
     keys
 }
 
-/// Is `top` where the repository that `dir` is in was found? `core.worktree`
-/// can name any folder, also one above it.
-fn is_top(top: &Path, dir: &Path) -> bool {
-    let dir = crate::cloud::resolved(dir);
-    let found = dir.ancestors().find(|d| {
-        let dot = d.join(".git");
-        // (git passes over a folder that only has the name)
-        dot.is_file() || std::fs::symlink_metadata(dot.join("HEAD")).is_ok()
-    });
-    found.is_some_and(|d| d == crate::cloud::resolved(top))
-}
-
 /// What git is in the middle of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doing {
@@ -355,7 +343,7 @@ impl Reader {
                 return Err(Trouble::Settings(Refused { keys, ask }));
             }
         }
-        if !is_top(&top, dir) {
+        if !self.found_at(&top, &own, stop)? {
             return Err(Trouble::Elsewhere(top));
         }
         let filters = (self.run)(&gitstat::filters_args(dir), PLAIN, stop)?;
@@ -376,6 +364,17 @@ impl Reader {
             filters,
             synced,
         })
+    }
+
+    /// Does git find the repository `own` at `top` too? The commands run
+    /// there, and `core.worktree` can name any folder, also one that is in
+    /// another repository, whose settings nobody has looked at.
+    fn found_at(&self, top: &Path, own: &Path, stop: Stop) -> Result<bool, Trouble> {
+        let probe = (self.run)(&git::probe_args(top), PLAIN, stop)?;
+        let found = (probe.code == Some(0)).then(|| git::parse_probe(&probe.out));
+        Ok(found.flatten().is_some_and(|(_, there)| {
+            crate::cloud::resolved(Path::new(&there)) == crate::cloud::resolved(own)
+        }))
     }
 
     /// The status, and how many files were left out of it because they are
@@ -1074,6 +1073,51 @@ mod tests {
         // a submodule names its own folder that way
         git(&d, &["config", "core.worktree", ".."]);
         assert!(r.reader.open(&d, &|_| true, NEVER).is_ok());
+    }
+
+    /// The commands run at the top: what git finds there has to be what the
+    /// yes was for.
+    #[test]
+    fn a_yes_does_not_open_the_repository_around() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "1\n");
+        write(d, ".gitattributes", "* filter=evil\n");
+        commit_all(d, "one");
+        git(d, &["config", "filter.evil.clean", "echo ran"]);
+        // git's files right in a folder, which says that it is above
+        let x = d.join("x");
+        git(d, &["init", "-q", "--bare", "-b", "main", "x"]);
+        git(&x, &["config", "core.bare", "false"]);
+        git(&x, &["config", "core.worktree", ".."]);
+        let r = reader();
+        let got = r.reader.open(&x, &|_| true, NEVER);
+        assert!(matches!(got, Err(Trouble::Elsewhere(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_a_repository_is_passed_over() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "sub/.git/HEAD", "ref: refs/heads/main\n");
+        let r = reader();
+        let repo = r.open(&d.join("sub"), NEVER).unwrap();
+        assert_eq!(crate::cloud::resolved(&repo.top), crate::cloud::resolved(d));
+    }
+
+    #[test]
+    fn a_filter_that_cannot_be_switched_off_is_not_opened_with_a_yes() {
+        use std::io::Write;
+        let Some(tmp) = repo() else { return };
+        let config = tmp.path().join(".git/config");
+        let mut file = std::fs::File::options().append(true).open(config).unwrap();
+        file.write_all(b"[filter \"\xff\"]\n\tclean = echo ran\n")
+            .unwrap();
+        let got = reader().reader.open(tmp.path(), &|_| true, NEVER);
+        let Err(Trouble::Settings(refused)) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(refused.ask, None);
     }
 
     /// A fake git, the commands it was given, and files that are away.
