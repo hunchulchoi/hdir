@@ -21,6 +21,10 @@ pub(super) struct Start {
     /// The settings or the last place were not there at the start: this run
     /// neither goes to that place nor saves another over it.
     no_place: bool,
+    /// The `restore` of settings that came late: the run keeps the default.
+    late_restore: Option<crate::restore::Mode>,
+    /// There turned out to be no last place, too late.
+    none_late: bool,
     /// There was no last place then: see [`crate::restore::save_unless_back`].
     place_absent: Option<std::time::SystemTime>,
     /// Changed by the user meanwhile.
@@ -52,6 +56,14 @@ fn not_answering() -> &'static str {
         "설정 폴더가 응답하지 않음",
         "The config folder does not answer",
     )
+}
+
+fn lists_missing() -> String {
+    let note = crate::i18n::t(
+        ": 즐겨찾기나 별칭, 기록을 아직 읽지 못함",
+        ": favorites, aliases or the history not read yet",
+    );
+    format!("{}{note}", not_answering())
 }
 
 /// After [`not_answering`], when nothing reads any more.
@@ -193,12 +205,7 @@ impl App {
             let note = format!("{}{note}", not_answering());
             self.settings.warnings.insert(0, note);
         } else if self.start.config.is_some() {
-            let note = crate::i18n::t(
-                ": 즐겨찾기나 별칭, 기록을 아직 읽지 못함",
-                ": favorites, aliases or the history not read yet",
-            );
-            let note = format!("{}{note}", not_answering());
-            self.settings.warnings.insert(0, note);
+            self.settings.warnings.insert(0, lists_missing());
         }
         // the panels were listed before the loader knew owners are wanted
         if self.loader.wants_owner() {
@@ -304,11 +311,16 @@ impl App {
         match part {
             Part::Settings(s) => {
                 self.start.settings = false;
+                self.start.late_restore = Some(s.restore);
                 // what counts at once: whether folders may be recorded, and
                 // zoxide run
                 self.settings.dir_jump = s.dir_jump;
                 self.start_history();
                 self.drop_notes();
+                self.settings.warnings.retain(|w| !is_note(w));
+                if self.config_hangs() {
+                    self.settings.warnings.insert(0, lists_missing());
+                }
                 self.add_status(crate::i18n::t(
                     "설정 폴더를 읽음: 설정은 다음에 시작할 때 적용됨 (지금 적용: 메뉴의 설정 다시 읽기)",
                     "Config folder read: the settings apply at the next start (now: Reload config in the menu)",
@@ -316,7 +328,7 @@ impl App {
                 self.late_warnings(s.warnings);
             }
             // too late to go there
-            Part::Place(_) => {}
+            Part::Place(found) => self.start.none_late = found.absent,
             Part::Favorites(loaded) => {
                 self.start.favorites = false;
                 self.fav_backup.store(loaded.broken, Ordering::SeqCst);
@@ -431,6 +443,11 @@ impl App {
         self.start.settings
     }
 
+    /// The settings were read again and count as a whole.
+    pub(super) fn settings_reloaded(&mut self) {
+        self.start.late_restore = None;
+    }
+
     /// Something of the config folder did not come (yet): it is not to be
     /// asked on the UI thread.
     pub(super) fn config_hangs(&self) -> bool {
@@ -445,6 +462,16 @@ impl App {
     /// The last place was not read: another must not be saved over it.
     pub(super) fn place_unread(&self) -> bool {
         self.start.no_place
+    }
+
+    /// The user's settings want the last place saved, but the one there could
+    /// not be read at the start and stays.
+    pub fn place_kept(&self) -> bool {
+        let mode = self.start.late_restore.unwrap_or(self.settings.restore);
+        self.place_unread()
+            && !self.start.none_late
+            && !self.start.settings
+            && self.restore.run.is_some_and(|r| mode.applies(r.program))
     }
 
     /// When this run found no last place.

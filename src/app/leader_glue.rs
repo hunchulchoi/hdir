@@ -120,6 +120,9 @@ impl App {
         let nk = match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => NavKey::Esc,
             KeyCode::Backspace if key.modifiers.is_empty() => NavKey::Backspace,
+            // with Shift, Ctrl or Alt held too: an arrow never ends the menu
+            KeyCode::Left => NavKey::Left,
+            KeyCode::Right | KeyCode::Up | KeyCode::Down => NavKey::Arrow,
             KeyCode::Char(c)
                 if !key
                     .modifiers

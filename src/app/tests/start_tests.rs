@@ -475,6 +475,65 @@ fn the_warnings_of_late_settings_are_shown() {
     assert!(l.app.settings.warnings.iter().any(|w| about(w)));
 }
 
+/// What the run started with is only the default.
+#[test]
+fn a_place_not_saved_is_told_to_who_wants_it_saved() {
+    for (config, told) in [("", true), ("restore = false\n", false)] {
+        let mut l = late();
+        l.app.restore.run = Some(crate::restore::Run {
+            program: Program::Gui,
+            ..l.app.restore.run.unwrap()
+        });
+        assert!(!l.app.place_kept(), "not known yet");
+        fs::write(l.cfg.join("config.toml"), config).unwrap();
+        l.arrive(&ALL);
+        assert_eq!(l.app.place_kept(), told, "{config:?}");
+        // read again, the settings count as a whole
+        let other = if told { "restore = false\n" } else { "" };
+        fs::write(l.cfg.join("config.toml"), other).unwrap();
+        l.app.reload_config();
+        let until = Instant::now() + Duration::from_secs(30);
+        while l.app.task.is_some() && Instant::now() < until {
+            l.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(l.app.place_kept(), !told, "{other:?}");
+    }
+}
+
+#[test]
+fn no_last_place_is_not_one_that_was_kept() {
+    let mut l = late();
+    l.app.restore.run = Some(crate::restore::Run {
+        program: Program::Gui,
+        ..l.app.restore.run.unwrap()
+    });
+    fs::write(l.cfg.join("config.toml"), "").unwrap();
+    fs::remove_file(crate::restore::file(&l.cfg)).unwrap();
+    l.arrive(&ALL);
+    assert!(!l.app.place_kept());
+}
+
+#[test]
+fn the_note_of_the_start_goes_with_what_it_says() {
+    let mut l = late();
+    let notes = |l: &Late| {
+        let all = l.app.settings.warnings.iter();
+        let notes = all.filter(|w| w.contains("설정 폴더가 응답하지 않음"));
+        notes.cloned().collect::<Vec<_>>()
+    };
+    assert!(notes(&l).iter().any(|w| w.contains("기본 설정으로 시작")));
+    l.arrive(&[settings]);
+    // the settings are here, the lists are not
+    let left = notes(&l);
+    assert!(
+        !left.is_empty() && left.iter().all(|w| w.contains("아직 읽지 못함")),
+        "{left:?}"
+    );
+    l.arrive(&[place, favorites, aliases, visits]);
+    assert_eq!(notes(&l), [""; 0]);
+}
+
 #[test]
 fn a_reader_that_died_is_said_and_no_save_is_promised() {
     let mut l = late();

@@ -549,8 +549,9 @@ fn hung_drives_hold_no_more_than_the_cap_of_threads() {
             space()
         },
     );
-    for _ in 0..4 {
+    for n in 1..=4 {
         open(&mut app);
+        tick_until(&mut app, |_| reads.load(Ordering::SeqCst) == n);
         ticks(&mut app);
         press(&mut app, KeyCode::Esc);
     }
@@ -560,9 +561,11 @@ fn hung_drives_hold_no_more_than_the_cap_of_threads() {
     fs::write(&cfg, "Host second\n").unwrap();
     open(&mut app);
     tick_until(&mut app, |a| all_text(a).contains("second"));
-    // those not asked show nothing, not a wait without end
-    let last = app.menu.as_ref().unwrap().menu.notes[20].trim().to_string();
-    assert_eq!(last, "");
+    // those not asked show nothing, not a wait without end (they do wait
+    // while the mounts are read, which can take longer than the ssh config)
+    tick_until(&mut app, |a| {
+        a.menu.as_ref().unwrap().menu.notes[20].trim().is_empty()
+    });
     // when they answer, the rest are asked
     drop(release);
     tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 20);

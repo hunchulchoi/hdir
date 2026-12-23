@@ -45,14 +45,23 @@ pub fn wrap_value(s: &str, width: usize) -> Vec<String> {
 /// Draw `popup` centered over the screen; stores how many rows fit.
 pub fn render(frame: &mut Frame, popup: &mut Popup, theme: &Theme) {
     let area = frame.area();
-    let rows = popup.display_rows();
+    let rows = popup.table();
     let label_w = rows
         .iter()
-        .map(|(l, _)| l.width())
+        .map(|((l, _), _)| l.width())
         .max()
         .unwrap_or(0)
         .min(MAX_LABEL_W);
-    let value_w = rows.iter().map(|(_, v)| v.width()).max().unwrap_or(0);
+    // a count row is as wide as it may become: the box does not grow with
+    // the numbers
+    let value_w = rows
+        .iter()
+        .map(|((_, v), room)| {
+            let widest = room.as_ref().map_or(0, |r| r.widest.width());
+            v.width().max(widest)
+        })
+        .max()
+        .unwrap_or(0);
     let want = (label_w + 3 + value_w + 4).clamp(MIN_BOX_W, MAX_BOX_W);
     let box_w = want.min(area.width as usize);
     // the text columns: the box minus its border and one column of padding
@@ -62,13 +71,31 @@ pub fn render(frame: &mut Frame, popup: &mut Popup, theme: &Theme) {
 
     // one screen line per piece of a value; a continuation has no label
     let mut table: Vec<(String, String)> = Vec::new();
-    for (label, value) in &rows {
-        let pieces = wrap_value(&sanitize(value), value_w);
+    let mut counted_to = None;
+    for ((label, value), room) in &rows {
+        let mut pieces = wrap_value(&sanitize(value), value_w);
+        // and, while it counts, as high
+        if let Some(room) = room
+            && room.hold
+        {
+            let high = wrap_value(&room.widest, value_w).len();
+            pieces.resize(pieces.len().max(high), String::new());
+        }
         for (n, piece) in pieces.into_iter().enumerate() {
             let label = if n == 0 { label.clone() } else { String::new() };
             table.push((label, piece));
         }
+        if room.is_some() {
+            counted_to = Some(table.len());
+        }
     }
+    // the notes come above what was scrolled to: it stays on screen
+    if let (Some(was), Some(now)) = (popup.counted_to, counted_to)
+        && popup.scroll >= was
+    {
+        popup.scroll = popup.scroll - was + now;
+    }
+    popup.counted_to = counted_to;
     let box_h = (table.len() + 2).min(area.height as usize) as u16;
     let rect = centered(area, box_w as u16, box_h);
 

@@ -144,12 +144,59 @@ fn backspace_goes_up_one_level_then_closes() {
 }
 
 #[test]
+fn esc_and_the_left_arrow_go_back_from_a_submenu() {
+    for back in [KeyCode::Esc, KeyCode::Left] {
+        let (_t, mut app) = fixture();
+        leader(&mut app);
+        keys(&mut app, "s");
+        press(&mut app, back);
+        assert!(open(&app), "{back:?}");
+        assert!(app.leader.as_ref().unwrap().1.path.is_empty(), "{back:?}");
+        assert!(app.status.is_none(), "{:?}", app.status);
+    }
+}
+
+#[test]
+fn arrows_keep_the_menu_open_and_move_nothing() {
+    let (_t, mut app) = fixture();
+    let at = name_at(&app, 0);
+    leader(&mut app);
+    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+        press(&mut app, code);
+        assert!(open(&app), "{code:?}");
+        assert!(app.status.is_none(), "{:?}", app.status);
+    }
+    assert_eq!(name_at(&app, 0), at, "the cursor did not move");
+}
+
+#[test]
+fn arrows_act_the_same_with_shift_ctrl_or_alt() {
+    for held in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    ] {
+        let (_t, mut app) = fixture();
+        leader(&mut app);
+        keys(&mut app, "s");
+        app.handle_key(KeyEvent::new(KeyCode::Left, held));
+        assert!(open(&app), "{held:?}");
+        assert!(app.leader.as_ref().unwrap().1.path.is_empty(), "{held:?}");
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+            app.handle_key(KeyEvent::new(code, held));
+            assert!(open(&app), "{held:?} {code:?}");
+            assert!(app.status.is_none(), "{:?}", app.status);
+        }
+    }
+}
+
+#[test]
 fn an_unknown_key_closes_says_so_and_is_not_handled_as_a_key() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         let at = name_at(&app, 0);
         leader(&mut app);
-        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
         assert!(!open(&app));
         assert_eq!(name_at(&app, 0), at, "the cursor did not move");
         assert!(
