@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::i18n::{Lang, with_lang};
+use crate::leader_table::squeeze;
 use crate::panel::{Sort, SortKey};
 
 fn leader(app: &mut App) {
@@ -317,12 +318,12 @@ fn the_popup_is_drawn_for_the_top_level_and_for_a_group() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         leader(&mut app);
-        let text = draw_text(&mut app, 100, 30);
+        let text = squeeze(&draw_text(&mut app, 100, 30));
         assert!(text.contains("\\ 메뉴"), "{text}");
         assert!(text.contains("m 모니터"), "{text}");
         assert!(text.contains("s 정렬"), "{text}");
         keys(&mut app, "s");
-        let text = draw_text(&mut app, 100, 30);
+        let text = squeeze(&draw_text(&mut app, 100, 30));
         assert!(text.contains("\\ s 정렬"), "{text}");
         assert!(text.contains("n 이름"), "{text}");
         assert!(!text.contains("m 모니터"), "{text}");
