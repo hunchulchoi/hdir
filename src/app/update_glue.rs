@@ -292,13 +292,21 @@ impl App {
         let commands = match crate::update::plan(how, version, windows, root).in_front(terminal) {
             Plan::Run(commands) => commands,
             Plan::AfterQuit(commands) => {
-                lines.push(
+                // Windows does not replace a program that runs, and these
+                // commands replace both
+                let both = matches!(how, Installed::Winget | Installed::Cargo { gui: true });
+                let text = if windows && both {
+                    crate::i18n::t(
+                        "여기서는 실행할 수 없음. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요:",
+                        "It cannot run from here. Close every hdir and hdir-gui, then run:",
+                    )
+                } else {
                     crate::i18n::t(
                         "여기서는 실행할 수 없음. hdir를 끝낸 뒤 실행하세요:",
                         "It cannot run from here. Quit hdir, then run:",
                     )
-                    .into(),
-                );
+                };
+                lines.push(text.into());
                 lines.extend(commands.iter().map(|c| shown(c)));
                 return self.update_notice(title, lines);
             }
