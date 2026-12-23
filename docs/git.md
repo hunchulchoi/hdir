@@ -135,7 +135,8 @@
 - `log`와 **`stash list`**는 `log.showSignature=true`면 `gpg.program`을 실행한다. 둘 다 `--no-show-signature`로 꺼진다. 형식에 `%G?`를 쓰면 플래그와 관계없이 실행되므로 쓰지 않는다.
 - `show`는 textconv를, `diff`는 외부 diff와 clean 필터를 실행한다. `--no-ext-diff --no-textconv`를 줘도 `diff`의 clean 필터는 돈다. 창은 둘 다 쓰지 않는다.
 - 색은 `color.ui=always`면 파이프에도 나온다. `log`에 `--no-color`를 준다. 페이저는 출력이 터미널이 아니면 켜지지 않지만 `--no-pager`를 함께 준다.
-- `-c protocol.allow=never`만으로는 부족하다. 사용자 설정에 `protocol.file.allow=always`가 있으면 그쪽이 이겨, 없는 내용을 찾느라 저장소가 정한 `uploadpack`이 실행됐다. `GIT_NO_LAZY_FETCH=1`이나 `GIT_ALLOW_PROTOCOL=`(빈 값) 중 하나면 막혔다. 앞의 변수를 모르는 옛 git이 있으므로 둘 다 준다.
+- `-c core.hooksPath=/dev/null`은 Git for Windows에서도 훅을 끈다(측정, 테스트로도 고정).
+- `-c protocol.allow=never`만으로는 부족하다. 사용자 설정에 `protocol.file.allow=always`가 있으면 그쪽이 이겨, 없는 내용을 찾느라 저장소가 정한 `uploadpack`이 실행됐다. `GIT_NO_LAZY_FETCH=1`이나 `GIT_ALLOW_PROTOCOL=`(빈 값) 중 하나면 막혔다. 앞의 변수를 모르는 옛 git이 있으므로 둘 다 준다(배지에도 1a에서 더했다).
 - 허용 목록 없이, 저장소 설정에 미끼 프로그램을 심고 창의 명령을 실행했다(Linux, macOS). 미끼마다 보통 명령이 정말 실행하는지 먼저 봤다.
 
   | 미끼 | 보통 명령 | 창의 명령 |
@@ -149,11 +150,11 @@
 
 ### 허용 목록에 걸리는 저장소
 
-드문 일이 아니다. **hdir 자신의 저장소도 이 PC에서는 `branch.*.base`와 `push.autosetupremote` 때문에 걸린다.** 코드로 보면 배지도 나오지 않는다. husky(`core.hooksPath`), git-lfs, GitHub CLI, VS Code를 쓰는 저장소도 그렇다. 두 가지를 제안한다.
+드문 일이 아니다. **hdir 자신의 저장소도 이 PC에서는 `branch.*.base`와 `push.autosetupremote` 때문에 걸린다.** 배지도 나오지 않았다(1a에서 고침). husky(`core.hooksPath`), git-lfs, GitHub CLI, VS Code를 쓰는 저장소도 그렇다. 두 가지를 제안한다.
 
-1. **목록 넓히기**: `branch.*.{base,description,pushremote,vscode-merge-base,gh-merge-base}`, `push.autosetupremote`, `remote.*.gh-resolved`, `fetch.prune`, `commit.gpgsign`, `core.hookspath`(훅 폴더를 끄는 인자와 함께). 값이 프로그램 이름이 아니거나 보기에서 쓰이지 않는 키만이다. 배지도 함께 좋아진다. 키마다 테스트를 둔다.
+1. **목록 넓히기** (PR 1a, 이 문서와 함께): `branch.*.{base,description,pushremote,vscode-merge-base,gh-merge-base}`, `push.autosetupremote`, `remote.*.gh-resolved`, `fetch.prune`, `commit.gpgsign`, `core.hookspath`(훅 폴더를 끄는 인자와 함께). 값이 프로그램 이름이 아니거나 보기에서 쓰이지 않는 키만이다. 배지도 함께 좋아진다. 키마다 테스트를 둔다.
 2. **믿고 열기**: 그래도 걸리면 키 이름을 보이고 묻는다. 믿으면 허용 목록만 건너뛰고 "끄기"는 그대로 한다. 위 표가 그 경우다. 허용 목록은 우리가 모르는 키에 대비한 겹이므로 저절로 건너뛰지 않는다.
-   - 믿은 저장소는 상태 폴더의 파일에 경로와 그때 걸린 키 이름으로 적는다. 새 키가 걸리면 다시 묻는다. 배지는 이 기록을 쓰지 않는다.
+   - 믿은 저장소는 상태 폴더의 파일(0600)에 경로와 걸린 설정의 해시로 적는다. 해시는 키 이름과 **값**을 함께 넣어 만들고 값 자체는 적지 않는다. 키가 늘거나 `core.sshCommand` 같은 키의 값이 바뀌면 다시 묻는다. 배지는 이 기록을 쓰지 않는다.
 
 ## 5. 단계 2: 바꾸기
 
@@ -178,7 +179,7 @@
 
 - 제안: 사용자가 시작한 동작은 훅과 필터를 git이 하는 대로 실행한다. `--no-verify`는 쓰지 않는다.
 - 이유: 훅은 팀의 규칙(검사, 메시지 형식)이고 필터는 내용의 일부다. 끄면 셸에서와 다른 커밋이 생긴다.
-- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. §4의 "믿기"와 같은 기록을 쓴다. 훅이 새로 생기면 다시 묻는다. 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. 아무것도 없으면 묻지 않는다.
+- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. §4의 "믿기"와 같은 기록을 쓴다. 훅이 새로 생기거나 내용이 바뀌면 다시 묻는다(내용의 해시). 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. 아무것도 없으면 묻지 않는다.
 - 커밋 폼은 실행될 훅의 이름을 항상 보인다.
 
 ### 실행
@@ -319,6 +320,8 @@
 - 서명과 비밀번호, 진짜 원격, 진짜 클라우드 폴더는 자동으로 시험하지 못한다. 손으로 확인할 목록을 PR에 적는다.
 
 ## 10. 정해야 할 것
+
+6~12는 권한 대로 정했다. 1~5는 사용자의 답을 기다린다. "믿고 열기"(2)와 Enter(1)는 답을 받은 뒤 만든다.
 
 ### 사용자에게 물을 만한 것 (쓰는 방법이 달라짐)
 

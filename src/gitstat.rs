@@ -109,14 +109,29 @@ fn key_is_inert(key: &str) -> bool {
                 | "autocrlf"
                 | "eol"
                 | "safecrlf"
+                // [`base_args`] sets it to none
+                | "hookspath"
         ),
-        ("remote", Some(_), v) => matches!(v, "url" | "fetch" | "pushurl"),
-        ("branch", Some(_), v) => matches!(v, "remote" | "merge" | "rebase"),
+        // (`gh-*`: the GitHub CLI, `vscode-*` and `base`: editors and tools)
+        ("remote", Some(_), v) => matches!(v, "url" | "fetch" | "pushurl" | "gh-resolved"),
+        ("branch", Some(_), v) => matches!(
+            v,
+            "remote"
+                | "merge"
+                | "rebase"
+                | "pushremote"
+                | "description"
+                | "base"
+                | "gh-merge-base"
+                | "vscode-merge-base"
+        ),
         ("submodule", Some(_), v) => matches!(v, "url" | "active"),
         ("user", None, v) => matches!(v, "name" | "email"),
         ("init", None, v) => v == "defaultbranch",
         ("pull", None, v) => v == "rebase",
-        ("push", None, v) => v == "default",
+        ("push", None, v) => matches!(v, "default" | "autosetupremote"),
+        ("fetch", None, v) => v == "prune",
+        ("commit", None, v) => v == "gpgsign",
         ("extensions", None, v) => v == "worktreeconfig",
         ("gui", _, _) | ("color", _, _) => true,
         _ => false,
@@ -241,13 +256,16 @@ pub fn files_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
 /// `-C dir` first. The folder is one argument (no shell reads it). Run with
 /// settings that make `git status` (and the probe) start nothing a
 /// repository's config could name: no fsmonitor, no protocol allowed (a
-/// lazy fetch of a missing object would use one), no index writes.
+/// lazy fetch of a missing object would use one), no hooks (git for Windows
+/// knows `/dev/null` too), no index writes.
 fn base_args(dir: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "-c",
         "core.fsmonitor=false",
         "-c",
         "protocol.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
         "--no-optional-locks",
         "-C",
     ]
@@ -437,6 +455,9 @@ pub fn run_capture_env(
         .env("GIT_OPTIONAL_LOCKS", "0")
         // a missing object is an error, not a fetch from a remote
         .env("GIT_NO_LAZY_FETCH", "1")
+        // the same for a git that does not know the line above: no protocol
+        // at all, also when the user's settings allow one by its name
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -665,7 +686,8 @@ impl Git {
     ///
     /// On top of that, status runs with `--ignore-submodules=all`,
     /// `--no-renames` (and `status.renames=false`), `core.fsmonitor=false`,
-    /// `protocol.allow=never` and `GIT_NO_LAZY_FETCH=1`.
+    /// `protocol.allow=never`, `core.hooksPath=/dev/null`,
+    /// `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL`.
     ///
     /// A git that answers late keeps the last good answer on screen and is
     /// left alone for [`BACKOFF`].
@@ -919,6 +941,8 @@ mod tests {
                 "core.fsmonitor=false",
                 "-c",
                 "protocol.allow=never",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "--no-optional-locks",
                 "-C",
                 "/tmp/a b",
@@ -1666,6 +1690,16 @@ mod tests {
             "color.ui",
             "color.status.added",
             "extensions.worktreeconfig",
+            "branch.feat/x.base",
+            "branch.main.description",
+            "branch.main.pushremote",
+            "branch.main.vscode-merge-base",
+            "branch.main.gh-merge-base",
+            "push.autosetupremote",
+            "remote.origin.gh-resolved",
+            "fetch.prune",
+            "commit.gpgsign",
+            "core.hookspath",
         ];
         for k in ok {
             assert!(key_is_inert(k), "{k}");
@@ -1677,7 +1711,6 @@ mod tests {
             "remote.origin.vcs",
             "core.sshcommand",
             "core.fsmonitor",
-            "core.hookspath",
             "core.worktree",
             "core.pager",
             "core.attributesfile",
@@ -1697,11 +1730,97 @@ mod tests {
             "core.",
             "remote.url",
             "branch.remote",
+            "branch.base",
+            "branch.main.mergeoptions",
+            "remote.gh-resolved",
+            "remote.origin.proxy",
+            "push.gpgsign",
+            "push.x.autosetupremote",
+            "fetch.recursesubmodules",
+            "commit.template",
+            "gpg.program",
             "",
         ];
         for k in bad {
             assert!(!key_is_inert(k), "{k}");
         }
+    }
+
+    /// Keys that `gh`, VS Code, husky and hdir's own repository leave: each
+    /// alone, and all together.
+    #[test]
+    fn a_repository_with_the_keys_of_common_tools_gets_badges() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = [
+            ("branch.feat/x.base", "main"),
+            ("push.autoSetupRemote", "true"),
+            ("branch.main.description", "two\nlines"),
+            ("branch.main.pushRemote", "fork"),
+            ("branch.main.vscode-merge-base", "origin/main"),
+            ("branch.main.gh-merge-base", "main"),
+            ("remote.origin.gh-resolved", "base"),
+            ("fetch.prune", "true"),
+            ("commit.gpgSign", "true"),
+            ("core.hooksPath", ".husky/_"),
+        ];
+        let repo = |name: String, keys: &[(&str, &str)]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            git(&d, &["init", "-q", "-b", "main"]);
+            std::fs::write(d.join("new"), "1").unwrap();
+            for (key, value) in keys {
+                git(&d, &["config", key, value]);
+            }
+            fetch(&d, &[])
+        };
+        let badges = vec![(os("new"), Badge::Untracked)];
+        assert_eq!(repo("plain".into(), &[]).notes, badges, "the control");
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(repo(i.to_string(), &[*key]).notes, badges, "{key:?}");
+        }
+        assert_eq!(repo("all".into(), &keys).notes, badges);
+    }
+
+    /// `core.hooksPath` is let through because the commands take it away.
+    #[test]
+    fn a_hook_in_the_folder_the_repository_names_is_never_run() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "i"]);
+        let hook = hooks.join("post-checkout");
+        // (git runs a hook at the top of the work tree)
+        std::fs::write(&hook, "#!/bin/sh\n: > HOOK\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let named = hooks.to_str().unwrap().replace('\\', "/");
+        git(&repo, &["config", "core.hooksPath", &named]);
+        let marker = repo.join("HOOK");
+        // a command that has a hook, as the ones for the badges have none
+        git(&repo, &["switch", "-q", "-c", "one"]);
+        assert!(marker.exists(), "the control: git runs the hook");
+        std::fs::remove_file(&marker).unwrap();
+        let mut args = base_args(&repo);
+        args.extend(["switch", "-q", "-c", "two"].map(OsString::from));
+        let r = run_capture(OsStr::new("git"), &args, TIMEOUT * 10, OUTPUT_CAP).unwrap();
+        assert_eq!(r.code, Some(0));
+        assert!(!marker.exists(), "the guarded command ran the hook");
+        assert!(fetch(&repo, &[]).active);
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -2482,6 +2601,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         for guard in [
             "core.fsmonitor=false",
             "protocol.allow=never",
+            "core.hooksPath=/dev/null",
             "--no-optional-locks",
             "filter.lfs.clean=",
             "filter.lfs.process=",
@@ -2776,11 +2896,15 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             "GIT_GLOB_PATHSPECS",
             "GIT_NOGLOB_PATHSPECS",
             "GIT_ICASE_PATHSPECS",
+            // (set, to none: the user's `protocol.file.allow` would win over
+            // `protocol.allow`)
+            "GIT_ALLOW_PROTOCOL",
         ];
         let envs: Vec<_> = names.map(|n| (os(n), os("hdir-test"))).into();
         let r = run_capture_env(OsStr::new("env"), &[], TIMEOUT * 10, 1 << 20, &envs).unwrap();
         let out = String::from_utf8_lossy(&r.out).into_owned();
         assert!(out.contains("GIT_OPTIONAL_LOCKS=0"));
+        assert!(out.lines().any(|l| l == "GIT_ALLOW_PROTOCOL="), "{out}");
         assert!(!out.contains("hdir-test"), "{out}");
     }
 
