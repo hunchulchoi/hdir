@@ -241,27 +241,48 @@ fn heir(euid: u32, owner: u32, group: u32) -> Option<(u32, u32)> {
     (euid == 0 && owner != 0).then_some((owner, group))
 }
 
-/// Give what was just made in `folder` (it is open as `made`) to whom it
-/// belongs there: see [`heir`]. Best effort.
+/// To whom belongs what is made in a folder: see [`heir`]. Looked at before
+/// something is made there, by the folder itself: its owner could put
+/// another one in its place.
+pub struct Heir(#[cfg(unix)] Option<(u32, u32)>);
+
 #[cfg(unix)]
-pub fn hand_over(made: &fs::File, folder: &Path) {
-    use std::os::unix::fs::{MetadataExt, fchown};
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if euid != 0 {
-        return;
+impl Heir {
+    pub fn of(folder: &Path) -> Heir {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            return Heir(None);
+        }
+        let here = folder.as_os_str().is_empty();
+        let opened = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(if here { Path::new(".") } else { folder });
+        let of = opened.and_then(|f| f.metadata()).ok();
+        Heir(of.and_then(|m| heir(euid, m.uid(), m.gid())))
     }
-    let Ok(of) = folder.metadata() else { return };
-    if let Some((owner, group)) = heir(euid, of.uid(), of.gid()) {
-        let _ = fchown(made, Some(owner), Some(group));
+
+    /// Best effort.
+    pub fn give(&self, made: &fs::File) {
+        if let Some((owner, group)) = self.0 {
+            let _ = std::os::unix::fs::fchown(made, Some(owner), Some(group));
+        }
     }
 }
 
 #[cfg(windows)]
-pub fn hand_over(_made: &fs::File, _folder: &Path) {}
+impl Heir {
+    pub fn of(_folder: &Path) -> Heir {
+        Heir()
+    }
+
+    pub fn give(&self, _made: &fs::File) {}
+}
 
 /// Make `dir` and what is missing above it, for this user alone if `private`;
-/// each folder goes to whom it belongs ([`hand_over`]).
+/// each folder goes to whom it belongs ([`Heir`]).
 pub fn make_dirs(dir: &Path, private: bool) -> io::Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut maker = fs::DirBuilder::new();
@@ -275,8 +296,9 @@ pub fn make_dirs(dir: &Path, private: bool) -> io::Result<()> {
         .take_while(|d| !d.as_os_str().is_empty() && !d.is_dir())
         .collect();
     for dir in missing.into_iter().rev() {
+        let heir = Heir::of(dir.parent().unwrap_or(Path::new("")));
         match maker.create(dir) {
-            Ok(()) => finish_dir(dir, private),
+            Ok(()) => finish_dir(dir, private, &heir),
             // (another hdir was faster)
             Err(_) if dir.is_dir() => {}
             Err(e) => return Err(e),
@@ -286,15 +308,13 @@ pub fn make_dirs(dir: &Path, private: bool) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn finish_dir(dir: &Path, private: bool) {
+fn finish_dir(dir: &Path, private: bool, heir: &Heir) {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let opened = fs::File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dir);
-    let (Ok(made), Some(folder)) = (opened, dir.parent()) else {
-        return;
-    };
+    let Ok(made) = opened else { return };
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     // whose folder it is in could have put another one of root's there: only
@@ -307,11 +327,11 @@ fn finish_dir(dir: &Path, private: bool) {
         // (an odd umask takes from what this user may do, too)
         let _ = made.set_permissions(fs::Permissions::from_mode(0o700));
     }
-    hand_over(&made, folder);
+    heir.give(&made);
 }
 
 #[cfg(windows)]
-fn finish_dir(_dir: &Path, _private: bool) {}
+fn finish_dir(_dir: &Path, _private: bool, _heir: &Heir) {}
 
 #[cfg(unix)]
 fn kept_mode(mode: u32, owner: bool, group: bool) -> u32 {

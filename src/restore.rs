@@ -585,16 +585,16 @@ fn write_note(note: &Path, text: &str) -> Result<(), String> {
         return Err("no name".into());
     };
     crate::config::make_cache_dir(dir)?;
-    let note = crate::config::real_dir(dir)?.join(name);
+    let dir = crate::config::real_dir(dir)?;
+    let note = dir.join(name);
     let err = |e: std::io::Error| e.to_string();
     match std::fs::remove_file(&note) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
         _ => {}
     }
+    let heir = crate::platform::Heir::of(&dir);
     let mut file = crate::platform::create_private_file(&note).map_err(err)?;
-    if let Some(dir) = note.parent() {
-        crate::platform::hand_over(&file, dir);
-    }
+    heir.give(&file);
     file.write_all(text.as_bytes()).map_err(err)
 }
 
