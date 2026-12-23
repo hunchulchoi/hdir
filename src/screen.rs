@@ -495,6 +495,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "정보 열 켜고 끄기 (미리보기·명령, 넓은 화면)",
             "Info column on or off (preview and commands, wide screens)",
         ),
+        Action::PanelCount => ("패널 수 (한 개 또는 두 개)", "One or two panels"),
         Action::FollowLog => (
             "로그 따라가기 (tail -f, 커서 파일)",
             "Follow the file as it grows (tail -f)",

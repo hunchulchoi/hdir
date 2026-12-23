@@ -119,6 +119,8 @@ pub enum Action {
     /// Show / hide the info column (preview and commands) right of the
     /// panels for this run. No default key: the leader menu `\ v t`.
     ThirdColumn,
+    /// One panel or two, for this run. No default key: the leader menu `\ v p`.
+    PanelCount,
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
     FollowLog,
@@ -2222,6 +2224,19 @@ mod tests {
         let (km, warns) = build(&cfg("[keys.menu]\ncancel = \"q\"\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(look(&km, Context::Menu, KeyCode::Esc, NONE), None);
+    }
+
+    #[test]
+    fn panel_count_is_a_named_action_with_no_default_key() {
+        assert_eq!(Action::from_name("panel_count"), Some(Action::PanelCount));
+        assert_eq!(Action::PanelCount.name(), "panel_count");
+        for preset in ["mdir", "classic", "vim"] {
+            if let Some(km) = Keymap::preset(preset) {
+                for ctx in [Context::Panel, Context::Trash] {
+                    assert!(km.keys_for(ctx, Action::PanelCount).is_empty(), "{preset}");
+                }
+            }
+        }
     }
 
     #[test]

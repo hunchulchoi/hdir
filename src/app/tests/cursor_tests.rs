@@ -381,3 +381,65 @@ fn an_undo_that_knows_the_folder_by_its_short_name_lets_the_panel_leave() {
     assert!(!made.exists(), "{:?}", app.status);
     assert_eq!(app.panels[1].cwd, above);
 }
+
+/// The owner column while a directory service does not answer: the list is
+/// there without the names, and they come into it where it stands.
+#[cfg(unix)]
+#[test]
+fn owner_names_come_into_a_list_that_stays_as_it_is() {
+    let (_t, mut app, _fake, _root) = forty();
+    let cfg = tempfile::tempdir().unwrap();
+    let columns = "[columns]\nclassic = [\"name\", \"owner\"]\n";
+    fs::write(cfg.path().join("config.toml"), columns).unwrap();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    settle_all(&mut app);
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = std::sync::Mutex::new(hold);
+    let lookup = std::sync::Arc::new(move |_| {
+        let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        crate::owner::Found {
+            name: "slowpoke".into(),
+            sure: true,
+        }
+    });
+    app.loader = crate::loader::Loader::default().with_owner_lookup(lookup);
+    app.loader.set_want_owner(true);
+    let start = Instant::now();
+    app.reload_both();
+    settle_all(&mut app);
+    assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+    app.active = 0;
+    for _ in 0..5 {
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    let picked = name_at(&app, 0);
+    app.panels[0].selected.insert(picked.clone().into());
+    let seen = |app: &mut App| {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let cells = t.backend().buffer().content().iter();
+        cells.map(|c| c.symbol()).collect::<String>()
+    };
+    let before = seen(&mut app);
+    assert!(before.contains("f01") && !before.contains("slowpoke"));
+    let order: Vec<_> = app.panels[0]
+        .entries
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    release.send(()).unwrap();
+    // `tick` says that there is something to draw
+    // (of the clock, too)
+    while !(app.tick() && seen(&mut app).matches("slowpoke").count() > 10) {
+        assert!(start.elapsed() < Duration::from_secs(50), "no answer");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let now: Vec<_> = app.panels[0]
+        .entries
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    assert_eq!(now, order);
+    assert_eq!(name_at(&app, 0), picked);
+    assert_eq!(app.panels[0].selected.len(), 1);
+}

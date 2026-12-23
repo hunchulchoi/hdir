@@ -188,6 +188,8 @@ pub enum Installed {
     Winget,
     /// A build in a `target` folder.
     Dev,
+    /// An `hdir.app` outside Homebrew's folder: a copy, or built by hand.
+    AppCopy,
     Other,
 }
 
@@ -234,6 +236,9 @@ pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Install
         .any(|(i, p)| *p == "target" && parts.iter().skip(i + 1).take(2).any(|q| built(q)));
     if in_target {
         return Some(Installed::Dev);
+    }
+    if crate::gui::bundle::exe_in_bundle(exe) {
+        return Some(Installed::AppCopy);
     }
     (cargo_bin.is_some() && exe.parent() == cargo_bin).then(|| {
         if exe.file_stem().is_some_and(|n| n == "hdir-gui") {
@@ -287,6 +292,8 @@ pub enum Plan {
     AfterQuit(Vec<Vec<OsString>>),
     /// No command: the release page.
     Page,
+    /// The app is not on the release page: [`recopy_lines`].
+    Recopy,
 }
 
 impl Plan {
@@ -298,6 +305,27 @@ impl Plan {
             plan => plan,
         }
     }
+}
+
+/// How to renew an `hdir.app` that is not Homebrew's own.
+pub fn recopy_lines() -> Vec<String> {
+    let text = [
+        crate::tr!(
+            "Homebrew 폴더 밖의 앱은 직접 바꿔야 합니다. 먼저:",
+            "An app outside Homebrew's folder is renewed by hand. First:"
+        ),
+        "  brew update && brew upgrade hunchulchoi/tap/hdir-gui".into(),
+        crate::tr!(
+            "그다음 이 앱이 있는 곳에 다시 복사:",
+            "Then copy it again to where this app is:"
+        ),
+        "  $(brew --prefix hdir-gui)/hdir.app".into(),
+        crate::tr!(
+            "직접 만든 앱은 scripts/build-app.sh로 다시 만드세요.",
+            "An app you built: build it again with scripts/build-app.sh."
+        ),
+    ];
+    text.into()
 }
 
 pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan {
@@ -344,6 +372,7 @@ pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan
             Plan::AfterQuit(vec![c])
         }
         Installed::Dev | Installed::Other => Plan::Page,
+        Installed::AppCopy => Plan::Recopy,
     }
 }
 
@@ -659,7 +688,8 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
     }
     let source = match by_path {
         Some(Installed::Brew { gui: false }) => Source::Formula,
-        Some(Installed::Brew { gui: true }) => Source::GuiFormula,
+        // a copy of the formula's app is renewed from the formula
+        Some(Installed::Brew { gui: true } | Installed::AppCopy) => Source::GuiFormula,
         Some(Installed::Winget) => Source::Winget,
         _ => Source::Site,
     };

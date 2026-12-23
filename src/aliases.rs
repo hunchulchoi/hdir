@@ -669,6 +669,19 @@ fn has_host(value: &str) -> bool {
     value.split('/').next().is_some_and(|p| p.contains(':'))
 }
 
+/// Does this placeholder stand for something of the other panel? One that
+/// does is asked about while that panel is not on screen.
+fn is_other_panel(placeholder: &str) -> bool {
+    matches!(placeholder, "{other}")
+}
+
+/// Does the alias text `template` use what the other panel shows?
+pub fn names_other_panel(template: &str) -> bool {
+    PLACEHOLDERS
+        .iter()
+        .any(|p| is_other_panel(p) && template.contains(p))
+}
+
 /// Is this placeholder a whole path, which needs no `./`? (`C:\\` is a drive.)
 fn is_folder(placeholder: &str) -> bool {
     matches!(placeholder, "{dir}" | "{other}")
@@ -1484,6 +1497,27 @@ pub fn expand_cmdline(
 mod tests {
     use super::*;
     use crate::i18n::{Lang, with_lang};
+
+    #[test]
+    fn only_the_other_folder_placeholder_points_at_the_other_panel() {
+        for t in [
+            "cp {sel} {other}",
+            "cd {other};ls",
+            "diff {file} '{other}'/x",
+        ] {
+            assert!(names_other_panel(t), "{t}");
+        }
+        for t in [
+            "ls",
+            "cp {sel} {dir}",
+            "echo {file} {name}",
+            "echo {Other} { other }",
+        ] {
+            assert!(!names_other_panel(t), "{t}");
+        }
+        // the list the check reads has it
+        assert!(PLACEHOLDERS.iter().any(|p| is_other_panel(p)));
+    }
 
     fn text(s: &str) -> Slot {
         Slot::Text(s.to_string())

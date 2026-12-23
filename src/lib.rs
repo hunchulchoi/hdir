@@ -82,8 +82,10 @@ mod needs_root;
 pub mod nerdfont;
 #[cfg(unix)]
 mod orphan;
+pub mod owner;
 pub mod palette;
 pub mod panel;
+pub mod panels_layout;
 pub mod pattern;
 pub mod permdel;
 pub mod perms;
