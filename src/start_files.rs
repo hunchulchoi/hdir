@@ -176,12 +176,16 @@ impl Reads {
 
     /// Only what is in the home folder, on a worker: the ssh config is read
     /// again each time the list of servers opens. `None`: no thread.
-    pub fn home_on_worker(job: Job) -> Option<Receiver<Part>> {
+    /// `done` is dropped when the thread ends.
+    pub fn home_on_worker(job: Job, done: impl Send + 'static) -> Option<Receiver<Part>> {
         let (tx, rx) = mpsc::channel();
         let began = Instant::now();
         let worker = std::thread::Builder::new().name("hdir-home".into());
         worker
-            .spawn(move || job.home(Some(began), &tx))
+            .spawn(move || {
+                let _done = done;
+                job.home(Some(began), &tx)
+            })
             .ok()
             .map(|_| rx)
     }

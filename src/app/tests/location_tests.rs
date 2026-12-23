@@ -472,3 +472,122 @@ fn a_mount_list_that_never_returns_leaves_the_space_blank() {
     }
     assert_eq!(note(&app), "");
 }
+
+/// Tick a while: what has come is taken in.
+fn ticks(app: &mut App) {
+    for _ in 0..50 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_drive_that_went_and_came_back_is_asked_again() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let (seen, count) = (Arc::clone(&there), Arc::clone(&calls));
+    app.drive_source = source(
+        move || match seen.load(Ordering::SeqCst) {
+            true => vec![drive("a", &a)],
+            false => Vec::new(),
+        },
+        // the first one hangs, and answers late with another size
+        move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = hold.lock().unwrap().recv();
+                return Info {
+                    space: Some((7 << 30, 9 << 30)),
+                    name: None,
+                };
+            }
+            space()
+        },
+    );
+    open(&mut app);
+    tick_until(&mut app, |_| calls.load(Ordering::SeqCst) == 1);
+    press(&mut app, KeyCode::Esc);
+    there.store(false, Ordering::SeqCst);
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 1);
+    press(&mut app, KeyCode::Esc);
+    there.store(true, Ordering::SeqCst);
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    // the answer of the thread from before the drive went is not taken
+    release.send(()).unwrap();
+    ticks(&mut app);
+    assert!(!all_text(&app).contains("9.0G"), "{}", all_text(&app));
+}
+
+#[test]
+fn hung_drives_hold_no_more_than_the_cap_of_threads() {
+    let (t, mut app) = fixture();
+    let root = t.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let count = Arc::clone(&calls);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host first\n").unwrap();
+    app.ssh_config_path = Some(cfg.clone());
+    app.drive_source = source(
+        move || {
+            read.fetch_add(1, Ordering::SeqCst);
+            (0..20)
+                .map(|i| drive("d", &root.join(format!("{i:02}"))))
+                .collect()
+        },
+        move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.lock().unwrap().recv();
+            space()
+        },
+    );
+    for _ in 0..4 {
+        open(&mut app);
+        ticks(&mut app);
+        press(&mut app, KeyCode::Esc);
+    }
+    // two of the eight are kept for the mount list and the ssh config
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(reads.load(Ordering::SeqCst), 4, "the mounts are still read");
+    fs::write(&cfg, "Host second\n").unwrap();
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("second"));
+    // those not asked show nothing, not a wait without end
+    let last = app.menu.as_ref().unwrap().menu.notes[20].trim().to_string();
+    assert_eq!(last, "");
+    // when they answer, the rest are asked
+    drop(release);
+    tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 20);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hung_ssh_config_read_is_given_up_for_a_new_one() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    let fifo = std::ffi::CString::new(cfg.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path in the test's own folder.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    app.ssh_config_path = Some(cfg.clone());
+    app.drive_slow_after = Duration::ZERO;
+    open(&mut app);
+    ticks(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let old = t.path().join("sshc.old");
+    fs::rename(&cfg, &old).unwrap();
+    fs::write(&cfg, "Host fresh\n").unwrap();
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("fresh"));
+    // the old read answers at last: it is not taken
+    fs::write(&old, "Host stale\n").unwrap();
+    ticks(&mut app);
+    assert!(!all_text(&app).contains("stale"), "{}", all_text(&app));
+}

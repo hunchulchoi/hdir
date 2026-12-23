@@ -117,9 +117,11 @@ const DRIVE_WIDTH: usize = 44;
 /// The text of each row (the space of a drive is apart, see [`space_text`]).
 /// The drive rows are padded to one width, so that the space lines up.
 pub fn labels(rows: &[Row], hosts: &[SshHost]) -> Vec<String> {
+    // composed: a decomposed name takes other widths than it is drawn with
+    let composed = |s: &str| clean(&s.nfc().collect::<String>());
     let drive = |d: &Drive| {
-        let name = clean(&d.name);
-        let path = clean(&d.root.to_string_lossy());
+        let name = composed(&d.name);
+        let path = composed(&d.root.to_string_lossy());
         if name.is_empty() {
             return path;
         }
@@ -305,5 +307,14 @@ mod tests {
             );
         }
         assert_eq!(space_text(Some(&Info::default()), false), blank);
+    }
+
+    #[test]
+    fn a_decomposed_name_is_shown_composed_and_the_path_is_kept() {
+        let nfd = "\u{1112}\u{1161}\u{11ab}";
+        let drives = [drive(nfd, &format!("/Volumes/{nfd}"))];
+        let got = rows(&drives, &[], &[], None, "");
+        assert_eq!(labels(&got, &[])[1], "\u{d55c}  /Volumes/\u{d55c}");
+        assert_eq!(got[1], Row::Drive(drives[0].clone()), "the path as it is");
     }
 }

@@ -3,6 +3,7 @@
 //! space are read again on workers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use super::*;
@@ -10,18 +11,37 @@ use crate::drives::{Drive, Info};
 use crate::locations::{self, Row};
 use crate::start_files::Part;
 
+/// Threads reading for the list at once, those given up that still hang
+/// included: hung drives and files never pile up more than this.
+const MAX_WORKERS: usize = 8;
+/// Of them, at most this many ask drives: hung drives must not stop the
+/// mount list and the ssh config from being read.
+const MAX_DRIVE_WORKERS: usize = MAX_WORKERS - 2;
+
+/// One of the [`MAX_WORKERS`], free again when dropped.
+struct Worker(Arc<AtomicUsize>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What is being read for the list, and what has come.
 pub(super) struct Places {
     /// The one read of the mount table under way.
     list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
-    hosts: Option<Receiver<Part>>,
-    info_tx: Sender<(PathBuf, Info)>,
-    info_rx: Receiver<(PathBuf, Info)>,
-    /// Drives asked that have not answered, and since when. A drive is never
-    /// asked twice at once: a dead one holds one thread, however often the
-    /// list is opened.
-    asking: HashMap<PathBuf, Instant>,
+    hosts: Option<(Receiver<Part>, Instant)>,
+    /// How many workers are alive.
+    workers: Arc<AtomicUsize>,
+    /// The number of the latest question to a drive.
+    asked: u64,
+    info_tx: Sender<(PathBuf, u64, Info)>,
+    info_rx: Receiver<(PathBuf, u64, Info)>,
+    /// Drives asked that have not answered: the question's number and since
+    /// when. A drive is not asked again while it stays in the mount list.
+    asking: HashMap<PathBuf, (u64, Instant)>,
     /// The answers of this opening of the list.
     info: HashMap<PathBuf, Info>,
     /// Volume names asked for (Windows): kept, a volume keeps its name.
@@ -34,6 +54,8 @@ impl Default for Places {
         Places {
             list: None,
             hosts: None,
+            workers: Default::default(),
+            asked: 0,
             info_tx,
             info_rx,
             asking: HashMap::new(),
@@ -56,15 +78,35 @@ fn same(a: &Row, b: &Row) -> bool {
     }
 }
 
+impl Places {
+    /// A thread more, unless `limit` are alive.
+    fn worker(&self, limit: usize) -> Option<Worker> {
+        if self.workers.load(Ordering::SeqCst) >= limit {
+            return None;
+        }
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        Some(Worker(Arc::clone(&self.workers)))
+    }
+
+    /// A drive that left the mount list is another one when it comes back:
+    /// what is still asked about it is forgotten.
+    fn forget_gone(&mut self, drives: &[Drive]) {
+        let there = |root: &PathBuf| drives.iter().any(|d| d.root == *root);
+        self.asking.retain(|root, _| there(root));
+        self.info.retain(|root, _| there(root));
+        self.names.retain(|root, _| there(root));
+    }
+}
+
 impl App {
     /// Choose local, a drive or a server for panel `idx`.
     pub(super) fn open_location_menu(&mut self, idx: usize) {
         // (the space shown is of now)
         self.places.info.clear();
         self.status = None;
-        self.menu = Some(self.location_menu(idx, String::new(), None));
         self.read_drive_list();
         self.read_hosts_again();
+        self.menu = Some(self.location_menu(idx, String::new(), None));
     }
 
     /// The list with the cursor on the server `name`.
@@ -106,12 +148,12 @@ impl App {
             .map(|r| match r {
                 Row::Drive(d) => {
                     let slow = self.drive_slow_after;
-                    let asked = self.places.asking.get(&d.root);
+                    let asked = self.places.asking.get(&d.root).map(|(_, at)| at);
                     // (one not asked yet is, once the mounts are read: that
-                    // too can be slow)
+                    // too can be slow. One over the cap shows nothing)
                     let list = self.places.list.as_ref().map(|(_, since)| since);
                     let since = asked.or(list);
-                    let pending = since.is_none_or(|at| at.elapsed() < slow)
+                    let pending = since.is_some_and(|at| at.elapsed() < slow)
                         && !self.places.info.contains_key(&d.root);
                     locations::space_text(self.places.info.get(&d.root), pending)
                 }
@@ -206,15 +248,24 @@ impl App {
         }
     }
 
+    /// A read that has been too long under way is given up (its receiver is
+    /// dropped, so its answer is never taken) and another one started.
     fn read_drive_list(&mut self) {
-        if self.places.list.is_some() {
+        let slow = self.drive_slow_after;
+        let fresh = |(_, since): &(_, Instant)| since.elapsed() < slow;
+        if self.places.list.as_ref().is_some_and(fresh) {
             return;
         }
+        let Some(done) = self.places.worker(MAX_WORKERS) else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         let list = Arc::clone(&self.drive_source.list);
         let worker = std::thread::Builder::new().name("hdir-drives".into());
         let started = worker.spawn(move || {
-            let _ = tx.send(list());
+            let drives = list();
+            drop(done);
+            let _ = tx.send(drives);
         });
         if started.is_ok() {
             self.places.list = Some((rx, Instant::now()));
@@ -232,30 +283,47 @@ impl App {
         self.read_hosts_again();
     }
 
+    /// As [`App::read_drive_list`], for the ssh config.
     fn read_hosts_again(&mut self) {
-        if self.places.hosts.is_none() && self.ssh_config_path.is_some() {
-            self.places.hosts = self.reread_hosts();
+        let slow = self.drive_slow_after;
+        let fresh = |(_, since): &(_, Instant)| since.elapsed() < slow;
+        if self.ssh_config_path.is_none() || self.places.hosts.as_ref().is_some_and(fresh) {
+            return;
+        }
+        if let Some(rx) = self
+            .places
+            .worker(MAX_WORKERS)
+            .and_then(|w| self.reread_hosts(w))
+        {
+            self.places.hosts = Some((rx, Instant::now()));
         }
     }
 
     /// Ask every drive shown for its space, each on a thread of its own: one
-    /// that hangs holds up no other.
+    /// that hangs holds up no other. Those over the cap are asked as others
+    /// answer.
     fn ask_drives(&mut self) {
         for drive in &self.drives {
-            if self.places.asking.contains_key(&drive.root) {
+            let root = &drive.root;
+            if self.places.asking.contains_key(root) || self.places.info.contains_key(root) {
                 continue;
             }
-            let (tx, root) = (self.places.info_tx.clone(), drive.root.clone());
+            let Some(done) = self.places.worker(MAX_DRIVE_WORKERS) else {
+                return;
+            };
+            self.places.asked += 1;
+            let number = self.places.asked;
+            let (tx, root) = (self.places.info_tx.clone(), root.clone());
             let ask = Arc::clone(&self.drive_source.info);
             let worker = std::thread::Builder::new().name("hdir-drive".into());
             let started = worker.spawn(move || {
                 let info = ask(&root);
-                let _ = tx.send((root, info));
+                drop(done);
+                let _ = tx.send((root, number, info));
             });
             if started.is_ok() {
-                self.places
-                    .asking
-                    .insert(drive.root.clone(), Instant::now());
+                let asked = (number, Instant::now());
+                self.places.asking.insert(drive.root.clone(), asked);
             }
         }
     }
@@ -273,6 +341,7 @@ impl App {
                     self.places.list = None;
                     came = true;
                     if let Some(drives) = drives {
+                        self.places.forget_gone(&drives);
                         self.drives = drives;
                     }
                     if open {
@@ -283,24 +352,34 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        while let Some(rx) = &self.places.hosts {
+        if let Some((rx, _)) = &self.places.hosts {
             match rx.try_recv() {
                 Ok(Part::Hosts(hosts, warnings)) => {
+                    self.places.hosts = None;
                     came = true;
                     self.take_hosts(hosts, warnings);
                 }
-                Ok(_) => {}
-                Err(TryRecvError::Disconnected) => self.places.hosts = None,
-                Err(TryRecvError::Empty) => break,
+                Ok(_) | Err(TryRecvError::Disconnected) => self.places.hosts = None,
+                Err(TryRecvError::Empty) => {}
             }
         }
-        while let Ok((root, info)) = self.places.info_rx.try_recv() {
+        let mut freed = false;
+        while let Ok((root, number, info)) = self.places.info_rx.try_recv() {
+            freed = true;
+            // (an answer about a drive that was gone since is not taken)
+            if self.places.asking.get(&root).is_none_or(|a| a.0 != number) {
+                continue;
+            }
             came = true;
             self.places.asking.remove(&root);
             if let Some(name) = &info.name {
                 self.places.names.insert(root.clone(), name.clone());
             }
             self.places.info.insert(root, info);
+        }
+        // a thread is free for a drive that was over the cap
+        if freed && open && self.places.list.is_none() {
+            self.ask_drives();
         }
         // (what is still waited for turns from pending to slow by the clock)
         let waiting = !self.places.asking.is_empty() || self.places.list.is_some();

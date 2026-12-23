@@ -3306,6 +3306,43 @@ mod verbatim_tests {
 
 // ---- disk space ----
 
+/// `f` with no "insert a disk" dialog for a drive that has none.
+pub fn without_disk_dialog<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    let _mode = DiskDialogOff::new();
+    f()
+}
+
+/// `SEM_FAILCRITICALERRORS` for this thread, until dropped.
+#[cfg(windows)]
+struct DiskDialogOff(Option<u32>);
+
+#[cfg(windows)]
+impl DiskDialogOff {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+        };
+        let mut before = 0;
+        // SAFETY: a valid out pointer; only this thread's mode changes.
+        let ok = unsafe {
+            SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &mut before)
+        };
+        DiskDialogOff((ok != 0).then_some(before))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DiskDialogOff {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Diagnostics::Debug::SetThreadErrorMode;
+        if let Some(mode) = self.0 {
+            // SAFETY: the old mode is not asked for.
+            unsafe { SetThreadErrorMode(mode, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// `(available to this user, total)` bytes of the filesystem holding
 /// `path`. Blocking (a network mount can stall): call off the UI thread.
 #[cfg(unix)]
@@ -3332,7 +3369,9 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
     // SAFETY: a NUL-terminated wide path and valid out pointers.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    let ok = without_disk_dialog(|| unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
+    });
     (ok != 0).then_some((avail, total))
 }
 
@@ -3924,5 +3963,29 @@ mod raise_for_tests {
         #[allow(clippy::unnecessary_cast)]
         let (soft, hard) = (r.rlim_cur as u64, r.rlim_max as u64);
         assert!(soft >= hard.min(1024), "soft {soft}, hard {hard}");
+    }
+}
+
+#[cfg(test)]
+mod disk_dialog_tests {
+    use super::without_disk_dialog;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_drive_asks_for_no_disk_and_the_mode_is_put_back() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetThreadErrorMode, SEM_FAILCRITICALERRORS,
+        };
+        // SAFETY: no preconditions.
+        let mode = || unsafe { GetThreadErrorMode() };
+        let before = mode();
+        let inside = without_disk_dialog(mode);
+        assert_ne!(inside & SEM_FAILCRITICALERRORS, 0);
+        assert_eq!(mode(), before);
+    }
+
+    #[test]
+    fn what_is_run_returns_its_value() {
+        assert_eq!(without_disk_dialog(|| 5), 5);
     }
 }
