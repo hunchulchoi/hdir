@@ -11,8 +11,8 @@ use crate::drives::{Drive, Info};
 use crate::locations::{self, Row};
 use crate::start_files::Part;
 
-/// Reads of the mount list, and of the ssh config, alive at once, those given
-/// up that still hang included. Past that none is started, and what was read
+/// Reads of the mount list, and as many of the ssh config, alive at once,
+/// those given up that still hang included. Past that none is started, and what was read
 /// last is shown.
 const MAX_READS: usize = 2;
 /// Threads asking drives at once: hung drives never pile up more than this.
@@ -41,7 +41,7 @@ impl Drop for Worker {
 /// What is being read for the list, and what has come.
 pub(super) struct Places {
     /// The one read of the mount table under way.
-    list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
+    pub(super) list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
     hosts: Option<(Receiver<Part>, Instant)>,
     /// The threads alive: reading the mount list, the ssh config, a drive.
@@ -59,6 +59,12 @@ pub(super) struct Places {
     info: HashMap<PathBuf, Info>,
     /// Volume names asked for (Windows): kept, a volume keeps its name.
     names: HashMap<PathBuf, String>,
+    /// How often the rows of the list were built.
+    #[cfg(test)]
+    pub(super) builds: std::cell::Cell<usize>,
+    /// Answers of drives taken from the channel, stale ones too.
+    #[cfg(test)]
+    pub(super) received: usize,
 }
 
 impl Default for Places {
@@ -76,6 +82,10 @@ impl Default for Places {
             asking: HashMap::new(),
             info: HashMap::new(),
             names: HashMap::new(),
+            #[cfg(test)]
+            builds: Default::default(),
+            #[cfg(test)]
+            received: 0,
         }
     }
 }
@@ -142,6 +152,8 @@ impl App {
     }
 
     pub(super) fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
+        #[cfg(test)]
+        self.places.builds.set(self.places.builds.get() + 1);
         let mut drives = self.drives.clone();
         for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
             if let Some(name) = self.places.names.get(&d.root) {
@@ -156,23 +168,7 @@ impl App {
             config_file.as_deref(),
             &query,
         );
-        let notes = rows
-            .iter()
-            .map(|r| match r {
-                Row::Drive(d) => {
-                    let slow = self.drive_slow_after;
-                    let asked = self.places.asking.get(&d.root).map(|(_, at)| at);
-                    // (one not asked yet is, once the mounts are read: that
-                    // too can be slow. One over the cap shows nothing)
-                    let list = self.places.list.as_ref().map(|(_, since)| since);
-                    let since = asked.or(list);
-                    let pending = since.is_some_and(|at| at.elapsed() < slow)
-                        && !self.places.info.contains_key(&d.root);
-                    locations::space_text(self.places.info.get(&d.root), pending)
-                }
-                _ => String::new(),
-            })
-            .collect();
+        let notes = self.drive_notes(&rows);
         let side = if panel == 0 {
             crate::i18n::t("왼쪽 패널", "Left panel")
         } else {
@@ -199,6 +195,26 @@ impl App {
                 .with_hint(Some(hint.to_string())),
             kind: MenuKind::Location { panel, query, rows },
         }
+    }
+
+    /// The space column of `rows` as things are now.
+    fn drive_notes(&self, rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Drive(d) => {
+                    let slow = self.drive_slow_after;
+                    let asked = self.places.asking.get(&d.root).map(|(_, at)| at);
+                    // (one not asked yet is, once the mounts are read: that
+                    // too can be slow. One over the cap shows nothing)
+                    let list = self.places.list.as_ref().map(|(_, since)| since);
+                    let since = asked.or(list);
+                    let pending = since.is_some_and(|at| at.elapsed() < slow)
+                        && !self.places.info.contains_key(&d.root);
+                    locations::space_text(self.places.info.get(&d.root), pending)
+                }
+                _ => String::new(),
+            })
+            .collect()
     }
 
     /// Show the open list as things are now, narrowed by `query` (`None`: as
@@ -377,6 +393,10 @@ impl App {
         let mut freed = false;
         while let Ok((root, number, info)) = self.places.info_rx.try_recv() {
             freed = true;
+            #[cfg(test)]
+            {
+                self.places.received += 1;
+            }
             // (an answer about a drive that was gone since is not taken)
             if self.places.asking.get(&root).is_none_or(|a| a.0 != number) {
                 continue;
@@ -394,8 +414,11 @@ impl App {
         if freed && open && self.places.list.is_none() {
             self.ask_drives();
         }
-        // (what is still waited for turns from pending to slow by the clock)
-        let waiting = !self.places.asking.is_empty() || self.places.list.is_some();
-        (came || waiting) && self.refresh_location_menu(None)
+        // a row also changes with no answer: by the clock, or when asked
+        let stale = |m: &OpenMenu| match &m.kind {
+            MenuKind::Location { rows, .. } => m.menu.notes != self.drive_notes(rows),
+            _ => false,
+        };
+        (came || self.menu.as_ref().is_some_and(stale)) && self.refresh_location_menu(None)
     }
 }

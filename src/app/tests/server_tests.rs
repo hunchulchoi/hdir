@@ -569,7 +569,9 @@ fn a_job_past_its_limit_is_given_up_and_never_writes() {
         "{shown:?}"
     );
     answer.send(Ran::Said(String::new())).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    // (a check after that one is not waited for either)
+    drop(answer);
+    until(&mut h.app, |a| a.server_ui.live_jobs() == 0);
     assert_eq!(h.text(), "Host a\n");
 }
 
@@ -580,7 +582,9 @@ fn quitting_in_the_check_of_the_main_config_writes_nothing() {
     let mut err = Vec::new();
     h.app.quit_server_write(Duration::from_millis(50), &mut err);
     answer.send(Ran::Said(String::new())).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    // (a check after that one is not waited for either)
+    drop(answer);
+    until(&mut h.app, |a| a.server_ui.live_jobs() == 0);
     assert_eq!(h.text(), "Host a\n");
 }
 

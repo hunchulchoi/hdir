@@ -683,9 +683,13 @@ const CD_LOOKUPS: usize = 4;
 /// replace it.
 pub type CdLookup = Arc<dyn Fn(&Path, &Path) -> Result<cmdline::Reached, String> + Send + Sync>;
 
-/// Folders chosen for a remote panel checked at once; after that only the
-/// latest choice waits (a dead mount never piles up threads).
+/// Checks of chosen folders (drives, and local folders for a remote panel)
+/// that may be young (under `drive_slow_after`) at once; after that only the
+/// latest choice waits. F11 pairs are counted apart, and against this alone.
 const PLACE_CHECKS: usize = 4;
+/// Folder checks alive at once, the old ones that still hang included (a dead
+/// mount never piles up threads).
+const PLACE_CHECKS_MAX: usize = 8;
 
 /// Tree folders read at once; the rest wait (a slow mount never piles up
 /// threads).
@@ -2264,7 +2268,7 @@ pub struct App {
     place_rx: Receiver<(PathBuf, bool)>,
     /// The folders being asked about, and the latest choice: the only one
     /// that is acted on.
-    place_asked: Vec<PathBuf>,
+    place_asked: Vec<(PathBuf, Instant)>,
     place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
     pub cd_lookup: CdLookup,
@@ -3856,13 +3860,36 @@ impl App {
 
     /// Whether the latest choice still waits for a free check.
     fn place_waits(&self) -> bool {
-        (self.place_wanted.as_ref()).is_some_and(|w| !self.place_asked.contains(&w.dir))
+        (self.place_wanted.as_ref())
+            .is_some_and(|w| !self.place_asked.iter().any(|(d, _)| *d == w.dir))
+    }
+
+    /// Start the choice that waits once the checks ahead of it grew old.
+    fn start_queued_place(&mut self) -> bool {
+        if !self.place_waits() {
+            return false;
+        }
+        self.check_place();
+        if self.place_waits() {
+            return false;
+        }
+        if self.status.as_deref() == Some(place_wait_msg()) {
+            self.status = Some(goto_glue::cd_waiting_note().into());
+        }
+        true
     }
 
     /// Ask about the latest choice on a worker, unless that is already under
     /// way or too many are; the answer arrives in `tick_place`.
     fn check_place(&mut self) {
-        if !self.place_waits() || self.place_asked.len() >= PLACE_CHECKS {
+        let now = (self.mono)();
+        let young = (self.place_asked.iter())
+            .filter(|(_, at)| now.saturating_duration_since(*at) < self.drive_slow_after)
+            .count();
+        if !self.place_waits()
+            || young >= PLACE_CHECKS
+            || self.place_asked.len() >= PLACE_CHECKS_MAX
+        {
             return;
         }
         let Some(dir) = self.place_wanted.as_ref().map(|w| w.dir.clone()) else {
@@ -3877,7 +3904,7 @@ impl App {
                 let _ = tx.send((asked, ok));
             });
         match started {
-            Ok(_) => self.place_asked.push(dir),
+            Ok(_) => self.place_asked.push((dir, now)),
             Err(e) => {
                 self.place_wanted = None;
                 self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
@@ -5926,7 +5953,7 @@ impl App {
 
     fn apply_place_answer(&mut self, (dir, ok): (PathBuf, bool)) -> bool {
         let mut changed = false;
-        self.place_asked.retain(|d| *d != dir);
+        self.place_asked.retain(|(d, _)| *d != dir);
         // a reconnect, a switch or another folder meanwhile: drop it
         let void = |w: &PlaceChoice| {
             let p = &self.panels[w.panel];
@@ -13310,6 +13337,7 @@ impl App {
         let task = task | self.tick_cd() | self.open_waiting_ask() | self.note_waiting();
         let spawned = self.tick_spawn()
             | self.tick_place()
+            | self.start_queued_place()
             | self.tick_pair()
             | self.tick_tree()
             | self.tick_search()
@@ -36835,6 +36863,7 @@ mod tests {
         fn folders_that_do_not_answer_never_pile_up_checks() {
             let (t, mut app, _f) = env();
             connect_prod(&mut app);
+            app.drive_slow_after = Duration::from_secs(600);
             let (go, asked) = held_checks(&mut app);
             let dead = |i: usize| t.path().join(format!("dead{i}"));
             for i in 0..PLACE_CHECKS + 3 {
@@ -36911,6 +36940,7 @@ mod tests {
         fn a_choice_is_void_once_the_panel_moved_on() {
             let (t, mut app, _f) = env();
             connect_prod(&mut app);
+            app.drive_slow_after = Duration::from_secs(600);
             let (go, asked) = held_checks(&mut app);
             for i in 0..PLACE_CHECKS {
                 app.go_to_place(t.path().join(format!("dead{i}")));
