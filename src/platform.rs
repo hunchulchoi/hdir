@@ -212,6 +212,42 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Whether hdir of user `euid` goes where a link of `link_owner` leads. Root
+/// could be led to any file of the system by a link in a user's folder.
+#[cfg(unix)]
+pub fn may_follow_link(euid: u32, link_owner: u32) -> bool {
+    euid != 0 || link_owner == 0
+}
+
+/// Give a file made by [`create_private_file`] the owner, group and
+/// permissions of the one it replaces or is a copy of. Without the right to
+/// give it that group, the group gets nothing: it is another one.
+#[cfg(unix)]
+pub fn same_access(file: &fs::File, of: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+    let group = Some(of.gid());
+    // root may be saving a user's file; anyone else cannot give one away
+    let both = fchown(file, Some(of.uid()), group).is_ok();
+    let shared = both || fchown(file, None, group).is_ok();
+    let mode = kept_mode(of.permissions().mode(), both, shared);
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(unix)]
+fn kept_mode(mode: u32, owner: bool, group: bool) -> u32 {
+    mode & match (owner, group) {
+        (true, true) => 0o7777,
+        // setuid and the like are for the owner and group it had
+        (_, true) => 0o777,
+        (_, false) => 0o707,
+    }
+}
+
+#[cfg(windows)]
+pub fn same_access(file: &fs::File, of: &fs::Metadata) -> io::Result<()> {
+    file.set_permissions(of.permissions())
+}
+
 /// New directory (atomic, fails if present), private (0700) on unix.
 #[cfg(unix)]
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -3988,4 +4024,18 @@ mod disk_dialog_tests {
     fn what_is_run_returns_its_value() {
         assert_eq!(without_disk_dialog(|| 5), 5);
     }
+}
+
+/// A program of another owner is not made one of this user's.
+#[cfg(all(test, unix))]
+#[test]
+fn only_a_file_that_was_given_back_keeps_its_special_bits() {
+    for (owner, group, mode) in [
+        (true, true, 0o6750),
+        (false, true, 0o750),
+        (false, false, 0o700),
+    ] {
+        assert_eq!(kept_mode(0o106_750, owner, group), mode);
+    }
+    assert_eq!(kept_mode(0o100_604, false, false), 0o604);
 }

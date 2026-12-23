@@ -675,9 +675,14 @@ pub fn backup_broken(dir: &Path) -> Result<PathBuf, String> {
 
 /// [`backup_broken`] for any file of the config folder (`visits.toml`...).
 pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    let src = dir.join(file);
-    let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
+    use std::io::{Read, Write};
+    // one handle: the copy gets the access of the very file it is of
+    let dir = crate::config::real_dir(dir)?;
+    let src = crate::config::real_config_path(&dir.join(file))?;
+    let mut src = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = src.metadata().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    src.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     for n in 0..1000 {
         let name = if n == 0 {
             format!("{file}.bak")
@@ -685,16 +690,21 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
             format!("{file}.bak.{n}")
         };
         let to = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&to)
-        {
+        match crate::platform::create_private_file(&to) {
             Ok(mut f) => {
-                f.write_all(&bytes)
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                return Ok(to);
+                let written = f
+                    .write_all(&bytes)
+                    .and_then(|()| crate::platform::same_access(&f, &meta))
+                    .and_then(|()| f.sync_all());
+                drop(f);
+                return match written {
+                    Ok(()) => Ok(to),
+                    Err(e) => {
+                        // half a copy is none
+                        let _ = std::fs::remove_file(&to);
+                        Err(e.to_string())
+                    }
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
@@ -727,8 +737,8 @@ pub fn keep_unknown(dir: &Path, known: &mut Option<Vec<u8>>) -> Result<Option<Pa
 /// worth a retry. Blocking: run off the UI thread.
 pub fn save_favorites(dir: &Path, list: &Hotlist) -> Result<usize, String> {
     let (text, skipped) = favorites_toml(list);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::config::write_atomic(&favorites_file(dir), &text)?;
+    crate::config::make_dir(dir)?;
+    crate::config::write_through(&favorites_file(dir), &text)?;
     Ok(skipped)
 }
 
@@ -1357,4 +1367,51 @@ mod tests {
         );
         assert!(w.len() == 1 && !w[0].contains('\n'), "{w:?}");
     }
+}
+
+/// A dotfiles folder: the links stay, and what they lead to is replaced.
+#[cfg(all(test, unix))]
+#[test]
+fn saves_keep_links_and_copies_keep_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let t = tempfile::tempdir().unwrap();
+    let (dir, dots) = (t.path().join("cfg"), t.path().join("dot 파일's"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&dots).unwrap();
+    let names = ["favorites.toml", "visits.toml", "last-place.toml"];
+    for name in names {
+        std::fs::write(dots.join(name), "").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(dots.join(name), mode).unwrap();
+        symlink(Path::new("../dot 파일's").join(name), dir.join(name)).unwrap();
+    }
+    save_favorites(&dir, &Hotlist::default()).unwrap();
+    crate::frecency::save(&dir, &Default::default()).unwrap();
+    let place = crate::restore::Saved {
+        panels: [None, None],
+        active: 0,
+    };
+    crate::restore::save(&dir, &place).unwrap();
+    for name in names {
+        assert!(dir.join(name).is_symlink(), "{name}");
+        assert_ne!(std::fs::read(dots.join(name)).unwrap(), b"", "{name}");
+        let copy = backup_named(&dir, name).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&copy), mode(&dots.join(name))), (0o640, 0o640));
+        assert_eq!(copy.parent(), Some(dir.as_path()));
+    }
+    assert_eq!(std::fs::read_dir(&dots).unwrap().count(), names.len());
+    // what a save that was cut short left there goes at a later start
+    symlink("place", dots.join("again")).unwrap();
+    std::fs::rename(dots.join("last-place.toml"), dots.join("place")).unwrap();
+    std::fs::remove_file(dir.join("last-place.toml")).unwrap();
+    symlink(dots.join("again"), dir.join("last-place.toml")).unwrap();
+    let left = crate::fs_ops::temp_sibling(&dots.join("place"));
+    let other = crate::fs_ops::temp_sibling(&dots.join("notes"));
+    for file in [&left, &other] {
+        std::fs::write(file, "").unwrap();
+    }
+    let day = std::time::Duration::from_secs(2 * 24 * 3600);
+    crate::restore::sweep_stale(&dir, std::time::SystemTime::now() + day);
+    assert!(!left.exists() && other.exists() && dots.join("place").exists());
 }

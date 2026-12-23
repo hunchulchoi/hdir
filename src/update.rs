@@ -191,19 +191,31 @@ pub enum Installed {
     Other,
 }
 
+/// Where Homebrew installs by default: `HOMEBREW_PREFIX` is only set in a
+/// shell that has run `brew shellenv`.
+const BREW_PREFIXES: [&str; 3] = ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
+
 /// The Homebrew formula, which is also the name of its program.
 fn brew_name(gui: bool) -> &'static str {
     if gui { "hdir-gui" } else { "hdir" }
 }
 
-/// What the path alone says. `None`: ask the package database.
+/// What the path and the files beside it say. `None`: ask the package
+/// database. Blocking.
 pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Installed> {
     let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
     // whole path parts: `hdir-gui` is not `hdir` with something after it
-    let formula = parts.windows(2).find_map(|w| {
-        let gui = w[1] == brew_name(true);
-        (w[0] == "Cellar" && (gui || w[1] == brew_name(false))).then_some(gui)
-    });
+    let formula = |p: &std::ffi::OsStr| [false, true].into_iter().find(|g| p == brew_name(*g));
+    let in_cellar = |w: &[&std::ffi::OsStr]| formula(w[1]).filter(|_| w[0] == "Cellar");
+    // `Cellar` may be a link to a folder of any name: `resolved` has followed
+    // it. brew leaves a receipt in `<formula>/<version>`.
+    let received = || {
+        let version = exe.parent()?.parent()?;
+        let gui = formula(version.parent()?.file_name()?)?;
+        let receipt = version.join("INSTALL_RECEIPT.json");
+        receipt.is_file().then_some(gui)
+    };
+    let formula = parts.windows(2).find_map(in_cellar).or_else(received);
     if let Some(gui) = formula {
         return Some(Installed::Brew { gui });
     }
@@ -352,6 +364,21 @@ pub fn installed_program(exe: &Path, how: Installed) -> PathBuf {
     .unwrap_or_else(|| exe.to_path_buf())
 }
 
+/// [`installed_program`] for Homebrew, whose links may be elsewhere than beside
+/// the `Cellar`: the link that leads to `exe` now leads to the new version
+/// after an upgrade. Blocking.
+fn brew_link(env: &Env, exe: &Path, gui: bool) -> Option<PathBuf> {
+    let name = brew_name(gui);
+    let beside = installed_program(exe, Installed::Brew { gui });
+    // macOS says how it was started: maybe by a link of brew's, but one that
+    // the user made may lead to this version for ever
+    let started = env.exe.iter().cloned();
+    std::iter::once(beside)
+        .chain(env.brew_prefixes.iter().map(|p| p.join("bin").join(name)))
+        .chain(started)
+        .find(|p| p.is_symlink() && resolved(p) == exe)
+}
+
 /// The version in what `hdir --version` (and `hdir-gui --version`) prints.
 pub fn printed_version(out: &[u8]) -> Option<Version> {
     let text = std::str::from_utf8(out).ok()?;
@@ -486,6 +513,8 @@ pub struct Env {
     pub system: Arc<dyn System>,
     pub exe: Option<PathBuf>,
     pub cargo_bin: Option<PathBuf>,
+    /// Where Homebrew may keep its links (`bin/hdir`).
+    pub brew_prefixes: Vec<PathBuf>,
     /// The kept answer; `None` keeps nothing.
     pub state: Option<PathBuf>,
     pub current: Version,
@@ -522,6 +551,12 @@ impl Env {
             system: Arc::new(Processes::default()),
             exe: std::env::current_exe().ok(),
             cargo_bin: cargo.map(|c| c.join("bin")),
+            brew_prefixes: std::env::var_os("HOMEBREW_PREFIX")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .into_iter()
+                .chain(BREW_PREFIXES.map(PathBuf::from))
+                .collect(),
             state: dirs::cache_dir().map(|d| d.join(crate::APP_NAME).join("update-check")),
             current: Version::parse(crate::VERSION).unwrap_or(Version(u32::MAX, 0, 0)),
             windows: cfg!(windows),
@@ -631,7 +666,12 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
                     checked: now,
                     latest: answer,
                 };
-                let _ = write_kept(path, source, kept);
+                // hdir 0.1.9 and older kept every answer in `state`
+                if write_kept(path, source, kept).is_ok()
+                    && let Some(old) = &env.state
+                {
+                    let _ = std::fs::remove_file(old);
+                }
             }
             let latest = answer.or(kept.and_then(|k| k.latest));
             (latest, now, answer.is_some())
@@ -644,9 +684,13 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         });
         (v, how)
     });
-    let program = newer
-        .zip(exe.as_deref())
-        .map(|((_, how), e)| installed_program(e, how));
+    let program = newer.zip(exe.as_deref()).map(|((_, how), e)| {
+        let link = match how {
+            Installed::Brew { gui } => brew_link(env, e, gui),
+            _ => None,
+        };
+        link.unwrap_or_else(|| installed_program(e, how))
+    });
     Report {
         newer,
         ok,

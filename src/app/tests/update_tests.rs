@@ -553,3 +553,20 @@ fn a_winget_install_is_told_to_close_both_programs() {
         }
     });
 }
+
+#[test]
+fn the_program_that_did_not_answer_is_named() {
+    with_lang(Lang::Ko, || {
+        for name in ["hdir", "hdir-gui"] {
+            let exe = format!("/opt/homebrew/Cellar/{name}/0.1.1/bin/{name}");
+            let mut t = setup(&exe, &formula("0.1.3"));
+            *t.server.version.lock().unwrap() = None;
+            settle(&mut t.app);
+            ask(&mut t.app);
+            press(&mut t.app, 'y');
+            run_update(&mut t);
+            let want = format!(": {name} --version으로 확인하세요");
+            assert!(status(&t.app).contains(&want), "{}", status(&t.app));
+        }
+    });
+}

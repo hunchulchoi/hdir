@@ -71,7 +71,7 @@ cargo build --release         # target/release/hdir
 
 hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, winget으로 설치했으면 GitHub의 winget 패키지 목록(`https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir`), Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`, `update-check-winget`).
 
-새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 `hdir --version`(Homebrew는 `bin/hdir` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
+새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 프로그램의 `--version`(Homebrew는 `bin/hdir`나 `bin/hdir-gui` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
 
 | 설치 방법 (실행 파일로 판단) | 실행하는 명령 |
 |---|---|
@@ -86,7 +86,7 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창은 명령을 실행하지 않고 보여 주기만 합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다).
 
-hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), or for winget installs from GitHub's list of the package in winget-pkgs, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` or winget install is only shown the command, because a running exe cannot be replaced: close every hdir and hdir-gui first. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
+hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), or for winget installs from GitHub's list of the package in winget-pkgs, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed program for its `--version` (through the `bin/hdir` or `bin/hdir-gui` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` or winget install is only shown the command, because a running exe cannot be replaced: close every hdir and hdir-gui first. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
 
 ### 설치 스크립트
 
@@ -693,8 +693,10 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 - 나중에 읽히면 즐겨찾기, 별칭, 폴더 기록은 바로 들어옵니다. 그동안 더한 것은 파일의 것과 합쳐 저장합니다. 파일에 이미 있는 이름의 별칭은 넣지 않고 알려 줍니다.
 - 설정은 다음에 시작할 때 적용됩니다(F9 메뉴의 `설정 다시 읽기`로 바로 적용). `[dir_jump]`만 바로 따릅니다.
 - 읽지 못한 파일에는 쓰지 않습니다. 끝까지 읽지 못하면 그동안 더한 즐겨찾기·별칭·기록은 저장되지 않고, 끝낼 때 알립니다.
-- 이때는 마지막 위치로 돌아가지 않고, 새로 저장하지도 않습니다. 새 버전 확인도 하지 않습니다.
-- 설정 폴더의 드라이브가 빠져 있거나 폴더가 끊어진 링크일 때도 같습니다. 파일 하나만 끊어진 링크이면 그 파일만 읽지 못한 것으로 보고, 링크를 바꾸지 않습니다(대상 파일을 아직 만들지 않았다면 빈 파일로 만들어 두세요).
+- 이때는 마지막 위치로 돌아가지 않고, 새로 저장하지도 않습니다(저장하는 설정이면 알립니다: 터미널에서는 끝낼 때, 창은 다음에 시작할 때. 설정을 끝내 읽지 못했으면 알리지 않습니다). 새 버전 확인도 하지 않습니다.
+- 설정 폴더의 드라이브가 빠져 있거나 잠겨 있을 때, 폴더가 끊어진 링크일 때도 같습니다. `/Volumes`, `/media`, `/run/media`, `/mnt` 바로 아래의 폴더(예: `/mnt/usb`, `/media/<사용자>/usb`)가 없으면 드라이브가 빠진 것으로 봅니다. 로컬 디스크에 새로 쓸 폴더라면 먼저 만들어 두세요. 빈 폴더로 남는 마운트 자리는 처음 실행과 구별하지 못합니다.
+- 파일 하나만 끊어진 링크이면 그 파일만 읽지 못한 것으로 보고, 링크를 바꾸지 않습니다(대상 파일을 아직 만들지 않았다면 빈 파일로 만들어 두세요).
+- `config.toml`, `favorites.toml`, `aliases.toml`, `visits.toml`, `last-place.toml`이 심볼릭 링크이면(dotfiles 등) 저장할 때 링크는 두고 링크가 가리키는 파일을 바꿉니다. root로 실행했을 때 다른 사용자가 만든 링크(설정 폴더까지 가는 길의 링크도)는 따라가지 않고, 저장하지 않았다고 알립니다.
 - `config.toml`이 있는데 읽거나 해석할 수 없으면 새 버전을 저절로 확인하지 않습니다(끄도록 적어 두었을 수 있어서).
 - `~/.ssh/config`가 응답하지 않으면 서버 목록 없이 시작하고, 읽히면 넣습니다.
 
