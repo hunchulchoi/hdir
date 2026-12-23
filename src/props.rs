@@ -83,6 +83,8 @@ pub struct LinkInfo {
     pub state: Option<LinkState>,
     pub target_kind: Option<Kind>,
     pub target_size: Option<u64>,
+    /// The content of the target is not on this computer.
+    pub target_not_downloaded: bool,
 }
 
 /// Everything known about one entry; a missing value is not shown.
@@ -236,11 +238,14 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(p) = &f.path {
         put(t("경로", "Path"), clean(p));
     }
-    let kind = if f.not_downloaded && f.kind == Kind::File {
-        t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
-    } else {
-        kind_text(f.kind)
+    let kind_or_away = |kind, away| {
+        if away && kind == Kind::File {
+            t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
+        } else {
+            kind_text(kind)
+        }
     };
+    let kind = kind_or_away(f.kind, f.not_downloaded);
     put(t("종류", "Type"), kind.to_string());
     if let Some(c) = &f.content {
         put(t("내용", "Content"), clean(c));
@@ -298,7 +303,8 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
             put(t("링크 상태", "Link state"), state_text(s));
         }
         if let Some(k) = l.target_kind {
-            put(t("대상 종류", "Target type"), kind_text(k).to_string());
+            let kind = kind_or_away(k, l.target_not_downloaded);
+            put(t("대상 종류", "Target type"), kind.to_string());
         }
         if let Some(n) = l.target_size {
             put(t("대상 크기", "Target size"), size_text(n));
@@ -611,14 +617,20 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
 
 /// [`collect`], telling `hashed` how many bytes the checksum has read.
 fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
-    collect_marked(path, &crate::cloud::is_not_downloaded, hashed)
+    collect_marked(
+        path,
+        &crate::cloud::is_not_downloaded,
+        &crate::cloud::path_not_downloaded,
+        hashed,
+    )
 }
 
-/// [`collect_with`], with what tells that an entry is not downloaded (tests
-/// give their own).
+/// [`collect_with`], with what tells that an entry, and what a link's path
+/// leads to, is not downloaded (tests give their own).
 fn collect_marked(
     path: &Path,
     away: &dyn Fn(&std::fs::Metadata) -> bool,
+    leads_away: &dyn Fn(&Path) -> bool,
     hashed: &mut dyn FnMut(u64),
 ) -> Result<Facts, String> {
     let p = fs_path(path);
@@ -670,7 +682,12 @@ fn collect_marked(
         f.xattrs_more = x.more;
     }
     match kind {
-        Kind::Symlink => f.link = Some(link_info(&p)),
+        Kind::Symlink => {
+            let mut link = link_info(&p);
+            // asked as a preview asks: no content is read
+            link.target_not_downloaded = link.target_kind.is_some() && leads_away(path);
+            f.link = Some(link);
+        }
         Kind::File if !f.not_downloaded => {
             f.content = content_kind(&p, meta.len());
             if let Some(k) = crate::props_archive::kind_of(path)
@@ -877,6 +894,9 @@ pub struct Props {
     pub remote_collector: RemoteCollector,
     /// Counts a local folder.
     pub counter: Counter,
+    /// The form of a folder's path the counter is given (tests look where it
+    /// is asked).
+    pub count_path: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
     pub time_fmt: fn(SystemTime) -> String,
     pub max_workers: usize,
     pub open: Option<Popup>,
@@ -894,6 +914,8 @@ pub struct Props {
     /// disk usage pane's rule instead: none is started while
     /// [`crate::du_view::MAX_STUCK`] stopped ones still run.
     counts: Arc<AtomicUsize>,
+    /// Count threads alive, shared with the disk usage pane.
+    pub count_threads: crate::du_view::CountThreads,
     tx: Sender<Msg>,
     rx: Mutex<Receiver<Msg>>,
 }
@@ -911,6 +933,7 @@ impl Props {
             collector: Arc::new(collect),
             remote_collector: Arc::new(crate::props_remote::collect_remote),
             counter: crate::props_count::walk_counter(),
+            count_path: Arc::new(fs_path),
             time_fmt: crate::dircmp_view::local_time,
             max_workers: DEFAULT_MAX_WORKERS,
             open: None,
@@ -920,6 +943,7 @@ impl Props {
             counting: None,
             lingering: Vec::new(),
             counts: Arc::new(AtomicUsize::new(0)),
+            count_threads: Default::default(),
             tx,
             rx: Mutex::new(rx),
         }
@@ -999,7 +1023,7 @@ impl Props {
             // not in a count slot: closing the box kills its `ssh`, so
             // none is left behind
             Job::Remote(session, path) => (
-                Some(Ok(Running::remote(Arc::clone(session), path.clone()))),
+                Ok(Ok(Running::remote(Arc::clone(session), path.clone()))),
                 true,
             ),
         };
@@ -1008,10 +1032,10 @@ impl Props {
             state: State::Counting,
         };
         match running {
-            Some(Ok(running)) => self.counting = Some(running),
-            Some(Err(why)) => shown.state = State::Failed(why),
-            None => {
-                shown.state = State::Waiting;
+            Ok(Ok(running)) => self.counting = Some(running),
+            Ok(Err(why)) => shown.state = State::Failed(why),
+            Err(waits) => {
+                shown.state = waits;
                 if let Job::Local(path) = job {
                     popup.uncounted = Some(path.clone());
                 }
@@ -1028,8 +1052,9 @@ impl Props {
         self.counting = None;
     }
 
-    /// `None` while too many stopped counts are stuck.
-    fn count_local(&mut self, path: &Path) -> Option<Result<Running, String>> {
+    /// Start counting `path`, or say what it waits for: too many stopped
+    /// counts are stuck, or as many counts as may run are running.
+    fn count_local(&mut self, path: &Path) -> Result<Result<Running, String>, State> {
         self.lingering.retain(|(live, _)| live.strong_count() > 0);
         let stuck = self
             .lingering
@@ -1037,24 +1062,44 @@ impl Props {
             .filter(|(_, since)| since.elapsed() >= self.stuck_after)
             .count();
         if stuck >= crate::du_view::MAX_STUCK {
-            return None;
+            return Err(State::Waiting);
+        }
+        if self.count_threads.full() {
+            return Err(State::Full);
         }
         let slot = Slot::take(&self.counts);
-        Some(Running::local(
-            fs_path(path),
+        let started = Running::local(
+            path.to_path_buf(),
+            Arc::clone(&self.count_path),
             Arc::clone(&self.counter),
             slot,
-        ))
+        );
+        if let Ok(Running::Local { live, .. }) = &started {
+            self.count_threads.add(live.clone());
+        }
+        Ok(started)
     }
 
     /// Take what has been counted, and start a count that was waiting; true
     /// when the popup changed.
     fn tick_count(&mut self) -> bool {
         let waiting = self.open.as_ref().and_then(|p| p.uncounted.clone());
-        if let Some(path) = waiting
-            && let Some(started) = self.count_local(&path)
-            && let Some(p) = self.open.as_mut()
-        {
+        if let Some(path) = waiting {
+            let started = self.count_local(&path);
+            let Some(p) = self.open.as_mut() else {
+                return false;
+            };
+            let started = match started {
+                Ok(started) => started,
+                // still waiting, maybe for something else now
+                Err(waits) => {
+                    return p.count.as_mut().is_some_and(|c| {
+                        let changed = c.state != waits;
+                        c.state = waits;
+                        changed
+                    });
+                }
+            };
             p.uncounted = None;
             match started {
                 Ok(running) => self.counting = Some(running),
@@ -1348,6 +1393,7 @@ mod tests {
                     state: Some(LinkState::Ok),
                     target_kind: Some(Kind::File),
                     target_size: Some(10),
+                    ..LinkInfo::default()
                 }),
                 &time,
             );
@@ -1406,6 +1452,40 @@ mod tests {
             assert_eq!(get(&r, "Name"), Some("bad?[2Jname?"));
             assert_eq!(get(&r, "Link target"), Some("t?[31m?x?y"));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_is_not_downloaded_says_so() {
+        use crate::cloud::{Attrs, Os, path_marked};
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("클라우드 it's \"a\" file");
+        std::fs::write(&real, "1234567").unwrap();
+        let link = t.path().join("링크 it's");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // the mark is on the 7 byte target; the link's own metadata has none
+        for (os, bit) in [(Os::Mac, 0x4000_0000), (Os::Windows, 0x40_0000)] {
+            let own = move |m: &std::fs::Metadata| if m.len() == 7 { bit } else { 0 };
+            let asked = |p: &Path| {
+                let attrs = Attrs {
+                    own: &own,
+                    listed: &|_| None,
+                };
+                path_marked(os, p, &attrs)
+            };
+            let f = collect_marked(&link, &|_| false, &asked, &mut |_| {}).unwrap();
+            assert!(!f.not_downloaded);
+            for (lang, label, want) in [
+                (Lang::En, "Target type", "cloud file, not downloaded"),
+                (Lang::Ko, "대상 종류", "내려받지 않은 클라우드 파일"),
+            ] {
+                with_lang(lang, || {
+                    assert_eq!(get(&rows(&f, &time), label), Some(want), "{os:?}");
+                });
+            }
+        }
+        let here = collect_marked(&link, &|_| false, &|_| false, &mut |_| {}).unwrap();
+        en(|| assert_eq!(get(&rows(&here, &time), "Target type"), Some("File")));
     }
 
     #[test]
@@ -1901,7 +1981,7 @@ mod tests {
             assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         }
         let mut read = 0;
-        let f = collect_marked(&p, &|_| true, &mut |n| read += n).unwrap();
+        let f = collect_marked(&p, &|_| true, &|_| false, &mut |n| read += n).unwrap();
         assert_eq!(read, 0, "hashed");
         assert_eq!((f.content.as_ref(), f.sha256.as_ref()), (None, None));
         assert!(f.archive.is_none() && f.archive_note.is_none(), "{f:?}");
@@ -1916,7 +1996,7 @@ mod tests {
             });
         }
         // a downloaded one is read as before
-        let f = collect_marked(&p, &|_| false, &mut |_| {}).unwrap();
+        let f = collect_marked(&p, &|_| false, &|_| false, &mut |_| {}).unwrap();
         assert!(f.sha256.is_some() && f.content.is_some(), "{f:?}");
     }
 
