@@ -480,6 +480,12 @@ pub struct Done {
     pub err: Vec<u8>,
 }
 
+/// Is there an answer to read? One over the limit has no exit code; one whose
+/// end did not come has, and it may tell of a failure.
+pub(crate) fn worked(code: Option<i32>, truncated: bool) -> bool {
+    code == Some(0) || (truncated && code.is_none())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     /// There is no such program.
@@ -872,7 +878,7 @@ impl Git {
             (None, Some(_)) if stop() => Files::Halt(Halt::Stopped),
             (None, Some(ask)) => {
                 let list = (self.runner)(&files_args(dir, &filters));
-                let Some(list) = list.filter(|r| r.code == Some(0) || r.truncated) else {
+                let Some(list) = list.filter(|r| worked(r.code, r.truncated)) else {
                     st.backoff.insert(probe.root.clone(), now + BACKOFF);
                     return Self::stale(&st, dir);
                 };
@@ -901,7 +907,7 @@ impl Git {
         }
         // (the lock is held while git runs: one worker asks, nobody waits)
         let ran = (self.runner)(&status_args(dir, &filters, &left_out));
-        let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
+        let Some(r) = ran.filter(|r| worked(r.code, r.truncated)) else {
             st.backoff.insert(probe.root.clone(), now + BACKOFF);
             return Self::stale(&st, dir);
         };
@@ -2415,6 +2421,18 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         });
         let r = git.fetch(Path::new("/repo"));
         assert!(has_a(&r) && r.active, "{r:?}");
+    }
+
+    #[test]
+    fn a_status_that_failed_and_has_no_end_keeps_the_last_answer() {
+        let (git, f) = fake();
+        let d = Path::new("/repo");
+        assert!(has_a(&git.fetch(d)));
+        let mut failed = ran(128, b"");
+        failed.truncated = true;
+        *f.status.lock().unwrap() = Some(failed);
+        f.advance(BACKOFF * 2);
+        assert!(has_a(&git.fetch(d)));
     }
 
     #[test]

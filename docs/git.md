@@ -254,12 +254,13 @@
 | 동작 | 명령 |
 |---|---|
 | fetch | `fetch --no-recurse-submodules -- <원격>` |
-| pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only <해시>` |
+| pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only --no-squash <해시>` |
 | push | `push --no-follow-tags --recurse-submodules=no -- <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위에 `-u`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
 - `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
+- `--no-squash`도 준다. `branch.<이름>.mergeoptions=--squash`가 있으면 `--ff-only`여도 성공으로 끝나면서 HEAD는 그대로 두고 변경만 stage했다(측정).
 - 이 merge도 쓰기다. clean·smudge 필터와 `post-merge`, `post-index-change`, `reference-transaction` 훅을 실행했다(측정). §5의 "첫 쓰기 전에 한 번" 묻는 대상이다.
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
 - 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).

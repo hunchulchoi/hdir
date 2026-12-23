@@ -422,7 +422,7 @@ impl Reader {
     /// What git stores as `oid`, a file (not the commit of a submodule).
     pub fn content(&self, repo: &Repo, oid: &Oid, stop: Stop) -> Result<Content, Trouble> {
         let done = (self.run)(&git::blob_args(&repo.top, oid), CONTENT, stop)?;
-        if done.truncated {
+        if done.truncated && gitstat::worked(done.code, true) {
             // (less than the limit: only its end did not come)
             let full = done.out.len() >= CONTENT.out;
             return if full {
@@ -481,7 +481,7 @@ impl Reader {
     /// [`Trouble`].
     fn ok(&self, args: &[OsString], limits: Limits, stop: Stop) -> Result<Done, Trouble> {
         let done = (self.run)(args, limits, stop)?;
-        if done.code == Some(0) || done.truncated {
+        if gitstat::worked(done.code, done.truncated) {
             Ok(done)
         } else {
             Err(Trouble::Failed(reason(&done)))
@@ -1054,10 +1054,12 @@ mod tests {
             ".git",
             &format!("gitdir: {}\n", own.display()),
         );
-        let (r, _) = cloudy(&[".git/HEAD"], TRACKED);
-        let repo = r.open(linked.path(), NEVER).unwrap();
-        let got = r.branches(&repo, NEVER).unwrap_err();
-        assert_eq!(got, Trouble::Cloud(Halt::NotDownloaded));
+        for file in [&[".git/HEAD"], &[".git/config.worktree"]] {
+            let (r, _) = cloudy(file, TRACKED);
+            let repo = r.open(linked.path(), NEVER).unwrap();
+            let got = r.branches(&repo, NEVER).unwrap_err();
+            assert_eq!(got, Trouble::Cloud(Halt::NotDownloaded));
+        }
     }
 
     #[test]
@@ -1080,6 +1082,20 @@ mod tests {
             ..Done::default()
         };
         assert_eq!(one(cut(CONTENT.out)), Ok(Content::TooLarge));
+        let failed = Done {
+            code: Some(128),
+            ..cut(0)
+        };
+        assert!(matches!(one(failed.clone()), Err(Trouble::Failed(_))));
+        let run: Run = Arc::new(move |_, _, _| Ok(failed.clone()));
+        let repo = Repo {
+            top: "/r".into(),
+            own: "/r/.git".into(),
+            filters: Vec::new(),
+            synced: false,
+        };
+        let got = Reader::new(run, None).stashes(&repo, NEVER);
+        assert!(matches!(got, Err(Trouble::Failed(_))), "{got:?}");
         // (its end did not come: not shown as if it were all)
         assert_eq!(one(cut(3)), Err(Trouble::TimedOut));
         let failed = |err: &str| Done {

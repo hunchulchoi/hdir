@@ -302,7 +302,9 @@ pub fn check_branches(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt>
     let Some(common) = checked_folders(dir, ask, b)? else {
         return Ok(());
     };
-    b.need(ask, &common.join("HEAD"))?;
+    for file in ["HEAD", "config.worktree"] {
+        b.need(ask, &common.join(file))?;
+    }
     let trees = common.join("worktrees");
     b.need(ask, &trees)?;
     for name in names_in(&trees)? {
