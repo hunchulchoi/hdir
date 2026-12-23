@@ -72,6 +72,8 @@ pub mod monitor;
 pub mod monitor_remote;
 pub mod monitor_view;
 pub mod ndjson;
+#[cfg(all(test, unix))]
+mod needs_root;
 pub mod nerdfont;
 #[cfg(unix)]
 mod orphan;

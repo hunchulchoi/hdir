@@ -379,14 +379,20 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// The bytes of a small regular file (a link to one too). On unix the open
+/// The bytes of a small regular file (a link to one too, if `links`). On unix the open
 /// does not wait (a FIFO would wait for a writer), and what was opened is
 /// what is checked. `None`: it is something else.
-fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+fn read_small(path: &Path, links: bool) -> std::io::Result<Option<Vec<u8>>> {
     let mut open = std::fs::File::options();
     open.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOCTTY);
+    {
+        let follow = if links { 0 } else { libc::O_NOFOLLOW };
+        let flags = libc::O_NONBLOCK | libc::O_NOCTTY | follow;
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, flags);
+    }
+    #[cfg(not(unix))]
+    let _ = links;
     let file = open.open(path)?;
     if !file.metadata()?.is_file() {
         return Ok(None);
@@ -416,7 +422,7 @@ pub struct Found {
 /// something that is not a file, is no place. Blocking.
 pub fn find(dir: &Path) -> Found {
     let none = Found::default();
-    let bytes = match read_small(&file(dir)) {
+    let bytes = match read_small(&file(dir), true) {
         Ok(bytes) => bytes,
         Err(e) if crate::config::no_file(&file(dir), &e) => {
             return Found {
@@ -555,7 +561,7 @@ fn save_noted(
 
 /// The failure kept by [`save_reported`], once.
 pub fn take_report(report: &Path) -> Option<String> {
-    let bytes = read_small(report).ok()??;
+    let bytes = read_small(report, false).ok()??;
     let _ = std::fs::remove_file(report);
     // a note cut short, maybe inside a letter, is still shown
     Some(
@@ -579,13 +585,16 @@ fn write_note(note: &Path, text: &str) -> Result<(), String> {
         return Err("no name".into());
     };
     crate::config::make_cache_dir(dir)?;
-    let note = crate::config::real_dir(dir)?.join(name);
+    let dir = crate::config::real_dir(dir)?;
+    let note = dir.join(name);
     let err = |e: std::io::Error| e.to_string();
     match std::fs::remove_file(&note) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
         _ => {}
     }
+    let heir = crate::platform::Heir::of(&dir);
     let mut file = crate::platform::create_private_file(&note).map_err(err)?;
+    heir.give(&file);
     file.write_all(text.as_bytes()).map_err(err)
 }
 
@@ -1233,6 +1242,20 @@ mod tests {
             std::fs::set_permissions(file(t.path()), none).unwrap();
             assert_eq!(found(), (false, true, false));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_is_not_read_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let (note, other) = (t.path().join("note"), t.path().join("other"));
+        std::fs::write(&other, "theirs").unwrap();
+        std::os::unix::fs::symlink(&other, &note).unwrap();
+        assert_eq!(take_report(&note), None);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
+        write_note(&note, "mine").unwrap();
+        assert_eq!(take_report(&note).as_deref(), Some("mine"));
+        assert_eq!(take_report(&note), None, "once");
     }
 
     #[cfg(unix)]

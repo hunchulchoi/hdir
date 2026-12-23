@@ -1148,7 +1148,17 @@ fn too_many_links(path: &Path) -> String {
 }
 
 fn not_lost(dir: &Path) -> Result<(), String> {
-    if crate::start_files::is_lost(dir) {
+    let is_lost = crate::start_files::is_lost(dir);
+    // a link to nowhere, not a drive
+    #[cfg(unix)]
+    if is_lost {
+        let gone = |d: &&Path| d.is_symlink() && !d.exists();
+        if let Some(link) = dir.ancestors().find(gone) {
+            let to = std::fs::read_link(link).unwrap_or_default();
+            return Err(leads_nowhere(link, &to));
+        }
+    }
+    if is_lost {
         return Err(crate::tr!(
             "{}: 드라이브가 빠져 있음",
             "{}: its drive is not there",
@@ -1161,33 +1171,19 @@ fn not_lost(dir: &Path) -> Result<(), String> {
 /// Make the config folder for a save, but not where its drive is missing.
 /// Blocking.
 pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
-    not_lost(dir)?;
-    std::fs::create_dir_all(real_dir(dir)?).map_err(|e| e.to_string())
+    make_as(dir, false)
 }
 
 /// Make hdir's folder in the cache, for this user alone: whichever part of
 /// hdir makes it, ssh's control sockets go there too, and need that (see
 /// [`crate::session::ensure_control_dir`]). Blocking.
 pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    if !dir.is_dir() {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        // (what is made on the way is as private)
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        not_lost(dir)?;
-        let dir = real_dir(dir)?;
-        let made = builder.create(&dir).and_then(|()| {
-            // (an odd umask takes from what this user may do, too)
-            std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&dir)?
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-        });
-        return made.map_err(|e| e.to_string());
-    }
-    make_dir(dir)
+    make_as(dir, true)
+}
+
+fn make_as(dir: &Path, private: bool) -> Result<(), String> {
+    not_lost(dir)?;
+    crate::platform::make_dirs(&real_dir(dir)?, private).map_err(|e| e.to_string())
 }
 
 /// The config folder to write in: for root where its links were seen to lead.
@@ -1245,6 +1241,8 @@ fn followed(path: &Path) -> Result<PathBuf, String> {
 pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
+    let folder = real.parent().unwrap_or(Path::new("."));
+    let heir = crate::platform::Heir::of(folder);
     let (tmp, mut file) = (0..16)
         .find_map(|_| {
             let tmp = crate::fs_ops::temp_sibling(real);
@@ -1268,6 +1266,8 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
+        } else {
+            heir.give(&file);
         }
         file.sync_all()?;
         drop(file);
@@ -2016,6 +2016,28 @@ cmd = "x {}"
         assert_eq!(fs::read_to_string(at("drive/file")).unwrap(), "x");
         std::os::unix::fs::symlink("loop", at("loop")).unwrap();
         write_through(&at("loop"), "x").unwrap_err();
+    }
+
+    /// Links that come with the system: `/bin` on Linux, `/var` on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn root_follows_the_links_of_the_system() {
+        for link in ["/bin", "/var"] {
+            let real = Path::new(link).canonicalize().unwrap();
+            assert_eq!(walked(Path::new(link), 0), Ok(real), "{link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_broken_link_is_not_called_a_missing_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("gone", tmp.path().join("link")).unwrap();
+        for dir in ["link", "link/hdir"] {
+            let e = make_dir(&tmp.path().join(dir)).unwrap_err();
+            assert!(e.contains("링크가 가리키는 폴더가 없음"), "{e}");
+            assert!(e.ends_with("gone"), "{e}");
+        }
     }
 
     /// Root does not go where a user points it.
