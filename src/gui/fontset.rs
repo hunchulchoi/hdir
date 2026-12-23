@@ -101,10 +101,29 @@ impl FontSet {
     /// Parse the font files (a collection's regular face). Files that are not
     /// fonts are skipped; it is an error when no regular font is left.
     pub fn new(regular: Vec<Vec<u8>>, bold: Vec<Vec<u8>>, px: u32) -> anyhow::Result<Self> {
-        let parse = |files: Vec<Vec<u8>>| -> Vec<FontVec> {
-            files.into_iter().filter_map(parse_font).collect()
-        };
-        let (regular, bold) = (parse(regular), parse(bold));
+        Self::with_main(regular, bold, px, false)
+    }
+
+    /// [`FontSet::new`]; with `users`, the first regular file is the one the
+    /// user named and is loaded as it is (face 0, its default instance).
+    pub fn with_main(
+        regular: Vec<Vec<u8>>,
+        bold: Vec<Vec<u8>>,
+        px: u32,
+        users: bool,
+    ) -> anyhow::Result<Self> {
+        let regular: Vec<FontVec> = regular
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, data)| {
+                if users && i == 0 {
+                    FontVec::try_from_vec_and_index(data, 0).ok()
+                } else {
+                    parse_font(data)
+                }
+            })
+            .collect();
+        let bold: Vec<FontVec> = bold.into_iter().filter_map(parse_font).collect();
         let main = regular
             .first()
             .ok_or_else(|| anyhow!("the main font cannot be parsed"))?;
@@ -116,11 +135,6 @@ impl FontSet {
             px,
             baseline,
         })
-    }
-
-    /// Whether the main font itself has `ch`.
-    pub fn main_has(&self, ch: char) -> bool {
-        self.regular.first().is_some_and(|f| f.glyph_id(ch).0 != 0)
     }
 
     /// The cell: as high as the font, as wide as the narrowest font's `m`.
@@ -525,12 +539,57 @@ mod tests {
     }
 
     #[test]
-    fn whether_the_main_font_has_hangul() {
-        let with = tiny_font_named(&['m'], '한', None);
-        let s = FontSet::new(vec![with.clone()], vec![], 20).unwrap();
-        assert!(s.main_has('한'));
-        let s = FontSet::new(vec![tiny_font(), with], vec![], 20).unwrap();
-        assert!(s.main_has('m') && !s.main_has('한'), "the first font only");
+    fn the_users_file_is_loaded_as_it_is() {
+        let ttc = collection(&[
+            tiny_font_named(&['m'], '가', Some("Test CJK JP")),
+            tiny_font_named(&['m', 'x'], '가', Some("Test CJK KR")),
+        ]);
+        let width = |s: &FontSet| s.glyph('m', false, 1.0).unwrap().bitmap.w;
+        // face 0 of a collection, the default instance of a variable font
+        let s = FontSet::with_main(vec![ttc.clone()], vec![], 20, true).unwrap();
+        assert!(!s.has('x'));
+        let s = FontSet::with_main(vec![tiny_variable_font()], vec![], 20, true).unwrap();
+        assert_eq!(width(&s), 10);
+        // a searched font is picked as before
+        let s = FontSet::with_main(vec![ttc.clone()], vec![], 20, false).unwrap();
+        assert!(s.has('x'));
+        let s = FontSet::with_main(vec![tiny_variable_font()], vec![], 20, false).unwrap();
+        assert_eq!(width(&s), 16);
+        // and so is what comes after the user's file
+        let s = FontSet::with_main(vec![tiny_font(), ttc.clone()], vec![], 20, true).unwrap();
+        assert!(s.has('x'), "an eager fallback");
+        let s = FontSet::with_main(vec![tiny_font()], vec![], 20, true)
+            .unwrap()
+            .with_fallback(Box::new(move || Some(ttc.clone())));
+        assert!(s.has('x'), "the lazy fallback");
+    }
+
+    #[test]
+    fn d2coding_on_a_mac_reads_the_hangul_font_only_for_a_missing_glyph() {
+        use super::super::font::{Os, choose_fonts};
+        use std::path::{Path, PathBuf};
+        let have = [
+            Path::new("f").join("D2Coding.ttf"),
+            Path::new("f").join("AppleSDGothicNeo.ttc"),
+        ];
+        let exists = |p: &Path| have.iter().any(|h| h == p);
+        let find = |d: &Path, n: &str| Some(d.join(n)).filter(|p| exists(p));
+        let dirs = [PathBuf::from("f")];
+        let choice = choose_fonts(Os::Mac, &dirs, None, &exists, &find).unwrap();
+        assert!(choice.lazy.is_some(), "attached");
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = loads.clone();
+        // a main font with Hangul
+        let s = FontSet::new(vec![tiny_font_named(&['m'], '한', None)], vec![], 20)
+            .unwrap()
+            .with_fallback(Box::new(move || {
+                counter.set(counter.get() + 1);
+                Some(tiny_font_for('x'))
+            }));
+        assert!(s.has('m') && s.has('한'));
+        assert_eq!(loads.get(), 0);
+        assert!(s.has('x'), "what D2Coding lacks");
+        assert_eq!(loads.get(), 1);
     }
 
     fn set(px: u32) -> FontSet {

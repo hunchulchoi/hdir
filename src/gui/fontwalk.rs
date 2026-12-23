@@ -26,9 +26,8 @@ pub fn font_folders(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> 
                 continue;
             };
             if depth < max_depth {
-                let mut entries: Vec<_> = listing.take(left).flatten().collect();
-                left = left.saturating_sub(entries.len());
-                entries.sort_by_key(|e| e.file_name());
+                let entries = first_by(listing.flatten(), left, |e| e.file_name());
+                left -= entries.len();
                 // `file_type` does not follow links: no loops
                 queue.extend(
                     entries
@@ -41,6 +40,18 @@ pub fn font_folders(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> 
         }
     }
     found
+}
+
+/// At most `max` of `items`: the first in `key` order, however they came.
+fn first_by<T, K: Ord>(
+    items: impl Iterator<Item = T>,
+    max: usize,
+    key: impl FnMut(&T) -> K,
+) -> Vec<T> {
+    let mut kept: Vec<_> = items.collect();
+    kept.sort_by_cached_key(key);
+    kept.truncate(max);
+    kept
 }
 
 /// The folders to choose from: Windows fonts sit in the roots themselves,
@@ -64,7 +75,7 @@ pub fn finder(os: Os) -> impl Fn(&Path, &str) -> Option<PathBuf> {
                 let mut listings = listings.borrow_mut();
                 let listing = listings
                     .entry(dir.to_path_buf())
-                    .or_insert_with(|| file_names(dir));
+                    .or_insert_with(|| file_names(dir, MAX_ENTRIES));
                 dir.join(match_name(name, listing)?)
             }
         };
@@ -72,14 +83,12 @@ pub fn finder(os: Os) -> impl Fn(&Path, &str) -> Option<PathBuf> {
     }
 }
 
-/// The names in `dir`, sorted; empty when it cannot be read.
-fn file_names(dir: &Path) -> Vec<OsString> {
+/// The first `max` names in `dir`, sorted; empty when it cannot be read.
+fn file_names(dir: &Path, max: usize) -> Vec<OsString> {
     let Ok(listing) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut names: Vec<_> = listing.flatten().map(|e| e.file_name()).collect();
-    names.sort();
-    names
+    first_by(listing.flatten().map(|e| e.file_name()), max, Clone::clone)
 }
 
 #[cfg(test)]
@@ -116,7 +125,7 @@ mod tests {
             vec![root.join("truetype/dejavu").join("DejaVuSansMono.ttf")]
         );
         assert_eq!(
-            c.lazy_for(false),
+            c.lazy,
             Some(root.join("opentype/noto").join("NotoSansCJK-Regular.ttc"))
         );
     }
@@ -145,7 +154,7 @@ mod tests {
         fake(tmp.path(), "noto/NotoSansCJKkr-Regular.otf");
         let c = choose_in(tmp.path(), Os::Linux).unwrap();
         assert_eq!(
-            c.lazy_for(false),
+            c.lazy,
             Some(tmp.path().join("noto").join("NotoSansCJKkr-Regular.otf"))
         );
     }
@@ -156,6 +165,23 @@ mod tests {
         fake(tmp.path(), "consola.ttf");
         let c = choose_in(tmp.path(), Os::Windows).unwrap();
         assert_eq!(c.regular, vec![tmp.path().join("consola.ttf")]);
+    }
+
+    #[test]
+    fn what_a_limit_cuts_does_not_depend_on_the_listing_order() {
+        for listing in [[3, 1, 4, 5, 2], [5, 4, 3, 2, 1]] {
+            assert_eq!(first_by(listing.into_iter(), 3, |&n| n), vec![1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn a_folders_names_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["d", "b", "e", "a", "c"] {
+            fake(tmp.path(), name);
+        }
+        assert_eq!(file_names(tmp.path(), 3), ["a", "b", "c"]);
+        assert_eq!(file_names(tmp.path(), 9).len(), 5);
     }
 
     #[test]
@@ -190,7 +216,10 @@ mod tests {
             fake(tmp.path(), &format!("d{i:02}/x.ttf"));
         }
         // the root, then as many of its entries as allowed
-        assert_eq!(walk(tmp.path(), 4, 5).len(), 6);
+        // ... the first by name, however the folder lists them
+        let mut first = vec![tmp.path().to_path_buf()];
+        first.extend((0..5).map(|i| tmp.path().join(format!("d{i:02}"))));
+        assert_eq!(walk(tmp.path(), 4, 5), first);
         assert_eq!(walk(tmp.path(), 4, 0).len(), 1);
         // the limit is per root: a full one does not starve the next
         let roots = [tmp.path().to_path_buf(), tmp.path().join("d00")];

@@ -46,10 +46,10 @@ pub struct LoadedFonts {
     bold: Vec<Vec<u8>>,
     /// Read only when a character needs it (see [`FontSet::with_fallback`]).
     lazy: Option<PathBuf>,
-    /// Attached instead when the main font has no Hangul (macOS, Linux).
-    hangul: Option<PathBuf>,
     /// The main font is a Nerd Font: `icons = auto` means on.
     pub nerd: bool,
+    /// The main font is the file the user named (see [`FontSet::with_main`]).
+    users: bool,
 }
 
 /// Find and read the fonts (blocking file reads, once, before the window).
@@ -78,8 +78,8 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
         regular,
         bold,
         lazy,
-        hangul,
         nerd,
+        users,
     } = choice;
     let read = |paths: Vec<PathBuf>| -> Vec<Option<Vec<u8>>> {
         paths
@@ -100,8 +100,9 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
         regular: regular.into_iter().flatten().collect(),
         bold: read(bold).into_iter().flatten().collect(),
         lazy,
-        hangul,
         nerd: font::effective_nerd(nerd, main_loaded),
+        // else a fallback became the main font
+        users: users && main_loaded,
     };
     if loaded.regular.is_empty() {
         return Err(anyhow!("could not read any font file"));
@@ -260,13 +261,13 @@ impl Gui<'_> {
         let window = Arc::new(event_loop.create_window(attrs)?);
         window.set_ime_allowed(true);
         let fonts = self.fonts.take().context("the fonts were already used")?;
-        let mut set = FontSet::new(
+        let mut set = FontSet::with_main(
             fonts.regular,
             fonts.bold,
             grid::font_px(window.scale_factor()),
+            fonts.users,
         )?;
-        let has_hangul = set.main_has('한');
-        if let Some(path) = font::fallback_for(fonts.lazy, fonts.hangul, has_hangul) {
+        if let Some(path) = fonts.lazy {
             set = set.with_fallback(Box::new(move || match std::fs::read(&path) {
                 Ok(data) => Some(data),
                 Err(e) => {

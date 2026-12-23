@@ -12,32 +12,14 @@ pub struct FontChoice {
     pub regular: Vec<PathBuf>,
     /// Bold faces, may be empty (bold is then faked).
     pub bold: Vec<PathBuf>,
-    /// The last fallback (Malgun Gothic) for a family that has Hangul itself.
-    /// 13 MB: read only when a character is missing from every font before it.
+    /// The last fallback, read only when a character is missing from every
+    /// font before it: Malgun Gothic (13 MB) on Windows for a family that has
+    /// Hangul itself; elsewhere the OS Hangul font, whatever the main font.
     pub lazy: Option<PathBuf>,
-    /// macOS and Linux: the Hangul font to attach if the main font turns out
-    /// to have no Hangul. Always `None` on Windows (see `lazy`).
-    pub hangul: Option<PathBuf>,
     /// The main font is a Nerd Font, so `icons = auto` means on.
     pub nerd: bool,
-}
-
-impl FontChoice {
-    /// The fallback to name to the renderer, once the main font is read.
-    pub fn lazy_for(&self, main_has_hangul: bool) -> Option<PathBuf> {
-        fallback_for(self.lazy.clone(), self.hangul.clone(), main_has_hangul)
-    }
-}
-
-/// `lazy` as chosen, else the `hangul` font for a main font without Hangul.
-/// Either way the file is read only when a character is missing, and takes no
-/// part in the cell width.
-pub fn fallback_for(
-    lazy: Option<PathBuf>,
-    hangul: Option<PathBuf>,
-    main_has_hangul: bool,
-) -> Option<PathBuf> {
-    lazy.or_else(|| hangul.filter(|_| !main_has_hangul))
+    /// The main font is the file the user named: it is loaded as it is.
+    pub users: bool,
 }
 
 /// Which font folders and font names apply.
@@ -149,8 +131,8 @@ const NERD: Family = family(
     true,
 );
 
-/// In order of preference. `hangul` only matters on Windows (where Malgun
-/// Gothic goes); elsewhere the main font is asked once it is read.
+/// In order of preference. `hangul` only matters on Windows, for where Malgun
+/// Gothic goes; macOS and Linux name their Hangul font for any main font.
 const WINDOWS: &[Family] = &[
     NERD,
     family(
@@ -267,16 +249,19 @@ pub fn choose_fonts(
         .then(|| find_in(HANGUL_FALLBACK))
         .flatten();
     let hangul = hangul_fonts(os).iter().find_map(|n| find_in(n));
+    // macOS and Linux always name their Hangul font (even D2Coding lacks
+    // some glyphs); it costs nothing until a glyph is missing. Windows has no
+    // entry there and keeps to the Malgun Gothic rule below.
     // Malgun Gothic comes last for everything (even D2Coding lacks some
     // Hangul). Where the main font has none it is part of the list; otherwise
     // it is only named, and read when a character needs it.
-    let with_fallback = |main: PathBuf, hangul: bool| {
+    let with_fallback = |main: PathBuf, has_hangul: bool| {
         let mut regular = vec![main];
-        if hangul {
-            (regular, malgun.clone())
+        if has_hangul {
+            (regular, malgun.clone().or_else(|| hangul.clone()))
         } else {
             regular.extend(malgun.clone());
-            (regular, None)
+            (regular, hangul.clone())
         }
     };
 
@@ -290,8 +275,8 @@ pub fn choose_fonts(
             regular,
             bold: Vec::new(),
             lazy,
-            hangul,
             nerd,
+            users: true,
         });
     }
     for fam in families(os) {
@@ -305,8 +290,8 @@ pub fn choose_fonts(
                 regular,
                 bold,
                 lazy,
-                hangul,
                 nerd: fam.nerd,
+                users: false,
             });
         }
     }
@@ -728,8 +713,10 @@ mod tests {
         assert_eq!(c.bold, vec![in_dir("a/DejaVuSansMono-Bold.ttf")]);
     }
 
+    /// Even D2Coding lacks some glyphs: the fallback is always named, and
+    /// (being lazy) costs nothing until one is missing.
     #[test]
-    fn the_hangul_fallback_is_attached_only_when_the_main_font_needs_it() {
+    fn the_os_hangul_fallback_is_always_attached_lazily() {
         for (os, main, fallbacks) in [
             (
                 Os::Mac,
@@ -737,35 +724,36 @@ mod tests {
                 ["b/AppleSDGothicNeo.ttc", "a/AppleGothic.ttf"],
             ),
             (
+                Os::Mac,
+                "a/D2Coding.ttf",
+                ["b/AppleSDGothicNeo.ttc", "a/AppleGothic.ttf"],
+            ),
+            (
                 Os::Linux,
-                "a/DejaVuSansMono.ttf",
+                "a/D2Coding.ttf",
                 ["b/NotoSansCJK-Regular.ttc", "a/NanumGothic.ttf"],
             ),
         ] {
             let c = choose_on(os, &[main, fallbacks[0], fallbacks[1]], None).unwrap();
             // never in the eager list: it would take part in the cell width
             assert_eq!(c.regular, vec![in_dir(main)]);
-            assert_eq!(c.lazy_for(false), Some(in_dir(fallbacks[0])), "{os:?}");
-            assert_eq!(c.lazy_for(true), None, "{os:?}");
+            assert_eq!(c.lazy, Some(in_dir(fallbacks[0])), "{os:?} {main}");
             // the second choice when the first is not installed
             let c = choose_on(os, &[main, fallbacks[1]], None).unwrap();
-            assert_eq!(c.lazy_for(false), Some(in_dir(fallbacks[1])), "{os:?}");
+            assert_eq!(c.lazy, Some(in_dir(fallbacks[1])), "{os:?} {main}");
             let c = choose_on(os, &[main], None).unwrap();
-            assert_eq!(c.lazy_for(false), None);
+            assert_eq!(c.lazy, None);
         }
     }
 
     #[test]
-    fn windows_names_malgun_whatever_the_main_font_has() {
-        let c = choose(
-            &["L/Fonts/D2Coding.ttf", "C:/Windows/Fonts/malgun.ttf"],
-            None,
-        )
-        .unwrap();
-        for has in [true, false] {
-            assert_eq!(c.lazy_for(has), Some(p("C:/Windows/Fonts/malgun.ttf")));
+    fn only_the_users_file_is_marked_as_theirs() {
+        for os in [Os::Windows, Os::Mac, Os::Linux] {
+            let c = choose_on(os, &["a/D2Coding.ttf"], Some("z/My.ttf")).unwrap();
+            assert!(c.users, "{os:?}");
+            let c = choose_on(os, &["a/D2Coding.ttf"], None).unwrap();
+            assert!(!c.users, "{os:?}");
         }
-        assert_eq!(c.hangul, None);
     }
 
     /// Windows: the whole order, pinned.
@@ -795,9 +783,9 @@ mod tests {
             let c = choose_on(os, &[installed], Some("z/My.ttf")).unwrap();
             assert_eq!(c.regular, vec![p("z/My.ttf")], "{os:?}");
         }
-        // it gets the Hangul fallback when it needs one
+        // it gets the Hangul fallback too
         let c = choose_on(Os::Mac, &["a/AppleSDGothicNeo.ttc"], Some("z/My.ttf")).unwrap();
-        assert_eq!(c.lazy_for(false), Some(in_dir("a/AppleSDGothicNeo.ttc")));
+        assert_eq!(c.lazy, Some(in_dir("a/AppleSDGothicNeo.ttc")));
     }
 
     fn face(family: &str, weight: u16, italic: bool) -> Face {
@@ -907,7 +895,7 @@ mod tests {
             have.push("a/DejaVuSansMono.ttf".to_string());
             let have: Vec<&str> = have.iter().map(String::as_str).collect();
             let c = choose_on(Os::Linux, &have, None).unwrap();
-            assert_eq!(c.lazy_for(false), Some(in_dir(have[0])), "{}", names[i]);
+            assert_eq!(c.lazy, Some(in_dir(have[0])), "{}", names[i]);
         }
     }
 }
