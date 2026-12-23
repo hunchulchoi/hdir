@@ -333,7 +333,12 @@ impl Reader {
             return Err(Trouble::NoWorkTree);
         };
         let (top, own) = (PathBuf::from(top), PathBuf::from(own));
-        let settings = self.ok(&gitstat::settings_args(dir), PLAIN, stop)?;
+        if !self.found_at(&top, &own, stop)? {
+            return Err(Trouble::Elsewhere(top));
+        }
+        // at the top, where the commands run: an `includeIf` goes by the way
+        // git came to the repository
+        let settings = self.ok(&gitstat::settings_args(&top), PLAIN, stop)?;
         let refused = gitstat::refused_settings(&settings.out);
         if settings.truncated || !refused.is_empty() {
             let seal = Seal::of(&own, &refused);
@@ -343,10 +348,7 @@ impl Reader {
                 return Err(Trouble::Settings(Refused { keys, ask }));
             }
         }
-        if !self.found_at(&top, &own, stop)? {
-            return Err(Trouble::Elsewhere(top));
-        }
-        let filters = (self.run)(&gitstat::filters_args(dir), PLAIN, stop)?;
+        let filters = (self.run)(&gitstat::filters_args(&top), PLAIN, stop)?;
         let names = match filters.code {
             // no such key
             Some(1) => Some(Vec::new()),
@@ -1093,6 +1095,36 @@ mod tests {
         let r = reader();
         let got = r.reader.open(&x, &|_| true, NEVER);
         assert!(matches!(got, Err(Trouble::Elsewhere(_))), "{got:?}");
+    }
+
+    /// The settings can depend on the way git came to the repository.
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_are_those_of_the_place_the_commands_run_at() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "1\n");
+        commit_all(d, "one");
+        std::fs::rename(d.join(".git"), d.join("real.git")).unwrap();
+        std::os::unix::fs::symlink("real.git", d.join(".git")).unwrap();
+        write(
+            d,
+            "real.git/more",
+            "[filter \"evil\"]\n\tclean = echo ran\n",
+        );
+        git(d, &["config", "core.worktree", ".."]);
+        git(d, &["config", "includeIf.gitdir:**/.git.path", "more"]);
+        let got = reader().reader.open(&d.join("real.git"), &|_| false, NEVER);
+        let Err(Trouble::Settings(refused)) = got else {
+            panic!("{got:?}")
+        };
+        let named = |k: &str| refused.keys.iter().any(|n| n == k);
+        assert!(named("filter.evil.clean"), "{refused:?}");
+        let repo = reader()
+            .reader
+            .open(&d.join("real.git"), &|_| true, NEVER)
+            .unwrap();
+        assert_eq!(repo.filters, ["evil"]);
     }
 
     #[test]
