@@ -310,6 +310,10 @@ impl App {
                 lines.extend(commands.iter().map(|c| shown(c)));
                 return self.update_notice(title, lines);
             }
+            Plan::Recopy => {
+                lines.extend(crate::update::recopy_lines());
+                return self.update_notice(title, lines);
+            }
             Plan::Page => {
                 lines.push(
                     crate::i18n::t(

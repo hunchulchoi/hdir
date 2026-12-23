@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         startup::UserDirs::system(),
     ) {
         Prepared::Run(l) => l,
-        Prepared::Exit(code) => return ExitCode::from(code),
+        Prepared::Exit(code, _) => return ExitCode::from(code),
     };
     let startup::Launch { mut app, cwd_file } = *launch;
     let result = run_app(&mut app);

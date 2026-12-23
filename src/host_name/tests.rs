@@ -145,17 +145,17 @@ fn the_os_goes_first_and_then_the_cell_when_room_is_short() {
 
 #[test]
 fn an_owner_is_cleaned_and_cut_to_twelve_columns() {
-    assert_eq!(owner_label("choi").as_deref(), Some("choi"));
+    assert_eq!(owner_label("choi".into()).as_deref(), Some("choi"));
     assert_eq!(
-        owner_label("abcdefghijklmnop").as_deref(),
+        owner_label("abcdefghijklmnop".into()).as_deref(),
         Some("abcdefghijk…")
     );
     assert_eq!(
-        owner_label("가나다라마바사").as_deref(),
+        owner_label("가나다라마바사".into()).as_deref(),
         Some("가나다라마…")
     );
-    assert_eq!(owner_label("a\nb").as_deref(), Some("a?b"));
-    assert_eq!(owner_label(""), None);
+    assert_eq!(owner_label("a\nb".into()).as_deref(), Some("a?b"));
+    assert_eq!(owner_label("".into()), None);
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn the_app_shows_host_and_owner_and_the_setting_hides_the_host() {
     #[cfg(unix)]
     {
         let me = crate::panel::owner_for(unsafe { libc::getuid() });
-        let me = format!("│ {} │", owner_label(&me).unwrap());
+        let me = format!("│ {} │", owner_label((&*me).into()).unwrap());
         assert!(!info.contains(&me), "nobody was asked yet: {info}");
         let start = std::time::Instant::now();
         while !bars(&mut app).1.contains(&me) {
@@ -334,16 +334,21 @@ fn today_makes_way_for_the_owner_and_the_entry_never_does() {
 #[cfg(unix)]
 #[test]
 fn a_lookup_that_hangs_holds_up_neither_the_listing_nor_the_screen() {
+    use std::sync::{Arc, mpsc::channel};
     let (_d, _c, mut app) = app_screen("");
     let (release, hold) = channel::<()>();
     let hold = std::sync::Mutex::new(hold);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::clone(&calls);
-    app.owners = Owners::start(Arc::new(move |_| {
+    let lookup = Arc::new(move |_| {
         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = hold.lock().unwrap().recv();
-        "late".into()
-    }));
+        crate::owner::Found {
+            name: "late".into(),
+            sure: true,
+        }
+    });
+    app.loader = crate::loader::Loader::default().with_owner_lookup(lookup);
     let start = std::time::Instant::now();
     let (_, info) = top_and_info(&mut app);
     for _ in 0..50 {

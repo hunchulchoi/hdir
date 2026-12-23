@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use crate::owner::{OwnerName, OwnerNames};
 use crate::panel::Entry;
 use crate::vfs::{LocalVfs, Vfs};
 
@@ -17,9 +18,6 @@ pub type Listing = Result<(Vec<Entry>, usize), String>;
 
 /// Reads one directory; replaceable so tests can slow it down deterministically.
 pub type Reader = Arc<dyn Fn(&Path, bool) -> Listing + Send + Sync>;
-
-/// User name of a uid; replaceable so tests can count lookups.
-pub type OwnerFn = Arc<dyn Fn(u32) -> Arc<str> + Send + Sync>;
 
 /// `(available, total)` bytes of the filesystem holding a folder;
 /// replaceable so tests can make it hang.
@@ -81,9 +79,9 @@ struct State {
 
 struct Inner {
     reader: Reader,
-    /// Resolve owner names in local listings (some column set shows them).
+    /// Ask for owner names in local listings (some column set shows them).
     want_owner: AtomicBool,
-    owner_of: OwnerFn,
+    owners: OwnerNames,
     tx: Sender<LoadResult>,
     state: Mutex<State>,
     /// Space queries for the one space worker.
@@ -144,7 +142,7 @@ impl Loader {
             inner: Arc::new(Inner {
                 reader,
                 want_owner: AtomicBool::new(false),
-                owner_of: Arc::new(crate::panel::owner_for),
+                owners: OwnerNames::default(),
                 tx,
                 state: Mutex::new(State::default()),
                 space_tx,
@@ -155,17 +153,23 @@ impl Loader {
     }
 
     /// Replace the uid-to-name lookup (before any request).
-    pub fn with_owner_resolver(mut self, f: OwnerFn) -> Self {
+    pub fn with_owner_lookup(mut self, f: crate::owner::Lookup) -> Self {
         let inner = Arc::get_mut(&mut self.inner);
-        debug_assert!(inner.is_some(), "set the resolver before any request");
+        debug_assert!(inner.is_some(), "set the lookup before any request");
         if let Some(inner) = inner {
-            inner.owner_of = f;
+            inner.owners = OwnerNames::new(f);
         }
         self
     }
 
-    /// Resolve owner names in later local listings (off by default: the
-    /// lookup can be slow with a directory service).
+    /// The owner names that listings share.
+    pub fn owners(&self) -> &OwnerNames {
+        &self.inner.owners
+    }
+
+    /// Ask for owner names in later local listings (off by default: a
+    /// directory service may have much to do for them). A listing does not
+    /// wait for them.
     pub fn set_want_owner(&self, on: bool) {
         self.inner.want_owner.store(on, Ordering::Relaxed);
     }
@@ -272,12 +276,11 @@ fn pump(inner: &Arc<Inner>) {
                     && inner.want_owner.load(Ordering::Relaxed)
                     && let Ok((entries, _)) = listing.as_mut()
                 {
-                    let mut seen: HashMap<u32, Arc<str>> = HashMap::new();
+                    let mut seen: HashMap<u32, OwnerName> = HashMap::new();
                     for e in entries.iter_mut() {
                         if let Some(uid) = e.extra.uid {
-                            e.extra.owner = Some(Arc::clone(
-                                seen.entry(uid).or_insert_with(|| (inner.owner_of)(uid)),
-                            ));
+                            let name = seen.entry(uid).or_insert_with(|| inner.owners.of(uid));
+                            e.extra.owner = Some(name.clone());
                         }
                     }
                 }
@@ -338,6 +341,27 @@ mod tests {
         out
     }
 
+    /// The owner of `e`, once it comes.
+    #[cfg(unix)]
+    fn named(e: &crate::panel::Entry) -> Arc<str> {
+        let start = Instant::now();
+        loop {
+            if let Some(name) = e.extra.owner_name() {
+                return name;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{:?}", e.extra);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(unix)]
+    fn sure(name: &str) -> crate::owner::Found {
+        crate::owner::Found {
+            name: name.into(),
+            sure: true,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_worker_collects_perm_link_and_owner_for_the_columns() {
@@ -356,11 +380,10 @@ mod tests {
         let file = by("한글 \"q\" 'a'.sh");
         assert_eq!(crate::classic::perm_text(file), "rwxr-x---");
         assert_eq!(file.extra.link, None);
-        let owner = file.extra.owner.as_deref().expect("owner of a local file");
-        assert!(!owner.is_empty());
+        assert!(!named(file).is_empty());
         let l = by("link");
         assert_eq!(l.extra.link.as_deref(), Some("대상 파일/x y"));
-        assert!(l.extra.owner.is_some());
+        assert!(!named(l).is_empty());
         assert_eq!(by("..").extra, crate::panel::Extra::default());
     }
 
@@ -374,9 +397,9 @@ mod tests {
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&calls);
-        let loader = Loader::default().with_owner_resolver(Arc::new(move |_| {
+        let loader = Loader::default().with_owner_lookup(Arc::new(move |_| {
             c.fetch_add(1, Ordering::SeqCst);
-            "bob".into()
+            sure("bob")
         }));
         loader.request(0, 1, t.path().to_path_buf(), false);
         let got = wait_for(&loader, 1);
@@ -389,11 +412,35 @@ mod tests {
         let got = wait_for(&loader, 1);
         let (entries, _) = got[0].result.as_ref().unwrap();
         // one id owns every file: one lookup
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let a = entries.iter().find(|e| e.name == "a").unwrap();
-        assert_eq!(a.extra.owner.as_deref(), Some("bob"));
+        assert_eq!(&*named(a), "bob");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let up = entries.iter().find(|e| e.name == "..");
         assert!(up.is_none_or(|e| e.extra.uid.is_none() || e.extra.owner.is_some()));
+    }
+
+    /// A directory service that does not answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_does_not_wait_for_the_names_of_its_owners() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a"), "x").unwrap();
+        let (release, hold) = channel::<()>();
+        let hold = Mutex::new(hold);
+        let loader = Loader::default().with_owner_lookup(Arc::new(move |_| {
+            let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            sure("late")
+        }));
+        loader.set_want_owner(true);
+        loader.request(0, 1, t.path().to_path_buf(), false);
+        let start = Instant::now();
+        let got = wait_for(&loader, 1);
+        assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+        let (entries, _) = got[0].result.as_ref().unwrap();
+        let a = entries.iter().find(|e| e.name == "a").unwrap();
+        assert_eq!(a.extra.owner_name(), None);
+        release.send(()).unwrap();
+        assert_eq!(&*named(a), "late");
     }
 
     #[test]

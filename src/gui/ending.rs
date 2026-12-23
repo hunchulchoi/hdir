@@ -15,6 +15,7 @@ pub struct Session {
     app: Option<App>,
     cwd_file: Option<PathBuf>,
     code: u8,
+    error: Option<String>,
     stopped: fn() -> bool,
 }
 
@@ -24,6 +25,7 @@ impl Session {
             app: Some(app),
             cwd_file,
             code: 0,
+            error: None,
             stopped: || false,
         }
     }
@@ -38,6 +40,11 @@ impl Session {
     /// `None` once it has ended.
     pub fn app(&mut self) -> Option<&mut App> {
         self.app.as_mut()
+    }
+
+    /// The first error the run ended with.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// The window was closed and there is no picture to ask on.
@@ -60,6 +67,9 @@ impl Session {
         result: anyhow::Result<()>,
         kill_hooks: impl FnOnce(),
     ) -> u8 {
+        if let Err(e) = &result {
+            self.error.get_or_insert_with(|| format!("{e:#}"));
+        }
         if self.app.is_none() {
             // an error that came after the steps still fails the run
             if let Err(e) = result {
@@ -269,6 +279,23 @@ mod tests {
         let (_e, mut s) = env();
         s.exiting(Ok(()), true, false, false, || {});
         assert_eq!(s.end(Err(anyhow::anyhow!("late")), || {}), 1);
+    }
+
+    #[test]
+    fn the_first_error_is_kept_for_an_alert() {
+        for in_loop in [true, false] {
+            let (_e, mut s) = env();
+            assert_eq!(s.error(), None);
+            let first = anyhow::anyhow!("no picture").context("window");
+            if in_loop {
+                // macOS: the error never comes back to `main`
+                s.exiting(Err(first), true, false, false, || {});
+            } else {
+                s.end(Err(first), || {});
+            }
+            s.end(Err(anyhow::anyhow!("late")), || {});
+            assert_eq!(s.error(), Some("window: no picture"), "{in_loop}");
+        }
     }
 
     #[test]
