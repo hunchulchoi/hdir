@@ -68,7 +68,7 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 - **기본 게이트: GitHub Actions** (`.github/workflows/windows.yml`). PR·main push마다 `windows-latest`에서 fmt·clippy(stable)·`test --features gui`가 자동으로 돈다(약 5~6분). PR의 `windows` 체크가 초록이어야 merge.
   - 결과 확인: `gh pr checks <N>`, 실패 로그 `gh run view <run-id> --log-failed`.
   - 러너는 Windows Server·관리자·`%TEMP%`가 8.3 짧은 경로(`RUNNER~1`)다. 경로 비교는 `==` 대신 `platform::same_dir`.
-  - 러너에서만 다르게 도는 테스트는 `HDIR_HOSTED_WINDOWS_RUNNER`로 건너뛰고 이슈를 남긴다(예: HDIR-237).
+  - 러너에서만 다르게 도는 테스트는 `HDIR_HOSTED_WINDOWS_RUNNER`로 건너뛰고 이슈를 남긴다.
 - **실기기 확인: Windows PC** (ssh). `cfg(windows)`·`cfg(unix)` 분기, 휴지통, symlink 권한, PowerShell 셸 통합, Windows Terminal 키 입력, 설치 스크립트처럼 실제 환경이 필요한 변경은 PR 전에 실기기에서도 돌린다.
   - 현재: `ssh choi@amd5500u-book` (Tailscale, 기본 셸 Windows PowerShell 5.1, 6코어), 경로 `C:\Users\choi\workspace\project\hdir`. 전체 테스트 약 5분.
   - PowerShell 7은 MSI판이 있어야 한다. 스토어판은 ssh 세션에서 "액세스가 거부되었습니다"로 실행되지 않아 테스트 42개가 실패한다.
