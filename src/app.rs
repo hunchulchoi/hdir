@@ -11106,7 +11106,7 @@ impl App {
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
             Some(session) => DuPane::open_remote(session, cwd),
-            None => DuPane::open(cwd),
+            None => DuPane::open(cwd, self.props.count_threads.clone()),
         };
         pane.focused = true;
         self.du = Some(pane);
@@ -49986,6 +49986,23 @@ mod tests {
             for size in ["0B", " 0 ", "bytes", "바이트"] {
                 assert!(!text.contains(size), "{text}");
             }
+        }
+
+        #[test]
+        fn the_pane_waits_while_the_count_threads_are_all_taken() {
+            let (_t, mut app, _f) = env();
+            let held: Vec<_> = (0..crate::du_view::MAX_LIVE)
+                .map(|_| Arc::new(()))
+                .collect();
+            for token in &held {
+                app.props.count_threads.add(Arc::downgrade(token));
+            }
+            open(&mut app);
+            assert!(!app.du.as_ref().expect("opened").running());
+            drop(held);
+            app.tick();
+            assert!(app.du.as_ref().unwrap().running());
+            settle_du(&mut app);
         }
 
         #[test]

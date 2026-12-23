@@ -6,6 +6,7 @@
 //! The decision ([`is_cloud_folder`]) is pure; the marks it reads from the
 //! file system are read apart from it ([`read_marks`]).
 
+use std::borrow::Cow;
 use std::fs::Metadata;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,6 +42,9 @@ pub struct Marks {
 
 /// Is `path` a cloud folder by its place or its marks?
 pub fn is_cloud_folder(os: Os, path: &Path, home: Option<&Path>, marks: &Marks) -> bool {
+    let path = &*compared(os, path);
+    let home = home.map(|h| compared(os, h));
+    let home = home.as_deref();
     let parent = path.parent();
     match os {
         Os::Mac => {
@@ -52,6 +56,23 @@ pub fn is_cloud_folder(os: Os, path: &Path, home: Option<&Path>, marks: &Marks) 
         Os::Linux => home.is_some() && parent == home && path.file_name().is_some_and(usual_name),
         // only the root of a synced tree: below it every folder is tagged
         Os::Windows => (marks.cloud_tag && !marks.parent_cloud_tag) || marks.onedrive_env,
+    }
+}
+
+/// macOS shows the writable volume a second time under `/System/Volumes/Data`:
+/// `path` as it is spelled without that.
+fn firmlinked(path: &Path) -> Cow<'_, Path> {
+    match path.strip_prefix("/System/Volumes/Data") {
+        Ok(rest) => Path::new("/").join(rest).into(),
+        Err(_) => path.into(),
+    }
+}
+
+/// `path` as the cloud rules of `os` compare it.
+fn compared(os: Os, path: &Path) -> Cow<'_, Path> {
+    match os {
+        Os::Mac => firmlinked(path),
+        _ => path.into(),
     }
 }
 
@@ -260,8 +281,10 @@ impl Rules {
         // Reading the attribute of every folder made a count of 20,000
         // folders a third to a half slower, so on a Mac it is asked only
         // where a provider's folder can be expected
-        let parent = path.parent();
-        if self.os == Os::Mac && parent != Some(root) && parent != self.home.as_deref() {
+        let same = |p: &Path| compared(self.os, p).into_owned();
+        let parent = path.parent().map(same);
+        let near = [Some(root), self.home.as_deref()].map(|p| p.map(same));
+        if self.os == Os::Mac && !near.contains(&parent) {
             return is_cloud_folder(self.os, path, self.home.as_deref(), &Marks::default());
         }
         self.is_cloud(path)
@@ -354,6 +377,66 @@ mod tests {
         parent_cloud_tag: false,
         onedrive_env: false,
     };
+
+    #[test]
+    fn the_data_volume_spelling_is_the_same_place() {
+        for (given, want) in [
+            (
+                "/System/Volumes/Data/Users/u/한 글 it's",
+                "/Users/u/한 글 it's",
+            ),
+            ("/System/Volumes/Data", "/"),
+            ("/System/Volumes/Database/x", "/System/Volumes/Database/x"),
+            ("/System/Volumes", "/System/Volumes"),
+            ("/Users/u", "/Users/u"),
+            ("x/System/Volumes/Data/y", "x/System/Volumes/Data/y"),
+        ] {
+            assert_eq!(firmlinked(Path::new(given)), Path::new(want), "{given}");
+        }
+    }
+
+    #[test]
+    fn mac_cloud_places_are_known_by_either_spelling() {
+        const DATA: &str = "/System/Volumes/Data";
+        let data = |p: &str| PathBuf::from(format!("{DATA}{p}"));
+        let cloud = "/home/u/Library/CloudStorage/OneDrive";
+        for home in [home(), data("/home/u")] {
+            let r = Rules::new(
+                Os::Mac,
+                Some(home.clone()),
+                Arc::new(|_| PLAIN),
+                Arc::new(|_, _| false),
+            );
+            for path in [PathBuf::from(cloud), data(cloud)] {
+                assert!(r.is_cloud(&path), "{home:?} {path:?}");
+                assert!(r.inside_cloud(&path.join("a")), "{home:?} {path:?}");
+                assert!(r.is_cloud_below(&path, &data("/home/u")), "{path:?}");
+            }
+        }
+        // only a Mac has that volume
+        assert!(!is_cloud_folder(
+            Os::Linux,
+            &data("/home/u/Dropbox"),
+            Some(&home()),
+            &PLAIN
+        ));
+    }
+
+    #[test]
+    fn a_child_of_the_folder_counted_is_asked_by_either_spelling() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let r = rules(move |p| {
+            log.lock().unwrap().push(p.to_path_buf());
+            PLAIN
+        });
+        let child = Path::new("/System/Volumes/Data/data/work/child");
+        r.is_cloud_below(child, Path::new("/data/work"));
+        let of_home = Path::new("/System/Volumes/Data/home/u/OneDrive");
+        r.is_cloud_below(of_home, Path::new("/elsewhere"));
+        // the marks are read where the walk is
+        assert_eq!(*asked.lock().unwrap(), [child, of_home]);
+    }
 
     fn provider(local: bool) -> Marks {
         Marks {

@@ -3,8 +3,8 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -27,6 +27,33 @@ use crate::ui::{fit_width, human_size, tail_width};
 /// So many scans (dropped, or about to be) may still be stuck in a folder
 /// that does not answer: no new one starts while that many are.
 pub(crate) const MAX_STUCK: usize = 2;
+
+/// Count threads alive at once, however new: a box or a pane closed and
+/// opened again leaves its thread behind before that counts as stuck.
+pub(crate) const MAX_LIVE: usize = MAX_STUCK + 2;
+
+/// The local count threads alive, of the properties box and of every disk
+/// usage pane given the same handle.
+#[derive(Debug, Clone, Default)]
+pub struct CountThreads(Arc<Mutex<Vec<Weak<()>>>>);
+
+impl CountThreads {
+    /// Remember a thread, alive as long as `live` is.
+    pub(crate) fn add(&self, live: Weak<()>) {
+        self.list().push(live);
+    }
+
+    /// Is there no room for another one?
+    pub(crate) fn full(&self) -> bool {
+        self.list().len() >= MAX_LIVE
+    }
+
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Weak<()>>> {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|live| live.strong_count() > 0);
+        list
+    }
+}
 
 /// A cancelled scan may run this long before it counts as stuck.
 pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(2);
@@ -103,6 +130,12 @@ pub struct DuPane {
     lingering: Vec<(std::sync::Weak<()>, Instant)>,
     /// A new scan was refused: an earlier one is stuck.
     stuck: bool,
+    /// Count threads alive, shared with whoever else counts.
+    threads: CountThreads,
+    /// A new scan was refused: as many as may run are running.
+    capped: bool,
+    /// A count refused for that: run it once there is room.
+    again: bool,
     /// Added to the clock (tests).
     #[cfg(test)]
     skew: Duration,
@@ -117,9 +150,28 @@ pub struct DuPane {
 
 impl DuPane {
     /// Count the children of `root` on a new worker thread.
-    pub fn open(root: PathBuf) -> Self {
-        let scan = Scan::spawn(root.clone());
-        Self::with_scan(root, scan)
+    pub fn open(root: PathBuf, threads: CountThreads) -> Self {
+        Self::open_with(root, threads, Scan::spawn)
+    }
+
+    /// [`DuPane::open`], with what starts the count (tests give their own).
+    fn open_with(
+        root: PathBuf,
+        threads: CountThreads,
+        start: impl FnOnce(PathBuf) -> Scan,
+    ) -> Self {
+        if threads.full() {
+            let mut pane = Self::with_scan(root, Scan::detached(mpsc::channel().1));
+            pane.threads = threads;
+            (pane.scan, pane.running) = (None, false);
+            (pane.capped, pane.again) = (true, true);
+            return pane;
+        }
+        let scan = start(root.clone());
+        threads.add(scan.live());
+        let mut pane = Self::with_scan(root, scan);
+        pane.threads = threads;
+        pane
     }
 
     /// Count the children of `root` on the server of `session`.
@@ -165,6 +217,9 @@ impl DuPane {
             rescroll: None,
             lingering: Vec::new(),
             stuck: false,
+            threads: CountThreads::default(),
+            capped: false,
+            again: false,
             #[cfg(test)]
             skew: Duration::ZERO,
             #[cfg(test)]
@@ -183,11 +238,18 @@ impl DuPane {
 
     /// Take what the worker has sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.capped && !self.threads.full() {
+            self.capped = false;
+            if std::mem::take(&mut self.again) {
+                self.refresh();
+            }
+            changed = true;
+        }
         let Some(scan) = self.scan.take() else {
-            return false;
+            return changed;
         };
         let start = Instant::now();
-        let mut changed = false;
         let mut sort_now = false;
         loop {
             match scan.rx.try_recv() {
@@ -368,6 +430,8 @@ impl DuPane {
         }
         let scan = self.scan_of(root.clone());
         self.replace_scan(scan);
+        // whatever was waiting was of the folder before
+        self.again = false;
         self.before = None;
         self.rescroll = None;
         self.root = root;
@@ -401,12 +465,14 @@ impl DuPane {
     /// the title says it until a scan starts).
     fn may_start(&mut self) -> bool {
         self.stuck = self.stuck_scans() >= MAX_STUCK;
-        !self.stuck
+        self.capped = !self.stuck && self.threads.full();
+        !(self.stuck || self.capped)
     }
 
     /// `new` is the pane's scan; the old one is cancelled, and remembered
     /// while its thread runs.
     fn replace_scan(&mut self, new: Scan) {
+        self.threads.add(new.live());
         if let Some(old) = self.scan.replace(new)
             && old.thread_runs()
         {
@@ -442,8 +508,10 @@ impl DuPane {
     /// [`Self::settle_cursor`].
     pub fn refresh(&mut self) {
         if !self.may_start() {
+            self.again |= self.capped;
             return;
         }
+        self.again = false;
         self.keep = self.selected().map(|r| r.name.clone());
         self.before = (!self.order.is_empty()).then(|| Before {
             names: self
@@ -617,6 +685,14 @@ fn left_out_text(rows: &[Row]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// The words when as many counts as may run are running.
+pub(crate) fn full_text() -> String {
+    crate::tr!(
+        "끝나지 않은 계산이 너무 많음",
+        "too many counts are still running"
+    )
+}
+
 /// The title's words when new counts are refused.
 pub(crate) fn stuck_text() -> String {
     t(
@@ -634,6 +710,8 @@ fn title_text(p: &DuPane, width: usize) -> String {
     };
     let progress = if p.stuck {
         stuck_text()
+    } else if p.capped {
+        full_text()
     } else if p.running {
         let dirs = p
             .rows
@@ -755,7 +833,6 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
     use std::fs;
-    use std::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
 
     fn km() -> Keymap {
@@ -1231,7 +1308,7 @@ mod tests {
     #[test]
     fn enter_on_a_folder_counts_it_and_backspace_returns_but_not_above_the_start() {
         let (_t, r) = tree();
-        let mut p = DuPane::open(r.clone());
+        let mut p = DuPane::open(r.clone(), CountThreads::default());
         settle(&mut p);
         assert_eq!(names(&p)[0], "big", "the biggest first");
         // the cursor stays on the name it had when the rows came, which
@@ -1266,7 +1343,7 @@ mod tests {
     #[test]
     fn enter_on_a_file_and_the_jump_keys_ask_the_app_to_go_there() {
         let (_t, r) = tree();
-        let mut p = DuPane::open(r.clone());
+        let mut p = DuPane::open(r.clone(), CountThreads::default());
         settle(&mut p);
         press(&mut p, KeyCode::Home);
         while p.selected().unwrap().name != "it's a file.txt" {
@@ -1595,39 +1672,102 @@ mod tests {
         (held, starts)
     }
 
+    /// Panes over a folder that does not answer, sharing `threads`.
+    fn dead_pane(threads: &CountThreads, held: &Held) -> DuPane {
+        DuPane::open_with("/dead".into(), threads.clone(), |_| {
+            let token = Arc::new(());
+            let (_tx, rx) = mpsc::channel();
+            let scan = Scan::detached(rx).held_by(&token);
+            held.borrow_mut().push(token);
+            scan
+        })
+    }
+
+    #[test]
+    fn closing_and_opening_again_starts_no_more_threads_than_the_cap() {
+        for (lang, want) in [
+            (Lang::Ko, "끝나지 않은 계산이 너무 많음"),
+            (Lang::En, "too many counts are still running"),
+        ] {
+            with_lang(lang, || {
+                let threads = CountThreads::default();
+                let held = Held::default();
+                for _ in 0..10 {
+                    drop(dead_pane(&threads, &held));
+                }
+                assert_eq!(held.borrow().len(), MAX_LIVE);
+                let mut p = dead_pane(&threads, &held);
+                assert_eq!(held.borrow().len(), MAX_LIVE);
+                assert!(!p.running());
+                let title = title_text(&p, 120);
+                assert!(title.contains(want), "{title}");
+                // one of them ends: the waiting pane counts
+                let (more, starts) = hanging(&mut p);
+                p.tick();
+                assert_eq!(starts.get(), 0, "still full");
+                held.borrow_mut().remove(0);
+                assert!(p.tick());
+                assert_eq!(starts.get(), 1);
+                assert!(!title_text(&p, 120).contains(want));
+                p.tick();
+                assert_eq!(starts.get(), 1, "once");
+                drop(more);
+            });
+        }
+    }
+
+    #[test]
+    fn a_refresh_refused_at_the_cap_runs_once_a_thread_ends() {
+        let (mut p, tx, _runs) = refreshable("/x");
+        tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
+        p.tick();
+        let (held, starts) = hanging(&mut p);
+        for _ in 0..MAX_LIVE + 3 {
+            p.refresh();
+        }
+        assert_eq!(starts.get(), MAX_LIVE);
+        assert!(!p.stuck, "none is old enough for that");
+        held.borrow_mut().remove(0);
+        p.tick();
+        assert_eq!(starts.get(), MAX_LIVE + 1);
+        assert!(!title_text(&p, 120).contains(&full_text()));
+    }
+
     #[test]
     fn quick_refreshes_are_not_refused_while_cancelled_scans_wind_down() {
         let (mut p, tx, _runs) = refreshable("/x");
         tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
         p.tick();
         let (_held, starts) = hanging(&mut p);
-        for _ in 0..6 {
+        // as many as may run: more would meet the cap, not this rule
+        for _ in 0..MAX_LIVE {
             p.refresh();
         }
-        assert_eq!(starts.get(), 6, "none was cancelled for long");
+        assert_eq!(starts.get(), MAX_LIVE, "none was cancelled for long");
         assert!(!p.stuck);
     }
 
     #[test]
-    fn no_third_scan_starts_while_two_stuck_ones_still_run_past_the_grace_period() {
+    fn no_scan_starts_while_max_stuck_ones_still_run_past_the_grace_period() {
         let (mut p, tx, _runs) = refreshable("/x");
         tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
         p.tick();
         let (held, starts) = hanging(&mut p);
-        p.refresh();
-        p.refresh();
-        p.refresh();
-        assert_eq!(starts.get(), 3);
-        // the first two were cancelled long ago and still run
+        // the last one is the pane's own, the others are cancelled
+        for _ in 0..=MAX_STUCK {
+            p.refresh();
+        }
+        assert_eq!(starts.get(), MAX_STUCK + 1);
+        // those were cancelled long ago and still run
         p.skew = STUCK_AFTER + Duration::from_secs(1);
         p.refresh();
-        assert_eq!(starts.get(), 3, "refused");
+        assert_eq!(starts.get(), MAX_STUCK + 1, "refused");
         assert!(p.stuck, "and it says so");
         // an end of the current scan does not wipe the message
         // one of the stuck ones ends: a new scan may start, the message goes
         held.borrow_mut().remove(0);
         p.refresh();
-        assert_eq!(starts.get(), 4);
+        assert_eq!(starts.get(), MAX_STUCK + 2);
         assert!(!p.stuck);
     }
 
@@ -1638,9 +1778,9 @@ mod tests {
             .unwrap();
         p.tick();
         let (_held, starts) = hanging(&mut p);
-        p.refresh();
-        p.refresh();
-        p.refresh();
+        for _ in 0..=MAX_STUCK {
+            p.refresh();
+        }
         p.skew = STUCK_AFTER + Duration::from_secs(1);
         let before = starts.get();
         press(&mut p, KeyCode::Enter);
