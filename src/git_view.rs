@@ -56,8 +56,9 @@ struct Opener {
     reader: Arc<Reader>,
     /// The folder the pane was opened on, then the top of its repository.
     dir: PathBuf,
-    /// `dir` is the top of the repository the pane is about.
-    known: bool,
+    /// git's folder of the repository the pane is about, once it was read;
+    /// `dir` is its top from then on.
+    known: Option<PathBuf>,
     /// The folder of `git-trust.toml`; `None`: a yes is for this pane only.
     trust: Option<PathBuf>,
     /// What the user said yes to in this pane.
@@ -74,16 +75,21 @@ impl Opener {
                     .as_deref()
                     .is_some_and(|folder| git_trust::load(folder).contains(seal))
         };
-        let repo = self.reader.open(&self.dir, &trusted, stop)?;
-        // another one around it, when its own `.git` is gone
-        if self.known && repo.top != self.dir {
-            return Err(Trouble::Failed(crate::tr!(
-                "저장소가 없어졌습니다. 그 자리는 이제 다른 저장소의 안입니다: {}",
-                "The repository is gone, and its folder is inside another one now: {}",
-                repo.top.display()
-            )));
+        let got = self.reader.open(&self.dir, &trusted, stop);
+        // another one around it is not shown, nor asked about, when the
+        // pane's own is gone
+        let found = match &got {
+            Ok(repo) => Some(&repo.own),
+            Err(Trouble::Settings(Refused { ask, .. })) => ask.as_ref().map(|(own, _)| own),
+            Err(_) => None,
+        };
+        match (&self.known, found) {
+            (Some(known), Some(found)) if known != found => Err(Trouble::Gone(match got {
+                Ok(repo) => repo.top,
+                Err(_) => found.parent().unwrap_or(found).to_path_buf(),
+            })),
+            _ => got,
         }
-        Ok(repo)
     }
 
     fn look(&self, stop: &AtomicBool) -> Result<Shown, Trouble> {
@@ -153,7 +159,7 @@ impl GitPane {
             opener: Opener {
                 reader,
                 dir,
-                known: false,
+                known: None,
                 trust,
                 yes: None,
             },
@@ -245,7 +251,7 @@ impl GitPane {
                 let here = self.selected().map(place);
                 self.trouble = None;
                 self.opener.dir.clone_from(&shown.repo.top);
-                self.opener.known = true;
+                self.opener.known = Some(shown.repo.own.clone());
                 self.shown = Some(shown);
                 self.build(here);
             }
@@ -773,10 +779,12 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
     let w = usize::from(inner.width);
     // under the list: a line, the file, the keys
     let room = usize::from(inner.height).saturating_sub(3);
+    // (a line of the list is left on a low screen: the keys are about it)
+    let above = room.saturating_sub(usize::from(!pane.rows.is_empty()));
     let mut lines: Vec<Line> = pane
         .told(w)
         .iter()
-        .take(room)
+        .take(above)
         .map(|(bad, l)| {
             let colour = if *bad { theme.error } else { theme.symlink };
             Line::styled(fit_width(&format!(" {l}"), w), base.fg(colour))

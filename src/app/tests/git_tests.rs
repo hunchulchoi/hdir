@@ -447,32 +447,48 @@ fn inside(shown: &str, title: &str) -> String {
     panic!("the box has no end\n{shown}");
 }
 
+/// Whoever made the repository chose the names: long ones do not push the
+/// warning out of the box.
 #[test]
-fn the_question_is_read_whole_at_every_width() {
+fn the_question_is_read_whole_at_every_size() {
     let Some(tmp) = odd() else { return };
-    let long = format!("strange.{}.end", "long-name-".repeat(10));
-    git(tmp.path(), &["config", &long, "1"]);
-    for width in [40, 60, 80, 120] {
+    let warning = [
+        "저장소를만든사람을믿을때만여세요.",
+        "모르는키가하는일은알수없습니다.",
+        "이설정이바뀌면다시묻습니다.",
+        "[취소]",
+    ];
+    let ask = |width, height| {
         let mut app = app_at(tmp.path());
-        screen(&mut app, width, 30);
+        screen(&mut app, width, height);
         app.panel_action(Action::Git);
         loaded(&mut app);
-        let shown = screen(&mut app, width, 30);
+        let shown = screen(&mut app, width, height);
         assert!(shown.contains("Enter 믿고 열기") && !shown.contains("Enter diff"));
         press(&mut app, KeyCode::Enter);
-        let shown = screen(&mut app, width, 30);
-        let text = inside(&shown, "┌ 모르는 설정이");
-        for want in [
-            "strange.key",
-            long.as_str(),
-            "저장소를만든사람을믿을때만여세요.",
-            "모르는키가하는일은알수없습니다.",
-            "이설정이바뀌면다시묻습니다.",
-            "[취소]",
-        ] {
+        let shown = screen(&mut app, width, height);
+        (inside(&shown, "┌ 모르는 설정이"), shown)
+    };
+    let sizes = [(40, 24), (60, 24), (80, 24), (120, 24), (80, 40)];
+    for (width, height) in sizes {
+        let (text, shown) = ask(width, height);
+        for want in warning.iter().chain(&["1개", "strange.key"]) {
             assert!(text.contains(want), "{width}: {want}\n{shown}");
         }
         assert!(!text.contains('…'), "{width}\n{shown}");
+    }
+    for i in 0..7 {
+        let long = format!("odd{i}.{}.end", "long-name-".repeat(18));
+        git(tmp.path(), &["config", &long, "1"]);
+    }
+    for (width, height) in sizes {
+        let (text, shown) = ask(width, height);
+        for want in warning
+            .iter()
+            .chain(&["8개", "strange.key", "odd0.", ".end", "외"])
+        {
+            assert!(text.contains(want), "{width}: {want}\n{shown}");
+        }
     }
 }
 
@@ -491,6 +507,13 @@ fn a_list_that_is_not_whole_says_so_at_the_top_and_in_the_title() {
         for want in ["45+", "더 있음", "내려받지 않은 파일 3개"] {
             assert!(shown.contains(want), "{key:?}: {want}\n{shown}");
         }
+    }
+    // and on a low screen the file that the keys are about is still seen
+    screen(&mut app, 40, 7);
+    for (key, want) in [(KeyCode::Home, "src/a.rs"), (KeyCode::End, "한글 이름.txt")] {
+        press(&mut app, key);
+        let shown = screen(&mut app, 40, 7);
+        assert!(shown.contains(&format!("  {want}")), "{shown}");
     }
 }
 
@@ -517,6 +540,15 @@ fn the_pane_stays_with_its_repository() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("?  x") && !shown.contains("gone.txt"));
     assert!(shown.contains("저장소가 없어졌습니다"), "{shown}");
+    assert!(!shown.contains("git 오류"), "{shown}");
+    // what is around it is not asked about under its name
+    git(d, &["config", "strange.key", "1"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("저장소가 없어졌습니다"), "{shown}");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
 }
 
 #[test]

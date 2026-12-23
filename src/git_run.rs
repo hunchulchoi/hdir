@@ -81,6 +81,8 @@ pub enum Trouble {
     /// Its settings make git take this folder for the work tree, which is
     /// not where the repository is: its files would be shown and changed.
     Elsewhere(PathBuf),
+    /// The repository read before is gone; its folder is inside this one.
+    Gone(PathBuf),
     Cloud(Halt),
     TimedOut,
     /// See [`RunError::NoEnd`].
@@ -135,6 +137,11 @@ impl Trouble {
                 "저장소의 설정이 다른 폴더를 작업 폴더로 가리켜 열지 않습니다: {}",
                 "Not opened: the repository's settings name another folder as its work tree: {}",
                 shown(&top.to_string_lossy())
+            ),
+            Trouble::Gone(around) => crate::tr!(
+                "저장소가 없어졌습니다. 그 자리는 이제 다른 저장소의 안입니다: {}",
+                "The repository is gone, and its folder is inside another one now: {}",
+                shown(&around.to_string_lossy())
             ),
             Trouble::Cloud(Halt::NotDownloaded) => t(
                 "내려받지 않은 git 파일이 있습니다",

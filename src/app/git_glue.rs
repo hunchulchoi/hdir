@@ -9,8 +9,8 @@ use crate::git_run::{Reader, Refused};
 use crate::git_view::{self, Outcome};
 use crate::i18n::t;
 
-/// How many keys the question names.
-const NAMED: usize = 6;
+/// How many lines the names of the keys get in the question.
+const KEY_LINES: usize = 7;
 
 /// What a new app reads repositories with: the real git, except in a test
 /// build, where nothing may start it (as with `HDIR_NO_GIT`).
@@ -186,35 +186,45 @@ impl App {
         let Some((own, seal)) = refused.ask else {
             return;
         };
-        // the box cuts a line that is too long, and none of this may be lost
+        // the box cuts a line that is too long, and gives up the last ones
+        // on a low screen: the names, which are the repository's own words,
+        // come after the warning and get few lines
         let room = usize::from(self.term_width.saturating_sub(8)).clamp(16, 64);
-        let mut message = crate::dialog::wrap_line(
-            t(
-                "저장소의 설정에 hdir가 모르는 키가 있습니다:",
-                "The repository's settings have keys hdir does not know:",
-            ),
-            room,
-        );
-        let keys = refused.keys.iter().take(NAMED);
-        for key in keys {
-            let key = crate::compare_view::sanitize(key);
-            let lines = crate::dialog::wrap_line(&key, room - 2);
-            message.extend(lines.iter().map(|l| format!("  {l}")));
-        }
-        if let Some(more) = refused.keys.len().checked_sub(NAMED).filter(|n| *n > 0) {
-            message.push(crate::tr!("  외 {more}개", "  and {more} more"));
-        }
-        for text in [
+        let mut message: Vec<String> = [
             t(
                 "저장소를 만든 사람을 믿을 때만 여세요. 모르는 키가 하는 일은 알 수 없습니다.",
                 "Open it only if you trust who made it: what an unknown key does cannot be told.",
-            ),
+            )
+            .to_string(),
             t(
                 "이 설정이 바뀌면 다시 묻습니다.",
                 "When these settings change, hdir asks again.",
+            )
+            .into(),
+            crate::tr!(
+                "hdir가 모르는 설정 키 {}개:",
+                "Settings keys hdir does not know: {}",
+                refused.keys.len()
             ),
-        ] {
-            message.extend(crate::dialog::wrap_line(text, room));
+        ]
+        .iter()
+        .flat_map(|text| crate::dialog::wrap_line(text, room))
+        .collect();
+        let (mut named, mut left) = (0, KEY_LINES);
+        for key in &refused.keys {
+            let key = crate::compare_view::sanitize(key);
+            // the start and the end of it, on two lines
+            let key = crate::dialog::middle(&key, 2 * (room - 2) - 2);
+            let lines = crate::dialog::wrap_line(&key, room - 2);
+            if lines.len() > left {
+                break;
+            }
+            left -= lines.len();
+            named += 1;
+            message.extend(lines.iter().map(|l| format!("  {l}")));
+        }
+        if let Some(more) = refused.keys.len().checked_sub(named).filter(|n| *n > 0) {
+            message.push(crate::tr!("  외 {more}개", "  and {more} more"));
         }
         let dialog = Dialog::danger_choice(
             t(
