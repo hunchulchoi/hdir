@@ -276,19 +276,29 @@ impl DirCmpView {
                 let n = self.rows.len();
                 let mut out = crate::tr!("{n}개 항목", "{n} rows");
                 // first: the title is cut at the edge, the counts can be
-                if self.current().and_then(|r| r.why) == Some(dircmp::Why::NotDownloaded) {
-                    out.push_str(crate::i18n::t(
-                        " · 커서: 내려받지 않음, 패널에서 F3로 열면 받음",
-                        " · cursor: not downloaded, F3 in the panel gets it",
-                    ));
+                let current = self.current();
+                if current.and_then(|r| r.why) == Some(dircmp::Why::NotDownloaded) {
+                    let sides = current.into_iter().flat_map(|r| [&r.left, &r.right]);
+                    let dir = sides.flatten().any(|e| e.kind == dircmp::Kind::Dir);
+                    out.push_str(if dir {
+                        crate::i18n::t(
+                            " · 커서: 내려받지 않은 폴더가 있음, 패널에서 열면 받음",
+                            " · cursor: a folder not downloaded, opening it in the panel gets it",
+                        )
+                    } else {
+                        crate::i18n::t(
+                            " · 커서: 내려받지 않음, 패널에서 F3로 열면 받음",
+                            " · cursor: not downloaded, F3 in the panel gets it",
+                        )
+                    });
                 }
                 if skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
                 }
                 if self.not_downloaded > 0 {
                     out.push_str(&crate::tr!(
-                        " · 내려받지 않아 내용 비교 안 함 {}",
-                        " · {} not downloaded, content not compared",
+                        " · 내려받지 않아 비교 안 함 {}",
+                        " · {} not downloaded, not compared",
                         self.not_downloaded
                     ));
                 }

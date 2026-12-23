@@ -329,3 +329,32 @@ fn a_quiet_reload_leaves_another_note_alone() {
     settle(&mut app);
     assert_eq!(app.preview.latest_id, asked, "nothing to read again");
 }
+
+/// It went to the cloud after its path was asked about: what the opened file
+/// says comes before the command.
+#[cfg(unix)]
+#[test]
+fn a_preview_hook_is_not_run_when_the_opened_file_is_marked() {
+    use crate::preview_hook::{HookRule, PreviewHooks};
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join(NAME);
+    fs::write(&file, "secret").unwrap();
+    let ran = t.path().join("ran");
+    let rule = HookRule {
+        ext: Some(vec!["txt".into()]),
+        glob: None,
+        cmd: Some(format!("touch {}", ran.display())),
+        timeout_ms: Some(30_000),
+    };
+    let (hooks, _) = PreviewHooks::from_rules(vec![rule]);
+    let away: crate::cloud::AwayPath = Arc::new(|_| false);
+    let runner: PreviewRunner = Arc::new(|_| Preview::Empty);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for gone in [true, false] {
+        let got = read_local(&away, &|_| gone, &runner, hooks.find(&file), &file, &cancel);
+        assert_eq!(ran.exists(), !gone);
+        if gone {
+            assert_eq!(got, (note(), true));
+        }
+    }
+}

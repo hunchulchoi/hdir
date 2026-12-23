@@ -1053,7 +1053,11 @@ fn hook_for<'a>(
 /// What the preview shows instead of reading `path`, when reading it would
 /// download it (blocking: ask on a worker).
 fn away_note(away: &crate::cloud::AwayPath, path: &std::path::Path) -> Option<Preview> {
-    away(path).then(|| Preview::Info(crate::cloud::not_downloaded_note(path.is_dir())))
+    away(path).then(|| {
+        // (looking at the entry itself could open it)
+        let dir = crate::cloud::listed_away(path).map_or_else(|| path.is_dir(), |e| e.dir);
+        Preview::Info(crate::cloud::not_downloaded_note(dir))
+    })
 }
 
 /// Is this preview what stands for content that is not downloaded?
@@ -1070,6 +1074,7 @@ fn is_away_note(p: &Preview) -> bool {
 /// or time of the file changing.
 fn read_local(
     away: &crate::cloud::AwayPath,
+    opened: &dyn Fn(&std::fs::Metadata) -> bool,
     runner: &PreviewRunner,
     hook: Option<&crate::preview_hook::Hook>,
     path: &std::path::Path,
@@ -1081,6 +1086,20 @@ fn read_local(
     match hook {
         // a folder named like a match is not run through the command
         Some(h) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
+            // asked again of the opened file: the command opens it itself,
+            // which nothing here can ask about
+            let asks = crate::cloud::Asks {
+                path: &|_| false,
+                opened,
+            };
+            let now = crate::cloud::open_here(path, &asks);
+            if matches!(now, Err(crate::cloud::Refused::NotDownloaded)) {
+                return (
+                    Preview::Info(crate::cloud::not_downloaded_note(false)),
+                    true,
+                );
+            }
+            drop(now);
             let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
             (r.preview, r.failed)
         }
@@ -5613,6 +5632,7 @@ impl App {
                     home,
                     cap,
                     alias: Arc::new(crate::tree::volume_alias),
+                    away: crate::cloud::entry_rule(crate::cloud::here()),
                     threads: crate::pwalk::MAX_THREADS,
                     counts: env_counts,
                 };
@@ -9660,6 +9680,7 @@ impl App {
                             (None, None) => {
                                 let (p, keep_out) = read_local(
                                     &away,
+                                    &crate::cloud::is_not_downloaded,
                                     &runner,
                                     hook.as_ref(),
                                     &target.path,
