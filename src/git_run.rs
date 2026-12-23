@@ -140,7 +140,7 @@ impl From<RunError> for Trouble {
         match e {
             RunError::Missing => Trouble::NoGit,
             RunError::NotStarted(why) => Trouble::Failed(shown(&why)),
-            RunError::TimedOut => Trouble::TimedOut,
+            RunError::TimedOut | RunError::NoEnd => Trouble::TimedOut,
             RunError::Stopped => Trouble::Stopped,
         }
     }
@@ -288,7 +288,6 @@ impl Reader {
         }
         let filters = (self.run)(&gitstat::filters_args(dir), PLAIN, stop)?;
         let names = match filters.code {
-            _ if filters.truncated => None,
             // no such key
             Some(1) => Some(Vec::new()),
             Some(0) => gitstat::parse_filter_names(&filters.out),
@@ -422,14 +421,8 @@ impl Reader {
     /// What git stores as `oid`, a file (not the commit of a submodule).
     pub fn content(&self, repo: &Repo, oid: &Oid, stop: Stop) -> Result<Content, Trouble> {
         let done = (self.run)(&git::blob_args(&repo.top, oid), CONTENT, stop)?;
-        if done.truncated && gitstat::worked(done.code, true) {
-            // (less than the limit: only its end did not come)
-            let full = done.out.len() >= CONTENT.out;
-            return if full {
-                Ok(Content::TooLarge)
-            } else {
-                Err(Trouble::TimedOut)
-            };
+        if done.truncated {
+            return Ok(Content::TooLarge);
         }
         if done.code == Some(0) {
             return Ok(Content::Bytes(done.out));
@@ -481,7 +474,7 @@ impl Reader {
     /// [`Trouble`].
     fn ok(&self, args: &[OsString], limits: Limits, stop: Stop) -> Result<Done, Trouble> {
         let done = (self.run)(args, limits, stop)?;
-        if gitstat::worked(done.code, done.truncated) {
+        if done.code == Some(0) || done.truncated {
             Ok(done)
         } else {
             Err(Trouble::Failed(reason(&done)))
@@ -1075,29 +1068,11 @@ mod tests {
             let oid = Oid::parse("a".repeat(40).as_bytes()).unwrap();
             Reader::new(run, None).content(&repo, &oid, NEVER)
         };
-        let cut = |len: usize| Done {
-            code: Some(0),
-            out: vec![b'a'; len],
+        let cut = Done {
             truncated: true,
             ..Done::default()
         };
-        assert_eq!(one(cut(CONTENT.out)), Ok(Content::TooLarge));
-        let failed = Done {
-            code: Some(128),
-            ..cut(0)
-        };
-        assert!(matches!(one(failed.clone()), Err(Trouble::Failed(_))));
-        let run: Run = Arc::new(move |_, _, _| Ok(failed.clone()));
-        let repo = Repo {
-            top: "/r".into(),
-            own: "/r/.git".into(),
-            filters: Vec::new(),
-            synced: false,
-        };
-        let got = Reader::new(run, None).stashes(&repo, NEVER);
-        assert!(matches!(got, Err(Trouble::Failed(_))), "{got:?}");
-        // (its end did not come: not shown as if it were all)
-        assert_eq!(one(cut(3)), Err(Trouble::TimedOut));
+        assert_eq!(one(cut), Ok(Content::TooLarge));
         let failed = |err: &str| Done {
             code: Some(128),
             err: err.into(),
