@@ -149,6 +149,7 @@ pub fn prepare_with(
     app.ssh_config_path = ssh_config;
     app.drives = crate::drives::at_start();
     app.drive_source = crate::drives::Source::system();
+    app.server_ui.run = crate::ssh_store::system_runner();
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
     Prepared::Run(Box::new(Launch {
@@ -188,7 +189,7 @@ pub enum Leave {
 }
 
 /// All an [`Leave::Unasked`] end waits for jobs and uploads together. The
-/// saves before them have their own limits (about 14 s if none answers).
+/// saves before them have their own limits (about 10 s if none answers).
 #[cfg(not(test))]
 pub const UNASKED_WAIT: Duration = Duration::from_secs(10);
 /// Tests wait it out.
@@ -209,6 +210,15 @@ struct Quit<'a> {
     /// When a hurried end stops waiting.
     by: Option<Instant>,
     ok: bool,
+    /// When the first step that saves to the config folder began.
+    saves: Option<Instant>,
+}
+
+impl Quit<'_> {
+    fn config_wait(&mut self, normal: Duration) -> Duration {
+        let now = Instant::now();
+        config_wait(*self.saves.get_or_insert(now), now, normal)
+    }
 }
 
 /// Until when a hurried end may wait: set once, when the hurry is first seen.
@@ -240,6 +250,7 @@ fn steps() -> Vec<Step> {
         ("place", place),
         ("cwd", cwd),
         ("zoxide", zoxide),
+        ("save", save),
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
@@ -272,7 +283,8 @@ fn abort(q: &mut Quit) {
 
 fn visits(q: &mut Quit) {
     q.app.finish_visits();
-    if !q.app.flush_visits(Duration::from_secs(2)) {
+    let wait = q.config_wait(Duration::from_secs(2));
+    if !q.app.flush_visits(wait) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -284,7 +296,8 @@ fn visits(q: &mut Quit) {
 }
 
 fn favorites(q: &mut Quit) {
-    if !q.app.flush_favorites(Duration::from_secs(2)) {
+    let wait = q.config_wait(Duration::from_secs(2));
+    if !q.app.flush_favorites(wait) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -296,7 +309,8 @@ fn favorites(q: &mut Quit) {
 }
 
 fn aliases(q: &mut Quit) {
-    if !q.app.flush_aliases(crate::aliases::SAVE_WAIT) {
+    let wait = q.config_wait(crate::aliases::SAVE_WAIT);
+    if !q.app.flush_aliases(wait) {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -307,17 +321,35 @@ fn aliases(q: &mut Quit) {
     }
 }
 
+/// How long the steps that save to the config folder may take together: when
+/// it does not answer one of them, it does not answer the others.
+const CONFIG_WAIT: Duration = Duration::from_secs(4);
+
+/// `normal`, or what is left of [`CONFIG_WAIT`]; a healthy folder needs only
+/// a moment, which each always gets.
+fn config_wait(began: Instant, now: Instant, normal: Duration) -> Duration {
+    let left = CONFIG_WAIT.saturating_sub(now.saturating_duration_since(began));
+    normal.min(left.max(Duration::from_millis(300)))
+}
+
 /// The place both panels were at (`restore`): only after a normal end, and
 /// a failure never stops the exit.
 fn place(q: &mut Quit) {
     let absent = q.app.place_absent();
+    let wait = q.config_wait(crate::restore::SAVE_WAIT);
+    let save: Box<dyn FnOnce() -> Result<(), String> + Send> = if q.app.place_kept() {
+        let why = crate::i18n::t(
+            "전에 저장한 것을 시작할 때 읽지 못해 그대로 둠",
+            "the one there could not be read at the start and is kept",
+        );
+        Box::new(move || Err(why.into()))
+    } else if let Some((dir, saved)) = q.app.place_to_save() {
+        Box::new(move || crate::restore::save_unless_back(&dir, &saved, absent))
+    } else {
+        return;
+    };
     if q.result.is_ok()
-        && let Some((dir, saved)) = q.app.place_to_save()
-        && let Err(e) = crate::restore::save_reported(
-            q.app.restore.report.as_deref(),
-            crate::restore::SAVE_WAIT,
-            move || crate::restore::save_unless_back(&dir, &saved, absent),
-        )
+        && let Err(e) = crate::restore::save_reported(q.app.restore.report.as_deref(), wait, save)
     {
         say!(
             "hdir: {}: {e}",
@@ -330,6 +362,14 @@ fn place(q: &mut Quit) {
 /// Only a hint for another program's database: a miss is not reported.
 fn zoxide(q: &mut Quit) {
     q.app.flush_zoxide(ZOXIDE_WAIT);
+}
+
+/// A server being saved gets longer than the other jobs: what ssh rejects in
+/// an included file is put back only after its check.
+fn save(q: &mut Quit) {
+    let by = hurry(&mut q.by, q.stopped);
+    let limit = wait_left(by, Duration::from_secs(10));
+    q.ok &= q.app.quit_server_write(limit, &mut std::io::stderr());
 }
 
 /// One wait for everything the quit stopped: a cancelled copy removes its
@@ -411,6 +451,7 @@ pub fn finish_as(
         },
         by: None,
         ok: true,
+        saves: None,
     };
     run_steps(&mut q, &steps());
     u8::from(!q.ok)
@@ -723,6 +764,7 @@ mod tests {
                 "place",
                 "cwd",
                 "zoxide",
+                "save",
                 "jobs",
                 "notices",
                 "uploads",
@@ -744,6 +786,7 @@ mod tests {
             stopped: &|| false,
             by: None,
             ok: true,
+            saves: None,
         };
         run_steps(&mut q, &[("boom", |_| panic!("boom")), cwd]);
         assert!(!q.ok, "exit code 1");
@@ -977,6 +1020,45 @@ mod tests {
         tui.app.panels[0] = crate::panel::Panel::new(d.b.clone());
         assert_eq!(finish(&mut tui.app, None, Ok(())), 0);
         assert_eq!(std::fs::read(crate::restore::file(&d.cfg)).unwrap(), saved);
+    }
+
+    #[test]
+    fn the_waits_for_the_config_folder_have_a_common_limit() {
+        let began = Instant::now();
+        let mut now = began;
+        for normal in [2, 2, 3, 2] {
+            now += config_wait(began, now, Duration::from_secs(normal));
+        }
+        assert!(now - began <= Duration::from_secs(5), "{:?}", now - began);
+        let normal = Duration::from_secs(2);
+        assert_eq!(config_wait(began, began, normal), normal);
+        let late = config_wait(began, began + Duration::from_secs(60), normal);
+        assert!(late >= Duration::from_millis(200), "a healthy one is saved");
+    }
+
+    #[test]
+    fn a_place_that_is_not_saved_over_an_unread_one_is_told() {
+        let d = dirs();
+        std::fs::create_dir_all(&d.cfg).unwrap();
+        let file = crate::restore::file(&d.cfg);
+        std::fs::write(&file, "version = 99\n").unwrap();
+        let mut l = prepared(&d, vec![d.start.clone().into_os_string()], Program::Gui);
+        l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
+        assert!(l.app.place_kept());
+        let note = d.start.join("note");
+        l.app.restore.report = Some(note.clone());
+        assert_eq!(finish(&mut l.app, None, Ok(())), 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "version = 99\n");
+        // a window tells it at its next start
+        assert!(!std::fs::read(&note).unwrap().is_empty());
+        // nothing to tell when it is not saved at all, or was
+        std::fs::write(&file, "").unwrap();
+        l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
+        assert!(!l.app.place_kept());
+        std::fs::write(&file, "version = 99\n").unwrap();
+        std::fs::write(d.cfg.join("config.toml"), "restore = false\n").unwrap();
+        l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
+        assert!(!l.app.place_kept());
     }
 
     #[test]

@@ -772,3 +772,57 @@ fn a_dead_server_session_does_not_open_the_pane() {
     assert!(app.status.is_some());
     assert!(cmd.remote_cmds().is_empty());
 }
+
+// ---- failures get a box
+
+#[test]
+fn a_failed_start_stop_or_restart_opens_the_box_over_a_full_screen_pane() {
+    for op in [Op::Start, Op::Stop, Op::Restart] {
+        let fake = FakeSystemd::new(|a| {
+            if a.iter().any(|w| w == "list-units") {
+                ok(&sample())
+            } else {
+                fail(1, "boom: unit is masked")
+            }
+        });
+        let (_t, mut app) = open_with(&fake);
+        app.run_services_op(op, Scope::User, "ssh.service");
+        wait_for(&mut app, "the answer", |a| !a.fail_box.is_empty());
+        // too narrow for two halves: the pane has the whole screen
+        let shown = screen(&mut app, 60, 20);
+        assert!(shown.contains("boom: unit is masked"), "{shown}");
+    }
+}
+
+#[test]
+fn sudo_that_failed_opens_the_box_and_one_broken_off_does_not() {
+    for (code, boxed) in [(0, false), (1, true), (-1, false), (130, false)] {
+        let (_t, mut app, _f) = fixture_trash();
+        app.launcher = Arc::new(Sudo(code));
+        app.pending_monitor = Some(MonitorJob {
+            argv: vec!["sudo".into()],
+            cwd: PathBuf::from("."),
+            label: "ssh.service".into(),
+            done: Some("done".into()),
+            action: true,
+            ..Default::default()
+        });
+        app.run_monitor(|f| Ok(f()));
+        assert_eq!(!app.fail_box.is_empty(), boxed, "{code}");
+    }
+}
+
+struct Sudo(i32);
+
+impl Launcher for Sudo {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("the terminal job uses run_shell")
+    }
+    fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("sudo owns the terminal")
+    }
+    fn wait_key(&self) {}
+    fn run_shell(&self, _: &[OsString], _: &Path) -> Result<i32, String> {
+        Ok(self.0)
+    }
+}

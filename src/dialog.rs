@@ -439,7 +439,7 @@ fn cw(c: char) -> usize {
 
 /// `s` cut into lines of at most `width` columns (display width): at the last
 /// space that fits, else anywhere (Korean runs, long names).
-fn wrap_line(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if s.width() <= width {
         return vec![s.to_string()];
@@ -669,7 +669,7 @@ pub(crate) fn middle(s: &str, width: usize) -> String {
 
 /// `s` broken into rows of at most `width` cells: at a space when there is
 /// one in the row, else in the middle of a word. Nothing is dropped.
-fn wrap(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
     let mut used = 0;

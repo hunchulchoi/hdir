@@ -243,8 +243,21 @@ impl App {
         };
         pane.set_paused(hidden);
         let mut changed = pane.tick();
-        while let Some(reply) = pane.take_reply() {
+        let replies: Vec<_> = std::iter::from_fn(|| pane.take_reply()).collect();
+        for reply in replies {
             changed = true;
+            if let Err(why) = &reply.result {
+                let title = t("Docker 작업 실패", "Docker action failed");
+                let verb = match reply.op {
+                    Op::Start => "start",
+                    Op::Stop => "stop",
+                    Op::Restart => "restart",
+                    Op::Remove => "rm",
+                    Op::RemoveForce => "rm -f",
+                };
+                let what = format!("{verb} {}", reply.name);
+                self.tell_item_failure(title, &what, why);
+            }
             self.status = Some(reply_text(reply));
         }
         changed

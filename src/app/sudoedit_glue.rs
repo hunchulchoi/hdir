@@ -152,6 +152,7 @@ impl App {
                 let remote = crate::platform::remote_bytes(path.as_os_str());
                 let cwd = crate::platform::remote_bytes(dir.as_os_str());
                 MonitorJob {
+                    action: false,
                     argv: remote::remote_tty_argv_bytes(
                         &s.target,
                         &cwd,
@@ -167,6 +168,7 @@ impl App {
             None => {
                 let (visual, editor) = &self.editor_vars;
                 MonitorJob {
+                    action: false,
                     argv: sudoedit::local_argv(&path),
                     env: sudoedit::local_env(visual.as_deref(), editor.as_deref()),
                     cwd: dir,

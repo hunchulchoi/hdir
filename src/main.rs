@@ -44,6 +44,8 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
     // before the first read of the terminal
     ttyguard::install();
+    // the computer's name and the owners of the listed files
+    app.enable_host_info();
     app.configure_within(
         config::default_config_dir(),
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),

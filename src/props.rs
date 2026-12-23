@@ -5,20 +5,22 @@
 //! `stat`, link target, owner and group names, the start of the file,
 //! extended attributes and (for an archive file) its statistics
 //! ([`collect`]); for a server entry one `stat` over ssh
-//! ([`crate::props_remote`]). Turning facts into table rows ([`rows`]) is
+//! ([`crate::props_remote`]). A folder's total size is counted beside that
+//! read ([`crate::props_count`]). Turning facts into table rows ([`rows`]) is
 //! pure. An entry inside an archive only shows what its list knows.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::compare_view::sanitize_upto;
 use crate::i18n::t;
 use crate::panel::{Entry, EntryKind, Panel};
+use crate::props_count::{Counter, Room, Running, Shown, State};
 use crate::session::RemoteSession;
 use crate::vfs::Location;
 
@@ -118,6 +120,8 @@ pub struct Facts {
     pub xattrs: Vec<crate::props_xattr::Xattr>,
     /// Attributes left out past the cap.
     pub xattrs_more: usize,
+    /// Its content is not on this computer: nothing of it was read.
+    pub not_downloaded: bool,
     /// What an archive file holds.
     pub archive: Option<crate::props_archive::Stats>,
     /// Why an archive file's contents are not shown.
@@ -174,7 +178,7 @@ fn type_char(k: Kind) -> char {
     }
 }
 
-fn size_text(n: u64) -> String {
+pub(crate) fn size_text(n: u64) -> String {
     if n < 1024 {
         crate::tr!("{n} 바이트", "{n} bytes")
     } else {
@@ -232,7 +236,12 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(p) = &f.path {
         put(t("경로", "Path"), clean(p));
     }
-    put(t("종류", "Type"), kind_text(f.kind).to_string());
+    let kind = if f.not_downloaded && f.kind == Kind::File {
+        t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
+    } else {
+        kind_text(f.kind)
+    };
+    put(t("종류", "Type"), kind.to_string());
     if let Some(c) = &f.content {
         put(t("내용", "Content"), clean(c));
     }
@@ -602,6 +611,16 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
 
 /// [`collect`], telling `hashed` how many bytes the checksum has read.
 fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
+    collect_marked(path, &crate::cloud::is_not_downloaded, hashed)
+}
+
+/// [`collect_with`], with what tells that an entry is not downloaded (tests
+/// give their own).
+fn collect_marked(
+    path: &Path,
+    away: &dyn Fn(&std::fs::Metadata) -> bool,
+    hashed: &mut dyn FnMut(u64),
+) -> Result<Facts, String> {
     let p = fs_path(path);
     let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
     let kind = kind_of(meta.file_type());
@@ -616,6 +635,8 @@ fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, Strin
         modified: meta.modified().ok(),
         accessed: meta.accessed().ok(),
         created: meta.created().ok(),
+        // reading it would start a download: asked before anything is read
+        not_downloaded: away(&meta),
         ..Facts::default()
     };
     #[cfg(unix)]
@@ -643,14 +664,14 @@ fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, Strin
         use std::os::windows::fs::MetadataExt;
         f.attrs = Some(meta.file_attributes());
     }
-    if matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
+    if !f.not_downloaded && matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
         let x = crate::props_xattr::list(&p);
         f.xattrs = x.attrs;
         f.xattrs_more = x.more;
     }
     match kind {
         Kind::Symlink => f.link = Some(link_info(&p)),
-        Kind::File => {
+        Kind::File if !f.not_downloaded => {
             f.content = content_kind(&p, meta.len());
             if let Some(k) = crate::props_archive::kind_of(path)
                 && scan_archive(k, meta.len())
@@ -767,20 +788,45 @@ pub struct Popup {
     pub lines: usize,
     /// What to read once a worker slot is free.
     pub pending: Option<Job>,
+    /// A folder's total size (no rows without it).
+    pub count: Option<Shown>,
+    /// What to count once a count slot is free.
+    pub uncounted: Option<PathBuf>,
+    /// The screen line after the count rows (set when drawn).
+    pub counted_to: Option<usize>,
 }
 
 impl Popup {
-    /// `rows` plus the status rows ("reading...", a note).
+    /// `rows` plus a folder's count and the status rows ("reading...", a
+    /// note).
     pub fn display_rows(&self) -> Vec<Row> {
-        let mut r = self.rows.clone();
+        self.table().into_iter().map(|(row, _)| row).collect()
+    }
+
+    /// [`Popup::display_rows`], with the room of each count row.
+    pub fn table(&self) -> Vec<(Row, Option<Room>)> {
+        let mut r: Vec<(Row, Option<Room>)> = self.rows.iter().map(|r| (r.clone(), None)).collect();
+        if let Some(c) = &self.count {
+            let kind = t("종류", "Type");
+            let at = self
+                .rows
+                .iter()
+                .position(|(l, _)| l == kind)
+                .map_or(self.rows.len(), |i| i + 1);
+            let counted = crate::props_count::rows(c)
+                .into_iter()
+                .map(|c| (c.row, Some(c.room)));
+            r.splice(at..at, counted);
+        }
         if self.loading {
-            r.push((
+            let status = (
                 t("상태", "Status").to_string(),
                 t("읽는 중…", "Reading…").to_string(),
-            ));
+            );
+            r.push((status, None));
         }
         if let Some(n) = &self.note {
-            r.push((t("안내", "Note").to_string(), clean(n)));
+            r.push(((t("안내", "Note").to_string(), clean(n)), None));
         }
         r
     }
@@ -829,11 +875,25 @@ impl Drop for Slot {
 pub struct Props {
     pub collector: Collector,
     pub remote_collector: RemoteCollector,
+    /// Counts a local folder.
+    pub counter: Counter,
     pub time_fmt: fn(SystemTime) -> String,
     pub max_workers: usize,
     pub open: Option<Popup>,
     serial: u64,
     live: Arc<AtomicUsize>,
+    /// A cancelled count may run this long before it counts as stuck.
+    pub stuck_after: std::time::Duration,
+    /// The count behind the open popup.
+    counting: Option<Running>,
+    /// Counts that were stopped, whose threads may still run.
+    lingering: Vec<(Weak<()>, Instant)>,
+    /// Count threads alive (tests look). Counts are not in the readers'
+    /// budget: one can take minutes or hang on a dead mount, and must not
+    /// keep the next popup from reading its ordinary facts. They have the
+    /// disk usage pane's rule instead: none is started while
+    /// [`crate::du_view::MAX_STUCK`] stopped ones still run.
+    counts: Arc<AtomicUsize>,
     tx: Sender<Msg>,
     rx: Mutex<Receiver<Msg>>,
 }
@@ -850,11 +910,16 @@ impl Props {
         Props {
             collector: Arc::new(collect),
             remote_collector: Arc::new(crate::props_remote::collect_remote),
+            counter: crate::props_count::walk_counter(),
             time_fmt: crate::dircmp_view::local_time,
             max_workers: DEFAULT_MAX_WORKERS,
             open: None,
             serial: 0,
             live: Arc::new(AtomicUsize::new(0)),
+            stuck_after: crate::du_view::STUCK_AFTER,
+            counting: None,
+            lingering: Vec::new(),
+            counts: Arc::new(AtomicUsize::new(0)),
             tx,
             rx: Mutex::new(rx),
         }
@@ -863,6 +928,11 @@ impl Props {
     /// Collector threads running now.
     pub fn live_workers(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Folder counts running now.
+    pub fn counting_workers(&self) -> usize {
+        self.counts.load(Ordering::SeqCst)
     }
 
     /// Open the popup for the cursor entry of `panel` (nothing for `..`);
@@ -897,12 +967,18 @@ impl Props {
     /// Open the popup with `base`; `read` is what a worker reads in full.
     pub fn show_job(&mut self, base: Facts, read: Option<Job>) {
         self.serial += 1;
+        // the count of the popup this one replaces
+        self.stop_count();
+        let folder = base.kind == Kind::Dir;
         let mut popup = Popup {
             serial: self.serial,
             rows: rows(&base, &self.time_fmt),
             ..Popup::default()
         };
         if let Some(job) = read {
+            if folder {
+                self.start_count(&mut popup, &job);
+            }
             match self.spawn(job.clone()) {
                 Ok(()) => popup.loading = true,
                 Err(SpawnErr::Busy) => {
@@ -914,6 +990,96 @@ impl Props {
             }
         }
         self.open = Some(popup);
+    }
+
+    /// Count the folder `job` reads, for `popup`.
+    fn start_count(&mut self, popup: &mut Popup, job: &Job) {
+        let (running, remote) = match job {
+            Job::Local(path) => (self.count_local(path), false),
+            // not in a count slot: closing the box kills its `ssh`, so
+            // none is left behind
+            Job::Remote(session, path) => (
+                Some(Ok(Running::remote(Arc::clone(session), path.clone()))),
+                true,
+            ),
+        };
+        let mut shown = Shown {
+            sum: Running::nothing(remote),
+            state: State::Counting,
+        };
+        match running {
+            Some(Ok(running)) => self.counting = Some(running),
+            Some(Err(why)) => shown.state = State::Failed(why),
+            None => {
+                shown.state = State::Waiting;
+                if let Job::Local(path) = job {
+                    popup.uncounted = Some(path.clone());
+                }
+            }
+        }
+        popup.count = Some(shown);
+    }
+
+    /// Stop the count in progress, and remember it while its thread runs.
+    fn stop_count(&mut self) {
+        if let Some(Running::Local { live, .. }) = &self.counting {
+            self.lingering.push((live.clone(), Instant::now()));
+        }
+        self.counting = None;
+    }
+
+    /// `None` while too many stopped counts are stuck.
+    fn count_local(&mut self, path: &Path) -> Option<Result<Running, String>> {
+        self.lingering.retain(|(live, _)| live.strong_count() > 0);
+        let stuck = self
+            .lingering
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= self.stuck_after)
+            .count();
+        if stuck >= crate::du_view::MAX_STUCK {
+            return None;
+        }
+        let slot = Slot::take(&self.counts);
+        Some(Running::local(
+            fs_path(path),
+            Arc::clone(&self.counter),
+            slot,
+        ))
+    }
+
+    /// Take what has been counted, and start a count that was waiting; true
+    /// when the popup changed.
+    fn tick_count(&mut self) -> bool {
+        let waiting = self.open.as_ref().and_then(|p| p.uncounted.clone());
+        if let Some(path) = waiting
+            && let Some(started) = self.count_local(&path)
+            && let Some(p) = self.open.as_mut()
+        {
+            p.uncounted = None;
+            match started {
+                Ok(running) => self.counting = Some(running),
+                Err(why) => {
+                    if let Some(c) = p.count.as_mut() {
+                        c.state = State::Failed(why);
+                    }
+                    return true;
+                }
+            }
+        }
+        let Some(running) = self.counting.as_mut() else {
+            return false;
+        };
+        let now = running.poll();
+        if now.state != State::Counting {
+            self.counting = None;
+        }
+        match self.open.as_mut() {
+            Some(p) if p.count.as_ref() != Some(&now) => {
+                p.count = Some(now);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Start a reader for the popup being opened, unless the pool is full.
@@ -953,29 +1119,43 @@ impl Props {
     pub fn close(&mut self) {
         // an unfinished read of this popup must not land in the next one
         self.serial += 1;
+        self.stop_count();
         self.open = None;
     }
 
     /// Apply finished reads and start a read that was waiting for a free
     /// worker; true when the popup changed.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.tick_count();
         let done: Vec<Msg> = match self.rx.lock() {
             Ok(rx) => rx.try_iter().collect(),
             Err(_) => return false,
         };
+        // the count goes once the popup is no longer borrowed
+        let mut stop = false;
         for (serial, res) in done {
             let Some(p) = self.open.as_mut().filter(|p| p.serial == serial) else {
                 continue;
             };
             p.loading = false;
             match res {
-                Ok(f) => p.rows = rows(&f, &self.time_fmt),
+                Ok(f) => {
+                    // replaced since it was listed: nothing left to count
+                    if f.kind != Kind::Dir {
+                        p.count = None;
+                        p.uncounted = None;
+                        stop = true;
+                    }
+                    p.rows = rows(&f, &self.time_fmt);
+                }
                 Err(e) => {
                     p.note = Some(clean(&crate::tr!("읽지 못함: {e}", "Could not read: {e}")));
                 }
             }
             changed = true;
+        }
+        if stop {
+            self.stop_count();
         }
         let waiting = self.open.as_ref().and_then(|p| p.pending.clone());
         if let Some(job) = waiting {
@@ -1685,6 +1865,59 @@ mod tests {
         let f = collect(&p).unwrap();
         let x = f.xattrs.iter().find(|x| x.name == "user.test").unwrap();
         assert_eq!(x.value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_downloaded_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        // an archive by its name, with something in it to hash and sniff
+        let p = t.path().join("한 글 it's.zip");
+        std::fs::write(&p, "not really a zip").unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: both strings are NUL-terminated and the value is 1 byte.
+            let rc = unsafe {
+                #[cfg(target_os = "macos")]
+                let rc = libc::setxattr(
+                    c.as_ptr(),
+                    c"user.test".as_ptr(),
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                    0,
+                );
+                #[cfg(target_os = "linux")]
+                let rc = libc::setxattr(
+                    c.as_ptr(),
+                    c"user.test".as_ptr(),
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                );
+                rc
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        }
+        let mut read = 0;
+        let f = collect_marked(&p, &|_| true, &mut |n| read += n).unwrap();
+        assert_eq!(read, 0, "hashed");
+        assert_eq!((f.content.as_ref(), f.sha256.as_ref()), (None, None));
+        assert!(f.archive.is_none() && f.archive_note.is_none(), "{f:?}");
+        assert!(f.xattrs.is_empty(), "{:?}", f.xattrs);
+        assert_eq!(f.size, Some(16), "what the listing tells stays");
+        for (lang, label, want) in [
+            (Lang::Ko, "종류", "내려받지 않은 클라우드 파일"),
+            (Lang::En, "Type", "cloud file, not downloaded"),
+        ] {
+            with_lang(lang, || {
+                assert_eq!(get(&rows(&f, &time), label), Some(want))
+            });
+        }
+        // a downloaded one is read as before
+        let f = collect_marked(&p, &|_| false, &mut |_| {}).unwrap();
+        assert!(f.sha256.is_some() && f.content.is_some(), "{f:?}");
     }
 
     #[test]
@@ -2464,6 +2697,13 @@ mod tests {
                 let (_t, mut app) = env();
                 let gate = PathGate::default();
                 app.props.collector = gate.collector();
+                // a folder's count that says nothing until it is stopped
+                app.props.counter = Arc::new(|_, cancel, _| {
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(())
+                });
                 cursor_to(&mut app, "a.txt");
                 alt_i(&mut app);
                 press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -2478,7 +2718,8 @@ mod tests {
                 assert!(open.loading, "the popup for sub is still reading");
                 let rows = display(&app);
                 assert_eq!(get(&rows, "Name"), Some("sub"));
-                assert_eq!(get(&rows, "Size"), None);
+                // the folder's own count so far, not the file's size
+                assert_eq!(get(&rows, "Size"), Some("0 bytes"));
                 gate.release("sub");
                 wait_until("sub filled in", || {
                     app.tick();

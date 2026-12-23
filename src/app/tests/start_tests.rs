@@ -475,6 +475,65 @@ fn the_warnings_of_late_settings_are_shown() {
     assert!(l.app.settings.warnings.iter().any(|w| about(w)));
 }
 
+/// What the run started with is only the default.
+#[test]
+fn a_place_not_saved_is_told_to_who_wants_it_saved() {
+    for (config, told) in [("", true), ("restore = false\n", false)] {
+        let mut l = late();
+        l.app.restore.run = Some(crate::restore::Run {
+            program: Program::Gui,
+            ..l.app.restore.run.unwrap()
+        });
+        assert!(!l.app.place_kept(), "not known yet");
+        fs::write(l.cfg.join("config.toml"), config).unwrap();
+        l.arrive(&ALL);
+        assert_eq!(l.app.place_kept(), told, "{config:?}");
+        // read again, the settings count as a whole
+        let other = if told { "restore = false\n" } else { "" };
+        fs::write(l.cfg.join("config.toml"), other).unwrap();
+        l.app.reload_config();
+        let until = Instant::now() + Duration::from_secs(30);
+        while l.app.task.is_some() && Instant::now() < until {
+            l.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(l.app.place_kept(), !told, "{other:?}");
+    }
+}
+
+#[test]
+fn no_last_place_is_not_one_that_was_kept() {
+    let mut l = late();
+    l.app.restore.run = Some(crate::restore::Run {
+        program: Program::Gui,
+        ..l.app.restore.run.unwrap()
+    });
+    fs::write(l.cfg.join("config.toml"), "").unwrap();
+    fs::remove_file(crate::restore::file(&l.cfg)).unwrap();
+    l.arrive(&ALL);
+    assert!(!l.app.place_kept());
+}
+
+#[test]
+fn the_note_of_the_start_goes_with_what_it_says() {
+    let mut l = late();
+    let notes = |l: &Late| {
+        let all = l.app.settings.warnings.iter();
+        let notes = all.filter(|w| w.contains("설정 폴더가 응답하지 않음"));
+        notes.cloned().collect::<Vec<_>>()
+    };
+    assert!(notes(&l).iter().any(|w| w.contains("기본 설정으로 시작")));
+    l.arrive(&[settings]);
+    // the settings are here, the lists are not
+    let left = notes(&l);
+    assert!(
+        !left.is_empty() && left.iter().all(|w| w.contains("아직 읽지 못함")),
+        "{left:?}"
+    );
+    l.arrive(&[place, favorites, aliases, visits]);
+    assert_eq!(notes(&l), [""; 0]);
+}
+
 #[test]
 fn a_reader_that_died_is_said_and_no_save_is_promised() {
     let mut l = late();
@@ -560,4 +619,82 @@ fn the_workers_read_what_the_app_would() {
     assert_eq!(paths(&app.favorites), ["/from/file"]);
     assert_eq!(app.aliases.entries().len(), 1);
     assert!(app.restore.pending.is_some());
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn listed_host(name: &str) -> SshHost {
+    SshHost {
+        alias: name.into(),
+        hostname: None,
+        user: None,
+        port: None,
+        source: PathBuf::new(),
+        line: 1,
+    }
+}
+
+fn aliases_of(app: &App) -> Vec<&str> {
+    app.ssh_hosts.iter().map(|h| h.alias.as_str()).collect()
+}
+
+fn tick_while(app: &mut App, waiting: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while waiting(app) {
+        assert!(start.elapsed() < LONG, "timed out: {:?}", app.status);
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An app whose startup read of the ssh config is still out, with the list
+/// open on what was read again since.
+fn listed_late() -> Late {
+    let mut l = late();
+    let ssh = l._tmp.path().join(".ssh/config");
+    fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+    fs::write(&ssh, "Host newer\n").unwrap();
+    for c in "\\gd".chars() {
+        press(&mut l.app, KeyCode::Char(c));
+    }
+    tick_while(&mut l.app, |a| !aliases_of(a).contains(&"newer"));
+    l
+}
+
+#[test]
+fn the_late_answer_of_the_start_does_not_bring_back_old_servers() {
+    let mut l = listed_late();
+    press(&mut l.app, KeyCode::Esc);
+    l.home
+        .send(Part::Hosts(vec![listed_host("older")], Vec::new()))
+        .unwrap();
+    l.home.send(Part::Report(None)).unwrap();
+    for _ in 0..5 {
+        l.app.tick();
+    }
+    assert_eq!(aliases_of(&l.app), ["newer"]);
+}
+
+#[test]
+fn a_server_added_is_not_undone_by_the_late_answer_of_the_start() {
+    let mut l = listed_late();
+    // Tab on the local row, "add"
+    press(&mut l.app, KeyCode::Tab);
+    press(&mut l.app, KeyCode::Enter);
+    for c in "added".chars() {
+        press(&mut l.app, KeyCode::Char(c));
+    }
+    l.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    tick_while(&mut l.app, |a| a.server_ui.form.is_some());
+    press(&mut l.app, KeyCode::Esc);
+    l.home
+        .send(Part::Hosts(vec![listed_host("newer")], Vec::new()))
+        .unwrap();
+    for _ in 0..5 {
+        l.app.tick();
+    }
+    assert_eq!(aliases_of(&l.app), ["newer", "added"]);
 }

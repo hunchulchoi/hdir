@@ -457,10 +457,10 @@ pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// `.hdir-tmp-<pid>-<n>-last-place.toml`, the name `write_atomic` gives the
 /// saved place's temporary file ([`crate::fs_ops::temp_sibling`]).
-fn is_temp_name(name: &str) -> bool {
+fn is_temp_name(name: &str, of: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     name.strip_prefix(".hdir-tmp-")
-        .and_then(|rest| rest.strip_suffix(FILE))
+        .and_then(|rest| rest.strip_suffix(of))
         .and_then(|rest| rest.strip_suffix('-'))
         .and_then(|numbers| numbers.split_once('-'))
         .is_some_and(|(pid, n)| number(pid) && number(n))
@@ -470,11 +470,23 @@ fn is_temp_name(name: &str) -> bool {
 /// given up on ([`save_within`]) ends with the process before its rename.
 /// Blocking.
 pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
+    sweep_folder(dir, FILE, now);
+    // where a linked file is replaced
+    let place = file(dir);
+    if place.is_symlink()
+        && let Ok(real) = place.canonicalize()
+        && let (Some(folder), Some(name)) = (real.parent(), real.file_name())
+    {
+        sweep_folder(folder, &name.to_string_lossy(), now);
+    }
+}
+
+fn sweep_folder(dir: &Path, of: &str, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !is_temp_name(&entry.file_name().to_string_lossy()) {
+        if !is_temp_name(&entry.file_name().to_string_lossy(), of) {
             continue;
         }
         // the entry itself, not what a link points at
@@ -535,10 +547,7 @@ fn save_noted(
             if *saved {
                 return Ok(());
             }
-            if let Some(dir) = report.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&report, text).map_err(|e| e.to_string())
+            write_note(&report, &text)
         });
     }
     result
@@ -557,11 +566,34 @@ pub fn take_report(report: &Path) -> Option<String> {
     )
 }
 
+/// Leave a note in the cache folder `dir`.
+#[cfg(all(test, unix))]
+pub fn note_failure_in(dir: &Path) {
+    write_note(&dir.join("last-place-error"), "x").unwrap();
+}
+
+/// A new file each time: a link with that name is replaced, not followed.
+fn write_note(note: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let (Some(dir), Some(name)) = (note.parent(), note.file_name()) else {
+        return Err("no name".into());
+    };
+    crate::config::make_cache_dir(dir)?;
+    let note = crate::config::real_dir(dir)?.join(name);
+    let err = |e: std::io::Error| e.to_string();
+    match std::fs::remove_file(&note) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
+        _ => {}
+    }
+    let mut file = crate::platform::create_private_file(&note).map_err(err)?;
+    file.write_all(text.as_bytes()).map_err(err)
+}
+
 /// Write the file atomically (a temporary file, then a rename: two windows
 /// closing together leave the last one's text, never half of one). Blocking.
 pub fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::config::write_atomic(&file(dir), &encode(saved))
+    crate::config::make_dir(dir)?;
+    crate::config::write_through(&file(dir), &encode(saved))
 }
 
 const SKEW: Duration = Duration::from_secs(2);
@@ -1201,6 +1233,22 @@ mod tests {
             std::fs::set_permissions(file(t.path()), none).unwrap();
             assert_eq!(found(), (false, true, false));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_does_not_go_where_a_link_leads() {
+        let t = tempfile::tempdir().unwrap();
+        let (note, other) = (t.path().join("cache/note"), t.path().join("other"));
+        write_note(&note, "one").unwrap();
+        std::fs::write(&other, "theirs").unwrap();
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&other, &note).unwrap();
+        for text in ["two", "three"] {
+            write_note(&note, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
     }
 
     #[test]

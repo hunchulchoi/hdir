@@ -67,6 +67,7 @@ fn settle_delete(app: &mut App) {
         std::thread::sleep(Duration::from_millis(1));
     }
     app.tick();
+    app.dismiss_failures(); // its box is read
     settle_scan(app);
 }
 
@@ -1239,6 +1240,7 @@ fn failed_copy_of(app: &mut App, path: &Path) {
         assert!(start.elapsed() < Duration::from_secs(20), "job timed out");
         std::thread::sleep(Duration::from_millis(1));
     }
+    app.dismiss_failures(); // its box is read
 }
 
 #[test]

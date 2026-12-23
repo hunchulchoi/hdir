@@ -18,6 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::archive::{self, Index, Node, NodeKind};
 use crate::archive_io;
 use crate::checksum::Sha256;
+use crate::cloud::is_not_downloaded;
 use crate::i18n::t;
 use crate::permdel::{FileId, file_id};
 use crate::platform::ChangeTime;
@@ -216,44 +217,10 @@ const INSTALLERS: &[&str] = &[
     ".msix",
 ];
 
-/// macOS `SF_DATALESS` (sys/stat.h, not in the libc crate): the content is
-/// held by a file provider (iCloud Drive and others) and reading fetches it.
-#[cfg(any(target_os = "macos", test))]
-fn dataless_flags(flags: u32) -> bool {
-    flags & 0x4000_0000 != 0
-}
-
-/// Windows `FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` and
-/// `RECALL_ON_DATA_ACCESS`: reading fetches the content.
-#[cfg(any(windows, test))]
-fn recall_attributes(attributes: u32) -> bool {
-    attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
-}
-
 /// Windows `FILE_ATTRIBUTE_HIDDEN` and `SYSTEM` (desktop.ini).
 #[cfg(any(windows, test))]
 fn hidden_attributes(attributes: u32) -> bool {
     attributes & (0x2 | 0x4) != 0
-}
-
-/// Whether the content is not on this machine, so that reading the file
-/// would download it. Told by the metadata alone; Linux has no such mark.
-fn is_cloud_only(md: &fs::Metadata) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt;
-        dataless_flags(md.st_flags())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        recall_attributes(md.file_attributes())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = md;
-        false
-    }
 }
 
 /// The signature of [`list_archive`].
@@ -264,7 +231,7 @@ type Comparer<'a> = dyn Fn(&Index, &Path, &dyn Fn() -> bool) -> bool + 'a;
 
 /// How the scan asks about and opens a file, so a test can answer itself.
 struct Access<'a> {
-    /// [`is_cloud_only`] of the metadata of a path.
+    /// [`is_not_downloaded`] of the metadata of a path.
     cloud: &'a dyn Fn(&Path, &fs::Metadata) -> bool,
     open: &'a dyn Fn(&Path) -> io::Result<Option<fs::File>>,
     /// [`list_archive`].
@@ -281,7 +248,7 @@ struct Access<'a> {
 impl Access<'static> {
     fn real() -> Self {
         Access {
-            cloud: &|_, md| is_cloud_only(md),
+            cloud: &|_, md| is_not_downloaded(md),
             open: &crate::platform::open_source,
             index: &list_archive,
             compare: &holds,
@@ -1997,21 +1964,6 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let scan = Scan::spawn(t.path().join("no"), now(), Options::default());
         assert!(matches!(last(&scan), Msg::Failed(e) if !e.is_empty()));
-    }
-
-    #[test]
-    fn cloud_only_is_read_from_the_flags_and_attributes() {
-        // SF_DATALESS
-        assert!(dataless_flags(0x4000_0000));
-        assert!(dataless_flags(0x4000_0020));
-        assert!(!dataless_flags(0));
-        assert!(!dataless_flags(0x8020));
-        // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
-        for a in [0x1000, 0x4_0000, 0x40_0000] {
-            assert!(recall_attributes(a | 0x20), "{a:#x}");
-        }
-        // ARCHIVE, REPARSE_POINT, PINNED
-        assert!(!recall_attributes(0x20 | 0x400 | 0x8_0000));
     }
 
     #[test]

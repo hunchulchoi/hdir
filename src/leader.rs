@@ -73,10 +73,11 @@ pub struct Leader {
     pub services: Group,
     pub favorites: Group,
     pub aliases: Group,
+    pub locations: Group,
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 9] = [
+pub const MENUS: [(Context, &str); 10] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -86,6 +87,7 @@ pub const MENUS: [(Context, &str); 9] = [
     (Context::Services, "keys.leader_services"),
     (Context::Favorites, "keys.leader_favorites"),
     (Context::Aliases, "keys.leader_aliases"),
+    (Context::Locations, "keys.leader_locations"),
 ];
 
 /// A key as the menu sees it.
@@ -94,6 +96,10 @@ pub enum NavKey {
     Char(char),
     Esc,
     Backspace,
+    /// The left arrow: back, like Backspace.
+    Left,
+    /// The right, up and down arrows: they do nothing in the menu.
+    Arrow,
     /// Anything else (a function key, Enter, an Alt chord...).
     Other,
 }
@@ -232,6 +238,13 @@ impl Cmd {
                             | A::AddLabeled
                             | A::AddPair
                             | A::AddPairLabeled
+                    )
+            }
+            (Context::Locations, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Cancel | A::AddLabeled | A::Rename | A::Delete | A::Edit
                     )
             }
             (Context::Aliases, Cmd::Action(a)) => {
@@ -807,6 +820,20 @@ fn aliases_menu() -> Group {
     ])
 }
 
+fn locations_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('4', A::Edit, "에디터", "Editor"),
+        f('8', A::Delete, "삭제", "Delete"),
+        f('9', A::Cancel, "닫기", "Close"),
+        named('a', A::AddLabeled, "추가", "Add"),
+        named('e', A::Rename, "편집", "Edit"),
+        named('d', A::Delete, "삭제", "Delete"),
+        named('o', A::Edit, "에디터로 열기", "Open in editor"),
+        named('x', A::Cancel, "닫기", "Close"),
+    ])
+}
+
 impl Leader {
     /// The built-in menu of a context; `None` for a context without one.
     pub fn default_menu(ctx: Context) -> Option<Group> {
@@ -820,6 +847,7 @@ impl Leader {
             Context::Services => Some(services_menu()),
             Context::Favorites => Some(favorites_menu()),
             Context::Aliases => Some(aliases_menu()),
+            Context::Locations => Some(locations_menu()),
             _ => None,
         }
     }
@@ -837,6 +865,7 @@ impl Leader {
             Context::Services => Some(&self.services),
             Context::Favorites => Some(&self.favorites),
             Context::Aliases => Some(&self.aliases),
+            Context::Locations => Some(&self.locations),
             _ => None,
         }
     }
@@ -851,6 +880,7 @@ impl Leader {
             Context::Services => &mut self.services,
             Context::Favorites => &mut self.favorites,
             Context::Aliases => &mut self.aliases,
+            Context::Locations => &mut self.locations,
             _ => &mut self.panel,
         }
     }
@@ -878,6 +908,7 @@ impl Default for Leader {
             services: services_menu(),
             favorites: favorites_menu(),
             aliases: aliases_menu(),
+            locations: locations_menu(),
         }
     }
 }
@@ -886,15 +917,20 @@ impl Nav {
     /// Take a key: enter a group, go back, or finish.
     pub fn press(&mut self, root: &Group, leader: &[char], key: NavKey) -> Step {
         match key {
-            NavKey::Esc => Step::Close,
             NavKey::Char(c) if leader.contains(&c) => Step::Close,
-            NavKey::Backspace => {
+            NavKey::Esc | NavKey::Backspace => {
                 if self.path.pop().is_some() {
                     Step::Stay
                 } else {
                     Step::Close
                 }
             }
+            // back too, but never out of the menu
+            NavKey::Left => {
+                self.path.pop();
+                Step::Stay
+            }
+            NavKey::Arrow => Step::Stay,
             NavKey::Char(c) => match self.group(root).get(c).map(|i| &i.node) {
                 Some(Node::Cmd(cmd)) => Step::Run(*cmd),
                 Some(Node::Group(_)) => {
@@ -1109,6 +1145,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_services.as_ref(),
         cfg.leader_favorites.as_ref(),
         cfg.leader_aliases.as_ref(),
+        cfg.leader_locations.as_ref(),
     ];
     for ((ctx, name), value) in MENUS.into_iter().zip(tables) {
         let Some(value) = value else { continue };
@@ -1157,10 +1194,14 @@ pub fn render(
     theme: &crate::theme::Theme,
 ) {
     let hint = if nav.path.is_empty() {
-        t("키를 누르면 실행 · Esc 닫기", "a key runs it · Esc closes")
+        t("키를 누르면 실행 · Esc 닫기", "a key runs it · Esc closes").to_string()
     } else {
-        t("Backspace 뒤로 · Esc 닫기", "Backspace back · Esc closes")
+        crate::tr!(
+            "← Esc 이전 메뉴 · {leader} 닫기",
+            "← Esc back · {leader} closes"
+        )
     };
+    let hint = hint.as_str();
     let title = nav.title(root, leader);
     let group = nav.group(root);
     let bands = bands(group);
@@ -1245,6 +1286,7 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
         (Context::Services, t("서비스", "Services")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
         (Context::Aliases, t("별칭", "Aliases")),
+        (Context::Locations, t("드라이브·서버", "Drives & servers")),
     ];
     let mut out = Vec::new();
     for (ctx, name) in views {
@@ -1824,13 +1866,65 @@ mod tests {
     }
 
     #[test]
-    fn esc_and_the_leader_keys_close() {
+    fn the_leader_keys_close_from_any_level() {
         let root = panel();
-        for k in [NavKey::Esc, NavKey::Char('\\'), NavKey::Char('₩')] {
+        for k in [NavKey::Char('\\'), NavKey::Char('₩')] {
+            for enter in ["", "s"] {
+                let mut nav = Nav::default();
+                for c in enter.chars() {
+                    press(&mut nav, &root, NavKey::Char(c));
+                }
+                assert_eq!(press(&mut nav, &root, k), Step::Close, "{k:?} {enter}");
+            }
+        }
+    }
+
+    #[test]
+    fn left_esc_and_backspace_go_back_from_a_submenu() {
+        let root = panel();
+        for k in [NavKey::Left, NavKey::Esc, NavKey::Backspace] {
             let mut nav = Nav::default();
             press(&mut nav, &root, NavKey::Char('s'));
-            assert_eq!(press(&mut nav, &root, k), Step::Close, "{k:?}");
+            assert_eq!(press(&mut nav, &root, k), Step::Stay, "{k:?}");
+            assert!(nav.path.is_empty(), "{k:?}");
         }
+    }
+
+    #[test]
+    fn a_nested_submenu_goes_back_one_level_at_a_time() {
+        let root = root(vec![group(
+            'a',
+            "가",
+            "A",
+            vec![group('b', "나", "B", vec![act('m', Action::Monitor)])],
+        )]);
+        let mut nav = Nav::default();
+        press(&mut nav, &root, NavKey::Char('a'));
+        press(&mut nav, &root, NavKey::Char('b'));
+        assert_eq!(press(&mut nav, &root, NavKey::Left), Step::Stay);
+        assert_eq!(nav.path, vec!['a']);
+        assert_eq!(press(&mut nav, &root, NavKey::Esc), Step::Stay);
+        assert!(nav.path.is_empty());
+        assert_eq!(press(&mut nav, &root, NavKey::Esc), Step::Close);
+    }
+
+    #[test]
+    fn esc_closes_at_the_top_and_the_left_arrow_does_nothing_there() {
+        let root = panel();
+        let mut nav = Nav::default();
+        assert_eq!(press(&mut nav, &root, NavKey::Esc), Step::Close);
+        assert_eq!(press(&mut nav, &root, NavKey::Left), Step::Stay);
+        assert!(nav.path.is_empty());
+    }
+
+    #[test]
+    fn the_other_arrows_do_nothing_at_any_level() {
+        let root = panel();
+        let mut nav = Nav::default();
+        assert_eq!(press(&mut nav, &root, NavKey::Arrow), Step::Stay);
+        press(&mut nav, &root, NavKey::Char('s'));
+        assert_eq!(press(&mut nav, &root, NavKey::Arrow), Step::Stay);
+        assert_eq!(nav.path, vec!['s']);
     }
 
     #[test]
@@ -1934,9 +2028,77 @@ mod tests {
             assert!(text.contains("n Name"), "{text}");
             assert!(text.contains("r Reverse"), "{text}");
             assert!(!text.contains("Monitor"), "only the group: {text}");
-            assert!(text.contains("Backspace"), "{text}");
+            assert!(
+                text.contains("\u{2190} Esc back \u{b7} \\ closes"),
+                "{text}"
+            );
             assert!(text.contains('\u{2534}'), "the same table: {text}");
         });
+    }
+
+    #[test]
+    fn the_hint_names_the_way_back_and_the_users_leader_key() {
+        use crate::i18n::{Lang, with_lang};
+        let root = panel();
+        let mut nav = Nav::default();
+        nav.press(&root, &[','], NavKey::Char('s'));
+        for (lang, top, sub) in [
+            (
+                Lang::Ko,
+                "키를 누르면 실행 · Esc 닫기",
+                "← Esc 이전 메뉴 · , 닫기",
+            ),
+            (
+                Lang::En,
+                "a key runs it · Esc closes",
+                "← Esc back · , closes",
+            ),
+        ] {
+            with_lang(lang, || {
+                let theme = crate::theme::builtin("mdir").unwrap();
+                for (nav, want) in [(&Nav::default(), top), (&nav, sub)] {
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+                    term.draw(|f| render(f, nav, &root, ',', &theme)).unwrap();
+                    let buf = term.backend().buffer().clone();
+                    let mut text = String::new();
+                    for y in 0..24 {
+                        let mut x = 0;
+                        while x < 80 {
+                            let sym = buf[(x, y)].symbol();
+                            text.push_str(sym);
+                            x += u16::try_from(sym.width().max(1)).unwrap();
+                        }
+                        text.push('\n');
+                    }
+                    assert!(text.contains(want), "{want}\n{text}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_whole_hint_fits_every_submenu_at_80x24_and_60x18() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        for (lang, want) in [
+            (Lang::Ko, "← Esc 이전 메뉴 · \\ 닫기"),
+            (Lang::En, "← Esc back · \\ closes"),
+        ] {
+            with_lang(lang, || {
+                for (w, h) in [(80, 24), (60, 18), (80, 14)] {
+                    for (ctx, _) in MENUS {
+                        let root = l.menu_for(ctx).unwrap();
+                        for it in &root.items {
+                            if let Node::Group(_) = it.node {
+                                let text = screen(&l, ctx, &it.key.to_string(), w, h);
+                                assert!(text.contains(want), "{w}x{h} {ctx:?}\n{text}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// Lines of the box, borders and rows alike.
@@ -2095,7 +2257,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 15] = [
+    const SCREENS: [(Context, Context); 16] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -2105,6 +2267,7 @@ mod tests {
         (Context::Services, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
+        (Context::Locations, Context::Menu),
         // no menu: every function needs a plain key
         (Context::Tree, Context::Tree),
         (Context::Compare, Context::Compare),
@@ -2146,6 +2309,7 @@ mod tests {
                 (A::Delete, "favorites only: in their menu"),
                 (A::ItemUp, "favorites only: in their menu"),
                 (A::ItemDown, "favorites only: in their menu"),
+                (A::Edit, "the drives and servers list only: in its menu"),
             ],
             _ => &[],
         }
