@@ -269,7 +269,11 @@ impl MonitorPane {
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
-        if !self.typing_now() && key.modifiers.is_empty() {
+        // a symbol may come with Shift
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if !self.typing_now() && !chord {
             match key.code {
                 KeyCode::Char(']') => {
                     self.step_tab(1);
@@ -1963,6 +1967,27 @@ mod tests {
         while !ok() {
             assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A symbol may come with Shift.
+    #[test]
+    fn the_tab_keys_typed_with_shift_switch_tabs_and_a_chord_does_not() {
+        let (mut pane, _seen) = counting_pane(Tab::Ports);
+        let first = pane.tab();
+        pane.key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_ne!(pane.tab(), first);
+        pane.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(pane.tab(), first);
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            pane.key(KeyEvent::new(KeyCode::Char(']'), mods), &km());
+            assert_eq!(pane.tab(), first, "{mods:?}");
         }
     }
 

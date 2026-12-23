@@ -13,9 +13,9 @@ use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{Ime, WindowEvent};
+use winit::event::{Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::ending::{QuitFrom, Session, quit_asked};
@@ -131,7 +131,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         surface_size: None,
         cell: CellSize { w: 0, h: 0 },
         redraws: Redraws::new(),
-        mods: ModifiersState::empty(),
+        mods: Modifiers::default(),
         ime: winit_keys::ImeGate::default(),
         dumped: false,
         #[cfg(target_os = "macos")]
@@ -241,7 +241,7 @@ struct Gui<'a> {
     cell: CellSize,
     /// Every decision about when and how to draw; this file carries them out.
     redraws: Redraws,
-    mods: ModifiersState,
+    mods: Modifiers,
     ime: winit_keys::ImeGate,
     dumped: bool,
     /// Cmd+Q and the application menu's Quit.
@@ -338,7 +338,12 @@ impl Gui<'_> {
         true
     }
 
-    /// Option is Alt: macOS's input method stays out of its chords.
+    /// The modifiers held, as hdir counts them.
+    fn held(&self) -> input::GuiMods {
+        winit_keys::held_of(&self.mods, cfg!(target_os = "macos"))
+    }
+
+    /// The left Option is Alt: macOS's input method stays out of its chords.
     fn gate_ime(&mut self) {
         // elsewhere the input method is never switched after the window is made
         if !cfg!(target_os = "macos") {
@@ -346,7 +351,7 @@ impl Gui<'_> {
         }
         // asked only with a window, so what the gate remembers was applied
         if let Some(w) = &self.window
-            && let Some(allowed) = self.ime.switch(self.mods.alt_key())
+            && let Some(allowed) = self.ime.switch(self.held().alt)
         {
             w.set_ime_allowed(allowed);
         }
@@ -375,11 +380,9 @@ impl Gui<'_> {
                 self.feed(ev.into_iter().collect());
             }
             WindowEvent::ModifiersChanged(m) => {
-                let (old, new) = (
-                    winit_keys::gui_mods(self.mods),
-                    winit_keys::gui_mods(m.state()),
-                );
-                self.mods = m.state();
+                let old = self.held();
+                self.mods = m;
+                let new = self.held();
                 self.gate_ime();
                 // Alt or Ctrl held alone shows its key list; while input is
                 // held back only a release gets through (it can only close)
@@ -393,8 +396,8 @@ impl Gui<'_> {
             // a modifier let go while another window had the focus is never
             // reported: the list must not stay for it
             WindowEvent::Focused(false) => {
-                let old = winit_keys::gui_mods(self.mods);
-                self.mods = ModifiersState::empty();
+                let old = self.held();
+                self.mods = Modifiers::default();
                 self.gate_ime();
                 self.feed(input::modifier_events(old, input::GuiMods::default()));
             }
@@ -403,7 +406,7 @@ impl Gui<'_> {
                 is_synthetic,
                 ..
             } => {
-                let mods = winit_keys::gui_mods(self.mods);
+                let mods = self.held();
                 if !winit_keys::is_real_key(is_synthetic)
                     || !self.redraws.accepts_input()
                     || winit_keys::is_alt_code_digit(
@@ -419,7 +422,7 @@ impl Gui<'_> {
                     &event.logical_key,
                     &key_without_modifiers(&event),
                     event.physical_key,
-                    self.mods.super_key(),
+                    self.mods.state().super_key(),
                     mods,
                     cfg!(target_os = "macos"),
                 );
@@ -603,12 +606,12 @@ fn window_attributes() -> WindowAttributes {
         use winit::platform::windows::WindowAttributesExtWindows;
         attrs.with_taskbar_icon(load_winit_icon(64))
     };
-    // Option is Alt, as hdir's keys need: no symbols and no dead keys, which
-    // the input method would otherwise keep to itself
+    // the left Option is Alt, as hdir's keys need; the right one still types
+    // symbols and accents
     #[cfg(target_os = "macos")]
     let attrs = {
-        use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS};
-        attrs.with_option_as_alt(OptionAsAlt::Both)
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs.with_option_as_alt(winit_keys::OPTION_AS_ALT)
     };
     attrs
 }
