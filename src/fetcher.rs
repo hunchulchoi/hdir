@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 /// What a provider says about a batch of names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub struct Fetched<T> {
     pub active: bool,
     /// A short text for the panel (the branch).
     pub label: Option<String>,
+    /// What the notes leave out, or why there are none.
+    pub note: Option<String>,
 }
 
 impl<T> Fetched<T> {
@@ -35,6 +37,7 @@ impl<T> Fetched<T> {
             complete: true,
             active: false,
             label: None,
+            note: None,
         }
     }
 }
@@ -48,8 +51,10 @@ pub struct FetchResult<T> {
     pub fetched: Fetched<T>,
 }
 
-/// `(folder, names)` to notes; runs on the worker thread.
-pub type Provider<T> = Arc<dyn Fn(&Path, &[OsString]) -> Fetched<T> + Send + Sync>;
+/// `(folder, names, stop)` to notes; runs on the worker thread. `stop` says
+/// that no panel shows the folder any more: the answer will not be used.
+pub type Provider<T> =
+    Arc<dyn Fn(&Path, &[OsString], &dyn Fn() -> bool) -> Fetched<T> + Send + Sync>;
 
 /// The notes one panel knows, and what it has already asked for.
 #[derive(Debug, Clone)]
@@ -63,6 +68,7 @@ pub struct Notes<T> {
     refreshed: bool,
     active: bool,
     label: Option<String>,
+    note: Option<String>,
     map: HashMap<OsString, T>,
 }
 
@@ -76,6 +82,7 @@ impl<T> Default for Notes<T> {
             refreshed: false,
             active: false,
             label: None,
+            note: None,
             map: HashMap::new(),
         }
     }
@@ -128,10 +135,12 @@ impl<T> Notes<T> {
         let changed = next != self.map
             || self.active != f.active
             || self.label != f.label
+            || self.note != f.note
             || !self.refreshed && !self.map.is_empty();
         self.map = next;
         self.active = f.active;
         self.label = f.label;
+        self.note = f.note;
         self.complete |= f.complete;
         self.refreshed = true;
         changed
@@ -154,6 +163,10 @@ impl<T> Notes<T> {
         self.label.as_deref()
     }
 
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
     pub fn get(&self, name: &OsStr) -> Option<&T> {
         self.map.get(name)
     }
@@ -166,12 +179,16 @@ struct Request {
     names: Vec<OsString>,
 }
 
+/// The folder each panel shows (`None`: one without notes).
+type Shown = Arc<Mutex<HashMap<usize, Option<PathBuf>>>>;
+
 /// One worker thread (started with the first request) computing notes.
 pub struct Fetcher<T> {
     provider: Provider<T>,
     tx: Option<Sender<Request>>,
     done_tx: Sender<FetchResult<T>>,
     rx: Receiver<FetchResult<T>>,
+    shown: Shown,
 }
 
 impl<T: Send + 'static> Fetcher<T> {
@@ -182,6 +199,16 @@ impl<T: Send + 'static> Fetcher<T> {
             tx: None,
             done_tx,
             rx,
+            shown: Shown::default(),
+        }
+    }
+
+    /// Panel `key` shows `dir` now: work for a folder no panel shows is
+    /// given up.
+    pub fn look(&self, key: usize, dir: Option<&Path>) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        if shown.get(&key).map(Option::as_deref) != Some(dir) {
+            shown.insert(key, dir.map(Path::to_path_buf));
         }
     }
 
@@ -191,7 +218,8 @@ impl<T: Send + 'static> Fetcher<T> {
             let (tx, queries) = channel::<Request>();
             let provider = self.provider.clone();
             let done = self.done_tx.clone();
-            std::thread::spawn(move || worker(queries, provider, done));
+            let shown = self.shown.clone();
+            std::thread::spawn(move || worker(queries, provider, done, shown));
             tx
         });
         let _ = tx.send(Request {
@@ -208,7 +236,12 @@ impl<T: Send + 'static> Fetcher<T> {
     }
 }
 
-fn worker<T>(queries: Receiver<Request>, provider: Provider<T>, done: Sender<FetchResult<T>>) {
+fn worker<T>(
+    queries: Receiver<Request>,
+    provider: Provider<T>,
+    done: Sender<FetchResult<T>>,
+    shown: Shown,
+) {
     while let Ok(first) = queries.recv() {
         // what piled up while the last batch ran: per panel only the newest
         // listing is worth answering; batches of one listing are joined
@@ -227,7 +260,12 @@ fn worker<T>(queries: Receiver<Request>, provider: Provider<T>, done: Sender<Fet
             }
         }
         for q in batch {
-            let fetched = provider(&q.dir, &q.names);
+            let stop = || {
+                let shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+                let at = |d: &Option<PathBuf>| d.as_ref() == Some(&q.dir);
+                shown.contains_key(&q.key) && !shown.values().any(at)
+            };
+            let fetched = provider(&q.dir, &q.names, &stop);
             let res = FetchResult {
                 key: q.key,
                 dir: q.dir,
@@ -262,6 +300,7 @@ mod tests {
                 complete,
                 active: true,
                 label: None,
+                note: None,
             },
         }
     }
@@ -355,15 +394,18 @@ mod tests {
     fn the_worker_answers_off_the_calling_thread_and_starts_lazily() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let mut f = Fetcher::new(Arc::new(move |_d: &Path, names: &[OsString]| {
-            c.fetch_add(1, Ordering::SeqCst);
-            Fetched {
-                notes: names.iter().map(|n| (n.clone(), 1u8)).collect(),
-                complete: false,
-                active: true,
-                label: None,
-            }
-        }));
+        let mut f = Fetcher::new(Arc::new(
+            move |_d: &Path, names: &[OsString], _: &dyn Fn() -> bool| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Fetched {
+                    notes: names.iter().map(|n| (n.clone(), 1u8)).collect(),
+                    complete: false,
+                    active: true,
+                    label: None,
+                    note: None,
+                }
+            },
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         f.submit(0, PathBuf::from("/d"), 1, names(&["a", "b"]));
         let got = wait_results(&f, 1);
@@ -374,16 +416,46 @@ mod tests {
     }
 
     #[test]
+    fn work_for_a_folder_that_no_panel_shows_is_told_to_stop() {
+        let (tx, rx) = channel::<bool>();
+        let (go, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let mut f: Fetcher<char> = Fetcher::new(Arc::new(move |_, _, stop| {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            let _ = tx.send(stop());
+            Fetched::inactive()
+        }));
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let stopped = |f: &mut Fetcher<char>, look: &dyn Fn(&Fetcher<char>)| {
+            f.look(0, Some(a));
+            f.submit(0, a.into(), 1, names(&["x"]));
+            look(f);
+            go.send(()).unwrap();
+            rx.recv_timeout(Duration::from_secs(60)).unwrap()
+        };
+        assert!(!stopped(&mut f, &|_| ()));
+        assert!(stopped(&mut f, &|f| f.look(0, Some(b))));
+        assert!(stopped(&mut f, &|f| f.look(0, None)));
+        // the other panel shows it
+        assert!(!stopped(&mut f, &|f| {
+            f.look(1, Some(a));
+            f.look(0, Some(b));
+        }));
+    }
+
+    #[test]
     fn requests_that_piled_up_keep_only_the_newest_listing_per_panel() {
         let (gate_tx, gate_rx) = channel::<()>();
         let gate = Mutex::new(gate_rx);
         let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
         let s = seen.clone();
-        let mut f = Fetcher::new(Arc::new(move |_d: &Path, names: &[OsString]| {
-            s.lock().unwrap().push(names.len());
-            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
-            Fetched::<u8>::inactive()
-        }));
+        let mut f = Fetcher::new(Arc::new(
+            move |_d: &Path, names: &[OsString], _: &dyn Fn() -> bool| {
+                s.lock().unwrap().push(names.len());
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                Fetched::<u8>::inactive()
+            },
+        ));
         f.submit(0, PathBuf::from("/d"), 1, names(&["a"]));
         // wait until the worker is inside the provider with the first one
         let end = Instant::now() + Duration::from_secs(30);

@@ -12,7 +12,7 @@ fn recording(
 ) -> (Provider<Badge>, Calls) {
     let calls: Calls = Arc::default();
     let c = Arc::clone(&calls);
-    let p: Provider<Badge> = Arc::new(move |d: &Path, n: &[OsString]| {
+    let p: Provider<Badge> = Arc::new(move |d: &Path, n: &[OsString], _: &dyn Fn() -> bool| {
         c.lock().unwrap().push((d.to_path_buf(), n.to_vec()));
         f(d, n)
     });
@@ -25,6 +25,7 @@ fn modified_f_txt(_d: &Path, _n: &[OsString]) -> Fetched<Badge> {
         complete: true,
         active: true,
         label: Some("main".into()),
+        note: None,
     }
 }
 
@@ -92,6 +93,7 @@ fn only_the_visible_names_are_requested_and_scrolling_asks_for_the_new_ones() {
         complete: false,
         active: true,
         label: None,
+        note: None,
     });
     app.set_badge_provider(Some(p));
     tick_until(&mut app, |_| !names_for(&calls, &a).is_empty());
@@ -148,6 +150,7 @@ fn an_answer_for_the_folder_left_behind_is_dropped() {
             complete: true,
             active: true,
             label: None,
+            note: None,
         }
     });
     // the other panel has nothing to ask for
@@ -278,4 +281,37 @@ fn a_real_repository_gets_its_badges_after_the_tick() {
     assert_eq!(m.get(OsStr::new("debug.log")), Some(&Badge::Ignored));
     assert_eq!(m.label(), Some("main"));
     assert!(!app.panels[1].marks.active(), "the other folder is no repo");
+}
+
+/// The provider of `a` works until it is told to stop.
+#[test]
+fn leaving_the_folder_or_showing_something_else_stops_the_work_for_it() {
+    let up = |app: &mut App| {
+        press(app, KeyCode::Enter); // on `..`
+        settle(app);
+    };
+    let off = |app: &mut App| app.settings.ui.git_status = false;
+    for leave in [up as fn(&mut App), off] {
+        let (_t, mut app, a) = many();
+        let (began, stopped) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(false)));
+        let (n, s) = (began.clone(), stopped.clone());
+        app.set_badge_provider(Some(Arc::new(
+            move |d: &Path, _: &[OsString], stop: &dyn Fn() -> bool| {
+                if d == a {
+                    *n.lock().unwrap() += 1;
+                    let end = Instant::now() + Duration::from_secs(20);
+                    while !stop() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    *s.lock().unwrap() = stop();
+                }
+                Fetched::inactive()
+            },
+        )));
+        tick_until(&mut app, |_| *began.lock().unwrap() == 1);
+        tick_some(&mut app);
+        assert!(!*stopped.lock().unwrap(), "it is on screen");
+        leave(&mut app);
+        tick_until(&mut app, |_| *stopped.lock().unwrap());
+    }
 }

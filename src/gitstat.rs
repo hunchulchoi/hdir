@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::fetcher::{Fetched, Provider};
+use crate::gitcloud::{self, Ask, Budget, Halt};
 
 /// How long one git process may take before it is killed.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
@@ -201,8 +202,9 @@ pub fn neutralize_args(names: &[String]) -> Vec<OsString> {
 }
 
 /// Arguments of the status of `dir` and what is below it, with the filter
-/// drivers `filters` (see [`parse_filter_names`]) switched off.
-pub fn status_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
+/// drivers `filters` (see [`parse_filter_names`]) switched off, without the
+/// files `left_out` (paths below `dir`).
+pub fn status_args(dir: &Path, filters: &[String], left_out: &[OsString]) -> Vec<OsString> {
     let mut a = base_args(dir);
     a.extend(neutralize_args(filters));
     // rename detection reads old blobs: with a missing one a promisor
@@ -224,6 +226,15 @@ pub fn status_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
         ]
         .map(OsString::from),
     );
+    a.extend(left_out.iter().map(|p| gitcloud::left_out_arg(p)));
+    a
+}
+
+/// Arguments that list the tracked files below `dir`; none of them is read.
+pub fn files_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
+    let mut a = base_args(dir);
+    a.extend(neutralize_args(filters));
+    a.extend(["ls-files", "-z", "--", "."].map(OsString::from));
     a
 }
 
@@ -363,6 +374,37 @@ pub struct Ran {
     pub truncated: bool,
 }
 
+/// What a child reads is never downloaded for it (macOS): reading a file
+/// that is away fails instead. Behind [`gitcloud`], which asks before.
+#[cfg(target_os = "macos")]
+mod no_downloads {
+    use std::os::unix::process::CommandExt;
+
+    // sys/resource.h
+    const MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+    const SCOPE_PROCESS: libc::c_int = 0;
+    const OFF: libc::c_int = 1;
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    pub fn in_child(cmd: &mut std::process::Command) {
+        // SAFETY: between fork and exec only this thin wrapper of one system
+        // call is made; it takes no lock and allocates nothing. A failure
+        // changes nothing.
+        unsafe {
+            cmd.pre_exec(|| {
+                setiopolicy_np(MATERIALIZE_DATALESS_FILES, SCOPE_PROCESS, OFF);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Run `program` and take its output; `None` when it cannot start or does
 /// not finish within `timeout` (then it is ended). Output past `cap` is
 /// cut and the process ended. Never waits unbounded: not for the exit
@@ -398,6 +440,11 @@ pub fn run_capture_env(
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        // these change what the paths of a command mean
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -405,6 +452,8 @@ pub fn run_capture_env(
     // terminal's signals do not reach it (see `preview_hook::kill_live`)
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(target_os = "macos")]
+    no_downloads::in_child(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
     crate::preview_hook::register_live(pid);
@@ -541,9 +590,20 @@ enum Verdict {
     Repo(Probe, Vec<String>),
 }
 
+/// What is known of the files git would read for a folder.
+#[derive(Debug, Clone)]
+enum Files {
+    /// No provider syncs the folder: nothing is asked.
+    Plain,
+    /// All there but these.
+    Away(Vec<OsString>),
+    Halt(Halt),
+}
+
 #[derive(Default)]
 struct State {
     verdicts: HashMap<PathBuf, (Instant, Verdict)>,
+    files: HashMap<PathBuf, (Instant, Files)>,
     /// A folder or repository root left alone until then.
     backoff: HashMap<PathBuf, Instant>,
     /// The last good answer per folder.
@@ -554,6 +614,7 @@ struct State {
 pub struct Git {
     runner: Runner,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    cloud: Option<Ask>,
     state: Mutex<State>,
 }
 
@@ -562,12 +623,19 @@ impl Git {
         Git {
             runner,
             clock,
+            cloud: None,
             state: Mutex::new(State::default()),
         }
     }
 
     pub fn system() -> Git {
-        Git::new(system_runner(), Arc::new(Instant::now))
+        Git::new(system_runner(), Arc::new(Instant::now)).with_cloud(Ask::on(crate::cloud::here()))
+    }
+
+    /// Ask about files that are not downloaded before git reads them.
+    pub fn with_cloud(mut self, cloud: Option<Ask>) -> Git {
+        self.cloud = cloud;
+        self
     }
 
     /// The badges of `dir`.
@@ -599,10 +667,51 @@ impl Git {
     /// A git that answers late keeps the last good answer on screen and is
     /// left alone for [`BACKOFF`].
     pub fn fetch(&self, dir: &Path) -> Fetched<Badge> {
+        self.fetch_until(dir, &|| false)
+    }
+
+    /// [`Git::fetch`], given up when `stop` says so.
+    ///
+    /// In a cloud folder the files git would read are asked about first (see
+    /// [`gitcloud`]): a few that are not downloaded are left out, otherwise
+    /// status is not run and the panel says why. When too many are to be
+    /// asked it is not run either: missing badges are a nuisance, a download
+    /// of gigabytes for looking at a folder is worse.
+    pub fn fetch_until(&self, dir: &Path, stop: &dyn Fn() -> bool) -> Fetched<Badge> {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.backoff.get(dir).is_some_and(|until| *until > now) {
             return Self::stale(&st, dir);
+        }
+        let mut budget = Budget {
+            left: gitcloud::MAX_ASKED,
+            end: now + gitcloud::MAX_TIME,
+            clock: &*self.clock,
+            stop,
+        };
+        let known = st.files.get(dir);
+        let known = known.filter(|(at, _)| now.duration_since(*at) < FILES_TTL);
+        let mut files = known.map(|(_, f)| f.clone());
+        if files.is_none() {
+            // before the first question: that reads `.git` as well
+            files = match &self.cloud {
+                Some(ask) if (ask.synced)(dir) => {
+                    // git goes by the real folder, a panel by a link to it
+                    let real = crate::cloud::resolved(dir);
+                    let halt = gitcloud::check_repository(&real, ask, &mut budget).err();
+                    halt.map(Files::Halt)
+                }
+                _ => Some(Files::Plain),
+            };
+            if let Some(f) = &files {
+                Self::remember(&mut st, dir, now, f);
+            }
+        }
+        if let Some(Files::Halt(why)) = files {
+            return Self::halted(why);
+        }
+        if stop() {
+            return Self::halted(Halt::Stopped);
         }
         let verdict = match st.verdicts.get(dir) {
             Some((at, v)) if now.duration_since(*at) < VERDICT_TTL => v.clone(),
@@ -626,8 +735,37 @@ impl Git {
         {
             return Self::stale(&st, dir);
         }
+        let files = match (files, &self.cloud) {
+            (None, Some(_)) if stop() => Files::Halt(Halt::Stopped),
+            (None, Some(ask)) => {
+                let list = (self.runner)(&files_args(dir, &filters));
+                let Some(list) = list.filter(|r| r.code == Some(0) || r.truncated) else {
+                    st.backoff.insert(probe.root.clone(), now + BACKOFF);
+                    return Self::stale(&st, dir);
+                };
+                // (git had a limit of its own)
+                budget.end = (self.clock)() + gitcloud::MAX_TIME;
+                let files = if list.truncated {
+                    Files::Halt(Halt::TooMany)
+                } else {
+                    gitcloud::tracked_away(dir, &list.out, ask, &mut budget)
+                        .map_or_else(Files::Halt, Files::Away)
+                };
+                Self::remember(&mut st, dir, now, &files);
+                files
+            }
+            (files, _) => files.unwrap_or(Files::Plain),
+        };
+        let left_out = match files {
+            Files::Plain => Vec::new(),
+            Files::Away(names) => names,
+            Files::Halt(why) => return Self::halted(why),
+        };
+        if stop() {
+            return Self::halted(Halt::Stopped);
+        }
         // (the lock is held while git runs: one worker asks, nobody waits)
-        let ran = (self.runner)(&status_args(dir, &filters));
+        let ran = (self.runner)(&status_args(dir, &filters, &left_out));
         let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
             st.backoff.insert(probe.root.clone(), now + BACKOFF);
             return Self::stale(&st, dir);
@@ -643,12 +781,32 @@ impl Git {
             complete: true,
             active: true,
             label: parsed.branch,
+            note: gitcloud::left_out_note(left_out.len()),
         };
         if st.last.len() >= 64 {
             st.last.clear();
         }
         st.last.insert(dir.to_path_buf(), fetched.clone());
         fetched
+    }
+
+    fn remember(st: &mut State, dir: &Path, now: Instant, files: &Files) {
+        if matches!(files, Files::Halt(Halt::Stopped)) {
+            return;
+        }
+        if st.files.len() >= 64 {
+            st.files.clear();
+        }
+        st.files.insert(dir.to_path_buf(), (now, files.clone()));
+    }
+
+    /// No status was run: no badges, and the panel says why.
+    fn halted(why: Halt) -> Fetched<Badge> {
+        Fetched {
+            active: why != Halt::Stopped,
+            note: gitcloud::halt_note(why),
+            ..Fetched::inactive()
+        }
     }
 
     /// The last good answer for `dir`, or no badges.
@@ -691,16 +849,24 @@ pub fn fetch(dir: &Path, _names: &[OsString]) -> Fetched<Badge> {
     Git::system().fetch(dir)
 }
 
+/// How long it is believed which files are not downloaded: over a burst of
+/// listings, not over a user's "free up space" and a reload.
+pub const FILES_TTL: Duration = Duration::from_secs(5);
+
 /// The provider for [`crate::fetcher::Fetcher`]: one [`Git`] for the whole
 /// run, so the probe, the backoff and the last answers are kept.
 pub fn provider() -> Provider<Badge> {
-    let git = Arc::new(Git::system());
-    Arc::new(move |dir, _| git.fetch(dir))
+    provider_of(Git::system())
+}
+
+fn provider_of(git: Git) -> Provider<Badge> {
+    Arc::new(move |dir, _, stop| git.fetch_until(dir, stop))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gitcloud::Look;
 
     fn os(s: &str) -> OsString {
         OsString::from(s)
@@ -732,7 +898,7 @@ mod tests {
 
     #[test]
     fn the_status_command_is_limited_to_the_folder_and_safe() {
-        let args = status_args(Path::new("/tmp/a b"), &[]);
+        let args = status_args(Path::new("/tmp/a b"), &[], &[]);
         let s: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -772,7 +938,7 @@ mod tests {
         ] {
             let a = probe_args(Path::new(name));
             assert!(a.contains(&os(name)), "{name}: {a:?}");
-            let b = status_args(Path::new(name), &[]);
+            let b = status_args(Path::new(name), &[], &[]);
             assert_eq!(b.iter().filter(|x| **x == os(name)).count(), 1);
             let at = b.iter().position(|x| *x == os("-C")).unwrap();
             assert_eq!(b[at + 1], os(name));
@@ -973,7 +1139,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn git_available() -> bool {
         std::process::Command::new("git")
             .arg("--version")
@@ -981,7 +1146,6 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
-    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         let st = std::process::Command::new("git")
             .arg("-C")
@@ -1245,7 +1409,7 @@ mod tests {
         );
         let r = run_capture(
             OsStr::new("git"),
-            &status_args(&repo, &[]),
+            &status_args(&repo, &[], &[]),
             TIMEOUT,
             OUTPUT_CAP,
         );
@@ -1632,7 +1796,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         .collect();
         assert_eq!(a, want);
         // and they are part of the status command, before `status`
-        let s: Vec<String> = status_args(Path::new("/r"), &["lfs".into()])
+        let s: Vec<String> = status_args(Path::new("/r"), &["lfs".into()], &[])
             .iter()
             .map(|x| x.to_string_lossy().into_owned())
             .collect();
@@ -1652,6 +1816,9 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         config: Arc<Mutex<Ran>>,
         /// The answer for the filter names.
         filters: Arc<Mutex<Ran>>,
+        /// The tracked files.
+        files: Arc<Mutex<Vec<u8>>>,
+        files_args: Arc<Mutex<Vec<Vec<String>>>>,
         /// What the status commands were given.
         status_args: Arc<Mutex<Vec<Vec<String>>>>,
     }
@@ -1671,11 +1838,13 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             status: Arc::new(Mutex::new(Some(ran(0, &z(&["## main", " M a.txt"]))))),
             config: Arc::new(Mutex::new(ran(0, b"local\tcore.bare\n"))),
             filters: Arc::new(Mutex::new(ran(1, b""))),
+            files: Arc::default(),
+            files_args: Arc::default(),
             status_args: Arc::default(),
         };
         let g = f.clone();
         let runner: Runner = Arc::new(move |args| {
-            let mut sub = ["rev-parse", "config", "status"]
+            let mut sub = ["rev-parse", "config", "ls-files", "status"]
                 .into_iter()
                 .find(|s| args.iter().any(|a| a == s))
                 .unwrap()
@@ -1691,6 +1860,11 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             match sub.as_str() {
                 "rev-parse" => Some(ran(0, b"true\n\n/repo\n")),
                 "config" => Some(g.config.lock().unwrap().clone()),
+                "ls-files" => {
+                    let a = args.iter().map(|a| a.to_string_lossy().into_owned());
+                    g.files_args.lock().unwrap().push(a.collect());
+                    Some(ran(0, &g.files.lock().unwrap()))
+                }
                 "filters" => Some(g.filters.lock().unwrap().clone()),
                 _ => g.status.lock().unwrap().clone(),
             }
@@ -1847,5 +2021,663 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         // a file in the current folder is not found through a relative entry
         let rel = std::env::join_paths([PathBuf::from(".")]).unwrap();
         assert_eq!(find_in_path("Cargo", &rel, &[".toml"]), None);
+    }
+
+    // ---- repositories in cloud folders (HDIR-327) ----
+
+    /// `<temp>/repo` with a skeleton of a repository, the fake git, and the
+    /// paths (inside it) that are not downloaded.
+    struct Cloudy {
+        _tmp: tempfile::TempDir,
+        dir: PathBuf,
+        git: Git,
+        f: Fake,
+        away: Arc<Mutex<Vec<PathBuf>>>,
+        asked: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    fn cloudy(synced: bool, files: &[&str]) -> Cloudy {
+        let tmp = tempfile::tempdir().unwrap();
+        // (as git spells it: the temp folder may be behind a link)
+        let dir = crate::cloud::resolved(tmp.path()).join("repo");
+        for d in ["refs/heads", "objects/pack", "info"] {
+            std::fs::create_dir_all(dir.join(".git").join(d)).unwrap();
+        }
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for n in ["config", "index", "refs/heads/main", "objects/pack/p.pack"] {
+            std::fs::write(dir.join(".git").join(n), "").unwrap();
+        }
+        let (git, f) = fake();
+        *f.files.lock().unwrap() = z(files);
+        let away: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let (a, k) = (away.clone(), asked.clone());
+        let git = git.with_cloud(Some(Ask {
+            synced: Arc::new(move |_| synced),
+            away: Arc::new(move |p| {
+                k.lock().unwrap().push(p.to_path_buf());
+                a.lock().unwrap().iter().any(|x| x == p)
+            }),
+            listed: None,
+        }));
+        Cloudy {
+            _tmp: tmp,
+            dir,
+            git,
+            f,
+            away,
+            asked,
+        }
+    }
+
+    impl Cloudy {
+        fn set_away(&self, names: &[&str]) {
+            *self.away.lock().unwrap() = names.iter().map(|n| self.dir.join(n)).collect();
+        }
+        fn fetch(&self) -> Fetched<Badge> {
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || self.git.fetch(&self.dir))
+        }
+        fn calls(&self) -> Vec<String> {
+            std::mem::take(&mut *self.f.calls.lock().unwrap())
+        }
+        /// No status was run, and the panel says `why`.
+        fn assert_skipped(&self, why: &str) {
+            let got = self.fetch();
+            assert_eq!(self.f.count("status"), 0, "{why}");
+            assert_eq!(got.note.as_deref(), Some(why));
+            assert!(got.active && got.complete && got.notes.is_empty() && got.label.is_none());
+        }
+    }
+
+    const PLAIN_CALLS: [&str; 4] = ["rev-parse", "config", "filters", "status"];
+    const AWAY: &str = "git: 내려받지 않은 파일";
+    const MANY: &str = "git: 확인할 파일이 많음";
+
+    #[test]
+    fn on_linux_and_outside_cloud_folders_git_runs_as_it_did() {
+        assert!(Ask::on(crate::cloud::Os::Linux).is_none());
+        assert!(Ask::on(crate::cloud::Os::Mac).is_some());
+        let (git, f) = fake();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(has_a(&git.fetch(dir.path())));
+        assert_eq!(*f.calls.lock().unwrap(), PLAIN_CALLS);
+        let plain = f.status_args.lock().unwrap()[0].len();
+
+        let c = cloudy(false, &["a.txt"]);
+        c.set_away(&["a.txt", ".git/index"]);
+        let got = c.fetch();
+        assert!(has_a(&got) && got.note.is_none());
+        assert_eq!(c.calls(), PLAIN_CALLS);
+        assert_eq!(c.f.status_args.lock().unwrap()[0].len(), plain);
+        assert!(c.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_downloaded_repository_in_a_cloud_folder_gets_all_its_badges() {
+        let c = cloudy(true, &["a.txt", "sub/b.txt"]);
+        let got = c.fetch();
+        assert!(has_a(&got) && got.note.is_none());
+        assert_eq!(got.label.as_deref(), Some("main"));
+        assert_eq!(
+            c.calls(),
+            ["rev-parse", "config", "filters", "ls-files", "status"]
+        );
+        let asked = c.asked.lock().unwrap().clone();
+        for n in [
+            ".git/HEAD",
+            ".git/config",
+            ".git/index",
+            ".git/packed-refs",
+            ".git/info/exclude",
+            ".git/refs/heads/main",
+            ".git/objects/pack/p.pack",
+            ".gitignore",
+            ".gitattributes",
+            "a.txt",
+            "sub",
+            "sub/b.txt",
+        ] {
+            assert!(asked.contains(&c.dir.join(n)), "{n}: {asked:?}");
+        }
+        let status = c.f.status_args.lock().unwrap()[0].clone();
+        assert_eq!(status[status.len() - 2..], ["--", "."]);
+    }
+
+    #[test]
+    fn a_few_files_that_are_away_are_left_out_and_counted() {
+        let c = cloudy(true, &["a.txt", "big *.bin", "sub/[x].bin"]);
+        c.set_away(&["big *.bin", "sub/[x].bin"]);
+        let got = c.fetch();
+        assert!(has_a(&got));
+        assert_eq!(got.label.as_deref(), Some("main"));
+        assert_eq!(got.note.as_deref(), Some("2개 제외"));
+        let status = c.f.status_args.lock().unwrap()[0].clone();
+        assert_eq!(
+            status[status.len() - 3..],
+            [
+                ".",
+                ":(exclude,literal)big *.bin",
+                ":(exclude,literal)sub/[x].bin"
+            ]
+        );
+    }
+
+    #[test]
+    fn too_many_files_away_for_a_command_line_skip_the_status() {
+        let names = |n: usize, len: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{i:0len$}")).collect()
+        };
+        for (n, len, runs) in [(100, 5, true), (101, 5, false), (90, 200, false)] {
+            let names = names(n, len);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let c = cloudy(true, &names);
+            c.set_away(&names);
+            if runs {
+                assert_eq!(c.fetch().note.as_deref(), Some("100개 제외"));
+            } else {
+                c.assert_skipped(AWAY);
+            }
+        }
+    }
+
+    #[test]
+    fn what_git_reads_in_any_case_skips_the_status() {
+        // in `.git`: not even the first question is asked
+        for n in [
+            ".git",
+            ".git/HEAD",
+            ".git/config",
+            ".git/index",
+            ".git/packed-refs",
+            ".git/info",
+            ".git/info/exclude",
+            ".git/refs",
+            ".git/refs/heads",
+            ".git/refs/heads/main",
+            ".git/objects",
+            ".git/objects/pack",
+            ".git/objects/pack/p.pack",
+            // the upstream (ahead and behind), other places of objects, a
+            // split index
+            ".git/refs/remotes/origin/main",
+            ".git/objects/info",
+            ".git/objects/info/alternates",
+            ".git/objects/info/commit-graph",
+            ".git/sharedindex.0a",
+            ".gitignore",
+            ".gitattributes",
+        ] {
+            let c = cloudy(true, &["a.txt"]);
+            std::fs::write(c.dir.join(".git/sharedindex.0a"), "").unwrap();
+            c.set_away(&[n]);
+            c.assert_skipped(AWAY);
+            assert!(c.calls().is_empty(), "{n}");
+        }
+        // git opens a folder that is left out all the same
+        for n in [
+            "sub",
+            "sub/deep",
+            "sub/deep/.gitignore",
+            "sub/.gitattributes",
+        ] {
+            let c = cloudy(
+                true,
+                &["a.txt", "sub/.gitattributes", "sub/deep/.gitignore"],
+            );
+            c.set_away(&[n]);
+            c.assert_skipped(AWAY);
+            assert_eq!(c.f.count("ls-files"), 1);
+            if n == "sub" {
+                // nor is anything in it asked about: that would list it
+                let asked = c.asked.lock().unwrap();
+                assert!(!asked.iter().any(|p| p.starts_with(c.dir.join("sub/deep"))));
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_below_the_top_asks_about_the_ignore_files_above() {
+        let mut c = cloudy(true, &["a.txt"]);
+        c.set_away(&[".gitignore"]);
+        c.dir = c.dir.join("sub");
+        std::fs::create_dir(&c.dir).unwrap();
+        c.assert_skipped(AWAY);
+    }
+
+    /// On Windows only a listing tells of some marks, and looking at such an
+    /// entry in another way opens it.
+    #[test]
+    fn a_git_folder_is_asked_about_before_it_is_looked_at() {
+        let c = cloudy(true, &["a.txt"]);
+        let below = c.dir.join("sub/deep");
+        std::fs::create_dir_all(&below).unwrap();
+        c.git.fetch(&below);
+        let asked = c.asked.lock().unwrap().clone();
+        let want = ["sub/deep/.git", "sub/.git", ".git"].map(|n| c.dir.join(n));
+        assert_eq!(asked[..3], want);
+    }
+
+    #[test]
+    fn a_folder_that_is_only_named_git_is_passed_over_as_git_does() {
+        let c = cloudy(true, &["a.txt"]);
+        c.set_away(&[".git/index"]);
+        let below = c.dir.join("sub");
+        std::fs::create_dir_all(below.join(".git")).unwrap();
+        assert!(c.git.fetch(&below).note.is_some());
+        assert!(c.calls().is_empty());
+    }
+
+    /// The panel keeps the name of the link; git goes by the real folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_repository_is_asked_about_where_it_leads() {
+        let c = cloudy(true, &["a.txt"]);
+        c.set_away(&[".git/index"]);
+        std::fs::create_dir(c.dir.join("sub")).unwrap();
+        let link = c._tmp.path().join("link");
+        std::os::unix::fs::symlink(c.dir.join("sub"), &link).unwrap();
+        let got = c.git.fetch(&link);
+        assert!(got.note.is_some() && c.calls().is_empty(), "{got:?}");
+    }
+
+    /// Nothing in `.git` is waited for: the only worker reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_of_git_does_not_hold_the_worker_up() {
+        for name in [".git", ".git/HEAD", ".git/commondir"] {
+            let c = cloudy(true, &["a.txt"]);
+            let pipe = c.dir.join(name);
+            if name == ".git" {
+                std::fs::remove_dir_all(&pipe).unwrap();
+            } else {
+                let _ = std::fs::remove_file(&pipe);
+            }
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let dir = c.dir.clone();
+            let git = c.git;
+            std::thread::spawn(move || tx.send(git.fetch(&dir)));
+            rx.recv_timeout(Duration::from_secs(20)).expect(name);
+        }
+    }
+
+    /// git opens a submodule although it is left out, and reads of a link
+    /// only where it leads.
+    #[test]
+    fn a_submodule_that_is_away_skips_and_a_link_to_such_a_file_does_not() {
+        let c = cloudy(true, &["a.txt", "module"]);
+        std::fs::create_dir(c.dir.join("module")).unwrap();
+        c.set_away(&["module"]);
+        c.assert_skipped(AWAY);
+        #[cfg(unix)]
+        {
+            let c = cloudy(true, &["a.txt", "link"]);
+            std::os::unix::fs::symlink("/x", c.dir.join("link")).unwrap();
+            c.set_away(&["link"]);
+            let got = c.fetch();
+            assert!(has_a(&got) && got.note.is_none(), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_started_for_a_folder_that_was_left() {
+        // (the three questions about the repository are one step)
+        for (left_after, ran) in [(0, 0), (1, 3), (3, 3), (4, 4), (5, 5)] {
+            let c = cloudy(true, &["a.txt"]);
+            let calls = c.f.calls.clone();
+            let stop = move || calls.lock().unwrap().len() >= left_after;
+            let got = c.git.fetch_until(&c.dir, &stop);
+            assert_eq!(c.calls().len(), ran, "{left_after}");
+            assert_eq!(got.active, ran == 5);
+        }
+    }
+
+    /// Looking for a computer that does not answer takes long, and nothing
+    /// ends it.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_file_that_names_another_computer_is_not_followed() {
+        for to in [
+            r"\\hdir-no-such\share\x",
+            "//hdir-no-such/share/x",
+            r"\\.\UNC\hdir-no-such\share\x",
+        ] {
+            let c = cloudy(true, &["a.txt"]);
+            std::fs::remove_dir_all(c.dir.join(".git")).unwrap();
+            std::fs::write(c.dir.join(".git"), format!("gitdir: {to}\n")).unwrap();
+            c.assert_skipped(AWAY);
+            assert!(c.calls().is_empty());
+            let asked = c.asked.lock().unwrap();
+            assert!(
+                asked
+                    .iter()
+                    .all(|p| !p.to_string_lossy().contains("no-such"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_provider_hands_on_that_the_folder_was_left() {
+        let c = cloudy(true, &["a.txt"]);
+        let (dir, calls) = (c.dir.clone(), c.f.calls.clone());
+        let p = provider_of(c.git);
+        assert_eq!(p(&dir, &[], &|| true), Fetched::inactive());
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(has_a(&p(&dir, &[], &|| false)));
+    }
+
+    /// A linked work tree: `.git` is a file that names the folder.
+    #[test]
+    fn the_folders_a_git_file_names_are_asked_about() {
+        for away in [
+            "main/.git/worktrees/w/index",
+            "main/.git/refs/heads/main",
+            // the way there as well
+            "main",
+            "main/.git/worktrees",
+        ] {
+            let c = cloudy(true, &["a.txt"]);
+            let tmp = c._tmp.path();
+            std::fs::create_dir(tmp.join("main")).unwrap();
+            std::fs::rename(c.dir.join(".git"), tmp.join("main/.git")).unwrap();
+            let own = tmp.join("main/.git/worktrees/w");
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(own.join("commondir"), "../..\n").unwrap();
+            std::fs::write(c.dir.join(".git"), "gitdir: ../main/.git/worktrees/w\n").unwrap();
+            let got = c.fetch();
+            assert!(got.note.is_none(), "{got:?}");
+            c.f.calls.lock().unwrap().clear();
+            c.f.advance(VERDICT_TTL + Duration::from_secs(1));
+            let want = away.rsplit('/').next().unwrap();
+            // however the way there is spelled
+            let ends = Arc::new(want.to_string());
+            let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(Ask {
+                synced: Arc::new(|_| true),
+                away: Arc::new(move |p| p.ends_with(ends.as_str())),
+                listed: None,
+            }));
+            let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir));
+            assert_eq!(got.note.as_deref(), Some(AWAY), "{away}");
+            assert!(c.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_repository_too_big_to_ask_about_is_not_asked() {
+        let names: Vec<String> = (0..crate::gitcloud::MAX_ASKED + 1)
+            .map(|i| i.to_string())
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let c = cloudy(true, &names);
+        c.assert_skipped(MANY);
+        // told at once from their number
+        assert!(c.asked.lock().unwrap().len() < 100);
+
+        // or too slow
+        let c = cloudy(true, &["a", "b", "c", "d", "e"]);
+        let now = c.f.now.clone();
+        let Cloudy { dir, f, .. } = &c;
+        let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(Ask {
+            synced: Arc::new(|_| true),
+            away: Arc::new(move |_| {
+                *now.lock().unwrap() += Duration::from_millis(200);
+                false
+            }),
+            listed: None,
+        }));
+        let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(dir));
+        assert_eq!(got.note.as_deref(), Some(MANY));
+        assert_eq!(f.count("status"), 0);
+    }
+
+    #[test]
+    fn what_was_found_is_kept_for_a_while() {
+        let c = cloudy(true, &["a.txt", "b"]);
+        c.set_away(&["b"]);
+        c.fetch();
+        let asked = c.asked.lock().unwrap().len();
+        assert!(asked > 0);
+        assert_eq!(c.fetch().note.as_deref(), Some("1개 제외"));
+        assert_eq!(c.asked.lock().unwrap().len(), asked);
+        assert_eq!((c.f.count("ls-files"), c.f.count("status")), (1, 2));
+        // downloaded by now, and the user reads the folder again
+        c.set_away(&[]);
+        c.f.advance(FILES_TTL + Duration::from_secs(1));
+        assert!(FILES_TTL <= Duration::from_secs(5));
+        assert!(c.fetch().note.is_none());
+        assert_eq!(c.f.count("ls-files"), 2);
+    }
+
+    #[test]
+    fn leaving_the_folder_stops_the_questions_and_nothing_is_kept() {
+        let c = cloudy(true, &["a", "b", "c"]);
+        let asked = c.asked.clone();
+        let got = c
+            .git
+            .fetch_until(&c.dir, &|| asked.lock().unwrap().len() >= 3);
+        assert_eq!(got, Fetched::inactive());
+        assert_eq!(c.asked.lock().unwrap().len(), 3);
+        assert_eq!(c.f.count("status"), 0);
+        assert!(has_a(&c.fetch()));
+    }
+
+    #[test]
+    fn the_list_of_tracked_files_is_as_guarded_as_the_status() {
+        let c = cloudy(true, &["a.txt"]);
+        *c.f.filters.lock().unwrap() = ran(0, b"global\tfilter.lfs.clean\n");
+        c.fetch();
+        let list = c.f.files_args.lock().unwrap()[0].clone();
+        let at = list.iter().position(|a| a == "ls-files").unwrap();
+        for guard in [
+            "core.fsmonitor=false",
+            "protocol.allow=never",
+            "--no-optional-locks",
+            "filter.lfs.clean=",
+            "filter.lfs.process=",
+        ] {
+            assert!(list[..at].iter().any(|a| a == guard), "{guard}: {list:?}");
+        }
+        assert_eq!(list[at..], ["ls-files", "-z", "--", "."]);
+        // a repository that names programs is asked nothing
+        let c = cloudy(true, &["a.txt"]);
+        *c.f.config.lock().unwrap() = ran(0, b"local\tfilter.x.clean\n");
+        assert!(!c.fetch().active);
+        assert_eq!((c.f.count("ls-files"), c.f.count("status")), (0, 0));
+    }
+
+    /// Windows takes as long for one file as for a whole folder.
+    #[test]
+    fn where_a_listing_tells_of_all_files_each_folder_is_listed_once() {
+        let names = [
+            "a.txt",
+            "Big.bin",
+            "gone/c",
+            "gone/deep/c",
+            "sub/b",
+            "sub/c",
+            "sub/deep/d",
+        ];
+        let c = cloudy(true, &names);
+        let lists: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let l = lists.clone();
+        let mut ask = c.git.cloud.clone().unwrap();
+        // (an index may spell a name in another case than the disk)
+        ask.listed = Some(Arc::new(move |d| {
+            l.lock().unwrap().push(d.to_path_buf());
+            // `gone` is a link now: what the index has below it is not there
+            let looks = [
+                ("big.bin", Look::AwayFile),
+                ("c", Look::AwayFile),
+                ("gone", Look::Link),
+            ];
+            looks.map(|(n, l)| (n.to_string(), l)).into()
+        }));
+        let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(ask));
+        let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir));
+        assert_eq!(got.note.as_deref(), Some("2개 제외"));
+        let want = ["", "sub", "sub/deep"].map(|n| c.dir.join(n));
+        assert_eq!(*lists.lock().unwrap(), want);
+        let asked = c.asked.lock().unwrap();
+        assert!(!asked.iter().any(|p| p.starts_with(c.dir.join("sub"))));
+        drop(asked);
+
+        // a folder that is away is told by its parent, and not listed
+        let l = lists.clone();
+        l.lock().unwrap().clear();
+        let mut ask = c.git.cloud.clone().unwrap();
+        ask.listed = Some(Arc::new(move |d| {
+            l.lock().unwrap().push(d.to_path_buf());
+            [("sub".to_string(), Look::AwayFolder)].into()
+        }));
+        let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(ask));
+        let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir));
+        assert_eq!(got.note.as_deref(), Some(AWAY));
+        let lists = lists.lock().unwrap();
+        assert!(!lists.iter().any(|p| p.starts_with(c.dir.join("sub"))));
+    }
+
+    /// The attributes of the real file system, with the mark a cloud client
+    /// gives, and the real git: what has it is not read.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_with_the_mark_of_windows_is_left_out() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let all = ["here", "Away 한글", "sub/away"].map(|n| repo.join(n));
+        for p in &all {
+            std::fs::write(p, "1\n").unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "x"]);
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        for p in &all {
+            std::fs::write(p, "2\n").unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(old).unwrap();
+        }
+        for p in &all[1..] {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: `wide` is NUL-terminated.
+            assert_ne!(
+                unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+                0
+            );
+        }
+        let now = Instant::now();
+        let mut ask = Ask::on(crate::cloud::Os::Windows).unwrap();
+        ask.synced = Arc::new(|_| true);
+        let asker = Git::new(system_runner(), Arc::new(move || now)).with_cloud(Some(ask));
+        let got = asker.fetch(&repo);
+        assert_eq!(got.notes, [(os("here"), Badge::Modified)]);
+        assert!(got.note.is_some_and(|n| n.starts_with('2')));
+    }
+
+    /// The real git: every file has the size but not the content or the time
+    /// of the index, so what git reads is `M`.
+    #[test]
+    fn the_real_git_does_not_read_what_is_left_out() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // (the temp folder may be behind a link)
+        let repo = crate::cloud::resolved(tmp.path()).join("repo");
+        let mut odd = vec!["[a]", "-dash", "in side", "한글", "sub/[a]", "x!y"];
+        if cfg!(unix) {
+            odd.extend(["*", ":(top)a", " sp ", "new\nline", "q\"\\", "?"]);
+        }
+        let plain = ["a", "other", "sub/a", "X!Y.txt"];
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let all: Vec<&str> = odd.iter().chain(&plain).copied().collect();
+        for n in &all {
+            std::fs::write(repo.join(n), "1\n").unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "x"]);
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        for n in &all {
+            std::fs::write(repo.join(n), "2\n").unwrap();
+            let f = std::fs::File::options().write(true).open(repo.join(n));
+            f.unwrap().set_modified(old).unwrap();
+        }
+        // the variables of the user must not change what the paths mean
+        for var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            let away: Vec<PathBuf> = odd.iter().map(|n| repo.join(n)).collect();
+            let runner = system_runner_env(vec![(var.into(), "1".into())]);
+            // (a clock that stands: a busy computer is not too slow here)
+            let now = Instant::now();
+            let asker = Git::new(runner, Arc::new(move || now)).with_cloud(Some(Ask {
+                synced: Arc::new(|_| true),
+                away: Arc::new(move |p| away.iter().any(|a| a == p)),
+                listed: None,
+            }));
+            let look = |dir: &Path| {
+                let got = asker.fetch(dir);
+                let mut m: Vec<String> = got
+                    .notes
+                    .iter()
+                    .map(|(n, b)| format!("{}{}", b.marker(), n.to_string_lossy()))
+                    .collect();
+                m.sort();
+                (m, got.note.unwrap_or_default())
+            };
+            let (m, note) = look(&repo);
+            assert_eq!(m, ["MX!Y.txt", "Ma", "Mother", "●sub"], "{var}");
+            assert!(note.starts_with(&odd.len().to_string()), "{note}");
+            let (m, note) = look(&repo.join("sub"));
+            assert_eq!(m, ["Ma"], "{var}");
+            assert!(note.starts_with('1'), "{note}");
+        }
+    }
+
+    /// In a process of its own, as the policy is the whole process's: hdir
+    /// lets files be downloaded, what it starts here does not, and hdir's own
+    /// policy stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_downloads_nothing_and_hdir_keeps_its_policy() {
+        unsafe extern "C" {
+            fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
+            fn setiopolicy_np(t: libc::c_int, s: libc::c_int, p: libc::c_int) -> libc::c_int;
+        }
+        const STAGE: &str = "HDIR_TEST_IOPOLICY";
+        const NAME: &str = "gitstat::tests::a_child_downloads_nothing_and_hdir_keeps_its_policy";
+        // SAFETY: plain calls with constants of sys/resource.h.
+        let policy = || unsafe { getiopolicy_np(3, 0) };
+        let exe = std::env::current_exe().unwrap();
+        let args = ["--exact", NAME, "--nocapture"].map(OsString::from);
+        match std::env::var(STAGE).as_deref() {
+            Ok("child") => println!("policy={}", policy()),
+            Ok(_) => {
+                // SAFETY: as above.
+                assert_eq!(unsafe { setiopolicy_np(3, 0, 2) }, 0);
+                let env = [(STAGE.into(), "child".into())];
+                let wait = Duration::from_secs(60);
+                let r = run_capture_env(exe.as_os_str(), &args, wait, 1 << 20, &env).unwrap();
+                let out = String::from_utf8_lossy(&r.out).into_owned();
+                assert!(out.contains("policy=1"), "{out}");
+                assert_eq!(policy(), 2, "this process still may");
+            }
+            Err(_) => {
+                let mut c = std::process::Command::new(&exe);
+                let out = c.args(&args).env(STAGE, "parent").output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+        }
     }
 }

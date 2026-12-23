@@ -37,8 +37,10 @@ impl App {
             let shown = self.trash_views.get(idx).is_none_or(Option::is_none);
             if !(on && shown && matches!(p.location, Location::Local) && !p.is_list()) {
                 changed |= p.marks.reset();
+                fetcher.look(idx, None);
                 continue;
             }
+            fetcher.look(idx, Some(&p.cwd));
             let generation = p.listing_gen;
             let off = ui::visible_offset(p.cursor, p.scroll, rows);
             let (lo, hi) = (
