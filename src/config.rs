@@ -180,7 +180,10 @@ pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
         }
     };
     match toml::from_str::<Config>(&text) {
-        Ok(c) => (c, Vec::new()),
+        Ok(mut c) => {
+            number_servers(&mut c.servers, &text);
+            (c, Vec::new())
+        }
         Err(e) => {
             let msg = e.to_string();
             let first = msg.lines().next().unwrap_or("parse error");
@@ -192,6 +195,28 @@ pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
                     path.display()
                 )],
             )
+        }
+    }
+}
+
+/// Give each `[[servers]]` entry the line it starts on in `text`.
+fn number_servers(servers: &mut [ServerConfig], text: &str) {
+    if servers.is_empty() {
+        return;
+    }
+    let Ok(doc) = toml_edit::Document::parse(text) else {
+        return;
+    };
+    let spans: Vec<_> = match doc.get("servers") {
+        Some(toml_edit::Item::ArrayOfTables(a)) => a.iter().map(|t| t.span()).collect(),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) => {
+            a.iter().map(|v| v.span()).collect()
+        }
+        _ => return,
+    };
+    for (server, span) in servers.iter_mut().zip(spans) {
+        if let Some(before) = span.and_then(|s| text.get(..s.start)) {
+            server.line = before.matches('\n').count() + 1;
         }
     }
 }
@@ -1118,6 +1143,19 @@ mod tests {
 
     fn write_cfg(dir: &Path, text: &str) {
         fs::write(config_file(dir), text).unwrap();
+    }
+
+    #[test]
+    fn server_entries_keep_their_line() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |t: &str| std::fs::write(config_file(d.path()), t).unwrap();
+        write("# 서버\n[[servers]]\nhost = \"a\"\n\n[[servers]]\nname = \"b\"\nhost = \"b\"\n");
+        let (c, w) = load_config(Some(d.path()));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.servers.iter().map(|s| s.line).collect::<Vec<_>>(), [2, 5]);
+        write("servers = [\n  { host = \"a\" },\n  { host = \"b\" },\n]\n");
+        let (c, _) = load_config(Some(d.path()));
+        assert_eq!(c.servers.iter().map(|s| s.line).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]

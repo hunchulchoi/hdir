@@ -203,6 +203,22 @@ impl Reads {
         Reads { config, home }
     }
 
+    /// Only what is in the home folder, on a worker: the ssh config is read
+    /// again each time the list of servers opens. `None`: no thread.
+    /// `done` is dropped when the thread ends.
+    pub fn home_on_worker(job: Job, done: impl Send + 'static) -> Option<Receiver<Part>> {
+        let (tx, rx) = mpsc::channel();
+        let began = Instant::now();
+        let worker = std::thread::Builder::new().name("hdir-home".into());
+        worker
+            .spawn(move || {
+                let _done = done;
+                job.home(Some(began), &tx)
+            })
+            .ok()
+            .map(|_| rx)
+    }
+
     /// Read on workers. What one that cannot start had to read stays unread:
     /// it may hang, and this may be the UI thread.
     pub fn on_workers(job: &Job) -> Reads {

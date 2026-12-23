@@ -1,0 +1,355 @@
+//! Alt+F1/F2 and the drives-and-servers key (HDIR-306): the list opens at
+//! once with what is known, and the mounts, `~/.ssh/config` and each drive's
+//! space are read again on workers.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+use super::*;
+use crate::drives::{Drive, Info};
+use crate::locations::{self, Row};
+use crate::start_files::Part;
+
+/// Threads reading for the list at once, those given up that still hang
+/// included: hung drives and files never pile up more than this.
+const MAX_WORKERS: usize = 8;
+/// Of them, at most this many ask drives: hung drives must not stop the
+/// mount list and the ssh config from being read.
+const MAX_DRIVE_WORKERS: usize = MAX_WORKERS - 2;
+
+/// One of the [`MAX_WORKERS`], free again when dropped.
+struct Worker(Arc<AtomicUsize>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What is being read for the list, and what has come.
+pub(super) struct Places {
+    /// The one read of the mount table under way.
+    list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
+    /// The one read of the ssh config under way.
+    hosts: Option<(Receiver<Part>, Instant)>,
+    /// How many workers are alive.
+    workers: Arc<AtomicUsize>,
+    /// The number of the latest question to a drive.
+    asked: u64,
+    info_tx: Sender<(PathBuf, u64, Info)>,
+    info_rx: Receiver<(PathBuf, u64, Info)>,
+    /// Drives asked that have not answered: the question's number and since
+    /// when. A drive is not asked again while it stays in the mount list.
+    asking: HashMap<PathBuf, (u64, Instant)>,
+    /// The answers of this opening of the list.
+    info: HashMap<PathBuf, Info>,
+    /// Volume names asked for (Windows): kept, a volume keeps its name.
+    names: HashMap<PathBuf, String>,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        let (info_tx, info_rx) = mpsc::channel();
+        Places {
+            list: None,
+            hosts: None,
+            workers: Default::default(),
+            asked: 0,
+            info_tx,
+            info_rx,
+            asking: HashMap::new(),
+            info: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+}
+
+/// The same row of the list after it was read again.
+fn same(a: &Row, b: &Row) -> bool {
+    match (a, b) {
+        (Row::Local, Row::Local) => true,
+        (Row::Drive(a), Row::Drive(b)) => a.root == b.root,
+        (
+            Row::Host { server: a, .. } | Row::Server { server: a, .. },
+            Row::Host { server: b, .. } | Row::Server { server: b, .. },
+        ) => a.name == b.name,
+        _ => false,
+    }
+}
+
+impl Places {
+    /// A thread more, unless `limit` are alive.
+    fn worker(&self, limit: usize) -> Option<Worker> {
+        if self.workers.load(Ordering::SeqCst) >= limit {
+            return None;
+        }
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        Some(Worker(Arc::clone(&self.workers)))
+    }
+
+    /// A drive that left the mount list is another one when it comes back:
+    /// what is still asked about it is forgotten.
+    fn forget_gone(&mut self, drives: &[Drive]) {
+        let there = |root: &PathBuf| drives.iter().any(|d| d.root == *root);
+        self.asking.retain(|root, _| there(root));
+        self.info.retain(|root, _| there(root));
+        self.names.retain(|root, _| there(root));
+    }
+}
+
+impl App {
+    /// Choose local, a drive or a server for panel `idx`.
+    pub(super) fn open_location_menu(&mut self, idx: usize) {
+        // (the space shown is of now)
+        self.places.info.clear();
+        self.status = None;
+        self.read_drive_list();
+        self.read_hosts_again();
+        self.menu = Some(self.location_menu(idx, String::new(), None));
+    }
+
+    fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
+        let mut drives = self.drives.clone();
+        for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
+            if let Some(name) = self.places.names.get(&d.root) {
+                d.name = name.clone();
+            }
+        }
+        let config_file = self.config_dir.as_deref().map(config::config_file);
+        let rows = locations::rows(
+            &drives,
+            &self.ssh_hosts,
+            &self.settings.config.servers,
+            config_file.as_deref(),
+            &query,
+        );
+        let notes = rows
+            .iter()
+            .map(|r| match r {
+                Row::Drive(d) => {
+                    let slow = self.drive_slow_after;
+                    let asked = self.places.asking.get(&d.root).map(|(_, at)| at);
+                    // (one not asked yet is, once the mounts are read: that
+                    // too can be slow. One over the cap shows nothing)
+                    let list = self.places.list.as_ref().map(|(_, since)| since);
+                    let since = asked.or(list);
+                    let pending = since.is_some_and(|at| at.elapsed() < slow)
+                        && !self.places.info.contains_key(&d.root);
+                    locations::space_text(self.places.info.get(&d.root), pending)
+                }
+                _ => String::new(),
+            })
+            .collect();
+        let side = if panel == 0 {
+            crate::i18n::t("왼쪽 패널", "Left panel")
+        } else {
+            crate::i18n::t("오른쪽 패널", "Right panel")
+        };
+        let title = if query.is_empty() {
+            side.to_string()
+        } else {
+            format!("{side} /{query}")
+        };
+        let cursor = on
+            .and_then(|on| rows.iter().position(|r| same(r, on)))
+            .unwrap_or(0);
+        let rules = rows.iter().map(|r| *r == Row::Rule).collect();
+        let hint = crate::i18n::t("글자를 치면 거르기", "Type to narrow");
+        let labels = locations::labels(&rows, &self.ssh_hosts);
+        OpenMenu {
+            menu: Menu::new(&title, labels, cursor)
+                .with_notes(notes)
+                .with_rules(rules)
+                .with_hint(Some(hint.to_string())),
+            kind: MenuKind::Location { panel, query, rows },
+        }
+    }
+
+    /// Show the open list as things are now, narrowed by `query` (`None`: as
+    /// before). `true` when it changed.
+    fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
+        let Some(OpenMenu {
+            menu,
+            kind:
+                MenuKind::Location {
+                    panel,
+                    query: old,
+                    rows,
+                },
+        }) = self.menu.as_ref()
+        else {
+            return false;
+        };
+        let query = query.unwrap_or_else(|| old.clone());
+        let new = self.location_menu(*panel, query, rows.get(menu.cursor));
+        let changed = new.menu != *menu;
+        self.menu = Some(new);
+        changed
+    }
+
+    /// A key typed into the list narrows it. `true` when `key` was text.
+    pub(super) fn location_menu_typed(&mut self, key: &KeyEvent) -> bool {
+        let Some(MenuKind::Location { query, .. }) = self.menu.as_ref().map(|m| &m.kind) else {
+            return false;
+        };
+        let mut query = query.clone();
+        match key.code {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
+            {
+                query.push(c)
+            }
+            KeyCode::Backspace if !query.is_empty() => {
+                query.pop();
+            }
+            _ => return false,
+        }
+        self.refresh_location_menu(Some(query));
+        true
+    }
+
+    /// The cursor does not rest on the line between drives and servers.
+    pub(super) fn step_over_rule(&mut self, before: usize) {
+        let Some(open) = self.menu.as_mut() else {
+            return;
+        };
+        let MenuKind::Location { rows, .. } = &open.kind else {
+            return;
+        };
+        let at = open.menu.cursor;
+        if rows.get(at) == Some(&Row::Rule) {
+            // (the line is never first nor last)
+            open.menu.cursor = if at > before { at + 1 } else { at - 1 };
+        }
+    }
+
+    /// A read that has been too long under way is given up (its receiver is
+    /// dropped, so its answer is never taken) and another one started.
+    fn read_drive_list(&mut self) {
+        let slow = self.drive_slow_after;
+        let fresh = |(_, since): &(_, Instant)| since.elapsed() < slow;
+        if self.places.list.as_ref().is_some_and(fresh) {
+            return;
+        }
+        let Some(done) = self.places.worker(MAX_WORKERS) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let list = Arc::clone(&self.drive_source.list);
+        let worker = std::thread::Builder::new().name("hdir-drives".into());
+        let started = worker.spawn(move || {
+            let drives = list();
+            drop(done);
+            let _ = tx.send(drives);
+        });
+        if started.is_ok() {
+            self.places.list = Some((rx, Instant::now()));
+        }
+    }
+
+    /// As [`App::read_drive_list`], for the ssh config.
+    fn read_hosts_again(&mut self) {
+        let slow = self.drive_slow_after;
+        let fresh = |(_, since): &(_, Instant)| since.elapsed() < slow;
+        if self.ssh_config_path.is_none() || self.places.hosts.as_ref().is_some_and(fresh) {
+            return;
+        }
+        if let Some(rx) = self
+            .places
+            .worker(MAX_WORKERS)
+            .and_then(|w| self.reread_hosts(w))
+        {
+            self.places.hosts = Some((rx, Instant::now()));
+        }
+    }
+
+    /// Ask every drive shown for its space, each on a thread of its own: one
+    /// that hangs holds up no other. Those over the cap are asked as others
+    /// answer.
+    fn ask_drives(&mut self) {
+        for drive in &self.drives {
+            let root = &drive.root;
+            if self.places.asking.contains_key(root) || self.places.info.contains_key(root) {
+                continue;
+            }
+            let Some(done) = self.places.worker(MAX_DRIVE_WORKERS) else {
+                return;
+            };
+            self.places.asked += 1;
+            let number = self.places.asked;
+            let (tx, root) = (self.places.info_tx.clone(), root.clone());
+            let ask = Arc::clone(&self.drive_source.info);
+            let worker = std::thread::Builder::new().name("hdir-drive".into());
+            let started = worker.spawn(move || {
+                let info = ask(&root);
+                drop(done);
+                let _ = tx.send((root, number, info));
+            });
+            if started.is_ok() {
+                let asked = (number, Instant::now());
+                self.places.asking.insert(drive.root.clone(), asked);
+            }
+        }
+    }
+
+    /// Take in what came for the list; `true` when the screen changed.
+    pub(super) fn tick_locations(&mut self) -> bool {
+        let open = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::Location { .. })
+        );
+        let mut came = false;
+        if let Some((rx, _)) = &self.places.list {
+            match rx.try_recv() {
+                Ok(drives) => {
+                    self.places.list = None;
+                    came = true;
+                    if let Some(drives) = drives {
+                        self.places.forget_gone(&drives);
+                        self.drives = drives;
+                    }
+                    if open {
+                        self.ask_drives();
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.places.list = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((rx, _)) = &self.places.hosts {
+            match rx.try_recv() {
+                Ok(Part::Hosts(hosts, warnings)) => {
+                    self.places.hosts = None;
+                    came = true;
+                    self.take_hosts(hosts, warnings);
+                }
+                Ok(_) | Err(TryRecvError::Disconnected) => self.places.hosts = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut freed = false;
+        while let Ok((root, number, info)) = self.places.info_rx.try_recv() {
+            freed = true;
+            // (an answer about a drive that was gone since is not taken)
+            if self.places.asking.get(&root).is_none_or(|a| a.0 != number) {
+                continue;
+            }
+            came = true;
+            self.places.asking.remove(&root);
+            if let Some(name) = &info.name {
+                self.places.names.insert(root.clone(), name.clone());
+            }
+            self.places.info.insert(root, info);
+        }
+        // a thread is free for a drive that was over the cap
+        if freed && open && self.places.list.is_none() {
+            self.ask_drives();
+        }
+        // (what is still waited for turns from pending to slow by the clock)
+        let waiting = !self.places.asking.is_empty() || self.places.list.is_some();
+        (came || waiting) && self.refresh_location_menu(None)
+    }
+}

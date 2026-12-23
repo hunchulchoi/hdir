@@ -1,0 +1,593 @@
+//! HDIR-306: the location list (drives and servers). Fake drives and a
+//! temporary ssh config only.
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+
+use super::*;
+use crate::drives::{Drive, Info, Source};
+
+fn drive(name: &str, root: &Path) -> Drive {
+    Drive {
+        name: name.into(),
+        root: root.to_path_buf(),
+    }
+}
+
+fn source(
+    list: impl Fn() -> Vec<Drive> + Send + Sync + 'static,
+    info: impl Fn(&Path) -> Info + Send + Sync + 'static,
+) -> Source {
+    Source {
+        list: Arc::new(move || Some(list())),
+        info: Arc::new(info),
+    }
+}
+
+fn space() -> Info {
+    Info {
+        space: Some((1 << 30, 4 << 30)),
+        name: None,
+    }
+}
+
+fn items(app: &App) -> Vec<String> {
+    app.menu
+        .as_ref()
+        .expect("the list is open")
+        .menu
+        .items
+        .clone()
+}
+
+fn all_text(app: &App) -> String {
+    let m = &app.menu.as_ref().expect("the list is open").menu;
+    let notes = |i: usize| m.notes.get(i).cloned().unwrap_or_default();
+    let rows: Vec<String> = m
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{t} | {}", notes(i)))
+        .collect();
+    rows.join("\n")
+}
+
+#[track_caller]
+fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out: {:?}",
+            app.menu.as_ref().map(|m| &m.menu.items)
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn keys(app: &mut App, s: &str) {
+    for c in s.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn open(app: &mut App) {
+    keys(app, "\\gd");
+}
+
+fn title(app: &App) -> &str {
+    &app.menu.as_ref().expect("the list is open").menu.title
+}
+
+#[test]
+fn the_leader_opens_the_list_for_the_active_panel() {
+    let (_t, mut app) = fixture();
+    open(&mut app);
+    assert!(title(&app).starts_with("왼쪽"), "{}", title(&app));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Tab);
+    open(&mut app);
+    assert!(title(&app).starts_with("오른쪽"), "{}", title(&app));
+}
+
+#[test]
+fn the_f9_menu_and_the_palette_open_it_too() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(9));
+    press(&mut app, KeyCode::End);
+    assert!(items(&app).last().unwrap().contains("드라이브·서버"));
+    press(&mut app, KeyCode::Enter);
+    assert!(title(&app).starts_with("왼쪽"));
+    press(&mut app, KeyCode::Esc);
+    assert!(crate::palette::ORDER.contains(&Action::Locations));
+    app.panel_action(Action::Locations);
+    assert!(title(&app).starts_with("왼쪽"));
+}
+
+#[test]
+fn the_drives_are_read_again_each_time_it_opens() {
+    let (t, mut app) = fixture();
+    let now = Arc::new(Mutex::new(vec![drive("one", &t.path().join("adir"))]));
+    let seen = Arc::clone(&now);
+    app.drive_source = source(move || seen.lock().unwrap().clone(), |_| space());
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    assert!(items(&app)[1].starts_with("one"), "{:?}", items(&app));
+    press(&mut app, KeyCode::Esc);
+    *now.lock().unwrap() = vec![drive("two", &t.path().join("bdir"))];
+    open(&mut app);
+    tick_until(&mut app, |a| items(a)[1].starts_with("two"));
+    assert_eq!(items(&app).len(), 2);
+}
+
+#[test]
+fn the_ssh_config_is_read_again_each_time_it_opens() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("ssh 설정 '1'");
+    fs::write(&cfg, "Host first\n").unwrap();
+    app.ssh_config_path = Some(cfg.clone());
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("first"));
+    press(&mut app, KeyCode::Esc);
+    fs::write(&cfg, "Host second\n").unwrap();
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("second"));
+    assert!(!all_text(&app).contains("first"));
+}
+
+#[test]
+fn a_hung_drive_is_shown_at_once_and_asked_only_once() {
+    let (t, mut app) = fixture();
+    let (dead, live) = (t.path().join("adir"), t.path().join("bdir"));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let (d, l) = (dead.clone(), live.clone());
+    let stuck = dead.clone();
+    app.drive_source = source(
+        move || vec![drive("dead", &d), drive("live", &l)],
+        move |root| {
+            if root == stuck {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = hold.lock().unwrap().recv();
+            }
+            space()
+        },
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    assert_eq!(items(&app)[0], "로컬", "shown before any answer");
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    let row = |a: &App, i: usize| a.menu.as_ref().unwrap().menu.notes[i].trim().to_string();
+    assert_eq!(row(&app, 1), "…");
+    assert!(row(&app, 2).contains("4.0G"));
+    // too slow: blank
+    app.drive_slow_after = Duration::ZERO;
+    tick_until(&mut app, |a| row(a, 1).is_empty());
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Esc);
+        open(&mut app);
+        tick_until(&mut app, |a| row(a, 2).contains("4.0G"));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "no thread piles up");
+    // it answers after all
+    release.send(()).unwrap();
+    tick_until(&mut app, |a| row(a, 1).contains("4.0G"));
+}
+
+#[test]
+fn a_line_parts_drives_from_servers_and_the_cursor_steps_over_it() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host web\n").unwrap();
+    app.ssh_config_path = Some(cfg);
+    let a = t.path().join("adir");
+    app.drive_source = source(move || vec![drive("a", &a)], |_| space());
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 4);
+    let menu = |a: &App| a.menu.as_ref().unwrap().menu.clone();
+    assert_eq!(menu(&app).rules, [false, false, true, false]);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(menu(&app).cursor, 3);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(menu(&app).cursor, 1);
+}
+
+#[test]
+fn typing_narrows_the_list_and_enter_takes_the_match() {
+    let (t, mut app) = fixture();
+    let (a, b) = (t.path().join("adir"), t.path().join("bdir"));
+    let b2 = b.clone();
+    app.drive_source = source(
+        move || vec![drive("사진 'x'", &a), drive("music", &b2)],
+        |_| Info::default(),
+    );
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 3);
+    keys(&mut app, "사진");
+    assert_eq!(items(&app).len(), 1);
+    assert!(title(&app).contains("사진"), "{}", title(&app));
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(items(&app).len(), 3);
+    keys(&mut app, "mus");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert!(app.menu.is_none());
+    assert_eq!(app.panels[0].cwd, b);
+}
+
+#[test]
+fn a_drive_that_is_slow_to_open_does_not_hold_the_panel() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let a2 = a.clone();
+    app.drive_source = source(move || vec![drive("a", &a2)], |_| Info::default());
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.place_check = Arc::new(move |_| hold.lock().unwrap().recv().is_ok());
+    app.cd_wait = Duration::ZERO;
+    let from = app.panels[0].cwd.clone();
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 2);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    app.tick();
+    assert_eq!(app.panels[0].cwd, from);
+    assert!(app.panels[0].loading.is_none(), "the panel stays usable");
+    assert!(app.status.is_some(), "it says it waits");
+    release.send(()).unwrap();
+    tick_until(&mut app, |x| x.panels[0].cwd == a);
+}
+
+fn drawn(app: &App, w: u16, h: u16) -> String {
+    let menu = &app.menu.as_ref().unwrap().menu;
+    let theme = crate::theme::builtin("mdir").unwrap();
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    t.draw(|f| crate::menu::render(f, f.area(), menu, &theme))
+        .unwrap();
+    let buf = t.backend().buffer();
+    let mut out = String::new();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            let s = buf[(x, y)].symbol();
+            out.push_str(s);
+            x += if unicode_width::UnicodeWidthStr::width(s) > 1 {
+                2
+            } else {
+                1
+            };
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn the_list_is_drawn_with_names_paths_space_and_a_divider_and_scrolls() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host web\n").unwrap();
+    app.ssh_config_path = Some(cfg);
+    app.drive_source = source(
+        || {
+            vec![
+                drive("Root", Path::new("/")),
+                drive("내 디스크", Path::new("/Volumes/내 디스크")),
+            ]
+        },
+        |_| space(),
+    );
+    open(&mut app);
+    tick_until(&mut app, |a| {
+        items(a).len() == 5 && all_text(a).matches("4.0G").count() == 2
+    });
+    let shown = drawn(&app, 80, 12);
+    let lines: Vec<&str> = shown.lines().filter(|l| l.contains('│')).collect();
+    assert!(lines[0].contains("로컬"), "{shown}");
+    assert!(
+        lines[1].contains("Root") && lines[1].contains("1.0G"),
+        "{shown}"
+    );
+    assert!(lines[2].contains("/Volumes/내 디스크"), "{shown}");
+    assert!(lines[3].contains("───"), "{shown}");
+    assert!(lines[4].contains("web"), "{shown}");
+    // the space column lines up
+    let at = |l: &str| unicode_width::UnicodeWidthStr::width(&l[..l.find("1.0G").unwrap()]);
+    assert_eq!(at(lines[1]), at(lines[2]), "{shown}");
+    press(&mut app, KeyCode::End);
+    let small = drawn(&app, 80, 5);
+    assert!(small.contains("web") && !small.contains("로컬"), "{small}");
+}
+
+#[test]
+fn a_reopened_list_waits_again_for_the_space_and_keeps_no_old_number() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.drive_source = source(
+        move || vec![drive("a", &a)],
+        // the first answer comes at once, the next one waits
+        move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = hold.lock().unwrap().recv();
+            }
+            space()
+        },
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    press(&mut app, KeyCode::Esc);
+    open(&mut app);
+    let note = |a: &App| a.menu.as_ref().unwrap().menu.notes[1].trim().to_string();
+    assert_eq!(note(&app), "…");
+    release.send(()).unwrap();
+    tick_until(&mut app, |a| note(a).contains("4.0G"));
+}
+
+#[test]
+fn the_help_page_names_the_key_of_the_list() {
+    let km = crate::keymap::Keymap::preset("mdir").unwrap();
+    let help = crate::screen::help_lines(&km).join("\n");
+    assert!(help.contains("\\ g d"), "{help}");
+    assert!(help.contains("드라이브·서버"), "{help}");
+}
+
+#[test]
+fn releases_and_command_chords_are_not_typed() {
+    let (_t, mut app) = fixture();
+    open(&mut app);
+    for (mods, kind) in [
+        (KeyModifiers::NONE, KeyEventKind::Release),
+        (KeyModifiers::SUPER, KeyEventKind::Press),
+        (KeyModifiers::CONTROL, KeyEventKind::Press),
+    ] {
+        app.handle_key(KeyEvent::new_with_kind(KeyCode::Char('z'), mods, kind));
+    }
+    assert!(!title(&app).contains('/'), "{}", title(&app));
+    assert_eq!(items(&app), ["로컬"]);
+}
+
+#[test]
+fn the_action_has_a_config_name() {
+    assert_eq!(Action::from_name("locations"), Some(Action::Locations));
+    assert_eq!(Action::Locations.name(), "locations");
+}
+
+#[test]
+fn an_app_starts_without_the_drives_of_this_machine() {
+    // (on Windows the drive letters would otherwise be rows in every test)
+    let (_t, app) = fixture();
+    assert!(app.drives.is_empty(), "{:?}", app.drives);
+}
+
+#[test]
+fn a_reread_that_only_warns_keeps_the_servers() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host kept\n").unwrap();
+    app.ssh_config_path = Some(cfg.clone());
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("kept"));
+    press(&mut app, KeyCode::Esc);
+    // a folder where the file was: it cannot be read
+    fs::remove_file(&cfg).unwrap();
+    fs::create_dir(&cfg).unwrap();
+    let before = app.settings.warnings.len();
+    open(&mut app);
+    tick_until(&mut app, |a| a.settings.warnings.len() > before);
+    assert!(all_text(&app).contains("kept"), "{}", all_text(&app));
+    assert_eq!(app.ssh_hosts.len(), 1);
+}
+
+/// An app with a drive check that waits to be released.
+fn slow_check() -> (TempDir, App, PathBuf, std::sync::mpsc::Sender<()>) {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.place_check = Arc::new(move |_| hold.lock().unwrap().recv().is_ok());
+    app.cd_wait = Duration::ZERO;
+    (t, app, a, release)
+}
+
+#[track_caller]
+fn stays(app: &mut App, release: std::sync::mpsc::Sender<()>) {
+    let from = app.panels[0].cwd.clone();
+    release.send(()).unwrap();
+    for _ in 0..100 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    settle(app);
+    assert_eq!(app.panels[0].cwd, from, "the old check moved the panel");
+}
+
+#[test]
+fn local_picked_after_a_slow_drive_cancels_it() {
+    let (_t, mut app, a, release) = slow_check();
+    let shown = a.clone();
+    app.drive_source = source(move || vec![drive("a", &shown)], |_| Info::default());
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 2);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    open(&mut app);
+    press(&mut app, KeyCode::Enter);
+    stays(&mut app, release);
+}
+
+#[test]
+fn every_newer_pick_cancels_the_older_check() {
+    // without a key in between, as nothing else would cancel it
+    let (_t, mut app, a, release) = slow_check();
+    app.go_to_drive(0, a.clone());
+    app.switch_local(0);
+    stays(&mut app, release);
+    let (_t, mut app, a, release) = slow_check();
+    app.go_to_drive(0, a.clone());
+    app.go_to_place_on(0, app.panels[0].cwd.clone(), false);
+    stays(&mut app, release);
+    let (_t, mut app, a, release) = slow_check();
+    app.cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+    app.go_to_drive(0, a);
+    app.connect_by_name(0, "somewhere", None);
+    assert!(app.place_wanted.is_none());
+    drop(release);
+}
+
+#[test]
+fn a_mount_list_that_never_returns_leaves_the_space_blank() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let calls = AtomicUsize::new(0);
+    let (_release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    app.drive_source = source(
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = hold.lock().unwrap().recv();
+            }
+            vec![drive("a", &a)]
+        },
+        |_| space(),
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    press(&mut app, KeyCode::Esc);
+    open(&mut app);
+    let note = |a: &App| a.menu.as_ref().unwrap().menu.notes[1].trim().to_string();
+    assert_eq!(note(&app), "…");
+    app.drive_slow_after = Duration::ZERO;
+    for _ in 0..50 {
+        app.tick();
+    }
+    assert_eq!(note(&app), "");
+}
+
+/// Tick a while: what has come is taken in.
+fn ticks(app: &mut App) {
+    for _ in 0..50 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_drive_that_went_and_came_back_is_asked_again() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let (seen, count) = (Arc::clone(&there), Arc::clone(&calls));
+    app.drive_source = source(
+        move || match seen.load(Ordering::SeqCst) {
+            true => vec![drive("a", &a)],
+            false => Vec::new(),
+        },
+        // the first one hangs, and answers late with another size
+        move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = hold.lock().unwrap().recv();
+                return Info {
+                    space: Some((7 << 30, 9 << 30)),
+                    name: None,
+                };
+            }
+            space()
+        },
+    );
+    open(&mut app);
+    tick_until(&mut app, |_| calls.load(Ordering::SeqCst) == 1);
+    press(&mut app, KeyCode::Esc);
+    there.store(false, Ordering::SeqCst);
+    open(&mut app);
+    tick_until(&mut app, |a| items(a).len() == 1);
+    press(&mut app, KeyCode::Esc);
+    there.store(true, Ordering::SeqCst);
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    // the answer of the thread from before the drive went is not taken
+    release.send(()).unwrap();
+    ticks(&mut app);
+    assert!(!all_text(&app).contains("9.0G"), "{}", all_text(&app));
+}
+
+#[test]
+fn hung_drives_hold_no_more_than_the_cap_of_threads() {
+    let (t, mut app) = fixture();
+    let root = t.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let count = Arc::clone(&calls);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    let cfg = t.path().join("sshc");
+    fs::write(&cfg, "Host first\n").unwrap();
+    app.ssh_config_path = Some(cfg.clone());
+    app.drive_source = source(
+        move || {
+            read.fetch_add(1, Ordering::SeqCst);
+            (0..20)
+                .map(|i| drive("d", &root.join(format!("{i:02}"))))
+                .collect()
+        },
+        move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.lock().unwrap().recv();
+            space()
+        },
+    );
+    for _ in 0..4 {
+        open(&mut app);
+        ticks(&mut app);
+        press(&mut app, KeyCode::Esc);
+    }
+    // two of the eight are kept for the mount list and the ssh config
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(reads.load(Ordering::SeqCst), 4, "the mounts are still read");
+    fs::write(&cfg, "Host second\n").unwrap();
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("second"));
+    // those not asked show nothing, not a wait without end
+    let last = app.menu.as_ref().unwrap().menu.notes[20].trim().to_string();
+    assert_eq!(last, "");
+    // when they answer, the rest are asked
+    drop(release);
+    tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 20);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hung_ssh_config_read_is_given_up_for_a_new_one() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    let fifo = std::ffi::CString::new(cfg.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path in the test's own folder.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    app.ssh_config_path = Some(cfg.clone());
+    app.drive_slow_after = Duration::ZERO;
+    open(&mut app);
+    ticks(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let old = t.path().join("sshc.old");
+    fs::rename(&cfg, &old).unwrap();
+    fs::write(&cfg, "Host fresh\n").unwrap();
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("fresh"));
+    // the old read answers at last: it is not taken
+    fs::write(&old, "Host stale\n").unwrap();
+    ticks(&mut app);
+    assert!(!all_text(&app).contains("stale"), "{}", all_text(&app));
+}

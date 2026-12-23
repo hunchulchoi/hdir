@@ -480,12 +480,12 @@ enum MenuKind {
     Sort,
     /// Alt+W: copy path format & separator choices.
     CopyPath(Vec<(crate::clipboard::PathFormat, crate::clipboard::JoinSep)>),
-    /// Alt+F1/F2 location picker for `panel`: item 0 is local, then the
-    /// drive roots (Windows), then `servers`.
+    /// Alt+F1/F2 location picker for `panel`; `rows` are parallel to the
+    /// menu items, `query` is what was typed to narrow them.
     Location {
         panel: usize,
-        drives: Vec<PathBuf>,
-        servers: Vec<Server>,
+        query: String,
+        rows: Vec<crate::locations::Row>,
     },
 }
 
@@ -569,6 +569,8 @@ impl Drop for WalkerGuard {
 /// once it has moved on, the choice is void.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlaceChoice {
+    /// The panel showed a server when the choice was made.
+    remote: bool,
     panel: usize,
     /// Connection generation.
     generation: u64,
@@ -722,6 +724,12 @@ pub struct OpenMenu {
     kind: MenuKind,
 }
 
+impl OpenMenu {
+    fn filters_by_typing(&self) -> bool {
+        matches!(self.kind, MenuKind::Location { .. })
+    }
+}
+
 /// Main menu entries (label prefixes are matched by tests).
 const MENU_THEME: usize = 0;
 const MENU_HIDDEN: usize = 1;
@@ -746,6 +754,7 @@ const MENU_JOBS: usize = 19;
 const MENU_ALIASES: usize = 20;
 const MENU_PALETTE: usize = 21;
 const MENU_PURGE: usize = 22;
+const MENU_PLACES: usize = 23;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -1604,9 +1613,9 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
             | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
-            | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-            | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum
-            | CompareChecksum | OpenIde | OpenTerminal | CopyPathMenu => {
+            | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
+            | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+            | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | CopyPathMenu => {
                 Some(ArchiveBlock::Unsupported)
             }
             Copy if other => Some(ArchiveBlock::ReadOnly),
@@ -2073,7 +2082,11 @@ pub struct App {
     /// `~/.ssh/config` to read in `configure`.
     pub ssh_config_path: Option<PathBuf>,
     /// Drive roots offered in the location menu (Windows; empty elsewhere).
-    pub drives: Vec<PathBuf>,
+    /// The drives as last read.
+    pub drives: Vec<crate::drives::Drive>,
+    places: location_glue::Places,
+    pub drive_source: crate::drives::Source,
+    pub drive_slow_after: Duration,
     /// Per panel: the local directory to return to with `:local`.
     local_cwds: [Option<PathBuf>; 2],
     /// Per panel: generation of the connect attempt in flight.
@@ -2579,7 +2592,11 @@ impl App {
             control_path: PathBuf::new(),
             ssh_hosts: Vec::new(),
             ssh_config_path: None,
-            drives: crate::platform::drive_roots(),
+            // the programs fill it at start (see `startup`); tests have none
+            drives: Vec::new(),
+            places: Default::default(),
+            drive_source: crate::drives::Source::none(),
+            drive_slow_after: Duration::from_millis(1500),
             local_cwds: [None, None],
             connecting: [None, None],
             connect_gen: 0,
@@ -2667,7 +2684,11 @@ impl App {
             pair_seq: 0,
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
-            place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
+            place_check: Arc::new(|dir| {
+                crate::platform::without_disk_dialog(|| {
+                    std::fs::read_dir(crate::platform::exact(dir)).is_ok()
+                })
+            }),
             cd_pending: None,
             connect_from: [None, None],
             cd_running: Arc::default(),
@@ -2844,6 +2865,7 @@ impl App {
         items.push(
             crate::i18n::t("영구 삭제 (Shift+F8)", "Delete permanently (Shift+F8)").to_string(),
         );
+        items.push(crate::i18n::t("드라이브·서버", "Drives & servers").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -3171,6 +3193,13 @@ impl App {
     /// Forget a pair still being checked (something else was chosen).
     fn cancel_pair(&mut self) {
         if self.pair_wanted.take().is_some() {
+            self.clear_wait_note();
+        }
+    }
+
+    /// Forget a folder still being checked: something newer was chosen.
+    fn cancel_place(&mut self) {
+        if self.place_wanted.take().is_some() {
             self.clear_wait_note();
         }
     }
@@ -3742,9 +3771,21 @@ impl App {
     /// Take the active panel to the local folder `dir`. A missing folder is
     /// reported and the panel stays where it is.
     fn go_to_place(&mut self, dir: PathBuf) {
+        self.go_to_place_on(self.active, dir, false);
+    }
+
+    /// The top folder of a drive, for panel `idx`. A drive may not answer:
+    /// it is checked on a worker first, as `cd` looks its folder up, so that
+    /// a dead one never takes the panel's loader.
+    fn go_to_drive(&mut self, idx: usize, root: PathBuf) {
+        self.go_to_place_on(idx, root, true);
+    }
+
+    fn go_to_place_on(&mut self, idx: usize, dir: PathBuf, check: bool) {
         self.cancel_pair();
-        let idx = self.active;
-        if !self.panels[idx].location.is_remote() {
+        self.cancel_place();
+        let remote = self.panels[idx].location.is_remote();
+        if !remote && !check {
             // a local panel loads it on the loader and keeps its folder on error
             self.go_local_dir(idx, dir);
             return;
@@ -3754,6 +3795,7 @@ impl App {
         self.status = None;
         self.place_wanted = Some(PlaceChoice {
             panel: idx,
+            remote,
             generation: self.connect_gen,
             from: (
                 self.panels[idx].cwd.clone(),
@@ -5846,7 +5888,7 @@ impl App {
         let void = |w: &PlaceChoice| {
             let p = &self.panels[w.panel];
             let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
-            w.generation != self.connect_gen || !p.location.is_remote() || moved
+            w.generation != self.connect_gen || p.location.is_remote() != w.remote || moved
         };
         if self.place_wanted.as_ref().is_some_and(void) {
             self.place_wanted = None;
@@ -5955,6 +5997,9 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.location_menu_typed(&key) {
+            return;
+        }
         let in_favorites = matches!(
             self.menu.as_ref().map(|m| &m.kind),
             Some(MenuKind::Favorites)
@@ -5993,6 +6038,7 @@ impl App {
         let Some(open) = self.menu.as_mut() else {
             return;
         };
+        let before = open.menu.cursor;
         let event = open.menu.apply(action);
         let theme_names = match &open.kind {
             MenuKind::Theme(names) => Some(names.clone()),
@@ -6057,27 +6103,24 @@ impl App {
                 }
                 return;
             }
-            MenuKind::Location {
-                panel,
-                drives,
-                servers,
-            } => {
-                let (panel, drives, servers) = (*panel, drives.clone(), servers.clone());
+            MenuKind::Location { panel, rows, .. } => {
+                use crate::locations::Row;
+                let panel = *panel;
                 match event {
                     MenuEvent::Chosen(i) => {
+                        let row = rows.get(i).cloned();
                         self.menu = None;
-                        let n = i.checked_sub(1);
-                        if let Some(root) = n.and_then(|n| drives.get(n)) {
-                            self.go_local_dir(panel, root.clone());
-                        } else {
-                            match n.and_then(|n| servers.get(n - drives.len())) {
-                                None => self.switch_local(panel),
-                                Some(sv) => self.connect_server(panel, sv.clone(), None),
+                        match row {
+                            Some(Row::Local) => self.switch_local(panel),
+                            Some(Row::Drive(d)) => self.go_to_drive(panel, d.root),
+                            Some(Row::Host { server, .. } | Row::Server { server, .. }) => {
+                                self.connect_server(panel, server, None)
                             }
+                            Some(Row::Rule) | None => {}
                         }
                     }
                     MenuEvent::Cancelled => self.menu = None,
-                    _ => {}
+                    _ => self.step_over_rule(before),
                 }
                 return;
             }
@@ -6150,6 +6193,7 @@ impl App {
                         self.palette_guard_until = Some(Instant::now() + self.palette_settle);
                     }
                     MENU_PURGE => self.panel_action(Action::DeletePermanent),
+                    MENU_PLACES => self.panel_action(Action::Locations),
                     _ => {}
                 }
             }
@@ -8003,52 +8047,6 @@ impl App {
         servers::merge(&self.ssh_hosts, &self.settings.config.servers).0
     }
 
-    /// Alt+F1/F2: choose local or a server for panel `idx`.
-    fn open_location_menu(&mut self, idx: usize) {
-        let servers = self.servers();
-        let drives = self.drives.clone();
-        let mut items = vec![crate::i18n::t("로컬", "Local").to_string()];
-        items.extend(
-            drives
-                .iter()
-                .map(|d| crate::tr!("{}  드라이브", "{}  drive", d.display())),
-        );
-        items.extend(servers.iter().map(|s| {
-            // ssh aliases show where they point (user@hostname) when known.
-            let detail = self
-                .ssh_hosts
-                .iter()
-                .find(|h| s.from_ssh_config && h.alias == s.host)
-                .and_then(|h| {
-                    let host = h.hostname.as_deref()?;
-                    Some(match &h.user {
-                        Some(u) => format!("{u}@{host}"),
-                        None => host.to_string(),
-                    })
-                })
-                .unwrap_or_else(|| s.host.clone());
-            if detail == s.name {
-                s.name.clone()
-            } else {
-                format!("{}  ({detail})", s.name)
-            }
-        }));
-        let title = if idx == 0 {
-            crate::i18n::t("왼쪽 패널", "Left panel")
-        } else {
-            crate::i18n::t("오른쪽 패널", "Right panel")
-        };
-        self.status = None;
-        self.menu = Some(OpenMenu {
-            menu: Menu::new(title, items, 0),
-            kind: MenuKind::Location {
-                panel: idx,
-                drives,
-                servers,
-            },
-        });
-    }
-
     /// `:ssh host[:path]`: a known server name, else an ssh destination as is.
     fn connect_by_name(&mut self, idx: usize, host: &str, path: Option<String>) {
         let server = self
@@ -8067,6 +8065,7 @@ impl App {
     }
 
     fn connect_server(&mut self, idx: usize, server: Server, path: Option<String>) {
+        self.cancel_place();
         let path = path.or_else(|| server.start_path.clone());
         let target = SshTarget {
             host: server.host.clone(),
@@ -8381,6 +8380,7 @@ impl App {
     }
 
     fn switch_local(&mut self, idx: usize) {
+        self.cancel_place();
         self.drop_cd(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
@@ -8785,6 +8785,7 @@ impl App {
             }
             Action::ConnectLeft => self.open_location_menu(0),
             Action::ConnectRight => self.open_location_menu(1),
+            Action::Locations => self.open_location_menu(self.active),
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),
             Action::Help => self.open_help(),
@@ -13062,6 +13063,7 @@ impl App {
             | self.tick_dir_jump()
             | self.tick_restore()
             | self.tick_start_files()
+            | self.tick_locations()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.tick_pack()
@@ -16433,6 +16435,7 @@ mod hangul_glue;
 use hangul_glue::HangulNotice;
 mod hint_glue;
 mod leader_glue;
+mod location_glue;
 mod monitor_glue;
 mod services_glue;
 mod start_glue;
@@ -17028,7 +17031,8 @@ mod tests {
                 "작업 목록 (Alt+J)",
                 "별칭 관리 (Alt+A)",
                 "명령 팔레트 (Ctrl+E)",
-                "영구 삭제 (Shift+F8)"
+                "영구 삭제 (Shift+F8)",
+                "드라이브·서버",
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -19173,7 +19177,12 @@ mod tests {
     fn a_drive_picked_in_the_location_menu_opens_its_root() {
         let (t, mut app) = fixture();
         let (c, d) = (t.path().join("adir"), t.path().join("bdir"));
-        app.drives = vec![c.clone(), d.clone()];
+        app.drives = [&c, &d]
+            .map(|root| crate::drives::Drive {
+                name: String::new(),
+                root: root.clone(),
+            })
+            .into();
         press_mods(&mut app, KeyCode::F(2), KeyModifiers::ALT);
         let items = app.menu.as_ref().expect("location menu").menu.items.clone();
         assert_eq!(items[0], "로컬");
@@ -21255,6 +21264,7 @@ mod tests {
         assert_eq!(app.panels[1].cwd, root, "the pair never landed");
         // and the other way round
         app.place_wanted = Some(PlaceChoice {
+            remote: true,
             panel: 0,
             generation: app.connect_gen,
             from: (app.panels[0].cwd.clone(), None),
@@ -26257,7 +26267,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PURGE + 1);
+            assert_eq!(items.len(), MENU_PLACES + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -26562,7 +26572,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_PURGE + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PLACES + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -26703,7 +26713,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_PURGE + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PLACES + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -33332,6 +33342,7 @@ mod tests {
                 user: Some("choi".into()),
                 port: None,
                 source: PathBuf::new(),
+                line: 0,
             }];
             app.settings.config.servers = vec![ServerConfig {
                 name: Some("prod".into()),
@@ -35668,6 +35679,7 @@ mod tests {
                 user: None,
                 port: None,
                 source: PathBuf::new(),
+                line: 0,
             });
             connect_prod(&mut app);
             let id = app
@@ -44739,7 +44751,7 @@ mod tests {
             let (_t, mut app) = fixture();
             press(&mut app, KeyCode::F(9));
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PURGE + 1);
+            assert_eq!(items.len(), MENU_PLACES + 1);
             assert!(items[MENU_PALETTE].contains("Ctrl+E"), "{items:?}");
             for _ in 0..MENU_PALETTE {
                 press(&mut app, KeyCode::Down);
@@ -47888,7 +47900,7 @@ mod tests {
             let (t, _h, mut app, _f) = env();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PURGE + 1);
+            assert_eq!(items.len(), MENU_PLACES + 1);
             assert!(items[MENU_PURGE].contains("Shift+F8"), "{items:?}");
             assert!(items[MENU_PURGE].contains("영구 삭제"), "{items:?}");
             press(&mut app, KeyCode::Esc);
@@ -49342,6 +49354,8 @@ mod tests {
     mod leader_menu;
     #[path = "leader_view_tests.rs"]
     mod leader_views;
+    #[path = "location_tests.rs"]
+    mod location_list;
     #[path = "third_tests.rs"]
     mod third_column;
     #[path = "trash_select_tests.rs"]

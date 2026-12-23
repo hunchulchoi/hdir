@@ -434,6 +434,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::ToggleMode => ("모드 전환", "Switch mode"),
         Action::ConnectLeft => ("왼쪽 패널 연결", "Connect left panel"),
         Action::ConnectRight => ("오른쪽 패널 연결", "Connect right panel"),
+        Action::Locations => ("드라이브·서버", "Drives & servers"),
         Action::OpenWith => ("연결 프로그램 선택", "Choose program"),
         Action::Favorites => ("즐겨찾기", "Favorites"),
         Action::History => ("최근 경로", "History"),
@@ -668,6 +669,8 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.push(String::new());
     out.extend(rule_help_lines());
     out.push(String::new());
+    out.extend(location_help_lines());
+    out.push(String::new());
     out.extend(tree_search_help_lines());
     out.push(String::new());
     out.extend(jump_help_lines());
@@ -681,6 +684,29 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(pane_help_lines());
     out.push(String::new());
     out.extend(log_filter_help_lines());
+    out
+}
+
+/// The list of drives and servers (HDIR-306), for the help pages.
+pub fn location_help_lines() -> Vec<String> {
+    let mut out = vec![format!("[{}]", t("드라이브·서버", "Drives & servers"))];
+    let rows: [(&str, &str); 2] = [
+        (
+            "\\ g d",
+            t(
+                "활성 패널의 로컬·드라이브·서버 목록 (F9 메뉴, 팔레트)",
+                "local, drives, servers of the active panel (F9, palette)",
+            ),
+        ),
+        (
+            "a-z, Backspace",
+            t(
+                "목록에서 글자를 치면 거르기",
+                "in that list: type to narrow",
+            ),
+        ),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 

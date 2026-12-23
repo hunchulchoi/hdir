@@ -1249,7 +1249,8 @@ fn an_upload_survives_the_terminal() {
     p.wait_text("fakebox");
     p.drain(Duration::from_millis(600));
     // below `Local`
-    p.send(b"\x1b[B");
+    // the one server is the last row: the drives of this machine are above it
+    p.send(b"\x1b[F");
     p.drain(Duration::from_millis(600));
     p.send(b"\r");
     // "fakebox connected" (drawn over "Connecting…", so in pieces); the path

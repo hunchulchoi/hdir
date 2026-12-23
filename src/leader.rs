@@ -530,6 +530,7 @@ fn panel_menu() -> Group {
         act('f', A::Favorites),
         act('t', A::Tree),
         act('z', A::DirJump),
+        act('d', A::Locations),
     ];
     go.push(act('o', A::ShowFolder));
     go.extend(hotlist.iter().zip('1'..='9').map(|(a, k)| act(k, *a)));
