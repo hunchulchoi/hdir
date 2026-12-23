@@ -1198,6 +1198,16 @@ pub(crate) fn rename_noreplace_or_recase(from: &Path, to: &Path) -> io::Result<(
     })
 }
 
+/// The same where `to` is there already: `None` when that is another file.
+pub(crate) fn recase(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    is_recase(from, to, &same_file).then(|| rename_noreplace_or_recase(from, to))
+}
+
+fn is_recase(from: &Path, to: &Path, same: &dyn Fn(&Path, &Path) -> bool) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    from != to && lower(from) == lower(to) && same(from, to)
+}
+
 fn recase_with(
     from: &Path,
     to: &Path,
@@ -1205,14 +1215,8 @@ fn recase_with(
     same: &dyn Fn(&Path, &Path) -> bool,
     two_step: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     match rename(from, to) {
-        Err(e)
-            if e.kind() == io::ErrorKind::AlreadyExists
-                && from != to
-                && lower(from) == lower(to)
-                && same(from, to) =>
-        {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_recase(from, to, same) => {
             two_step()
         }
         done => done,
@@ -4253,14 +4257,15 @@ mod tests {
     fn a_move_to_another_drive_is_undone() {
         use crate::undo::{UndoOp, UndoStack};
         use std::os::unix::fs::MetadataExt;
-        let here = tempdir().unwrap();
-        let Ok(there) = tempfile::tempdir_in("/dev/shm") else {
-            return;
-        };
         let dev = |p: &Path| fs::metadata(p).unwrap().dev();
-        if dev(here.path()) == dev(there.path()) {
-            return;
-        }
+        let there = tempfile::tempdir_in("/dev/shm").unwrap();
+        // (the temporary folder may be in memory too)
+        let places = [std::env::temp_dir(), env!("CARGO_MANIFEST_DIR").into()];
+        let here = places
+            .iter()
+            .filter_map(|p| tempfile::tempdir_in(p).ok())
+            .find(|d| dev(d.path()) != dev(there.path()))
+            .expect("two drives");
         let (s, d) = (here.path(), there.path());
         fs::create_dir(s.join("k")).unwrap();
         fs::write(s.join("k/in"), "in").unwrap();

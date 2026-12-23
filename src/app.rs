@@ -1939,6 +1939,9 @@ pub struct App {
     pending_edit: Option<EditJob>,
     /// The rename an undo in flight takes back, `(old, new)` path.
     undone_rename: Option<(PathBuf, PathBuf)>,
+    /// The entries below the one that is being undone: the worker has them, to
+    /// look at what it made anew.
+    undo_older: Option<Arc<std::sync::Mutex<UndoStack>>>,
     /// What the running undo takes away ([`UndoOp::takes_away`]).
     undone_gone: (Option<String>, Vec<PathBuf>),
     /// The downloaded copy behind `pending_edit` when the file is remote.
@@ -2491,6 +2494,7 @@ impl App {
             editor_runner: editor::system_runner(),
             pending_edit: None,
             undone_rename: None,
+            undo_older: None,
             waiting_edit: None,
             waiting_run: None,
             waiting_ask: None,
@@ -13585,7 +13589,7 @@ impl App {
             }
             (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.du_changed();
-                self.undo.made_anew(&done.anew);
+                self.older_undo_back();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
                 }
@@ -13633,6 +13637,7 @@ impl App {
                         self.quit_problems.push(msg.clone());
                     }
                 }
+                self.older_undo_back();
                 // an undo's worker died: what it was to take away may be gone
                 let (host, gone) = std::mem::take(&mut self.undone_gone);
                 self.follow_removed(host.as_deref(), &gone);
@@ -15555,6 +15560,17 @@ impl App {
         }
     }
 
+    /// The entries that an undo's worker had, below those pushed meanwhile.
+    fn older_undo_back(&mut self) {
+        let Some(older) = self.undo_older.take() else {
+            return;
+        };
+        // (also from a worker that died)
+        let mut older = older.lock().unwrap_or_else(|e| e.into_inner());
+        let newer = std::mem::replace(&mut self.undo, std::mem::take(&mut *older));
+        self.undo.extend(newer);
+    }
+
     /// Ctrl+Z: pop the latest op here, reverse it on a worker; the result is
     /// applied (status, retry, reload) from [`App::tick`].
     fn undo(&mut self) {
@@ -15574,6 +15590,8 @@ impl App {
         let local = host.is_none();
         self.undone_gone = (host.map(str::to_string), gone.clone());
         let runner = Arc::clone(&self.undo_runner);
+        let older = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.undo)));
+        self.undo_older = Some(Arc::clone(&older));
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
             // (before it is gone, and on this thread: it asks the disk)
             let gone = match local {
@@ -15583,7 +15601,11 @@ impl App {
                     .collect(),
                 false => gone,
             };
-            BgResult::Undo(runner(op), gone)
+            let done = runner(op);
+            if let Ok(mut older) = older.lock() {
+                older.made_anew(&done.anew);
+            }
+            BgResult::Undo(done, gone)
         }));
         self.status = Some(crate::i18n::t("되돌리는 중…", "Undoing…").into());
     }
@@ -30275,6 +30297,46 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.status.as_deref(), Some("되돌림: 폴더 생성 취소 made"));
         assert!(!dir.exists());
+    }
+
+    /// The older entries learn on the worker what the undo made anew, and are
+    /// there again below what was pushed meanwhile.
+    #[test]
+    fn an_undo_gives_the_older_entries_back() {
+        for dies in [false, true] {
+            let (tmp, mut app, _f) = fixture_trash();
+            let at = |n: &str| tmp.path().join(n);
+            fs::write(at("new"), "1").unwrap();
+            let mut marks = crate::mark::Marks::default();
+            marks.note(&at("new"));
+            app.undo.push(UndoOp::Rename {
+                from: at("old"),
+                to: at("new"),
+                marks,
+            });
+            app.undo.push(UndoOp::Mkdir { path: at("made") });
+            let anew = vec![at("new")];
+            app.undo_runner = Arc::new(move |_| {
+                assert!(!dies, "the worker dies");
+                // made again: to the entry another file, if it is not told
+                fs::remove_file(&anew[0]).unwrap();
+                fs::write(&anew[0], "a copy").unwrap();
+                crate::undo::UndoApplied {
+                    message: Ok("ok".into()),
+                    retry: None,
+                    stranded: Vec::new(),
+                    moved: Vec::new(),
+                    anew: anew.clone(),
+                }
+            });
+            ctrl_z(&mut app);
+            app.undo.push(UndoOp::Mkdir { path: at("later") });
+            wait_idle(&mut app);
+            assert_eq!(app.undo.len(), 2, "{dies}");
+            assert!(matches!(app.undo.pop(), Some(UndoOp::Mkdir { .. })));
+            app.undo.undo().unwrap();
+            assert!(at("old").exists());
+        }
     }
 
     #[test]
