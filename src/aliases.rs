@@ -308,7 +308,7 @@ pub fn load_aliases_checked(dir: Option<&Path>) -> Loaded {
             loaded.raw = Some(t);
             loaded
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
+        Err(e) if crate::config::no_file(&aliases_file(dir), &e) => Loaded::default(),
         Err(e) => Loaded {
             store: AliasStore::default(),
             warnings: vec![crate::tr!(
@@ -571,7 +571,7 @@ pub fn keep_before_save(
 ) -> Result<Option<Kept>, String> {
     let current = match std::fs::read_to_string(aliases_file(dir)) {
         Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if crate::config::no_file(&aliases_file(dir), &e) => None,
         // unreadable (or not text): keep what is there before replacing it
         Err(_) => {
             return crate::places::backup_named(dir, "aliases.toml")

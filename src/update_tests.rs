@@ -152,9 +152,24 @@ fn the_formula_version_is_the_tag_of_its_url() {
     }
 }
 
+/// The folder of the package in winget-pkgs, as the API of GitHub lists it.
+const WINGET_LIST: &str = r#"[{"name":".validation","type":"file"},
+    {"name":"0.1.2","type":"dir"},{"name":"0.1.10","type":"dir"},
+    {"name":"0.1.9","type":"dir"},{"name":"9.9.9","type":"file"},
+    {"name":"9.9.9; calc","type":"dir"}]"#;
+
+#[test]
+fn the_winget_version_is_the_newest_folder_of_the_package() {
+    let parse = |s: &str| Source::Winget.parse(s.as_bytes());
+    assert_eq!(parse(WINGET_LIST), Some(v("0.1.10")));
+    for bad in ["", "[]", r#"{"message":"Not Found"}"#, "0.1.3", "[1, null]"] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+}
+
 #[test]
 fn curl_asks_over_https_only_with_no_config_and_nothing_about_the_user() {
-    let a: Vec<String> = curl_argv(SITE_URL)
+    let a: Vec<String> = curl_argv(Source::Site)
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
@@ -165,7 +180,19 @@ fn curl_asks_over_https_only_with_no_config_and_nothing_about_the_user() {
     assert!(has("--user-agent", "hdir"));
     assert_eq!(&a[a.len() - 2..], ["--", SITE_URL]);
     assert!(!a.iter().any(|s| s.contains(crate::VERSION)));
-    for url in [SITE_URL, FORMULA_URL, GUI_FORMULA_URL, RELEASES_URL] {
+    // a package with many versions has a long list
+    let long = curl_argv(Source::Winget);
+    assert!(
+        long.windows(2)
+            .any(|w| w[0] == "--max-filesize" && w[1] == "1048576")
+    );
+    for url in [
+        SITE_URL,
+        FORMULA_URL,
+        GUI_FORMULA_URL,
+        WINGET_URL,
+        RELEASES_URL,
+    ] {
         assert!(url.starts_with("https://"));
     }
 }
@@ -190,6 +217,69 @@ fn the_path_tells_homebrew_cargo_and_a_build() {
     );
     assert_eq!(at("/usr/bin/hdir"), None);
     assert_eq!(at("/home/me/target/hdir"), None);
+}
+
+#[test]
+fn the_path_tells_winget() {
+    let at = |p: &str| installed_by_path(Path::new(p), None);
+    let source = "Microsoft.Winget.Source_8wekyb3d8bbwe";
+    for good in [
+        format!(
+            "/Users/한 글/AppData/Local/Microsoft/WinGet/Packages/hunchulchoi.hdir_{source}/hdir.exe"
+        ),
+        format!("/Program Files/WinGet/Packages/hunchulchoi.hdir_{source}/hdir-gui.exe"),
+        "/x/winget/packages/HunchulChoi.Hdir__DefaultSource/hdir.exe".into(),
+        // (`portablePackageUserRoot` of the winget settings)
+        "/my tools/hunchulchoi.hdir_s/hdir.exe".into(),
+    ] {
+        assert_eq!(at(&good), Some(Installed::Winget), "{good}");
+    }
+    for other in [
+        "/x/WinGet/Packages/hunchulchoi.hdirx_y/hdir.exe",
+        "/x/WinGet/Packages/other.hdir_y/hdir.exe",
+        "/x/hunchulchoi.hdir_y/src/hdir.exe",
+        "/x/WinGet/Links/hdir.exe",
+    ] {
+        assert_eq!(at(other), None, "{other}");
+    }
+}
+
+/// The running exe cannot be replaced: also from a terminal it is only shown.
+#[test]
+fn winget_runs_after_hdir_has_ended() {
+    let p = plan(Installed::Winget, v("0.1.3"), true, false);
+    assert!(matches!(p, Plan::AfterQuit(_)), "{p:?}");
+    assert_eq!(
+        lines(p),
+        ["winget upgrade --id hunchulchoi.hdir --exact --source winget"]
+    );
+}
+
+/// winget has a version some days after its release: not told before.
+#[test]
+fn winget_is_asked_what_it_has() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering(WINGET_LIST);
+    let exe = "/x/WinGet/Packages/hunchulchoi.hdir_s/hdir.exe";
+    let r = check(&env(t.path(), Arc::clone(&fake), exe), 1000, false);
+    assert_eq!(r.newer, Some((v("0.1.10"), Installed::Winget)));
+    assert_eq!(fake.calls.lock().unwrap()[0].last().unwrap(), WINGET_URL);
+}
+
+#[test]
+fn the_answer_of_winget_is_kept_in_its_own_file_for_ten_minutes() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering(WINGET_LIST);
+    let exe = "/x/WinGet/Packages/hunchulchoi.hdir_s/hdir.exe";
+    let e = env(t.path(), Arc::clone(&fake), exe);
+    check(&e, 1000, false);
+    let state = e.state.as_deref().unwrap();
+    assert!(state.with_file_name("update-check-winget").is_file());
+    let r = check(&e, 1000 + FRESH_SECS - 1, false);
+    assert_eq!(fake.curls(), 1);
+    assert_eq!(r.newer, Some((v("0.1.10"), Installed::Winget)));
+    check(&e, 1000 + FRESH_SECS, false);
+    assert_eq!(fake.curls(), 2);
 }
 
 #[test]

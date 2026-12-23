@@ -650,7 +650,7 @@ pub fn load_favorites_checked(dir: Option<&Path>) -> Loaded {
     };
     match std::fs::read_to_string(favorites_file(dir)) {
         Ok(t) => parse_favorites_checked(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
+        Err(e) if crate::config::no_file(&favorites_file(dir), &e) => Loaded {
             absent: true,
             ..Loaded::default()
         },
@@ -709,7 +709,7 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
 pub fn keep_unknown(dir: &Path, known: &mut Option<Vec<u8>>) -> Result<Option<PathBuf>, String> {
     let now = match std::fs::read(favorites_file(dir)) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if crate::config::no_file(&favorites_file(dir), &e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     if known.as_ref() == Some(&now) {

@@ -2561,14 +2561,9 @@ d = "none"
         for (lang, tag) in [(Lang::Ko, "F키"), (Lang::En, "F keys")] {
             with_lang(lang, || {
                 let text = squeeze(&screen(&l, Context::Panel, "", 80, 24));
-                // the digits stand under the tag, up to the next band
-                let from = text.find(tag).unwrap();
-                let band = &text[from..from + text[from..].find('\u{251c}').unwrap_or(0)];
-                let band = if band.contains("0 ") {
-                    band
-                } else {
-                    &text[from..]
-                };
+                // the digits stand under the tag, up to the next band's line
+                let (_, below) = text.split_once(tag).unwrap();
+                let (band, _) = below.split_once('\u{251c}').unwrap();
                 for digit in "1234567890".chars() {
                     assert!(band.contains(&format!("\u{2502} {digit} ")), "{text}");
                 }

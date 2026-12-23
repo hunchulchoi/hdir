@@ -55,6 +55,8 @@ source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
 source "$(brew --prefix)/share/hdir/shell/hdir.bash"         # Homebrew
 ```
 
+Windows (x64, 0.1.11부터): [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `hdir-<버전>-x86_64-pc-windows-msvc.zip`을 풀면 `hdir.exe`와 창 버전 `hdir-gui.exe`가 있습니다. 다른 설치 파일은 필요 없습니다. `h`를 쓰려면 함께 든 `shell\hdir.ps1`을 PowerShell 프로필에서([셸 통합](#셸-통합)) 불러오세요.
+
 소스에서 직접 설치하려면 Rust 1.95 이상이 필요합니다 (`sysinfo` 0.40의 요구) ([rustup](https://rustup.rs)):
 
 ```sh
@@ -67,7 +69,7 @@ cargo build --release         # target/release/hdir
 
 ### 업데이트
 
-hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`).
+hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, winget으로 설치했으면 GitHub의 winget 패키지 목록(`https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir`), Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`, `update-check-winget`).
 
 새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 `hdir --version`(Homebrew는 `bin/hdir` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
 
@@ -78,12 +80,13 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 | apt (Debian·Ubuntu) | `sudo apt-get update`, `sudo apt-get install --only-upgrade hdir` |
 | dnf (Fedora·RHEL 계열) | `sudo dnf upgrade --refresh hdir` |
 | `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir`는 `hdir-gui`가 함께 있으면 `--features gui`, `hdir-gui`에서는 `--features gui --bin hdir-gui`로 자신만) |
-| Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir를 끝낸 뒤 실행하세요. |
+| Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. |
+| winget (Windows, 등록된 뒤부터) | `winget upgrade --id hunchulchoi.hdir --exact --source winget`. 실행 중인 exe는 바꿀 수 없어 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. winget 심사를 거쳐 올라온 버전만 알립니다(릴리스보다 며칠 늦을 수 있음). 막 올라온 버전은 winget 목록에 나올 때까지 조금 더 걸릴 수 있습니다. |
 | 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창은 명령을 실행하지 않고 보여 주기만 합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다).
 
-hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, or for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` install is only shown the command, because a running exe cannot be replaced. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
+hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), or for winget installs from GitHub's list of the package in winget-pkgs, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` or winget install is only shown the command, because a running exe cannot be replaced: close every hdir and hdir-gui first. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
 
 ### 설치 스크립트
 
@@ -687,6 +690,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 - 설정은 다음에 시작할 때 적용됩니다(F9 메뉴의 `설정 다시 읽기`로 바로 적용). `[dir_jump]`만 바로 따릅니다.
 - 읽지 못한 파일에는 쓰지 않습니다. 끝까지 읽지 못하면 그동안 더한 즐겨찾기·별칭·기록은 저장되지 않고, 끝낼 때 알립니다.
 - 이때는 마지막 위치로 돌아가지 않고, 새로 저장하지도 않습니다. 새 버전 확인도 하지 않습니다.
+- 설정 폴더의 드라이브가 빠져 있거나 폴더가 끊어진 링크일 때도 같습니다. 파일 하나만 끊어진 링크이면 그 파일만 읽지 못한 것으로 보고, 링크를 바꾸지 않습니다(대상 파일을 아직 만들지 않았다면 빈 파일로 만들어 두세요).
+- `config.toml`이 있는데 읽거나 해석할 수 없으면 새 버전을 저절로 확인하지 않습니다(끄도록 적어 두었을 수 있어서).
 - `~/.ssh/config`가 응답하지 않으면 서버 목록 없이 시작하고, 읽히면 넣습니다.
 
 `restore`는 닫았다가 다시 열 때 마지막 위치로 돌아갈지 정합니다. 값은 `"gui"`(기본, `hdir-gui` 창만 돌아가고 터미널 `hdir`는 지금 폴더에서 시작), `true`(터미널 `hdir`의 오른쪽 패널도), `false`(둘 다 안 함)입니다. 프로그램은 돌아가는 설정일 때만 종료할 때 저장하므로, 기본 설정으로 터미널에서 쓴 것이 창이 저장한 위치를 덮어쓰지 않고, `false`이면 아무것도 기록하지 않습니다. 정상 종료 때 두 패널의 로컬 폴더, 각 패널의 커서가 있던 이름, 활성 패널을 설정 폴더의 `last-place.toml`에 씁니다(임시 파일에 쓴 뒤 바꿔치기하므로 두 창이 동시에 닫혀도 마지막 것이 남고 반쯤 쓰인 파일은 없으며, 최대 2초 기다리고 실패해도 종료는 막지 않고 알립니다. `hdir-gui` 창은 다음에 시작할 때 알리며, 그때까지 캐시 폴더의 `hdir/last-place-error`에 이유를 둡니다). 크래시나 `kill -9`처럼 비정상 종료하면 저장하지 않으므로 이전에 저장한 위치가 그대로 남습니다. 원격·압축 파일·찾은 파일 패널은 그 패널의 마지막 로컬 폴더(압축 파일은 그것이 든 폴더, 찾은 파일은 검색한 폴더)를, 휴지통 보기는 그 아래 폴더를 저장합니다. 명령줄에 폴더를 주면 왼쪽 패널은 그 폴더가 이기고(활성 패널도 왼쪽), 오른쪽 패널은 그대로 저장된 위치로 돌아갑니다. 저장된 폴더는 창을 띄운 뒤 워커에서 확인하므로 끊어진 네트워크 드라이브나 뽑은 디스크가 시작을 막지 않습니다. 그동안은 시작 폴더가 보이고, 폴더가 없으면 가장 가까운 상위 폴더로(그때는 커서 이름 없이), 하나도 없거나 3초 안에 답이 없으면 시작 폴더에 머물며 알립니다. 그렇게 가지 못한 위치는 사용자가 그 패널을 옮기기 전까지 파일에 그대로 남습니다(드라이브가 잠시 빠졌을 때를 위해). 창 크기와 위치는 저장하지 않습니다. `true`여도 터미널 `hdir`(셸 통합으로 실행한 것 포함)의 왼쪽 패널은 셸의 현재 폴더에서 시작하고 활성 패널이 되며, 오른쪽 패널만 마지막 위치로 돌아갑니다. 시작할 때 저절로 돌아간 폴더는 최근 경로와 폴더 점프의 방문 횟수에 세지 않습니다. 이 기능은 `[dir_jump]`의 `history`와 별개입니다. `history = false`여도 `restore`는 마지막 위치 하나(방문 기록이 아님, 실행마다 덮어씀)를 저장하므로, 아무 폴더도 남기고 싶지 않으면 `restore = false`로 끄세요. `last-place.toml`이 깨졌거나 더 새 버전이면 무시하고 평소처럼 시작합니다. `"gui"`·`true`·`false`가 아닌 값은 경고하고 기본값(`"gui"`)을 씁니다.

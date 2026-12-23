@@ -1,15 +1,17 @@
 # A tag `v<version>` builds the Debian and RPM packages, attaches them to a
 # GitHub release and publishes them as signed apt and dnf repositories on
-# GitHub Pages (https://hunchulchoi.github.io/hdir). Run by hand on a branch, or
-# for a pull request that changes the packaging, it only builds and installs
-# the packages. The Homebrew formula lives in hunchulchoi/homebrew-tap.
+# GitHub Pages (https://hunchulchoi.github.io/hdir). After that the Windows zip
+# is added to the release, and the winget manifests are written for it (artifact
+# `winget`), to be sent to microsoft/winget-pkgs by hand. Run by hand on a
+# branch, or for a pull request that changes the packaging, it only builds and
+# installs the packages. The Homebrew formula lives in hunchulchoi/homebrew-tap.
 name: release
 
 on:
   push:
     tags: ["v[0-9]*"]
   pull_request:
-    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh"]
+    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE]
   workflow_dispatch:
 
 permissions:
@@ -115,6 +117,129 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - name: version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "tag $REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # with the C library in it: no Visual C++ package is needed
+      - name: build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --features gui --target x86_64-pc-windows-msvc
+      - name: package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/build-zip.ps1 -Version $env:VERSION -Out out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: out/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  # Install the zip as winget will, from this computer instead of the release.
+  # Not needed by `publish`: a fault of winget must not stop the packages.
+  winget:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: out
+      - name: manifests
+        shell: bash
+        run: |
+          zip=$(echo out/hdir-*-x86_64-pc-windows-msvc.zip)
+          version=${zip#out/hdir-}
+          version=${version%-x86_64-pc-windows-msvc.zip}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          sh scripts/winget-manifest.sh "$version" "$zip" winget
+          HDIR_ZIP_URL=http://127.0.0.1:8899/$(basename "$zip") sh scripts/winget-manifest.sh "$version" "$zip" try
+      - name: install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Test-Exit($what) { if ($LASTEXITCODE -ne 0) { throw "$what : $LASTEXITCODE" } }
+          winget --version
+          $dir = "manifests/h/hunchulchoi/hdir/$env:VERSION"
+          winget validate --manifest "winget/$dir" --disable-interactivity
+          Test-Exit 'validate'
+          winget settings --enable LocalManifestFiles
+          Test-Exit 'settings'
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8899', '--bind', '127.0.0.1', '-d', 'out' -PassThru
+          try {
+              for ($try = 1; ; $try++) {
+                  try { Invoke-WebRequest http://127.0.0.1:8899/ | Out-Null; break }
+                  catch { if ($try -ge 30) { throw }; Start-Sleep 1 }
+              }
+              winget install --manifest "try/$dir" --accept-package-agreements --accept-source-agreements --disable-interactivity
+              Test-Exit 'install'
+          } finally { Stop-Process $server }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          foreach ($c in 'hdir', 'hdir-gui') { (Get-Command $c).Source }
+          # how hdir knows that winget installed it (src/update.rs)
+          foreach ($exe in 'hdir.exe', 'hdir-gui.exe') {
+              if (-not (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\hunchulchoi.hdir_*\$exe")) { throw "$exe is elsewhere" }
+          }
+          if ((hdir --version) -ne "hdir $env:VERSION") { throw 'another hdir' }
+      # Started through the link in WinGet\Links, it must ask winget for its new
+      # version. A `curl` beside the program answers instead of GitHub. The
+      # window, as `hdir` needs a terminal; -NoNewWindow, as the shell may ask
+      # whether to open it, and hang here.
+      - name: hdir-gui knows that winget installed it
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $links = "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+          $kept = "$env:LOCALAPPDATA\hdir\update-check-winget"
+          Set-Content curl.rs 'fn main() { print!("[{{\"type\":\"dir\",\"name\":\"99.0.0\"}}]"); }'
+          rustc curl.rs -o curl.exe
+          if ($LASTEXITCODE -ne 0) { throw 'rustc' }
+          $package = (Get-Item "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\hunchulchoi.hdir_*").FullName
+          foreach ($d in $links, $package) { Copy-Item curl.exe $d }
+          $gui = Start-Process "$links\hdir-gui.exe" -PassThru -NoNewWindow
+          try {
+              for ($try = 1; -not (Test-Path $kept); $try++) {
+                  if ($try -ge 60) { Get-ChildItem "$env:LOCALAPPDATA\hdir" -ErrorAction Ignore; throw "no $kept" }
+                  Start-Sleep 1
+              }
+              Get-Content $kept
+              if ((Get-Content -Raw $kept) -notmatch '99\.0\.0') { throw 'another answer' }
+          } finally {
+              Stop-Process $gui -ErrorAction Ignore
+              $gui.WaitForExit()
+              foreach ($d in $links, $package) { Remove-Item "$d\curl.exe" }
+          }
+
   publish:
     needs: [deb, rpm]
     if: github.ref_type == 'tag'
@@ -194,3 +319,46 @@ jobs:
           path: site
       - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # On its own, after `publish`: a fault of Windows must not stop the packages.
+  zip:
+    needs: [publish, windows]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: built
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          zip=hdir-${TAG#v}-x86_64-pc-windows-msvc.zip
+          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          # winget knows the zip by its checksum, and one built again has
+          # another: the zip that is out stays, also when the tag has moved
+          if printf '%s\n' "$names" | grep -Fxq -- "$zip"; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$zip" -D out
+          else
+            mkdir out
+            cp "built/$zip" out/
+            gh release upload "$TAG" "out/$zip" -R "$GITHUB_REPOSITORY"
+          fi
+          # its own file: SHA256SUMS is written by `publish`
+          (cd out && sha256sum -- "$zip" > "$zip.sha256")
+          gh release upload "$TAG" "out/$zip.sha256" --clobber -R "$GITHUB_REPOSITORY"
+          sh scripts/winget-manifest.sh "${TAG#v}" "out/$zip" winget
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget
+          path: winget
+          if-no-files-found: error
+          overwrite: true
