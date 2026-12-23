@@ -380,6 +380,16 @@ pub fn master_argv(t: &SshTarget) -> Vec<OsString> {
     v
 }
 
+/// `ssh -G` argv: print the settings for `t` without connecting, to learn
+/// the path that `%C` in the `ControlPath` stands for.
+pub fn config_argv(t: &SshTarget) -> Vec<OsString> {
+    let mut v = vec![os("ssh"), os("-G"), os("-o"), control_opt(t)];
+    port_args(t.port, "-p", &mut v);
+    v.push(os("--"));
+    v.push(os(&t.host));
+    v
+}
+
 /// `ssh -O check` argv (is the master alive?). Without a master: can a
 /// non-interactive login run a command?
 pub fn check_argv(t: &SshTarget) -> Vec<OsString> {
@@ -2781,6 +2791,28 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     #[test]
     fn rmdir_cmd_quotes() {
         assert_eq!(s(rmdir_cmd(b"/d/-x y")), "rmdir -- '/d/-x y'");
+    }
+
+    #[test]
+    fn the_settings_are_asked_with_the_control_path_and_port_of_the_master() {
+        let strs = crate::testutil::strs;
+        assert_eq!(
+            strs(&config_argv(&t(None))),
+            ["ssh", "-G", "-o", "ControlPath=/c/cm-1", "--", "prod"]
+        );
+        assert_eq!(
+            strs(&config_argv(&t(Some(2222)))),
+            [
+                "ssh",
+                "-G",
+                "-o",
+                "ControlPath=/c/cm-1",
+                "-p",
+                "2222",
+                "--",
+                "prod"
+            ]
+        );
     }
 
     #[test]
