@@ -19,7 +19,15 @@ pub type Counter = Arc<dyn Fn(&Path, &AtomicBool, &Totals) -> Result<(), String>
 
 /// The disk usage pane's walk.
 pub fn walk_counter() -> Counter {
-    Arc::new(|path, cancel, totals| {
+    counter_asking(crate::cloud::listed_away)
+}
+
+/// [`walk_counter`] with what the listing tells of a folder given.
+fn counter_asking(listed: fn(&Path) -> Option<crate::cloud::ListedEntry>) -> Counter {
+    Arc::new(move |path, cancel, totals| {
+        if listed(path).is_some() {
+            return Err(crate::du::not_counted());
+        }
         crate::du::count(path, cancel, crate::pwalk::MAX_THREADS, totals)
     })
 }
@@ -1130,5 +1138,17 @@ mod tests {
             p.close();
             child.wait_killed();
         }
+    }
+
+    #[test]
+    fn a_folder_the_listing_calls_away_is_not_opened_to_count_it() {
+        let count = counter_asking(|_| Some(Default::default()));
+        // (any look at it would fail with another reason)
+        let got = count(
+            Path::new("no-such"),
+            &AtomicBool::new(false),
+            &Totals::default(),
+        );
+        assert_eq!(got, Err(crate::du::not_counted()));
     }
 }

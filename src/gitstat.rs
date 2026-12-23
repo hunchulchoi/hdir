@@ -377,7 +377,7 @@ pub struct Ran {
 /// What a child reads is never downloaded for it (macOS): reading a file
 /// that is away fails instead. Behind [`gitcloud`], which asks before.
 #[cfg(target_os = "macos")]
-mod no_downloads {
+pub(crate) mod no_downloads {
     use std::os::unix::process::CommandExt;
 
     // sys/resource.h

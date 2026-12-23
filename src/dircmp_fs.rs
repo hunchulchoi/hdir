@@ -38,6 +38,11 @@ pub struct Listing {
     pub skipped: usize,
     /// Files whose bytes are not on this machine (never opened).
     pub offline: HashSet<PathBuf>,
+    /// Folders not looked into: listing one would download it. In
+    /// [`Listing::blocked`] too.
+    pub away: Vec<PathBuf>,
+    /// The same of hidden folders that are not shown.
+    pub away_hidden: Vec<PathBuf>,
     /// Folders listed but not looked into (unreadable, another device, hidden).
     pub blocked: Vec<Blocked>,
     /// The root itself could not be read: there is nothing to compare.
@@ -141,6 +146,11 @@ pub fn list_tree_with(
             let entry_rel = rel.join(&name);
             if !opts.hidden && crate::search::is_hidden(&e, &name.to_string_lossy()) {
                 if ft.is_dir() && opts.subdirs {
+                    if e.metadata()
+                        .is_ok_and(|m| away(&crate::platform::join_exact(&dir, &name), &m))
+                    {
+                        out.away_hidden.push(entry_rel.clone());
+                    }
                     out.blocked.push(Blocked {
                         rel: entry_rel,
                         why: Why::Hidden,
@@ -172,7 +182,13 @@ pub fn list_tree_with(
                 continue;
             };
             seen.fetch_add(1, Ordering::Relaxed);
-            if kind == Kind::Dir && opts.subdirs {
+            if kind == Kind::Dir && opts.subdirs && meta.as_ref().is_some_and(|m| away(&path, m)) {
+                out.away.push(entry_rel.clone());
+                out.blocked.push(Blocked {
+                    rel: entry_rel.clone(),
+                    why: Why::NotDownloaded,
+                });
+            } else if kind == Kind::Dir && opts.subdirs {
                 if root_dev.is_none() || device(&path) == root_dev {
                     todo.push((path, entry_rel.clone()));
                 } else {
@@ -225,7 +241,8 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
 pub struct Outcome {
     pub rows: Vec<Row>,
     pub skipped: usize,
-    /// Pairs not compared by content: a side is not downloaded.
+    /// Pairs not compared by content and folders not looked into: not
+    /// downloaded.
     pub not_downloaded: usize,
     /// Nothing could be compared: a root that cannot be read, or roots that
     /// are one folder.
@@ -333,7 +350,27 @@ pub fn run_with(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    // the folders that are not downloaded, and each one around them
+    let around = |list: &Listing| -> HashSet<PathBuf> {
+        let away = list.away.iter().chain(&list.away_hidden);
+        away.flat_map(|p| p.ancestors())
+            .map(Path::to_path_buf)
+            .collect()
+    };
+    let (around_l, around_r) = (around(&l), around(&r));
     for row in &mut rows {
+        // on one side only, and not known what is in it: copying it would
+        // download it
+        let (own, away) = match row.state {
+            State::OnlyLeft => (&row.left, &around_l),
+            State::OnlyRight => (&row.right, &around_r),
+            _ => (&None, &around_l),
+        };
+        if own.as_ref().is_some_and(|e| away.contains(&e.rel)) {
+            row.state = State::Unknown;
+            row.why = Some(Why::NotDownloaded);
+            row.plan = dircmp::default_plan(State::Unknown);
+        }
         if !row.left.as_ref().is_some_and(|e| unread.contains(&e.rel)) {
             continue;
         }
@@ -347,7 +384,7 @@ pub fn run_with(
     Some(Outcome {
         rows,
         skipped: l.skipped + r.skipped,
-        not_downloaded: unread.len(),
+        not_downloaded: unread.len() + l.away.len() + r.away.len(),
         error: None,
     })
 }
@@ -768,6 +805,91 @@ mod tests {
             1,
             "only the pair on this computer was read"
         );
+    }
+
+    #[test]
+    fn a_folder_that_is_not_downloaded_is_unknown_and_never_copied() {
+        let (l, r) = pair();
+        // away on the left, and what the right one holds is not "only there"
+        put(l.path(), "both/x", "NEW", 9_000_100);
+        put(r.path(), "both/x", "OLD", 9_000_000);
+        put(r.path(), "both/y", "Y", 9_000_000);
+        // on one side only: the folder itself, and one below
+        put(l.path(), "한 글 it's/a", "A", 9_000_000);
+        put(r.path(), "outer/inner/b", "B", 9_000_000);
+        put(l.path(), "plain/c", "C", 9_000_000);
+        let away = ["both", "한 글 it's", "inner"];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let world = World {
+            device: &|p| {
+                asked.borrow_mut().push(p.to_path_buf());
+                Some(1)
+            },
+            away: &|p, m| {
+                m.is_dir()
+                    && away.iter().any(|n| p.ends_with(n))
+                    && !p.starts_with(r.path().join("both"))
+            },
+        };
+        let out = run_with(
+            l.path(),
+            r.path(),
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &world,
+        )
+        .unwrap();
+        for row in &out.rows {
+            let name = row.rel().to_string_lossy().into_owned();
+            if name == "plain" {
+                assert_eq!(row.state, State::OnlyLeft);
+                continue;
+            }
+            assert_eq!(row.state, State::Unknown, "{name}");
+            assert_eq!(row.why, Some(Why::NotDownloaded), "{name}");
+            assert_eq!(row.plan, crate::dircmp::Plan::Skip, "{name}");
+        }
+        let mut names: Vec<_> = out.rows.iter().map(|r| r.rel().to_path_buf()).collect();
+        names.sort();
+        let want = ["both", "outer", "plain", "한 글 it's"].map(PathBuf::from);
+        assert_eq!(names, want);
+        assert_eq!(crate::dircmp::plan_copies(&out.rows).len(), 1);
+        assert_eq!((out.not_downloaded, out.skipped), (3, 0));
+        let asked = asked.borrow();
+        assert!(!asked.contains(&l.path().join("한 글 it's")), "{asked:?}");
+    }
+
+    /// Not shown, but a copy of the folder around it would download it.
+    #[test]
+    fn a_hidden_folder_that_is_not_downloaded_keeps_the_one_around_it_uncopied() {
+        let (l, r) = pair();
+        put(l.path(), "outer/.x/a", "A", 9_000_000);
+        put(l.path(), "plain/.y/b", "B", 9_000_000);
+        let out = run_with(
+            l.path(),
+            r.path(),
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &World {
+                device: &|_| Some(1),
+                away: &|p, _| p.ends_with("outer/.x"),
+            },
+        )
+        .unwrap();
+        let got: Vec<_> = out.rows.iter().map(|r| (r.rel(), r.state, r.why)).collect();
+        let why = Some(Why::NotDownloaded);
+        assert_eq!(
+            got,
+            [
+                (Path::new("outer"), State::Unknown, why),
+                (Path::new("plain"), State::OnlyLeft, None),
+            ]
+        );
+        assert_eq!(out.not_downloaded, 0, "nothing that is shown");
     }
 
     #[test]

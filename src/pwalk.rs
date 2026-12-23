@@ -62,6 +62,9 @@ pub struct Rules {
     pub alias: AliasFn,
     /// ...unless this path is at or inside them.
     pub keep: PathBuf,
+    /// Folders that are not downloaded: named, and not entered (reading one
+    /// downloads its listing). `None`: not asked.
+    pub away: Option<crate::cloud::AwayEntry>,
     pub cancel: Arc<AtomicBool>,
     /// Threads wanted (at most [`MAX_THREADS`]).
     pub threads: usize,
@@ -75,6 +78,10 @@ pub struct Folder<'a> {
     pub path: &'a Path,
     pub name: &'a str,
     pub link: bool,
+    /// Windows: not downloaded, and what the listing told of it (any other
+    /// look at it could open it). Elsewhere always `None`: it is not known
+    /// yet when the folder is named, and a look is harmless.
+    pub away: Option<&'a std::fs::Metadata>,
 }
 
 /// What a non-folder entry is.
@@ -147,6 +154,11 @@ pub trait Visit: Send + Sync {
     }
     /// An entry or a folder could not be read.
     fn failed(&self) {}
+    /// A folder was not entered: it is not downloaded. By default it counts
+    /// as one that could not be read.
+    fn not_downloaded(&self, _path: &Path) {
+        self.failed();
+    }
 }
 
 /// What the threads of one walk share.
@@ -256,10 +268,19 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
     if hidden(rules, &name, item) || ((rules.alias)(path) && !rules.keep.starts_with(path)) {
         return false;
     }
+    let ask = || {
+        let away = rules.away.as_ref().filter(|_| !link)?;
+        let md = item.metadata().ok()?;
+        away(path, &md).then_some(md)
+    };
+    // on Windows the listing told it, and any other look at the folder could
+    // open it: asked first. Elsewhere it is an `lstat`, which may block.
+    let mut away = if cfg!(windows) { ask() } else { None };
     let folder = Folder {
         path,
         name: &name,
         link,
+        away: away.as_ref(),
     };
     let ready = || {
         // what is ready goes out before the next look at the disk
@@ -302,6 +323,16 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
             w.stop();
             return false;
         }
+    }
+    if !cfg!(windows) && rules.away.is_some() {
+        if !ready() {
+            return false;
+        }
+        away = ask();
+    }
+    if away.is_some() {
+        w.visit.not_downloaded(path);
+        return false;
     }
     // The device is looked at (and the folder read, once it is queued) next:
     // both may block. Named already, so a folder on another device is found.
@@ -449,6 +480,11 @@ mod tests {
             true
         }
 
+        fn not_downloaded(&self, path: &Path) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            self.log(format!("away:{name}"));
+        }
+
         fn entered(&self, path: &Path) {
             self.break_at(&self.entered_calls, self.entered_panics_at);
             self.log(format!(
@@ -501,6 +537,7 @@ mod tests {
             device,
             alias: Arc::new(|_| false),
             keep: root.to_path_buf(),
+            away: None,
             cancel: Arc::new(AtomicBool::new(false)),
             threads: 4,
             files: false,
@@ -1119,5 +1156,65 @@ mod tests {
             entered_panics_at: Some(100),
             ..Rec::default()
         });
+    }
+
+    #[test]
+    fn a_folder_that_is_not_downloaded_is_named_and_not_entered() {
+        let t = tree(&["here/in", "한 글 it's/deep", "far/x"]);
+        let root = t.path();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let mut r = rules(root, {
+            let log = Arc::clone(&asked);
+            Arc::new(move |p: &Path| {
+                log.lock().unwrap().push(p.to_path_buf());
+                Some(1)
+            })
+        });
+        r.away = Some(Arc::new(|p, _| {
+            p.ends_with("한 글 it's") || p.ends_with("far")
+        }));
+        let rec = Arc::new(Rec {
+            skip: vec!["far".into()],
+            ..Rec::default()
+        });
+        assert!(go(root, &r, &rec));
+        let mut named = rec.of("folder:");
+        named.sort();
+        assert_eq!(named, ["far", "here", "in", "한 글 it's"]);
+        let mut entered = rec.of("entered:");
+        entered.retain(|n| *n != own_name(&t));
+        entered.sort();
+        assert_eq!(entered, ["here", "in"]);
+        // told once, and not of one the visitor had no use for
+        assert_eq!(rec.of("away:"), ["한 글 it's"]);
+        let asked = log.lock().unwrap();
+        assert!(
+            !asked.iter().any(|p| p.ends_with("한 글 it's")),
+            "{asked:?}"
+        );
+    }
+
+    /// Elsewhere than on Windows the question is a look at the disk, which
+    /// may block: the folder is named and what is ready is sent before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_named_before_it_is_asked_about() {
+        let t = tree(&["a"]);
+        let rec = Arc::new(Rec::default());
+        let mut r = rules(t.path(), one_device());
+        let log = Arc::downgrade(&rec);
+        r.away = Some(Arc::new(move |_, _| {
+            if let Some(rec) = log.upgrade() {
+                rec.log("asked".into());
+            }
+            false
+        }));
+        assert!(go(t.path(), &r, &rec));
+        let events = rec.events();
+        let at = |e: &str| events.iter().position(|x| x == e).unwrap();
+        assert!(at("folder:a") < at("asked"), "{events:?}");
+        assert_eq!(events[at("asked") - 1], "blocking");
+        assert!(at("asked") < at("entered:a"));
     }
 }

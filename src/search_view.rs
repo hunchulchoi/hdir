@@ -9,6 +9,7 @@
 //! ends (done, capped, cancelled or failed) the list is sorted once by path,
 //! the cursor staying on its hit.
 
+use crate::cloud::{Asks, Refused};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -120,6 +121,7 @@ pub struct SearchView {
     pub preview_on: bool,
     /// Hits whose lines are not read for the preview (it would download).
     pub away: crate::cloud::AwayPath,
+    pub opened: crate::cloud::AwayOpened,
     /// The preview on the whole page (Alt+Q).
     pub preview_full: bool,
     /// The results on the left half (the active panel's side).
@@ -182,7 +184,7 @@ fn preview_reader(
     newest: Arc<std::sync::atomic::AtomicU64>,
     closed: Arc<AtomicBool>,
     tx: mpsc::Sender<Read>,
-    away: crate::cloud::AwayPath,
+    (away, opened): (crate::cloud::AwayPath, crate::cloud::AwayOpened),
 ) {
     loop {
         let (num, key, path) = {
@@ -200,18 +202,18 @@ fn preview_reader(
         };
         let stale = || closed.load(Ordering::Relaxed) || newest.load(Ordering::Relaxed) != num;
         // evicted since the search read it: not fetched just to be shown
-        let got = if away(&path) {
-            Err(crate::cloud::not_downloaded_note(false))
-        } else {
-            read_window_until(
-                &path,
-                key.1,
-                PREVIEW_BEFORE,
-                PREVIEW_AFTER,
-                (usize::MAX, usize::MAX),
-                &stale,
-            )
-        }
+        let asks = Asks {
+            path: &*away,
+            opened: &*opened,
+        };
+        let got = read_window_until(
+            &path,
+            key.1,
+            (PREVIEW_BEFORE, PREVIEW_AFTER),
+            (usize::MAX, usize::MAX),
+            &asks,
+            &stale,
+        )
         .map(|w| Window {
             key: key.clone(),
             ..w
@@ -238,9 +240,8 @@ pub fn read_window(
     before: usize,
     after: usize,
 ) -> Result<Window, String> {
-    read_window_until(path, line, before, after, (usize::MAX, usize::MAX), &|| {
-        false
-    })
+    let all = (usize::MAX, usize::MAX);
+    read_window_until(path, line, (before, after), all, &Asks::BIDDEN, &|| false)
 }
 
 /// Lines around `line` for the viewer, at most about [`VIEW_BYTES`] and
@@ -251,9 +252,9 @@ pub fn read_view_window(path: &Path, line: usize) -> Result<Window, String> {
     let mut w = read_window_until(
         path,
         line,
-        usize::MAX,
-        usize::MAX,
+        (usize::MAX, usize::MAX),
         (VIEW_BYTES, VIEW_LINES),
+        &Asks::BIDDEN,
         &|| false,
     )?;
     for l in &mut w.lines {
@@ -269,28 +270,23 @@ pub const VIEW_LINES: usize = 100_000;
 /// [`read_window`] that gives up when `stop` says so, and keeps at most
 /// about `max` bytes and lines (half of each before `line`; the line itself
 /// always). A line counts one byte more than its text, so empty lines
-/// fill the room too.
+/// fill the room too. `asks`: whether it may be read at all.
 fn read_window_until(
     path: &Path,
     line: usize,
-    before: usize,
-    after: usize,
+    (before, after): (usize, usize),
     max: (usize, usize),
+    asks: &Asks,
     stop: &dyn Fn() -> bool,
 ) -> Result<Window, String> {
     let (max_bytes, max_lines) = max;
     use std::io::{BufRead, BufReader, Read};
     let fail = |e: std::io::Error| crate::tr!("읽을 수 없음: {e}", "Cannot read: {e}");
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    // a file swapped for a FIFO must not hold the open
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let file = open.open(path).map_err(fail)?;
-    let meta = file.metadata().map_err(fail)?;
-    if !meta.is_file() {
-        return Err(crate::i18n::t("일반 파일이 아님", "Not a regular file").into());
-    }
+    let (file, meta) = crate::cloud::open_here(path, asks).map_err(|why| match why {
+        Refused::NotDownloaded => crate::cloud::not_downloaded_note(false),
+        Refused::NotRegular => crate::i18n::t("일반 파일이 아님", "Not a regular file").into(),
+        Refused::Io(e) => fail(e),
+    })?;
     if meta.len() > search::MAX_FILE_BYTES {
         return Err(crate::i18n::t("파일이 너무 큼", "File too big").into());
     }
@@ -415,6 +411,7 @@ impl SearchView {
             kill: None,
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
+            opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState::default(),
@@ -540,6 +537,7 @@ impl SearchView {
             }),
             preview_on: text_given,
             away: Arc::new(crate::cloud::path_not_downloaded),
+            opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState {
@@ -662,7 +660,7 @@ impl SearchView {
             Arc::clone(&self.pv.newest),
             Arc::clone(&self.pv.closed),
         );
-        let away = Arc::clone(&self.away);
+        let away = (Arc::clone(&self.away), Arc::clone(&self.opened));
         std::thread::spawn(move || preview_reader(slot, newest, closed, tx, away));
         self.pv.threads += 1;
     }
@@ -898,6 +896,7 @@ impl SearchView {
             kill: Some(Arc::clone(&kill)),
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
+            opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState {
@@ -1365,6 +1364,7 @@ mod tests {
             kill: None,
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
+            opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
             pv: PreviewState::default(),
@@ -1520,31 +1520,38 @@ mod tests {
 
     #[test]
     fn the_preview_does_not_read_a_hit_that_is_not_downloaded() {
-        let t = tempfile::tempdir().unwrap();
-        std::fs::write(t.path().join("a.txt"), "needle a\n").unwrap();
-        let mut v = SearchView::spawn_flagged(
-            t.path().to_path_buf(),
-            "*".into(),
-            Some("needle".into()),
-            false,
-            Flags::default(),
-            slots(2).0,
-        )
-        .unwrap();
-        // gone to the cloud after the search read it (before any poll, which
-        // is what asks for the preview)
-        v.away = Arc::new(|p| p.ends_with("a.txt"));
-        wait(&mut v);
-        let start = Instant::now();
-        let got = loop {
-            v.poll();
-            if let Some(got) = v.preview_result() {
-                break got.clone().map(|w| w.lines);
+        for by_path in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("a.txt"), "needle a\n").unwrap();
+            let mut v = SearchView::spawn_flagged(
+                t.path().to_path_buf(),
+                "*".into(),
+                Some("needle".into()),
+                false,
+                Flags::default(),
+                slots(2).0,
+            )
+            .unwrap();
+            // gone to the cloud after the search read it (before any poll, which
+            // is what asks for the preview)
+            if by_path {
+                v.away = Arc::new(|p| p.ends_with("a.txt"));
+            } else {
+                // even after its path was asked about
+                v.opened = Arc::new(|_| true);
             }
-            assert!(start.elapsed() < Duration::from_secs(30), "no preview");
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert_eq!(got, Err(crate::cloud::not_downloaded_note(false)));
+            wait(&mut v);
+            let start = Instant::now();
+            let got = loop {
+                v.poll();
+                if let Some(got) = v.preview_result() {
+                    break got.clone().map(|w| w.lines);
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "no preview");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(got, Err(crate::cloud::not_downloaded_note(false)));
+        }
     }
 
     #[test]

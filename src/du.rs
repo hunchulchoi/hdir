@@ -446,13 +446,7 @@ fn walk(
     let root_md = std::fs::symlink_metadata(root);
     // listing it would start a download, even when it is the one asked for
     if std::fs::metadata(root).is_ok_and(|md| watch.rules.not_downloaded(root, &md)) {
-        return send(end(Some(
-            crate::i18n::t(
-                "내려받지 않은 폴더라 세지 않음",
-                "not downloaded: not counted",
-            )
-            .into(),
-        )));
+        return send(end(Some(not_counted())));
     }
     // a cloud folder is left out of a count made from above, not of its own
     // decided on the real paths: a link to a folder is that folder
@@ -822,6 +816,15 @@ impl Drop for Scan {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+/// Why a folder that is not downloaded has no size.
+pub fn not_counted() -> String {
+    crate::i18n::t(
+        "내려받지 않은 폴더라 세지 않음",
+        "not downloaded: not counted",
+    )
+    .into()
 }
 
 #[cfg(test)]

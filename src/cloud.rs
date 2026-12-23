@@ -227,7 +227,8 @@ pub fn size_on_disk(path: &Path) -> Option<u64> {
 }
 
 type ReadMarks = Arc<dyn Fn(&Path) -> Marks + Send + Sync>;
-type Away = Arc<dyn Fn(&Path, &Metadata) -> bool + Send + Sync>;
+/// Asked of an entry with its metadata: would reading it download it?
+pub type AwayEntry = Arc<dyn Fn(&Path, &Metadata) -> bool + Send + Sync>;
 
 /// The rules of one walk, with what they read; tests give their own.
 #[derive(Clone)]
@@ -235,13 +236,18 @@ pub struct Rules {
     os: Os,
     home: Option<std::path::PathBuf>,
     marks: ReadMarks,
-    away: Away,
+    away: AwayEntry,
 }
 
 impl Rules {
     /// `home` is resolved here (blocking), as the folders asked about are to
     /// be.
-    pub fn new(os: Os, home: Option<std::path::PathBuf>, marks: ReadMarks, away: Away) -> Rules {
+    pub fn new(
+        os: Os,
+        home: Option<std::path::PathBuf>,
+        marks: ReadMarks,
+        away: AwayEntry,
+    ) -> Rules {
         Rules {
             os,
             home: home.map(|h| resolved(&h)),
@@ -391,10 +397,16 @@ fn own_bits(md: &Metadata) -> u32 {
     }
 }
 
-/// The attributes of `path` as the listing of its parent gives them; `None`
-/// when there is no such entry to ask for (a drive's root).
+/// The attributes of `path` as the listing of its parent gives them.
 #[cfg(windows)]
 fn listed_attributes(path: &Path) -> Option<u32> {
+    listed_entry(path).map(|e| e.attributes)
+}
+
+/// `path` as the listing of its parent gives it; `None` when there is no such
+/// entry to ask for (a drive's root).
+#[cfg(windows)]
+fn listed_entry(path: &Path) -> Option<ListedEntry> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -424,7 +436,17 @@ fn listed_attributes(path: &Path) -> Option<u32> {
     }
     // SAFETY: a handle `FindFirstFileExW` gave, closed once.
     unsafe { FindClose(found) };
-    Some(data.dwFileAttributes)
+    let time = |t: windows_sys::Win32::Foundation::FILETIME| {
+        windows_time(t.dwHighDateTime, t.dwLowDateTime)
+    };
+    Some(ListedEntry {
+        dir: data.dwFileAttributes & 0x10 != 0,
+        size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+        attributes: data.dwFileAttributes,
+        created: time(data.ftCreationTime),
+        accessed: time(data.ftLastAccessTime),
+        modified: time(data.ftLastWriteTime),
+    })
 }
 
 /// What the file system says of an entry, as raw bits; tests give their own.
@@ -478,6 +500,103 @@ pub fn path_not_downloaded(path: &Path) -> bool {
         listed,
     };
     path_marked(here(), &path, &attrs)
+}
+
+/// What a walk asks of the entries it lists; nothing on Linux, which has no
+/// such mark.
+pub fn entry_rule(os: Os) -> Option<AwayEntry> {
+    (os != Os::Linux)
+        .then(|| Arc::new(|_: &Path, md: &Metadata| is_not_downloaded(md)) as AwayEntry)
+}
+
+/// Asked of an opened file: did it go to the cloud since its path was asked
+/// about?
+pub type AwayOpened = Arc<dyn Fn(&Metadata) -> bool + Send + Sync>;
+
+/// What tells that a file is not downloaded: its path before it is opened,
+/// and the opened file.
+#[derive(Clone, Copy)]
+pub struct Asks<'a> {
+    pub path: &'a dyn Fn(&Path) -> bool,
+    pub opened: &'a dyn Fn(&Metadata) -> bool,
+}
+
+impl Asks<'static> {
+    /// For what nobody asked to read.
+    pub const UNBIDDEN: Asks<'static> = Asks {
+        path: &path_not_downloaded,
+        opened: &is_not_downloaded,
+    };
+    /// For what the user asked to read: whatever it takes.
+    pub const BIDDEN: Asks<'static> = Asks {
+        path: &|_| false,
+        opened: &|_| false,
+    };
+}
+
+/// Why [`open_here`] gave no file.
+#[derive(Debug)]
+pub enum Refused {
+    NotDownloaded,
+    NotRegular,
+    Io(std::io::Error),
+}
+
+/// Open `path`, a regular file whose content is on this computer. Opening
+/// never waits (a pipe); on Unix the file is left with `O_NONBLOCK`.
+pub fn open_here(path: &Path, asks: &Asks) -> Result<(std::fs::File, Metadata), Refused> {
+    if (asks.path)(path) {
+        return Err(Refused::NotDownloaded);
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(path).map_err(Refused::Io)?;
+    let md = file.metadata().map_err(Refused::Io)?;
+    if !md.is_file() {
+        return Err(Refused::NotRegular);
+    }
+    if (asks.opened)(&md) {
+        return Err(Refused::NotDownloaded);
+    }
+    Ok((file, md))
+}
+
+/// An entry as the listing of its folder tells of it: known without opening
+/// the entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListedEntry {
+    pub dir: bool,
+    pub size: u64,
+    pub attributes: u32,
+    pub created: Option<std::time::SystemTime>,
+    pub accessed: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// The entry at `path`, when its folder's listing says that it is not
+/// downloaded (only Windows tells it there).
+pub fn listed_away(path: &Path) -> Option<ListedEntry> {
+    #[cfg(windows)]
+    {
+        listed_entry(&crate::platform::exact(path)).filter(|e| recall_attributes(e.attributes))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A Windows time (100 ns since 1601); 0 stands for none.
+#[cfg(any(windows, test))]
+fn windows_time(high: u32, low: u32) -> Option<std::time::SystemTime> {
+    const TO_1970: u64 = 11_644_473_600 * 10_000_000;
+    let ticks = (u64::from(high) << 32) | u64::from(low);
+    let since = ticks.checked_sub(TO_1970).filter(|_| ticks != 0)?;
+    let (secs, rest) = (since / 10_000_000, since % 10_000_000);
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, rest as u32 * 100))
 }
 
 /// What a preview shows in place of content that is not downloaded.
@@ -941,5 +1060,39 @@ mod tests {
         assert_eq!(listed_attributes(Path::new(&slashed)), None);
         let own = listed_attributes(t.path()).unwrap();
         assert_ne!(own & 0x10, 0, "the folder itself");
+    }
+
+    #[test]
+    fn a_windows_time_is_read_to_the_tick() {
+        use std::time::{Duration, UNIX_EPOCH};
+        // 1970-01-01 is 116444736000000000 ticks after 1601-01-01
+        let at = |ticks: u64| windows_time((ticks >> 32) as u32, ticks as u32);
+        assert_eq!(at(116_444_736_000_000_000), Some(UNIX_EPOCH));
+        let one = UNIX_EPOCH + Duration::new(1, 100);
+        assert_eq!(at(116_444_736_010_000_001), Some(one));
+        assert_eq!(at(0), None);
+    }
+
+    /// The real listing tells what the real file has.
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_entry_is_the_file_and_only_a_marked_one_is_away() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("한 글 it's.txt");
+        std::fs::write(&p, "1234567").unwrap();
+        assert_eq!(listed_away(&p), None);
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated.
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+            0
+        );
+        let got = listed_away(&p).unwrap();
+        let md = std::fs::metadata(&p).unwrap();
+        assert_eq!((got.dir, got.size), (false, 7));
+        assert_eq!(got.modified, md.modified().ok());
+        assert_eq!(got.created, md.created().ok());
     }
 }
