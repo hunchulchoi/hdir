@@ -69,6 +69,9 @@ pub enum Dialog {
         /// Option 0 waits like a red question's, without the red (see
         /// [`Dialog::guarded`]).
         guarded: bool,
+        /// Message lines that wrap at any character (see
+        /// [`Dialog::exact_lines`]).
+        exact: Vec<usize>,
         /// Left/Right/Tab go round from the last option to the first (and
         /// back); off, they stop at the ends.
         wrap: bool,
@@ -162,6 +165,7 @@ impl Dialog {
             danger: false,
             last_key_ms: None,
             guarded: false,
+            exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -179,6 +183,7 @@ impl Dialog {
             danger: true,
             last_key_ms: None,
             guarded: false,
+            exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -218,6 +223,15 @@ impl Dialog {
             self,
             Dialog::Choice { danger: true, .. } | Dialog::Choice { guarded: true, .. }
         )
+    }
+
+    /// The message lines at `lines` (a command to approve) wrap at any
+    /// character: not one of their spaces is dropped.
+    pub fn exact_lines(mut self, lines: Vec<usize>) -> Self {
+        if let Dialog::Choice { exact, .. } = &mut self {
+            *exact = lines;
+        }
+        self
     }
 
     /// The choice stops at its first and last option instead of going round.
@@ -481,6 +495,25 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
     }
     if !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+/// Cut `s` into rows of `width` cells at any character: every one of them,
+/// spaces too, is on a row.
+fn wrap_exact(s: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut w = 0;
+    for ch in s.chars() {
+        let c = cw(ch);
+        if w + c > width.max(1) && w > 0 {
+            out.push(String::new());
+            w = 0;
+        }
+        if let Some(row) = out.last_mut() {
+            row.push(ch);
+        }
+        w += c;
     }
     out
 }
@@ -784,6 +817,7 @@ pub fn shows_whole(dialog: &Dialog, area: Rect) -> bool {
         options,
         selected,
         cut,
+        exact,
         ..
     } = dialog
     else {
@@ -793,7 +827,7 @@ pub fn shows_whole(dialog: &Dialog, area: Rect) -> bool {
     let colors = Colors::from_theme(&theme);
     let (box_w, _) = plain_plan(dialog, area, Style::default(), &colors);
     let inner_w = (box_w as usize).saturating_sub(4);
-    let text: usize = fit_message(message, cut, inner_w)
+    let text: usize = fit_message(message, cut, exact, inner_w)
         .iter()
         .map(Vec::len)
         .sum();
@@ -907,10 +941,11 @@ fn plain_plan(
             selected,
             cut,
             spare,
+            exact,
             ..
         } if !cut.is_empty() => {
             let room = (area.height as usize).saturating_sub(2);
-            let message = fit_message(message, cut, inner_w);
+            let message = fit_message(message, cut, exact, inner_w);
             let buttons = buttons_lines(options, *selected, base, inner_w, colors);
             // lower than the buttons: the one Enter takes is what must show
             let buttons = match options.get(*selected) {
@@ -942,13 +977,20 @@ fn plain_plan(
 
 /// The rows of each message line in a box `width` wide: those at `cut` cut in
 /// the middle, the others wrapped.
-fn fit_message(message: &[String], cut: &[usize], width: usize) -> Vec<Vec<String>> {
+fn fit_message(
+    message: &[String],
+    cut: &[usize],
+    exact: &[usize],
+    width: usize,
+) -> Vec<Vec<String>> {
     message
         .iter()
         .enumerate()
         .map(|(i, m)| {
             if cut.contains(&i) {
                 vec![middle(m, width)]
+            } else if exact.contains(&i) {
+                wrap_exact(m, width)
             } else {
                 wrap_line(m, width)
             }
@@ -2240,6 +2282,58 @@ mod wrap_tests {
         let mut d = ask();
         d.shown_again(5000);
         assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+    }
+
+    /// The rows of a box as text, on a screen `w` x `h`.
+    fn planned(d: &Dialog, w: u16, h: u16) -> Vec<String> {
+        let colors = Colors::from_theme(&theme::builtin("mdir").unwrap());
+        let (_, lines) = plain_plan(d, Rect::new(0, 0, w, h), Style::default(), &colors);
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_input_hint_wraps_whole_on_a_tall_screen() {
+        let hint = format!("Target: /{}/end", "segment/".repeat(12));
+        let d = Dialog::input("t", &hint, "value");
+        let rows = planned(&d, 44, 30);
+        assert!(rows.len() > 3, "{rows:?}");
+        // (a break at a space swallows it)
+        let bare = |s: &str| s.replace(' ', "");
+        assert_eq!(bare(&rows[..rows.len() - 1].concat()), bare(&hint));
+        assert!(rows.last().unwrap().contains("value"));
+    }
+
+    #[test]
+    fn a_low_screen_keeps_the_end_of_the_hint_and_the_input_line() {
+        let hint = format!("Target: /{}/end", "segment/".repeat(12));
+        let d = Dialog::input("t", &hint, "value");
+        // two borders and a spare row leave two rows of the box
+        let rows = planned(&d, 44, 5);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[1].ends_with("/end"), "{rows:?}");
+        assert!(!rows[0].starts_with("Target"), "{rows:?}");
+        assert!(rows[2].contains("value"), "{rows:?}");
+    }
+
+    #[test]
+    fn an_exact_line_wraps_without_losing_a_space() {
+        // two spaces of a name fall where the row ends
+        for lead in 30..40 {
+            let command = format!("cp '{}  two  spaces.txt' /x", "a".repeat(lead));
+            let d = Dialog::choice("t", vec!["head".into(), command.clone()], vec!["ok".into()])
+                .cut_lines(vec![0])
+                .exact_lines(vec![1]);
+            let rows = planned(&d, 44, 30);
+            // head, the command, a blank row, the button
+            assert_eq!(
+                rows[1..rows.len() - 2].concat(),
+                command,
+                "{lead}: {rows:?}"
+            );
+        }
     }
 
     #[test]

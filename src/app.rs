@@ -28,7 +28,7 @@ use crate::launcher::{self, SharedLauncher};
 use crate::loader::Loader;
 use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
-use crate::panels_layout::{Rule, is_single};
+use crate::panels_layout::{Input, OtherView, Rule, compute, is_single};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
 use crate::docker_view::DockerPane;
@@ -8027,7 +8027,7 @@ impl App {
             };
         let cmd = expanded.as_deref().unwrap_or(cmd);
         // what it acts on is out of sight: show the command before it runs
-        if hidden && self.one_panel() {
+        if hidden && self.other_panel_hidden() {
             self.ask_alias(cmd);
         } else {
             self.run_expanded(cmd);
@@ -8048,6 +8048,8 @@ impl App {
         )
         // (the first line is cut, the command wraps: all of it shows)
         .cut_lines(vec![0])
+        // what is shown is what runs, its spaces too
+        .exact_lines(vec![1])
         // the Enter that sent the line, held or repeated, is no answer
         .guarded();
         dialog.note_key(self.mono_ms());
@@ -9232,6 +9234,41 @@ impl App {
     /// No room for a pane beside the panel: it takes the whole screen.
     fn no_side(&self) -> bool {
         self.one_panel() || self.term_width < ui::QUICK_VIEW_MIN_WIDTH
+    }
+
+    /// The view that stands in the other panel's place, if one is open.
+    fn other_view(&self) -> Option<OtherView> {
+        // in the order the screen gives the place away
+        if self.follow.is_some() {
+            Some(OtherView::Follow)
+        } else if self.du.is_some() {
+            Some(OtherView::DiskUsage)
+        } else if self.monitor.is_some() {
+            Some(OtherView::Monitor)
+        } else if self.docker.is_some() {
+            Some(OtherView::Docker)
+        } else if self.services.is_some() {
+            Some(OtherView::Services)
+        } else {
+            self.quick_live().then_some(OtherView::QuickView)
+        }
+    }
+
+    /// The other panel is not on screen: one panel is shown, or a view
+    /// stands in its place. Decided as the drawing decides.
+    fn other_panel_hidden(&self) -> bool {
+        let shown = compute(&Input {
+            term_width: self.term_width,
+            threshold: self.settings.ui.single_panel_width,
+            user: self.panel_count,
+            screen: self.mode,
+            body: ratatui::layout::Rect::new(0, 0, self.term_width, 1),
+            active: self.active,
+            view: self.other_view(),
+            // the line has been sent: it is closed
+            input_open: false,
+        });
+        shown.panels[1 - self.active.min(1)].is_none()
     }
 
     /// `\ v p`: the other number of panels than is on screen.

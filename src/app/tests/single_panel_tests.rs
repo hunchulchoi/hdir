@@ -377,6 +377,9 @@ fn alias_setup() -> (TempDir, TempDir, App, PathBuf) {
 }
 
 fn run_line(app: &mut App, line: &str) {
+    // the question's wait counts from the test's clock, not from how long
+    // the setup took
+    later(app);
     press(app, KeyCode::Char(':'));
     type_text(app, line);
     press(app, KeyCode::Enter);
@@ -492,6 +495,35 @@ fn no_question_with_both_panels_on_screen_or_without_other() {
 }
 
 #[test]
+fn a_quick_view_over_the_other_panel_asks_too() {
+    let (_t, _cfg, mut app, _other) = alias_setup();
+    screen(&mut app, 100, 30);
+    press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    screen(&mut app, 100, 30);
+    run_line(&mut app, "send");
+    assert!(app.dialog.is_some(), "asked");
+    assert_eq!(job(&mut app), None);
+}
+
+#[test]
+fn a_side_pane_over_the_other_panel_asks_too() {
+    for action in [Action::Monitor, Action::DiskUsage, Action::FollowLog] {
+        let (_t, _cfg, mut app, _other) = alias_setup();
+        screen(&mut app, 100, 30);
+        app.panel_action(action);
+        screen(&mut app, 100, 30);
+        // the pane stays beside the panel; the keys go back to the panel
+        // (a log follow leaves them there)
+        if action != Action::FollowLog {
+            press(&mut app, KeyCode::Tab);
+        }
+        run_line(&mut app, "send");
+        assert!(app.dialog.is_some(), "{action:?}: {:?}", app.status);
+        assert_eq!(job(&mut app), None, "{action:?}");
+    }
+}
+
+#[test]
 fn an_alias_that_cannot_be_expanded_only_says_why() {
     let (_t, _cfg, mut app, _other) = alias_setup();
     screen(&mut app, 60, 30);
@@ -503,15 +535,17 @@ fn an_alias_that_cannot_be_expanded_only_says_why() {
 
 #[test]
 fn a_panel_that_changed_under_the_question_runs_nothing() {
-    let (t, _cfg, mut app, _other) = alias_setup();
-    screen(&mut app, 60, 30);
-    run_line(&mut app, "send");
-    app.go_local_dir(1, t.path().join("bdir"));
-    settle(&mut app);
-    later(&mut app);
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(job(&mut app), None);
-    assert!(app.status.is_some());
+    with_lang(Lang::En, || {
+        let (t, _cfg, mut app, _other) = alias_setup();
+        screen(&mut app, 60, 30);
+        run_line(&mut app, "send");
+        app.go_local_dir(1, t.path().join("bdir"));
+        settle(&mut app);
+        later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(job(&mut app), None);
+        assert_eq!(app.status.as_deref(), Some(panels_changed_msg()));
+    });
 }
 
 #[test]
@@ -521,8 +555,15 @@ fn a_command_that_does_not_fit_the_screen_is_not_run() {
     run_line(&mut app, "send");
     screen(&mut app, 30, 7);
     later(&mut app);
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(job(&mut app), None);
+    // (set after `configure`, which picks the language of the system)
+    with_lang(Lang::En, || {
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(job(&mut app), None);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Terminal too small to confirm: make the window bigger")
+        );
+    });
     assert!(app.dialog.is_some(), "still asking");
     press(&mut app, KeyCode::Esc);
     assert!(app.dialog.is_none());
