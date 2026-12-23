@@ -242,31 +242,41 @@ fn looks_like_a_job(text: &str) -> bool {
     })
 }
 
-/// A command as cron will run it: what goes to the shell, and what it gets
-/// on stdin, character by character as cron's `do_command` reads it. A
-/// backslash takes the next character with it: `\%` is a percent sign, any
-/// other pair stays as it is (so after `\\` a `%` is not escaped). The first
-/// bare `%` ends the command; in the rest each bare `%` is a newline.
-pub fn percent_split(command: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
-    let mut shell = Vec::new();
+/// The command split where cron splits it, as written: what is before the
+/// first bare `%`, and what is after it. A backslash takes the next
+/// character with it, so the `%` of `\\%` is bare and that of `\\\%` is not.
+/// Ubuntu's cron and cronie split at the same place.
+pub fn percent_raw_split(command: &[u8]) -> (&[u8], Option<&[u8]>) {
     let mut escaped = false;
-    let mut i = 0;
-    while i < command.len() {
-        let c = command[i];
-        i += 1;
+    for (i, &c) in command.iter().enumerate() {
         if escaped {
-            if c == b'%' {
-                shell.pop();
-            }
             escaped = false;
         } else if c == b'\\' {
             escaped = true;
         } else if c == b'%' {
-            return (shell, Some(cron_stdin(&command[i..])));
+            return (&command[..i], Some(&command[i + 1..]));
         }
+    }
+    (command, None)
+}
+
+/// A command as cron will run it: what goes to the shell, and what it gets
+/// on stdin (`\%` is a percent sign, each bare `%` after the first a newline;
+/// cron adds one more at the end). For showing only: nothing is written from
+/// this. A `\\` is kept as both characters, which is what cronie does;
+/// Ubuntu's cron passes one, so what has a `\\` is shown as written instead.
+pub fn percent_split(command: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (before, after) = percent_raw_split(command);
+    let mut shell = Vec::new();
+    let mut escaped = false;
+    for &c in before {
+        if escaped && c == b'%' {
+            shell.pop();
+        }
+        escaped = !escaped && c == b'\\';
         shell.push(c);
     }
-    (shell, None)
+    (shell, after.map(cron_stdin))
 }
 
 fn cron_stdin(rest: &[u8]) -> Vec<u8> {
@@ -944,15 +954,6 @@ junk line\n";
             (b"mail joe".to_vec(), Some(b"Hi,\n\nbye".to_vec()))
         );
         assert_eq!(percent_split(br"date +\%F"), (b"date +%F".to_vec(), None));
-        // cron's `do_command`: a backslash takes the next character with it
-        assert_eq!(
-            percent_split(br"a\b\\%x\%y"),
-            (br"a\b\\".to_vec(), Some(b"x%y".to_vec()))
-        );
-        assert_eq!(
-            percent_split(br"c%p\\%q\z\"),
-            (b"c".to_vec(), Some(br"p\%q\z\".to_vec()))
-        );
     }
 
     #[test]
@@ -1032,5 +1033,60 @@ junk line\n";
         let c = tab(b"CRON_TZ=Asia/Seoul\n1 * * * * a\n");
         assert_eq!(c.cron_tz_at_end().as_deref(), Some("Asia/Seoul"));
         assert_eq!(tab(b"CRON_TZ=UTC\nCRON_TZ=\n").cron_tz_at_end(), None);
+    }
+
+    /// Measured on Ubuntu 24.04 cron and Rocky 9 cronie: where the command
+    /// ends and which lines stdin gets are the same on both. (What the shell
+    /// gets of a `\\` is not: Ubuntu passes one, Rocky two.)
+    #[test]
+    fn percent_splits_where_both_crons_split() {
+        type Row = (
+            &'static [u8],
+            &'static [u8],
+            Option<&'static [&'static [u8]]>,
+        );
+        let table: [Row; 7] = [
+            (br"a\%b", br"a\%b", None),
+            (br"a\\%b", br"a\\", Some(&[b"b"])),
+            (br"a\\\%b", br"a\\\%b", None),
+            (b"a%b%c", b"a", Some(&[b"b", b"c"])),
+            (br"a%b\%c%d", b"a", Some(&[b"b%c", b"d"])),
+            (br"a\nb \x", br"a\nb \x", None),
+            (br"a\b\\%x\%y", br"a\b\\", Some(&[b"x%y"])),
+        ];
+        for (command, before, lines) in table {
+            let shown = String::from_utf8_lossy(command);
+            assert_eq!(percent_raw_split(command).0, before, "{shown}");
+            let (shell, stdin) = percent_split(command);
+            let got: Option<Vec<&[u8]>> =
+                stdin.as_ref().map(|s| s.split(|c| *c == b'\n').collect());
+            assert_eq!(got, lines.map(<[_]>::to_vec), "{shown}");
+            assert_eq!(percent_raw_split(command).1.is_some(), lines.is_some());
+            // without a `\\` both pass the same command
+            if !command.windows(2).any(|w| w == br"\\") && lines.is_none() {
+                let want: &[u8] = if command == br"a\%b" { b"a%b" } else { command };
+                assert_eq!(shell, want, "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_change_rewrites_a_command() {
+        let text: &[u8] = b"1 * * * * a\\\\%b\\%c%d \xff\n2 * * * * a\\\\\\%b\n";
+        let mut c = tab(text);
+        let e = c.entries();
+        // the schedule alone, with the command as the draft has it
+        let draft = Draft {
+            schedule: "5 * * * *".into(),
+            command: e[0].command.clone(),
+            comment: String::new(),
+        };
+        c.replace(0, &draft).unwrap();
+        c.toggle(1).unwrap();
+        let want: &[u8] = b"5 * * * * a\\\\%b\\%c%d \xff\n#hdir-off# 2 * * * * a\\\\\\%b\n";
+        assert_eq!(c.to_bytes(), want);
+        c.toggle(1).unwrap();
+        c.delete(0).unwrap();
+        assert_eq!(c.install_bytes(), b"2 * * * * a\\\\\\%b\n");
     }
 }

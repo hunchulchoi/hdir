@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::clock::LocalTime;
 use crate::compare_view::sanitize;
-use crate::cron::{Crontab, Draft, Entry, job_label, percent_split};
+use crate::cron::{Crontab, Draft, Entry, job_label, percent_raw_split, percent_split};
 use crate::cron_run::{Runner, Snapshot, WriteError, Written, load, write};
 use crate::cron_schedule::{Dst, Schedule, fixed_local, offset_label};
 use crate::cron_sys::{Read, SystemJob, Timer};
@@ -1013,9 +1013,13 @@ impl CronForm {
             KeyCode::Enter => return FormEvent::Save,
             _ => {
                 let i = self.field;
-                let before = self.values[i].clone();
+                let (before, at) = (self.values[i].clone(), self.cursors[i]);
                 crate::dialog::input_key(&mut self.values[i], &mut self.cursors[i], key);
-                if self.values[i] != before {
+                if self.values[i] == before {
+                } else if i == COMMAND && self.command_locked() {
+                    // only the cursor may move in what cannot be edited
+                    (self.values[i], self.cursors[i]) = (before, at);
+                } else {
                     self.error = None;
                 }
             }
@@ -1023,9 +1027,18 @@ impl CronForm {
         FormEvent::None
     }
 
+    /// The field shows a command that is not UTF-8 with stand-ins: an edit
+    /// of that text would save them in place of its bytes.
+    fn command_locked(&self) -> bool {
+        std::str::from_utf8(&self.original).is_err()
+    }
+
     /// The command to write: untouched, its own bytes.
     fn command(&self) -> Vec<u8> {
-        if self.line.is_some() && self.values[COMMAND] == String::from_utf8_lossy(&self.original) {
+        if self.command_locked()
+            || self.line.is_some()
+                && self.values[COMMAND] == String::from_utf8_lossy(&self.original)
+        {
             self.original.clone()
         } else {
             self.values[COMMAND].clone().into_bytes()
@@ -1100,6 +1113,29 @@ pub fn preview(
     lines
 }
 
+/// What a `%` does to the command typed; `None` when there is no bare one.
+fn stdin_note(command: &[u8]) -> Option<String> {
+    let (before, after) = percent_raw_split(command);
+    let after = after?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    // Ubuntu's cron makes one backslash of two, cronie does not: what is run
+    // is not claimed, only where it is split
+    if command.windows(2).any(|w| w == br"\\") {
+        let (before, after) = (text(before), text(after));
+        return Some(crate::tr!(
+            "%: 명령 '{before}', 표준 입력 '{after}' (적은 그대로. \\\\ 처리는 시스템마다 다름)",
+            "%: command '{before}', input '{after}' (as written; what \\\\ becomes differs by system)"
+        ));
+    }
+    let (shell, stdin) = percent_split(command);
+    let shell = text(&shell);
+    let stdin = text(&stdin?).replace('\n', "⏎");
+    Some(crate::tr!(
+        "%: 명령 '{shell}', 표준 입력 '{stdin}' (글자 %는 \\%)",
+        "%: command '{shell}', input '{stdin}' (write \\% for a %)"
+    ))
+}
+
 const WIDTH: u16 = 72;
 
 fn label(i: usize) -> &'static str {
@@ -1159,14 +1195,14 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
         }
         lines.push(field(i));
         if i == COMMAND {
-            let (shell, stdin) = percent_split(form.values[COMMAND].as_bytes());
-            if let Some(stdin) = stdin {
-                let shell = String::from_utf8_lossy(&shell);
-                let stdin = String::from_utf8_lossy(&stdin).replace('\n', "⏎");
-                lines.extend(note(&crate::tr!(
-                    "%: 명령 '{shell}', 표준 입력 '{stdin}' (글자 %는 \\%)",
-                    "%: command '{shell}', input '{stdin}' (write \\% for a %)"
+            if form.command_locked() {
+                lines.extend(note(t(
+                    "명령이 UTF-8이 아니라 hdir에서 고치지 않음",
+                    "The command isn't UTF-8, so hdir won't edit it",
                 )));
+            }
+            if let Some(text) = stdin_note(form.values[COMMAND].as_bytes()) {
+                lines.extend(note(&text));
             }
         }
     }
@@ -1739,5 +1775,148 @@ mod tests {
         assert_eq!(change.label, "@daily");
         let done = finish(&mut p, change);
         assert!(!done.text().contains("SECRET"), "{}", done.text());
+    }
+
+    #[test]
+    fn a_double_backslash_is_shown_as_written_not_as_one_system_runs_it() {
+        let f = Fake::with("");
+        let p = open(&f, None);
+        let note = |command: &str| {
+            let mut form = CronForm::add(Read::Empty);
+            typed(&mut form, "@daily");
+            tab_key(&mut form);
+            typed(&mut form, command);
+            form_drawn(&form, &p, 100, 24)
+        };
+        let shown = note(r"a\\\%b%in");
+        assert!(shown.contains("시스템마다"), "{shown}");
+        // as written: neither `a\%b` nor `a\\%b` is claimed to run
+        assert!(shown.contains(r"명령 'a\\\%b'"), "{shown}");
+        assert!(shown.contains("표준 입력 'in'"), "{shown}");
+        let shown = note(r"a\%b%x%y");
+        assert!(!shown.contains("시스템마다"), "{shown}");
+        assert!(shown.contains("명령 'a%b', 표준 입력 'x⏎y'"), "{shown}");
+        let en = with_lang(Lang::En, || note(r"a\\%b"));
+        assert!(en.contains("differs by system"), "{en}");
+    }
+
+    #[test]
+    fn saving_writes_the_commands_own_bytes() {
+        let line: &[u8] = b"1 * * * * a\\\\%b\\%c%d\n";
+        let f = Fake::with("");
+        f.state.lock().unwrap().tab = Some(line.to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = open(&f, Some(dir.path().into()));
+        // only the schedule changes
+        let mut form = form_of(ch(&mut p, 'e'));
+        form.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        form.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        typed(&mut form, "5");
+        finish(&mut p, form.change().unwrap());
+        let edited: &[u8] = b"5 * * * * a\\\\%b\\%c%d\n";
+        assert_eq!(f.state.lock().unwrap().tab.as_deref(), Some(edited));
+        for _ in 0..2 {
+            let Outcome::Write(change) = ch(&mut p, 't') else {
+                panic!("a write");
+            };
+            finish(&mut p, *change);
+        }
+        assert_eq!(f.state.lock().unwrap().tab.as_deref(), Some(edited));
+        // and a new one is written as typed
+        let mut form = form_of(ch(&mut p, 'a'));
+        typed(&mut form, "@daily");
+        tab_key(&mut form);
+        typed(&mut form, r"x\\\%y%z");
+        finish(&mut p, form.change().unwrap());
+        let tab = f.tab().unwrap();
+        assert!(tab.ends_with("@daily x\\\\\\%y%z\n"), "{tab}");
+    }
+
+    const RAW: &[u8] = b"# n\n1 * * * * echo \xff\xfe 'x'\n2 * * * * b\n";
+
+    fn raw_pane(dir: &std::path::Path) -> (Arc<Fake>, CronPane) {
+        let f = Fake::with("");
+        f.state.lock().unwrap().tab = Some(RAW.to_vec());
+        let p = open(&f, Some(dir.into()));
+        (f, p)
+    }
+
+    fn bytes(f: &Fake) -> Vec<u8> {
+        f.state.lock().unwrap().tab.clone().unwrap()
+    }
+
+    #[test]
+    fn a_command_that_is_not_utf8_cannot_be_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, mut p) = raw_pane(dir.path());
+        let mut form = form_of(ch(&mut p, 'e'));
+        tab_key(&mut form);
+        let before = form.value(1).to_string();
+        typed(&mut form, "zz");
+        for code in [KeyCode::Backspace, KeyCode::Home, KeyCode::Delete] {
+            form.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        // the cursor still moves, inside the text
+        form.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(form.value(1), before);
+        // only the schedule changes
+        tab_key(&mut form);
+        form.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        form.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        typed(&mut form, "5");
+        finish(&mut p, form.change().unwrap());
+        assert_eq!(
+            bytes(&f),
+            b"# n\n5 * * * * echo \xff\xfe 'x'\n2 * * * * b\n"
+        );
+    }
+
+    #[test]
+    fn the_form_says_why_the_command_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_f, mut p) = raw_pane(dir.path());
+        let form = form_of(ch(&mut p, 'e'));
+        let ko = form_drawn(&form, &p, 90, 20);
+        assert!(ko.contains("UTF-8이 아니라"), "{ko}");
+        let en = with_lang(Lang::En, || form_drawn(&form, &p, 90, 20));
+        assert!(en.contains("isn't UTF-8"), "{en}");
+        // another job has no such note, and its command takes typing
+        press(&mut p, KeyCode::Down);
+        let mut form = form_of(ch(&mut p, 'e'));
+        assert!(!form_drawn(&form, &p, 90, 20).contains("UTF-8"));
+        tab_key(&mut form);
+        typed(&mut form, "c");
+        assert_eq!(form.value(1), "bc");
+    }
+
+    #[test]
+    fn switching_and_deleting_keep_bytes_that_are_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, mut p) = raw_pane(dir.path());
+        let Outcome::Write(change) = ch(&mut p, 't') else {
+            panic!("a write");
+        };
+        finish(&mut p, *change);
+        assert_eq!(
+            bytes(&f),
+            b"# n\n#hdir-off# 1 * * * * echo \xff\xfe 'x'\n2 * * * * b\n"
+        );
+        let Outcome::Write(change) = ch(&mut p, 't') else {
+            panic!("a write");
+        };
+        finish(&mut p, *change);
+        assert_eq!(bytes(&f), RAW);
+        // deleting the other job, then this one
+        press(&mut p, KeyCode::Down);
+        let Outcome::AskDelete(ask) = ch(&mut p, 'd') else {
+            panic!("a question");
+        };
+        finish(&mut p, ask.change);
+        assert_eq!(bytes(&f), b"# n\n1 * * * * echo \xff\xfe 'x'\n");
+        let Outcome::AskDelete(ask) = ch(&mut p, 'd') else {
+            panic!("a question");
+        };
+        finish(&mut p, ask.change);
+        assert_eq!(bytes(&f), b"# n\n");
     }
 }
