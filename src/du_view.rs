@@ -32,6 +32,14 @@ pub(crate) const MAX_STUCK: usize = 2;
 /// opened again leaves its thread behind before that counts as stuck.
 pub(crate) const MAX_LIVE: usize = MAX_STUCK + 2;
 
+/// A count refused at the cap, to start once there is room.
+enum Queued {
+    /// The folder shown, again.
+    Refresh,
+    /// Another folder, with the name to put the cursor on.
+    Move(PathBuf, Option<OsString>),
+}
+
 /// The local count threads alive, of the properties box and of every disk
 /// usage pane given the same handle.
 #[derive(Debug, Clone, Default)]
@@ -134,8 +142,8 @@ pub struct DuPane {
     threads: CountThreads,
     /// A new scan was refused: as many as may run are running.
     capped: bool,
-    /// A count refused for that: run it once there is room.
-    again: bool,
+    /// What was refused for that; the latest folder asked for wins.
+    queued: Option<Queued>,
     /// Added to the clock (tests).
     #[cfg(test)]
     skew: Duration,
@@ -155,7 +163,7 @@ impl DuPane {
     }
 
     /// [`DuPane::open`], with what starts the count (tests give their own).
-    fn open_with(
+    pub(crate) fn open_with(
         root: PathBuf,
         threads: CountThreads,
         start: impl FnOnce(PathBuf) -> Scan,
@@ -164,7 +172,7 @@ impl DuPane {
             let mut pane = Self::with_scan(root, Scan::detached(mpsc::channel().1));
             pane.threads = threads;
             (pane.scan, pane.running) = (None, false);
-            (pane.capped, pane.again) = (true, true);
+            (pane.capped, pane.queued) = (true, Some(Queued::Refresh));
             return pane;
         }
         let scan = start(root.clone());
@@ -219,7 +227,7 @@ impl DuPane {
             stuck: false,
             threads: CountThreads::default(),
             capped: false,
-            again: false,
+            queued: None,
             #[cfg(test)]
             skew: Duration::ZERO,
             #[cfg(test)]
@@ -239,12 +247,19 @@ impl DuPane {
     /// Take what the worker has sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
-        if self.capped && !self.threads.full() {
-            self.capped = false;
-            if std::mem::take(&mut self.again) {
-                self.refresh();
+        if (self.capped || self.queued.is_some()) && !self.threads.full() {
+            changed = std::mem::take(&mut self.capped);
+            if self.queued.is_some() && self.stuck_scans() >= MAX_STUCK {
+                // it stays queued; say why once
+                changed |= !std::mem::replace(&mut self.stuck, true);
+            } else {
+                match self.queued.take() {
+                    Some(Queued::Refresh) => self.refresh(),
+                    Some(Queued::Move(root, keep)) => self.begin(root, keep),
+                    None => {}
+                }
+                changed = true;
             }
-            changed = true;
         }
         let Some(scan) = self.scan.take() else {
             return changed;
@@ -426,12 +441,14 @@ impl DuPane {
     /// A new folder: the old rows go, the old worker stops.
     fn begin(&mut self, root: PathBuf, keep: Option<OsString>) {
         if !self.may_start() {
+            // over the cap it waits; a stuck folder is refused, as said,
+            // and what was asked for before it is dropped
+            self.queued = self.capped.then_some(Queued::Move(root, keep));
             return;
         }
+        self.queued = None;
         let scan = self.scan_of(root.clone());
         self.replace_scan(scan);
-        // whatever was waiting was of the folder before
-        self.again = false;
         self.before = None;
         self.rescroll = None;
         self.root = root;
@@ -507,11 +524,17 @@ impl DuPane {
     /// The cursor is placed when the new listing arrives: see
     /// [`Self::settle_cursor`].
     pub fn refresh(&mut self) {
+        // a folder still asked for is counted afresh anyway
+        if let Some(Queued::Move(root, keep)) =
+            self.queued.take_if(|q| matches!(q, Queued::Move(..)))
+        {
+            return self.begin(root, keep);
+        }
         if !self.may_start() {
-            self.again |= self.capped;
+            self.queued = self.capped.then_some(Queued::Refresh);
             return;
         }
-        self.again = false;
+        self.queued = None;
         self.keep = self.selected().map(|r| r.name.clone());
         self.before = (!self.order.is_empty()).then(|| Before {
             names: self
@@ -1738,13 +1761,74 @@ mod tests {
         let (mut p, tx, _runs) = refreshable("/x");
         tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
         p.tick();
-        let (_held, starts) = hanging(&mut p);
-        // as many as may run: more would meet the cap, not this rule
-        for _ in 0..MAX_LIVE {
+        let (held, starts) = hanging(&mut p);
+        for _ in 0..6 {
             p.refresh();
         }
         assert_eq!(starts.get(), MAX_LIVE, "none was cancelled for long");
         assert!(!p.stuck);
+        // the ones over the cap are not lost
+        held.borrow_mut().remove(0);
+        p.tick();
+        assert_eq!(starts.get(), MAX_LIVE + 1);
+    }
+
+    /// A pane over `/x` with the folders `a` and `b`, and as many hanging
+    /// scans as may run.
+    fn full_pane() -> (DuPane, Held) {
+        let (mut p, tx, _runs) = refreshable("/x");
+        tx.send(Msg::Listed(vec![
+            row("a", Kind::Dir, 40, true),
+            row("b", Kind::Dir, 30, true),
+        ]))
+        .unwrap();
+        p.tick();
+        let (held, _starts) = hanging(&mut p);
+        for _ in 0..MAX_LIVE {
+            p.refresh();
+        }
+        (p, held)
+    }
+
+    #[test]
+    fn moves_refused_at_the_cap_end_in_the_last_folder_asked_for() {
+        let (mut p, held) = full_pane();
+        press(&mut p, KeyCode::Enter);
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(p.root, PathBuf::from("/x"), "not yet");
+        assert!(title_text(&p, 120).contains(&full_text()));
+        // a job that changed the disk does not drop the move
+        p.refresh();
+        held.borrow_mut().remove(0);
+        p.tick();
+        assert_eq!(p.root, PathBuf::from("/x/b"));
+        assert!(!title_text(&p, 120).contains(&full_text()));
+    }
+
+    #[test]
+    fn a_refresh_after_room_was_made_still_goes_to_the_folder_asked_for() {
+        let (mut p, held) = full_pane();
+        press(&mut p, KeyCode::Enter);
+        held.borrow_mut().remove(0);
+        p.refresh();
+        assert_eq!(p.root, PathBuf::from("/x/a"));
+    }
+
+    #[test]
+    fn a_queued_move_waits_while_earlier_scans_are_stuck() {
+        let (mut p, held) = full_pane();
+        press(&mut p, KeyCode::Enter);
+        p.skew = STUCK_AFTER + Duration::from_secs(1);
+        // one ends: there is room, but two of this pane's are stuck
+        held.borrow_mut().remove(0);
+        p.tick();
+        assert_eq!(p.root, PathBuf::from("/x"));
+        assert!(title_text(&p, 120).contains(&stuck_text()));
+        assert!(!p.tick(), "nothing new to draw");
+        held.borrow_mut().remove(0);
+        p.tick();
+        assert_eq!(p.root, PathBuf::from("/x/a"));
     }
 
     #[test]

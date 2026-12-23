@@ -49989,6 +49989,35 @@ mod tests {
         }
 
         #[test]
+        fn hung_property_counts_make_the_pane_wait_until_they_end() {
+            let (_t, mut app, _f) = env();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = std::sync::Mutex::new(held);
+            app.props.counter = Arc::new(move |_, _, _| {
+                let _ = held.lock().unwrap().recv();
+                Ok(())
+            });
+            // only just closed: not stuck yet
+            app.props.stuck_after = Duration::from_secs(3600);
+            cursor_to(&mut app, "bdir");
+            for _ in 0..crate::du_view::MAX_LIVE {
+                press_mods(&mut app, KeyCode::Char('i'), ALT);
+                press(&mut app, KeyCode::Esc);
+            }
+            assert_eq!(app.props.counting_workers(), crate::du_view::MAX_LIVE);
+            open(&mut app);
+            assert!(!app.du.as_ref().expect("opened").running());
+            drop(release);
+            let start = Instant::now();
+            while !app.du.as_ref().unwrap().running() {
+                assert!(start.elapsed() < Duration::from_secs(20), "still waiting");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            settle_du(&mut app);
+        }
+
+        #[test]
         fn the_pane_waits_while_the_count_threads_are_all_taken() {
             let (_t, mut app, _f) = env();
             let held: Vec<_> = (0..crate::du_view::MAX_LIVE)

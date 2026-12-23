@@ -389,7 +389,7 @@ pub fn grouped(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::du_view::{MAX_LIVE, MAX_STUCK};
+    use crate::du_view::{DuPane, MAX_LIVE, MAX_STUCK};
     use crate::i18n::{Lang, with_lang};
     use crate::props::{Facts, Job, Kind, Props};
     use ratatui::Terminal;
@@ -871,6 +871,72 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn a_waiting_box_says_what_it_waits_for_now() {
+        with_lang(Lang::En, || {
+            let (ends, held): (Vec<_>, Vec<_>) =
+                (0..MAX_STUCK).map(|_| mpsc::channel::<()>()).unzip();
+            let held: Vec<_> = held.into_iter().map(Mutex::new).collect();
+            let mut p = props();
+            p.stuck_after = Duration::ZERO;
+            p.counter = Arc::new(move |path, _, _| {
+                if let Some(i) = (0..MAX_STUCK).find(|i| path.ends_with(format!("{i}"))) {
+                    let _ = held[i].lock().unwrap().recv();
+                }
+                Ok(())
+            });
+            for i in 0..MAX_STUCK {
+                open(&mut p, Path::new(&format!("/dead/{i}")), Kind::Dir);
+            }
+            open(&mut p, Path::new("/fine"), Kind::Dir);
+            // the box's own reads are over: what changes next is the count
+            wait(&mut p, "facts", |p| {
+                let open = p.open.as_ref().unwrap();
+                !open.loading && open.pending.is_none() && p.live_workers() == 0
+            });
+            assert_eq!(state(&p), Some(State::Waiting));
+            // others take the room, then one stuck count ends
+            let others: Vec<_> = (0..MAX_LIVE).map(|_| Arc::new(())).collect();
+            for token in &others {
+                p.count_threads.add(Arc::downgrade(token));
+            }
+            let mut ends = ends.into_iter();
+            drop(ends.next());
+            let t = Instant::now();
+            while !p.tick() {
+                assert!(t.elapsed() < Duration::from_secs(30), "no change");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(state(&p), Some(State::Full));
+            assert_eq!(notes(&p), ["too many counts are still running"]);
+            assert!(!p.tick(), "nothing new to draw");
+        });
+    }
+
+    #[test]
+    fn disk_usage_scans_make_the_box_wait() {
+        let mut p = props();
+        p.counter = Arc::new(|_, _, _| Ok(()));
+        let held = Mutex::new(Vec::new());
+        let panes: Vec<_> = (0..MAX_LIVE)
+            .map(|_| {
+                DuPane::open_with("/dead".into(), p.count_threads.clone(), |_| {
+                    let token = Arc::new(());
+                    let (_tx, rx) = mpsc::channel();
+                    let scan = crate::du::Scan::detached(rx).held_by(&token);
+                    held.lock().unwrap().push(token);
+                    scan
+                })
+            })
+            .collect();
+        open(&mut p, Path::new("/fine"), Kind::Dir);
+        assert_eq!(state(&p), Some(State::Full));
+        assert_eq!(p.counting_workers(), 0);
+        held.lock().unwrap().clear();
+        wait(&mut p, "counted", |p| state(p) == Some(State::Done));
+        drop(panes);
     }
 
     #[test]

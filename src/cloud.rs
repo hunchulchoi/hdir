@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::fs::Metadata;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +60,21 @@ pub fn is_cloud_folder(os: Os, path: &Path, home: Option<&Path>, marks: &Marks) 
 }
 
 /// macOS shows the writable volume a second time under `/System/Volumes/Data`:
-/// `path` as it is spelled without that.
+/// `path` as it is spelled without that. An approximation for the cloud
+/// checks only: the real firmlinks are a fixed list of folders, and not all
+/// of the volume is reached from `/`.
 fn firmlinked(path: &Path) -> Cow<'_, Path> {
-    match path.strip_prefix("/System/Volumes/Data") {
-        Ok(rest) => Path::new("/").join(rest).into(),
-        Err(_) => path.into(),
+    let mut parts = path.components();
+    let on_data = parts.next() == Some(Component::RootDir)
+        && ["System", "Volumes", "Data"].iter().all(|want| {
+            parts
+                .next()
+                .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(want))
+        });
+    if on_data {
+        Path::new("/").join(parts.as_path()).into()
+    } else {
+        path.into()
     }
 }
 
@@ -281,10 +291,13 @@ impl Rules {
         // Reading the attribute of every folder made a count of 20,000
         // folders a third to a half slower, so on a Mac it is asked only
         // where a provider's folder can be expected
-        let same = |p: &Path| compared(self.os, p).into_owned();
-        let parent = path.parent().map(same);
-        let near = [Some(root), self.home.as_deref()].map(|p| p.map(same));
-        if self.os == Os::Mac && !near.contains(&parent) {
+        let expected = || {
+            let parent = path.parent().map(firmlinked);
+            [Some(root), self.home.as_deref()]
+                .into_iter()
+                .any(|near| near.map(firmlinked) == parent)
+        };
+        if self.os == Os::Mac && !expected() {
             return is_cloud_folder(self.os, path, self.home.as_deref(), &Marks::default());
         }
         self.is_cloud(path)
@@ -385,6 +398,7 @@ mod tests {
                 "/System/Volumes/Data/Users/u/한 글 it's",
                 "/Users/u/한 글 it's",
             ),
+            ("/system/volumes/DATA/Users/u", "/Users/u"),
             ("/System/Volumes/Data", "/"),
             ("/System/Volumes/Database/x", "/System/Volumes/Database/x"),
             ("/System/Volumes", "/System/Volumes"),
@@ -426,13 +440,18 @@ mod tests {
     fn a_child_of_the_folder_counted_is_asked_by_either_spelling() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&asked);
-        let r = rules(move |p| {
-            log.lock().unwrap().push(p.to_path_buf());
-            PLAIN
-        });
+        let r = Rules::new(
+            Os::Mac,
+            Some(PathBuf::from("/Users/u")),
+            Arc::new(move |p| {
+                log.lock().unwrap().push(p.to_path_buf());
+                PLAIN
+            }),
+            Arc::new(|_, _| false),
+        );
         let child = Path::new("/System/Volumes/Data/data/work/child");
         r.is_cloud_below(child, Path::new("/data/work"));
-        let of_home = Path::new("/System/Volumes/Data/home/u/OneDrive");
+        let of_home = Path::new("/System/Volumes/Data/Users/u/OneDrive");
         r.is_cloud_below(of_home, Path::new("/elsewhere"));
         // the marks are read where the walk is
         assert_eq!(*asked.lock().unwrap(), [child, of_home]);

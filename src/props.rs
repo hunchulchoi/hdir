@@ -1075,10 +1075,22 @@ impl Props {
     /// when the popup changed.
     fn tick_count(&mut self) -> bool {
         let waiting = self.open.as_ref().and_then(|p| p.uncounted.clone());
-        if let Some(path) = waiting
-            && let Ok(started) = self.count_local(&path)
-            && let Some(p) = self.open.as_mut()
-        {
+        if let Some(path) = waiting {
+            let started = self.count_local(&path);
+            let Some(p) = self.open.as_mut() else {
+                return false;
+            };
+            let started = match started {
+                Ok(started) => started,
+                // still waiting, maybe for something else now
+                Err(waits) => {
+                    return p.count.as_mut().is_some_and(|c| {
+                        let changed = c.state != waits;
+                        c.state = waits;
+                        changed
+                    });
+                }
+            };
             p.uncounted = None;
             match started {
                 Ok(running) => self.counting = Some(running),
