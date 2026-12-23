@@ -53,6 +53,10 @@ pub trait Cmd: Send + Sync {
     fn run_detaching(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
     }
+    /// Like [`run`](Self::run), given up after `limit`.
+    fn run_within(&self, argv: &[OsString], _limit: Duration) -> CmdOutput {
+        self.run(argv)
+    }
     /// Run attached to the real terminal (prompts); output is not captured.
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput;
     /// Like [`run_interactive`](Self::run_interactive) for an `ssh` command,
@@ -630,6 +634,9 @@ impl Cmd for SystemCmd {
         // hold a pipe open and the read would never end
         run_through_files(argv, None, CMD_TIMEOUT, None, false).0
     }
+    fn run_within(&self, argv: &[OsString], limit: Duration) -> CmdOutput {
+        run_limited(argv, limit)
+    }
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
         spawn_stream(argv)
     }
@@ -685,6 +692,17 @@ impl Cmd for SystemCmd {
 /// The most that is read of a log, from its end.
 const LOG_MAX: u64 = 64 * 1024;
 
+/// The end of an ssh log file; nothing when it cannot be read.
+pub(crate) fn log_tail(log: &Path) -> Vec<u8> {
+    let mut said = Vec::new();
+    let _ = std::fs::File::open(log).and_then(|mut f| {
+        let from = f.metadata()?.len().saturating_sub(LOG_MAX);
+        f.seek(std::io::SeekFrom::Start(from))?;
+        f.take(LOG_MAX).read_to_end(&mut said)
+    });
+    said
+}
+
 /// `run` the ssh command `argv` with its log in a file, and take that along.
 /// ssh keeps the terminal, stderr too: it asks there, and tells to touch a
 /// security key only if stderr is one. The log goes to `echo` afterwards: a
@@ -703,12 +721,7 @@ fn logged(
     let mut argv = vec![ssh.clone(), "-E".into(), log.as_os_str().to_owned()];
     argv.extend_from_slice(args);
     let mut out = run(&argv);
-    let mut said = Vec::new();
-    let _ = std::fs::File::open(&log).and_then(|mut f| {
-        let from = f.metadata()?.len().saturating_sub(LOG_MAX);
-        f.seek(std::io::SeekFrom::Start(from))?;
-        f.take(LOG_MAX).read_to_end(&mut said)
-    });
+    let said = log_tail(&log);
     // (a Windows console takes no other bytes)
     let _ = echo.write_all(String::from_utf8_lossy(&said).as_bytes());
     if out.code.is_some() {
@@ -1256,12 +1269,34 @@ pub fn master_alive(cmd: &dyn Cmd, t: &SshTarget) -> bool {
 }
 
 /// Start the master where nothing can be typed (the window): keys only. ssh
-/// fails at once instead of asking for a password or a host key.
-pub fn start_master_without_a_terminal(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
+/// fails at once instead of asking for a password or a host key. For a
+/// worker: another hdir that starts the same master is waited for, until
+/// `cancel` is set.
+pub fn start_master_without_a_terminal(
+    cmd: &dyn Cmd,
+    t: &SshTarget,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let mut argv = master_argv(t);
     // ssh takes the first value of an option: ahead of everything else
     argv.splice(1..1, ["-o", "BatchMode=yes"].map(OsString::from));
-    let out = cmd.run_detaching(&argv);
+    #[cfg(unix)]
+    let out = if crate::remote::uses_master(t) {
+        let wait = crate::ssh_socket::LOCK_WAIT;
+        let terms = crate::ssh_socket::Terms {
+            wait,
+            socket: None,
+            first_check: CMD_TIMEOUT,
+        };
+        crate::ssh_socket::guarded_start(cmd, t, argv, terms, cancel, |a| cmd.run_detaching(a))?
+    } else {
+        cmd.run_detaching(&argv)
+    };
+    #[cfg(not(unix))]
+    let out = {
+        let _ = cancel;
+        cmd.run_detaching(&argv)
+    };
     match out.code {
         Some(0) => Ok(()),
         code => Err(batch_login_error(code, &out.stderr, &t.host)),
@@ -1305,10 +1340,60 @@ pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String
     format!("{why}\n{hint}")
 }
 
+/// How long the check ahead of a login on the terminal may take.
+pub const QUICK_CHECK: Duration = Duration::from_secs(3);
+
 /// Start the master on the real terminal (auth prompts). Ok when ssh exits 0;
 /// else why, with the last lines that ssh said.
 pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
-    let out = cmd.run_logged(&master_argv(t));
+    start_master_at(cmd, t, None, &mut std::io::stderr())
+}
+
+/// [`start_master`] with the socket that `ssh -G` named already (`None`: not
+/// asked yet), saying on `say` what may take a moment.
+pub fn start_master_at(
+    cmd: &dyn Cmd,
+    t: &SshTarget,
+    socket: Option<Option<PathBuf>>,
+    say: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let out = if crate::remote::uses_master(t) {
+        let _ = writeln!(
+            say,
+            "{}",
+            crate::i18n::t(
+                "기존 연결을 확인하는 중…",
+                "checking the existing connection…"
+            )
+        );
+        // runs where the screen is drawn: another's lock is not waited for
+        // (see `ssh_socket::another_made_one`)
+        let terms = crate::ssh_socket::Terms {
+            wait: Duration::ZERO,
+            socket,
+            first_check: QUICK_CHECK,
+        };
+        let login = |argv: &[OsString]| {
+            let out = cmd.run_interactive(argv);
+            // what ssh logs is not on the terminal by itself
+            if let Some(log) = argv.get(2).filter(|_| argv[1] == "-E") {
+                use std::io::Write;
+                let said = log_tail(Path::new(log));
+                let _ = std::io::stderr().write_all(&said);
+            }
+            out
+        };
+        let go = AtomicBool::new(false);
+        crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)?
+    } else {
+        cmd.run_logged(&master_argv(t))
+    };
+    #[cfg(not(unix))]
+    let out = {
+        let _ = (socket, say);
+        cmd.run_logged(&master_argv(t))
+    };
     match out.code {
         Some(0) => Ok(()),
         // ssh that caught the Ctrl+C itself
@@ -1517,7 +1602,7 @@ mod tests {
         }
     }
 
-    use crate::testutil::strs;
+    use crate::testutil::{strs, without_log};
 
     #[test]
     fn a_refused_login_without_a_terminal_is_told_by_its_reason() {
@@ -2305,17 +2390,126 @@ mod tests {
         assert!(!master_alive(&*dead, &target()));
     }
 
+    /// ssh with a master that is up once `-fN` has run and said `said`; `-G`
+    /// names `sock`.
+    fn master_fake(sock: Option<PathBuf>, said: &'static str) -> Arc<Fake> {
+        let up = AtomicBool::new(false);
+        Fake::new(move |a| {
+            if a.iter().any(|x| x == "-G") {
+                let line = sock
+                    .as_ref()
+                    .map(|s| format!("controlpath {}\n", s.display()));
+                out(0, &line.unwrap_or_default())
+            } else if a.iter().any(|x| x == "-O") {
+                out(if up.load(Ordering::SeqCst) { 0 } else { 255 }, "")
+            } else if a.iter().any(|x| x == "-fN") {
+                up.store(said.is_empty(), Ordering::SeqCst);
+                CmdOutput {
+                    stderr: said.into(),
+                    ..out(0, "")
+                }
+            } else {
+                out(0, "")
+            }
+        })
+    }
+
     #[test]
     fn start_master_runs_master_argv_interactively() {
-        let f = Fake::new(|_| out(0, ""));
+        let f = master_fake(None, "");
         start_master(&*f, &target()).unwrap();
-        assert_eq!(f.calls(), 0);
-        assert_eq!(
-            f.interactive.lock().unwrap()[0],
-            strs(&master_argv(&target()))
-        );
+        let ran = f.interactive.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        #[cfg(unix)]
+        assert_eq!(ran[0][1], "-E");
+        assert_eq!(without_log(&ran[0]), strs(&master_argv(&target())));
         let bad = Fake::new(|_| out(255, ""));
         assert!(start_master(&*bad, &target()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_on_the_terminal_says_that_it_checks_and_does_not_wait_long() {
+        use std::sync::Mutex;
+        struct Said(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Said {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Timed(Arc<Mutex<Vec<u8>>>, Mutex<Vec<(String, bool)>>);
+        impl Timed {
+            fn note(&self, argv: &[OsString], quick: bool) -> CmdOutput {
+                assert!(!self.0.lock().unwrap().is_empty(), "nothing said yet");
+                let a = strs(argv);
+                self.1.lock().unwrap().push((a[1].clone(), quick));
+                out(if quick { 0 } else { 255 }, "")
+            }
+        }
+        impl Cmd for Timed {
+            fn run(&self, a: &[OsString]) -> CmdOutput {
+                self.note(a, false)
+            }
+            fn run_within(&self, a: &[OsString], limit: Duration) -> CmdOutput {
+                assert_eq!(limit, Duration::from_secs(3));
+                self.note(a, true)
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                self.note(a, false)
+            }
+        }
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let cmd = Timed(said.clone(), Mutex::new(Vec::new()));
+        let t = SshTarget {
+            control_path: PathBuf::from("/nonexistent/hdir/cm-%C"),
+            ..target()
+        };
+        let sock = Some(Some(PathBuf::from("/nonexistent/hdir/cm-0a")));
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            start_master_at(&cmd, &t, sock, &mut Said(said.clone()))
+        })
+        .unwrap();
+        // the socket was not asked for again, and the check was a quick one
+        assert_eq!(*cmd.1.lock().unwrap(), [("-O".to_string(), true)]);
+        let said = String::from_utf8(said.lock().unwrap().clone()).unwrap();
+        assert_eq!(said, "checking the existing connection…\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_already_existing_socket_is_a_failed_start_with_and_without_a_terminal() {
+        let said = "ControlSocket x already exists, disabling multiplexing\r\n";
+        let t = SshTarget {
+            control_path: PathBuf::from("/nonexistent/hdir/cm-%C"),
+            ..target()
+        };
+        let sock = Some(PathBuf::from("/nonexistent/hdir/cm-0a"));
+        for batch in [false, true] {
+            // (a lock cannot be had there: only the refusal is acted on)
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let held = SshTarget {
+                control_path: dir.path().join("cm-%C"),
+                ..target()
+            };
+            for (t, sock, fails) in [
+                (&held, Some(dir.path().join("cm-0a")), true),
+                (&t, sock.clone(), false),
+            ] {
+                let f = master_fake(sock, said);
+                let got = if batch {
+                    start_master_without_a_terminal(&*f, t, &AtomicBool::new(false))
+                } else {
+                    start_master(&*f, t)
+                };
+                assert_eq!(got.is_err(), fails, "batch {batch}: {got:?}");
+                let log = f.log.lock().unwrap();
+                assert!(log.iter().any(|a| a[0] == "pkill"), "{log:?}");
+            }
+        }
     }
 
     #[test]

@@ -125,6 +125,8 @@ pub mod services_view;
 pub mod session;
 pub mod splash;
 pub mod ssh_edit;
+#[cfg(unix)]
+pub mod ssh_socket;
 pub mod ssh_store;
 pub mod start_files;
 pub mod startup;

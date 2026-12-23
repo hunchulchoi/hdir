@@ -459,6 +459,28 @@ struct ConnectJob {
     attempt: u64,
     kind: ConnectKind,
     target: SshTarget,
+    /// The socket of `target` as `ssh -G` named it, once asked.
+    socket: Option<Option<PathBuf>>,
+    /// Set when the attempt is given up: its worker stops waiting.
+    cancel: Arc<AtomicBool>,
+}
+
+/// Whether another hdir was starting the master of `job`, and has made it
+/// (the login on the terminal would have to wait for it otherwise).
+fn another_made_master(cmd: &dyn Cmd, job: &mut ConnectJob) -> bool {
+    #[cfg(unix)]
+    if remote::uses_master(&job.target) {
+        let (up, socket) = crate::ssh_socket::another_made_one(
+            cmd,
+            &job.target,
+            crate::ssh_socket::LOCK_WAIT,
+            &job.cancel,
+        );
+        job.socket = Some(socket);
+        return up;
+    }
+    let _ = (cmd, job);
+    false
 }
 
 enum ConnectDone {
@@ -2201,6 +2223,8 @@ pub struct App {
     /// The server that attempt is for.
     connect_host: [String; 2],
     connect_gen: u64,
+    /// The `cancel` of the last attempt of each panel.
+    connect_cancel: [Arc<AtomicBool>; 2],
     connect_tx: Sender<ConnectMsg>,
     connect_rx: Receiver<ConnectMsg>,
     /// Connects that need the terminal for ssh's prompts, in request order.
@@ -2726,6 +2750,7 @@ impl App {
             connecting: [None, None],
             connect_host: Default::default(),
             connect_gen: 0,
+            connect_cancel: Default::default(),
             connect_tx,
             connect_rx,
             pending_master: VecDeque::new(),
@@ -8394,11 +8419,15 @@ impl App {
 
     fn start_connect(&mut self, idx: usize, kind: ConnectKind, target: SshTarget) {
         self.connect_gen += 1;
+        self.give_up_connect(idx);
+        self.connect_cancel[idx] = Arc::default();
         let job = ConnectJob {
             idx,
             attempt: self.connect_gen,
             kind,
             target,
+            socket: None,
+            cancel: Arc::clone(&self.connect_cancel[idx]),
         };
         self.connecting[idx] = Some(job.attempt);
         self.connect_host[idx] = job.target.host.clone();
@@ -8408,9 +8437,14 @@ impl App {
         self.spawn_connect(job, false);
     }
 
+    /// Tell the worker of the panel's last connect to stop waiting.
+    fn give_up_connect(&self, idx: usize) {
+        self.connect_cancel[idx].store(true, Ordering::Relaxed);
+    }
+
     /// Run the non-interactive part of a connect on a worker. `authed`: the
     /// master was just started on the terminal, skip the liveness check.
-    fn spawn_connect(&self, job: ConnectJob, authed: bool) {
+    fn spawn_connect(&self, mut job: ConnectJob, authed: bool) {
         let cmd = Arc::clone(&self.cmd);
         let tx = self.connect_tx.clone();
         let batch = self.batch_login;
@@ -8428,10 +8462,13 @@ impl App {
                 }
                 if !session::master_alive(&*cmd, &job.target) {
                     if !batch {
-                        let _ = tx.send(ConnectMsg::NeedAuth(job));
-                        return;
-                    }
-                    if let Err(e) = session::start_master_without_a_terminal(&*cmd, &job.target) {
+                        if !another_made_master(&*cmd, &mut job) {
+                            let _ = tx.send(ConnectMsg::NeedAuth(job));
+                            return;
+                        }
+                    } else if let Err(e) =
+                        session::start_master_without_a_terminal(&*cmd, &job.target, &job.cancel)
+                    {
                         let result = Err(e);
                         let _ = tx.send(ConnectMsg::Done {
                             idx,
@@ -8581,7 +8618,12 @@ impl App {
         let discard = Arc::clone(&self.discard_input);
         let outcome = suspend(&mut || {
             discard();
-            result = session::start_master(&*cmd, &job.target);
+            result = session::start_master_at(
+                &*cmd,
+                &job.target,
+                job.socket.clone(),
+                &mut std::io::stderr(),
+            );
             result.clone()
         });
         match (outcome, result) {
@@ -8699,6 +8741,7 @@ impl App {
     /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.report_missing = None;
+        self.give_up_connect(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         self.invalidate_probe();
@@ -8717,6 +8760,7 @@ impl App {
     fn switch_local(&mut self, idx: usize) {
         self.cancel_place();
         self.drop_cd(idx);
+        self.give_up_connect(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         if self.panels[idx].location.is_archive() {
@@ -18158,6 +18202,8 @@ mod tests {
         });
         app.connecting[1] = Some(7);
         app.pending_master.push_back(ConnectJob {
+            cancel: Default::default(),
+            socket: None,
             idx: 1,
             attempt: 7,
             kind: ConnectKind::New {
@@ -19796,6 +19842,8 @@ mod tests {
                 crate::testutil::fail(1, "")
             }));
             app.pending_master.push_back(ConnectJob {
+                cancel: Default::default(),
+                socket: None,
                 idx: 0,
                 attempt: 0,
                 kind: ConnectKind::Reconnect(session),
@@ -34100,6 +34148,10 @@ mod tests {
             hook: Mutex<Option<Hook>>,
             /// What `printf "$HOME"` answers.
             home: Mutex<String>,
+            /// What `ssh -G` names as the socket of a master.
+            socket: Mutex<Option<PathBuf>>,
+            /// The times `ssh -G` was run.
+            asked: Mutex<usize>,
         }
 
         type Hook = Box<dyn Fn(&[String]) -> Option<CmdOutput> + Send + Sync>;
@@ -34124,6 +34176,8 @@ mod tests {
                     calls: Mutex::new(Vec::new()),
                     hook: Mutex::new(None),
                     home: Mutex::new("/home/choi".into()),
+                    socket: Mutex::new(None),
+                    asked: Mutex::new(0),
                 })
             }
         }
@@ -34159,6 +34213,12 @@ mod tests {
                         "",
                     );
                 }
+                if a.iter().any(|x| x == "-G") {
+                    *self.asked.lock().unwrap() += 1;
+                    let sock = self.socket.lock().unwrap().clone();
+                    let line = sock.map(|s| format!("controlpath {}\n", s.display()));
+                    return out(0, &line.unwrap_or_default());
+                }
                 if self.down.load(Ordering::SeqCst) {
                     return out(255, "");
                 }
@@ -34170,7 +34230,15 @@ mod tests {
                 if let Some(h) = self.hook.lock().unwrap().as_ref()
                     && let Some(o) = h(&a)
                 {
+                    // a login without a terminal that worked made a master
+                    if o.code == Some(0) && a.iter().any(|x| x == "-fN") {
+                        self.master_up.store(true, Ordering::SeqCst);
+                    }
                     return o;
+                }
+                if a.iter().any(|x| x == "-fN") {
+                    self.master_up.store(true, Ordering::SeqCst);
+                    return out(0, "");
                 }
                 if a[0] == "scp" || a[0] == "pipe" {
                     return out(0, "");
@@ -34326,7 +34394,10 @@ mod tests {
                 .filter(|a| a.iter().any(|x| x == "-fN"))
                 .collect();
             assert_eq!(logins.len(), 1, "{logins:?}");
-            assert_eq!(logins[0][..3], ["ssh", "-o", "BatchMode=yes"]);
+            assert_eq!(
+                crate::testutil::without_log(logins[0])[..3],
+                ["ssh", "-o", "BatchMode=yes"]
+            );
         }
 
         #[test]
@@ -34580,10 +34651,82 @@ mod tests {
                 port: None,
                 control_path: app.control_path.clone(),
             };
-            assert_eq!(f.interactive.lock().unwrap()[0], strs(&master_argv(&t)));
+            let ran = crate::testutil::without_log(&f.interactive.lock().unwrap()[0]);
+            assert_eq!(ran, strs(&master_argv(&t)));
             assert_eq!(strs(&check_argv(&t))[..3], ["ssh", "-O", "check"]);
+            // the worker asked for the socket, the terminal did not again
+            assert_eq!(*f.asked.lock().unwrap(), usize::from(cfg!(unix)));
             assert!(app.panels[1].location.is_remote());
             assert_eq!(names(&app, 1)[1], "sub");
+        }
+
+        /// Enter on a lost panel, with the socket of the killed master still
+        /// there: it is removed and a master is started again.
+        #[test]
+        fn a_reconnect_removes_the_dead_socket_of_the_killed_master() {
+            use std::os::unix::net::{UnixListener, UnixStream};
+            let (_t, mut app, f) = env();
+            // (a unix socket's path is short)
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            app.control_path = dir.path().join("cm-%C");
+            let sock = dir.path().join("cm-0a");
+            *f.socket.lock().unwrap() = Some(sock.clone());
+            connect_prod(&mut app);
+            f.down.store(true, Ordering::SeqCst);
+            app.reload_panel(1, None);
+            wait_remote(&mut app);
+            f.down.store(false, Ordering::SeqCst);
+            f.master_up.store(false, Ordering::SeqCst);
+            loop {
+                drop(UnixListener::bind(&sock).unwrap());
+                if UnixStream::connect(&sock).is_err() {
+                    break;
+                }
+                std::fs::remove_file(&sock).unwrap();
+            }
+            let before = f.interactive.lock().unwrap().len();
+            press(&mut app, KeyCode::Enter);
+            wait_remote(&mut app);
+            assert!(app.has_pending_master(), "{:?}", app.status);
+            run_master_ok(&mut app);
+            wait_remote(&mut app);
+            assert!(!sock.exists());
+            assert_eq!(f.interactive.lock().unwrap().len(), before + 1);
+            assert!(app.panels[1].error.is_none(), "{:?}", app.panels[1].error);
+        }
+
+        #[test]
+        fn a_login_on_the_terminal_waits_for_another_hdir_off_the_ui_thread() {
+            let (_t, mut app, f) = env_with(false);
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            app.control_path = dir.path().join("cm-%C");
+            let sock = dir.path().join("cm-0a");
+            *f.socket.lock().unwrap() = Some(sock.clone());
+            let go = AtomicBool::new(false);
+            let other = crate::ssh_socket::lock_socket(&sock, Duration::ZERO, &go).unwrap();
+            alt(&mut app, 2);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            std::thread::sleep(Duration::from_secs(1));
+            app.tick();
+            assert!(app.is_connecting() && !app.has_pending_master());
+            f.master_up.store(true, Ordering::SeqCst);
+            drop(other);
+            wait_remote(&mut app);
+            assert!(app.panels[1].location.is_remote(), "{:?}", app.status);
+            assert!(f.interactive.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_given_up_connect_stops_its_worker_waiting() {
+            let (_t, mut app, _f) = env_with(false);
+            alt(&mut app, 2);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            let cancel = Arc::clone(&app.connect_cancel[1]);
+            assert!(!cancel.load(Ordering::SeqCst));
+            app.switch_local(1);
+            assert!(cancel.load(Ordering::SeqCst));
         }
 
         #[test]
@@ -34607,6 +34750,8 @@ mod tests {
                 app.has_pending_master(),
                 "the second request is still queued"
             );
+            // the other server has no master yet
+            f.master_up.store(false, Ordering::SeqCst);
             run_master_ok(&mut app);
             assert!(!app.has_pending_master());
             wait_remote(&mut app);
