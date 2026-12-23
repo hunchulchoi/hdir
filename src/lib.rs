@@ -51,6 +51,7 @@ pub mod goto;
 pub mod grep_remote;
 pub mod gui;
 pub mod hangul;
+pub mod host_name;
 pub mod i18n;
 pub mod icons;
 pub mod job;

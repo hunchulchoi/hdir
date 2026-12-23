@@ -470,6 +470,8 @@ pub struct UiConfig {
     pub third_column_min_width: u16,
     /// Git status badges in the panel rows (local folders in a repository).
     pub git_status: bool,
+    /// The OS and the computer name in front of the Classic F-key bar.
+    pub show_host: bool,
 }
 
 impl Default for UiConfig {
@@ -479,6 +481,7 @@ impl Default for UiConfig {
             third_column: ThirdColumn::default(),
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
+            show_host: true,
         }
     }
 }
@@ -525,6 +528,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
                     "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
+                )),
+            },
+            "show_host" => match val.as_bool() {
+                Some(b) => out.show_host = b,
+                None => warnings.push(crate::tr!(
+                    "config: [ui] show_host는 true/false여야 함, 무시",
+                    "config: [ui] show_host must be true or false, ignored"
                 )),
             },
             "git_status" => match val.as_bool() {
@@ -2362,6 +2372,16 @@ cmd = "x {}"
             assert_eq!(ui.keyboard_enhancement, want, "{text}");
             assert!(w.is_empty(), "{text}: {w:?}");
         }
+    }
+
+    #[test]
+    fn ui_show_host_is_on_unless_turned_off() {
+        assert!(ui_of("").0.show_host);
+        let (ui, w) = ui_of("[ui]\nshow_host = false\n");
+        assert!(!ui.show_host && w.is_empty(), "{w:?}");
+        let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
+        assert!(ui.show_host);
+        assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
     }
 
     #[test]

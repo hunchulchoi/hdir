@@ -44,6 +44,8 @@ fn run(session: &mut Session) -> anyhow::Result<()> {
     };
     // `icons = auto` is on when the GUI's own font is a Nerd Font
     app.set_auto_icons(Some(fonts.nerd));
+    // the computer's name and the owners of the listed files
+    app.enable_host_info();
     // the window draws 24-bit color
     app.configure_within(config::default_config_dir(), Some("truecolor"), START_WAIT);
     app.enable_auto_refresh();

@@ -1957,6 +1957,11 @@ pub struct App {
     pub settings: Settings,
     /// Whether the lists show file icons: the `icons` setting resolved.
     icons_on: bool,
+    /// Named in front of the Classic F-key bar; none until
+    /// [`App::enable_host_info`], so tests look the same on every computer.
+    pub(crate) host: Option<crate::host_name::Host>,
+    /// Owner names for the bottom bar, none asked for until then either.
+    pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
     icons_resolve: fn(crate::icons::IconMode) -> bool,
     /// What `auto` means when the front end knows its font (see
@@ -2527,6 +2532,8 @@ impl App {
             start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
+            host: None,
+            owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
                 |m| m == crate::icons::IconMode::Nerd
@@ -13312,6 +13319,7 @@ impl App {
             | self.tick_restore()
             | self.tick_start_files()
             | self.tick_locations()
+            | self.tick_owner()
             | self.tick_servers()
             | self.tick_compare()
             | self.tick_dircmp()
@@ -16398,7 +16406,8 @@ impl App {
         } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
             crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
         } else {
-            ui::draw(frame, &view);
+            let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
+            ui::draw_hosted(frame, &view, host, &self.owners);
             if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
                 monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
                 let label = crate::i18n::t("시스템 모니터", "System monitor");

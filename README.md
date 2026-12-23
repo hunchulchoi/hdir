@@ -5,6 +5,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널
+- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
 - 종료할 때 셸이 마지막 폴더로 `cd` (zsh / bash / fish)
 - 휴지통 삭제와 되돌리기(Ctrl+Z), 휴지통 보기·복원, 휴지통을 거치지 않는 영구 삭제(Shift+F8)
@@ -755,6 +756,8 @@ third_column = "auto"
 third_column_min_width = 180
 # 저장소 안의 로컬 폴더에 git 상태 표시(M + ? ! · ●)와 브랜치: true(기본), false(git을 실행하지 않음)
 git_status = true
+# 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
+show_host = true
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]
