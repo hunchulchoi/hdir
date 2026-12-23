@@ -8428,6 +8428,7 @@ impl App {
             (Ok(_), Err(e)) => {
                 self.connecting[job.idx] = None;
                 self.tell_connect_failure(job.idx, &e);
+                let e = session::in_one_line(&e);
                 self.status = Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"));
             }
         }
@@ -8474,6 +8475,7 @@ impl App {
                         }
                         Err(e) => {
                             self.tell_connect_failure(idx, &e);
+                            let e = session::in_one_line(&e);
                             self.status =
                                 Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"))
                         }
