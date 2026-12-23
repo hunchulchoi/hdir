@@ -298,6 +298,8 @@ fn a_server_panel_writes_its_own_crontab_and_no_system_file() {
         }
     });
     let (dir, mut app, _f) = fixture_trash();
+    // the app's own ssh is the fake too: nothing real is started
+    app.cmd = cmd.clone();
     app.cron_backups = Some(dir.path().join("cron-backup"));
     app.panels[0].location = Location::Remote(session(Arc::clone(&cmd)));
     app.panels[0].cwd = PathBuf::from("/srv");
@@ -389,7 +391,12 @@ fn what_a_server_s_crontab_prints_does_not_reach_the_status_line() {
         let (_cmd, _dir, mut app) = server_pane(
             move || crate::session::CmdOutput {
                 code,
-                ..fail(0, "0 1 * * * curl -pSECRET\n")
+                ..fail(
+                    0,
+                    "hdir-crontab-err:\n0 1 * * * curl -pSECRET\n\
+                     \"/tmp/hdir-cron.a/new\":1: curl -pSECRET\n\
+                     Warning: curl -pSECRET\n",
+                )
             },
             Default::default(),
         );

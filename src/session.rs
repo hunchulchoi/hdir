@@ -79,8 +79,8 @@ pub trait Cmd: Send + Sync {
         _stdin: &[u8],
         _limit: Duration,
         _cancel: &AtomicBool,
-    ) -> CmdOutput {
-        spawn_failed("stdin not supported")
+    ) -> Result<CmdOutput, String> {
+        Err(crate::i18n::t("표준 입력을 보낼 수 없음", "stdin not supported").into())
     }
     /// Start a command that keeps running (a log being followed): stdin is a
     /// pipe that stays open and is never written to, so closing it (or
@@ -363,6 +363,18 @@ pub fn run_through_files(
     cancel: Option<&AtomicBool>,
     keep_out: bool,
 ) -> (CmdOutput, Option<std::fs::File>) {
+    try_through_files(argv, stdin, limit, cancel, keep_out)
+        .unwrap_or_else(|why| (spawn_failed(&why), None))
+}
+
+/// [`run_through_files`], `Err` when nothing was started.
+fn try_through_files(
+    argv: &[OsString],
+    stdin: Option<std::fs::File>,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+    keep_out: bool,
+) -> Result<(CmdOutput, Option<std::fs::File>), String> {
     use std::io::Seek;
     let moved = tar_started_in(argv).filter(|_| cfg!(windows));
     let (argv, dir) = match &moved {
@@ -370,27 +382,13 @@ pub fn run_through_files(
         None => (argv, None),
     };
     let Some((prog, args)) = argv.split_first() else {
-        return (spawn_failed("empty command"), None);
+        return Err("empty command".into());
     };
     let files = tempfile::tempfile().and_then(|o| Ok((o, tempfile::tempfile()?)));
-    let (mut out, mut err) = match files {
-        Ok(f) => f,
-        Err(e) => {
-            return (
-                spawn_failed(&crate::tr!("임시 파일: {e}", "temp file: {e}")),
-                None,
-            );
-        }
-    };
-    let (o2, e2) = match (out.try_clone(), err.try_clone()) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => {
-            return (
-                spawn_failed(&crate::tr!("임시 파일: {e}", "temp file: {e}")),
-                None,
-            );
-        }
-    };
+    let failed = |e: std::io::Error| crate::tr!("임시 파일: {e}", "temp file: {e}");
+    let (mut out, mut err) = files.map_err(failed)?;
+    let o2 = out.try_clone().map_err(failed)?;
+    let e2 = err.try_clone().map_err(failed)?;
     let mut command = Command::new(prog);
     command.args(args).stdout(o2).stderr(e2);
     if let Some(dir) = dir {
@@ -405,15 +403,9 @@ pub fn run_through_files(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                spawn_failed(&format!("{}: {e}", prog.to_string_lossy())),
-                None,
-            );
-        }
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -440,7 +432,7 @@ pub fn run_through_files(
         v
     };
     let stderr = read_all(&mut err);
-    match status {
+    Ok(match status {
         Err(msg) => (spawn_failed(msg), None),
         Ok(st) => {
             if keep_out {
@@ -465,7 +457,7 @@ pub fn run_through_files(
                 )
             }
         }
-    }
+    })
 }
 
 /// `from | to` as two runs through a temporary file ([`run_through_files`]):
@@ -653,7 +645,7 @@ impl Cmd for SystemCmd {
         stdin: &[u8],
         limit: Duration,
         cancel: &AtomicBool,
-    ) -> CmdOutput {
+    ) -> Result<CmdOutput, String> {
         use std::io::{Seek, Write};
         // a file, not a pipe: see `run_through_files`
         let file = tempfile::tempfile().and_then(|mut f| {
@@ -661,10 +653,8 @@ impl Cmd for SystemCmd {
             f.rewind()?;
             Ok(f)
         });
-        match file {
-            Ok(f) => run_through_files(argv, Some(f), limit, Some(cancel), false).0,
-            Err(e) => spawn_failed(&crate::tr!("임시 파일: {e}", "temp file: {e}")),
-        }
+        let file = file.map_err(|e| crate::tr!("임시 파일: {e}", "temp file: {e}"))?;
+        try_through_files(argv, Some(file), limit, Some(cancel), false).map(|r| r.0)
     }
     fn run_pipe(
         &self,
@@ -1009,7 +999,9 @@ impl RemoteSession {
             return Err(SessionError::Disconnected);
         }
         let argv = exec_argv(&self.target, remote_cmd);
-        Ok(self.cmd.run_with_stdin(&argv, stdin, limit, cancel))
+        self.cmd
+            .run_with_stdin(&argv, stdin, limit, cancel)
+            .map_err(SessionError::Spawn)
     }
 
     /// Like [`scp`](Self::scp), stopped when `cancel` is set.
@@ -1570,17 +1562,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn the_system_runner_gives_a_command_its_stdin() {
         let argv = ["/bin/sh", "-c", "cat"].map(OsString::from);
         let bytes = b"a\0b\r\n\xff no end";
-        let out = SystemCmd.run_with_stdin(
-            &argv,
-            bytes,
-            Duration::from_secs(10),
-            &AtomicBool::new(false),
-        );
+        let out = SystemCmd
+            .run_with_stdin(
+                &argv,
+                bytes,
+                Duration::from_secs(10),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         assert_eq!(
             (out.code, out.stdout.as_slice()),
             (Some(0), bytes.as_slice())
@@ -1603,12 +1596,12 @@ mod tests {
                 stdin: &[u8],
                 _limit: Duration,
                 _c: &AtomicBool,
-            ) -> CmdOutput {
+            ) -> Result<CmdOutput, String> {
                 self.0.lock().unwrap().push(stdin.to_vec());
-                CmdOutput {
+                Ok(CmdOutput {
                     code: Some(255),
                     ..CmdOutput::default()
-                }
+                })
             }
         }
         let cmd = Arc::new(In(Mutex::new(Vec::new())));
@@ -1639,6 +1632,40 @@ mod tests {
         assert_eq!(cmd.0.lock().unwrap().as_slice(), [b"xy".to_vec()]);
     }
 
+    #[test]
+    fn what_never_started_is_an_error_and_not_an_end() {
+        let none = [OsString::from("/nonexistent/hdir-no-ssh")];
+        let got =
+            SystemCmd.run_with_stdin(&none, b"x", Duration::from_secs(5), &AtomicBool::new(false));
+        assert!(got.is_err(), "{got:?}");
+        // a runner that takes no stdin
+        struct Plain;
+        impl Cmd for Plain {
+            fn run(&self, _a: &[OsString]) -> CmdOutput {
+                CmdOutput::default()
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                self.run(a)
+            }
+        }
+        let session = RemoteSession::new(
+            "web".into(),
+            SshTarget {
+                host: "web".into(),
+                port: None,
+                control_path: Default::default(),
+            },
+            RemoteOs::Linux,
+            ScpMode::Sftp,
+            Arc::new(Plain),
+        );
+        let got =
+            session.exec_with_stdin(b"cat", b"", Duration::from_secs(1), &AtomicBool::new(false));
+        assert!(matches!(got, Err(SessionError::Spawn(_))), "{got:?}");
+        assert!(session.is_alive());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_program_left_behind_by_a_login_is_not_waited_for() {
         let argv = ["/bin/sh", "-c", "sleep 8 & echo refused >&2; exit 255"].map(OsString::from);

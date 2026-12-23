@@ -637,7 +637,7 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 - 쓰는 중에 종료하려 하면 `confirm_quit`이 꺼져 있어도 묻습니다.
 - 빈 내용은 설치하지 않습니다. 마지막 작업을 직접 삭제할 때만 crontab이 비게 됩니다.
 - hdir가 읽을 수 없는 줄(예: `1~5`, `5-1`)은 읽기 전용으로 보여 줍니다.
-- 서버(ssh) 패널에서는 접속한 사용자의 crontab을 같은 방식으로 고칩니다(시스템 작업은 읽기만, sudo는 쓰지 않음). 다음 실행은 서버 시각으로 보여 줍니다. 새 내용은 서버의 0600 임시 파일로 보내 다 도착했고 그사이에 바뀌지 않았을 때만 `crontab <파일>`로 설치하며, 백업은 이 컴퓨터에 남습니다. 연결이 끊기거나 시간이 초과되면 "결과를 확인하지 못함"으로 알립니다. 서버는 끊긴 뒤에도 설치할 수 있으니 잠시 뒤 `r`로 다시 읽으세요.
+- 서버(ssh) 패널에서는 접속한 사용자의 crontab을 같은 방식으로 고칩니다(시스템 작업은 읽기만, sudo는 쓰지 않음). 다음 실행은 서버 시각으로 보여 줍니다. 새 내용은 서버의 0600 임시 파일로 보내 다 도착했고 그사이에 바뀌지 않았을 때만 `crontab <파일>`로 설치하며, 백업은 이 컴퓨터에 남습니다. 연결이 끊기거나 시간이 초과되면 "결과를 확인하지 못함"으로 알립니다. 서버는 끊긴 뒤에도 설치할 수 있으니 잠시 뒤 `r`로 다시 읽으세요. 같은 계정을 다른 표기(별칭과 IP, `host`와 `host:22`)로 열면 서로 잠그지 않아, 동시에 쓰면 한쪽이 다른 쪽을 덮어쓸 수 있습니다.
 - macOS에서 "Operation not permitted"가 나오면 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근에서 터미널(또는 hdir.app)을 허용합니다.
 
 ### Scheduled jobs (crontab) pane
@@ -654,7 +654,7 @@ Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` be
 - Quitting while a write is under way asks first, even with `confirm_quit = false`.
 - Empty content is never installed, except when you delete the last job.
 - Lines hdir cannot read (such as `1~5` or `5-1`) are shown read-only.
-- On a server (ssh) panel the crontab of the user you logged in as is edited the same way (system jobs are only read, sudo is never used), with next runs in the server's time. The new text is sent to a 0600 temp file on the server and installed with `crontab <file>` only when all of it arrived and the crontab did not change meanwhile; the backup stays on this computer. When the connection drops or time runs out, hdir says it could not confirm the result: the server may still install it, so read again with `r` in a moment.
+- On a server (ssh) panel the crontab of the user you logged in as is edited the same way (system jobs are only read, sudo is never used), with next runs in the server's time. The new text is sent to a 0600 temp file on the server and installed with `crontab <file>` only when all of it arrived and the crontab did not change meanwhile; the backup stays on this computer. When the connection drops or time runs out, hdir says it could not confirm the result: the server may still install it, so read again with `r` in a moment. The same account opened under another name (an alias and an IP, `host` and `host:22`) does not share the lock: two writes at once may overwrite one another.
 - On macOS, if you see "Operation not permitted", allow the terminal (or hdir.app) under System Settings > Privacy & Security > Full Disk Access.
 
 ### 체크섬

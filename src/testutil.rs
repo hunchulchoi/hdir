@@ -132,9 +132,9 @@ impl Cmd for FakeCmd {
         stdin: &[u8],
         _limit: std::time::Duration,
         _cancel: &std::sync::atomic::AtomicBool,
-    ) -> CmdOutput {
+    ) -> Result<CmdOutput, String> {
         self.stdins.lock().unwrap().push(stdin.to_vec());
-        self.run(argv)
+        Ok(self.run(argv))
     }
     fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
         self.transfers.lock().unwrap().push(strs(argv));

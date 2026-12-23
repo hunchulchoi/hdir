@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use crate::cron_schedule::{Dst, parse_offset};
 use crate::cron_sys::{
     Family, Read, ServerEnd, SystemJob, Timer, WriteRefusal, backup_name, check_install,
-    check_unchanged, classify_read, cron_d_name, install_error, install_script, install_stdin_args,
-    install_warning, list_args, parse_system_crontab, parse_timers, server_end, timers_args,
-    unwritable, verify,
+    check_unchanged, classify_read, cron_d_name, fnv, install_error, install_script,
+    install_stdin_args, install_warning, list_args, parse_system_crontab, parse_timers, server_end,
+    timers_args, unwritable, verify,
 };
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
@@ -655,11 +655,7 @@ fn lock_path(dir: &Path, target: Option<&str>) -> PathBuf {
             })
             .take(40)
             .collect();
-        // FNV-1a: the same for every hdir, and apart where `plain` is not
-        let hash = target.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        name.push_str(&format!("-{plain}-{hash:016x}"));
+        name.push_str(&format!("-{plain}-{:016x}", fnv(target)));
     }
     dir.join(name)
 }
@@ -706,15 +702,20 @@ type Fill = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
 
 /// Keep `bytes` in a new 0600 file of `dir`, read it back, and drop the
 /// oldest ones. What could not be kept whole is removed.
-fn back_up(dir: &Path, bytes: &[u8], now: i64, host: Option<&str>) -> Result<PathBuf, String> {
-    back_up_with(dir, bytes, now, host, |f, b| f.write_all(b))
+fn back_up(
+    dir: &Path,
+    bytes: &[u8],
+    now: i64,
+    server: Option<(&str, &str)>,
+) -> Result<PathBuf, String> {
+    back_up_with(dir, bytes, now, server, |f, b| f.write_all(b))
 }
 
 fn back_up_with(
     dir: &Path,
     bytes: &[u8],
     now: i64,
-    host: Option<&str>,
+    server: Option<(&str, &str)>,
     fill: Fill,
 ) -> Result<PathBuf, String> {
     crate::config::make_cache_dir(dir)?;
@@ -724,7 +725,7 @@ fn back_up_with(
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut last = String::new();
     for seq in 0..100 {
-        let path = dir.join(backup_name(now, host, seq));
+        let path = dir.join(backup_name(now, server, seq));
         match options.open(&path) {
             Ok(mut f) => {
                 let kept = fill(&mut f, bytes)
@@ -829,7 +830,9 @@ pub fn write(
             let dir = backups.ok_or_else(|| {
                 WriteError::Backup(crate::tr!("캐시 폴더가 없음", "there is no cache folder"))
             })?;
-            Some(back_up(dir, old, now, r.host().as_deref()).map_err(WriteError::Backup)?)
+            let name = r.host();
+            let server = name.as_deref().zip(target.as_deref());
+            Some(back_up(dir, old, now, server).map_err(WriteError::Backup)?)
         }
         _ => None,
     };
@@ -886,13 +889,10 @@ fn server_written(
         return Ok(Written { warning, backup });
     }
     Err(match end {
-        ServerEnd::Done(warning) => match after {
-            Read::Failed(e) => {
-                return Ok(Written {
-                    warning: warning.or_else(|| Some(e.message())),
-                    backup,
-                });
-            }
+        // exit 0 alone is not trusted: busybox `crontab` can give it and
+        // install nothing
+        ServerEnd::Done(_) => match after {
+            Read::Failed(e) => WriteError::Unconfirmed(e.message(), backup),
             _ => WriteError::Unverified(WriteRefusal::Changed.message(), backup),
         },
         ServerEnd::Changed => WriteError::Refused(WriteRefusal::Changed),
@@ -1766,14 +1766,18 @@ esac
     }
 
     #[test]
-    fn a_server_exit_0_counts_when_it_cannot_be_read_again_but_not_over_other_content() {
+    fn a_server_exit_0_that_cannot_be_read_again_or_reads_other_is_not_success() {
         let dir = tempfile::tempdir().unwrap();
+        // busybox `crontab` may exit 0 and install nothing
         let f = server(done(), true);
         let ok = || out(0, b"x\n", "");
         let lost = || out(255, b"", "lost\n");
         f.state.lock().unwrap().lists = vec![ok(), ok(), lost(), lost()];
-        let w = put(&f, dir.path(), "x\n", "y\n", false).unwrap();
-        assert!(w.warning.is_some(), "{w:?}");
+        let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+        let WriteError::Unconfirmed(_, Some(backup)) = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(std::fs::read(backup).unwrap(), b"x\n");
         let e = put(&server(done(), false), dir.path(), "x\n", "y\n", false).unwrap_err();
         assert!(matches!(e, WriteError::Unverified(..)), "{e:?}");
     }
@@ -1791,7 +1795,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let local = back_up(dir.path(), b"mine", 0, None).unwrap();
         for i in 0..KEEP_BACKUPS as i64 + 3 {
-            back_up(dir.path(), b"theirs", 100 + i, Some("web-1")).unwrap();
+            back_up(dir.path(), b"theirs", 100 + i, Some(("web-1", "me@w"))).unwrap();
         }
         assert!(local.exists());
         assert_eq!(files(dir.path()).len(), KEEP_BACKUPS + 1);
@@ -1799,7 +1803,7 @@ esac
         f.state.lock().unwrap().host = Some("db".into());
         let w = put(&f, dir.path(), "x\n", "y\n", false).unwrap();
         let name = w.backup.unwrap();
-        assert!(name.to_string_lossy().contains("-db-"), "{name:?}");
+        assert!(name.to_string_lossy().contains("-db~"), "{name:?}");
     }
 
     /// A server that is `sh` here, with a fake `crontab` first on PATH.
@@ -1920,19 +1924,19 @@ esac
             stdin: &[u8],
             _limit: Duration,
             _c: &AtomicBool,
-        ) -> CmdOutput {
+        ) -> Result<CmdOutput, String> {
             if let Some(tab) = self.meanwhile.lock().unwrap().take() {
                 self.set(Some(&tab));
             }
             let cut = self.cut.lock().unwrap().unwrap_or(stdin.len());
             let out = self.sh(argv, &stdin[..cut]);
             if self.lose.load(Ordering::SeqCst) {
-                return CmdOutput {
+                return Ok(CmdOutput {
                     code: Some(255),
                     ..CmdOutput::default()
-                };
+                });
             }
-            out
+            Ok(out)
         }
     }
 
@@ -2035,6 +2039,27 @@ esac
         }
         assert!(e.message().contains("종료 82"), "{}", e.message());
         assert_eq!(s.tab().unwrap(), b"a\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_split_that_came_out_short_installs_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // a `head` (the old part) or `tail` (the new one) that gives too little
+        for tool in ["head", "tail"] {
+            let s = ShServer::new(Some(b"a\n"));
+            let fake = s.dir.path().join("bin").join(tool);
+            // only where the upload is split: the read uses `head` too
+            let script = format!(
+                "#!/bin/sh\nfor a; do case $a in */hdir-cron.*/in) exit 0;; esac; done\nexec /usr/bin/{tool} \"$@\"\n"
+            );
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let e = remote_put(&s, dir.path(), b"b\n", false).unwrap_err();
+            assert!(matches!(e, WriteError::Install(_)), "{tool}: {e:?}");
+            assert_eq!((s.tab().unwrap(), s.left()), (b"a\n".to_vec(), 0), "{tool}");
+        }
     }
 
     #[cfg(unix)]
