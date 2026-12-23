@@ -22,8 +22,9 @@ pub struct Launch {
 
 pub enum Prepared {
     Run(Box<Launch>),
-    /// Nothing to run (help, version, bad arguments): the process exit code.
-    Exit(u8),
+    /// Nothing to run (help, version, bad arguments): the process exit code,
+    /// and why when that is an error (also printed to stderr).
+    Exit(u8, Option<String>),
 }
 
 /// The user's own folders that start-up reads and writes in. The caller gives
@@ -90,22 +91,22 @@ pub fn prepare_with(
         Ok(Cli::Run(o)) => o,
         Ok(Cli::Help) => {
             print!("{}", cli::usage());
-            return Prepared::Exit(0);
+            return Prepared::Exit(0, None);
         }
         Ok(Cli::Version) => {
             println!("{}", cli::version_line());
-            return Prepared::Exit(0);
+            return Prepared::Exit(0, None);
         }
         Err(e) => {
             eprintln!("hdir: {e}\n\n{}", cli::usage());
-            return Prepared::Exit(2);
+            return Prepared::Exit(2, Some(e));
         }
     };
     let start = match cli::start_dir(opts.start_dir.as_deref()) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("hdir: {e}");
-            return Prepared::Exit(2);
+            return Prepared::Exit(2, Some(e));
         }
     };
     if need_terminal
@@ -115,7 +116,7 @@ pub fn prepare_with(
         )
     {
         eprintln!("hdir: {e}");
-        return Prepared::Exit(2);
+        return Prepared::Exit(2, Some(e.to_string()));
     }
     let report = restore.and_then(|program| report_path(program, user.cache));
     let ssh_config = user.home.map(|h| h.join(".ssh").join("config"));
@@ -512,20 +513,23 @@ mod tests {
     fn help_and_version_exit_cleanly() {
         assert!(matches!(
             prepare(args(&["--help"]), false),
-            Prepared::Exit(0)
+            Prepared::Exit(0, _)
         ));
-        assert!(matches!(prepare(args(&["-V"]), false), Prepared::Exit(0)));
+        assert!(matches!(
+            prepare(args(&["-V"]), false),
+            Prepared::Exit(0, _)
+        ));
     }
 
     #[test]
     fn bad_arguments_exit_with_2() {
         assert!(matches!(
             prepare(args(&["--nope"]), false),
-            Prepared::Exit(2)
+            Prepared::Exit(2, _)
         ));
         assert!(matches!(
             prepare(args(&["--cwd-file"]), false),
-            Prepared::Exit(2)
+            Prepared::Exit(2, _)
         ));
     }
 
@@ -534,7 +538,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let gone = t.path().join("없는 dir");
         let a = vec![gone.into_os_string()];
-        assert!(matches!(prepare(a, false), Prepared::Exit(2)));
+        assert!(matches!(prepare(a, false), Prepared::Exit(2, _)));
     }
 
     #[test]
@@ -1080,5 +1084,32 @@ mod tests {
         l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
         assert_eq!(finish(&mut l.app, None, Ok(())), 0);
         assert!(!crate::restore::file(&d.cfg).exists());
+    }
+
+    #[test]
+    fn a_refused_command_line_says_why() {
+        let why = |a: &[&str]| match prepare(args(a), false) {
+            Prepared::Exit(code, why) => (code, why),
+            Prepared::Run(_) => panic!("{a:?} ran"),
+        };
+        let (code, error) = why(&["--bogus 'x'"]);
+        assert_eq!(code, 2);
+        assert!(
+            error.as_deref().unwrap_or("").contains("--bogus 'x'"),
+            "{error:?}"
+        );
+        let t = tempfile::tempdir().unwrap();
+        let missing = t.path().join("없는 '폴더' \"q\"");
+        let (code, error) = why(&[missing.to_str().unwrap()]);
+        assert_eq!(code, 2);
+        let error = error.unwrap_or_default();
+        // the folder and the system's reason
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
+        for asked in ["--help", "--version"] {
+            assert_eq!(why(&[asked]), (0, None));
+        }
     }
 }

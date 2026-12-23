@@ -2139,6 +2139,8 @@ pub struct App {
     connect_rx: Receiver<ConnectMsg>,
     /// Connects that need the terminal for ssh's prompts, in request order.
     pending_master: VecDeque<ConnectJob>,
+    /// Logins are made without asking anything ([`App::log_in_without_a_terminal`]).
+    batch_login: bool,
     /// Language detected at startup; used when the config has no `lang`.
     pub base_lang: crate::i18n::Lang,
     /// Favorite folders (`favorites.toml`).
@@ -2655,6 +2657,7 @@ impl App {
             connect_tx,
             connect_rx,
             pending_master: VecDeque::new(),
+            batch_login: false,
             base_lang: crate::i18n::Lang::default(),
             favorites: crate::places::Hotlist::default(),
             history: crate::places::History::default(),
@@ -6298,6 +6301,12 @@ impl App {
         self.icons_auto = auto;
     }
 
+    /// For a front end that has no terminal to type a password in (the
+    /// window).
+    pub fn log_in_without_a_terminal(&mut self) {
+        self.batch_login = true;
+    }
+
     /// Drop a queued edit, shell, run or master connect without running it,
     /// for a front end that cannot suspend into a terminal. Returns whether
     /// anything was queued; the status line then says `why`.
@@ -8233,6 +8242,7 @@ impl App {
     fn spawn_connect(&self, job: ConnectJob, authed: bool) {
         let cmd = Arc::clone(&self.cmd);
         let tx = self.connect_tx.clone();
+        let batch = self.batch_login;
         std::thread::spawn(move || {
             let (idx, attempt) = (job.idx, job.attempt);
             if !authed {
@@ -8246,8 +8256,19 @@ impl App {
                     return;
                 }
                 if !session::master_alive(&*cmd, &job.target) {
-                    let _ = tx.send(ConnectMsg::NeedAuth(job));
-                    return;
+                    if !batch {
+                        let _ = tx.send(ConnectMsg::NeedAuth(job));
+                        return;
+                    }
+                    if let Err(e) = session::start_master_without_a_terminal(&*cmd, &job.target) {
+                        let result = Err(e);
+                        let _ = tx.send(ConnectMsg::Done {
+                            idx,
+                            attempt,
+                            result,
+                        });
+                        return;
+                    }
                 }
             }
             let result = match &job.kind {
@@ -33993,6 +34014,56 @@ mod tests {
 
         pub(super) fn env() -> (TempDir, App, Arc<FakeSsh>) {
             env_with(true)
+        }
+
+        /// A front end without a terminal (the window) connecting to "prod",
+        /// where ssh's login ends with `code` and `stderr`.
+        fn connect_without_a_terminal(code: i32, stderr: &str) -> (TempDir, App, Arc<FakeSsh>) {
+            let (t, mut app, f) = env_with(false);
+            let stderr = stderr.as_bytes().to_vec();
+            script(&f, move |a| {
+                a.iter().any(|x| x == "-fN").then(|| CmdOutput {
+                    code: Some(code),
+                    stdout: Vec::new(),
+                    stderr: stderr.clone(),
+                })
+            });
+            app.log_in_without_a_terminal();
+            app.connect_by_name(0, "prod", None);
+            wait_remote(&mut app);
+            app.tick();
+            (t, app, f)
+        }
+
+        #[test]
+        fn without_a_terminal_ssh_logs_in_with_keys_only() {
+            let (_t, app, f) = connect_without_a_terminal(0, "");
+            assert!(app.panels[0].location.is_remote(), "{:?}", app.status);
+            assert!(!app.has_pending_master());
+            assert!(f.interactive.lock().unwrap().is_empty());
+            let calls = f.calls.lock().unwrap();
+            let logins: Vec<_> = calls
+                .iter()
+                .filter(|a| a.iter().any(|x| x == "-fN"))
+                .collect();
+            assert_eq!(logins.len(), 1, "{logins:?}");
+            assert_eq!(logins[0][..3], ["ssh", "-o", "BatchMode=yes"]);
+        }
+
+        #[test]
+        fn a_login_that_needs_a_password_says_what_works() {
+            let (_t, app, f) = connect_without_a_terminal(
+                255,
+                "Warning: x\nchoi@prod-web: Permission denied (publickey,password).\n",
+            );
+            assert!(!app.panels[0].location.is_remote());
+            assert!(!app.is_connecting() && !app.has_pending_master());
+            assert!(f.interactive.lock().unwrap().is_empty());
+            let said = app.status.clone().unwrap_or_default();
+            assert!(
+                said.contains("키 인증") || said.contains("key authentication"),
+                "{said}"
+            );
         }
 
         fn alt(app: &mut App, f: u8) {

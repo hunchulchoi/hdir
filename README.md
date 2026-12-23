@@ -950,7 +950,7 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 ## GUI 창 (시제품)
 
-같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다(macOS·Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
+같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
 
 Homebrew (macOS 전용, v0.1.10부터; 소스에서 빌드하므로 몇 분 걸립니다):
 
@@ -966,6 +966,44 @@ brew install hunchulchoi/tap/hdir-gui
 cargo run --release --features gui --bin hdir-gui [폴더]
 ```
 
+### macOS 앱 (hdir.app)
+
+Finder나 Dock에서 여는 앱 묶음입니다. Apple 개발자 계정이 없어 배포용 앱(cask, 공증)은 없고, 사용하는 Mac에서 직접 만들어 임시(ad hoc) 서명합니다.
+
+**만들기.** Homebrew의 `hdir-gui` formula는 빌드할 때 `hdir.app`을 자기 폴더 안에 만듭니다(앱이 들어 있는 버전부터). `/Applications`나 `~/Applications`에는 아무것도 쓰지 않습니다. 저장소에서 직접 만들려면:
+
+```sh
+cargo build --release --features gui --bin hdir-gui
+scripts/build-app.sh target/release/hdir-gui dist   # dist/hdir.app (있던 dist/hdir.app은 바꿈)
+```
+
+**링크(권장).** 버전이 올라가도 그대로인 `opt` 경로를 링크합니다. `brew upgrade` 뒤에 다시 할 일이 없습니다.
+
+```sh
+mkdir -p ~/Applications
+ln -sf "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
+```
+
+전에 복사해 둔 `~/Applications/hdir.app` 폴더가 있으면 `ln`이 실패하니 먼저 지우세요(`rm -rf ~/Applications/hdir.app`).
+
+**복사.** 링크 대신 복사해도 됩니다. 단, 복사본은 `brew upgrade`로 **바뀌지 않으니** 업데이트할 때마다 다시 복사하세요. hdir의 **업데이트**는 이런 앱에는 릴리스 페이지 대신 `brew upgrade` 뒤 다시 복사하거나 `scripts/build-app.sh`로 다시 만드는 방법을 알려 줍니다.
+
+```sh
+rm -rf ~/Applications/hdir.app
+cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
+```
+
+**처음 열 때.** 이 Mac에서 직접 만든 앱이라 그대로 열릴 것으로 예상합니다(아직 확인하지 않았습니다). 다른 Mac에서 쓰려면 그 Mac에서 만드세요. 데스크탑·문서·다운로드 폴더를 처음 읽을 때 macOS가 허용 여부를 물을 수 있고, 임시 서명은 빌드마다 달라지므로 업데이트 뒤에 다시 물을 수 있습니다.
+
+**Finder·Dock에서 열었을 때.** 이때 macOS는 `/` 폴더, 짧은 `PATH`(`/usr/bin:/bin:/usr/sbin:/sbin`), 셸 환경 없이 앱을 시작합니다. hdir는 이렇게 맞춥니다.
+
+- 홈 폴더에서 시작합니다(`restore` 설정으로 마지막 위치가 있으면 그곳으로 돌아갑니다).
+- 로그인 대화형 셸(`$SHELL -i -l`, `SHELL`이 없으면 계정의 셸, 그것도 없으면 `/bin/zsh`)을 한 번 실행해 읽습니다(창을 열기 전, 3초 제한). 읽는 것은 `PATH`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`(절대 경로만), 모든 `HDIR_*` 변수이고, 앱에 이미 있는 변수는 바꾸지 않습니다. `PATH`에는 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`이 있는데 빠졌으면 더합니다. 읽지 못하면 이 목록만 더합니다. 셸 설정(`.zprofile`·`.zshrc` 등)이 3초 안에 끝나지 않으면 `PATH`를 포함해 아무 값도 가져오지 못하고 이 목록만 더하므로, 시작이 그만큼 늦고 설정 폴더 위치도 기본값이 됩니다. 셸 설정이 느리면 창이 뜨는 것이 최대 3초 늦어질 수 있고, 3초 안에 끝나지 않으면 읽지 못한 것으로 봅니다. 다른 환경 변수는 가져오지 않습니다.
+- `LANG`이 없으면 macOS의 첫 번째 선호 언어로 정합니다(한국어면 `ko_KR.UTF-8`, 그 밖에는 `en_US.UTF-8`). `language` 설정이 있으면 그것이 우선합니다.
+- 시작하지 못하거나 오류로 끝나면(글꼴 없음 등) 알림 창으로 알립니다.
+
+**지우기.** 링크나 복사본을 지우면 됩니다(`rm -rf ~/Applications/hdir.app`, 끝에 `/`를 붙이지 마세요). 프로그램까지 지우려면 `brew uninstall hdir-gui`를 실행합니다. 설정(`~/.config/hdir`)은 남습니다.
+
 - 글꼴은 설치된 것을 파일 이름으로 찾아 씁니다. 어느 OS에서든 `D2KodingLigature Nerd Font Mono`, `D2Coding`이 먼저이고, 없으면 Windows는 `Consolas`, macOS는 `Menlo`·`SF Mono`·`Monaco`, Linux는 `DejaVu Sans Mono`·`Noto Sans Mono`·`Liberation Mono`·`Ubuntu Mono` 순서입니다. 찾는 곳은 Windows의 사용자·시스템 글꼴 폴더, macOS의 `~/Library/Fonts`·`/Library/Fonts`·`/System/Library/Fonts`, Linux의 `~/.local/share/fonts`(`XDG_DATA_HOME`)·`~/.fonts`·`/usr/local/share/fonts`·`/usr/share/fonts`입니다(macOS·Linux는 하위 폴더 4단계까지, 링크된 하위 폴더는 따라가지 않음). 한글 대체 글꼴은 Windows는 맑은 고딕이 있으면 마지막에 쓰고, macOS·Linux는 `Apple SD Gothic Neo`·`AppleGothic` 또는 `Noto Sans CJK`·`나눔고딕`을 마지막 대체 글꼴로 씁니다(글꼴에 없는 글자가 처음 나올 때 읽습니다). 다른 글꼴은 `HDIR_GUI_FONT=글꼴 파일 경로`로 고르며 검색보다 우선합니다. 처음에 읽는 글꼴(주 글꼴, 굵은 글꼴, Consolas와 함께 읽는 맑은 고딕)이 읽히지 않거나 깨졌으면 표준 오류에 알리고 건너뜁니다(주 글꼴은 다음 후보를 씁니다). 파일이 중간에 잘렸거나(표가 파일 밖을 가리킴) 가장 작은 크기에서 칸 너비가 0이 되는 글꼴도 같은 방식으로 건너뜁니다. 나중에 읽는 한글 대체 글꼴은 처음 쓸 때 한글이 있는지 확인하고, 깨졌거나 한글이 없으면 표준 오류에 알리고 다음 후보를 씁니다(후보가 모두 안 되면 그 글자는 빈 상자). 글꼴이 특정 글자를 그리다 실패하면 창은 계속 동작하고 그 글자만 빈 상자로 보입니다. 하위 폴더를 찾다가 한 곳에서 5,000개 한도에 걸리면 표준 오류에 알립니다. 글꼴 파일은 저장소에 넣지 않습니다. Nerd Font면 `icons = auto`가 켜집니다. 파일 이름의 영문 대소문자는 가리지 않습니다. Linux의 글꼴 파일 이름은 배포판마다 다를 수 있어 못 찾으면 `HDIR_GUI_FONT`를 쓰세요.
 - 색은 DOS 16색(VGA) 팔레트로 그립니다.
 - 닫았다가 다시 열면 마지막 위치(두 패널의 폴더, 커서, 활성 패널)로 돌아갑니다. 터미널 `hdir`는 기본 설정에서는 돌아가지 않습니다. `restore` 설정과 규칙은 위 설정 설명을 보세요. 창 크기와 위치는 아직 저장하지 않습니다.
@@ -976,7 +1014,7 @@ cargo run --release --features gui --bin hdir-gui [폴더]
 - 아직 안 되는 것: 마우스, 편집기(F4)·셸 명령·확장자 연결 실행·SSH 비밀번호 입력, OSC 52 클립보드 복사처럼 터미널이 필요한 동작(상태줄에 안내하고 취소합니다), 글꼴 크기 바꾸기, 번들 글꼴, 한글 조합 중인 글자 표시, 입력 커서 표시. 창에서 직접 확인한 것은 Windows뿐입니다(macOS 키와 배율 변경은 자동 테스트만 했습니다).
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
-- Linux·macOS에서는 SSH 서버 연결이 키 인증이어도 취소됩니다. 연결할 때 항상 터미널이 필요한 마스터 연결을 거치기 때문이며, HDIR-159에서 다룹니다.
+- SSH 서버는 **키 인증만** 됩니다(ssh-agent나 암호 없는 키). 창에서는 비밀번호·키 암호를 입력할 수 없어 `BatchMode=yes`로 접속하고, 거절되면 터미널의 hdir를 쓰라고 알립니다. 처음 접속하는 서버는 호스트 키 확인을 터미널에서 먼저 해야 합니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
