@@ -72,10 +72,23 @@ impl Limits {
 }
 
 pub fn preview_path(path: &Path) -> Preview {
-    preview_path_with(path, Limits::PREVIEW)
+    preview_unbidden(path, &crate::cloud::is_not_downloaded)
 }
 
+/// [`preview_path`] with what tells, of the opened file, that it is not
+/// downloaded.
+pub fn preview_unbidden(path: &Path, away: &dyn Fn(&fs::Metadata) -> bool) -> Preview {
+    read(path, Limits::PREVIEW, away)
+}
+
+/// The preview of a path the user asked for (F3): read whatever it takes.
 pub fn preview_path_with(path: &Path, limits: Limits) -> Preview {
+    read(path, limits, &|_| false)
+}
+
+/// `away` is asked of the opened file, which may have gone to the cloud since
+/// its path was asked about.
+fn read(path: &Path, limits: Limits, away: &dyn Fn(&fs::Metadata) -> bool) -> Preview {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -102,9 +115,17 @@ pub fn preview_path_with(path: &Path, limits: Limits) -> Preview {
         };
     }
     let mut buf = Vec::new();
-    let read = fs::File::open(path)
-        .and_then(|f| f.take((limits.max_bytes + 3) as u64).read_to_end(&mut buf));
-    match read {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return Preview::Error(e.to_string()),
+    };
+    if file.metadata().is_ok_and(|m| away(&m)) {
+        return Preview::Info(crate::cloud::not_downloaded_note(false));
+    }
+    match file
+        .take((limits.max_bytes + 3) as u64)
+        .read_to_end(&mut buf)
+    {
         Ok(_) => classify_with(&buf, meta.len(), limits),
         Err(e) => Preview::Error(e.to_string()),
     }
@@ -281,6 +302,18 @@ mod tests {
         let data = "x".repeat(100);
         let (lines, truncated) = text(classify_with(data.as_bytes(), 100, small));
         assert_eq!((lines[0].len(), truncated), (20, true));
+    }
+
+    #[test]
+    fn a_file_found_not_downloaded_once_opened_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("한 글 it's.txt");
+        std::fs::write(&f, "secret").unwrap();
+        assert_eq!(
+            preview_unbidden(&f, &|_| true),
+            Preview::Info(crate::cloud::not_downloaded_note(false))
+        );
+        assert_eq!(text(preview_unbidden(&f, &|_| false)).0, ["secret"]);
     }
 
     #[test]

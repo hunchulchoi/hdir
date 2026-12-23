@@ -56,7 +56,7 @@ const PSEUDO: [&str; 26] = [
 ];
 
 /// Network filesystems: listed wherever they are mounted.
-const NETWORK: [&str; 13] = [
+const NETWORK: [&str; 20] = [
     "nfs",
     "nfs4",
     "cifs",
@@ -70,6 +70,13 @@ const NETWORK: [&str; 13] = [
     "glusterfs",
     "fuse.glusterfs",
     "davfs",
+    "vboxsf",
+    "fuse.vmhgfs-fuse",
+    "fuse.s3fs",
+    "fuse.gcsfuse",
+    "fuse.juicefs",
+    "lustre",
+    "afs",
 ];
 
 fn path_of(bytes: Vec<u8>) -> PathBuf {
@@ -518,5 +525,34 @@ mod tests {
             paths(&linux_drives(t.as_bytes())),
             ["/", "/data", "/home", "/pool", "/srv/part"]
         );
+    }
+
+    #[test]
+    fn network_filesystems_are_drives_outside_the_usual_folders() {
+        for fstype in [
+            "vboxsf",
+            "fuse.vmhgfs-fuse",
+            "fuse.s3fs",
+            "fuse.gcsfuse",
+            "fuse.juicefs",
+            "lustre",
+            "afs",
+        ] {
+            let line = format!("9 1 0:9 / /srv/x\\040'공유' rw - {fstype} src rw\n");
+            assert_eq!(
+                paths(&linux_drives(line.as_bytes())),
+                ["/srv/x '공유'"],
+                "{fstype}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gvfs_bridge_is_never_a_drive() {
+        // it holds every gvfs share at once: a space of it would mean nothing
+        for point in ["/run/user/1000/gvfs", "/home/me/.gvfs", "/mnt/gvfs"] {
+            let line = format!("9 1 0:9 / {point} rw - fuse.gvfsd-fuse gvfsd-fuse rw\n");
+            assert!(linux_drives(line.as_bytes()).is_empty(), "{point}");
+        }
     }
 }

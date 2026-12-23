@@ -338,14 +338,12 @@ pub fn here() -> Os {
 
 /// macOS `SF_DATALESS` (sys/stat.h, not in the libc crate): the content is
 /// held by a file provider (iCloud Drive and others) and reading fetches it.
-#[cfg(any(target_os = "macos", test))]
 fn dataless_flags(flags: u32) -> bool {
     flags & 0x4000_0000 != 0
 }
 
 /// Windows `FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` and
 /// `RECALL_ON_DATA_ACCESS`: reading fetches the content.
-#[cfg(any(windows, test))]
 pub fn recall_attributes(attributes: u32) -> bool {
     attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
 }
@@ -353,21 +351,138 @@ pub fn recall_attributes(attributes: u32) -> bool {
 /// Whether the content is not on this machine, so that reading it would
 /// download it. Told by the metadata alone; Linux has no such mark.
 pub fn is_not_downloaded(md: &Metadata) -> bool {
+    marked(here(), own_bits(md))
+}
+
+/// Whether these flags (macOS) or attributes (Windows) say the content is
+/// not on this computer. Linux has no such mark.
+fn marked(os: Os, bits: u32) -> bool {
+    match os {
+        Os::Mac => dataless_flags(bits),
+        Os::Windows => recall_attributes(bits),
+        Os::Linux => false,
+    }
+}
+
+/// The flags or attributes in `md`.
+fn own_bits(md: &Metadata) -> u32 {
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt;
-        dataless_flags(md.st_flags())
+        md.st_flags()
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        recall_attributes(md.file_attributes())
+        md.file_attributes()
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = md;
-        false
+        0
     }
+}
+
+/// The attributes of `path` as the listing of its parent gives them; `None`
+/// when there is no such entry to ask for (a drive's root).
+#[cfg(windows)]
+fn listed_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+    };
+    let wide: Vec<u16> = crate::platform::long_path(path)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: plain data, for which all zero bytes are a value.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated, `data` is what this info level fills
+    // and lives over the call, and no search filter is given.
+    let found = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            std::ptr::from_mut(&mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if found == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle `FindFirstFileExW` gave, closed once.
+    unsafe { FindClose(found) };
+    Some(data.dwFileAttributes)
+}
+
+/// What the file system says of an entry, as raw bits; tests give their own.
+pub struct Attrs<'a> {
+    /// The flags or attributes in its own metadata.
+    pub own: &'a dyn Fn(&Metadata) -> u32,
+    /// Windows: the attributes its parent's listing gives.
+    pub listed: &'a dyn Fn(&Path) -> Option<u32>,
+}
+
+/// [`path_not_downloaded`] with the system and what it says given.
+pub fn path_marked(os: Os, path: &Path, attrs: &Attrs) -> bool {
+    if os == Os::Linux {
+        return false;
+    }
+    // Windows tells `RECALL_ON_OPEN` only in a listing, for files and folders
+    // alike: asked first, so that asking about the mark opens no such entry
+    let listed = |p: &Path| os == Os::Windows && (attrs.listed)(p).is_some_and(recall_attributes);
+    if listed(path) {
+        return true;
+    }
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !md.is_symlink() {
+        return marked(os, (attrs.own)(&md));
+    }
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    // the listing above told of the link, not of what it leads to
+    marked(os, (attrs.own)(&md))
+        || (os == Os::Windows && std::fs::canonicalize(path).is_ok_and(|to| listed(&to)))
+}
+
+/// Asked of a path before its content is read unbidden; tests give their own.
+pub type AwayPath = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Whether the content `path` leads to is not on this computer (blocking; no
+/// content read). Only a link is followed: anything else is asked about as it
+/// is. Linux has no such mark, so nothing is asked there.
+pub fn path_not_downloaded(path: &Path) -> bool {
+    // a name ending in a dot or a space is another entry without `\\?\`
+    let path = crate::platform::exact(path);
+    #[cfg(windows)]
+    let listed: &dyn Fn(&Path) -> Option<u32> = &listed_attributes;
+    #[cfg(not(windows))]
+    let listed: &dyn Fn(&Path) -> Option<u32> = &|_| None;
+    let attrs = Attrs {
+        own: &own_bits,
+        listed,
+    };
+    path_marked(here(), &path, &attrs)
+}
+
+/// What a preview shows in place of content that is not downloaded.
+pub fn not_downloaded_note(dir: bool) -> String {
+    if dir {
+        crate::i18n::t(
+            "내려받지 않은 클라우드 폴더",
+            "cloud folder, not downloaded",
+        )
+    } else {
+        crate::i18n::t("내려받지 않은 클라우드 파일", "cloud file, not downloaded")
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -634,6 +749,30 @@ mod tests {
         assert!(!recall_attributes(0x20 | 0x400 | 0x8_0000));
     }
 
+    #[test]
+    fn what_is_on_this_computer_is_not_away_by_its_path() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("한 글 it's.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!path_not_downloaded(&file));
+        assert!(!path_not_downloaded(t.path()));
+        assert!(!path_not_downloaded(&t.path().join("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_away_whether_it_leads_to_a_file_a_folder_or_nothing() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("file"), "x").unwrap();
+        std::fs::create_dir(t.path().join("dir")).unwrap();
+        for target in ["file", "dir", "missing"] {
+            let link = t.path().join(format!("link to {target}"));
+            symlink(t.path().join(target), &link).unwrap();
+            assert!(!path_not_downloaded(&link), "{target}");
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     #[test]
     fn the_marks_follow_from_the_names_of_the_attributes() {
@@ -677,5 +816,104 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         assert!(!has_attr(&link, "hdir.test"), "a link is not followed");
         assert_eq!(read_marks(&dir), PLAIN);
+    }
+    #[test]
+    fn each_system_has_its_own_mark() {
+        assert!(marked(Os::Mac, 0x4000_0000));
+        assert!(!marked(Os::Mac, 0x1000));
+        for a in [0x1000, 0x4_0000, 0x40_0000] {
+            assert!(marked(Os::Windows, a), "{a:#x}");
+        }
+        assert!(!marked(Os::Windows, 0x20));
+        assert!(!marked(Os::Linux, u32::MAX));
+    }
+
+    /// Marks the file that is `len` bytes long, by its own metadata.
+    fn own_of(len: u64, bits: u32) -> impl Fn(&Metadata) -> u32 {
+        move |md| if md.len() == len { bits } else { 0 }
+    }
+
+    #[test]
+    fn a_marked_file_is_told_by_its_path_and_so_is_a_link_to_it() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("한 글 it's.txt");
+        std::fs::write(&file, "1234567").unwrap();
+        std::fs::write(t.path().join("here"), "1").unwrap();
+        for (os, bit) in [(Os::Mac, 0x4000_0000), (Os::Windows, 0x40_0000)] {
+            let own = own_of(7, bit);
+            let attrs = Attrs {
+                own: &own,
+                listed: &|_| None,
+            };
+            assert!(path_marked(os, &file, &attrs), "{os:?}");
+            assert!(!path_marked(os, &t.path().join("here"), &attrs));
+            assert!(!path_marked(os, &t.path().join("missing"), &attrs));
+            #[cfg(unix)]
+            {
+                let link = t.path().join(format!("link {bit}"));
+                std::os::unix::fs::symlink(&file, &link).unwrap();
+                assert!(path_marked(os, &link, &attrs), "a link is followed");
+            }
+        }
+    }
+
+    #[test]
+    fn on_windows_the_listing_is_asked_first_for_files_and_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        for p in [&file, &t.path().to_path_buf()] {
+            let opened = std::cell::Cell::new(0);
+            let own = |_: &Metadata| {
+                opened.set(opened.get() + 1);
+                0
+            };
+            let attrs = Attrs {
+                own: &own,
+                listed: &|_| Some(0x4_0000),
+            };
+            assert!(path_marked(Os::Windows, p, &attrs), "{p:?}");
+            assert_eq!(opened.get(), 0, "nothing else is asked");
+        }
+    }
+
+    /// `FILE_ATTRIBUTE_OFFLINE` is the one of the marks a program may set.
+    #[cfg(windows)]
+    fn set_offline(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated.
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), 0x1000) }, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_offline_file_is_told_also_when_its_name_ends_in_a_dot() {
+        let t = tempfile::tempdir().unwrap();
+        let plain = t.path().join("foo");
+        let dotted = crate::platform::exact(&t.path().join("foo."));
+        std::fs::write(&plain, "x").unwrap();
+        std::fs::write(&dotted, "x").unwrap();
+        set_offline(&dotted);
+        assert!(path_not_downloaded(&dotted));
+        assert!(path_not_downloaded(&t.path().join("foo.")));
+        assert!(!path_not_downloaded(&plain));
+    }
+
+    /// Documented: a search for a root or a trailing separator fails, so no
+    /// other entry's attributes can come back.
+    #[cfg(windows)]
+    #[test]
+    fn the_listing_of_a_root_or_a_trailing_separator_gives_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("inner"), "x").unwrap();
+        let root = t.path().ancestors().last().unwrap();
+        assert_eq!(listed_attributes(root), None);
+        let mut slashed = t.path().as_os_str().to_owned();
+        slashed.push("\\");
+        assert_eq!(listed_attributes(Path::new(&slashed)), None);
+        let own = listed_attributes(t.path()).unwrap();
+        assert_ne!(own & 0x10, 0, "the folder itself");
     }
 }

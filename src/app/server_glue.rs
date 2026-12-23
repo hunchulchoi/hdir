@@ -102,6 +102,12 @@ impl ServerUi {
         self.job.is_some()
     }
 
+    /// Job threads alive: at 0 nothing writes any more.
+    #[cfg(test)]
+    pub(super) fn live_jobs(&self) -> usize {
+        self.threads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// As if a job were under way (the sender keeps it so).
     #[cfg(test)]
     pub(super) fn occupy(&mut self) -> impl Sized + use<> {
