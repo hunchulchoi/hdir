@@ -1932,6 +1932,9 @@ pub struct App {
     pub settings: Settings,
     /// Whether the lists show file icons: the `icons` setting resolved.
     icons_on: bool,
+    /// Named in front of the Classic F-key bar; none until
+    /// [`App::enable_host_info`], so tests look the same on every computer.
+    pub(crate) host: Option<crate::host_name::Host>,
     /// Resolves the setting; the real terminal check, a stub in tests.
     icons_resolve: fn(crate::icons::IconMode) -> bool,
     /// What `auto` means when the front end knows its font (see
@@ -2494,6 +2497,7 @@ impl App {
             start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
+            host: None,
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
                 |m| m == crate::icons::IconMode::Nerd
@@ -13818,7 +13822,7 @@ impl App {
         }
     }
 
-    fn reload_both(&mut self) {
+    pub(crate) fn reload_both(&mut self) {
         for i in 0..2 {
             self.reload_after_op(i, None);
         }
@@ -15957,7 +15961,8 @@ impl App {
         } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
             crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
         } else {
-            ui::draw(frame, &view);
+            let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
+            ui::draw_hosted(frame, &view, host);
             if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
                 monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
                 let label = crate::i18n::t("시스템 모니터", "System monitor");
