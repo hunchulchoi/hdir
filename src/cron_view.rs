@@ -463,11 +463,7 @@ impl CronPane {
     /// The crontab a change would be made from, or why none can be.
     fn base(&self) -> Result<Read, Outcome> {
         let notice = |m: String| Err(Outcome::Notice(m));
-        if let Some(why) = self
-            .runner
-            .unsupported()
-            .or_else(|| self.runner.read_only())
-        {
+        if let Some(why) = self.runner.unsupported() {
             return notice(why);
         }
         if self.writing.is_some() {
@@ -829,9 +825,6 @@ impl CronPane {
         if let Some(Some(offset)) = remote {
             let label = offset_label(offset);
             title += &crate::tr!(" · 서버 시각({label})", " · server time ({label})");
-        }
-        if self.runner.read_only().is_some() {
-            title += t(" · 읽기 전용", " · read-only");
         }
         if self.writing.is_some() {
             title += t(" · 쓰는 중", " · writing");
@@ -1589,30 +1582,17 @@ mod tests {
     }
 
     #[test]
-    fn a_server_is_read_only_and_its_times_are_the_servers() {
+    fn a_server_s_times_are_its_own() {
         let f = Fake::with("30 9 * * * a\n");
         {
             let mut s = f.state.lock().unwrap();
-            s.read_only = Some("서버의 crontab 편집은 다음 버전에서 됩니다".into());
             s.host = Some("web".into());
             s.system.offset = Some(9 * 3600);
         }
         let mut p = open(&f, None);
-        for c in ['a', 'e', 't', 'd'] {
-            let out = ch(&mut p, c);
-            assert!(
-                matches!(&out, Outcome::Notice(m) if m.contains("다음 버전")),
-                "{c}: {out:?}"
-            );
-        }
         let shown = drawn(&mut p, 110, 12);
         // 12:00 UTC is 21:00 there: 09:30 comes tomorrow
-        for want in [
-            "web",
-            "서버 시각(UTC+09:00)",
-            "읽기 전용",
-            "12-24(수) 09:30",
-        ] {
+        for want in ["web", "서버 시각(UTC+09:00)", "12-24(수) 09:30"] {
             assert!(shown.contains(want), "{want}\n{shown}");
         }
         f.state.lock().unwrap().system.offset = None;

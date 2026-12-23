@@ -100,15 +100,42 @@ fn says_no_crontab(stderr: &[u8]) -> bool {
         .is_some_and(|user| !user.is_empty() && !user.contains(char::is_whitespace))
 }
 
+/// `stderr` without the lines `ssh` itself puts beside a command's words (a
+/// stale control socket, a warning about the link): none of them is why a
+/// command failed.
+pub fn without_ssh_noise(stderr: &[u8]) -> Vec<u8> {
+    const NOISE: [&[u8]; 6] = [
+        b"Control socket connect(",
+        b"ControlSocket ",
+        b"mux_",
+        b"muxclient:",
+        b"** ",
+        b"Warning: Permanently added ",
+    ];
+    stderr
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|line| !NOISE.iter().any(|n| line.starts_with(n)))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 /// `cap`: output of this length or more may have been cut.
 pub fn classify_read(out: &CmdOutput, cap: usize) -> Read {
     if out.stdout.len() >= cap {
         return Read::Failed(ReadError::Cut);
     }
+    if out.code == Some(0) {
+        return Read::Content(out.stdout.clone());
+    }
+    let out = CmdOutput {
+        code: out.code,
+        stdout: out.stdout.clone(),
+        stderr: without_ssh_noise(&out.stderr),
+    };
     match out.code {
-        Some(0) => Read::Content(out.stdout.clone()),
         Some(1) if out.stdout.is_empty() && says_no_crontab(&out.stderr) => Read::Empty,
-        _ => Read::Failed(failure(out)),
+        _ => Read::Failed(failure(&out)),
     }
 }
 
@@ -234,21 +261,35 @@ pub fn timers_args(user: bool) -> Vec<String> {
     a
 }
 
+/// FNV-1a: the same for every hdir, to tell apart names made plain.
+pub fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// The name of the backup made before a write.
-pub fn backup_name(unix: i64, host: Option<&str>, seq: u32) -> String {
+pub fn backup_name(unix: i64, server: Option<(&str, &str)>, seq: u32) -> String {
     let (y, mo, d, h, mi, s) = utc_parts(unix);
-    let host: String = host
-        .unwrap_or("local")
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
+    // `server`: its name (to be read) and its key. A server's part holds a
+    // `~`, which no name keeps: none is taken for "local" or for another.
+    let host = server.map_or_else(
+        || "local".to_string(),
+        |(name, key)| {
+            let plain: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || matches!(c, '.' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(40)
+                .collect();
+            format!("{plain}~{:016x}", fnv(&format!("{name}\0{key}")))
+        },
+    );
     format!("crontab-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z-{host}-{seq:02}")
 }
 
@@ -439,6 +480,230 @@ pub fn check_install(content: &[u8], allow_empty: bool) -> Result<(), WriteRefus
     } else {
         Ok(())
     }
+}
+
+/// How an install on a server ended, as far as its exit code says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEnd {
+    /// With the warning `crontab` printed, if it did.
+    Done(Option<String>),
+    Changed,
+    Damaged,
+    Refused(String),
+    NotDone(String),
+    Unknown(String),
+}
+
+pub fn server_end(out: CmdOutput) -> ServerEnd {
+    // Only what hdir wrote itself is passed on: `crontab`'s words may hold a
+    // line of the crontab, so they are read for known diagnostics alone.
+    let code = || match out.code {
+        Some(c) => crate::tr!("종료 코드 {c}", "exit code {c}"),
+        None => crate::tr!("끝을 알 수 없음", "no end was seen"),
+    };
+    // before the marker: what rc files and the like said
+    let theirs = || after_marker(&out.stderr);
+    match out.code {
+        // a fixed text: the warning's own line may repeat a crontab line
+        Some(0) => ServerEnd::Done(
+            install_warning(&CmdOutput {
+                code: out.code,
+                stdout: Vec::new(),
+                stderr: theirs().to_vec(),
+            })
+            .map(|_| {
+                crate::tr!(
+                    "저장함, crontab이 경고를 출력함",
+                    "saved; crontab printed a warning"
+                )
+            }),
+        ),
+        Some(CHANGED) => ServerEnd::Changed,
+        Some(DAMAGED) => ServerEnd::Damaged,
+        Some(REFUSED) => ServerEnd::Refused(refusal_reason(theirs())),
+        Some(NOT_DONE) => ServerEnd::NotDone(not_done(&out.stderr).unwrap_or_else(code)),
+        // without a code: hdir's own words when it stopped ssh, else (a
+        // signal from outside) what had come from the server
+        None => ServerEnd::Unknown(
+            [
+                crate::session::timeout_msg(),
+                crate::session::cancelled_msg(),
+            ]
+            .into_iter()
+            .find(|own| out.stderr == own.as_bytes())
+            .map_or_else(code, String::from),
+        ),
+        Some(255) => ServerEnd::Unknown(crate::session::disconnected_msg().into()),
+        Some(_) => ServerEnd::Unknown(code()),
+    }
+}
+
+/// Before what `crontab` printed, on a line of its own.
+const MARKER: &str = "hdir-crontab-err:";
+
+fn after_marker(stderr: &[u8]) -> &[u8] {
+    let mut at = 0;
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        at += line.len();
+        if line.strip_suffix(b"\n") == Some(MARKER.as_bytes()) {
+            return &stderr[at..];
+        }
+    }
+    b""
+}
+
+/// The programs [`install_script`] asks for.
+const TOOLS: [&str; 8] = [
+    "crontab", "mktemp", "wc", "cmp", "head", "tail", "cat", "rm",
+];
+
+/// What the script's own two lines before exit 83 say.
+fn not_done(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().find_map(|line| {
+        let said = line.strip_prefix("hdir-cron-83: ")?;
+        if said == "crontab -l failed" {
+            return Some(crate::tr!(
+                "서버에서 crontab을 읽지 못함",
+                "the server couldn't read the crontab"
+            ));
+        }
+        let tool = said.strip_suffix(" not found")?;
+        let tool = TOOLS.iter().find(|t| **t == tool)?;
+        Some(crate::tr!(
+            "서버에 {tool} 명령이 없음",
+            "{tool} isn't on the server"
+        ))
+    })
+}
+
+/// The exit codes of [`install_script`] that say for sure how it ended.
+const CHANGED: i32 = 80;
+const DAMAGED: i32 = 81;
+const REFUSED: i32 = 82;
+const NOT_DONE: i32 = 83;
+
+/// `(line, reason)` of `"<tmp>/hdir-cron.X/new":1: bad minute`; the reason
+/// only when it is cron's own `bad <field>`.
+fn refused_line(line: &str) -> Option<(u32, Option<&str>)> {
+    let at = line.find("/hdir-cron.")?;
+    let rest = &line[at + line[at..].find("/new")? + "/new".len()..];
+    let rest = rest.strip_prefix('"').unwrap_or(rest).strip_prefix(':')?;
+    let (n, why) = rest.split_once(':')?;
+    let why = why.trim();
+    let known = why.len() <= 40
+        && why.strip_prefix("bad ").is_some_and(|w| {
+            w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b' ' || b == b'-')
+        });
+    Some((n.parse().ok()?, known.then_some(why)))
+}
+
+/// The limit a "too long" refusal names (Debian cron, cronie).
+fn line_limit(line: &str) -> Option<u32> {
+    [
+        "crontab is too long; maximum number of lines is ",
+        "There are too many entries in the crontab file. Limit: ",
+    ]
+    .iter()
+    .find_map(|p| line.strip_prefix(p))?
+    .trim_end_matches('.')
+    .parse()
+    .ok()
+}
+
+/// What `crontab` refused a file for, in hdir's words. Nothing it printed is
+/// repeated unless it is a known diagnostic: it may hold a line of the
+/// crontab, with its secrets.
+pub fn refusal_reason(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines = || text.lines().map(str::trim);
+    if let Some((n, why)) = lines().find_map(refused_line) {
+        return match why {
+            Some(why) => crate::tr!("{n}행: {why}", "line {n}: {why}"),
+            None => crate::tr!("{n}행", "line {n}"),
+        };
+    }
+    if let Some(max) = lines().find_map(line_limit) {
+        return crate::tr!("줄이 너무 많음 (최대 {max})", "too many lines (max {max})");
+    }
+    crate::tr!("crontab이 거절함 (종료 82)", "crontab refused it (exit 82)")
+}
+
+/// The script that installs a crontab on a server. Its stdin is the `old`
+/// bytes first read (none: no crontab) followed by the `new` ones. It
+/// installs from a file of its own, only when all of stdin came and the
+/// crontab is still `old`; see `docs/cron.md` §8.
+pub fn install_script(old: usize, new: usize, allow_empty: bool) -> Vec<u8> {
+    let q = |w: &str| String::from_utf8_lossy(&crate::remote::sh_quote(w.as_bytes())).into_owned();
+    let lengths = format!(
+        "old={}; new={}; empty_ok={}",
+        q(&old.to_string()),
+        q(&new.to_string()),
+        q(if allow_empty { "1" } else { "0" }),
+    );
+    let crontab = q("crontab");
+    let tools = TOOLS
+        .iter()
+        .map(|t| {
+            if *t == "crontab" {
+                crontab.clone()
+            } else {
+                t.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let list = list_args()
+        .iter()
+        .map(|a| q(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        r#"LC_ALL=C; export LC_ALL
+{lengths}
+[ "$new" -gt 0 ] || [ "$empty_ok" -eq 1 ] || exit {NOT_DONE}
+for p in {tools}; do
+  # (without `cmp` the hashes are compared)
+  [ "$p" = cmp ] && command -v sha256sum >/dev/null 2>&1 && continue
+  command -v "$p" >/dev/null 2>&1 || {{ echo "hdir-cron-83: $p not found" >&2; exit {NOT_DONE}; }}
+done
+umask 077
+d=$(mktemp -d "${{TMPDIR:-/tmp}}/hdir-cron.XXXXXX") || exit {NOT_DONE}
+trap 'rm -rf "$d"' EXIT
+trap 'exit 84' HUP INT TERM PIPE
+cat > "$d/in" || exit {NOT_DONE}
+[ $(wc -c < "$d/in") -eq $((old + new)) ] || exit {DAMAGED}
+if [ "$old" -gt 0 ]; then head -c "$old" "$d/in" > "$d/old" || exit {NOT_DONE}; else : > "$d/old" || exit {NOT_DONE}; fi
+tail -c +$((old + 1)) "$d/in" > "$d/new" || exit {NOT_DONE}
+[ $(wc -c < "$d/old") -eq "$old" ] || exit {DAMAGED}
+[ $(wc -c < "$d/new") -eq "$new" ] || exit {DAMAGED}
+{list} > "$d/now" 2> "$d/err" < /dev/null; c=$?
+if [ "$c" -ne 0 ]; then
+  e=$(cat "$d/err"); e=${{e#'crontab: '}}; u=${{e#'no crontab for '}}
+  case $u in ''|"$e"|*[[:space:]]*) u= ;; esac
+  if [ "$c" -ne 1 ] || [ -s "$d/now" ] || [ -z "$u" ]; then echo 'hdir-cron-83: crontab -l failed' >&2; exit {NOT_DONE}; fi
+fi
+if command -v cmp >/dev/null 2>&1; then
+  cmp -s "$d/old" "$d/now" || exit {CHANGED}
+else
+  # a hash that did not come out whole is never taken for equal
+  a=$(sha256sum < "$d/old") || exit {NOT_DONE}; b=$(sha256sum < "$d/now") || exit {NOT_DONE}
+  a=${{a%% *}}; b=${{b%% *}}
+  for h in "$a" "$b"; do
+    case $h in *[!0-9a-f]*) exit {NOT_DONE} ;; esac
+    [ ${{#h}} -eq 64 ] || exit {NOT_DONE}
+  done
+  [ "$a" = "$b" ] || exit {CHANGED}
+fi
+{crontab} "$d/new" > /dev/null 2> "$d/err" < /dev/null; c=$?
+[ "$c" -le 128 ] || exit 84
+echo '{MARKER}' >&2
+head -c 4096 "$d/err" >&2
+[ "$c" -eq 0 ] || exit {REFUSED}
+exit 0"#
+    );
+    script.into_bytes()
 }
 
 #[cfg(test)]
@@ -668,10 +933,31 @@ See crontab(1) for more information\n";
             backup_name(1_700_000_000, None, 0),
             "crontab-20231114-221320Z-local-00"
         );
-        assert_eq!(
-            backup_name(0, Some("../a b/한'"), 2),
-            "crontab-19700101-000000Z-.._a_b_한_-02"
+        let name = backup_name(0, Some(("../a b/한'", "me@h")), 2);
+        assert!(
+            name.starts_with("crontab-19700101-000000Z-.._a_b_한_~") && name.ends_with("-02"),
+            "{name}"
         );
+        // servers that would read the same are apart, and none is "local"
+        let long = "x".repeat(50);
+        let longer = format!("{long}y");
+        let servers = [
+            ("web 1", "me@h"),
+            ("web_1", "me@h"),
+            (&long, "me@h"),
+            (&longer, "me@h"),
+            ("web", "me@one"),
+            ("web", "me@two"),
+            ("local", "me@h"),
+        ];
+        let mut seen = vec![backup_name(0, None, 0)];
+        for s in servers {
+            let name = backup_name(0, Some(s), 0);
+            assert!(!seen.contains(&name) && !name.contains("-local-"), "{name}");
+            assert_eq!(name, backup_name(0, Some(s), 0));
+            assert!(name.len() < 200, "{name}");
+            seen.push(name);
+        }
     }
 
     #[test]
@@ -864,5 +1150,243 @@ See crontab(1) for more information\n";
             let m = with_lang(lang, || ReadError::Privacy.message());
             assert!(m.contains("hdir.app"), "{m}");
         }
+    }
+
+    #[test]
+    fn the_install_script_takes_its_lengths_quoted_and_compares_before_it_installs() {
+        let text = String::from_utf8(install_script(12, 34, false)).unwrap();
+        assert!(text.contains("old='12'; new='34'; empty_ok='0'"), "{text}");
+        let empty = String::from_utf8(install_script(5, 0, true)).unwrap();
+        assert!(empty.contains("new='0'; empty_ok='1'"), "{empty}");
+        // the order: refuse an empty one, receive, check, list, compare, install
+        let mut at = 0;
+        for step in [
+            "[ \"$new\" -gt 0 ] || [ \"$empty_ok\" -eq 1 ] || exit 83",
+            "umask 077",
+            "mktemp -d",
+            "trap 'rm -rf \"$d\"' EXIT",
+            "trap 'exit 84' HUP INT TERM PIPE",
+            "cat > \"$d/in\"",
+            "-eq $((old + new)) ] || exit 81",
+            "'crontab' '-l' > \"$d/now\"",
+            "command -v cmp >/dev/null 2>&1; then",
+            "cmp -s \"$d/old\" \"$d/now\" || exit 80",
+            "sha256sum < \"$d/old\"",
+            "[ \"$a\" = \"$b\" ] || exit 80",
+            "'crontab' \"$d/new\"",
+            "exit 82",
+        ] {
+            let i = text[at..].find(step);
+            assert!(i.is_some(), "{step}\n{text}");
+            at += i.unwrap();
+        }
+        // never from a pipe, never as another user
+        for never in ["'crontab' '-' ", "crontab - ", "sudo", "\"$d/chk\""] {
+            assert!(!text.contains(never), "{never}");
+        }
+    }
+
+    #[test]
+    fn only_80_to_83_are_definite_ends() {
+        let end = |code, stderr: &str| server_end(out(code, "", stderr));
+        assert_eq!(end(Some(0), ""), ServerEnd::Done(None));
+        for (lang, want) in [
+            (Lang::Ko, "저장함, crontab이 경고를 출력함"),
+            (Lang::En, "saved; crontab printed a warning"),
+        ] {
+            assert_eq!(
+                with_lang(lang, || end(Some(0), "hdir-crontab-err:\nWarning: x\n")),
+                ServerEnd::Done(Some(want.into()))
+            );
+        }
+        assert_eq!(end(Some(80), ""), ServerEnd::Changed);
+        assert_eq!(end(Some(81), ""), ServerEnd::Damaged);
+        assert!(
+            matches!(end(Some(82), "hdir-crontab-err:\n\"/tmp/hdir-cron.a/new\":1: bad minute"), ServerEnd::Refused(w) if w.contains("bad minute"))
+        );
+        for code in [
+            None,
+            Some(1),
+            Some(2),
+            Some(84),
+            Some(125),
+            Some(127),
+            Some(137),
+            Some(255),
+        ] {
+            assert!(
+                matches!(end(code, "lost"), ServerEnd::Unknown(_)),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_end_carries_what_the_server_said_beyond_known_words() {
+        // `crontab`'s own words may hold a line of the crontab
+        // after the marker: where `crontab`'s words are read from
+        let echo = "hdir-crontab-err:\n0 1 * * * curl -H SECRET\n\
+                    \"/tmp/hdir-cron.a/new\":1: SECRET\ncannot parse SECRET\nWarning: 0 1 * * * curl -H SECRET\n";
+        for code in [
+            None,
+            Some(0),
+            Some(1),
+            Some(82),
+            Some(83),
+            Some(84),
+            Some(255),
+        ] {
+            let end = server_end(out(code, "", echo));
+            assert!(!format!("{end:?}").contains("SECRET"), "{code:?}: {end:?}");
+        }
+        // what hdir itself wrote when nothing ran is shown
+        for own in [
+            crate::session::timeout_msg(),
+            crate::session::cancelled_msg(),
+        ] {
+            let end = server_end(out(None, "", own));
+            assert_eq!(end, ServerEnd::Unknown(own.into()));
+        }
+    }
+
+    #[test]
+    fn exit_83_says_the_scripts_own_two_lines_in_hdir_words() {
+        let said = |lang, stderr: &str| {
+            with_lang(lang, || match server_end(out(Some(83), "", stderr)) {
+                ServerEnd::NotDone(why) => why,
+                other => panic!("{other:?}"),
+            })
+        };
+        let tool = "motd\nhdir: rm not found\nhdir-cron-83: cmp not found\n";
+        assert_eq!(said(Lang::Ko, tool), "서버에 cmp 명령이 없음");
+        assert_eq!(said(Lang::En, tool), "cmp isn't on the server");
+        let list = "hdir-cron-83: crontab -l failed\n";
+        assert_eq!(said(Lang::Ko, list), "서버에서 crontab을 읽지 못함");
+        assert_eq!(said(Lang::En, list), "the server couldn't read the crontab");
+        // nothing else is repeated: rc files, a tool not of the script
+        for other in [
+            "hdir: cmp not found\n",
+            "hdir: crontab -l failed\n",
+            "hdir-cron-83: SECRET not found\n",
+            "hdir-cron-83: SECRET\n",
+            "SECRET\n",
+            "",
+        ] {
+            assert_eq!(said(Lang::En, other), "exit code 83", "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_warning_and_a_refusal_are_read_only_after_the_marker() {
+        let noise = "Warning: from a motd\n\"/tmp/hdir-cron.z/new\":9: bad hour\n";
+        for stderr in [noise.to_string(), format!("{noise}hdir-crontab-err:\n")] {
+            assert_eq!(server_end(out(Some(0), "", &stderr)), ServerEnd::Done(None));
+            let end = with_lang(Lang::En, || server_end(out(Some(82), "", &stderr)));
+            assert_eq!(
+                end,
+                ServerEnd::Refused("crontab refused it (exit 82)".into())
+            );
+        }
+        let ours = format!(
+            "{noise}hdir-crontab-err:\nWarning: real\n\"/tmp/hdir-cron.a/new\":2: bad minute\n"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || server_end(out(Some(0), "", &ours))),
+            ServerEnd::Done(Some("saved; crontab printed a warning".into()))
+        );
+        let end = with_lang(Lang::En, || server_end(out(Some(82), "", &ours)));
+        assert_eq!(end, ServerEnd::Refused("line 2: bad minute".into()));
+    }
+
+    #[test]
+    fn the_script_marks_its_own_lines() {
+        let text = String::from_utf8(install_script(1, 1, false)).unwrap();
+        for line in [
+            "[ \"$p\" = cmp ] && command -v sha256sum >/dev/null 2>&1 && continue",
+            "echo \"hdir-cron-83: $p not found\"",
+            "echo 'hdir-cron-83: crontab -l failed'",
+            "echo 'hdir-crontab-err:' >&2\nhead -c 4096",
+            "[ $(wc -c < \"$d/old\") -eq \"$old\" ] || exit 81",
+            "[ $(wc -c < \"$d/new\") -eq \"$new\" ] || exit 81",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_in_known_words_says_the_line_and_the_reason() {
+        let ubuntu = "errors in crontab file, can't install.\n";
+        let rocky = "Invalid crontab file, can't install.\n";
+        let too_many = ("줄이 너무 많음 (최대 10000)", "too many lines (max 10000)");
+        let cases = [
+            // as measured on Ubuntu 24.04 and Rocky 9
+            (
+                format!("\"/tmp/hdir-cron.4a902o/new\":1: bad command\n{ubuntu}"),
+                ("1행: bad command", "line 1: bad command"),
+            ),
+            (
+                "crontab is too long; maximum number of lines is 10000.\n".into(),
+                too_many,
+            ),
+            (
+                format!("\"/tmp/hdir-cron.pltl2F/new\":1: bad minute\n{rocky}"),
+                ("1행: bad minute", "line 1: bad minute"),
+            ),
+            (
+                format!("There are too many entries in the crontab file. Limit: 10000\n{rocky}"),
+                too_many,
+            ),
+            // another TMPDIR, no quotes
+            (
+                "/home/a b/t'mp/hdir-cron.Ab12cd/new:12: bad day-of-month\n".into(),
+                ("12행: bad day-of-month", "line 12: bad day-of-month"),
+            ),
+            // a reason not known: the line alone
+            (
+                "\"/tmp/hdir-cron.a/new\":3: cannot take SECRET\n".into(),
+                ("3행", "line 3"),
+            ),
+            (
+                "\"/tmp/hdir-cron.a/new\":3: bad SECRET-x9\n".into(),
+                ("3행", "line 3"),
+            ),
+            // nothing known: nothing of it
+            (
+                "0 1 * * * SECRET\n".into(),
+                ("crontab이 거절함 (종료 82)", "crontab refused it (exit 82)"),
+            ),
+            (
+                String::new(),
+                ("crontab이 거절함 (종료 82)", "crontab refused it (exit 82)"),
+            ),
+        ];
+        for (stderr, (ko, en)) in cases {
+            for (lang, want) in [(Lang::Ko, ko), (Lang::En, en)] {
+                let why = with_lang(lang, || refusal_reason(stderr.as_bytes()));
+                assert_eq!(why, want, "{stderr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_s_own_lines_are_not_the_reason() {
+        let noise = "Control socket connect(/home/me/.cache/hdir/cm-1): Connection refused\n\
+                     ControlSocket /x already exists, disabling multiplexing\n\
+                     mux_client_request_session: read from master failed: Broken pipe\n\
+                     muxclient: master hello failed\n\
+                     ** WARNING: connection is not using a post-quantum key exchange algorithm.\n";
+        // a user with no crontab is still one who has none
+        let empty = format!("{noise}no crontab for u\n");
+        assert_eq!(read(Some(1), "", &empty), Read::Empty);
+        let failed = format!("{noise}the disk is on fire\n");
+        assert_eq!(
+            read(Some(1), "", &failed),
+            Read::Failed(ReadError::Other("the disk is on fire".into()))
+        );
+        let pam = format!("{noise}PAM permission denied\n");
+        assert!(matches!(
+            read(Some(1), "", &pam),
+            Read::Failed(ReadError::Refused(_))
+        ));
     }
 }

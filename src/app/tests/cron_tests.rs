@@ -6,7 +6,8 @@ use super::*;
 use crate::cron_run::fake::Fake;
 use crate::cron_sys::Read;
 use crate::cron_view::{Change, Verb};
-use crate::testutil::{FakeCmd, ok, session};
+use crate::testutil::{FakeCmd, fail, ok, session};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn later(app: &mut App) {
     thread_local! {
@@ -281,35 +282,178 @@ fn a_full_screen_pane_shows_a_failed_write_in_its_footer() {
 }
 
 #[test]
-fn a_server_panel_reads_its_crontab_and_writes_nothing() {
-    let cmd = FakeCmd::new(|a| {
+fn a_server_panel_writes_its_own_crontab_and_no_system_file() {
+    let tab = Arc::new(Mutex::new(b"30 9 * * * remote-job\n".to_vec()));
+    let t = Arc::clone(&tab);
+    let cmd = FakeCmd::new(move |a| {
         let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
-        if cmd.contains("'crontab'") {
-            ok("30 9 * * * remote-job\n")
+        if cmd.contains("mktemp -d") {
+            // the script: the server answers well and keeps the new text
+            t.lock().unwrap().clear();
+            ok("")
+        } else if cmd.contains("'crontab'") {
+            ok(&String::from_utf8_lossy(&t.lock().unwrap()))
         } else {
-            ok("+0900\n")
+            ok("+0900\x00\x001000\nme\x00/etc/crontab\x0017 * * * * root run-parts\n\0")
         }
     });
-    let (_t, mut app, _f) = fixture_trash();
+    let (dir, mut app, _f) = fixture_trash();
+    // the app's own ssh is the fake too: nothing real is started
+    app.cmd = cmd.clone();
+    app.cron_backups = Some(dir.path().join("cron-backup"));
     app.panels[0].location = Location::Remote(session(Arc::clone(&cmd)));
     app.panels[0].cwd = PathBuf::from("/srv");
     app.panel_action(Action::Cron);
     loaded(&mut app);
     let shown = screen(&mut app, 140, 24);
-    for want in ["prod", "읽기 전용", "remote-job"] {
-        assert!(shown.contains(want), "{want}\n{shown}");
-    }
-    for c in ['a', 'e', 't', 'd'] {
+    assert!(
+        shown.contains("prod") && shown.contains("remote-job"),
+        "{shown}"
+    );
+    // the title says nothing of it; the system jobs head does
+    assert!(!shown.contains("· 읽기 전용"), "{shown}");
+    // the system's job beside it takes no change
+    press(&mut app, KeyCode::Down);
+    for c in ['e', 't', 'd'] {
+        app.status = None;
         press(&mut app, KeyCode::Char(c));
         assert!(app.cron_form.is_none() && app.dialog.is_none(), "{c}");
         let status = app.status.clone().unwrap_or_default();
-        assert!(status.contains("다음 버전"), "{c}: {status}");
+        assert!(status.contains("읽기 전용"), "{c}: {status}");
     }
-    let sent = cmd.remote_cmds();
-    assert!(
-        !sent.iter().any(|c| c.contains("'crontab' '-'")),
-        "{sent:?}"
+    assert!(cmd.stdins.lock().unwrap().is_empty());
+    press(&mut app, KeyCode::Up);
+    app.status = None;
+    // delete the only job: asked, then sent over stdin
+    press(&mut app, KeyCode::Char('d'));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "written", |a| {
+        !a.cron_writing() && a.status.is_some()
+    });
+    let stdins = cmd.stdins.lock().unwrap().clone();
+    assert_eq!(stdins, [b"30 9 * * * remote-job\n".to_vec()]);
+    assert!(tab.lock().unwrap().is_empty(), "{:?}", app.status);
+}
+
+/// A server panel with the cron pane on it: `install` is what the script's
+/// run answers, and while `down` is set nothing gets through.
+fn server_pane(
+    install: impl Fn() -> crate::session::CmdOutput + Send + Sync + 'static,
+    down: Arc<AtomicBool>,
+) -> (Arc<FakeCmd>, TempDir, App) {
+    let cmd = FakeCmd::new(move |a| {
+        let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
+        if down.load(Ordering::SeqCst) {
+            fail(255, "ssh: connect to host prod: Connection refused\n")
+        } else if cmd.contains("mktemp -d") {
+            install()
+        } else if cmd.contains("'crontab'") {
+            ok("1 * * * * curl -pSECRET\n")
+        } else {
+            ok("+0900\n")
+        }
+    });
+    let (dir, mut app, _f) = fixture_trash();
+    // the app's own ssh is the fake too: nothing real is started
+    app.cmd = cmd.clone();
+    app.cron_backups = Some(dir.path().join("cron-backup"));
+    app.panels[0].location = Location::Remote(session(Arc::clone(&cmd)));
+    app.panels[0].cwd = PathBuf::from("/srv");
+    app.panel_action(Action::Cron);
+    loaded(&mut app);
+    (cmd, dir, app)
+}
+
+fn delete_the_job(app: &mut App) {
+    press(app, KeyCode::Char('d'));
+    later(app);
+    press(app, KeyCode::Left);
+    later(app);
+    press(app, KeyCode::Enter);
+    wait_for(app, "ended", |a| !a.cron_writing() && a.status.is_some());
+    loaded(app);
+}
+
+#[test]
+fn what_a_server_s_crontab_prints_does_not_reach_the_status_line() {
+    for code in [
+        None,
+        Some(0),
+        Some(1),
+        Some(82),
+        Some(83),
+        Some(84),
+        Some(255),
+    ] {
+        let (_cmd, _dir, mut app) = server_pane(
+            move || crate::session::CmdOutput {
+                code,
+                ..fail(
+                    0,
+                    "hdir-crontab-err:\n0 1 * * * curl -pSECRET\n\
+                     \"/tmp/hdir-cron.a/new\":1: curl -pSECRET\n\
+                     Warning: curl -pSECRET\n",
+                )
+            },
+            Default::default(),
+        );
+        delete_the_job(&mut app);
+        let status = app.status.clone().unwrap();
+        assert!(!status.contains("SECRET"), "{code:?}: {status}");
+        // the failure box, which is also printed when hdir ends
+        for f in app.fail_box.waiting() {
+            let said = format!("{} {} {:?}", f.title, f.summary, f.details);
+            assert!(!said.contains("SECRET"), "{code:?}: {said}");
+        }
+        assert_eq!(
+            app.fail_box.is_empty(),
+            code == Some(0) && status.contains("삭제함")
+        );
+    }
+}
+
+#[test]
+fn a_write_that_loses_the_server_is_told_once_and_reconnects_as_usual() {
+    let down = Arc::new(AtomicBool::new(false));
+    let d = Arc::clone(&down);
+    let (cmd, _dir, mut app) = server_pane(
+        move || {
+            d.store(true, Ordering::SeqCst);
+            fail(255, "Connection to prod closed by remote host.\n")
+        },
+        Arc::clone(&down),
     );
+    delete_the_job(&mut app);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("확인하지 못함"), "{status}");
+    // told in a box, once
+    app.dismiss_failures();
+    // the read after it found the link gone
+    let alive = |app: &App| app.panels[0].location.session().unwrap().is_alive();
+    assert!(!alive(&app));
+    let shown = screen(&mut app, 160, 24);
+    assert!(shown.contains("Enter로 재연결"), "{shown}");
+    // nothing goes on by itself, and nothing more is written
+    let sent = cmd.remote_cmds().len();
+    for _ in 0..50 {
+        app.tick();
+    }
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.dialog.is_none());
+    assert_eq!(cmd.remote_cmds().len(), sent);
+    assert_eq!(cmd.stdins.lock().unwrap().len(), 1);
+    // the panel's Enter reconnects, and the pane reads again
+    down.store(false, Ordering::SeqCst);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "reconnected", |a| alive(a));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    assert!(screen(&mut app, 160, 24).contains("1 * * * *"));
 }
 
 #[test]
