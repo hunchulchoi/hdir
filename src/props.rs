@@ -527,7 +527,7 @@ fn is_not_dir(e: &std::io::Error) -> bool {
     }
 }
 
-fn link_info(p: &Path, away: &dyn Fn(&std::fs::Metadata) -> bool) -> LinkInfo {
+fn link_info(p: &Path) -> LinkInfo {
     let target = std::fs::read_link(p)
         .map(|t| t.to_string_lossy().into_owned())
         .ok();
@@ -543,8 +543,6 @@ fn link_info(p: &Path, away: &dyn Fn(&std::fs::Metadata) -> bool) -> LinkInfo {
                 let k = kind_of(m.file_type());
                 info.target_kind = Some(k);
                 info.target_size = (k != Kind::Dir).then_some(m.len());
-                // told by the metadata: nothing is fetched
-                info.target_not_downloaded = away(&m);
             }
         }
         Err(e) => info.state = Some(state_of_error(&e)),
@@ -619,14 +617,20 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
 
 /// [`collect`], telling `hashed` how many bytes the checksum has read.
 fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
-    collect_marked(path, &crate::cloud::is_not_downloaded, hashed)
+    collect_marked(
+        path,
+        &crate::cloud::is_not_downloaded,
+        &crate::cloud::path_not_downloaded,
+        hashed,
+    )
 }
 
-/// [`collect_with`], with what tells that an entry is not downloaded (tests
-/// give their own).
+/// [`collect_with`], with what tells that an entry, and what a link's path
+/// leads to, is not downloaded (tests give their own).
 fn collect_marked(
     path: &Path,
     away: &dyn Fn(&std::fs::Metadata) -> bool,
+    leads_away: &dyn Fn(&Path) -> bool,
     hashed: &mut dyn FnMut(u64),
 ) -> Result<Facts, String> {
     let p = fs_path(path);
@@ -678,7 +682,12 @@ fn collect_marked(
         f.xattrs_more = x.more;
     }
     match kind {
-        Kind::Symlink => f.link = Some(link_info(&p, away)),
+        Kind::Symlink => {
+            let mut link = link_info(&p);
+            // asked as a preview asks: no content is read
+            link.target_not_downloaded = link.target_kind.is_some() && leads_away(path);
+            f.link = Some(link);
+        }
         Kind::File if !f.not_downloaded => {
             f.content = content_kind(&p, meta.len());
             if let Some(k) = crate::props_archive::kind_of(path)
@@ -1448,23 +1457,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_that_is_not_downloaded_says_so() {
+        use crate::cloud::{Attrs, Os, path_marked};
         let t = tempfile::tempdir().unwrap();
         let real = t.path().join("클라우드 it's \"a\" file");
-        std::fs::write(&real, "x").unwrap();
+        std::fs::write(&real, "1234567").unwrap();
         let link = t.path().join("링크 it's");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        // only the target is a plain file: the link's own marks say nothing
-        let f = collect_marked(&link, &|m| m.is_file(), &mut |_| {}).unwrap();
-        assert!(!f.not_downloaded);
-        for (lang, label, want) in [
-            (Lang::En, "Target type", "cloud file, not downloaded"),
-            (Lang::Ko, "대상 종류", "내려받지 않은 클라우드 파일"),
-        ] {
-            with_lang(lang, || {
-                assert_eq!(get(&rows(&f, &time), label), Some(want));
-            });
+        // the mark is on the 7 byte target; the link's own metadata has none
+        for (os, bit) in [(Os::Mac, 0x4000_0000), (Os::Windows, 0x40_0000)] {
+            let own = move |m: &std::fs::Metadata| if m.len() == 7 { bit } else { 0 };
+            let asked = |p: &Path| {
+                let attrs = Attrs {
+                    own: &own,
+                    listed: &|_| None,
+                };
+                path_marked(os, p, &attrs)
+            };
+            let f = collect_marked(&link, &|_| false, &asked, &mut |_| {}).unwrap();
+            assert!(!f.not_downloaded);
+            for (lang, label, want) in [
+                (Lang::En, "Target type", "cloud file, not downloaded"),
+                (Lang::Ko, "대상 종류", "내려받지 않은 클라우드 파일"),
+            ] {
+                with_lang(lang, || {
+                    assert_eq!(get(&rows(&f, &time), label), Some(want), "{os:?}");
+                });
+            }
         }
-        let here = collect_marked(&link, &|_| false, &mut |_| {}).unwrap();
+        let here = collect_marked(&link, &|_| false, &|_| false, &mut |_| {}).unwrap();
         en(|| assert_eq!(get(&rows(&here, &time), "Target type"), Some("File")));
     }
 
@@ -1961,7 +1981,7 @@ mod tests {
             assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         }
         let mut read = 0;
-        let f = collect_marked(&p, &|_| true, &mut |n| read += n).unwrap();
+        let f = collect_marked(&p, &|_| true, &|_| false, &mut |n| read += n).unwrap();
         assert_eq!(read, 0, "hashed");
         assert_eq!((f.content.as_ref(), f.sha256.as_ref()), (None, None));
         assert!(f.archive.is_none() && f.archive_note.is_none(), "{f:?}");
@@ -1976,7 +1996,7 @@ mod tests {
             });
         }
         // a downloaded one is read as before
-        let f = collect_marked(&p, &|_| false, &mut |_| {}).unwrap();
+        let f = collect_marked(&p, &|_| false, &|_| false, &mut |_| {}).unwrap();
         assert!(f.sha256.is_some() && f.content.is_some(), "{f:?}");
     }
 
