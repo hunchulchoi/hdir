@@ -59,10 +59,22 @@ impl UserDirs {
 fn ssh_sockets() -> Option<PathBuf> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    Some(crate::session::control_path(
-        dirs::cache_dir().as_deref(),
-        uid,
-    ))
+    let cache = own_cache(dirs::cache_dir(), uid);
+    Some(crate::session::control_path(cache.as_deref(), uid))
+}
+
+/// The cache folder, if it is good for the sockets of user `uid`: root's are
+/// kept out of any folder of a user, who could put another one in its place.
+#[cfg(unix)]
+fn own_cache(cache: Option<PathBuf>, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |p: &Path| p.metadata().ok().map(|m| m.uid());
+    let good = |c: &PathBuf| {
+        let above = c.ancestors().find_map(owner);
+        let folder = owner(&c.join(crate::APP_NAME));
+        [above, folder].into_iter().flatten().all(|o| o == 0)
+    };
+    cache.filter(|c| uid != 0 || good(c))
 }
 
 #[cfg(not(unix))]
@@ -460,6 +472,40 @@ pub fn finish_as(
 mod tests {
     use super::*;
 
+    /// `sudo hdir` with the home of a user: its sockets are not for there.
+    #[cfg(unix)]
+    #[test]
+    fn root_has_its_sockets_outside_the_cache_of_a_user() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let uid = t.path().metadata().unwrap().uid();
+        for cache in [t.path().to_path_buf(), t.path().join("not/yet")] {
+            let some = Some(cache);
+            assert_eq!(own_cache(some.clone(), uid), some);
+            // (a user is told by ssh's own check)
+            assert_eq!(own_cache(some.clone(), uid + 1), some);
+            if uid != 0 {
+                assert_eq!(own_cache(some, 0), None);
+            }
+        }
+        assert_eq!(own_cache(None, 0), None);
+        // one of the two is root's (only root can make that: `fakeroot`)
+        let cache = t.path().join("c");
+        let hdir = cache.join("hdir");
+        std::fs::create_dir_all(&hdir).unwrap();
+        let give = |p: &Path, to| std::os::unix::fs::chown(p, Some(to), None);
+        if give(&cache, 0).and(give(&hdir, 0)).is_err() {
+            return;
+        }
+        assert_eq!(own_cache(Some(cache.clone()), 0), Some(cache.clone()));
+        for (above, folder) in [(12345, 0), (0, 12345)] {
+            give(&cache, above).unwrap();
+            give(&hdir, folder).unwrap();
+            let got = own_cache(Some(cache.clone()), 0);
+            assert_eq!(got, None, "{above} {folder}");
+        }
+    }
+
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
     }
@@ -491,7 +537,7 @@ mod tests {
         {
             // SAFETY: getuid has no preconditions and cannot fail.
             let uid = unsafe { libc::getuid() };
-            let cache = dirs::cache_dir();
+            let cache = own_cache(dirs::cache_dir(), uid);
             let expected = crate::session::control_path(cache.as_deref(), uid);
             assert_eq!(user.ssh_sockets, Some(expected));
         }

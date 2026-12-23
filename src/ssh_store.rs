@@ -310,24 +310,20 @@ fn make_folder(path: &Path) -> io::Result<()> {
     let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let mut made = fs::DirBuilder::new();
-    made.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
-    made.create(dir)
+    crate::platform::make_dirs(dir, true)
 }
 
 /// A temporary file beside `target` holding `bytes`, on the disk. It takes
-/// the mode and owner of `like`, else is for its owner only.
+/// the owner of `like`, and its mode unless `private`: for its owner only.
 fn prepared(
     target: &Path,
     bytes: &[u8],
     like: Option<&fs::Metadata>,
+    private: bool,
 ) -> io::Result<tempfile::NamedTempFile> {
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty());
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".hdir-")
-        .tempfile_in(dir.unwrap_or(Path::new(".")))?;
+    let dir = dir.unwrap_or(Path::new("."));
+    let mut tmp = tempfile::Builder::new().prefix(".hdir-").tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     #[cfg(unix)]
     {
@@ -340,12 +336,16 @@ fn prepared(
                 // fails rather than change the owner
                 fchown(file, Some(old.uid()), Some(old.gid()))?;
             }
-            mode = old.permissions().mode() & 0o7777;
+            if !private {
+                mode = old.permissions().mode() & 0o7777;
+            }
+        } else {
+            crate::platform::hand_over(file, dir);
         }
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = like;
+    let _ = (like, private);
     tmp.as_file().sync_all()?;
     Ok(tmp)
 }
@@ -476,11 +476,11 @@ fn replace_after(
         let first = first.then(|| backup.to_path_buf());
         for to in first.into_iter().chain([rolling(backup)]) {
             wanted()?;
-            let copy = prepared(&to, bytes, None).map_err(|e| failed(&to, e))?;
+            let copy = prepared(&to, bytes, old.as_ref(), true).map_err(|e| failed(&to, e))?;
             copies.push((copy, to));
         }
     }
-    let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
+    let tmp = prepared(real, new, old.as_ref(), false).map_err(at)?;
     meanwhile();
     // (as late as can be)
     same()?;
@@ -517,7 +517,7 @@ fn undo_after(snap: &Snapshot, written: &[u8], meanwhile: &dyn Fn()) -> Result<(
         }
         Some(old) => {
             let now = fs::metadata(&snap.real).ok();
-            let tmp = prepared(&snap.real, old, now.as_ref()).map_err(at)?;
+            let tmp = prepared(&snap.real, old, now.as_ref(), false).map_err(at)?;
             meanwhile();
             // (as late as can be)
             ours()?;
@@ -1122,6 +1122,49 @@ mod tests {
         assert_eq!((mode(&root), mode(root.parent().unwrap())), (0o600, 0o700));
     }
 
+    /// `sudo hdir` with the home of a user. Only root can give files away:
+    /// nothing is checked elsewhere (`fakeroot` and a container do).
+    #[cfg(unix)]
+    #[test]
+    fn what_sudo_hdir_makes_for_ssh_is_the_users() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        const USER: (u32, u32) = (12345, 12346);
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        if chown(&home, Some(USER.0), Some(USER.1)).is_err() {
+            return;
+        }
+        let root = home.join(".ssh/config");
+        // the first makes the folder and the file, the second the backups
+        for name in ["web", "db"] {
+            apply(&root, &fine(), &Op::Add(fields(name, "w.example"))).unwrap();
+        }
+        let dir = root.parent().unwrap();
+        let made = names(dir);
+        assert!(made.len() > 1, "{made:?}");
+        for made in made.iter().map(|n| dir.join(n)).chain([dir.into()]) {
+            let m = made.metadata().unwrap();
+            assert_eq!((m.uid(), m.gid()), USER, "{}", made.display());
+        }
+        assert_eq!((mode(&root), mode(dir)), (0o600, 0o700));
+        // a file that is root's own there has backups of root's, too
+        let root = home.join("own/config");
+        fs::create_dir(root.parent().unwrap()).unwrap();
+        chown(root.parent().unwrap(), Some(USER.0), None).unwrap();
+        fs::write(&root, "Host a\n").unwrap();
+        chmod(&root, 0o644);
+        apply(&root, &fine(), &Op::Add(fields("web", "w.example"))).unwrap();
+        let dir = root.parent().unwrap();
+        let made = names(dir);
+        assert!(made.len() > 1, "{made:?}");
+        for made in made.iter().map(|n| dir.join(n)) {
+            assert_eq!(made.metadata().unwrap().uid(), 0, "{}", made.display());
+            let wanted = if made == root { 0o644 } else { 0o600 };
+            assert_eq!(mode(&made), wanted, "{}", made.display());
+        }
+    }
+
     #[test]
     fn a_host_of_an_included_file_is_changed_in_that_file() {
         let (_t, root) = home();
@@ -1562,6 +1605,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn root_does_not_write_through_a_users_config_link() {
+        if euid() == 0 {
+            return; // no link of a user's
+        }
         let (t, root) = home();
         let target = t.path().join("system 파일");
         fs::write(&target, "Host web\n").unwrap();
@@ -1577,6 +1623,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn root_does_not_go_into_a_linked_ssh_folder() {
+        if euid() == 0 {
+            return; // no link of a user's
+        }
         let (t, root) = home();
         let real = t.path().join("elsewhere");
         fs::create_dir(&real).unwrap();
@@ -1592,6 +1641,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn root_does_not_include_through_a_users_link() {
+        if euid() == 0 {
+            return; // no link of a user's
+        }
         for (include, link) in [("mine", "mine"), ("d/*", "d")] {
             let (t, root) = home();
             let dir = t.path().join("theirs");
@@ -1794,7 +1846,7 @@ mod tests {
     fn our_own_new_content_is_not_taken_for_a_replace() {
         let t = tempfile::tempdir().unwrap();
         let config = t.path().join("config");
-        let _new = prepared(&config, b"x", None).unwrap();
+        let _new = prepared(&config, b"x", None, false).unwrap();
         let got = steadily(
             &mut |seen| contents_once(&config, seen),
             &|| replacing(&config),

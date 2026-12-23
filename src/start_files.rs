@@ -130,6 +130,8 @@ struct Mounts {
     writable: Ask<bool>,
     /// The name of this user.
     user: String,
+    /// The name of whose folder it is (with sudo, not this user).
+    owner: Ask<String>,
 }
 
 #[cfg(unix)]
@@ -146,7 +148,13 @@ impl Mounts {
             ["mnt", _] => "/mnt",
             ["media", _] => "/media",
             // `/media/<user>`, mostly root's; or a folder like any other
-            ["media", user, _] if user == self.user || !(self.writable)(parent) => "/media",
+            ["media", user, _]
+                if user == self.user
+                    || !(self.writable)(parent)
+                    || user == (self.owner)(parent) =>
+            {
+                "/media"
+            }
             ["run", "media"] | ["run", "media", _] | ["run", "media", _, _] => "/run/media",
             _ => return false,
         };
@@ -181,6 +189,10 @@ fn on_missing_drive(missing: &Path) -> bool {
         real: Box::new(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())),
         writable: Box::new(writable),
         user: std::env::var("USER").unwrap_or_default(),
+        owner: Box::new(|p| {
+            let owner = p.metadata().map(|m| crate::panel::owner_for(m.uid()));
+            owner.map(|o| o.to_string()).unwrap_or_default()
+        }),
     };
     system.unplugged(missing)
 }
@@ -546,6 +558,24 @@ mod tests {
         }
     }
 
+    /// `USER` is root there, and root may write anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn sudo_knows_the_folder_for_the_drives_of_a_user() {
+        let system = Mounts {
+            dev: Box::new(|_| Some(1)),
+            real: Box::new(|p| p.to_path_buf()),
+            writable: Box::new(|_| true),
+            user: "root".into(),
+            owner: Box::new(|p| {
+                let theirs = p == Path::new("/media/me") || p == Path::new("/media/data");
+                if theirs { "me" } else { "root" }.into()
+            }),
+        };
+        assert!(system.unplugged(Path::new("/media/me/X")));
+        assert!(!system.unplugged(Path::new("/media/data/X")));
+    }
+
     /// A drive under a folder where drives are mounted: without it, the path
     /// is not one that was never made.
     #[cfg(unix)]
@@ -573,6 +603,7 @@ mod tests {
                     .any(|w| p == Path::new(w))
             }),
             user: "open".into(),
+            owner: Box::new(|_| "root".into()),
         };
         for p in [
             "/Volumes/X",

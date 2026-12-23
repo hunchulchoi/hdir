@@ -1148,7 +1148,17 @@ fn too_many_links(path: &Path) -> String {
 }
 
 fn not_lost(dir: &Path) -> Result<(), String> {
-    if crate::start_files::is_lost(dir) {
+    let is_lost = crate::start_files::is_lost(dir);
+    // a link to nowhere, not a drive
+    #[cfg(unix)]
+    if is_lost {
+        let gone = |d: &&Path| d.is_symlink() && !d.exists();
+        if let Some(link) = dir.ancestors().find(gone) {
+            let to = std::fs::read_link(link).unwrap_or_default();
+            return Err(leads_nowhere(link, &to));
+        }
+    }
+    if is_lost {
         return Err(crate::tr!(
             "{}: 드라이브가 빠져 있음",
             "{}: its drive is not there",
@@ -1161,33 +1171,19 @@ fn not_lost(dir: &Path) -> Result<(), String> {
 /// Make the config folder for a save, but not where its drive is missing.
 /// Blocking.
 pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
-    not_lost(dir)?;
-    std::fs::create_dir_all(real_dir(dir)?).map_err(|e| e.to_string())
+    make_as(dir, false)
 }
 
 /// Make hdir's folder in the cache, for this user alone: whichever part of
 /// hdir makes it, ssh's control sockets go there too, and need that (see
 /// [`crate::session::ensure_control_dir`]). Blocking.
 pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    if !dir.is_dir() {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        // (what is made on the way is as private)
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        not_lost(dir)?;
-        let dir = real_dir(dir)?;
-        let made = builder.create(&dir).and_then(|()| {
-            // (an odd umask takes from what this user may do, too)
-            std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&dir)?
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-        });
-        return made.map_err(|e| e.to_string());
-    }
-    make_dir(dir)
+    make_as(dir, true)
+}
+
+fn make_as(dir: &Path, private: bool) -> Result<(), String> {
+    not_lost(dir)?;
+    crate::platform::make_dirs(&real_dir(dir)?, private).map_err(|e| e.to_string())
 }
 
 /// The config folder to write in: for root where its links were seen to lead.
@@ -1268,6 +1264,8 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
+        } else if let Some(folder) = real.parent() {
+            crate::platform::hand_over(&file, folder);
         }
         file.sync_all()?;
         drop(file);
@@ -2016,6 +2014,82 @@ cmd = "x {}"
         assert_eq!(fs::read_to_string(at("drive/file")).unwrap(), "x");
         std::os::unix::fs::symlink("loop", at("loop")).unwrap();
         write_through(&at("loop"), "x").unwrap_err();
+    }
+
+    /// `sudo hdir` with the home of a user, before that user ran hdir. Only
+    /// root can give files away: nothing is checked elsewhere (`fakeroot` and
+    /// a container do).
+    #[cfg(unix)]
+    #[test]
+    fn what_sudo_hdir_makes_at_home_is_the_users() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+        const USER: (u32, u32) = (12345, 12346);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        if chown(&home, Some(USER.0), Some(USER.1)).is_err() {
+            return;
+        }
+        let of = |p: &Path| p.symlink_metadata().map(|m| (m.uid(), m.gid())).unwrap();
+        let cfg = home.join(".config/hdir");
+        make_dir(&cfg).unwrap();
+        write_through(&cfg.join("visits.toml"), "x").unwrap();
+        let bak = {
+            fs::write(cfg.join("favorites.toml"), "x").unwrap();
+            chown(cfg.join("favorites.toml"), Some(USER.0), Some(USER.1)).unwrap();
+            crate::places::backup_broken(&cfg).unwrap()
+        };
+        let cache = home.join(".cache/hdir");
+        crate::update::keep_answer_in(&cache);
+        crate::restore::note_failure_in(&cache);
+        for made in [
+            ".config",
+            ".config/hdir",
+            ".config/hdir/visits.toml",
+            ".cache",
+            ".cache/hdir",
+            ".cache/hdir/update-check-site",
+            ".cache/hdir/last-place-error",
+        ] {
+            assert_eq!(of(&home.join(made)), USER, "{made}");
+        }
+        assert_eq!(of(&bak), USER);
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cache), 0o700);
+        assert_eq!(mode(&cfg.join("visits.toml")), 0o600);
+        // in a folder of root's own, it is root's
+        make_dir(&tmp.path().join("root/hdir")).unwrap();
+        write_through(&tmp.path().join("root/hdir/a"), "x").unwrap();
+        for made in ["root", "root/hdir", "root/hdir/a"] {
+            assert_eq!(of(&tmp.path().join(made)).0, 0, "{made}");
+        }
+        // root made this link, but the user can put it anywhere in there
+        symlink("/etc/hosts", home.join("link")).unwrap();
+        assert!(walked(&home.join("link"), 0).is_err());
+        symlink("/etc/hosts", tmp.path().join("link")).unwrap();
+        assert!(walked(&tmp.path().join("link"), 0).is_ok());
+    }
+
+    /// Links that come with the system: `/bin` on Linux, `/var` on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn root_follows_the_links_of_the_system() {
+        for link in ["/bin", "/var"] {
+            let real = Path::new(link).canonicalize().unwrap();
+            assert_eq!(walked(Path::new(link), 0), Ok(real), "{link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_broken_link_is_not_called_a_missing_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("gone", tmp.path().join("link")).unwrap();
+        for dir in ["link", "link/hdir"] {
+            let e = make_dir(&tmp.path().join(dir)).unwrap_err();
+            assert!(e.contains("링크가 가리키는 폴더가 없음"), "{e}");
+            assert!(e.ends_with("gone"), "{e}");
+        }
     }
 
     /// Root does not go where a user points it.

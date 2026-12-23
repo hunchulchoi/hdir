@@ -1090,15 +1090,24 @@ fn close_dir(dir: &Path) -> std::io::Result<()> {
         let mode = meta.permissions().mode() & 0o700;
         folder.set_permissions(std::fs::Permissions::from_mode(mode))?;
         if open(&folder.metadata()?) {
+            // (macOS has no such setting)
+            let elsewhere = if cfg!(target_os = "macos") {
+                crate::i18n::t(
+                    "이 디스크에서는 권한을 바꿀 수 없습니다",
+                    "This disk does not keep permissions",
+                )
+            } else {
+                crate::i18n::t(
+                    "이 디스크에서는 권한을 바꿀 수 없으니 XDG_CACHE_HOME을 로컬 디스크의 폴더로 정하세요",
+                    "This disk does not keep permissions: set XDG_CACHE_HOME to a folder on a local disk",
+                )
+            };
             return deny(
                 crate::i18n::t(
                     "권한이 너무 넓음 (0700 필요)",
                     "permissions too open (0700 required)",
                 ),
-                crate::i18n::t(
-                    "이 디스크에서는 권한을 바꿀 수 없으니 XDG_CACHE_HOME을 로컬 디스크의 폴더로 정하세요",
-                    "This disk does not keep permissions: set XDG_CACHE_HOME to a folder on a local disk",
-                ),
+                elsewhere,
             );
         }
     }

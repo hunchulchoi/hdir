@@ -233,6 +233,86 @@ pub fn same_access(file: &fs::File, of: &fs::Metadata) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
+/// Who gets what hdir of user `euid` makes in a folder of `owner` and
+/// `group`; `None`: it stays with who made it. `sudo hdir` may run with the
+/// home of a user, who could not read it otherwise.
+#[cfg(unix)]
+fn heir(euid: u32, owner: u32, group: u32) -> Option<(u32, u32)> {
+    (euid == 0 && owner != 0).then_some((owner, group))
+}
+
+/// Give what was just made in `folder` (it is open as `made`) to whom it
+/// belongs there: see [`heir`]. Best effort.
+#[cfg(unix)]
+pub fn hand_over(made: &fs::File, folder: &Path) {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        return;
+    }
+    let Ok(of) = folder.metadata() else { return };
+    if let Some((owner, group)) = heir(euid, of.uid(), of.gid()) {
+        let _ = fchown(made, Some(owner), Some(group));
+    }
+}
+
+#[cfg(windows)]
+pub fn hand_over(_made: &fs::File, _folder: &Path) {}
+
+/// Make `dir` and what is missing above it, for this user alone if `private`;
+/// each folder goes to whom it belongs ([`hand_over`]).
+pub fn make_dirs(dir: &Path, private: bool) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut maker = fs::DirBuilder::new();
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+    }
+    let _ = private;
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.is_dir())
+        .collect();
+    for dir in missing.into_iter().rev() {
+        match maker.create(dir) {
+            Ok(()) => finish_dir(dir, private),
+            // (another hdir was faster)
+            Err(_) if dir.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn finish_dir(dir: &Path, private: bool) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let opened = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir);
+    let (Ok(made), Some(folder)) = (opened, dir.parent()) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    // whose folder it is in could have put another one of root's there: only
+    // an empty one is changed
+    let own = made.metadata().is_ok_and(|m| m.uid() == euid);
+    if !own || !fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()) {
+        return;
+    }
+    if private {
+        // (an odd umask takes from what this user may do, too)
+        let _ = made.set_permissions(fs::Permissions::from_mode(0o700));
+    }
+    hand_over(&made, folder);
+}
+
+#[cfg(windows)]
+fn finish_dir(_dir: &Path, _private: bool) {}
+
 #[cfg(unix)]
 fn kept_mode(mode: u32, owner: bool, group: bool) -> u32 {
     mode & match (owner, group) {
@@ -855,6 +935,24 @@ mod xattr_sys {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(unix)]
+        #[test]
+        fn what_root_makes_in_the_folder_of_a_user_is_the_users() {
+            for (euid, owner, given) in [
+                (0, 1000, Some((1000, 50))),
+                (0, 0, None),
+                (1000, 1000, None),
+                (1000, 1001, None),
+                (1000, 0, None),
+            ] {
+                assert_eq!(
+                    crate::platform::heir(euid, owner, 50),
+                    given,
+                    "{euid} {owner}"
+                );
+            }
+        }
 
         /// A reader answering size queries and reads from a script of
         /// (size, value) steps, like a value that changes between calls.

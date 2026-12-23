@@ -607,6 +607,7 @@ fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
     let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
+    crate::platform::hand_over(file.as_file(), dir);
     file.persist(path)?;
     Ok(())
 }
