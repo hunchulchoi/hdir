@@ -146,6 +146,7 @@ pub fn prepare_with(
     app.want_splash();
     app.control_path = user.ssh_sockets.unwrap_or_default();
     app.ssh_config_path = ssh_config;
+    app.drive_source = crate::drives::Source::system();
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
     Prepared::Run(Box::new(Launch {

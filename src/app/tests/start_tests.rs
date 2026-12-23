@@ -463,6 +463,7 @@ fn servers_that_come_late_are_taken_in() {
         user: None,
         port: None,
         source: PathBuf::new(),
+        line: 0,
     };
     l.home
         .send(Part::Hosts(vec![host("box")], vec!["ssh warning".into()]))

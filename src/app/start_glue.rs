@@ -60,6 +60,37 @@ impl App {
         }
     }
 
+    /// Read `~/.ssh/config` again, on a worker.
+    pub(super) fn reread_hosts(&self) -> Option<Receiver<Part>> {
+        // (the report of the last run is for the start only)
+        let job = Job {
+            report: None,
+            ..self.read_job(None)
+        };
+        Reads::home_on_worker(job)
+    }
+
+    /// The servers of the ssh config as read just now.
+    pub(super) fn take_hosts(
+        &mut self,
+        hosts: Vec<crate::servers::SshHost>,
+        warnings: Vec<String>,
+    ) {
+        self.settings
+            .warnings
+            .retain(|w| !w.starts_with(no_servers()));
+        // a file that could not be read is not one without hosts
+        if !hosts.is_empty() || warnings.is_empty() {
+            self.ssh_hosts = hosts;
+        }
+        // each is said once, however often the file is read
+        let new: Vec<String> = warnings
+            .into_iter()
+            .filter(|w| !self.settings.warnings.contains(w))
+            .collect();
+        self.late_warnings(new);
+    }
+
     /// Files that are being read already, for [`Self::configure_within`].
     pub fn reads_began(&mut self, config_dir: Option<PathBuf>, reads: Reads) {
         self.start.early = Some((config_dir, reads));
@@ -316,13 +347,7 @@ impl App {
                     }
                 }
             }
-            Part::Hosts(hosts, warnings) => {
-                self.settings
-                    .warnings
-                    .retain(|w| !w.starts_with(no_servers()));
-                self.ssh_hosts = hosts;
-                self.late_warnings(warnings);
-            }
+            Part::Hosts(hosts, warnings) => self.take_hosts(hosts, warnings),
             Part::Report(report) => {
                 if let Some(e) = report {
                     self.say_place_unsaved(&e);

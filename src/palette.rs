@@ -43,8 +43,8 @@ pub fn offer(action: Action) -> Offer {
         Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden
         | View | Edit | Copy | Move | Mkdir | NewFile | Rename | Delete | TrashView | Menu
         | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight
-        | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
-        | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
+        | Locations | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
+        | Aliases | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker
         | Services | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1
@@ -132,6 +132,7 @@ pub const ORDER: &[Action] = &{
         FocusRight,
         ConnectLeft,
         ConnectRight,
+        Locations,
         Sort,
         ToggleHidden,
         CycleColumns,
@@ -520,6 +521,7 @@ mod tests {
             ToggleMode,
             ConnectLeft,
             ConnectRight,
+            Locations,
             OpenWith,
             Favorites,
             History,

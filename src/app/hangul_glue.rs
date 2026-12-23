@@ -182,8 +182,9 @@ impl App {
         if self.rename.is_some() {
             return false;
         }
-        if self.menu.is_some() {
-            return true;
+        if let Some(menu) = &self.menu {
+            // the drives and servers list is narrowed by typing
+            return !menu.filters_by_typing();
         }
         if self.follow_takes_keys() {
             return !self.follow.as_ref().is_some_and(|f| f.typing());

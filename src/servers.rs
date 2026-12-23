@@ -16,6 +16,8 @@ pub struct SshHost {
     pub port: Option<u16>,
     /// File the host came from (empty when produced by `parse_ssh_config` alone).
     pub source: PathBuf,
+    /// Line of its `Host` line in `source` (from 1; 0 = unknown).
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -27,6 +29,9 @@ pub struct ServerConfig {
     pub theme: Option<String>,
     #[serde(rename = "match")]
     pub match_glob: Option<String>,
+    /// Line of the entry in `config.toml` (from 1; 0 = unknown).
+    #[serde(skip)]
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +139,7 @@ pub fn parse_ssh_config(text: &str, base_dir: &Path) -> (Vec<SshHost>, Vec<PathB
                         user: None,
                         port: None,
                         source: PathBuf::new(),
+                        line: n + 1,
                     });
                     current.push(hosts.len() - 1);
                 }
@@ -606,6 +612,28 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("depth")), "{w:?}");
     }
 
+    #[test]
+    fn hosts_keep_the_file_and_line_of_their_host_line() {
+        let d = tempfile::tempdir().unwrap();
+        let ssh = d.path().join("my ssh '설정'");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "# top\n\nHost web db\n  User a\nInclude more\nHost last\n",
+        )
+        .unwrap();
+        fs::write(ssh.join("more"), "\nHost inner\n").unwrap();
+        let (hosts, _) = load_ssh_config(&ssh.join("config"));
+        let at = |a: &str| {
+            let h = hosts.iter().find(|h| h.alias == a).unwrap();
+            (h.source.clone(), h.line)
+        };
+        assert_eq!(at("web"), (ssh.join("config"), 3));
+        assert_eq!(at("db"), (ssh.join("config"), 3));
+        assert_eq!(at("last"), (ssh.join("config"), 6));
+        assert_eq!(at("inner"), (ssh.join("more"), 2));
+    }
+
     fn ssh(alias: &str) -> SshHost {
         SshHost {
             alias: alias.into(),
@@ -613,6 +641,7 @@ mod tests {
             user: None,
             port: None,
             source: PathBuf::new(),
+            line: 0,
         }
     }
 

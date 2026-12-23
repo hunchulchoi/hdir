@@ -69,6 +69,8 @@ pub enum Action {
     ToggleMode,
     ConnectLeft,
     ConnectRight,
+    /// The drives and servers for the active panel.
+    Locations,
     OpenWith,
     /// The favorite folders list (F11).
     Favorites,

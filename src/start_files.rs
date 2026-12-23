@@ -174,6 +174,18 @@ impl Reads {
         Reads { config, home }
     }
 
+    /// Only what is in the home folder, on a worker: the ssh config is read
+    /// again each time the list of servers opens. `None`: no thread.
+    pub fn home_on_worker(job: Job) -> Option<Receiver<Part>> {
+        let (tx, rx) = mpsc::channel();
+        let began = Instant::now();
+        let worker = std::thread::Builder::new().name("hdir-home".into());
+        worker
+            .spawn(move || job.home(Some(began), &tx))
+            .ok()
+            .map(|_| rx)
+    }
+
     /// Read on workers. One that cannot start reads here instead.
     pub fn on_workers(job: &Job) -> Reads {
         let spawn = |name: &str, read: fn(&Job, Option<Instant>, &Sender<Part>)| {

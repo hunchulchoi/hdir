@@ -1312,6 +1312,27 @@ pub fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
+/// A `/proc/self/mountinfo` field with its `\040`-style escapes undone.
+pub fn unescape_mount_field(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let oct = raw.get(i + 1..i + 4).ok_or("cut escape")?;
+        if !oct.iter().all(|d| (b'0'..=b'7').contains(d)) {
+            return Err("bad escape");
+        }
+        let v = oct.iter().fold(0u32, |a, d| a * 8 + u32::from(d - b'0'));
+        out.push(u8::try_from(v).map_err(|_| "escape out of range")?);
+        i += 4;
+    }
+    Ok(out)
+}
+
 /// The mount points in the text of `/proc/self/mountinfo`: the fifth field
 /// of each line, with `\040`-style escapes undone. Anything that does not
 /// look like a mount table is an error, never a guess.
@@ -1324,22 +1345,7 @@ pub fn parse_mountinfo(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let bad = |why: &str| format!("mountinfo line {}: {why}", n + 1);
         let mut fields = line.split(|&b| b == b' ');
         let raw = fields.nth(4).ok_or_else(|| bad("too few fields"))?;
-        let mut point = Vec::with_capacity(raw.len());
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] != b'\\' {
-                point.push(raw[i]);
-                i += 1;
-                continue;
-            }
-            let oct = raw.get(i + 1..i + 4).ok_or_else(|| bad("cut escape"))?;
-            if !oct.iter().all(|d| (b'0'..=b'7').contains(d)) {
-                return Err(bad("bad escape"));
-            }
-            let v = oct.iter().fold(0u32, |a, d| a * 8 + u32::from(d - b'0'));
-            point.push(u8::try_from(v).map_err(|_| bad("escape out of range"))?);
-            i += 4;
-        }
+        let point = unescape_mount_field(raw).map_err(bad)?;
         if point.first() != Some(&b'/') {
             return Err(bad("the mount point is not a path"));
         }
