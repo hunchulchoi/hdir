@@ -47,7 +47,8 @@ pub fn is_single(term_width: u16, threshold: u16, user: Override) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
     Two,
-    /// Only this side (0 left, 1 right): the active one.
+    /// Only this side (0 left, 1 right): the active one. A quick view may
+    /// still stand beside it.
     One(usize),
 }
 
@@ -126,12 +127,14 @@ pub fn compute(input: &Input) -> PanelsLayout {
     let active = input.active.min(1);
     let single = is_single(input.term_width, input.threshold, input.user);
     // no room to put a view beside a panel
-    let no_side = single || input.term_width < QUICK_VIEW_MIN_WIDTH;
+    let cramped = input.term_width < QUICK_VIEW_MIN_WIDTH;
+    let no_side = single || cramped;
     let halves = split(input.screen, input.body);
     let other = match input.view {
         None => Place::Closed,
-        // Dev has its own preview area and no quick view
-        Some(OtherView::QuickView) if no_side || input.screen == Mode::Dev => Place::Hidden,
+        // Dev has its own preview area and no quick view. The user turned
+        // it on: one panel or not, it keeps its half while there is room
+        Some(OtherView::QuickView) if cramped || input.screen == Mode::Dev => Place::Hidden,
         Some(OtherView::QuickView) => Place::Side(halves[1 - active]),
         Some(_) if !no_side => Place::Side(halves[1 - active]),
         Some(_) if input.input_open => Place::Hidden,
@@ -142,12 +145,13 @@ pub fn compute(input: &Input) -> PanelsLayout {
     } else {
         halves.map(Some)
     };
-    if single {
-        panels[active] = Some(input.body);
-    }
     match other {
         Place::Full => panels = [None, None],
-        Place::Side(_) => panels[1 - active] = None,
+        Place::Side(_) => {
+            panels = [None, None];
+            panels[active] = Some(halves[active]);
+        }
+        Place::Closed | Place::Hidden if single => panels[active] = Some(input.body),
         Place::Closed | Place::Hidden => {}
     }
     PanelsLayout {
@@ -350,16 +354,50 @@ mod tests {
         }
     }
 
+    /// The user asked for it: it keeps its half down to 60 columns, also
+    /// where one panel is the rule.
     #[test]
-    fn quick_view_is_hidden_in_single_mode() {
-        for input_open in [false, true] {
+    fn quick_view_keeps_its_half_beside_the_one_panel() {
+        let halves = |w: u16| {
+            let left = w / 2;
+            [Rect::new(0, 3, left, 20), Rect::new(left, 3, w - left, 20)]
+        };
+        let cases = [
+            (60, DEFAULT_SINGLE_WIDTH, Override::Auto),
+            (79, DEFAULT_SINGLE_WIDTH, Override::Auto),
+            (200, DEFAULT_SINGLE_WIDTH, Override::One),
+            (200, 0, Override::One),
+        ];
+        for (w, threshold, user) in cases {
+            for active in 0..2 {
+                for input_open in [false, true] {
+                    let l = compute(&Input {
+                        view: Some(OtherView::QuickView),
+                        threshold,
+                        user,
+                        active,
+                        input_open,
+                        ..input(w)
+                    });
+                    assert_eq!(l.mode, PanelMode::One(active), "{w}");
+                    assert_eq!(l.other, Place::Side(halves(w)[1 - active]), "{w}");
+                    assert_eq!(l.panels[active], Some(halves(w)[active]), "{w}");
+                    assert_eq!(l.panels[1 - active], None, "{w}");
+                    assert_eq!(l.label(), Some(["1/2", "2/2"][active]), "{w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn under_60_columns_quick_view_is_hidden_and_the_panel_is_whole() {
+        for w in [20, 59] {
             let l = compute(&Input {
                 view: Some(OtherView::QuickView),
-                input_open,
-                ..input(79)
+                ..input(w)
             });
-            assert_eq!(l.other, Place::Hidden);
-            assert_eq!(widths(&l), [Some(79), None]);
+            assert_eq!(l.other, Place::Hidden, "{w}");
+            assert_eq!(widths(&l), [Some(w), None], "{w}");
         }
     }
 
