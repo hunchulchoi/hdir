@@ -95,7 +95,7 @@ fn same(a: &Row, b: &Row) -> bool {
 
 impl Places {
     /// The reads of the mount list and of the ssh config that are alive.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn live_reads(&self) -> (usize, usize) {
         let count = |c: &Arc<AtomicUsize>| c.load(Ordering::SeqCst);
         (count(&self.list_reads), count(&self.host_reads))
