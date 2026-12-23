@@ -74,6 +74,7 @@ pub fn env(dir: &Path, fake: Arc<Fake>, exe: &str) -> Env {
         system: fake,
         exe: Some(PathBuf::from(exe)),
         cargo_bin: Some(PathBuf::from("/home/me/.cargo/bin")),
+        brew_prefixes: Vec::new(),
         state: Some(dir.join("상태 'x'").join("update-check")),
         current: Version(0, 1, 1),
         windows: false,
@@ -644,14 +645,14 @@ fn without_a_terminal_the_commands_are_only_shown() {
 }
 
 #[test]
-fn the_version_line_of_both_programs_is_read_back() {
+fn the_version_line_is_read_back() {
     let line = format!("{}\n", crate::cli::version_line());
     assert_eq!(line, format!("hdir {}\n", crate::VERSION));
     assert_eq!(printed_version(line.as_bytes()), Some(v(crate::VERSION)));
 }
 
 #[test]
-fn hdir_gui_asked_for_its_version_ends_before_the_window() {
+fn the_version_flag_ends_the_start_of_hdir_gui() {
     use crate::startup::{Prepared, Program, UserDirs, prepare_with};
     for flag in ["--version", "-V"] {
         let got = prepare_with(
@@ -711,4 +712,87 @@ fn the_kept_answers_of_hdir_and_hdir_gui_both_survive() {
         );
     }
     assert_eq!(fake.curls(), 2);
+}
+
+/// brew's `Cellar` may be a link to a folder of any name, or be in brew's own
+/// repository: neither has the links of the prefix beside it.
+#[cfg(unix)]
+#[test]
+fn homebrew_is_known_wherever_its_cellar_is() {
+    use std::os::unix::fs::symlink;
+    for (gui, name) in [(false, "hdir"), (true, "hdir-gui")] {
+        for (real, receipt) in [("큰 디스크/brew's", true), ("repo/Cellar", false)] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().canonicalize().unwrap();
+            let keg = root.join(real).join(name).join("0.1.1");
+            std::fs::create_dir_all(keg.join("bin")).unwrap();
+            let exe = keg.join("bin").join(name);
+            std::fs::write(&exe, "").unwrap();
+            if receipt {
+                std::fs::write(keg.join("INSTALL_RECEIPT.json"), "{}").unwrap();
+            }
+            let (prefix, other) = (root.join("prefix"), root.join("other"));
+            for p in [&prefix, &other] {
+                std::fs::create_dir_all(p.join("bin")).unwrap();
+            }
+            symlink(root.join(real), prefix.join("Cellar")).unwrap();
+            let link = prefix.join("bin").join(name);
+            symlink(&exe, &link).unwrap();
+            // another installation, not this one
+            std::fs::write(other.join("theirs"), "").unwrap();
+            symlink(other.join("theirs"), other.join("bin").join(name)).unwrap();
+            let fake = Fake::answering("url \"https://x/refs/tags/v0.1.3.tar.gz\"");
+            let program = |started: &Path, prefixes: &[&PathBuf]| {
+                let mut e = env(t.path(), fake.clone(), started.to_str().unwrap());
+                e.brew_prefixes = prefixes.iter().map(|p| p.to_path_buf()).collect();
+                let r = check(&e, 1000, false);
+                assert_eq!(r.newer, Some((v("0.1.3"), Installed::Brew { gui })));
+                r.program.unwrap()
+            };
+            assert_eq!(program(&exe, &[&other, &prefix]), link);
+            // macOS says how it was started
+            assert_eq!(program(&link, &[]), link);
+            // ... which may be a link that stays with this version
+            let own = root.join("own");
+            symlink(&exe, &own).unwrap();
+            assert_eq!(program(&own, &[&other, &prefix]), link);
+        }
+    }
+}
+
+/// A folder that only looks like a keg.
+#[test]
+fn a_folder_without_a_receipt_is_not_homebrew() {
+    let t = tempfile::tempdir().unwrap();
+    let keg = t.path().join("hdir").join("0.1.1");
+    std::fs::create_dir_all(keg.join("bin")).unwrap();
+    let exe = keg.join("bin").join("hdir");
+    assert_eq!(installed_by_path(&exe, None), None);
+    std::fs::write(keg.join("INSTALL_RECEIPT.json"), "{}").unwrap();
+    assert_eq!(
+        installed_by_path(&exe, None),
+        Some(Installed::Brew { gui: false })
+    );
+    let other = t.path().join("tool").join("1").join("bin");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(t.path().join("tool/1/INSTALL_RECEIPT.json"), "{}").unwrap();
+    assert_eq!(installed_by_path(&other.join("hdir"), None), None);
+}
+
+/// hdir 0.1.9 kept every answer in one file.
+#[test]
+fn the_kept_answer_of_an_older_hdir_is_removed() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3");
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    let old = e.state.clone().unwrap();
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "1000 site 0.1.2\n").unwrap();
+    let r = check(&e, 1001, false);
+    assert_eq!((fake.curls(), r.newer.map(|n| n.0)), (1, Some(v("0.1.3"))));
+    let left: Vec<_> = std::fs::read_dir(old.parent().unwrap())
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["update-check-site"]);
 }

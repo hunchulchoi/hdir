@@ -419,10 +419,14 @@ impl App {
                     "패키지 관리자에 아직 새 버전이 없음: 나중에 다시 시도하세요",
                     "The package manager does not have the new version yet: try again later"
                 ),
-                None => crate::tr!(
-                    "설치된 버전을 확인하지 못함: hdir --version으로 확인하세요",
-                    "Could not check the installed version: see hdir --version"
-                ),
+                None => {
+                    let name = job.program.file_stem().unwrap_or_default();
+                    let name = crate::search_view::clean(&name.to_string_lossy());
+                    crate::tr!(
+                        "설치된 버전을 확인하지 못함: {name} --version으로 확인하세요",
+                        "Could not check the installed version: see {name} --version"
+                    )
+                }
             },
             Ok(Err(e)) => crate::tr!("업데이트 실패: {e}", "Update failed: {e}"),
             Err(e) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
