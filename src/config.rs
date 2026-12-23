@@ -1137,9 +1137,7 @@ fn too_many_links(path: &Path) -> String {
     )
 }
 
-/// Make the config folder for a save, but not where its drive is missing.
-/// Blocking.
-pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
+fn not_lost(dir: &Path) -> Result<(), String> {
     if crate::start_files::is_lost(dir) {
         return Err(crate::tr!(
             "{}: 드라이브가 빠져 있음",
@@ -1147,7 +1145,30 @@ pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    Ok(())
+}
+
+/// Make the config folder for a save, but not where its drive is missing.
+/// Blocking.
+pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
+    not_lost(dir)?;
     std::fs::create_dir_all(real_dir(dir)?).map_err(|e| e.to_string())
+}
+
+/// Make hdir's folder in the cache, for this user alone: whichever part of
+/// hdir makes it, ssh's control sockets go there too, and need that (see
+/// [`crate::session::ensure_control_dir`]). Blocking.
+pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    if !dir.is_dir() {
+        use std::os::unix::fs::DirBuilderExt;
+        // (what is made on the way is as private)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        not_lost(dir)?;
+        return builder.create(real_dir(dir)?).map_err(|e| e.to_string());
+    }
+    make_dir(dir)
 }
 
 /// The config folder to write in: for root where its links were seen to lead.

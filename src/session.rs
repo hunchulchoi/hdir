@@ -996,59 +996,110 @@ pub fn control_path(cache_dir: Option<&Path>, uid: u32) -> PathBuf {
 
 /// Create the control socket directory with mode 0700. An existing directory
 /// is only accepted when it is a real directory (never a symlink) owned by the
-/// current user without group/other access; it is never chmod-ed.
+/// current user. One that is open to others is closed: older hdir made it so
+/// when the update check came first. If others could write in it and something
+/// of theirs is there, it is refused.
 pub fn ensure_control_dir(path: &Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        match std::fs::symlink_metadata(dir) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)?;
-            }
-            Err(e) => return Err(e),
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
         }
-        // Checked after creation too, so a racing symlink is caught.
-        check_private_dir(&std::fs::symlink_metadata(dir)?, dir)
+        Err(e) => return Err(e),
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    // Checked after creation too, so a racing symlink is caught.
+    #[cfg(unix)]
+    close_dir(dir)?;
+    Ok(())
 }
 
+/// Whether nothing in a folder of mode `mode` can be from another user than
+/// `uid`: others could not write in it, or no owner of what is there is one
+/// (root is none: it can do anything anyway).
 #[cfg(unix)]
-fn check_private_dir(m: &std::fs::Metadata, dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+fn no_strangers(mode: u32, uid: u32, mut owners: impl Iterator<Item = u32>) -> bool {
+    mode & 0o022 == 0 || owners.all(|o| o == uid || o == 0)
+}
+
+/// The owners of what is in `dir`. What goes away meanwhile is left out.
+#[cfg(unix)]
+fn owners_in(dir: &Path) -> std::io::Result<Vec<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut owners = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        match entry?.metadata() {
+            Ok(m) => owners.push(m.uid()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(owners)
+}
+
+/// Accept `dir` for sockets, closed to others (see [`ensure_control_dir`]).
+#[cfg(unix)]
+fn close_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let deny = |why: &str| {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("{}: {why}", dir.display()),
         ))
     };
-    if !m.is_dir() {
-        return deny(crate::i18n::t(
-            "실제 디렉터리가 아님",
-            "not a real directory",
-        ));
-    }
     // SAFETY: getuid has no preconditions and cannot fail.
-    if m.uid() != unsafe { libc::getuid() } {
-        return deny(crate::i18n::t("소유자가 다름", "owned by someone else"));
+    let uid = unsafe { libc::getuid() };
+    let not_ours = || deny(crate::i18n::t("소유자가 다름", "owned by someone else"));
+    // (one of another user may not even open)
+    let seen = std::fs::symlink_metadata(dir)?;
+    if seen.is_dir() && seen.uid() != uid {
+        return not_ours();
     }
-    if m.permissions().mode() & 0o077 != 0 {
+    // what is looked at is what is changed
+    let opened = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir);
+    let folder = match opened {
+        Ok(f) => f,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return deny(crate::i18n::t(
+                "실제 디렉터리가 아님",
+                "not a real directory",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = folder.metadata()?;
+    if meta.uid() != uid {
+        return not_ours();
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    // closed first: nothing can be put in after it was looked through
+    let set = |mode| folder.set_permissions(std::fs::Permissions::from_mode(mode));
+    set(mode & 0o700)?;
+    if folder.metadata()?.permissions().mode() & 0o077 != 0 {
         return deny(crate::i18n::t(
             "권한이 너무 넓음 (0700 필요)",
             "permissions too open (0700 required)",
         ));
     }
-    Ok(())
+    let owners = owners_in(dir);
+    if matches!(&owners, Ok(o) if no_strangers(mode, uid, o.iter().copied())) {
+        return Ok(());
+    }
+    // open again, or the next time would take it for a good one
+    set(mode)?;
+    owners?;
+    deny(crate::i18n::t(
+        "다른 사용자의 파일이 있음 (폴더를 지우면 새로 만듦)",
+        "has files of another user (remove the folder, and it is made anew)",
+    ))
 }
 
 /// Is the ControlMaster for `t` alive (`ssh -O check` exits 0)?
@@ -1467,21 +1518,115 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ensure_control_dir_refuses_loose_permissions_without_chmod() {
+    fn ensure_control_dir_closes_a_folder_that_was_made_too_open() {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("loose");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(ensure_control_dir(&dir.join("cm-%C")).is_err());
-        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o755);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(ensure_control_dir(&dir.join("cm-%C")).is_err());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(
-            ensure_control_dir(&dir.join("cm-%C")).is_ok(),
-            "stricter is fine"
-        );
+        let sock = dir.join("cm-%C");
+        std::fs::write(dir.join("update-check-site"), "").unwrap();
+        let mode = || dir.metadata().unwrap().permissions().mode() & 0o777;
+        for (open, left) in [
+            (0o755, 0o700),
+            (0o775, 0o700),
+            (0o777, 0o700),
+            (0o701, 0o700),
+            (0o500, 0o500), // stricter is fine
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(open)).unwrap();
+            ensure_control_dir(&sock).unwrap();
+            assert_eq!(mode(), left, "{open:o}");
+        }
+    }
+
+    /// In a folder that others could write in, a socket may be theirs.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_a_file_of_another_user_is_refused_once_others_could_write() {
+        for (mode, owners, ok) in [
+            (0o755, [1000, 1000], true),
+            (0o775, [1000, 1000], true),
+            (0o775, [1000, 1001], false),
+            (0o757, [1002, 1000], false),
+            (0o775, [1000, 0], true),
+            (0o700, [1000, 1001], true),
+            (0o755, [1000, 1001], true),
+        ] {
+            let safe = no_strangers(mode, 1000, owners.into_iter());
+            assert_eq!(safe, ok, "{mode:o} {owners:?}");
+        }
+    }
+
+    /// Only root can make a file of another user: tried where the tests run as
+    /// root, and nothing is checked elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_folder_is_left_open_as_it_was() {
+        use std::os::unix::fs::{PermissionsExt, chown};
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        let planted = dir.join("cm-x");
+        std::fs::write(&planted, "").unwrap();
+        if chown(&planted, Some(12345), None).is_err() {
+            return;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        for _ in 0..2 {
+            assert!(ensure_control_dir(&dir.join("cm-%C")).is_err());
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o777);
+        }
+        std::fs::remove_file(&planted).unwrap();
+        ensure_control_dir(&dir.join("cm-%C")).unwrap();
+        chown(&dir, Some(12345), None).unwrap();
+        let e = ensure_control_dir(&dir.join("cm-%C")).unwrap_err();
+        assert!(e.to_string().contains("소유자가 다름"), "{e}");
+    }
+
+    /// The order on a new computer: the first start checks for an update, and
+    /// a server is opened later. The umask is of the whole process, so each is
+    /// tried in one of its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_update_check_leaves_a_folder_that_ssh_can_use() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HDIR_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "session::tests::the_update_check_leaves_a_folder_that_ssh_can_use";
+            for umask in ["022", "002", "000"] {
+                let out = std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "umask \"$1\"; exec \"$2\" --exact \"$3\"",
+                        "sh",
+                        umask,
+                    ])
+                    .arg(std::env::current_exe().unwrap())
+                    .arg(name)
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success(), "{umask}: {text}");
+                assert!(text.contains("1 passed"), "{umask}: {text}");
+            }
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let writers: [fn(&Path); 2] = [
+            crate::update::keep_answer_in,
+            crate::restore::note_failure_in,
+        ];
+        for (n, write) in writers.iter().enumerate() {
+            let dir = t.path().join(format!("cache {n}/hdir"));
+            write(&dir);
+            assert!(dir.read_dir().unwrap().next().is_some());
+            let mode = dir.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{mode:o}");
+            ensure_control_dir(&dir.join("cm-%C")).unwrap();
+            // and once more, when it is there
+            write(&dir);
+        }
     }
 
     // ---- timeouts ----
@@ -2188,16 +2333,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn private_dir_refusal_in_english() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let m = std::fs::symlink_metadata(d.path()).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path(), &link).unwrap();
         let e = crate::i18n::with_lang(crate::i18n::Lang::En, || {
-            check_private_dir(&m, d.path()).unwrap_err().to_string()
+            close_dir(&link).unwrap_err().to_string()
         });
-        assert!(e.contains("permissions too open (0700 required)"), "{e}");
-        let ko = check_private_dir(&m, d.path()).unwrap_err().to_string();
-        assert!(ko.contains("권한이 너무 넓음"), "{ko}");
+        assert!(e.contains("not a real directory"), "{e}");
+        let ko = close_dir(&link).unwrap_err().to_string();
+        assert!(ko.contains("실제 디렉터리가 아님"), "{ko}");
     }
 
     #[test]
