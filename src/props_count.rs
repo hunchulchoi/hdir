@@ -529,7 +529,9 @@ mod tests {
         fs::create_dir_all(d.join("sub dir")).unwrap();
         fs::write(d.join("a b"), vec![0; 1000]).unwrap();
         fs::write(d.join("한글"), vec![0; 500]).unwrap();
-        fs::write(d.join("sub dir/\"q\""), vec![0; 36]).unwrap();
+        // Windows allows no double quote in a name.
+        let quoted = if cfg!(windows) { "'q'" } else { "\"q\"" };
+        fs::write(d.join("sub dir").join(quoted), vec![0; 36]).unwrap();
         (t, d)
     }
 
