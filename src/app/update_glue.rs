@@ -289,9 +289,9 @@ impl App {
             "New version {version} (now {current})"
         )];
         let title = crate::i18n::t("업데이트", "Update hdir");
-        let commands = match crate::update::plan(how, version, windows, root) {
-            Plan::Run(commands) if terminal => commands,
-            Plan::Run(commands) | Plan::AfterQuit(commands) => {
+        let commands = match crate::update::plan(how, version, windows, root).in_front(terminal) {
+            Plan::Run(commands) => commands,
+            Plan::AfterQuit(commands) => {
                 lines.push(
                     crate::i18n::t(
                         "여기서는 실행할 수 없음. hdir를 끝낸 뒤 실행하세요:",

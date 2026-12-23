@@ -510,3 +510,27 @@ fn the_palette_and_the_leader_menu_offer_it_without_a_key_of_its_own() {
         assert!(help.iter().any(|l| l.contains("check = false")), "{help:?}");
     });
 }
+
+#[test]
+fn the_window_from_homebrew_shows_its_own_formula_and_runs_nothing() {
+    with_lang(Lang::Ko, || {
+        let exe = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";
+        let mut t = setup_with(exe, Fake::answering(&formula("0.1.3")), "", |e| {
+            e.terminal = false;
+        });
+        settle(&mut t.app);
+        ask(&mut t.app);
+        let text = dialog_text(&t.app);
+        for want in [
+            "hdir를 끝낸 뒤 실행하세요:",
+            "brew update",
+            "brew upgrade hunchulchoi/tap/hdir-gui",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        press(&mut t.app, 'y');
+        assert!(t.app.dialog.is_none(), "the notice is closed");
+        assert!(t.app.pending_update.is_none() && !t.app.has_pending_run());
+        assert!(t.shell.log.lock().unwrap().is_empty());
+    });
+}

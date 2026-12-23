@@ -18,6 +18,9 @@ pub const SITE_URL: &str = "https://hunchulchoi.github.io/hdir/latest.txt";
 /// The Homebrew formula: updated a little after the release.
 pub const FORMULA_URL: &str =
     "https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb";
+/// The formula that installs only `hdir-gui`, with its own version.
+pub const GUI_FORMULA_URL: &str =
+    "https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir-gui.rb";
 /// Where to get hdir when there is no command for it.
 pub const RELEASES_URL: &str = "https://github.com/hunchulchoi/hdir/releases";
 const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
@@ -76,6 +79,7 @@ impl fmt::Display for Version {
 pub enum Source {
     Site,
     Formula,
+    GuiFormula,
 }
 
 impl Source {
@@ -83,6 +87,7 @@ impl Source {
         match self {
             Source::Site => SITE_URL,
             Source::Formula => FORMULA_URL,
+            Source::GuiFormula => GUI_FORMULA_URL,
         }
     }
 
@@ -90,6 +95,7 @@ impl Source {
         match self {
             Source::Site => "site",
             Source::Formula => "formula",
+            Source::GuiFormula => "gui-formula",
         }
     }
 
@@ -100,7 +106,7 @@ impl Source {
                 let line = text.strip_suffix('\n').unwrap_or(text);
                 Version::parse(line.strip_suffix('\r').unwrap_or(line))
             }
-            Source::Formula => text.lines().find_map(|l| {
+            Source::Formula | Source::GuiFormula => text.lines().find_map(|l| {
                 let url = l.trim().strip_prefix("url \"")?.strip_suffix('"')?;
                 let tag = url.rsplit_once("/tags/v")?.1;
                 Version::parse(tag.strip_suffix(".tar.gz")?)
@@ -143,7 +149,10 @@ pub fn curl_argv(url: &str) -> Vec<OsString> {
 /// How the running program got onto this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installed {
-    Brew,
+    /// `gui`: by the `hdir-gui` formula, not the `hdir` one.
+    Brew {
+        gui: bool,
+    },
     Deb,
     Rpm,
     /// `gui`: `hdir-gui` is installed beside it.
@@ -155,11 +164,21 @@ pub enum Installed {
     Other,
 }
 
+/// The Homebrew formula, which is also the name of its program.
+fn brew_name(gui: bool) -> &'static str {
+    if gui { "hdir-gui" } else { "hdir" }
+}
+
 /// What the path alone says. `None`: ask the package database.
 pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Installed> {
     let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
-    if parts.windows(2).any(|w| w[0] == "Cellar" && w[1] == "hdir") {
-        return Some(Installed::Brew);
+    // whole path parts: `hdir-gui` is not `hdir` with something after it
+    let formula = parts.windows(2).find_map(|w| {
+        let gui = w[1] == brew_name(true);
+        (w[0] == "Cellar" && (gui || w[1] == brew_name(false))).then_some(gui)
+    });
+    if let Some(gui) = formula {
+        return Some(Installed::Brew { gui });
     }
     let built = |p: &std::ffi::OsStr| p == "debug" || p == "release";
     // `target/debug`, `target/<triple>/release`
@@ -219,6 +238,17 @@ pub enum Plan {
     Page,
 }
 
+impl Plan {
+    /// Without a terminal (the `hdir-gui` window) nothing is run: the commands
+    /// would have nowhere to show their output or ask for a password.
+    pub fn in_front(self, terminal: bool) -> Plan {
+        match self {
+            Plan::Run(commands) if !terminal => Plan::AfterQuit(commands),
+            plan => plan,
+        }
+    }
+}
+
 pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan {
     let argv = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
     let admin = |a: &[&str]| -> Vec<OsString> {
@@ -226,10 +256,13 @@ pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan
         sudo.iter().chain(a).map(OsString::from).collect()
     };
     match how {
-        Installed::Brew => Plan::Run(vec![
-            argv(&["brew", "update"]),
-            argv(&["brew", "upgrade", "hunchulchoi/tap/hdir"]),
-        ]),
+        Installed::Brew { gui } => {
+            let formula = format!("hunchulchoi/tap/{}", brew_name(gui));
+            Plan::Run(vec![
+                argv(&["brew", "update"]),
+                argv(&["brew", "upgrade", &formula]),
+            ])
+        }
         Installed::Deb => Plan::Run(vec![
             admin(&["apt-get", "update"]),
             admin(&["apt-get", "install", "--only-upgrade", "hdir"]),
@@ -257,7 +290,7 @@ pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan
 /// Where to ask for the installed version after the commands.
 /// `exe` is the resolved path of the running program. Homebrew puts the new
 /// version in another Cellar folder (and may remove the old one), so there it
-/// is the `bin/hdir` link of the prefix.
+/// is the formula's link in the `bin` of the prefix.
 pub fn installed_program(exe: &Path, how: Installed) -> PathBuf {
     let prefix = || {
         exe.ancestors()
@@ -265,13 +298,13 @@ pub fn installed_program(exe: &Path, how: Installed) -> PathBuf {
             .parent()
     };
     match how {
-        Installed::Brew => prefix().map(|p| p.join("bin").join("hdir")),
+        Installed::Brew { gui } => prefix().map(|p| p.join("bin").join(brew_name(gui))),
         _ => None,
     }
     .unwrap_or_else(|| exe.to_path_buf())
 }
 
-/// The version in what `hdir --version` prints.
+/// The version in what `hdir --version` (and `hdir-gui --version`) prints.
 pub fn printed_version(out: &[u8]) -> Option<Version> {
     let text = std::str::from_utf8(out).ok()?;
     Version::parse(text.trim_end_matches(['\r', '\n']).strip_prefix("hdir ")?)
@@ -518,10 +551,10 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             program: None,
         };
     }
-    let source = if by_path == Some(Installed::Brew) {
-        Source::Formula
-    } else {
-        Source::Site
+    let source = match by_path {
+        Some(Installed::Brew { gui: false }) => Source::Formula,
+        Some(Installed::Brew { gui: true }) => Source::GuiFormula,
+        _ => Source::Site,
     };
     let kept = env.state.as_deref().and_then(|p| read_kept(p, source));
     // a time ahead of the clock (it went back) is not fresh
