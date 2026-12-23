@@ -177,7 +177,7 @@ fn has_attr(path: &Path, name: &str) -> bool {
 
 /// The reparse tag of a folder that is a reparse point.
 #[cfg(windows)]
-fn reparse_tag(path: &Path) -> Option<u32> {
+pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -306,6 +306,14 @@ impl Rules {
     /// Is `path` a cloud folder, or inside one?
     pub fn inside_cloud(&self, path: &Path) -> bool {
         path.ancestors().any(|a| self.is_cloud(a))
+    }
+
+    /// Does a cloud provider look after what is in `path`? Unlike
+    /// [`Rules::inside_cloud`] this holds in the user's own folders that
+    /// iCloud syncs ("Desktop & Documents"): their files can be away too.
+    pub fn synced(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|a| (self.marks)(a).provider || self.is_cloud(a))
     }
 
     pub fn not_downloaded(&self, path: &Path, md: &Metadata) -> bool {
@@ -606,6 +614,24 @@ mod tests {
         assert!(!cloud(Os::Mac, "Desktop", provider(true)));
         // the marks mean nothing on another system
         assert!(!cloud(Os::Linux, "stuff", provider(false)));
+    }
+
+    #[test]
+    fn a_folder_of_the_user_that_icloud_syncs_is_synced_but_no_cloud_folder() {
+        let marks = |p: &Path| match p {
+            p if p == home().join("Documents") => provider(true),
+            _ => PLAIN,
+        };
+        let rules = Rules::new(
+            Os::Mac,
+            Some(home()),
+            Arc::new(marks),
+            Arc::new(|_, _| false),
+        );
+        let repo = home().join("Documents/work/repo");
+        assert!(rules.synced(&repo) && !rules.inside_cloud(&repo));
+        assert!(rules.synced(&home().join("Library/Mobile Documents/x/y")));
+        assert!(!rules.synced(&home().join("src/repo")));
     }
 
     #[test]

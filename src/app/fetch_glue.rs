@@ -30,6 +30,7 @@ impl App {
                 changed |= p.marks.apply(res);
             }
         }
+        fetcher.keep(self.panels.len());
         let rows = self.page_height.max(1);
         for (idx, p) in self.panels.iter_mut().enumerate() {
             // a folder on this computer, listed: not a remote, archive or
@@ -37,8 +38,10 @@ impl App {
             let shown = self.trash_views.get(idx).is_none_or(Option::is_none);
             if !(on && shown && matches!(p.location, Location::Local) && !p.is_list()) {
                 changed |= p.marks.reset();
+                fetcher.look(idx, None);
                 continue;
             }
+            fetcher.look(idx, Some(&p.cwd));
             let generation = p.listing_gen;
             let off = ui::visible_offset(p.cursor, p.scroll, rows);
             let (lo, hi) = (
