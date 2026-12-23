@@ -232,10 +232,10 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `w` | 작업 목록 | `D` | 영구 삭제 |
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다).
 
@@ -623,6 +623,19 @@ Checksum and compare checksums (leader key) and the properties window check the 
 
 For a folder the properties window (Alt+I) also shows the total size of the files, the size on disk (not on Windows) and the number of files and folders, counted on a worker like the disk usage pane (links not followed, other file systems not entered, hard links once, cloud folders below it and folders not downloaded left out and named; a cloud folder itself is counted); the numbers grow while `counting…` is shown, and closing the window stops the count. A folder on a server shows the one size its `du` gives.
 
+### 한 패널 (좁은 화면)
+
+터미널 너비가 80칸보다 좁으면 활성 패널만 전체 너비로 보여 줍니다(80칸부터는 두 패널). 클래식 화면은 경로 줄 맨 앞에, 개발 모드는 패널 테두리 제목에 `1/2`(왼쪽) 또는 `2/2`(오른쪽)를 붙입니다. Tab으로 다른 쪽을 봅니다. 복사·이동의 대상은 그대로 안 보이는 쪽 패널이고 확인창에 대상 경로가 나옵니다. 창을 넓히면 두 패널이 폴더·커서·선택 그대로 돌아옵니다.
+
+- `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
+- 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스는 한 패널일 때 전체 화면이 됩니다.
+- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
+
+### One panel (narrow terminals)
+
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker and services take the whole screen. When the other panel is not visible (one panel, or quick view or a side view in its place), an alias with `{other}` shows the expanded command and asks first.
+
 ### 정보 열 (넓은 화면)
 
 클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
@@ -707,7 +720,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 `restore`는 닫았다가 다시 열 때 마지막 위치로 돌아갈지 정합니다. 값은 `"gui"`(기본, `hdir-gui` 창만 돌아가고 터미널 `hdir`는 지금 폴더에서 시작), `true`(터미널 `hdir`의 오른쪽 패널도), `false`(둘 다 안 함)입니다. 프로그램은 돌아가는 설정일 때만 종료할 때 저장하므로, 기본 설정으로 터미널에서 쓴 것이 창이 저장한 위치를 덮어쓰지 않고, `false`이면 아무것도 기록하지 않습니다. 정상 종료 때 두 패널의 로컬 폴더, 각 패널의 커서가 있던 이름, 활성 패널을 설정 폴더의 `last-place.toml`에 씁니다(임시 파일에 쓴 뒤 바꿔치기하므로 두 창이 동시에 닫혀도 마지막 것이 남고 반쯤 쓰인 파일은 없으며, 최대 2초 기다리고 실패해도 종료는 막지 않고 알립니다. `hdir-gui` 창은 다음에 시작할 때 알리며, 그때까지 캐시 폴더의 `hdir/last-place-error`에 이유를 둡니다). 크래시나 `kill -9`처럼 비정상 종료하면 저장하지 않으므로 이전에 저장한 위치가 그대로 남습니다. 원격·압축 파일·찾은 파일 패널은 그 패널의 마지막 로컬 폴더(압축 파일은 그것이 든 폴더, 찾은 파일은 검색한 폴더)를, 휴지통 보기는 그 아래 폴더를 저장합니다. 명령줄에 폴더를 주면 왼쪽 패널은 그 폴더가 이기고(활성 패널도 왼쪽), 오른쪽 패널은 그대로 저장된 위치로 돌아갑니다. 저장된 폴더는 창을 띄운 뒤 워커에서 확인하므로 끊어진 네트워크 드라이브나 뽑은 디스크가 시작을 막지 않습니다. 그동안은 시작 폴더가 보이고, 폴더가 없으면 가장 가까운 상위 폴더로(그때는 커서 이름 없이), 하나도 없거나 3초 안에 답이 없으면 시작 폴더에 머물며 알립니다. 그렇게 가지 못한 위치는 사용자가 그 패널을 옮기기 전까지 파일에 그대로 남습니다(드라이브가 잠시 빠졌을 때를 위해). 창 크기와 위치는 저장하지 않습니다. `true`여도 터미널 `hdir`(셸 통합으로 실행한 것 포함)의 왼쪽 패널은 셸의 현재 폴더에서 시작하고 활성 패널이 되며, 오른쪽 패널만 마지막 위치로 돌아갑니다. 시작할 때 저절로 돌아간 폴더는 최근 경로와 폴더 점프의 방문 횟수에 세지 않습니다. 이 기능은 `[dir_jump]`의 `history`와 별개입니다. `history = false`여도 `restore`는 마지막 위치 하나(방문 기록이 아님, 실행마다 덮어씀)를 저장하므로, 아무 폴더도 남기고 싶지 않으면 `restore = false`로 끄세요. `last-place.toml`이 깨졌거나 더 새 버전이면 무시하고 평소처럼 시작합니다. `"gui"`·`true`·`false`가 아닌 값은 경고하고 기본값(`"gui"`)을 씁니다.
 
-`[columns]`는 클래식 화면 목록에 보일 열과 그 순서를 정합니다. `classic`은 기본 열 구성이고 `sets`는 Ctrl+L(Alt+L, F9 메뉴)로 넘겨 보는 추가 구성들입니다. 설정이 없으면 지금까지와 똑같은 `["name", "ext", "size", "date", "time"]`입니다. 열 이름은 `name`(이름, 항상 있어야 하며 빠지면 맨 앞에 넣고 경고), `ext`(확장자), `size`(크기, 폴더는 `[ SubDir ]`), `date`, `time`, `mtime`(날짜+시간), `perm`(권한: 유닛스는 `rwxr-xr-x`, setuid/setgid/sticky는 `s`/`t`; Windows 로컬 폴더는 읽기 전용·숨김·시스템·보관 속성 `RHSA`), `owner`(소유자 이름, 유닛스 로컬 폴더만), `link`(심볼릭 링크가 가리키는 경로)입니다. 모르는 이름이나 중복은 경고하고 무시하며, 빈 목록이면 경고하고 기본값을 씁니다. `sets`는 목록의 목록이라 첫 번째가 구성 2, 두 번째가 구성 3이고, 키를 누를 때마다 기본 → 2 → 3 → 기본으로 돕니다. 구성은 패널마다 따로이며 이번 실행에서만 유지되고(설정을 다시 읽어 구성이 줄면 기본으로 돌아감), 기본이 아니면 경로 옆에 `[열 2]`처럼 표시됩니다. `name`은 남는 폭을 모두 쓰고 나머지 열은 제 폭을 가지며, 목록이 좁아지면 `name`을 뺀 열이 오른쪽부터 사라집니다. 기본 구성은 예전과 같은 규칙으로 좁아집니다. 소유자·링크 대상·속성은 폴더를 읽는 작업 스레드가 모으므로 화면을 그릴 때 따로 파일을 읽지 않습니다. 원격 패널은 권한만 보여 주고 소유자·링크 대상은 비워 두며, 압축 파일 안은 권한만 있으면 보여 줍니다. 휴지통 보기와 개발 모드(Ctrl+T) 목록은 이 설정을 따르지 않습니다. 키는 `[keys.bind]`의 `cycle_columns`로 바꿀 수 있습니다.
+`[columns]`는 클래식 화면 목록에 보일 열과 그 순서를 정합니다. `classic`은 기본 열 구성이고 `sets`는 Ctrl+L(Alt+L, F9 메뉴)로 넘겨 보는 추가 구성들입니다. 설정이 없으면 지금까지와 똑같은 `["name", "ext", "size", "date", "time"]`입니다. 열 이름은 `name`(이름, 항상 있어야 하며 빠지면 맨 앞에 넣고 경고), `ext`(확장자), `size`(크기, 폴더는 `[ SubDir ]`), `date`, `time`, `mtime`(날짜+시간), `perm`(권한: 유닛스는 `rwxr-xr-x`, setuid/setgid/sticky는 `s`/`t`; Windows 로컬 폴더는 읽기 전용·숨김·시스템·보관 속성 `RHSA`), `owner`(소유자 이름, 유닛스 로컬 폴더만. 목록이 먼저 뜨고 이름은 찾는 대로 채워짐), `link`(심볼릭 링크가 가리키는 경로)입니다. 모르는 이름이나 중복은 경고하고 무시하며, 빈 목록이면 경고하고 기본값을 씁니다. `sets`는 목록의 목록이라 첫 번째가 구성 2, 두 번째가 구성 3이고, 키를 누를 때마다 기본 → 2 → 3 → 기본으로 돕니다. 구성은 패널마다 따로이며 이번 실행에서만 유지되고(설정을 다시 읽어 구성이 줄면 기본으로 돌아감), 기본이 아니면 경로 옆에 `[열 2]`처럼 표시됩니다. `name`은 남는 폭을 모두 쓰고 나머지 열은 제 폭을 가지며, 목록이 좁아지면 `name`을 뺀 열이 오른쪽부터 사라집니다. 기본 구성은 예전과 같은 규칙으로 좁아집니다. 소유자·링크 대상·속성은 폴더를 읽는 작업 스레드가 모으므로 화면을 그릴 때 따로 파일을 읽지 않습니다. 원격 패널은 권한만 보여 주고 소유자·링크 대상은 비워 두며, 압축 파일 안은 권한만 있으면 보여 줍니다. 휴지통 보기와 개발 모드(Ctrl+T) 목록은 이 설정을 따르지 않습니다. 키는 `[keys.bind]`의 `cycle_columns`로 바꿀 수 있습니다.
 
 `[dir_jump]`는 폴더 점프(Alt+Z)의 zoxide 연동을 정합니다. `zoxide = true`(기본)는 zoxide가 설치돼 있으면 그 데이터베이스를 후보로 읽고(`PATH`의 절대 경로 폴더에서만 `zoxide`를 찾고, Windows는 `zoxide.exe`만 찾아 `.bat`/`.cmd`나 현재 폴더의 파일은 실행하지 않음), `false`면 zoxide를 찾지도 실행하지도 않습니다. `update_zoxide = false`(기본)는 hdir가 zoxide 데이터베이스에 아무것도 쓰지 않는다는 뜻입니다(읽을 때 `--all`을 붙여, 지금 없는 폴더의 행도 zoxide가 지우지 않으므로 읽기만으로는 아무것도 더하거나 지우지 않습니다. 단 zoxide가 파일을 같은 내용으로 다시 쓸 수는 있습니다). `history = true`(기본)는 hdir 자체 방문 기록을 남기고 읽으며, `false`면 기록하지도 읽지도 않고 즐겨찾기·zoxide만 후보로 씁니다. `update_zoxide = true`로 하면 방문으로 센 폴더를 작업 스레드에서 `zoxide add -- <경로>`로 알려 줍니다(경로는 인자 하나, 쓰는 동안에는 기다리지 않고 최대 16개까지 대기, 끝낼 때만 마지막 폴더가 전달되도록 최대 0.3초 기다림, 실패나 시간 초과는 조용히 무시). zoxide 데이터베이스는 사용자의 것이라 기본은 끕니다. 방문 기록으로 세는 것을 그대로 알려 주므로 `history = false`면 `update_zoxide = true`도 아무것도 쓰지 않고, Windows에서 점이나 공백으로 끝나는 폴더는 zoxide가 다른 폴더로 읽으므로 알리지 않습니다. 검색 결과 목록 패널에 3초 머물면 검색한 폴더를 방문한 것으로 셉니다. 실행 중에 `history`를 다시 켜면 예전 기록은 다시 시작해야 보입니다.
 ```toml
@@ -760,6 +773,8 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
+# 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
+single_panel_width = 80
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]
@@ -935,7 +950,7 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 ## GUI 창 (시제품)
 
-같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다(macOS·Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
+같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
 
 Homebrew (macOS 전용, v0.1.10부터; 소스에서 빌드하므로 몇 분 걸립니다):
 
@@ -951,6 +966,44 @@ brew install hunchulchoi/tap/hdir-gui
 cargo run --release --features gui --bin hdir-gui [폴더]
 ```
 
+### macOS 앱 (hdir.app)
+
+Finder나 Dock에서 여는 앱 묶음입니다. Apple 개발자 계정이 없어 배포용 앱(cask, 공증)은 없고, 사용하는 Mac에서 직접 만들어 임시(ad hoc) 서명합니다.
+
+**만들기.** Homebrew의 `hdir-gui` formula는 빌드할 때 `hdir.app`을 자기 폴더 안에 만듭니다(앱이 들어 있는 버전부터). `/Applications`나 `~/Applications`에는 아무것도 쓰지 않습니다. 저장소에서 직접 만들려면:
+
+```sh
+cargo build --release --features gui --bin hdir-gui
+scripts/build-app.sh target/release/hdir-gui dist   # dist/hdir.app (있던 dist/hdir.app은 바꿈)
+```
+
+**링크(권장).** 버전이 올라가도 그대로인 `opt` 경로를 링크합니다. `brew upgrade` 뒤에 다시 할 일이 없습니다.
+
+```sh
+mkdir -p ~/Applications
+ln -sf "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
+```
+
+전에 복사해 둔 `~/Applications/hdir.app` 폴더가 있으면 `ln`이 실패하니 먼저 지우세요(`rm -rf ~/Applications/hdir.app`).
+
+**복사.** 링크 대신 복사해도 됩니다. 단, 복사본은 `brew upgrade`로 **바뀌지 않으니** 업데이트할 때마다 다시 복사하세요. hdir의 **업데이트**는 이런 앱에는 릴리스 페이지 대신 `brew upgrade` 뒤 다시 복사하거나 `scripts/build-app.sh`로 다시 만드는 방법을 알려 줍니다.
+
+```sh
+rm -rf ~/Applications/hdir.app
+cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
+```
+
+**처음 열 때.** 이 Mac에서 직접 만든 앱이라 그대로 열릴 것으로 예상합니다(아직 확인하지 않았습니다). 다른 Mac에서 쓰려면 그 Mac에서 만드세요. 데스크탑·문서·다운로드 폴더를 처음 읽을 때 macOS가 허용 여부를 물을 수 있고, 임시 서명은 빌드마다 달라지므로 업데이트 뒤에 다시 물을 수 있습니다.
+
+**Finder·Dock에서 열었을 때.** 이때 macOS는 `/` 폴더, 짧은 `PATH`(`/usr/bin:/bin:/usr/sbin:/sbin`), 셸 환경 없이 앱을 시작합니다. hdir는 이렇게 맞춥니다.
+
+- 홈 폴더에서 시작합니다(`restore` 설정으로 마지막 위치가 있으면 그곳으로 돌아갑니다).
+- 로그인 대화형 셸(`$SHELL -i -l`, `SHELL`이 없으면 계정의 셸, 그것도 없으면 `/bin/zsh`)을 한 번 실행해 읽습니다(창을 열기 전, 3초 제한). 읽는 것은 `PATH`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`(절대 경로만), 모든 `HDIR_*` 변수이고, 앱에 이미 있는 변수는 바꾸지 않습니다. `PATH`에는 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`이 있는데 빠졌으면 더합니다. 읽지 못하면 이 목록만 더합니다. 셸 설정(`.zprofile`·`.zshrc` 등)이 3초 안에 끝나지 않으면 `PATH`를 포함해 아무 값도 가져오지 못하고 이 목록만 더하므로, 시작이 그만큼 늦고 설정 폴더 위치도 기본값이 됩니다. 셸 설정이 느리면 창이 뜨는 것이 최대 3초 늦어질 수 있고, 3초 안에 끝나지 않으면 읽지 못한 것으로 봅니다. 다른 환경 변수는 가져오지 않습니다.
+- `LANG`이 없으면 macOS의 첫 번째 선호 언어로 정합니다(한국어면 `ko_KR.UTF-8`, 그 밖에는 `en_US.UTF-8`). `language` 설정이 있으면 그것이 우선합니다.
+- 시작하지 못하거나 오류로 끝나면(글꼴 없음 등) 알림 창으로 알립니다.
+
+**지우기.** 링크나 복사본을 지우면 됩니다(`rm -rf ~/Applications/hdir.app`, 끝에 `/`를 붙이지 마세요). 프로그램까지 지우려면 `brew uninstall hdir-gui`를 실행합니다. 설정(`~/.config/hdir`)은 남습니다.
+
 - 글꼴은 설치된 것을 파일 이름으로 찾아 씁니다. 어느 OS에서든 `D2KodingLigature Nerd Font Mono`, `D2Coding`이 먼저이고, 없으면 Windows는 `Consolas`, macOS는 `Menlo`·`SF Mono`·`Monaco`, Linux는 `DejaVu Sans Mono`·`Noto Sans Mono`·`Liberation Mono`·`Ubuntu Mono` 순서입니다. 찾는 곳은 Windows의 사용자·시스템 글꼴 폴더, macOS의 `~/Library/Fonts`·`/Library/Fonts`·`/System/Library/Fonts`, Linux의 `~/.local/share/fonts`(`XDG_DATA_HOME`)·`~/.fonts`·`/usr/local/share/fonts`·`/usr/share/fonts`입니다(macOS·Linux는 하위 폴더 4단계까지, 링크된 하위 폴더는 따라가지 않음). 한글 대체 글꼴은 Windows는 맑은 고딕이 있으면 마지막에 쓰고, macOS·Linux는 `Apple SD Gothic Neo`·`AppleGothic` 또는 `Noto Sans CJK`·`나눔고딕`을 마지막 대체 글꼴로 씁니다(글꼴에 없는 글자가 처음 나올 때 읽습니다). 다른 글꼴은 `HDIR_GUI_FONT=글꼴 파일 경로`로 고르며 검색보다 우선합니다. 처음에 읽는 글꼴(주 글꼴, 굵은 글꼴, Consolas와 함께 읽는 맑은 고딕)이 읽히지 않거나 깨졌으면 표준 오류에 알리고 건너뜁니다(주 글꼴은 다음 후보를 씁니다). 파일이 중간에 잘렸거나(표가 파일 밖을 가리킴) 가장 작은 크기에서 칸 너비가 0이 되는 글꼴도 같은 방식으로 건너뜁니다. 나중에 읽는 한글 대체 글꼴은 처음 쓸 때 한글이 있는지 확인하고, 깨졌거나 한글이 없으면 표준 오류에 알리고 다음 후보를 씁니다(후보가 모두 안 되면 그 글자는 빈 상자). 글꼴이 특정 글자를 그리다 실패하면 창은 계속 동작하고 그 글자만 빈 상자로 보입니다. 하위 폴더를 찾다가 한 곳에서 5,000개 한도에 걸리면 표준 오류에 알립니다. 글꼴 파일은 저장소에 넣지 않습니다. Nerd Font면 `icons = auto`가 켜집니다. 파일 이름의 영문 대소문자는 가리지 않습니다. Linux의 글꼴 파일 이름은 배포판마다 다를 수 있어 못 찾으면 `HDIR_GUI_FONT`를 쓰세요.
 - 색은 DOS 16색(VGA) 팔레트로 그립니다.
 - 닫았다가 다시 열면 마지막 위치(두 패널의 폴더, 커서, 활성 패널)로 돌아갑니다. 터미널 `hdir`는 기본 설정에서는 돌아가지 않습니다. `restore` 설정과 규칙은 위 설정 설명을 보세요. 창 크기와 위치는 아직 저장하지 않습니다.
@@ -961,7 +1014,7 @@ cargo run --release --features gui --bin hdir-gui [폴더]
 - 아직 안 되는 것: 마우스, 편집기(F4)·셸 명령·확장자 연결 실행·SSH 비밀번호 입력, OSC 52 클립보드 복사처럼 터미널이 필요한 동작(상태줄에 안내하고 취소합니다), 글꼴 크기 바꾸기, 번들 글꼴, 한글 조합 중인 글자 표시, 입력 커서 표시. 창에서 직접 확인한 것은 Windows뿐입니다(macOS 키와 배율 변경은 자동 테스트만 했습니다).
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
-- Linux·macOS에서는 SSH 서버 연결이 키 인증이어도 취소됩니다. 연결할 때 항상 터미널이 필요한 마스터 연결을 거치기 때문이며, HDIR-159에서 다룹니다.
+- SSH 서버는 **키 인증만** 됩니다(ssh-agent나 암호 없는 키). 창에서는 비밀번호·키 암호를 입력할 수 없어 `BatchMode=yes`로 접속하고, 거절되면 터미널의 hdir를 쓰라고 알립니다. 처음 접속하는 서버는 호스트 키 확인을 터미널에서 먼저 해야 합니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.

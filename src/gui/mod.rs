@@ -6,6 +6,7 @@
 //! (behind the `gui` feature) talk to those crates.
 
 pub mod boxdraw;
+pub mod bundle;
 pub mod color;
 pub mod ending;
 #[cfg(test)]

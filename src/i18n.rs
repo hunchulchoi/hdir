@@ -93,11 +93,16 @@ pub fn from_locale(name: &str) -> Lang {
     }
 }
 
+/// A variable set to nothing but spaces counts as unset.
+pub(crate) fn is_blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
 /// `HDIR_LANG`, then the first set one of `LC_ALL`, `LC_MESSAGES`, `LANG`,
 /// then the OS user language (`os`, used on Windows where those are unset).
 /// Nothing at all: English.
 pub fn detect(env: impl Fn(&str) -> Option<String>, os: Option<Lang>) -> Lang {
-    let set = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+    let set = |k: &str| env(k).filter(|v| !is_blank(v));
     if let Some(Ok(Some(l))) = set("HDIR_LANG").map(|v| parse_setting(&v)) {
         return l;
     }

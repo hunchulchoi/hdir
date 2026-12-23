@@ -48,6 +48,11 @@ pub struct CmdOutput {
 pub trait Cmd: Send + Sync {
     /// Run to completion with captured output and no stdin.
     fn run(&self, argv: &[OsString]) -> CmdOutput;
+    /// Like [`run`](Self::run) for a command that leaves a process running
+    /// behind it (a login that starts a master), which must not be waited for.
+    fn run_detaching(&self, argv: &[OsString]) -> CmdOutput {
+        self.run(argv)
+    }
     /// Run attached to the real terminal (prompts); output is not captured.
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput;
     /// Like [`run`](Self::run) for file transfers, which may legitimately take
@@ -612,6 +617,11 @@ impl Cmd for SystemCmd {
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, CMD_TIMEOUT)
     }
+    fn run_detaching(&self, argv: &[OsString]) -> CmdOutput {
+        // files, not pipes: a program left running (a ProxyCommand) would
+        // hold a pipe open and the read would never end
+        run_through_files(argv, None, CMD_TIMEOUT, None, false).0
+    }
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
         spawn_stream(argv)
     }
@@ -1131,6 +1141,49 @@ pub fn master_alive(cmd: &dyn Cmd, t: &SshTarget) -> bool {
     cmd.run(&check_argv(t)).code == Some(0)
 }
 
+/// Start the master where nothing can be typed (the window): keys only. ssh
+/// fails at once instead of asking for a password or a host key.
+pub fn start_master_without_a_terminal(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
+    let mut argv = master_argv(t);
+    // ssh takes the first value of an option: ahead of everything else
+    argv.splice(1..1, ["-o", "BatchMode=yes"].map(OsString::from));
+    let out = cmd.run_detaching(&argv);
+    match out.code {
+        Some(0) => Ok(()),
+        code => Err(batch_login_error(code, &out.stderr, &t.host)),
+    }
+}
+
+/// Why a login without a terminal failed.
+pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let refused = ["Permission denied (", "Too many authentication failures"];
+    if code == Some(255) && refused.iter().any(|r| text.contains(r)) {
+        return crate::tr!(
+            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
+            "Only key authentication works in the app. Use hdir in a terminal"
+        );
+    }
+    if text.contains("Host key verification failed") {
+        return crate::tr!(
+            "서버의 호스트 키를 확인할 수 없음. 터미널에서 ssh {host} 로 확인하세요",
+            "Cannot verify the host key. Check it in a terminal: ssh {host}"
+        );
+    }
+    // ssh says why last, after any warnings
+    let last = text.lines().map(str::trim).rfind(|l| !l.is_empty());
+    last.map_or_else(
+        || {
+            let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
+            crate::tr!(
+                "ssh 연결 실패 (종료 코드 {code})",
+                "ssh connection failed (exit code {code})"
+            )
+        },
+        str::to_string,
+    )
+}
+
 /// Start the master on the real terminal (auth prompts). Ok when ssh exits 0.
 pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
     let out = cmd.run_interactive(&master_argv(t));
@@ -1348,6 +1401,51 @@ mod tests {
     }
 
     use crate::testutil::strs;
+
+    #[test]
+    fn a_refused_login_without_a_terminal_is_told_by_its_reason() {
+        use crate::i18n::{Lang, with_lang};
+        let told = |lang, code, stderr: &str| {
+            with_lang(lang, || batch_login_error(code, stderr.as_bytes(), "h 'x'"))
+        };
+        for auth in [
+            "u@h: Permission denied (publickey,password).\n",
+            "Received disconnect from 1.2.3.4: Too many authentication failures\n",
+        ] {
+            let en = told(Lang::En, Some(255), auth);
+            assert_eq!(
+                en,
+                "Only key authentication works in the app. Use hdir in a terminal"
+            );
+            let ko = told(Lang::Ko, Some(255), auth);
+            assert_eq!(ko, "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요");
+        }
+        let key = told(Lang::En, Some(255), "Host key verification failed.\n");
+        assert!(key.contains("host key") && key.contains("h 'x'"), "{key}");
+        // anything else: ssh's own last word
+        let net = "Warning: w\nssh: Could not resolve hostname h\n\n";
+        assert_eq!(
+            told(Lang::En, Some(255), net),
+            "ssh: Could not resolve hostname h"
+        );
+        assert!(told(Lang::En, Some(1), "").contains('1'));
+        assert_eq!(told(Lang::En, None, "timed out"), "timed out");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_left_behind_by_a_login_is_not_waited_for() {
+        let argv = ["/bin/sh", "-c", "sleep 8 & echo refused >&2; exit 255"].map(OsString::from);
+        let begun = Instant::now();
+        let out = SystemCmd.run_detaching(&argv);
+        assert_eq!(out.code, Some(255));
+        assert_eq!(out.stderr, b"refused\n");
+        assert!(
+            begun.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            begun.elapsed()
+        );
+    }
 
     impl Cmd for Fake {
         fn run(&self, argv: &[OsString]) -> CmdOutput {
