@@ -267,6 +267,22 @@ fn winget_is_asked_what_it_has() {
 }
 
 #[test]
+fn the_answer_of_winget_is_kept_in_its_own_file_for_ten_minutes() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering(WINGET_LIST);
+    let exe = "/x/WinGet/Packages/hunchulchoi.hdir_s/hdir.exe";
+    let e = env(t.path(), Arc::clone(&fake), exe);
+    check(&e, 1000, false);
+    let state = e.state.as_deref().unwrap();
+    assert!(state.with_file_name("update-check-winget").is_file());
+    let r = check(&e, 1000 + FRESH_SECS - 1, false);
+    assert_eq!(fake.curls(), 1);
+    assert_eq!(r.newer, Some((v("0.1.10"), Installed::Winget)));
+    check(&e, 1000 + FRESH_SECS, false);
+    assert_eq!(fake.curls(), 2);
+}
+
+#[test]
 fn hdir_gui_beside_a_cargo_install_is_kept() {
     let t = tempfile::tempdir().unwrap();
     let suffix = std::env::consts::EXE_SUFFIX;
