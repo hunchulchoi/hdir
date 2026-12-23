@@ -53,6 +53,10 @@ pub trait Cmd: Send + Sync {
     fn run_detaching(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
     }
+    /// Like [`run`](Self::run), given up after `limit`.
+    fn run_within(&self, argv: &[OsString], _limit: Duration) -> CmdOutput {
+        self.run(argv)
+    }
     /// Run attached to the real terminal (prompts); output is not captured.
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput;
     /// Like [`run_interactive`](Self::run_interactive) for an `ssh` command,
@@ -629,6 +633,9 @@ impl Cmd for SystemCmd {
         // files, not pipes: a program left running (a ProxyCommand) would
         // hold a pipe open and the read would never end
         run_through_files(argv, None, CMD_TIMEOUT, None, false).0
+    }
+    fn run_within(&self, argv: &[OsString], limit: Duration) -> CmdOutput {
+        run_limited(argv, limit)
     }
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
         spawn_stream(argv)
@@ -1276,7 +1283,12 @@ pub fn start_master_without_a_terminal(
     #[cfg(unix)]
     let out = if crate::remote::uses_master(t) {
         let wait = crate::ssh_socket::LOCK_WAIT;
-        crate::ssh_socket::guarded_start(cmd, t, argv, wait, cancel, |a| cmd.run_detaching(a))?
+        let terms = crate::ssh_socket::Terms {
+            wait,
+            socket: None,
+            first_check: CMD_TIMEOUT,
+        };
+        crate::ssh_socket::guarded_start(cmd, t, argv, terms, cancel, |a| cmd.run_detaching(a))?
     } else {
         cmd.run_detaching(&argv)
     };
@@ -1328,14 +1340,40 @@ pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String
     format!("{why}\n{hint}")
 }
 
+/// How long the check ahead of a login on the terminal may take.
+pub const QUICK_CHECK: Duration = Duration::from_secs(3);
+
 /// Start the master on the real terminal (auth prompts). Ok when ssh exits 0;
 /// else why, with the last lines that ssh said.
 pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
+    start_master_at(cmd, t, None, &mut std::io::stderr())
+}
+
+/// [`start_master`] with the socket that `ssh -G` named already (`None`: not
+/// asked yet), saying on `say` what may take a moment.
+pub fn start_master_at(
+    cmd: &dyn Cmd,
+    t: &SshTarget,
+    socket: Option<Option<PathBuf>>,
+    say: &mut dyn std::io::Write,
+) -> Result<(), String> {
     #[cfg(unix)]
     let out = if crate::remote::uses_master(t) {
+        let _ = writeln!(
+            say,
+            "{}",
+            crate::i18n::t(
+                "기존 연결을 확인하는 중…",
+                "checking the existing connection…"
+            )
+        );
         // runs where the screen is drawn: another's lock is not waited for
         // (see `ssh_socket::another_made_one`)
-        let (wait, go) = (Duration::ZERO, AtomicBool::new(false));
+        let terms = crate::ssh_socket::Terms {
+            wait: Duration::ZERO,
+            socket,
+            first_check: QUICK_CHECK,
+        };
         let login = |argv: &[OsString]| {
             let out = cmd.run_interactive(argv);
             // what ssh logs is not on the terminal by itself
@@ -1346,12 +1384,16 @@ pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
             }
             out
         };
-        crate::ssh_socket::guarded_start(cmd, t, master_argv(t), wait, &go, login)?
+        let go = AtomicBool::new(false);
+        crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)?
     } else {
         cmd.run_logged(&master_argv(t))
     };
     #[cfg(not(unix))]
-    let out = cmd.run_logged(&master_argv(t));
+    let out = {
+        let _ = (socket, say);
+        cmd.run_logged(&master_argv(t))
+    };
     match out.code {
         Some(0) => Ok(()),
         // ssh that caught the Ctrl+C itself
@@ -2383,6 +2425,58 @@ mod tests {
         assert_eq!(without_log(&ran[0]), strs(&master_argv(&target())));
         let bad = Fake::new(|_| out(255, ""));
         assert!(start_master(&*bad, &target()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_on_the_terminal_says_that_it_checks_and_does_not_wait_long() {
+        use std::sync::Mutex;
+        struct Said(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Said {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Timed(Arc<Mutex<Vec<u8>>>, Mutex<Vec<(String, bool)>>);
+        impl Timed {
+            fn note(&self, argv: &[OsString], quick: bool) -> CmdOutput {
+                assert!(!self.0.lock().unwrap().is_empty(), "nothing said yet");
+                let a = strs(argv);
+                self.1.lock().unwrap().push((a[1].clone(), quick));
+                out(if quick { 0 } else { 255 }, "")
+            }
+        }
+        impl Cmd for Timed {
+            fn run(&self, a: &[OsString]) -> CmdOutput {
+                self.note(a, false)
+            }
+            fn run_within(&self, a: &[OsString], limit: Duration) -> CmdOutput {
+                assert_eq!(limit, Duration::from_secs(3));
+                self.note(a, true)
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                self.note(a, false)
+            }
+        }
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let cmd = Timed(said.clone(), Mutex::new(Vec::new()));
+        let t = SshTarget {
+            control_path: PathBuf::from("/nonexistent/hdir/cm-%C"),
+            ..target()
+        };
+        let sock = Some(Some(PathBuf::from("/nonexistent/hdir/cm-0a")));
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            start_master_at(&cmd, &t, sock, &mut Said(said.clone()))
+        })
+        .unwrap();
+        // the socket was not asked for again, and the check was a quick one
+        assert_eq!(*cmd.1.lock().unwrap(), [("-O".to_string(), true)]);
+        let said = String::from_utf8(said.lock().unwrap().clone()).unwrap();
+        assert_eq!(said, "checking the existing connection…\n");
     }
 
     #[cfg(unix)]

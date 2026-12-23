@@ -459,26 +459,28 @@ struct ConnectJob {
     attempt: u64,
     kind: ConnectKind,
     target: SshTarget,
+    /// The socket of `target` as `ssh -G` named it, once asked.
+    socket: Option<Option<PathBuf>>,
     /// Set when the attempt is given up: its worker stops waiting.
     cancel: Arc<AtomicBool>,
 }
 
 /// Whether another hdir was starting the master of `job`, and has made it
 /// (the login on the terminal would have to wait for it otherwise).
-fn another_made_master(cmd: &dyn Cmd, job: &ConnectJob) -> bool {
+fn another_made_master(cmd: &dyn Cmd, job: &mut ConnectJob) -> bool {
     #[cfg(unix)]
-    return remote::uses_master(&job.target)
-        && crate::ssh_socket::another_made_one(
+    if remote::uses_master(&job.target) {
+        let (up, socket) = crate::ssh_socket::another_made_one(
             cmd,
             &job.target,
             crate::ssh_socket::LOCK_WAIT,
             &job.cancel,
         );
-    #[cfg(not(unix))]
-    {
-        let _ = (cmd, job);
-        false
+        job.socket = Some(socket);
+        return up;
     }
+    let _ = (cmd, job);
+    false
 }
 
 enum ConnectDone {
@@ -8424,6 +8426,7 @@ impl App {
             attempt: self.connect_gen,
             kind,
             target,
+            socket: None,
             cancel: Arc::clone(&self.connect_cancel[idx]),
         };
         self.connecting[idx] = Some(job.attempt);
@@ -8441,7 +8444,7 @@ impl App {
 
     /// Run the non-interactive part of a connect on a worker. `authed`: the
     /// master was just started on the terminal, skip the liveness check.
-    fn spawn_connect(&self, job: ConnectJob, authed: bool) {
+    fn spawn_connect(&self, mut job: ConnectJob, authed: bool) {
         let cmd = Arc::clone(&self.cmd);
         let tx = self.connect_tx.clone();
         let batch = self.batch_login;
@@ -8459,7 +8462,7 @@ impl App {
                 }
                 if !session::master_alive(&*cmd, &job.target) {
                     if !batch {
-                        if !another_made_master(&*cmd, &job) {
+                        if !another_made_master(&*cmd, &mut job) {
                             let _ = tx.send(ConnectMsg::NeedAuth(job));
                             return;
                         }
@@ -8615,7 +8618,12 @@ impl App {
         let discard = Arc::clone(&self.discard_input);
         let outcome = suspend(&mut || {
             discard();
-            result = session::start_master(&*cmd, &job.target);
+            result = session::start_master_at(
+                &*cmd,
+                &job.target,
+                job.socket.clone(),
+                &mut std::io::stderr(),
+            );
             result.clone()
         });
         match (outcome, result) {
@@ -18195,6 +18203,7 @@ mod tests {
         app.connecting[1] = Some(7);
         app.pending_master.push_back(ConnectJob {
             cancel: Default::default(),
+            socket: None,
             idx: 1,
             attempt: 7,
             kind: ConnectKind::New {
@@ -19834,6 +19843,7 @@ mod tests {
             }));
             app.pending_master.push_back(ConnectJob {
                 cancel: Default::default(),
+                socket: None,
                 idx: 0,
                 attempt: 0,
                 kind: ConnectKind::Reconnect(session),
@@ -34140,6 +34150,8 @@ mod tests {
             home: Mutex<String>,
             /// What `ssh -G` names as the socket of a master.
             socket: Mutex<Option<PathBuf>>,
+            /// The times `ssh -G` was run.
+            asked: Mutex<usize>,
         }
 
         type Hook = Box<dyn Fn(&[String]) -> Option<CmdOutput> + Send + Sync>;
@@ -34165,6 +34177,7 @@ mod tests {
                     hook: Mutex::new(None),
                     home: Mutex::new("/home/choi".into()),
                     socket: Mutex::new(None),
+                    asked: Mutex::new(0),
                 })
             }
         }
@@ -34201,6 +34214,7 @@ mod tests {
                     );
                 }
                 if a.iter().any(|x| x == "-G") {
+                    *self.asked.lock().unwrap() += 1;
                     let sock = self.socket.lock().unwrap().clone();
                     let line = sock.map(|s| format!("controlpath {}\n", s.display()));
                     return out(0, &line.unwrap_or_default());
@@ -34640,6 +34654,8 @@ mod tests {
             let ran = crate::testutil::without_log(&f.interactive.lock().unwrap()[0]);
             assert_eq!(ran, strs(&master_argv(&t)));
             assert_eq!(strs(&check_argv(&t))[..3], ["ssh", "-O", "check"]);
+            // the worker asked for the socket, the terminal did not again
+            assert_eq!(*f.asked.lock().unwrap(), usize::from(cfg!(unix)));
             assert!(app.panels[1].location.is_remote());
             assert_eq!(names(&app, 1)[1], "sub");
         }

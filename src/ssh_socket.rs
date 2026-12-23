@@ -4,14 +4,15 @@
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::platform::os_from_bytes;
-use crate::remote::{SshTarget, config_argv};
+use crate::remote::{SshTarget, check_argv, config_argv};
 use crate::session::{Cmd, CmdOutput, cancelled_msg, log_tail, master_alive};
 
 /// How long a worker waits for another hdir that is starting the same master.
@@ -22,8 +23,39 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(10);
 pub enum Found {
     Nothing,
     Removed,
+    /// A socket of ours that is not known to be dead: not removed.
+    Live,
     /// Something that is not to be touched.
     Taken,
+}
+
+/// What a connect to a socket said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    Refused,
+    Gone,
+    Alive,
+}
+
+/// What the `errno` of a connect (`None`: connected) says. Only a refusal
+/// says that nothing listens: a full backlog or anything else does not.
+pub fn classify(errno: Option<i32>) -> Probe {
+    match errno {
+        Some(libc::ECONNREFUSED) => Probe::Refused,
+        Some(libc::ENOENT) => Probe::Gone,
+        _ => Probe::Alive,
+    }
+}
+
+/// How a start is to go about it.
+#[derive(Debug, Clone)]
+pub struct Terms {
+    /// The wait for another's lock, at most.
+    pub wait: Duration,
+    /// The socket, when `ssh -G` was asked already (`None`: not yet).
+    pub socket: Option<Option<PathBuf>>,
+    /// The time the check ahead of the login may take.
+    pub first_check: Duration,
 }
 
 /// Why the lock of a socket was not had.
@@ -41,13 +73,6 @@ pub struct SocketLock {
     pub file: File,
     /// Another had it when asked first.
     pub waited: bool,
-}
-
-/// Whether a socket that answered a connect with `error` is left behind by a
-/// master that is gone. Only a refusal says so: a timeout, a full backlog or
-/// anything else leaves it.
-pub fn is_stale(error: io::ErrorKind) -> bool {
-    error == io::ErrorKind::ConnectionRefused
 }
 
 /// The `controlpath` of an `ssh -G` output.
@@ -91,23 +116,61 @@ pub fn stray_kill_argv(uid: u32, log: &Path) -> Option<Vec<OsString>> {
     Some(argv.map(OsString::from).to_vec())
 }
 
-/// How long a connect to the socket may take.
-const PROBE_WAIT: Duration = Duration::from_secs(1);
-
-/// Whether nothing listens at the socket `path`.
-fn refuses(path: &Path) -> bool {
-    // (a connect to a full backlog blocks on Linux)
-    let (tx, rx) = std::sync::mpsc::channel();
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        let _ = tx.send(UnixStream::connect(path).map(drop));
-    });
-    matches!(rx.recv_timeout(PROBE_WAIT), Ok(Err(e)) if is_stale(e.kind()))
+/// Connect to the socket `path` without ever waiting.
+fn probe(path: &Path) -> Probe {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: all zeros is a valid sockaddr_un.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // (too long, with the NUL, for a socket: nothing is known)
+    if bytes.len() >= addr.sun_path.len() {
+        return Probe::Alive;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, &from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = from as libc::c_char;
+    }
+    // SAFETY: socket has no preconditions.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Probe::Alive;
+    }
+    // SAFETY: the descriptor is open and owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the descriptor is open; these calls take an int.
+    let set = unsafe {
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) == 0
+    };
+    if !set {
+        return Probe::Alive;
+    }
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is a sockaddr_un of `len` bytes that outlives the call.
+    let r = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), len) };
+    classify((r != 0).then(|| io::Error::last_os_error().raw_os_error().unwrap_or(0)))
 }
+
+/// Refusals in a row that it takes to remove a socket, and the time between.
+const REFUSALS: usize = 3;
+const APART: Duration = Duration::from_millis(300);
 
 /// Remove the socket at `path` if it is of user `uid` and refuses
 /// connections. Anything else stays: a live socket, a file, a symlink.
 pub fn clear_stale(path: &Path, uid: u32) -> io::Result<Found> {
+    clear_stale_with(path, uid, APART, &mut probe)
+}
+
+/// [`clear_stale`] asking `probe`, `apart` from one another.
+///
+/// macOS and the BSDs refuse a connect to a socket whose listen backlog is
+/// full, so a live master that stalls for a moment refuses too: one refusal
+/// does not prove it dead. (The same rule on Linux, for simplicity.)
+pub fn clear_stale_with(
+    path: &Path,
+    uid: u32,
+    apart: Duration,
+    probe: &mut dyn FnMut(&Path) -> Probe,
+) -> io::Result<Found> {
     let look = || match std::fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -116,14 +179,27 @@ pub fn clear_stale(path: &Path, uid: u32) -> io::Result<Found> {
     let Some(seen) = look()? else {
         return Ok(Found::Nothing);
     };
-    if !seen.file_type().is_socket() || seen.uid() != uid || !refuses(path) {
+    if !seen.file_type().is_socket() || seen.uid() != uid {
         return Ok(Found::Taken);
     }
-    // the one that was asked, not one put there meanwhile
+    for n in 0..REFUSALS {
+        if n > 0 {
+            std::thread::sleep(apart);
+        }
+        match probe(path) {
+            Probe::Refused => {}
+            Probe::Gone => return Ok(Found::Nothing),
+            Probe::Alive => return Ok(Found::Live),
+        }
+    }
+    // Remove the one that was asked, not one put there meanwhile. Nothing can
+    // come between this look and the removal: ssh makes its socket with
+    // `link()`, which does not replace what is there, no hdir removes one
+    // without the lock, and the folder is 0700.
     match look()? {
         None => return Ok(Found::Nothing),
         Some(now) if (now.dev(), now.ino()) != (seen.dev(), seen.ino()) => {
-            return Ok(Found::Taken);
+            return Ok(Found::Live);
         }
         Some(_) => {}
     }
@@ -179,47 +255,48 @@ fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
 /// logged added to the stderr of the result.
 ///
 /// Under the lock of the socket: a master that answers is enough; a socket
-/// that refuses is removed; nothing is started where something else sits; a
-/// start that does not serve the socket is an error, and its process is
-/// killed. Without the lock (another holds it for long, or the file system
-/// has none) nothing is removed and the login is as without all this, but for
-/// the kill of an ssh that says it shares nothing.
+/// that refuses is removed; nothing is started where something that is no
+/// socket of ours sits. A start after which no master answers is an error.
+/// Without the lock (another holds it for long, or the file system has none),
+/// or with a socket that could not be told dead or not be removed, nothing is
+/// removed and the login is as without all this. An ssh that says it shares
+/// nothing is killed in every case.
 pub fn guarded_start(
     cmd: &dyn Cmd,
     t: &SshTarget,
     mut argv: Vec<OsString>,
-    wait: Duration,
+    terms: Terms,
     cancel: &AtomicBool,
     login: impl FnOnce(&[OsString]) -> CmdOutput,
 ) -> Result<CmdOutput, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    let socket = socket_of(cmd, t);
-    let lock = socket.as_deref().map(|p| lock_socket(p, wait, cancel));
+    let socket = terms.socket.unwrap_or_else(|| socket_of(cmd, t));
+    let lock = socket
+        .as_deref()
+        .map(|p| lock_socket(p, terms.wait, cancel));
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled_msg().to_string());
     }
-    if master_alive(cmd, t) {
+    if cmd.run_within(&check_argv(t), terms.first_check).code == Some(0) {
         return Ok(CmdOutput {
             code: Some(0),
             ..CmdOutput::default()
         });
     }
-    let held = matches!(lock, Some(Ok(_)));
+    // whether a master has to answer after the start
+    let mut held = matches!(lock, Some(Ok(_)));
     if held && let Some(path) = &socket {
-        let found = clear_stale(path, uid).map_err(|e| {
-            crate::tr!(
-                "끊어진 연결 소켓을 지울 수 없음: {}: {e}",
-                "Cannot remove the dead connection socket: {}: {e}",
-                path.display()
-            )
-        })?;
-        if found == Found::Taken {
-            return Err(crate::tr!(
-                "연결 소켓 자리에 다른 것이 있음. 지우고 다시 연결하세요: {}",
-                "Something else is at the connection socket. Remove it and connect again: {}",
-                path.display()
-            ));
+        match clear_stale(path, uid) {
+            Ok(Found::Nothing | Found::Removed) => {}
+            Ok(Found::Live) | Err(_) => held = false,
+            Ok(Found::Taken) => {
+                return Err(crate::tr!(
+                    "연결 소켓 자리에 다른 것이 있음. 지우고 다시 연결하세요: {}",
+                    "Something else is at the connection socket. Remove it and connect again: {}",
+                    path.display()
+                ));
+            }
         }
     }
     let log = tempfile::Builder::new()
@@ -239,31 +316,38 @@ pub fn guarded_start(
         return Ok(out);
     }
     let refused = multiplexing_refused(&out.stderr);
-    let serving = !refused && master_alive(cmd, t);
-    if !serving && (refused || held) {
-        if let Some(kill) = log.as_deref().and_then(|l| stray_kill_argv(uid, l)) {
-            cmd.run(&kill);
-        }
-        if held {
-            return Err(crate::tr!(
-                "로그인은 됐지만 ssh 연결 공유가 안 됨: {}",
-                "Logged in, but ssh does not share the connection: {}",
-                t.control_path.display()
-            ));
-        }
+    // (another's master may serve beside an ssh that was refused)
+    let alive = master_alive(cmd, t);
+    let failed = held && !alive;
+    if (refused || failed)
+        && let Some(kill) = log.as_deref().and_then(|l| stray_kill_argv(uid, l))
+    {
+        cmd.run(&kill);
+    }
+    if failed {
+        return Err(crate::tr!(
+            "로그인은 됐지만 ssh 연결 공유가 안 됨: {}",
+            "Logged in, but ssh does not share the connection: {}",
+            t.control_path.display()
+        ));
     }
     Ok(out)
 }
 
 /// For a worker, ahead of a login on the terminal (which must not wait): when
-/// another is starting the master of `t`, wait for it and say whether there is
-/// one now.
-pub fn another_made_one(cmd: &dyn Cmd, t: &SshTarget, wait: Duration, cancel: &AtomicBool) -> bool {
+/// another is starting the master of `t`, wait for it. Whether there is one
+/// now, and the socket of `t` as far as `ssh -G` names it.
+pub fn another_made_one(
+    cmd: &dyn Cmd,
+    t: &SshTarget,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> (bool, Option<PathBuf>) {
     let Some(path) = socket_of(cmd, t) else {
-        return false;
+        return (false, None);
     };
     let waited = lock_socket(&path, wait, cancel).is_ok_and(|l| l.waited);
-    waited && master_alive(cmd, t)
+    (waited && master_alive(cmd, t), Some(path))
 }
 
 #[cfg(test)]
@@ -271,8 +355,7 @@ mod tests {
     use super::*;
     use crate::session::SystemCmd;
     use crate::testutil::{FakeCmd, code, fail, ok};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{Arc, mpsc};
     use tempfile::TempDir;
 
@@ -330,6 +413,27 @@ mod tests {
         })
     }
 
+    /// ssh whose master never answers `-O check`.
+    fn unanswering(sock: PathBuf) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            if a.iter().any(|x| x == "-G") {
+                ok(&format!("controlpath {}\n", sock.display()))
+            } else if a.iter().any(|x| x == "-O") {
+                code(255)
+            } else {
+                ok("")
+            }
+        })
+    }
+
+    fn terms() -> Terms {
+        Terms {
+            wait: Duration::from_millis(100),
+            socket: None,
+            first_check: Duration::from_secs(3),
+        }
+    }
+
     fn argv() -> Vec<OsString> {
         ["ssh", "-fN", "--", "web"].map(OsString::from).to_vec()
     }
@@ -340,7 +444,7 @@ mod tests {
         login: impl FnOnce(&[OsString]) -> CmdOutput,
     ) -> Result<CmdOutput, String> {
         let go = AtomicBool::new(false);
-        guarded_start(cmd, t, argv(), Duration::from_millis(100), &go, login)
+        guarded_start(cmd, t, argv(), terms(), &go, login)
     }
 
     fn pkills(f: &FakeCmd) -> Vec<Vec<String>> {
@@ -349,30 +453,72 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refused_connection_is_stale() {
-        use io::ErrorKind as K;
-        for (kind, stale) in [
-            (K::ConnectionRefused, true),
-            (K::TimedOut, false),
-            (K::WouldBlock, false),
-            (K::PermissionDenied, false),
-            (K::InvalidInput, false),
-            (K::NotFound, false),
-            (K::Interrupted, false),
-            (K::Other, false),
+    fn only_a_refused_connection_says_that_nothing_listens() {
+        for (errno, probe) in [
+            (Some(libc::ECONNREFUSED), Probe::Refused),
+            (Some(libc::ENOENT), Probe::Gone),
+            (Some(libc::EINPROGRESS), Probe::Alive),
+            (Some(libc::EAGAIN), Probe::Alive),
+            (Some(libc::EWOULDBLOCK), Probe::Alive),
+            (Some(libc::ETIMEDOUT), Probe::Alive),
+            (Some(libc::EACCES), Probe::Alive),
+            (Some(libc::EPERM), Probe::Alive),
+            (Some(libc::EINTR), Probe::Alive),
+            (None, Probe::Alive),
         ] {
-            assert_eq!(is_stale(kind), stale, "{kind:?}");
+            assert_eq!(classify(errno), probe, "{errno:?}");
         }
-        // the raw numbers of this system
-        for (raw, stale) in [
-            (libc::ECONNREFUSED, true),
-            (libc::EAGAIN, false),
-            (libc::ETIMEDOUT, false),
-            (libc::EACCES, false),
+    }
+
+    #[test]
+    fn a_connect_tells_dead_live_and_gone_apart() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        assert_eq!(probe(&p), Probe::Gone);
+        dead(&p);
+        assert_eq!(probe(&p), Probe::Refused);
+        std::fs::remove_file(&p).unwrap();
+        let _up = UnixListener::bind(&p).unwrap();
+        assert_eq!(probe(&p), Probe::Alive);
+        // a path too long for a socket
+        assert_eq!(probe(&d.path().join("x".repeat(200))), Probe::Alive);
+    }
+
+    #[test]
+    fn one_refusal_does_not_remove_a_socket() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        dead(&p);
+        for answers in [
+            vec![Probe::Refused, Probe::Alive],
+            vec![Probe::Refused, Probe::Refused, Probe::Alive],
         ] {
-            let kind = io::Error::from_raw_os_error(raw).kind();
-            assert_eq!(is_stale(kind), stale, "{raw}");
+            let mut left = answers.clone().into_iter();
+            let mut asked = 0;
+            let found = clear_stale_with(&p, me(), Duration::ZERO, &mut |_| {
+                asked += 1;
+                left.next().unwrap()
+            });
+            assert_eq!(found.unwrap(), Found::Live, "{answers:?}");
+            assert_eq!(asked, answers.len());
+            assert!(p.exists());
         }
+    }
+
+    #[test]
+    fn three_refusals_apart_remove_a_socket() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        dead(&p);
+        let mut when = Vec::new();
+        let apart = Duration::from_millis(50);
+        let found = clear_stale_with(&p, me(), apart, &mut |_| {
+            when.push(Instant::now());
+            Probe::Refused
+        });
+        assert_eq!(found.unwrap(), Found::Removed);
+        assert_eq!(when.len(), 3);
+        assert!(when.windows(2).all(|w| w[1] - w[0] >= apart));
     }
 
     #[test]
@@ -436,7 +582,7 @@ mod tests {
         let d = dir();
         let p = d.path().join("cm-a");
         let _up = UnixListener::bind(&p).unwrap();
-        assert_eq!(clear_stale(&p, me()).unwrap(), Found::Taken);
+        assert_eq!(clear_stale(&p, me()).unwrap(), Found::Live);
         assert!(UnixStream::connect(&p).is_ok());
     }
 
@@ -614,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn a_master_that_disabled_multiplexing_failed_and_is_killed() {
+    fn a_second_ssh_beside_a_live_master_is_killed_and_the_start_succeeds() {
         let d = dir();
         let p = d.path().join("cm-a");
         let f = ssh(p.clone());
@@ -634,9 +780,105 @@ mod tests {
                 "ControlSocket x already exists, disabling multiplexing\n",
             )
         });
-        assert!(out.is_err(), "{out:?}");
+        assert_eq!(out.map(|o| o.code), Ok(Some(0)));
         assert_eq!(pkills(&f)[0].last(), Some(&log));
         assert!(p.exists());
+    }
+
+    #[test]
+    fn a_master_that_disabled_multiplexing_with_none_alive_failed() {
+        let d = dir();
+        let f = ssh(d.path().join("cm-a"));
+        let out = start(&f, &target(d.path()), |_| {
+            fail(
+                0,
+                "ControlSocket x already exists, disabling multiplexing\n",
+            )
+        });
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(pkills(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_socket_that_listens_but_does_not_answer_does_not_stop_the_login() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        let _up = UnixListener::bind(&p).unwrap();
+        let f = unanswering(p.clone());
+        let mut started = false;
+        let out = start(&f, &target(d.path()), |_| {
+            started = true;
+            fail(
+                0,
+                "ControlSocket x already exists, disabling multiplexing\n",
+            )
+        });
+        assert_eq!(out.map(|o| o.code), Ok(Some(0)));
+        assert!(started && UnixStream::connect(&p).is_ok());
+    }
+
+    #[test]
+    fn a_dead_socket_that_cannot_be_removed_does_not_stop_the_login() {
+        use std::os::unix::fs::PermissionsExt;
+        if me() == 0 {
+            return; // root removes from any folder
+        }
+        let d = dir();
+        let p = d.path().join("cm-a");
+        dead(&p);
+        std::fs::write(d.path().join("cm-a.lock"), "").unwrap();
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let mut started = false;
+        let out = start(&ssh(p.clone()), &target(d.path()), |_| {
+            started = true;
+            ok("")
+        });
+        mode(0o700).unwrap();
+        assert_eq!(out.map(|o| o.code), Ok(Some(0)));
+        assert!(started && p.exists());
+    }
+
+    #[test]
+    fn a_socket_that_was_asked_for_already_is_not_asked_for_again() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        dead(&p);
+        let f = unanswering(p.clone());
+        let terms = Terms {
+            socket: Some(Some(p.clone())),
+            ..terms()
+        };
+        let go = AtomicBool::new(false);
+        let out = guarded_start(&*f, &target(d.path()), argv(), terms, &go, |_| {
+            fail(255, "")
+        });
+        assert!(out.is_ok() && !p.exists());
+        let log = f.log.lock().unwrap();
+        assert!(!log.iter().any(|a| a[1] == "-G"), "{log:?}");
+    }
+
+    #[test]
+    fn a_wait_is_cut_short_by_a_cancel() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        let t = target(d.path());
+        let go = AtomicBool::new(false);
+        let _held = lock_socket(&p, Duration::ZERO, &go).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (f, c) = (ssh(p), cancel.clone());
+        let begun = Instant::now();
+        let waiter =
+            std::thread::spawn(move || another_made_one(&*f, &t, Duration::from_secs(60), &c).0);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!waiter.is_finished());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!waiter.join().unwrap());
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            begun.elapsed()
+        );
     }
 
     #[test]
@@ -726,7 +968,10 @@ mod tests {
         let f = ssh(p.clone());
         let go = AtomicBool::new(false);
         // nobody to wait for
-        assert!(!another_made_one(&*f, &t, Duration::from_secs(20), &go));
+        assert_eq!(
+            another_made_one(&*f, &t, Duration::from_secs(20), &go),
+            (false, Some(p.clone()))
+        );
         let held = lock_socket(&p, Duration::ZERO, &go).unwrap();
         let (f2, t2) = (f.clone(), t.clone());
         let waiter = std::thread::spawn(move || {
@@ -737,7 +982,7 @@ mod tests {
         assert!(!waiter.is_finished());
         let _up = UnixListener::bind(&p).unwrap();
         drop(held);
-        assert!(waiter.join().unwrap());
+        assert!(waiter.join().unwrap().0);
     }
 
     /// The real `pkill`: it takes the marked process and no other.
