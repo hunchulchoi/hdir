@@ -34,7 +34,7 @@ fn sample() -> String {
     .concat()
 }
 
-fn later(app: &mut App) {
+pub(super) fn later(app: &mut App) {
     thread_local! {
         static BASE: Instant = Instant::now();
         static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
@@ -735,4 +735,13 @@ fn a_failed_docker_action_opens_the_box() {
     wait_for(&mut app, "the answer", |a| !a.fail_box.is_empty());
     let b = app.fail_box.waiting().next().unwrap();
     assert!(b.details[0].contains("no such container"), "{b:?}");
+}
+
+#[test]
+fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
+    let (_fake, _t, mut app) = env();
+    screen(&mut app, 79, 20);
+    assert!(app.docker_full());
+    screen(&mut app, 80, 20);
+    assert!(!app.docker_full());
 }

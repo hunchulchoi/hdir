@@ -34,9 +34,10 @@ impl App {
     /// Full screen: asked for, or the window is too narrow for two halves.
     pub(super) fn services_full(&self) -> bool {
         self.services_visible()
-            && self.services.as_ref().is_some_and(|p| {
-                p.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
-            })
+            && self
+                .services
+                .as_ref()
+                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
     }
 
     /// The pane has the keys: full screen, or the focus is on it.
@@ -308,10 +309,9 @@ impl App {
         notice: &Option<String>,
     ) -> (bool, Option<ratatui::layout::Rect>, String) {
         let full = self.services_full();
-        let rect = (self.services_visible()
-            && !full
-            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
-        .then(|| ui::follow_area(self.mode, area, self.active));
+        let rect =
+            (self.services_visible() && !full && !(self.no_side() && self.follow_makes_way()))
+                .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
         let menu = self.settings.leader.keys.first().copied();
         let hint = services_view::hint(&self.settings.keymap, width.into(), menu);

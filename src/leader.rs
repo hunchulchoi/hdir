@@ -264,6 +264,7 @@ impl Cmd {
             (Context::Trash, Cmd::Action(a)) => matches!(
                 a,
                 A::Cancel
+                    | A::PanelCount
                     | A::Parent
                     | A::SwitchPanel
                     | A::FocusLeft
@@ -447,6 +448,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::UnselectSameExt => ("같은 확장자 해제", "Unselect same ext"),
         A::QuickView => ("빠른 보기", "Quick view"),
         A::ThirdColumn => ("정보 열", "Info column"),
+        A::PanelCount => ("패널 수", "One or two panels"),
         A::CycleColumns => ("열 전환", "Columns"),
         A::ToggleHidden => ("숨김 파일", "Hidden files"),
         A::ToggleMode => ("모드 전환", "Mode"),
@@ -605,6 +607,7 @@ fn panel_menu() -> Group {
             vec![
                 act('q', A::QuickView),
                 act('t', A::ThirdColumn),
+                act('p', A::PanelCount),
                 act('c', A::CycleColumns),
                 act('h', A::ToggleHidden),
                 act('m', A::ToggleMode),
@@ -680,6 +683,7 @@ fn trash_menu() -> Group {
         named('+', A::SelectOlder, "오래된 항목 선택", "Select old items"),
         named('o', A::Sort, "최신순/크기순", "Newest / largest"),
         act('q', A::QuickView),
+        act('p', A::PanelCount),
         act('j', A::JobList),
         named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
         act('Q', A::QuitNoCd),

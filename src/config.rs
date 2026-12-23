@@ -472,6 +472,8 @@ pub struct UiConfig {
     pub git_status: bool,
     /// The OS and the computer name in front of the Classic F-key bar.
     pub show_host: bool,
+    /// Narrower than this shows only the active panel; 0: always two.
+    pub single_panel_width: u16,
 }
 
 impl Default for UiConfig {
@@ -482,6 +484,7 @@ impl Default for UiConfig {
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
             show_host: true,
+            single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
         }
     }
 }
@@ -528,6 +531,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
                     "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
+                )),
+            },
+            "single_panel_width" => match val.as_integer().map(u16::try_from) {
+                Some(Ok(n)) => out.single_panel_width = n,
+                _ => warnings.push(crate::tr!(
+                    "config: [ui] single_panel_width는 0~65535 정수여야 함, 무시",
+                    "config: [ui] single_panel_width must be an integer from 0 to 65535, ignored"
                 )),
             },
             "show_host" => match val.as_bool() {
@@ -2404,6 +2414,21 @@ cmd = "x {}"
         let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
         assert!(ui.show_host);
         assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
+    }
+
+    #[test]
+    fn ui_single_panel_width_defaults_to_80_and_takes_0() {
+        let (ui, w) = ui_of("");
+        assert_eq!((ui.single_panel_width, w.len()), (80, 0));
+        for (text, want) in [("0", 0), ("100", 100), ("65535", 65535)] {
+            let (ui, w) = ui_of(&format!("[ui]\nsingle_panel_width = {text}\n"));
+            assert_eq!((ui.single_panel_width, w.len()), (want, 0), "{text}");
+        }
+        for bad in ["-1", "65536", "\"80\"", "true", "8.5"] {
+            let (ui, w) = ui_of(&format!("[ui]\nsingle_panel_width = {bad}\n"));
+            assert_eq!((ui.single_panel_width, w.len()), (80, 1), "{bad}");
+            assert!(w[0].contains("single_panel_width"), "{w:?}");
+        }
     }
 
     #[test]

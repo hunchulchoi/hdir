@@ -324,6 +324,7 @@ fn the_package_database_must_name_hdir_as_the_owner() {
 
 fn lines(p: Plan) -> Vec<String> {
     match p {
+        Plan::Recopy => panic!("no commands"),
         Plan::Run(c) | Plan::AfterQuit(c) => c.iter().map(|a| shown(a)).collect(),
         Plan::Page => Vec::new(),
     }
@@ -395,6 +396,69 @@ fn homebrew_is_asked_through_its_bin_link() {
     }
     let exe = Path::new("/usr/bin/hdir");
     assert_eq!(installed_program(exe, Installed::Deb), exe);
+}
+
+/// HDIR-304: `hdir.app` is in the formula's own prefix, and the user's link
+/// goes to it through `opt`.
+#[cfg(unix)]
+#[test]
+fn the_apps_program_is_still_homebrews_through_links() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap().join("내 brew's");
+    let keg = root.join("Cellar/hdir-gui/0.1.12");
+    let inside = "hdir.app/Contents/MacOS/hdir-gui";
+    let program = keg.join(inside);
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, "").unwrap();
+    std::fs::create_dir_all(root.join("opt")).unwrap();
+    symlink("../Cellar/hdir-gui/0.1.12", root.join("opt/hdir-gui")).unwrap();
+    std::fs::create_dir_all(root.join("Applications")).unwrap();
+    let app = root.join("Applications/hdir.app");
+    symlink(root.join("opt/hdir-gui/hdir.app"), &app).unwrap();
+
+    let brew = Installed::Brew { gui: true };
+    for run_as in [
+        root.join("opt/hdir-gui").join(inside),
+        app.join("Contents/MacOS/hdir-gui"),
+    ] {
+        let exe = resolved(&run_as);
+        assert_eq!(exe, program);
+        assert_eq!(installed_by_path(&exe, None), Some(brew));
+        assert_eq!(installed_program(&exe, brew), root.join("bin/hdir-gui"));
+    }
+    // a copy is not Homebrew's any more: an upgrade would not reach it
+    let copy = Path::new("/Applications").join(inside);
+    assert_eq!(installed_by_path(&copy, None), Some(Installed::AppCopy));
+}
+
+#[test]
+fn a_copied_app_is_told_to_be_copied_again() {
+    let at = |p: &str| installed_by_path(Path::new(p), None);
+    let inside = "hdir.app/Contents/MacOS/hdir-gui";
+    for copy in ["/Applications", "/Users/홍 길동/Applications", "/x/dist"] {
+        assert_eq!(at(&format!("{copy}/{inside}")), Some(Installed::AppCopy));
+    }
+    // a build in a `target` folder stays one
+    assert_eq!(
+        at(&format!("/r/target/release/{inside}")),
+        Some(Installed::Dev)
+    );
+    let got = plan(Installed::AppCopy, v("0.1.3"), false, false);
+    assert_eq!(got, Plan::Recopy);
+    for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+        let text = crate::i18n::with_lang(lang, recopy_lines).join("\n");
+        assert!(
+            text.contains("brew upgrade hunchulchoi/tap/hdir-gui"),
+            "{text}"
+        );
+        assert!(
+            text.contains("$(brew --prefix hdir-gui)/hdir.app"),
+            "{text}"
+        );
+        assert!(text.contains("scripts/build-app.sh"), "{text}");
+        assert!(!text.contains(RELEASES_URL), "{text}");
+    }
 }
 
 #[test]
@@ -661,7 +725,7 @@ fn the_version_flag_ends_the_start_of_hdir_gui() {
             Some(Program::Gui),
             UserDirs::default(),
         );
-        assert!(matches!(got, Prepared::Exit(0)), "{flag}");
+        assert!(matches!(got, Prepared::Exit(0, _)), "{flag}");
     }
 }
 
