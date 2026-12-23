@@ -74,7 +74,8 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         icons: false,
     };
     let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
-    t.draw(|f| draw_hosted(f, &view, host)).unwrap();
+    t.draw(|f| draw_hosted(f, &view, host, &Owners::default()))
+        .unwrap();
     t.backend().buffer().clone()
 }
 
@@ -124,6 +125,8 @@ fn the_computer_name_is_its_first_label_cleaned_and_cut() {
     assert_eq!(wide, format!(" macOS {}… ", "한".repeat(11)));
     assert_eq!(Host::new("macOS", ""), None);
     assert_eq!(Host::new("macOS", ".local"), None);
+    let address = Host::new("macOS", "192.168.0.5").unwrap();
+    assert_eq!(address.name, "192.168.0.5");
 }
 
 #[test]
@@ -253,13 +256,7 @@ fn app_screen(config: &str) -> (tempfile::TempDir, tempfile::TempDir, crate::app
         app.tick();
         let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        // the first listing is read at once; the one with owners follows
-        let listed = (0..20).any(|y| row(t.backend().buffer(), y).contains("한글"))
-            && (cfg!(not(unix))
-                || app.panels[0]
-                    .entries
-                    .iter()
-                    .any(|e| e.extra.owner.is_some()));
+        let listed = (0..20).any(|y| row(t.backend().buffer(), y).contains("한글"));
         if listed || std::time::Instant::now() > end {
             assert!(listed, "not listed");
             return (dir, cfg, app);
@@ -272,6 +269,10 @@ fn top_and_info(app: &mut crate::app::App) -> (String, String) {
     app.handle_key(crossterm::event::KeyEvent::from(
         crossterm::event::KeyCode::Down,
     ));
+    bars(app)
+}
+
+fn bars(app: &mut crate::app::App) -> (String, String) {
     let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
     t.draw(|f| app.draw(f)).unwrap();
     (row(t.backend().buffer(), 0), row(t.backend().buffer(), 19))
@@ -285,8 +286,14 @@ fn the_app_shows_host_and_owner_and_the_setting_hides_the_host() {
     #[cfg(unix)]
     {
         let me = crate::panel::owner_for(unsafe { libc::getuid() });
-        let me = owner_label(&me).unwrap();
-        assert!(info.contains(&format!("│ {me} │")), "{me}: {info}");
+        let me = format!("│ {} │", owner_label(&me).unwrap());
+        assert!(!info.contains(&me), "nobody was asked yet: {info}");
+        let start = std::time::Instant::now();
+        while !bars(&mut app).1.contains(&me) {
+            assert!(start.elapsed().as_secs() < 30, "{me}: {}", bars(&mut app).1);
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
     #[cfg(not(unix))]
     let _ = info;
@@ -320,4 +327,35 @@ fn today_makes_way_for_the_owner_and_the_entry_never_does() {
     let without = format!("{entry} 26-12-24 Wed 4:38pm");
     assert_eq!(cells(Some("choi"), 44), without);
     assert_eq!(cells(None, 74), without);
+}
+
+/// A directory service that does not answer.
+#[cfg(unix)]
+#[test]
+fn a_lookup_that_hangs_holds_up_neither_the_listing_nor_the_screen() {
+    let (_d, _c, mut app) = app_screen("");
+    let (release, hold) = channel::<()>();
+    let hold = std::sync::Mutex::new(hold);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    app.owners = Owners::start(Arc::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = hold.lock().unwrap().recv();
+        "late".into()
+    }));
+    let start = std::time::Instant::now();
+    let (_, info) = top_and_info(&mut app);
+    for _ in 0..50 {
+        app.tick();
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert!(info.contains("rw-"), "the rest is there: {info}");
+    release.send(()).unwrap();
+    while !bars(&mut app).1.contains("│ late │") {
+        assert!(start.elapsed().as_secs() < 30, "{}", bars(&mut app).1);
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(asked, 1, "once for each user");
 }

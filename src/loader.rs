@@ -83,7 +83,6 @@ struct Inner {
     reader: Reader,
     /// Resolve owner names in local listings (some column set shows them).
     want_owner: AtomicBool,
-    bar_owner: AtomicBool,
     owner_of: OwnerFn,
     tx: Sender<LoadResult>,
     state: Mutex<State>,
@@ -145,7 +144,6 @@ impl Loader {
             inner: Arc::new(Inner {
                 reader,
                 want_owner: AtomicBool::new(false),
-                bar_owner: AtomicBool::new(false),
                 owner_of: Arc::new(crate::panel::owner_for),
                 tx,
                 state: Mutex::new(State::default()),
@@ -170,12 +168,6 @@ impl Loader {
     /// lookup can be slow with a directory service).
     pub fn set_want_owner(&self, on: bool) {
         self.inner.want_owner.store(on, Ordering::Relaxed);
-    }
-
-    /// Resolve owner names for the bottom bar too, whatever the column sets
-    /// show (off by default).
-    pub fn set_bar_owner(&self, on: bool) {
-        self.inner.bar_owner.store(on, Ordering::Relaxed);
     }
 
     pub fn wants_owner(&self) -> bool {
@@ -277,8 +269,7 @@ fn pump(inner: &Arc<Inner>) {
                     None => (inner.reader)(&req.dir, req.hidden),
                 };
                 if req.source == 0
-                    && (inner.want_owner.load(Ordering::Relaxed)
-                        || inner.bar_owner.load(Ordering::Relaxed))
+                    && inner.want_owner.load(Ordering::Relaxed)
                     && let Ok((entries, _)) = listing.as_mut()
                 {
                     let mut seen: HashMap<u32, Arc<str>> = HashMap::new();
@@ -371,23 +362,6 @@ mod tests {
         assert_eq!(l.extra.link.as_deref(), Some("대상 파일/x y"));
         assert!(l.extra.owner.is_some());
         assert_eq!(by("..").extra, crate::panel::Extra::default());
-    }
-
-    #[test]
-    fn the_bottom_bar_gets_owner_names_without_an_owner_column() {
-        let t = tempfile::tempdir().unwrap();
-        std::fs::write(t.path().join("내 'f' .txt"), b"x").unwrap();
-        let loader = Loader::default();
-        loader.set_bar_owner(true);
-        assert!(!loader.wants_owner(), "the columns did not ask");
-        loader.request(0, 1, t.path().to_path_buf(), false);
-        let got = wait_for(&loader, 1);
-        let (entries, _) = got[0].result.as_ref().unwrap();
-        let file = entries.iter().find(|e| e.name == "내 'f' .txt").unwrap();
-        #[cfg(unix)]
-        assert!(file.extra.owner.is_some(), "{:?}", file.extra);
-        #[cfg(not(unix))]
-        assert!(file.extra.owner.is_none(), "{:?}", file.extra);
     }
 
     #[cfg(unix)]

@@ -2,7 +2,11 @@
 //! computer hdir runs on (in front of the Classic F-key bar), and the owner
 //! of the entry under the cursor (in the bottom bar).
 
+use crate::panel::Entry;
 use crate::ui::{fit_width, fkey_bodies};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use unicode_width::UnicodeWidthStr;
 
 /// Widest the computer name and an owner name are drawn.
@@ -31,7 +35,11 @@ impl Host {
     /// `None` for a computer without a name. Only the first label of the
     /// host name is kept (`macbook.local` is `macbook`).
     pub fn new(os: &str, host_name: &str) -> Option<Host> {
-        let first = host_name.split('.').next().unwrap_or_default().trim();
+        // (an address used as a name stays whole)
+        let first = match host_name.trim().parse::<std::net::IpAddr>() {
+            Ok(_) => host_name.trim(),
+            Err(_) => host_name.split('.').next().unwrap_or_default().trim(),
+        };
         Some(Host {
             os: label(os, NAME_MAX)?,
             name: label(first, NAME_MAX)?,
@@ -148,20 +156,91 @@ pub(crate) fn info_cells(
     entry
 }
 
+/// Finds the name of a user; may block.
+type Lookup = Arc<dyn Fn(u32) -> Arc<str> + Send + Sync>;
+
+/// A user and the name found.
+type Answer = (u32, Arc<str>);
+
+/// The owner names the bottom bar shows, asked for one at a time as the
+/// cursor meets a new user, on a thread of their own: a slow directory
+/// service holds up neither the screen nor a listing.
+#[derive(Default)]
+pub struct Owners {
+    worker: Option<(Sender<u32>, Receiver<Answer>)>,
+    /// `None`: asked, no answer yet.
+    names: HashMap<u32, Option<Arc<str>>>,
+}
+
+impl Owners {
+    fn start(lookup: Lookup) -> Owners {
+        let (ask, asked) = channel::<u32>();
+        let (tx, answers) = channel();
+        // (ends with the program, or once `ask` is dropped)
+        let work = move || {
+            for uid in asked {
+                if tx.send((uid, lookup(uid))).is_err() {
+                    return;
+                }
+            }
+        };
+        let started = std::thread::Builder::new()
+            .name("hdir-owner".into())
+            .spawn(work);
+        Owners {
+            worker: started.is_ok().then_some((ask, answers)),
+            names: HashMap::new(),
+        }
+    }
+
+    /// The owner of `entry`, if known by now.
+    pub fn of<'a>(&'a self, entry: &'a Entry) -> Option<&'a str> {
+        let known = |uid| self.names.get(&uid)?.as_deref();
+        entry
+            .extra
+            .owner
+            .as_deref()
+            .or_else(|| entry.extra.uid.and_then(known))
+    }
+
+    /// Ask for `uid` if nobody did, and take the answers in; `true` when one
+    /// came.
+    fn tick(&mut self, uid: Option<u32>) -> bool {
+        let Some((ask, answers)) = &self.worker else {
+            return false;
+        };
+        if let Some(uid) = uid
+            && !self.names.contains_key(&uid)
+        {
+            self.names.insert(uid, None);
+            let _ = ask.send(uid);
+        }
+        let mut came = false;
+        for (uid, name) in answers.try_iter() {
+            self.names.insert(uid, Some(name));
+            came = true;
+        }
+        came
+    }
+}
+
 impl crate::app::App {
     /// What only the real program asks for: the computer's name, and the
-    /// owner of each listed entry for the bottom bar (looked up by the loader
-    /// workers, once per user).
+    /// owner of the entry under the cursor.
     pub fn enable_host_info(&mut self) {
-        self.loader.set_bar_owner(true);
         self.set_host(Host::this());
-        // the panels were first read without owner names
-        self.reload_both();
+        self.owners = Owners::start(Arc::new(crate::panel::owner_for));
     }
 
     /// Replace the computer named in front of the F-key bar.
     pub fn set_host(&mut self, host: Option<Host>) {
         self.host = host;
+    }
+
+    pub(crate) fn tick_owner(&mut self) -> bool {
+        let current = self.panels[self.active].current();
+        let uid = current.and_then(|e| e.extra.uid.filter(|_| e.extra.owner.is_none()));
+        self.owners.tick(uid)
     }
 }
 
