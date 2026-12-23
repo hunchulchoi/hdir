@@ -65,6 +65,15 @@ impl FakeCmd {
     }
 }
 
+/// `a` without the `-E <log>` that a master start puts after `ssh`.
+pub fn without_log(a: &[String]) -> Vec<String> {
+    let mut a = a.to_vec();
+    if a.get(1).is_some_and(|x| x == "-E") {
+        a.drain(1..3);
+    }
+    a
+}
+
 /// `CMD` of an `ssh ... -- host CMD` argv built by `exec_argv`.
 pub fn remote_cmd(a: &[String]) -> Option<&str> {
     if a.first().map(String::as_str) != Some("ssh") {

@@ -570,6 +570,13 @@ fn not_done(stderr: &[u8]) -> Option<String> {
         }
         let tool = said.strip_suffix(" not found")?;
         let tool = TOOLS.iter().find(|t| **t == tool)?;
+        // the script asks for `cmp` only when there is no `sha256sum`
+        if *tool == "cmp" {
+            return Some(crate::tr!(
+                "서버에 cmp와 sha256sum 명령이 모두 없음",
+                "neither cmp nor sha256sum is on the server"
+            ));
+        }
         Some(crate::tr!(
             "서버에 {tool} 명령이 없음",
             "{tool} isn't on the server"
@@ -1258,8 +1265,16 @@ See crontab(1) for more information\n";
             })
         };
         let tool = "motd\nhdir: rm not found\nhdir-cron-83: cmp not found\n";
-        assert_eq!(said(Lang::Ko, tool), "서버에 cmp 명령이 없음");
-        assert_eq!(said(Lang::En, tool), "cmp isn't on the server");
+        assert_eq!(
+            said(Lang::Ko, tool),
+            "서버에 cmp와 sha256sum 명령이 모두 없음"
+        );
+        assert_eq!(
+            said(Lang::En, tool),
+            "neither cmp nor sha256sum is on the server"
+        );
+        let other = "hdir-cron-83: head not found\n";
+        assert_eq!(said(Lang::En, other), "head isn't on the server");
         let list = "hdir-cron-83: crontab -l failed\n";
         assert_eq!(said(Lang::Ko, list), "서버에서 crontab을 읽지 못함");
         assert_eq!(said(Lang::En, list), "the server couldn't read the crontab");
