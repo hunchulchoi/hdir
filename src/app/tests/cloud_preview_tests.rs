@@ -95,6 +95,14 @@ fn the_read_ahead_leaves_a_marked_neighbour_alone() {
     app.panels[0].reload();
     settle(&mut app);
     app.preview.ahead_delay = Duration::ZERO;
+    let asked = Log::default();
+    let (a, away) = (Arc::clone(&asked), Arc::clone(&app.away));
+    app.away = Arc::new(move |p: &Path| {
+        a.lock()
+            .unwrap()
+            .push(p.file_name().unwrap().to_string_lossy().into_owned());
+        away(p)
+    });
     app.set_mode(Mode::Dev);
     cursor_to(&mut app, "z.txt");
     let row = app.panels[0].cursor;
@@ -104,11 +112,19 @@ fn the_read_ahead_leaves_a_marked_neighbour_alone() {
             .iter()
             .any(|&i| app.panels[0].entries.get(i).is_some_and(|e| e.name == NAME)),
     );
+    // until the read ahead has come to it and reported back
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(500) {
+    loop {
         app.tick();
+        if asked.lock().unwrap().iter().any(|n| n == NAME)
+            && !app.preview.preloader.busy(Instant::now())
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "not read ahead");
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(app.preview.preloader.started() >= 1);
     assert!(!log.lock().unwrap().iter().any(|n| n == NAME));
 }
 
@@ -126,6 +142,24 @@ fn the_note_is_not_kept_once_the_file_is_downloaded() {
     cursor_to(&mut app, NAME);
     settle_preview(&mut app);
     assert!(log.lock().unwrap().iter().any(|n| n == NAME));
+}
+
+#[test]
+fn a_quiet_reload_reads_again_what_was_downloaded_outside() {
+    let (_t, mut app, gone) = marked();
+    counting_runner(&mut app);
+    app.set_mode(Mode::Dev);
+    settle_preview(&mut app);
+    assert_eq!(app.preview_shown(), Some(&note()));
+    // another program downloads it: name, size and time are what they were
+    gone.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.reload_panel_quiet(0);
+    let start = Instant::now();
+    while !matches!(app.preview_shown(), Some(Preview::Text { .. })) {
+        assert!(start.elapsed() < Duration::from_secs(30), "not read again");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[test]

@@ -373,17 +373,6 @@ fn reject(is_file: bool, offline: bool) -> Option<&'static str> {
     }
 }
 
-#[cfg(windows)]
-fn offline(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    crate::search::is_offline(meta.file_attributes())
-}
-
-#[cfg(not(windows))]
-fn offline(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
 /// Undo `O_NONBLOCK` once the handle is known to be a regular file.
 #[cfg(unix)]
 fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
@@ -402,10 +391,17 @@ fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
 /// Open `p` once and check the opened handle: a regular file, not a cloud
 /// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
 pub(crate) fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
+    open_regular_with(p, &crate::cloud::is_not_downloaded)
+}
+
+/// [`open_regular`] with what tells that a file is not downloaded.
+fn open_regular_with(
+    p: &Path,
+    away: &dyn Fn(&std::fs::Metadata) -> bool,
+) -> Result<(std::fs::File, u64), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
     // reading a placeholder downloads it, and so may opening it
-    #[cfg(windows)]
-    if std::fs::metadata(p).is_ok_and(|m| offline(&m)) {
+    if std::fs::metadata(p).is_ok_and(|m| away(&m)) {
         return Err(err(&reject(true, true).unwrap_or_default()));
     }
     let mut open = std::fs::OpenOptions::new();
@@ -414,7 +410,7 @@ pub(crate) fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let f = open.open(p).map_err(|e| err(&e))?;
     let meta = f.metadata().map_err(|e| err(&e))?;
-    if let Some(why) = reject(meta.is_file(), offline(&meta)) {
+    if let Some(why) = reject(meta.is_file(), away(&meta)) {
         return Err(err(&why));
     }
     // a regular file: reads may block again like any other
@@ -999,5 +995,16 @@ mod tests {
         let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
         assert_eq!(flags & libc::O_NONBLOCK, 0, "O_NONBLOCK was left on");
+    }
+
+    #[test]
+    fn a_file_that_is_not_downloaded_is_refused_before_it_is_read() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("한 글 it's.txt");
+        std::fs::write(&p, "x").unwrap();
+        let why = open_regular_with(&p, &|_| true).unwrap_err();
+        let want = reject(true, true).unwrap();
+        assert!(why.ends_with(want), "{why}");
+        assert!(open_regular_with(&p, &|_| false).is_ok());
     }
 }

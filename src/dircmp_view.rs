@@ -275,6 +275,13 @@ impl DirCmpView {
             State::Done { skipped } => {
                 let n = self.rows.len();
                 let mut out = crate::tr!("{n}개 항목", "{n} rows");
+                // first: the title is cut at the edge, the counts can be
+                if self.current().and_then(|r| r.why) == Some(dircmp::Why::NotDownloaded) {
+                    out.push_str(crate::i18n::t(
+                        " · 커서: 내려받지 않아 내용 비교 안 함",
+                        " · cursor: not downloaded: content not compared",
+                    ));
+                }
                 if skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
                 }
@@ -664,6 +671,50 @@ mod tests {
         assert!(!v.status().contains("not downloaded"), "{}", v.status());
         v.not_downloaded = 3;
         assert!(v.status().contains("3 not downloaded"), "{}", v.status());
+    }
+
+    #[test]
+    fn the_status_says_why_the_cursor_row_was_not_compared_by_content() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = sample();
+        let why = "not downloaded: content not compared";
+        assert!(!v.status().contains(why), "{}", v.status());
+        let first = v.current().unwrap().rel().to_path_buf();
+        for row in &mut v.rows {
+            if row.rel() == first {
+                row.why = Some(dircmp::Why::NotDownloaded);
+            }
+        }
+        assert!(v.status().contains(why), "{}", v.status());
+        v.move_by(1);
+        assert!(!v.status().contains(why), "{}", v.status());
+    }
+
+    #[test]
+    fn the_cursor_rows_reason_is_on_an_80_column_screen() {
+        use crate::i18n::{Lang, set_lang};
+        for (lang, why) in [
+            (Lang::En, "cursor: not downloaded: content not compared"),
+            (Lang::Ko, "커서: 내려받지 않아 내용 비교 안 함"),
+        ] {
+            set_lang(lang);
+            let mut v = sample();
+            for row in &mut v.rows {
+                row.why = Some(dircmp::Why::NotDownloaded);
+            }
+            v.not_downloaded = v.rows.len();
+            v.state = State::Done { skipped: 12 };
+            let theme = crate::theme::builtin("mdir").unwrap();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| render(f, &mut v, &theme, "hint")).unwrap();
+            let buf = term.backend().buffer();
+            // wide characters take two cells: compare without the blanks
+            let title: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
+            let seen: String = title.split_whitespace().collect();
+            let want: String = why.split_whitespace().collect();
+            assert!(seen.contains(&want), "{title}");
+        }
     }
 
     #[test]

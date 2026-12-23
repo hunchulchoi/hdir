@@ -11909,6 +11909,12 @@ impl App {
         self.viewer_session = None;
         self.viewer_load = None; // abandon: the worker's send just fails
         // the viewer may have downloaded what the preview left unread
+        self.reread_local_note();
+    }
+
+    /// Read again when a local preview shows only a note: what it left unread
+    /// may be here now, with the size and time it had.
+    fn reread_local_note(&mut self) {
         if matches!(&self.preview.shown, Some((t, Preview::Info(_))) if t.session.is_none()) {
             self.preview_refresh();
         }
@@ -13404,6 +13410,8 @@ impl App {
                     // the file under the cursor is not the one it showed
                     if idx == self.active && cursor_before != self.cursor_sig(idx) {
                         self.preview_refresh();
+                    } else if idx == self.active {
+                        self.reread_local_note();
                     }
                     let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
                     // not while hdir's own job runs: those files are its work

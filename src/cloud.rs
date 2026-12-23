@@ -334,17 +334,88 @@ pub fn is_not_downloaded(md: &Metadata) -> bool {
     }
 }
 
+/// [`recall_attributes`] of a folder, by what its handle says and by what the
+/// listing of its parent says: Windows tells `RECALL_ON_OPEN` only there.
+#[cfg(any(windows, test))]
+fn folder_recalls(own: u32, listed: Option<u32>) -> bool {
+    recall_attributes(own) || listed.is_some_and(recall_attributes)
+}
+
+/// The attributes of `path` as the listing of its parent gives them; `None`
+/// when there is no such entry to ask for (a drive's root).
+#[cfg(windows)]
+fn listed_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+    };
+    let wide: Vec<u16> = crate::platform::long_path(path)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: plain data, for which all zero bytes are a value.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated, `data` is what this info level fills
+    // and lives over the call, and no search filter is given.
+    let found = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            std::ptr::from_mut(&mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if found == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle `FindFirstFileExW` gave, closed once.
+    unsafe { FindClose(found) };
+    Some(data.dwFileAttributes)
+}
+
 /// Asked of a path before its content is read unbidden; tests give their own.
 pub type AwayPath = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// [`is_not_downloaded`] of what `path` leads to (blocking; no content read).
-/// Only a link is followed: anything else is asked about as it is.
+/// Only a link is followed: anything else is asked about as it is. Linux has
+/// no such mark, so nothing is asked there.
 pub fn path_not_downloaded(path: &Path) -> bool {
-    let md = std::fs::symlink_metadata(path).and_then(|md| match md.is_symlink() {
-        true => std::fs::metadata(path),
-        false => Ok(md),
-    });
-    md.is_ok_and(|md| is_not_downloaded(&md))
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let link = md.is_symlink();
+        let Ok(md) = (if link {
+            std::fs::metadata(path)
+        } else {
+            Ok(md)
+        }) else {
+            return false;
+        };
+        #[cfg(windows)]
+        if md.is_dir() {
+            use std::os::windows::fs::MetadataExt;
+            // the listing of a link's parent tells of the link, not the folder
+            let folder = if link {
+                std::fs::canonicalize(path).ok()
+            } else {
+                Some(path.to_path_buf())
+            };
+            let listed = folder.and_then(|p| listed_attributes(&p));
+            return folder_recalls(md.file_attributes(), listed);
+        }
+        is_not_downloaded(&md)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// What a preview shows in place of content that is not downloaded.
@@ -556,6 +627,43 @@ mod tests {
         }
         // ARCHIVE, REPARSE_POINT, PINNED
         assert!(!recall_attributes(0x20 | 0x400 | 0x8_0000));
+    }
+
+    #[test]
+    fn a_folder_is_away_by_either_what_it_says_or_what_the_listing_says() {
+        const DIR: u32 = 0x10;
+        assert!(folder_recalls(DIR, Some(DIR | 0x4_0000)), "listing only");
+        assert!(folder_recalls(DIR | 0x40_0000, Some(DIR)));
+        assert!(
+            folder_recalls(DIR | 0x1000, None),
+            "no listing: a drive root"
+        );
+        assert!(!folder_recalls(DIR, Some(DIR)));
+        assert!(!folder_recalls(DIR, None));
+    }
+
+    #[test]
+    fn what_is_on_this_computer_is_not_away_by_its_path() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("한 글 it's.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!path_not_downloaded(&file));
+        assert!(!path_not_downloaded(t.path()));
+        assert!(!path_not_downloaded(&t.path().join("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_away_whether_it_leads_to_a_file_a_folder_or_nothing() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("file"), "x").unwrap();
+        std::fs::create_dir(t.path().join("dir")).unwrap();
+        for target in ["file", "dir", "missing"] {
+            let link = t.path().join(format!("link to {target}"));
+            symlink(t.path().join(target), &link).unwrap();
+            assert!(!path_not_downloaded(&link), "{target}");
+        }
     }
 
     #[cfg(any(target_os = "macos", test))]

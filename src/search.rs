@@ -197,16 +197,6 @@ const SNIFF: usize = 8192;
 /// Longest snippet kept for a content hit, in chars.
 const SNIPPET: usize = 200;
 
-/// Windows attribute bits OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS:
-/// the content is not on this machine (a cloud placeholder).
-#[cfg_attr(not(windows), allow(dead_code))] // Windows reads the attributes
-pub(crate) fn is_offline(attrs: u32) -> bool {
-    const OFFLINE: u32 = 0x1000;
-    const RECALL_ON_OPEN: u32 = 0x40000;
-    const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
-    attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
-}
-
 /// The device a folder lives on (None where there is no such thing).
 #[cfg(unix)]
 pub(crate) fn device_of(path: &Path) -> Option<u64> {
@@ -1119,16 +1109,6 @@ mod tests {
         let (hits, s) = search_arrival(t.path(), &q("*", None), &away);
         assert_eq!(hits.len(), 2);
         assert_eq!(s.skipped, 0);
-    }
-
-    #[test]
-    fn offline_attribute_bits() {
-        assert!(is_offline(0x400000), "recall on data access");
-        assert!(is_offline(0x40000), "recall on open");
-        assert!(is_offline(0x1000), "offline");
-        assert!(is_offline(0x20 | 0x1000));
-        assert!(!is_offline(0x20), "archive");
-        assert!(!is_offline(0));
     }
 
     #[test]
