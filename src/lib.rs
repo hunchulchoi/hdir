@@ -51,6 +51,8 @@ pub mod follow_view;
 pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;
+pub mod git;
+pub mod git_run;
 pub mod gitcloud;
 pub mod gitstat;
 pub mod goto;

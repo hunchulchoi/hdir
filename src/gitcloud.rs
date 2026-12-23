@@ -292,6 +292,65 @@ fn share(path: &Path) -> Option<String> {
 /// `dir` (a path without links) and above. Loose objects are not asked about
 /// (there may be thousands, each of them small).
 pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    checked_folders(dir, ask, b).map(|_| ())
+}
+
+/// [`check_repository`], and what the list of branches reads as well: the
+/// branches (not the tags, of which there may be thousands), and what each
+/// work tree has checked out.
+pub fn check_branches(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    let Some(common) = checked_folders(dir, ask, b)? else {
+        return Ok(());
+    };
+    for file in ["HEAD", "config.worktree"] {
+        b.need(ask, &common.join(file))?;
+    }
+    let trees = common.join("worktrees");
+    b.need(ask, &trees)?;
+    for name in names_in(&trees)? {
+        for file in ["HEAD", "gitdir"] {
+            b.need_way(ask, &trees, &Path::new(&name).join(file))?;
+        }
+    }
+    for refs in ["refs/heads", "refs/remotes", "reftable"] {
+        check_below(&common, refs, ask, b)?;
+    }
+    Ok(())
+}
+
+/// [`check_repository`], and what the list of stashes reads as well.
+pub fn check_stashes(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    let Some(common) = checked_folders(dir, ask, b)? else {
+        return Ok(());
+    };
+    for file in ["refs/stash", "logs/refs/stash"] {
+        b.need_way(ask, &common, Path::new(file))?;
+    }
+    check_below(&common, "reftable", ask, b)
+}
+
+/// Everything in the folder `rel` of `common`. A link in it is an error: git
+/// goes on behind it, to a place that nobody asked about (or in a circle).
+fn check_below(common: &Path, rel: &str, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
+    b.need_way(ask, common, Path::new(rel))?;
+    let mut left = vec![common.join(rel)];
+    while let Some(at) = left.pop() {
+        b.need(ask, &at)?;
+        match std::fs::symlink_metadata(&at) {
+            Ok(md) if md.is_symlink() => return Err(Halt::Unknown),
+            // (a file has no names in it)
+            Ok(md) if md.is_dir() => left.extend(names_in(&at)?.iter().map(|n| at.join(n))),
+            Ok(_) => {}
+            Err(e) if nothing_there(&e) => {}
+            Err(_) => return Err(Halt::Unknown),
+        }
+    }
+    Ok(())
+}
+
+/// [`check_repository`]; the folder that the work trees of a repository
+/// share (`None`: there is no repository).
+fn checked_folders(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<Option<PathBuf>, Halt> {
     let mut found = None;
     for d in dir.ancestors() {
         // asked first: any other look at it could open it
@@ -306,7 +365,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
                 continue;
             };
             let Some(to) = line.strip_prefix("gitdir: ") else {
-                return Ok(());
+                return Ok(None);
             };
             found = Some((d, named_folder(d, to, ask, b)?));
             break;
@@ -319,7 +378,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
         }
     }
     let Some((top, own)) = found else {
-        return Ok(());
+        return Ok(None);
     };
     for name in ["HEAD", "config.worktree", "index", "commondir"] {
         b.need(ask, &own.join(name))?;
@@ -341,17 +400,21 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
         "info",
         "info/exclude",
         "info/attributes",
+        "shallow",
         "objects",
         "objects/info",
         "objects/info/alternates",
         "objects/info/commit-graph",
+        "objects/info/commit-graphs",
         "objects/pack",
     ] {
         b.need(ask, &common.join(name))?;
     }
-    let packs = common.join("objects/pack");
-    for name in names_in(&packs)? {
-        b.need(ask, &packs.join(name))?;
+    for folder in ["objects/pack", "objects/info/commit-graphs"] {
+        let folder = common.join(folder);
+        for name in names_in(&folder)? {
+            b.need(ask, &folder.join(name))?;
+        }
     }
     // the branch, and the usual place of its upstream (ahead and behind)
     let head = line_if_there(&own.join("HEAD"))?.unwrap_or_default();
@@ -369,7 +432,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
             break;
         }
     }
-    Ok(())
+    Ok(Some(common))
 }
 
 /// Asks about the tracked files below `dir`, by folder where that is quicker.

@@ -132,7 +132,7 @@ fn key_is_inert(key: &str) -> bool {
         ("push", None, v) => matches!(v, "default" | "autosetupremote"),
         ("fetch", None, v) => v == "prune",
         ("commit", None, v) => v == "gpgsign",
-        ("extensions", None, v) => v == "worktreeconfig",
+        ("extensions", None, v) => matches!(v, "worktreeconfig" | "objectformat"),
         ("gui", _, _) | ("color", _, _) => true,
         _ => false,
     }
@@ -143,10 +143,18 @@ fn key_is_inert(key: &str) -> bool {
 /// [inert](key_is_inert). `out` is the output of [`config_args`]. The
 /// user's global and system settings do not count: they are the user's own.
 pub fn config_is_inert(out: &[u8]) -> bool {
-    String::from_utf8_lossy(out)
+    refused_keys(out).is_empty()
+}
+
+/// The keys (see [`config_is_inert`]) that are not known to be inert, each
+/// once; a line that is not understood stands for itself.
+pub fn refused_keys(out: &[u8]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for l in String::from_utf8_lossy(out)
         .lines()
         .filter(|l| !l.is_empty())
-        .all(|l| match l.split_once('\t') {
+    {
+        let known = match l.split_once('\t') {
             Some(("system" | "global", _)) => true,
             Some(("local" | "worktree", key)) => key_is_inert(key),
             // Apple's git says this of the settings file it comes with
@@ -157,7 +165,13 @@ pub fn config_is_inert(out: &[u8]) -> bool {
                 key_is_inert(key) || key.eq_ignore_ascii_case("credential.helper")
             }
             _ => false,
-        })
+        };
+        let key = l.split_once('\t').map_or(l, |(_, key)| key);
+        if !known && !found.iter().any(|f| f == key) {
+            found.push(key.to_string());
+        }
+    }
+    found
 }
 
 /// Arguments that list the filter drivers defined anywhere, with their scope.
@@ -256,9 +270,11 @@ pub fn files_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
 /// `-C dir` first. The folder is one argument (no shell reads it). Run with
 /// settings that make `git status` (and the probe) start nothing a
 /// repository's config could name: no fsmonitor, no protocol allowed (a
-/// lazy fetch of a missing object would use one), no hooks (git for Windows
-/// knows `/dev/null` too), no index writes.
-fn base_args(dir: &Path) -> Vec<OsString> {
+/// lazy fetch of a missing object would use one), no hooks folder (git for
+/// Windows knows `/dev/null` too), no index writes. Hooks named in the
+/// settings (`hook.<name>.command`, git 2.54) are not switched off by this:
+/// `hook.*` is no [inert](key_is_inert) key.
+pub(crate) fn base_args(dir: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "-c",
         "core.fsmonitor=false",
@@ -444,9 +460,76 @@ pub fn run_capture_env(
     cap: usize,
     envs: &[(OsString, OsString)],
 ) -> Option<Ran> {
-    use std::io::Read;
+    let done = run_until(program, args, (timeout, cap), envs, false, &|| false).ok()?;
+    Some(Ran {
+        code: done.code,
+        out: done.out,
+        truncated: done.truncated,
+    })
+}
+
+/// What a process that ran to its end, or to the cap, left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Done {
+    /// See [`Ran::code`].
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    /// Over the limit, or its end did not come after the process was gone.
+    pub truncated: bool,
+    /// The start of what it said on stderr, when that was asked for.
+    pub err: Vec<u8>,
+}
+
+/// Is there an answer to read? One over the limit has no exit code; one whose
+/// end did not come has, and it may tell of a failure.
+pub(crate) fn worked(code: Option<i32>, truncated: bool) -> bool {
+    code == Some(0) || (truncated && code.is_none())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// There is no such program.
+    Missing,
+    NotStarted(String),
+    TimedOut,
+    /// `stop` said so.
+    Stopped,
+}
+
+/// The most that is kept of stderr.
+const ERR_CAP: usize = 64 * 1024;
+
+/// Read `pipe` on a thread that nobody waits for: a pipe that a hung mount
+/// or a stray child holds must not hold the worker.
+fn chunks(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// [`run_capture_env`] with `limits` (the time and the output), given up
+/// when `stop` says so, and telling why it did not work. `keep_err`: with
+/// what it says on stderr.
+pub fn run_until(
+    program: &OsStr,
+    args: &[OsString],
+    (timeout, cap): (Duration, usize),
+    envs: &[(OsString, OsString)],
+    keep_err: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Done, RunError> {
     use std::process::{Command, Stdio};
-    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::sync::mpsc::RecvTimeoutError;
+    if stopped() {
+        return Err(RunError::Stopped);
+    }
     /// How long a pipe is waited for after the process itself is gone.
     const GRACE: Duration = Duration::from_millis(200);
     let mut cmd = Command::new(program);
@@ -471,29 +554,30 @@ pub fn run_capture_env(
         .env_remove("GIT_ICASE_PATHSPECS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if keep_err {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     // its own process group: ending it ends what it started, and the
     // terminal's signals do not reach it (see `preview_hook::kill_live`)
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(target_os = "macos")]
     no_downloads::in_child(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => RunError::Missing,
+        _ => RunError::NotStarted(e.to_string()),
+    })?;
+    // what it starts goes with it (unix: the group)
+    #[cfg(windows)]
+    let job = crate::preview_hook::contain_running(&child);
     let pid = child.id();
     crate::preview_hook::register_live(pid);
     let _live = crate::preview_hook::Live(pid);
-    let mut pipe = child.stdout.take()?;
-    // read on a thread, never joined: a pipe a hung mount holds must not
-    // hold the worker
-    let (tx, rx) = channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    let rx = chunks(child.stdout.take().expect("stdout is piped"));
+    let errors = child.stderr.take().map(chunks);
+    let mut err = Vec::new();
     let end = Instant::now() + timeout;
     let mut out = Vec::new();
     let (mut code, mut exited, mut eof, mut truncated) = (None, None::<Instant>, false, false);
@@ -505,11 +589,17 @@ pub fn run_capture_env(
                     exited = Some(Instant::now());
                 }
                 Ok(None) => {}
-                Err(_) => {
+                Err(e) => {
                     stop(&mut child);
-                    return None;
+                    return Err(RunError::NotStarted(e.to_string()));
                 }
             }
+        }
+        // (read all the time, though little is kept: a full pipe would hold
+        // the process)
+        for chunk in errors.iter().flat_map(|e| e.try_iter()) {
+            let room = ERR_CAP.saturating_sub(err.len());
+            err.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(chunk) => {
@@ -526,24 +616,44 @@ pub fn run_capture_env(
             code = None;
             break;
         }
+        if stopped() {
+            stop(&mut child);
+            return Err(RunError::Stopped);
+        }
         match exited {
             Some(_) if eof => break,
             Some(at) if now >= at + GRACE => {
-                // a stray child still holds the pipe: end it
+                // a stray child still holds the pipe: end it. What is here
+                // may not be all
                 crate::preview_hook::kill_pids(&[pid]);
+                truncated = true;
                 break;
             }
             None if now >= end => {
                 stop(&mut child);
-                return None;
+                return Err(RunError::TimedOut);
             }
             _ => {}
         }
     }
-    Some(Ran {
+    let end = Instant::now() + GRACE;
+    while let Some(errors) = &errors {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok(chunk) = errors.recv_timeout(left) else {
+            break;
+        };
+        let room = ERR_CAP.saturating_sub(err.len());
+        err.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.release();
+    }
+    Ok(Done {
         code,
         out,
         truncated,
+        err,
     })
 }
 
@@ -593,7 +703,7 @@ fn find_in_path(name: &str, path: &OsStr, exts: &[&str]) -> Option<PathBuf> {
 
 /// What to start: on Windows the git found by searching the PATH (the
 /// current folder is not on it), elsewhere the name for the OS to resolve.
-fn git_program() -> Option<PathBuf> {
+pub(crate) fn git_program() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         find_in_path("git", &std::env::var_os("PATH")?, &[".exe", ".cmd"])
@@ -768,7 +878,7 @@ impl Git {
             (None, Some(_)) if stop() => Files::Halt(Halt::Stopped),
             (None, Some(ask)) => {
                 let list = (self.runner)(&files_args(dir, &filters));
-                let Some(list) = list.filter(|r| r.code == Some(0) || r.truncated) else {
+                let Some(list) = list.filter(|r| worked(r.code, r.truncated)) else {
                     st.backoff.insert(probe.root.clone(), now + BACKOFF);
                     return Self::stale(&st, dir);
                 };
@@ -797,7 +907,7 @@ impl Git {
         }
         // (the lock is held while git runs: one worker asks, nobody waits)
         let ran = (self.runner)(&status_args(dir, &filters, &left_out));
-        let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
+        let Some(r) = ran.filter(|r| worked(r.code, r.truncated)) else {
             st.backoff.insert(probe.root.clone(), now + BACKOFF);
             return Self::stale(&st, dir);
         };
@@ -856,13 +966,14 @@ impl Git {
             return Some(Verdict::NotRepo);
         };
         let cfg = (self.runner)(&config_args(dir))?;
-        if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
+        if cfg.code != Some(0) || cfg.truncated || !config_is_inert(&cfg.out) {
             return Some(Verdict::Unsafe);
         }
         // the user's own filters (global, system) are switched off for the
         // read: the allowlist has made sure there are none in the repository
         let filters = (self.runner)(&filters_args(dir))?;
         let names = match filters.code {
+            _ if filters.truncated => None,
             // 1: no such key
             Some(1) => Some(Vec::new()),
             Some(0) => parse_filter_names(&filters.out),
@@ -894,8 +1005,64 @@ fn provider_of(git: Git) -> Provider<Badge> {
     Arc::new(move |dir, _, stop| git.fetch_until(dir, stop))
 }
 
+/// The real git for tests, without the settings, attributes and hooks of
+/// whoever runs them.
+#[cfg(test)]
+pub(crate) mod testgit {
+    use super::*;
+
+    pub fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Settings and a home that are not there.
+    pub fn alone() -> Vec<(OsString, OsString)> {
+        let nowhere = std::env::temp_dir().join("hdir-test-no-such-folder");
+        [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "HOME",
+            "XDG_CONFIG_HOME",
+        ]
+        .map(|n| (n.into(), nowhere.join(n).into_os_string()))
+        .into()
+    }
+
+    pub fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .envs(alone())
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    /// The badges by the real git, with time for a busy computer.
+    pub fn badges(dir: &Path) -> Fetched<Badge> {
+        let runner: Runner = Arc::new(|args| {
+            let git = OsStr::new("git");
+            run_capture_env(git, args, TIMEOUT * 10, OUTPUT_CAP, &alone())
+        });
+        Git::new(runner, Arc::new(Instant::now)).fetch(dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testgit::{badges, git, git_available};
     use super::*;
     use crate::gitcloud::Look;
 
@@ -1165,36 +1332,13 @@ mod tests {
         .unwrap();
         assert_eq!(r.out, b"hi\n");
         assert_eq!(r.code, Some(0));
+        // nobody knows whether that was all
+        assert!(r.truncated);
         assert!(
             start.elapsed() < Duration::from_secs(4),
             "{:?}",
             start.elapsed()
         );
-    }
-
-    fn git_available() -> bool {
-        std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?}");
     }
 
     #[cfg(unix)]
@@ -1690,6 +1834,7 @@ mod tests {
             "color.ui",
             "color.status.added",
             "extensions.worktreeconfig",
+            "extensions.objectformat",
             "branch.feat/x.base",
             "branch.main.description",
             "branch.main.pushremote",
@@ -1716,7 +1861,6 @@ mod tests {
             "core.attributesfile",
             "core.untrackedcache",
             "extensions.partialclone",
-            "extensions.objectformat",
             "lfs.extension.x.clean",
             "lfs.url",
             "filter.x.clean",
@@ -1766,14 +1910,6 @@ mod tests {
             ("commit.gpgSign", "true"),
             ("core.hooksPath", ".husky/_"),
         ];
-        // no settings of the developer's, and time for a busy computer
-        let none = tmp.path().join("none");
-        std::fs::write(&none, "").unwrap();
-        let envs = [(os("GIT_CONFIG_GLOBAL"), none.into_os_string())];
-        let runner: Runner = Arc::new(move |args| {
-            run_capture_env(OsStr::new("git"), args, TIMEOUT * 10, OUTPUT_CAP, &envs)
-        });
-        let patient = Git::new(runner, Arc::new(Instant::now));
         let repo = |name: String, keys: &[(&str, &str)]| {
             let d = tmp.path().join(name);
             std::fs::create_dir(&d).unwrap();
@@ -1782,7 +1918,7 @@ mod tests {
             for (key, value) in keys {
                 git(&d, &["config", key, value]);
             }
-            patient.fetch(&d)
+            badges(&d)
         };
         let badges = vec![(os("new"), Badge::Untracked)];
         assert_eq!(repo("plain".into(), &[]).notes, badges, "the control");
@@ -1827,8 +1963,131 @@ mod tests {
         let r = run_capture(OsStr::new("git"), &args, TIMEOUT * 10, OUTPUT_CAP).unwrap();
         assert_eq!(r.code, Some(0));
         assert!(!marker.exists(), "the guarded command ran the hook");
-        assert!(fetch(&repo, &[]).active);
+        assert!(badges(&repo).active);
         assert!(!marker.exists());
+    }
+
+    /// git 2.54 has hooks in its settings, which the empty hooks folder does
+    /// not switch off.
+    #[test]
+    fn a_hook_in_the_settings_of_a_repository_refuses() {
+        for key in ["hook.x.command", "hook.x.event", "hook.x.enabled"] {
+            assert!(!key_is_inert(key), "{key}");
+        }
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        assert!(badges(tmp.path()).active, "the control");
+        git(tmp.path(), &["config", "hook.x.command", "true"]);
+        assert!(!badges(tmp.path()).active);
+    }
+
+    #[test]
+    fn the_keys_that_refuse_are_told_once_each() {
+        assert_eq!(
+            refused_keys(
+                b"global\tcore.pager\nlocal\tcore.bare\nlocal\tlfs.url\nworktree\tlfs.url\nodd line\n"
+            ),
+            ["lfs.url", "odd line"]
+        );
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str, time: Duration, stop: &dyn Fn() -> bool) -> Result<Done, RunError> {
+        let args = ["-c", script].map(OsString::from);
+        run_until(OsStr::new("sh"), &args, (time, 1 << 20), &[], true, stop)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn why_a_command_did_not_work_is_told() {
+        let long = Duration::from_secs(30);
+        let never = || false;
+        let done = sh("echo out; echo why >&2; exit 3", long, &never).unwrap();
+        assert_eq!(done.code, Some(3));
+        assert_eq!(
+            (&done.out[..], &done.err[..]),
+            (&b"out\n"[..], &b"why\n"[..])
+        );
+        // more than a pipe holds must not hold the process up
+        let done = sh("head -c 300000 /dev/zero >&2; echo end", long, &never).unwrap();
+        assert_eq!((&done.out[..], done.err.len()), (&b"end\n"[..], ERR_CAP));
+        let short = Duration::from_millis(100);
+        assert_eq!(sh("sleep 30", short, &never), Err(RunError::TimedOut));
+        let none = OsStr::new("hdir-no-such-program");
+        let got = run_until(none, &[], (long, 1), &[], true, &never);
+        assert_eq!(got, Err(RunError::Missing));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn why_a_command_did_not_work_is_told_on_windows() {
+        let long = Duration::from_secs(60);
+        let run = |program: &str, args: &[&str], time, stop: &dyn Fn() -> bool| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            run_until(OsStr::new(program), &args, (time, 1 << 20), &[], true, stop)
+        };
+        let done = run(
+            "cmd",
+            &["/C", "echo out& echo why 1>&2& exit 3"],
+            long,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(done.code, Some(3));
+        let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        assert_eq!(
+            (said(&done.out), said(&done.err)),
+            ("out".into(), "why".into())
+        );
+        // a command that takes a minute, through another that waits for it
+        // (which has the file open, and so keeps it from being removed)
+        let tmp = tempfile::tempdir().unwrap();
+        let held = tmp.path().join("held");
+        let ping = format!("ping -n 60 127.0.0.1>{}", held.display());
+        let slow = ["/C", ping.as_str()];
+        let gone = || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while std::fs::remove_file(&held).is_err() {
+                assert!(Instant::now() < end, "ping still runs");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let start = Instant::now();
+        let brief = Duration::from_secs(2);
+        assert_eq!(run("cmd", &slow, brief, &|| false), Err(RunError::TimedOut));
+        gone();
+        let begun = Instant::now();
+        let stop = || {
+            let now = begun.elapsed() > brief;
+            assert!(!now || std::fs::remove_file(&held).is_err(), "the control");
+            now
+        };
+        assert_eq!(run("cmd", &slow, long, &stop), Err(RunError::Stopped));
+        gone();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let got = run("hdir-no-such-program", &[], long, &|| false);
+        assert_eq!(got, Err(RunError::Missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_nobody_waits_for_any_more_is_ended() {
+        let start = Instant::now();
+        let stop = || start.elapsed() > Duration::from_millis(100);
+        let got = sh("sleep 30", Duration::from_secs(30), &stop);
+        assert_eq!(got, Err(RunError::Stopped));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let tmp = tempfile::tempdir().unwrap();
+        let mark = tmp.path().join("ran");
+        let script = format!(": > '{}'", mark.display());
+        assert_eq!(
+            sh(&script, Duration::from_secs(30), &|| true),
+            Err(RunError::Stopped)
+        );
+        assert!(!mark.exists(), "it is not even started");
     }
 
     #[test]
@@ -1957,6 +2216,30 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         files_args: Arc<Mutex<Vec<Vec<String>>>>,
         /// What the status commands were given.
         status_args: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    /// Its end may name a program.
+    #[test]
+    fn settings_that_were_not_read_to_their_end_refuse() {
+        for cut in ["", "--list", "--get-regexp"] {
+            let asked = Arc::new(Mutex::new(false));
+            let status = Arc::clone(&asked);
+            let runner: Runner = Arc::new(move |args| {
+                let has = |name: &str| args.iter().any(|a| a == name);
+                let mut r = if has("rev-parse") {
+                    ran(0, b"true\n\n/r\n")
+                } else if has("status") {
+                    *status.lock().unwrap() = true;
+                    ran(0, b"## main\0")
+                } else {
+                    ran(0, b"")
+                };
+                r.truncated = has(cut);
+                Some(r)
+            });
+            Git::new(runner, Arc::new(Instant::now)).fetch(Path::new("/r"));
+            assert_eq!(*asked.lock().unwrap(), cut.is_empty(), "{cut}");
+        }
     }
 
     fn ran(code: i32, out: &[u8]) -> Ran {
@@ -2138,6 +2421,18 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         });
         let r = git.fetch(Path::new("/repo"));
         assert!(has_a(&r) && r.active, "{r:?}");
+    }
+
+    #[test]
+    fn a_status_that_failed_and_has_no_end_keeps_the_last_answer() {
+        let (git, f) = fake();
+        let d = Path::new("/repo");
+        assert!(has_a(&git.fetch(d)));
+        let mut failed = ran(128, b"");
+        failed.truncated = true;
+        *f.status.lock().unwrap() = Some(failed);
+        f.advance(BACKOFF * 2);
+        assert!(has_a(&git.fetch(d)));
     }
 
     #[test]

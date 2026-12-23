@@ -112,7 +112,7 @@ pub(super) fn resume(child: &Child) -> bool {
 
 /// The entry of one run in [`JOBS`]. Dropped, its handle is closed, which ends
 /// whatever is left in a job; [`Contained::release`] leaves that running.
-pub(super) struct Contained {
+pub(crate) struct Contained {
     pid: u32,
 }
 
@@ -128,7 +128,7 @@ impl Contained {
     }
 
     /// The command ended by itself: what it left running stays, as on unix.
-    pub(super) fn release(self) {
+    pub(crate) fn release(self) {
         self.release_with(|job| set_limits(job, 0));
     }
 
@@ -181,6 +181,11 @@ pub(super) fn terminate(pid: u32) {
 #[cfg(test)]
 pub(super) fn holds(pid: u32) -> bool {
     jobs().iter().any(|(p, _)| *p == pid)
+}
+
+/// A job around a process that already runs, or else a handle to it.
+pub(super) fn contain_running(child: &Child) -> Option<Contained> {
+    Contained::list(child, contain(child))
 }
 
 /// Starts `cmd` in a job of its own.

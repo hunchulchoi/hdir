@@ -315,9 +315,17 @@ fn live_snapshot() -> Vec<u32> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// A job around `child`, which already runs: what it started before this is
+/// left outside. For git, which is no program of the user's to be held in from
+/// its first step: [`job::spawn`] looks through every thread of the computer
+/// (measured: 0.1 s with 4,300 of them), too long for a badge.
+#[cfg(windows)]
+pub(crate) fn contain_running(child: &std::process::Child) -> Option<job::Contained> {
+    job::contain_running(child)
+}
+
 /// Kills the process groups (unix) or the jobs (Windows) of `pids`. A pid
-/// without a job (git, or a job that could not be made) is not reached here
-/// on Windows.
+/// without a job (it could not be made) is not reached here on Windows.
 pub fn kill_pids(pids: &[u32]) {
     #[cfg(unix)]
     for pid in pids {
