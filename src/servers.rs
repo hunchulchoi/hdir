@@ -16,6 +16,8 @@ pub struct SshHost {
     pub port: Option<u16>,
     /// File the host came from (empty when produced by `parse_ssh_config` alone).
     pub source: PathBuf,
+    /// Line of its `Host` line in `source` (from 1; 0 = unknown).
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -27,6 +29,9 @@ pub struct ServerConfig {
     pub theme: Option<String>,
     #[serde(rename = "match")]
     pub match_glob: Option<String>,
+    /// Line of the entry in `config.toml` (from 1; 0 = unknown).
+    #[serde(skip)]
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,13 +132,18 @@ pub fn parse_ssh_config(text: &str, base_dir: &Path) -> (Vec<SshHost>, Vec<PathB
             "host" => {
                 current.clear();
                 (got_host, got_user, got_port) = (false, false, false);
-                for v in vals.iter().filter(|v| !has_wildcard(v)) {
+                // (`-…` would be read as an option of ssh)
+                for v in vals
+                    .iter()
+                    .filter(|v| !has_wildcard(v) && !v.starts_with('-'))
+                {
                     hosts.push(SshHost {
                         alias: v.clone(),
                         hostname: None,
                         user: None,
                         port: None,
                         source: PathBuf::new(),
+                        line: n + 1,
                     });
                     current.push(hosts.len() - 1);
                 }
@@ -606,6 +616,44 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("depth")), "{w:?}");
     }
 
+    #[test]
+    fn hosts_keep_the_file_and_line_of_their_host_line() {
+        let d = tempfile::tempdir().unwrap();
+        let ssh = d.path().join("my ssh '설정'");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "# top\n\nHost web db\n  User a\nInclude more\nHost last\n",
+        )
+        .unwrap();
+        fs::write(ssh.join("more"), "\nHost inner\n").unwrap();
+        let (hosts, _) = load_ssh_config(&ssh.join("config"));
+        let at = |a: &str| {
+            let h = hosts.iter().find(|h| h.alias == a).unwrap();
+            (h.source.clone(), h.line)
+        };
+        assert_eq!(at("web"), (ssh.join("config"), 3));
+        assert_eq!(at("db"), (ssh.join("config"), 3));
+        assert_eq!(at("last"), (ssh.join("config"), 6));
+        assert_eq!(at("inner"), (ssh.join("more"), 2));
+    }
+
+    #[test]
+    fn a_host_name_that_looks_like_an_option_is_not_listed() {
+        let (h, _, _) = parse_ssh_config(
+            "Host -oProxyCommand=x ok\nHost -v\n  User a\n",
+            Path::new("/x"),
+        );
+        assert_eq!(
+            h.iter().map(|h| h.alias.as_str()).collect::<Vec<_>>(),
+            ["ok"]
+        );
+        assert_eq!(
+            h[0].user, None,
+            "the options of the other block are not its"
+        );
+    }
+
     fn ssh(alias: &str) -> SshHost {
         SshHost {
             alias: alias.into(),
@@ -613,6 +661,7 @@ mod tests {
             user: None,
             port: None,
             source: PathBuf::new(),
+            line: 0,
         }
     }
 
