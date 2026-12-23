@@ -891,6 +891,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "trash",
+ "ttf-parser",
  "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",

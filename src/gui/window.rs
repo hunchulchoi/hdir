@@ -21,6 +21,7 @@ use winit::window::{Icon, Window, WindowAttributes, WindowId};
 use super::ending::{QuitFrom, Session, quit_asked};
 use super::font::{self, FONT_ENV, FontChoice};
 use super::fontset::FontSet;
+use super::fontwalk;
 use super::grid::{self, CellSize};
 use super::icon;
 use super::input;
@@ -45,6 +46,8 @@ pub struct LoadedFonts {
     bold: Vec<Vec<u8>>,
     /// Read only when a character needs it (see [`FontSet::with_fallback`]).
     lazy: Option<PathBuf>,
+    /// Attached instead when the main font has no Hangul (macOS, Linux).
+    hangul: Option<PathBuf>,
     /// The main font is a Nerd Font: `icons = auto` means on.
     pub nerd: bool,
 }
@@ -54,22 +57,22 @@ pub struct LoadedFonts {
 /// when the file changes underneath, and the fonts are a few MB.
 pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let env = |k: &str| std::env::var(k).ok();
-    let (local, system) = font::font_dirs(&env);
+    let os = font::Os::current();
+    let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let roots = font::font_dirs(os, &env, home.as_deref());
+    let dirs = fontwalk::search_folders(os, &roots);
     let custom = env(FONT_ENV).map(PathBuf::from);
     let is_file = |p: &std::path::Path| p.is_file();
     if let Some(note) = font::custom_font_problem(custom.as_deref(), &is_file) {
         eprintln!("hdir-gui: {note}");
     }
-    let choice = font::choose_fonts(local.as_deref(), system.as_deref(), custom.as_deref(), &is_file)
-        .ok_or_else(|| {
-            anyhow!(
-                "no monospace font found (tried D2Coding Nerd Font, D2Coding, Consolas); set {FONT_ENV} to a .ttf file"
-            )
-        })?;
+    let choice = font::choose_fonts(os, &dirs, custom.as_deref(), &is_file)
+        .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))?;
     let FontChoice {
         regular,
         bold,
         lazy,
+        hangul,
         nerd,
     } = choice;
     let read = |paths: Vec<PathBuf>| -> Vec<Option<Vec<u8>>> {
@@ -91,6 +94,7 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
         regular: regular.into_iter().flatten().collect(),
         bold: read(bold).into_iter().flatten().collect(),
         lazy,
+        hangul,
         nerd: font::effective_nerd(nerd, main_loaded),
     };
     if loaded.regular.is_empty() {
@@ -224,7 +228,8 @@ impl Gui<'_> {
             fonts.bold,
             grid::font_px(window.scale_factor()),
         )?;
-        if let Some(path) = fonts.lazy {
+        let has_hangul = set.main_has('한');
+        if let Some(path) = font::fallback_for(fonts.lazy, fonts.hangul, has_hangul) {
             set = set.with_fallback(Box::new(move || match std::fs::read(&path) {
                 Ok(data) => Some(data),
                 Err(e) => {

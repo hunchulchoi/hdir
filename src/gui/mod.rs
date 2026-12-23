@@ -11,6 +11,7 @@ pub mod ending;
 #[cfg(test)]
 mod fakefont;
 pub mod font;
+pub mod fontwalk;
 pub mod glyphs;
 pub mod grid;
 pub mod guard;
