@@ -115,6 +115,10 @@ impl App {
         let nk = match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => NavKey::Esc,
             KeyCode::Backspace if key.modifiers.is_empty() => NavKey::Backspace,
+            KeyCode::Left if key.modifiers.is_empty() => NavKey::Left,
+            KeyCode::Right | KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
+                NavKey::Arrow
+            }
             KeyCode::Char(c)
                 if !key
                     .modifiers
