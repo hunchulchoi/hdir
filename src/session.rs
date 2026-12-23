@@ -11,7 +11,7 @@
 //!   terminal; everything else is `BatchMode=yes`.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -55,6 +55,11 @@ pub trait Cmd: Send + Sync {
     }
     /// Run attached to the real terminal (prompts); output is not captured.
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput;
+    /// Like [`run_interactive`](Self::run_interactive) for an `ssh` command,
+    /// with what ssh logged as `stderr`; nothing, when a signal ended it.
+    fn run_logged(&self, argv: &[OsString]) -> CmdOutput {
+        self.run_interactive(argv)
+    }
     /// Like [`run`](Self::run) for file transfers, which may legitimately take
     /// longer than [`CMD_TIMEOUT`] (a dead link is still caught by ssh's
     /// ServerAlive options).
@@ -651,6 +656,75 @@ impl Cmd for SystemCmd {
             Err(e) => spawn_failed(&format!("{}: {e}", prog.to_string_lossy())),
         }
     }
+    fn run_logged(&self, argv: &[OsString]) -> CmdOutput {
+        let run = |argv: &[OsString]| self.run_interactive(argv);
+        logged(argv, &run, &mut std::io::stderr())
+    }
+}
+
+/// The most that is read of a log, from its end.
+const LOG_MAX: u64 = 64 * 1024;
+
+/// `run` the ssh command `argv` with its log in a file, and take that along.
+/// ssh keeps the terminal, stderr too: it asks there, and tells to touch a
+/// security key only if stderr is one. The log goes to `echo` afterwards: a
+/// warning of a login that worked stays in the terminal, as without a file.
+fn logged(
+    argv: &[OsString],
+    run: &dyn Fn(&[OsString]) -> CmdOutput,
+    echo: &mut dyn std::io::Write,
+) -> CmdOutput {
+    // (for this user only, and gone at the end)
+    let log = tempfile::Builder::new().prefix("hdir-ssh-").tempfile();
+    let (Some((ssh, args)), Ok(log)) = (argv.split_first(), log) else {
+        return run(argv);
+    };
+    let log = log.into_temp_path();
+    let mut argv = vec![ssh.clone(), "-E".into(), log.as_os_str().to_owned()];
+    argv.extend_from_slice(args);
+    let mut out = run(&argv);
+    let mut said = Vec::new();
+    let _ = std::fs::File::open(&log).and_then(|mut f| {
+        let from = f.metadata()?.len().saturating_sub(LOG_MAX);
+        f.seek(std::io::SeekFrom::Start(from))?;
+        f.take(LOG_MAX).read_to_end(&mut said)
+    });
+    // (a Windows console takes no other bytes)
+    let _ = echo.write_all(String::from_utf8_lossy(&said).as_bytes());
+    if out.code.is_some() {
+        out.stderr = said;
+    }
+    out
+}
+
+/// Lines of ssh that a failed login shows, and characters of one.
+const REASON_LINES: usize = 6;
+const REASON_CHARS: usize = 300;
+
+/// The last lines of `stderr`, without escape sequences, empty lines and what
+/// is said again and again. Other unsafe characters stay: who draws it cleans
+/// it.
+fn last_words(stderr: &[u8]) -> Vec<String> {
+    let mut text = crate::follow::Follow::new();
+    text.feed(stderr);
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.texts() {
+        let line = line.trim();
+        if !line.is_empty() && lines.last().is_none_or(|l| l != line) {
+            lines.push(line.to_string());
+        }
+    }
+    let from = lines.len().saturating_sub(REASON_LINES);
+    let cut = |l: String| match l.char_indices().nth(REASON_CHARS) {
+        Some((at, _)) => format!("{}…", &l[..at]),
+        None => l,
+    };
+    lines.drain(from..).map(cut).collect()
+}
+
+/// The line of a reason ([`start_master`]) that says most in one line.
+pub fn in_one_line(reason: &str) -> &str {
+    reason.lines().last().unwrap_or_default()
 }
 
 fn spawn_failed(msg: &str) -> CmdOutput {
@@ -1154,53 +1228,56 @@ pub fn start_master_without_a_terminal(cmd: &dyn Cmd, t: &SshTarget) -> Result<(
     }
 }
 
-/// Why a login without a terminal failed.
-pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let refused = ["Permission denied (", "Too many authentication failures"];
-    if code == Some(255) && refused.iter().any(|r| text.contains(r)) {
-        return crate::tr!(
-            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
-            "Only key authentication works in the app. Use hdir in a terminal"
-        );
-    }
-    if text.contains("Host key verification failed") {
-        return crate::tr!(
-            "서버의 호스트 키를 확인할 수 없음. 터미널에서 ssh {host} 로 확인하세요",
-            "Cannot verify the host key. Check it in a terminal: ssh {host}"
-        );
-    }
-    // ssh says why last, after any warnings
-    let last = text.lines().map(str::trim).rfind(|l| !l.is_empty());
-    last.map_or_else(
-        || {
-            let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
-            crate::tr!(
-                "ssh 연결 실패 (종료 코드 {code})",
-                "ssh connection failed (exit code {code})"
-            )
-        },
-        str::to_string,
-    )
+/// Why a login failed, on the terminal and in the window alike: the exit code
+/// and the last lines that ssh said, one below the other.
+fn login_error(code: Option<i32>, stderr: &[u8]) -> String {
+    let words = last_words(stderr);
+    let head = match code {
+        // (not even started, or stopped: only the words say it)
+        None if !words.is_empty() => None,
+        None => Some(crate::tr!("ssh 실행 실패", "Failed to run ssh")),
+        Some(code) => Some(crate::tr!(
+            "ssh 연결 실패 (종료 코드 {code})",
+            "ssh connection failed (exit code {code})"
+        )),
+    };
+    head.into_iter().chain(words).collect::<Vec<_>>().join("\n")
 }
 
-/// Start the master on the real terminal (auth prompts). Ok when ssh exits 0.
+/// Why a login without a terminal failed: [`login_error`], then what to do.
+pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String {
+    let why = login_error(code, stderr);
+    let text = String::from_utf8_lossy(stderr);
+    let refused = ["Permission denied (", "Too many authentication failures"];
+    let hint = if code == Some(255) && refused.iter().any(|r| text.contains(r)) {
+        crate::tr!(
+            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
+            "Only key authentication works in the app. Use hdir in a terminal"
+        )
+    } else if text.contains("Host key verification failed") {
+        crate::tr!(
+            "서버의 호스트 키를 확인할 수 없음. 터미널에서 ssh {host} 로 확인하세요",
+            "Cannot verify the host key. Check it in a terminal: ssh {host}"
+        )
+    } else {
+        return why;
+    };
+    format!("{why}\n{hint}")
+}
+
+/// Start the master on the real terminal (auth prompts). Ok when ssh exits 0;
+/// else why, with the last lines that ssh said.
 pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
-    let out = cmd.run_interactive(&master_argv(t));
+    let out = cmd.run_logged(&master_argv(t));
     match out.code {
         Some(0) => Ok(()),
         // ssh that caught the Ctrl+C itself
         Some(130) => Err(cancelled_msg().to_string()),
-        Some(c) => Err(crate::tr!(
-            "ssh 연결 실패 (종료 코드 {c})",
-            "ssh connection failed (exit code {c})"
-        )),
+        // the same on Windows: STATUS_CONTROL_C_EXIT
+        Some(c) if c as u32 == 0xC000_013A => Err(cancelled_msg().to_string()),
         // no code and no words: ended by a signal (Ctrl+C at the prompt)
         None if out.stderr.is_empty() => Err(cancelled_msg().to_string()),
-        None => Err(first_line(
-            &out.stderr,
-            &crate::tr!("ssh 실행 실패", "Failed to run ssh"),
-        )),
+        code => Err(login_error(code, &out.stderr)),
     }
 }
 
@@ -1413,19 +1490,31 @@ mod tests {
             "Received disconnect from 1.2.3.4: Too many authentication failures\n",
         ] {
             let en = told(Lang::En, Some(255), auth);
+            let (why, hint) = en.rsplit_once('\n').unwrap();
             assert_eq!(
-                en,
+                hint,
                 "Only key authentication works in the app. Use hdir in a terminal"
             );
+            assert_eq!(in_one_line(&en), hint);
+            // and the same as the terminal says
+            let f = Fake::new(move |_| CmdOutput {
+                code: Some(255),
+                stderr: auth.into(),
+                ..CmdOutput::default()
+            });
+            let terminal = with_lang(Lang::En, || start_master(&*f, &target()));
+            assert_eq!(terminal, Err(why.to_string()));
+            assert!(why.ends_with(auth.trim()), "{why}");
             let ko = told(Lang::Ko, Some(255), auth);
-            assert_eq!(ko, "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요");
+            let hint = "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요";
+            assert_eq!(in_one_line(&ko), hint);
         }
         let key = told(Lang::En, Some(255), "Host key verification failed.\n");
         assert!(key.contains("host key") && key.contains("h 'x'"), "{key}");
         // anything else: ssh's own last word
         let net = "Warning: w\nssh: Could not resolve hostname h\n\n";
         assert_eq!(
-            told(Lang::En, Some(255), net),
+            in_one_line(&told(Lang::En, Some(255), net)),
             "ssh: Could not resolve hostname h"
         );
         assert!(told(Lang::En, Some(1), "").contains('1'));
@@ -2576,6 +2665,109 @@ mod tests {
                 .spawn_stream(&[OsString::from("hdir-no-such-program-xyz")])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_failed_login_says_what_ssh_said_last() {
+        let said = |code, stderr: &str| {
+            let stderr = stderr.as_bytes().to_vec();
+            let f = Fake::new(move |_| CmdOutput {
+                code,
+                stderr: stderr.clone(),
+                ..CmdOutput::default()
+            });
+            start_master(&*f, &target()).unwrap_err()
+        };
+        let head = "ssh 연결 실패 (종료 코드 255)";
+        assert_eq!(said(Some(255), "\r\n \n"), head);
+        let denied = "choi@example.com: Permission denied (publickey,password).";
+        assert_eq!(
+            said(
+                Some(255),
+                &format!("Permission denied, please try again.\r\n{denied}\r\n")
+            ),
+            format!("{head}\nPermission denied, please try again.\n{denied}")
+        );
+        // the end of it, without colours and what was said twice
+        let long: String = (0..30).map(|n| format!("줄 {n}\n")).collect();
+        let last = said(Some(255), &format!("{long}\x1b[31m끝\x1b[0m\n끝\n"));
+        assert_eq!(
+            last,
+            format!("{head}\n줄 25\n줄 26\n줄 27\n줄 28\n줄 29\n끝")
+        );
+        assert!(said(Some(255), &"가".repeat(5000)).chars().count() < 400);
+        // broken off at the prompt after a wrong password
+        assert_eq!(said(Some(130), denied), cancelled_msg());
+        assert_eq!(said(Some(0xC000_013A_u32 as i32), denied), cancelled_msg());
+        assert_eq!(in_one_line(&said(Some(255), denied)), denied);
+        assert_eq!(in_one_line(&said(Some(255), "")), head);
+    }
+
+    #[test]
+    fn what_ssh_logs_is_taken_along_and_leaves_no_file() {
+        let path = std::cell::RefCell::new(PathBuf::new());
+        let long = "x".repeat(100_000);
+        let mut echo = Vec::new();
+        let mut run = |code, said: &str| {
+            let argv = ["ssh", "-fN", "h"].map(OsString::from);
+            let fake = |argv: &[OsString]| {
+                let a = strs(argv);
+                assert_eq!((&*a[0], &*a[1]), ("ssh", "-E"));
+                assert_eq!(a[3..], ["-fN", "h"]);
+                let log = PathBuf::from(&argv[2]);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = log.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                std::fs::write(&log, said).unwrap();
+                *path.borrow_mut() = log;
+                CmdOutput {
+                    code,
+                    ..CmdOutput::default()
+                }
+            };
+            logged(&argv, &fake, &mut echo)
+        };
+        let out = run(Some(255), "이유\n");
+        assert_eq!((out.code, &*out.stderr), (Some(255), "이유\n".as_bytes()));
+        assert!(!path.borrow().exists());
+        // ended by a signal: that is all there is to say
+        assert_eq!(run(None, "no\n"), CmdOutput::default());
+        // the end of a long one
+        let out = run(Some(0), &format!("{long}끝"));
+        assert_eq!(out.stderr.len() as u64, LOG_MAX);
+        assert!(out.stderr.ends_with("x끝".as_bytes()));
+        assert!(!path.borrow().exists());
+        assert!(echo.starts_with("이유\nno\nxx".as_bytes()));
+    }
+
+    /// The real ssh, at a port of this computer where nobody listens.
+    #[test]
+    fn the_real_ssh_says_why_it_could_not_connect() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port().to_string();
+        drop(free);
+        let argv = [
+            "ssh",
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-p",
+            &port,
+            "--",
+            "127.0.0.1",
+            "exit 0",
+        ]
+        .map(OsString::from);
+        let out = SystemCmd.run_logged(&argv);
+        assert_eq!(out.code, Some(255));
+        let why = last_words(&out.stderr).join("\n");
+        assert!(why.contains("127.0.0.1") && why.contains(&port), "{why:?}");
     }
 
     #[test]
