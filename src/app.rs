@@ -2047,6 +2047,8 @@ pub struct App {
     /// pane, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
+    /// Writes whose pane was closed before they ended: still to be told.
+    cron_orphans: Vec<Receiver<crate::cron_view::Done>>,
     /// How this computer's systemd is reached; tests put a fake here (a test
     /// build starts with one that has none). `None`: the real CLI.
     pub services_local: Option<Arc<dyn crate::services_run::Transport>>,
@@ -2598,6 +2600,7 @@ impl App {
             services_local: services_glue::default_local(),
             cron: None,
             cron_form: None,
+            cron_orphans: Vec::new(),
             cron_local: cron_glue::default_local(),
             cron_backups: cron_glue::default_backups(),
             pending_large: None,
@@ -9303,6 +9306,8 @@ impl App {
             Some(OtherView::Docker)
         } else if self.services.is_some() {
             Some(OtherView::Services)
+        } else if self.cron.is_some() {
+            Some(OtherView::Cron)
         } else {
             self.quick_live().then_some(OtherView::QuickView)
         }

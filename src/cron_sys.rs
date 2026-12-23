@@ -255,7 +255,8 @@ fn utc_parts(unix: i64) -> (i64, u32, u32, i64, i64, i64) {
 
 /// Whether cron reads this file of `/etc/cron.d`, by what the containers
 /// did: Debian and Ubuntu only names of letters, digits, `_` and `-`; cronie
-/// all but hidden ones, backups and rpm leftovers.
+/// all but `.hidden`, `#name`, `name~` and rpm leftovers (`a.bak`, `a.swp`,
+/// `a,v` are run).
 pub fn cron_d_name(name: &str, family: Family) -> bool {
     match family {
         Family::Debian => {
@@ -266,7 +267,7 @@ pub fn cron_d_name(name: &str, family: Family) -> bool {
         }
         Family::Cronie => {
             !name.is_empty()
-                && !name.starts_with('.')
+                && !name.starts_with(['.', '#'])
                 && ![".rpmsave", ".rpmorig", ".rpmnew", "~"]
                     .iter()
                     .any(|end| name.ends_with(end))
@@ -631,6 +632,22 @@ See crontab(1) for more information\n";
         }
         for no in [".hidden", "tilde~", "x.rpmsave", ""] {
             assert!(!cron_d_name(no, Debian) && !cron_d_name(no, Cronie), "{no}");
+        }
+        // every name tried on Rocky 9 (cronie 1.5.7)
+        for (name, run) in [
+            ("plain", true),
+            ("a.bak", true),
+            ("a.swp", true),
+            ("a.cfsaved", true),
+            ("a,v", true),
+            ("a.rpmorig", false),
+            ("a.rpmnew", false),
+            ("a.rpmsave", false),
+            ("#x", false),
+            (".hidden", false),
+            ("tilde~", false),
+        ] {
+            assert_eq!(cron_d_name(name, Cronie), run, "{name}");
         }
     }
 

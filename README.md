@@ -665,12 +665,12 @@ For a folder the properties window (Alt+I) also shows the total size of the file
 
 - `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
 - 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
-- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스는 한 패널일 때 전체 화면이 됩니다.
-- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스, 예약 작업은 한 패널일 때 전체 화면이 됩니다.
+- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
 
 ### One panel (narrow terminals)
 
-Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker and services take the whole screen. When the other panel is not visible (one panel, or quick view or a side view in its place), an alias with `{other}` shows the expanded command and asks first.
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker, services and scheduled jobs take the whole screen. When the other panel is not visible (one panel, or quick view or a side view such as scheduled jobs in its place), an alias with `{other}` shows the expanded command and asks first.
 
 ### 정보 열 (넓은 화면)
 

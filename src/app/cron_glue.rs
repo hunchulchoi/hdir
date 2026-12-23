@@ -37,9 +37,10 @@ impl App {
     /// Full screen: asked for, or the window is too narrow for two halves.
     pub(super) fn cron_full(&self) -> bool {
         self.cron_visible()
-            && self.cron.as_ref().is_some_and(|p| {
-                p.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
-            })
+            && self
+                .cron
+                .as_ref()
+                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
     }
 
     /// The pane has the keys: full screen, or the focus is on it.
@@ -48,7 +49,9 @@ impl App {
     }
 
     pub(super) fn close_cron(&mut self) {
-        self.cron = None;
+        if let Some(write) = self.cron.take().and_then(|mut p| p.take_write()) {
+            self.cron_orphans.push(write);
+        }
         self.cron_form = None;
     }
 
@@ -207,12 +210,14 @@ impl App {
         }
     }
 
-    /// Take what the pane's workers sent; true when something changed.
+    /// Take what the workers sent, the pane's and those of closed panes;
+    /// true when something changed.
     pub(super) fn tick_cron(&mut self) -> bool {
+        let orphaned = self.tick_cron_orphans();
         let Some(pane) = self.cron.as_mut() else {
-            return false;
+            return orphaned;
         };
-        let mut changed = pane.tick();
+        let mut changed = pane.tick() || orphaned;
         if let Some(done) = pane.take_done() {
             changed = true;
             self.cron_done(done);
@@ -220,27 +225,58 @@ impl App {
         changed
     }
 
-    /// What a write came to: the status line, and for a failure the form
-    /// (which keeps what was typed) or the failure window.
+    /// Writes that outlived their pane. A pane opened since may have read the
+    /// crontab before the write ended, so it reads again; its form is not
+    /// this write's.
+    fn tick_cron_orphans(&mut self) -> bool {
+        let mut ended = Vec::new();
+        self.cron_orphans.retain(|rx| match rx.try_recv() {
+            Ok(done) => {
+                ended.push(done);
+                false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        let changed = !ended.is_empty();
+        for done in ended {
+            self.tell_cron(&done);
+            if let Some(pane) = self.cron.as_mut() {
+                pane.reload();
+            }
+        }
+        changed
+    }
+
+    /// What the pane's own write came to: the form, if it asked for it, keeps
+    /// what was typed after a failure.
     fn cron_done(&mut self, done: Done) {
+        if !self.cron_form.as_ref().is_some_and(|f| f.saving) {
+            self.tell_cron(&done);
+            return;
+        }
         let text = done.text();
-        let saving = self.cron_form.as_ref().is_some_and(|f| f.saving);
         match &done.result {
-            Ok(_) if saving => self.cron_form = None,
-            Ok(_) => {}
-            Err(_) if saving => {
+            Ok(_) => self.cron_form = None,
+            Err(_) => {
                 if let Some(form) = self.cron_form.as_mut() {
                     form.saving = false;
                     form.error = Some(text.clone());
                 }
             }
-            Err(_) => self.tell_item_failure(
-                t("예약 작업 저장 실패", "Job not saved"),
-                &crate::compare_view::sanitize(&done.label),
-                &text,
-            ),
         }
         self.status = Some(text);
+    }
+
+    /// The status line, and for a failure the failure window.
+    fn tell_cron(&mut self, done: &Done) {
+        if let Err(why) = &done.result {
+            self.tell_item_failure(
+                t("예약 작업 저장 실패", "Job not saved"),
+                &crate::compare_view::sanitize(&done.label),
+                &crate::compare_view::sanitize(&why.message()),
+            );
+        }
+        self.status = Some(done.text());
     }
 
     /// Where the pane is drawn this frame: full screen, the half beside the
@@ -251,10 +287,8 @@ impl App {
         notice: &Option<String>,
     ) -> (bool, Option<ratatui::layout::Rect>, String) {
         let full = self.cron_full();
-        let rect = (self.cron_visible()
-            && !full
-            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
-        .then(|| ui::follow_area(self.mode, area, self.active));
+        let rect = (self.cron_visible() && !full && !(self.no_side() && self.follow_makes_way()))
+            .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
         let menu = self.settings.leader.keys.first().copied();
         let hint = cron_view::hint(width.into(), menu);

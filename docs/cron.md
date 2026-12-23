@@ -25,6 +25,8 @@ v1에서 하지 않는 것: launchd, Windows 작업 스케줄러, 지금 실행,
 ```
 
 - 열은 상태, 일정(말), 다음 실행, 명령 순이다. 좁으면 다음 실행부터 숨기고 명령은 잘라서 `…`를 붙인다.
+- 패널 하나 모드(HDIR-323, 기본 80칸 미만)에서는 창이 전체 화면이다.
+- 쓰는 중에 창을 닫아도 쓰기는 끝까지 가고, 결과(성공, 경고, 실패)는 작업 이름과 함께 상태 줄에 나온다. 실패는 실패 상자에도 담긴다.
 - 아래 두 줄은 선택한 항목의 바로 위 주석, 원래 일정 표기, 전체 명령이다. `%`가 있으면 셸에 가는 부분과 표준 입력을 나눠 보인다(`percent_split`).
 - 다음 실행은 그 cron이 도는 컴퓨터의 시각이다. 원격은 "서버 시각"을 제목에 밝힌다.
 - `CRON_TZ`가 걸린 항목은 다음 실행 대신 `CRON_TZ=...`를 보인다. Debian cron과 macOS cron은 이 값을 무시하고 cronie만 적용하므로, 틀린 시각을 보이지 않는다.
@@ -119,7 +121,7 @@ v1에서 하지 않는 것: launchd, Windows 작업 스케줄러, 지금 실행,
 - 종료 0이어도 `Warning: ...`가 올 수 있다. 성공으로 보고 경고를 보인다.
 - **`crontab -`에 빈 입력을 주면 종료 0으로 crontab이 비워진다.** 마지막 작업을 삭제할 때(`allow_empty`)가 아니면 빈 내용(공백만 포함)은 설치하지 않는다.
 - `1~5`, `5-1`, `@reboot`, `mon-fri`, `jan,FEB`는 모두 받고, `-5`는 Debian 계열만 받는다. hdir가 뜻을 모르는 것은 Unknown(읽기 전용 행)이고, 폼에서는 "미리 볼 수 없음"이라고 한다.
-- `/etc/cron.d`: Debian/Ubuntu는 글자, 숫자, `_`, `-`로만 된 이름을 읽는다. cronie는 점이 든 이름과 `x.dpkg-old`도 읽고, `.hidden`, `tilde~`, `x.rpmsave`는 건너뛴다(`.rpmorig`, `.rpmnew`는 확인하지 않고 함께 건너뛴다).
+- `/etc/cron.d`: Debian/Ubuntu는 글자, 숫자, `_`, `-`로만 된 이름을 읽는다. cronie는 점이 든 이름(`a.bak`, `a.swp`, `a.cfsaved`, `x.dpkg-old`)과 `a,v`도 읽고, `.hidden`, `#x`, `tilde~`, `.rpmsave`, `.rpmorig`, `.rpmnew`는 건너뛴다.
 
 macOS의 문구(`crontab: no crontab for U`)는 `strings /usr/bin/crontab`의 형식 문자열로만 확인했다.
 

@@ -328,3 +328,108 @@ fn opening_another_pane_closes_it() {
     app.panel_action(Action::Cron);
     assert!(app.cron.is_none());
 }
+
+// ---- one panel (HDIR-323)
+
+#[test]
+fn seventy_nine_columns_give_the_pane_the_whole_screen() {
+    let (_f, _t, _b, mut app) = open("1 * * * * a\n");
+    let text = screen(&mut app, 79, 20);
+    assert!(app.cron_full(), "{text}");
+    assert!(
+        text.contains("예약 작업") && !text.contains("adir"),
+        "{text}"
+    );
+    let text = screen(&mut app, 80, 20);
+    assert!(!app.cron_full(), "{text}");
+    assert!(
+        text.contains("예약 작업") && text.contains("adir"),
+        "{text}"
+    );
+}
+
+#[test]
+fn one_panel_chosen_on_a_wide_screen_gives_it_the_whole_screen_too() {
+    let (_f, _t, _b, mut app) = open("");
+    screen(&mut app, 120, 20);
+    assert!(!app.cron_full());
+    app.panel_action(Action::PanelCount);
+    screen(&mut app, 120, 20);
+    assert!(app.cron_full());
+}
+
+#[test]
+fn the_pane_hides_the_other_panel() {
+    let (_f, _t, _b, mut app) = open("");
+    screen(&mut app, 120, 20);
+    // the copy and move questions then name the folder out of sight
+    assert!(app.other_panel_hidden());
+    press(&mut app, KeyCode::Char('x'));
+    assert!(!app.other_panel_hidden());
+}
+
+// ---- a write whose pane is gone
+
+const JOB: &str = "# 백업\n1 * * * * secretCMD\n";
+
+/// Switch the job off and close the pane before the result is taken.
+fn close_over_a_write(app: &mut App, close: Action) -> String {
+    press(app, KeyCode::Char('t'));
+    app.status = None;
+    app.panel_action(close);
+    assert!(app.cron.is_none());
+    wait_for(app, "the result", |a| a.status.is_some());
+    let status = app.status.clone().unwrap();
+    assert!(!status.contains("secretCMD"), "{status}");
+    status
+}
+
+#[test]
+fn a_write_that_ends_after_the_pane_is_closed_is_still_told() {
+    let (fake, _t, _b, mut app) = open(JOB);
+    let status = close_over_a_write(&mut app, Action::Cron);
+    assert_eq!(status, "예약 작업 끔: 백업");
+    assert!(fake.tab().unwrap().contains("#hdir-off#"));
+}
+
+#[test]
+fn its_warning_is_told_when_another_pane_took_the_place() {
+    let (fake, _t, _b, mut app) = open(JOB);
+    fake.state.lock().unwrap().warn = "Warning: Step size 90".into();
+    let status = close_over_a_write(&mut app, Action::Services);
+    assert!(
+        status.contains("백업") && status.contains("Warning: Step size 90"),
+        "{status}"
+    );
+}
+
+#[test]
+fn its_failure_is_told_with_the_jobs_name() {
+    let (fake, _t, _b, mut app) = open(JOB);
+    fake.state.lock().unwrap().tab = Some(b"9 * * * * other\n".to_vec());
+    let status = close_over_a_write(&mut app, Action::Cron);
+    assert!(
+        status.contains("백업") && status.contains("바뀜"),
+        "{status}"
+    );
+    assert!(screen(&mut app, 120, 24).contains("예약 작업 저장 실패"));
+}
+
+#[test]
+fn a_result_from_a_closed_pane_leaves_a_new_form_alone() {
+    let (_f, _t, _b, mut app) = open(JOB);
+    press(&mut app, KeyCode::Char('t'));
+    app.status = None;
+    app.panel_action(Action::Cron);
+    app.panel_action(Action::Cron);
+    // the new pane's list, without taking the old result
+    while app.cron.as_mut().unwrap().loading() {
+        app.cron.as_mut().unwrap().tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.cron_form.is_some());
+    wait_for(&mut app, "the result", |a| a.status.is_some());
+    assert!(app.cron_form.is_some());
+    assert_eq!(app.status.as_deref(), Some("예약 작업 끔: 백업"));
+}

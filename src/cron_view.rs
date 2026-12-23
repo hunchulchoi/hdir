@@ -80,7 +80,7 @@ pub struct Done {
 }
 
 impl Done {
-    /// The status line.
+    /// The status line: the job's name first, however it ended.
     pub fn text(&self) -> String {
         match &self.result {
             Ok(w) => {
@@ -90,7 +90,7 @@ impl Done {
                     None => sanitize(&done),
                 }
             }
-            Err(e) => sanitize(&e.message()),
+            Err(e) => sanitize(&format!("{}: {}", self.label, e.message())),
         }
     }
 }
@@ -252,6 +252,11 @@ impl CronPane {
         self.write_rx = None;
         self.reload();
         Some(done)
+    }
+
+    /// The write still under way, for whoever closes the pane to wait for.
+    pub fn take_write(&mut self) -> Option<Receiver<Done>> {
+        self.write_rx.take()
     }
 
     /// Write `change` on a worker; false while an earlier one has not ended.
