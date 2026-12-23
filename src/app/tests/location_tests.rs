@@ -507,10 +507,11 @@ fn a_drive_that_went_and_came_back_is_asked_again() {
     press(&mut app, KeyCode::Esc);
     there.store(true, Ordering::SeqCst);
     open(&mut app);
-    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
-    // the answer of the thread from before the drive went is not taken
+    tick_until(&mut app, |a| items(a).len() == 2 && a.places.list.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "its thread still lives");
+    // its answer is not taken, and the drive that is there now is asked
     release.send(()).unwrap();
-    tick_until(&mut app, |a| a.places.received >= 2);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
     assert!(!all_text(&app).contains("9.0G"), "{}", all_text(&app));
 }
 
@@ -556,11 +557,9 @@ fn hung_drives_hold_no_more_than_the_cap_of_threads() {
     fs::write(&cfg, "Host second\n").unwrap();
     open(&mut app);
     tick_until(&mut app, |a| all_text(a).contains("second"));
-    // those not asked show nothing, not a wait without end (they do wait
-    // while the mounts are read, which can take longer than the ssh config)
-    tick_until(&mut app, |a| {
-        a.menu.as_ref().unwrap().menu.notes[20].trim().is_empty()
-    });
+    // those not asked yet say that they will be
+    tick_until(&mut app, |a| a.places.list.is_none());
+    assert_eq!(app.menu.as_ref().unwrap().menu.notes[20].trim(), "…");
     // when they answer, the rest are asked
     drop(release);
     tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 20);
@@ -881,4 +880,139 @@ fn a_panicking_folder_check_still_answers_and_frees_its_slot() {
         assert_eq!(app.place_wanted, None);
         assert_eq!(app.panels[0].cwd, from);
     }
+}
+
+#[test]
+fn replugging_a_hung_drive_never_starts_a_second_thread_for_it() {
+    let (t, mut app) = fixture();
+    let root = t.path().to_path_buf();
+    let dead = root.join("dead '뽑힘'");
+    let plugged = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let (there, count, stuck) = (Arc::clone(&plugged), Arc::clone(&calls), dead.clone());
+    app.drive_source = source(
+        move || {
+            let mut drives = vec![drive("live", &root.join("live"))];
+            if there.load(Ordering::SeqCst) {
+                drives.push(drive("dead", &dead));
+            }
+            drives
+        },
+        move |asked| {
+            if asked == stuck {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = hold.lock().unwrap().recv();
+            }
+            space()
+        },
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    for i in 0..30 {
+        plugged.store(i % 2 == 0, Ordering::SeqCst);
+        open(&mut app);
+        tick_until(&mut app, |a| {
+            a.places.list.is_none() && all_text(a).contains("4.0G")
+        });
+        press(&mut app, KeyCode::Esc);
+    }
+    assert_eq!(app.places.live_drive_threads(), 1, "one for the dead one");
+    plugged.store(true, Ordering::SeqCst);
+    open(&mut app);
+    tick_until(&mut app, |a| a.places.list.is_none() && items(a).len() == 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // once it returns, the drive that is there now is asked
+    release.send(()).unwrap();
+    tick_until(&mut app, |_| calls.load(Ordering::SeqCst) == 2);
+    drop(release);
+    tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 2);
+}
+
+#[test]
+fn folders_of_a_dead_mount_leave_room_for_other_mounts() {
+    let (t, mut app, began, release) = dead_checks();
+    let mount = t.path().join("dead mount");
+    let nested = mount.join("disk");
+    fs::create_dir_all(&nested).unwrap();
+    app.drives = vec![
+        drive("root", Path::new("/")),
+        drive("dead", &mount),
+        drive("disk", &nested),
+    ];
+    for i in 0..8 {
+        app.go_to_drive(0, mount.join(format!("dead{i}")));
+    }
+    tick_until(&mut app, |_| began.load(Ordering::SeqCst) >= 2);
+    assert_eq!(app.place_asked.len(), 2);
+    assert_eq!(app.status.as_deref(), Some(place_wait_msg()));
+    // a mount inside it is another one
+    app.go_to_drive(0, nested.clone());
+    tick_until(&mut app, |a| a.panels[0].cwd == nested);
+    // (folders of no listed mount but `/` are not held to the mount limit)
+    pick_dead(&t, &mut app, 2);
+    assert_eq!(app.place_asked.len(), 4);
+    drop(release);
+}
+
+#[test]
+fn a_late_answer_serves_the_folder_picked_again() {
+    let (t, mut app) = fixture();
+    let (x, y) = (t.path().join("adir"), t.path().join("bdir"));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (count, stuck) = (Arc::clone(&calls), x.clone());
+    app.place_check = Arc::new(move |dir| {
+        if dir == stuck {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.lock().unwrap().recv();
+        }
+        true
+    });
+    app.cd_wait = Duration::ZERO;
+    app.go_to_drive(0, x.clone());
+    app.go_to_drive(0, y.clone());
+    tick_until(&mut app, |a| a.panels[0].cwd == y);
+    app.go_to_drive(0, x.clone());
+    release.send(()).unwrap();
+    tick_until(&mut app, |a| a.panels[0].cwd == x);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "asked once");
+}
+
+#[test]
+fn a_panicking_drive_still_answers() {
+    let (t, mut app) = fixture();
+    let a = t.path().join("adir");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    app.drive_source = source(
+        move || vec![drive("a", &a)],
+        move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            panic!("drive blew up")
+        },
+    );
+    app.drive_slow_after = Duration::from_secs(600);
+    for n in 1..=2 {
+        open(&mut app);
+        tick_until(&mut app, |a| {
+            calls.load(Ordering::SeqCst) == n && a.places.asking.is_empty()
+        });
+        assert_eq!(app.menu.as_ref().unwrap().menu.notes[1].trim(), "");
+        press(&mut app, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn a_drive_that_waits_its_turn_shows_that_it_will_be_asked() {
+    let (_t, mut app, asked, release) = dead_drives(6);
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    tick_until(&mut app, |a| {
+        asked.load(Ordering::SeqCst) == 6 && a.places.list.is_none()
+    });
+    app.tick();
+    assert_eq!(app.menu.as_ref().unwrap().menu.notes[7].trim(), "…");
+    drop(release);
 }
