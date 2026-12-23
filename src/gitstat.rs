@@ -1766,6 +1766,14 @@ mod tests {
             ("commit.gpgSign", "true"),
             ("core.hooksPath", ".husky/_"),
         ];
+        // no settings of the developer's, and time for a busy computer
+        let none = tmp.path().join("none");
+        std::fs::write(&none, "").unwrap();
+        let envs = [(os("GIT_CONFIG_GLOBAL"), none.into_os_string())];
+        let runner: Runner = Arc::new(move |args| {
+            run_capture_env(OsStr::new("git"), args, TIMEOUT * 10, OUTPUT_CAP, &envs)
+        });
+        let patient = Git::new(runner, Arc::new(Instant::now));
         let repo = |name: String, keys: &[(&str, &str)]| {
             let d = tmp.path().join(name);
             std::fs::create_dir(&d).unwrap();
@@ -1774,7 +1782,7 @@ mod tests {
             for (key, value) in keys {
                 git(&d, &["config", key, value]);
             }
-            fetch(&d, &[])
+            patient.fetch(&d)
         };
         let badges = vec![(os("new"), Badge::Untracked)];
         assert_eq!(repo("plain".into(), &[]).notes, badges, "the control");

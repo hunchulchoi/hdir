@@ -128,7 +128,8 @@
 1. **허용 목록**: 저장소 자신의 설정(local, worktree, include)에 아는 무해한 키만 있어야 한다(`config_is_inert`).
 2. **끄기**: 공통 인자와 환경.
    - `-c core.fsmonitor=false -c protocol.allow=never --no-optional-locks`, 모든 필터 끄기(`neutralize_args`), `GIT_NO_LAZY_FETCH=1`, `GIT_DIR` 등 지우기: 지금 그대로.
-   - 창에서 더하는 것: `-c core.hooksPath=/dev/null`, `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=`(빈 값), `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
+   - 1a에서 배지에도 더한 것: `-c core.hooksPath=/dev/null`, `GIT_ALLOW_PROTOCOL=`(빈 값).
+   - 창에서 더하는 것: `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
 
 확인한 것(측정):
 
@@ -158,7 +159,7 @@
 
 ## 5. 단계 2: 바꾸기
 
-**보기의 규칙을 쓰기에 쓰면 안 된다.** 필터를 끄고 `git add`를 하면 변환 전 내용이 저장소에 들어간다(측정). git-lfs라면 큰 파일이 그대로 커밋되고, 전환하면 포인터만 남는다. 쓰기는 사용자가 셸에서 치는 git과 같게 동작해야 한다.
+**보기의 규칙을 쓰기에 쓰면 안 된다.** 필터를 끄고 `git add`를 하면 변환 전 내용이 저장소에 들어간다(측정). git-lfs라면 큰 파일이 그대로 커밋되고, 전환하면 포인터만 남는다. 쓰기는 사용자가 셸에서 치는 git과 같게 동작해야 한다. 그래서 §4의 인자와 환경을 쓰지 않는다. 특히 빈 `GIT_ALLOW_PROTOCOL`이 있으면 `fetch`가 실패한다. 저장소를 바꿔 가리키는 `GIT_DIR` 등을 지우는 것만 같다.
 
 | 동작 | 명령 | 실행되는 것 (측정) |
 |---|---|---|
@@ -179,7 +180,7 @@
 
 - 제안: 사용자가 시작한 동작은 훅과 필터를 git이 하는 대로 실행한다. `--no-verify`는 쓰지 않는다.
 - 이유: 훅은 팀의 규칙(검사, 메시지 형식)이고 필터는 내용의 일부다. 끄면 셸에서와 다른 커밋이 생긴다.
-- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. §4의 "믿기"와 같은 기록을 쓴다. 훅이 새로 생기거나 내용이 바뀌면 다시 묻는다(내용의 해시). 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. 아무것도 없으면 묻지 않는다.
+- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. 이 허락은 §4의 "믿고 열기"와 **따로** 묻고 따로 적는다. 보려고 믿은 저장소에서 stage했다고 훅과 필터가 묻지 않고 실행되면 안 된다. 훅이 새로 생기거나 내용이 바뀌면 다시 묻는다(내용의 해시). 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. git 2.54부터는 설정의 `hook.<이름>.command`도 훅이라 함께 찾는다. `core.hooksPath=/dev/null`로 꺼지지 않지만 배지와 보기의 `status`에서는 실행되지 않았다(측정). 훅이 부르는 다른 스크립트의 변화는 알 수 없다. husky는 `.husky/_`에 껍데기만 있고 내용은 `.husky/pre-commit`에 있어, 받아온 뒤 내용이 바뀌어도 다시 묻지 않는다. 필터가 부르는 스크립트도 같다. 셸에서 git을 쓸 때와 같은 한계이고, 묻는 글에 "이 저장소의 스크립트를 앞으로도 실행"한다고 적는다. 아무것도 없으면 묻지 않는다.
 - 커밋 폼은 실행될 훅의 이름을 항상 보인다.
 
 ### 실행
@@ -241,7 +242,7 @@
 - pull: 사용자 설정이 `pull.rebase=true`여도 `--ff-only`는 갈라진 기록을 바꾸지 않고 거절했다(측정).
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
 - push 전에 원격 이름, 주소(비밀번호 부분은 가림), 브랜치, 커밋 수를 보이고 묻는다.
-- §5의 "믿기"가 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.
+- §5의 첫 쓰기 전 확인이 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.
 
 ### 터미널 `hdir`
 
@@ -285,12 +286,12 @@
 | `git_run.rs` | 실행기와 작업 스레드. 시험은 가짜로 |
 | `git_view.rs` | 창과 목록 |
 | `git_forms.rs` (단계 2) | 커밋 폼, 여러 줄 입력 |
-| `git_trust.rs` (단계 2 앞, §4가 정해지면 단계 1) | 믿은 저장소 기록 |
+| `git_trust.rs` (단계 2 앞, §4가 정해지면 단계 1) | 믿은 저장소 기록 (보기와 쓰기를 따로) |
 | `app/git_glue.rs` | 열기, 포커스, 확인 창, `HDIR_NO_GIT` |
 
 새 의존성은 없다.
 
-**git 버전**: 배지가 이미 `config --show-scope`를 쓰므로 하한이 git 2.26이다(git 문서 기준). `status --porcelain=v2`, `switch`, `restore`, `--pathspec-from-file`은 모두 그보다 먼저 나왔다. 옛 git은 `GIT_NO_LAZY_FETCH`를 모르지만 `protocol.allow=never`가 막는다. 실제로 잰 것은 2.53과 2.54뿐이라, PR마다 게이트 컴퓨터(Rocky 9, Ubuntu 24.04)의 버전을 적는다.
+**git 버전**: 배지가 이미 `config --show-scope`를 쓰므로 하한이 git 2.26이다(git 문서 기준). `status --porcelain=v2`, `switch`, `restore`, `--pathspec-from-file`은 모두 그보다 먼저 나왔다. 옛 git은 `GIT_NO_LAZY_FETCH`를 모르지만 빈 `GIT_ALLOW_PROTOCOL`이 막는다. 실제로 잰 것은 2.53과 2.54뿐이라, PR마다 게이트 컴퓨터(Rocky 9, Ubuntu 24.04)의 버전을 적는다.
 
 ## 9. PR 나누기와 테스트
 
