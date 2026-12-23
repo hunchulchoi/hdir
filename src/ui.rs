@@ -323,9 +323,18 @@ fn title_for(panel: &Panel, width: usize) -> String {
     if panel.loading_visible() {
         tail.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
     }
-    if let Some(branch) = panel.marks.label().filter(|_| panel.marks.active()) {
-        tail.push_str(&format!(" ({branch})"));
-    }
+    let git = |parts: &[Option<&str>]| {
+        let parts: Vec<&str> = parts.iter().copied().flatten().collect();
+        let show = panel.marks.active() && !parts.is_empty();
+        if show {
+            format!(" ({})", parts.join(", "))
+        } else {
+            String::new()
+        }
+    };
+    let branch = panel.marks.label();
+    let noted = format!("{tail}{}", git(&[branch, panel.marks.note()]));
+    tail.push_str(&git(&[branch]));
     let place = match &panel.location {
         Location::Local | Location::Archive(_) => tilde(&panel.cwd),
         Location::List(list) => {
@@ -346,13 +355,20 @@ fn title_for(panel: &Panel, width: usize) -> String {
             t
         }
     };
+    // what git left out is told where there is room beside the whole path
+    let noted = format!("{place}{noted}");
+    if unicode_width::UnicodeWidthStr::width(noted.as_str()) <= width {
+        return noted;
+    }
     tail_width(&format!("{place}{tail}"), width)
 }
 
 /// The Classic path line of a panel: its title and column-set marker, cut
 /// from the left to `room` cells (the marker stays).
 fn classic_title(panel: &Panel, room: usize) -> String {
-    let full = format!("{}{}", title_for(panel, room), columns_marker(panel));
+    let marker = columns_marker(panel);
+    let left = room.saturating_sub(unicode_width::UnicodeWidthStr::width(marker.as_str()));
+    let full = format!("{}{marker}", title_for(panel, left));
     tail_width(&full, room)
 }
 
@@ -2310,6 +2326,7 @@ mod tests {
                 complete: true,
                 active: true,
                 label: Some("main".into()),
+                note: None,
             },
         });
         p
@@ -2460,6 +2477,52 @@ mod tests {
             title_for(&pa, 200)
         );
         assert!(classic_title(&pa, 200).contains("(main)"));
+    }
+
+    #[test]
+    fn the_title_tells_what_git_left_out_and_gives_it_up_before_the_path() {
+        use crate::fetcher::{FetchResult, Fetched};
+        let (pa, _) = badge_panels();
+        let place = title_for(&pa, 200);
+        let with = |label: Option<&str>, note: &str| {
+            let mut p = pa.clone();
+            p.marks.plan(&p.cwd, 1, &[]);
+            p.marks.apply(FetchResult {
+                key: 0,
+                dir: p.cwd.clone(),
+                generation: 1,
+                fetched: Fetched {
+                    notes: Vec::new(),
+                    complete: true,
+                    active: true,
+                    label: label.map(str::to_string),
+                    note: Some(note.to_string()),
+                },
+            });
+            p
+        };
+        let cells = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+        for (label, note, full, short) in [
+            (Some("main"), "3개 제외", " (main, 3개 제외)", " (main)"),
+            (
+                None,
+                "git: 확인할 파일이 많음",
+                " (git: 확인할 파일이 많음)",
+                "",
+            ),
+        ] {
+            let mut p = with(label, note);
+            let full = format!("{place}{full}");
+            assert_eq!(title_for(&p, cells(&full)), full);
+            let short = format!("{place}{short}");
+            assert_eq!(title_for(&p, cells(&full) - 1), short);
+            // the Classic marker of the columns counts too
+            p.col_set = 1;
+            let marker = columns_marker(&p);
+            let room = cells(&full) + cells(&marker);
+            assert_eq!(classic_title(&p, room), format!("{full}{marker}"));
+            assert_eq!(classic_title(&p, room - 1), format!("{short}{marker}"));
+        }
     }
 
     #[test]
