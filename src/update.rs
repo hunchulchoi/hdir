@@ -159,6 +159,8 @@ pub enum Installed {
     Cargo {
         gui: bool,
     },
+    /// The running program is cargo's `hdir-gui`.
+    CargoGui,
     /// A build in a `target` folder.
     Dev,
     Other,
@@ -189,10 +191,15 @@ pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Install
     if in_target {
         return Some(Installed::Dev);
     }
-    (cargo_bin.is_some() && exe.parent() == cargo_bin).then(|| Installed::Cargo {
-        gui: exe
-            .with_file_name(format!("hdir-gui{}", std::env::consts::EXE_SUFFIX))
-            .is_file(),
+    (cargo_bin.is_some() && exe.parent() == cargo_bin).then(|| {
+        if exe.file_stem().is_some_and(|n| n == "hdir-gui") {
+            return Installed::CargoGui;
+        }
+        Installed::Cargo {
+            gui: exe
+                .with_file_name(format!("hdir-gui{}", std::env::consts::EXE_SUFFIX))
+                .is_file(),
+        }
     })
 }
 
@@ -268,12 +275,15 @@ pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan
             admin(&["apt-get", "install", "--only-upgrade", "hdir"]),
         ]),
         Installed::Rpm => Plan::Run(vec![admin(&["dnf", "upgrade", "--refresh", "hdir"])]),
-        Installed::Cargo { gui } => {
+        Installed::Cargo { .. } | Installed::CargoGui => {
             let tag = format!("v{version}");
             let mut c = argv(&["cargo", "install", "--locked", "--git", REPO_URL, "--tag"]);
             c.push(tag.into());
-            if gui {
-                c.extend(argv(&["--features", "gui"]));
+            match how {
+                Installed::Cargo { gui: true } => c.extend(argv(&["--features", "gui"])),
+                // no `hdir` with it: it could shadow a package's on PATH
+                Installed::CargoGui => c.extend(argv(&["--features", "gui", "--bin", "hdir-gui"])),
+                _ => {}
             }
             // Windows does not let the running exe be replaced: cargo builds
             // for minutes and then fails to move the new one in
@@ -493,6 +503,15 @@ struct Kept {
     latest: Option<Version>,
 }
 
+/// Each source has its own file beside `state`: `hdir` and `hdir-gui` run
+/// side by side and must not replace each other's answer.
+fn kept_path(state: &Path, source: Source) -> PathBuf {
+    let mut name = state.file_name().unwrap_or_default().to_owned();
+    name.push("-");
+    name.push(source.name());
+    state.with_file_name(name)
+}
+
 fn read_kept(path: &Path, source: Source) -> Option<Kept> {
     let mut text = String::new();
     std::fs::File::open(path)
@@ -556,7 +575,8 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         Some(Installed::Brew { gui: true }) => Source::GuiFormula,
         _ => Source::Site,
     };
-    let kept = env.state.as_deref().and_then(|p| read_kept(p, source));
+    let state = env.state.as_deref().map(|p| kept_path(p, source));
+    let kept = state.as_deref().and_then(|p| read_kept(p, source));
     // a time ahead of the clock (it went back) is not fresh
     let fresh = kept.filter(|k| now.checked_sub(k.checked).is_some_and(|d| d < FRESH_SECS));
     let (latest, checked, ok) = match fresh {
@@ -567,7 +587,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
                 .output(&curl_argv(source.url()), LIMIT)
                 .and_then(|body| source.parse(&body));
             // a failure is not kept: the next start asks again
-            if let (Some(path), Some(_)) = (env.state.as_deref(), answer) {
+            if let (Some(path), Some(_)) = (state.as_deref(), answer) {
                 let kept = Kept {
                     checked: now,
                     latest: answer,

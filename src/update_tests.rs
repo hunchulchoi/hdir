@@ -314,7 +314,7 @@ fn a_newer_version_is_reported_and_kept() {
     let r = check(&e, 1000, false);
     assert_eq!(r.newer, Some((v("0.1.3"), Installed::Other)));
     assert!(r.ok && !r.skipped && r.checked == 1000);
-    let kept = std::fs::read_to_string(e.state.as_ref().unwrap()).unwrap();
+    let kept = std::fs::read_to_string(kept_path(e.state.as_ref().unwrap(), Source::Site)).unwrap();
     assert_eq!(kept, "1000 site 0.1.3\n");
 }
 
@@ -381,7 +381,7 @@ fn an_odd_answer_is_a_failed_check_and_none_of_it_is_kept() {
     let e = env(t.path(), fake, "/usr/local/bin/hdir");
     let r = check(&e, 1000, false);
     assert!(!r.ok && r.newer.is_none());
-    assert!(!e.state.as_ref().unwrap().exists());
+    assert!(!e.state.as_ref().unwrap().parent().unwrap().exists());
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn a_build_in_target_is_only_checked_when_asked() {
     let r = check(&e, 1000, false);
     assert!(r.skipped && r.newer.is_none());
     assert_eq!(fake.curls(), 0);
-    assert!(!e.state.as_ref().unwrap().exists());
+    assert!(!e.state.as_ref().unwrap().parent().unwrap().exists());
     let r = check(&e, 1000, true);
     assert_eq!(r.newer, Some((v("0.1.3"), Installed::Dev)));
 }
@@ -530,15 +530,14 @@ fn the_formula_is_a_whole_path_part() {
 }
 
 #[test]
-fn a_cargo_installed_hdir_gui_updates_with_the_gui_feature() {
+fn a_cargo_installed_hdir_gui_is_told_apart() {
     let t = tempfile::tempdir().unwrap();
     let exe = t
         .path()
         .join(format!("hdir-gui{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&exe, "").unwrap();
     let how = installed_by_path(&exe, Some(t.path())).unwrap();
-    assert_eq!(how, Installed::Cargo { gui: true });
-    assert!(lines(plan(how, v("0.1.3"), false, false))[0].ends_with("--features gui"));
+    assert_eq!(how, Installed::CargoGui);
 }
 
 #[test]
@@ -573,4 +572,53 @@ fn hdir_gui_asked_for_its_version_ends_before_the_window() {
         );
         assert!(matches!(got, Prepared::Exit(0)), "{flag}");
     }
+}
+
+#[test]
+fn a_cargo_installed_program_updates_only_itself_from_hdir_gui() {
+    // `hdir` beside it or not: it must not appear or be replaced
+    for beside in [false, true] {
+        let t = tempfile::Builder::new()
+            .prefix("cargo 한글 'q' ")
+            .tempdir()
+            .unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let exe = t.path().join(format!("hdir-gui{suffix}"));
+        std::fs::write(&exe, "").unwrap();
+        if beside {
+            std::fs::write(t.path().join(format!("hdir{suffix}")), "").unwrap();
+        }
+        let how = installed_by_path(&exe, Some(t.path())).unwrap();
+        for windows in [false, true] {
+            assert_eq!(
+                lines(plan(how, v("0.1.3"), windows, false)),
+                [
+                    "cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v0.1.3 \
+                     --features gui --bin hdir-gui"
+                ],
+                "beside: {beside}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_kept_answers_of_hdir_and_hdir_gui_both_survive() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("url \"https://x/refs/tags/v0.1.2.tar.gz\"");
+    let tui = env(t.path(), fake.clone(), TUI_CELLAR);
+    let gui = env(t.path(), fake.clone(), GUI_CELLAR);
+    check(&tui, 1000, false);
+    *fake.body.lock().unwrap() = Some(b"url \"https://x/refs/tags/v0.1.3.tar.gz\"".to_vec());
+    check(&gui, 1001, false);
+    assert_eq!(fake.curls(), 2);
+    // both still fresh: neither asks again, each has its own
+    for (e, checked, version) in [(&tui, 1000, "0.1.2"), (&gui, 1001, "0.1.3")] {
+        let r = check(e, 1002, false);
+        assert_eq!(
+            (r.checked, r.newer.map(|n| n.0)),
+            (checked, Some(v(version)))
+        );
+    }
+    assert_eq!(fake.curls(), 2);
 }
