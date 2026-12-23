@@ -53,6 +53,7 @@ pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
 pub mod git_run;
+pub mod git_trust;
 pub mod gitcloud;
 pub mod gitstat;
 pub mod goto;
