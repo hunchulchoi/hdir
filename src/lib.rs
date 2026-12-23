@@ -72,11 +72,14 @@ pub mod monitor;
 pub mod monitor_remote;
 pub mod monitor_view;
 pub mod ndjson;
+#[cfg(all(test, unix))]
+mod needs_root;
 pub mod nerdfont;
 #[cfg(unix)]
 mod orphan;
 pub mod palette;
 pub mod panel;
+pub mod panels_layout;
 pub mod pattern;
 pub mod permdel;
 pub mod perms;

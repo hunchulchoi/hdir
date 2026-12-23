@@ -472,6 +472,8 @@ pub struct UiConfig {
     pub git_status: bool,
     /// The OS and the computer name in front of the Classic F-key bar.
     pub show_host: bool,
+    /// Narrower than this shows only the active panel; 0: always two.
+    pub single_panel_width: u16,
 }
 
 impl Default for UiConfig {
@@ -482,6 +484,7 @@ impl Default for UiConfig {
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
             show_host: true,
+            single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
         }
     }
 }
@@ -528,6 +531,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
                     "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
+                )),
+            },
+            "single_panel_width" => match val.as_integer().map(u16::try_from) {
+                Some(Ok(n)) => out.single_panel_width = n,
+                _ => warnings.push(crate::tr!(
+                    "config: [ui] single_panel_width는 0~65535 정수여야 함, 무시",
+                    "config: [ui] single_panel_width must be an integer from 0 to 65535, ignored"
                 )),
             },
             "show_host" => match val.as_bool() {
@@ -1148,7 +1158,17 @@ fn too_many_links(path: &Path) -> String {
 }
 
 fn not_lost(dir: &Path) -> Result<(), String> {
-    if crate::start_files::is_lost(dir) {
+    let is_lost = crate::start_files::is_lost(dir);
+    // a link to nowhere, not a drive
+    #[cfg(unix)]
+    if is_lost {
+        let gone = |d: &&Path| d.is_symlink() && !d.exists();
+        if let Some(link) = dir.ancestors().find(gone) {
+            let to = std::fs::read_link(link).unwrap_or_default();
+            return Err(leads_nowhere(link, &to));
+        }
+    }
+    if is_lost {
         return Err(crate::tr!(
             "{}: 드라이브가 빠져 있음",
             "{}: its drive is not there",
@@ -1161,33 +1181,19 @@ fn not_lost(dir: &Path) -> Result<(), String> {
 /// Make the config folder for a save, but not where its drive is missing.
 /// Blocking.
 pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
-    not_lost(dir)?;
-    std::fs::create_dir_all(real_dir(dir)?).map_err(|e| e.to_string())
+    make_as(dir, false)
 }
 
 /// Make hdir's folder in the cache, for this user alone: whichever part of
 /// hdir makes it, ssh's control sockets go there too, and need that (see
 /// [`crate::session::ensure_control_dir`]). Blocking.
 pub(crate) fn make_cache_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    if !dir.is_dir() {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        // (what is made on the way is as private)
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        not_lost(dir)?;
-        let dir = real_dir(dir)?;
-        let made = builder.create(&dir).and_then(|()| {
-            // (an odd umask takes from what this user may do, too)
-            std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&dir)?
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-        });
-        return made.map_err(|e| e.to_string());
-    }
-    make_dir(dir)
+    make_as(dir, true)
+}
+
+fn make_as(dir: &Path, private: bool) -> Result<(), String> {
+    not_lost(dir)?;
+    crate::platform::make_dirs(&real_dir(dir)?, private).map_err(|e| e.to_string())
 }
 
 /// The config folder to write in: for root where its links were seen to lead.
@@ -1245,6 +1251,8 @@ fn followed(path: &Path) -> Result<PathBuf, String> {
 pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
+    let folder = real.parent().unwrap_or(Path::new("."));
+    let heir = crate::platform::Heir::of(folder);
     let (tmp, mut file) = (0..16)
         .find_map(|_| {
             let tmp = crate::fs_ops::temp_sibling(real);
@@ -1268,6 +1276,8 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
+        } else {
+            heir.give(&file);
         }
         file.sync_all()?;
         drop(file);
@@ -2018,6 +2028,28 @@ cmd = "x {}"
         write_through(&at("loop"), "x").unwrap_err();
     }
 
+    /// Links that come with the system: `/bin` on Linux, `/var` on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn root_follows_the_links_of_the_system() {
+        for link in ["/bin", "/var"] {
+            let real = Path::new(link).canonicalize().unwrap();
+            assert_eq!(walked(Path::new(link), 0), Ok(real), "{link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_broken_link_is_not_called_a_missing_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("gone", tmp.path().join("link")).unwrap();
+        for dir in ["link", "link/hdir"] {
+            let e = make_dir(&tmp.path().join(dir)).unwrap_err();
+            assert!(e.contains("링크가 가리키는 폴더가 없음"), "{e}");
+            assert!(e.ends_with("gone"), "{e}");
+        }
+    }
+
     /// Root does not go where a user points it.
     #[cfg(unix)]
     #[test]
@@ -2382,6 +2414,21 @@ cmd = "x {}"
         let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
         assert!(ui.show_host);
         assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
+    }
+
+    #[test]
+    fn ui_single_panel_width_defaults_to_80_and_takes_0() {
+        let (ui, w) = ui_of("");
+        assert_eq!((ui.single_panel_width, w.len()), (80, 0));
+        for (text, want) in [("0", 0), ("100", 100), ("65535", 65535)] {
+            let (ui, w) = ui_of(&format!("[ui]\nsingle_panel_width = {text}\n"));
+            assert_eq!((ui.single_panel_width, w.len()), (want, 0), "{text}");
+        }
+        for bad in ["-1", "65536", "\"80\"", "true", "8.5"] {
+            let (ui, w) = ui_of(&format!("[ui]\nsingle_panel_width = {bad}\n"));
+            assert_eq!((ui.single_panel_width, w.len()), (80, 1), "{bad}");
+            assert!(w[0].contains("single_panel_width"), "{w:?}");
+        }
     }
 
     #[test]

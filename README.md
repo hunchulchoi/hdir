@@ -232,10 +232,10 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `w` | 작업 목록 | `D` | 영구 삭제 |
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다).
 
@@ -623,6 +623,19 @@ Checksum and compare checksums (leader key) and the properties window check the 
 
 For a folder the properties window (Alt+I) also shows the total size of the files, the size on disk (not on Windows) and the number of files and folders, counted on a worker like the disk usage pane (links not followed, other file systems not entered, hard links once, cloud folders below it and folders not downloaded left out and named; a cloud folder itself is counted); the numbers grow while `counting…` is shown, and closing the window stops the count. A folder on a server shows the one size its `du` gives.
 
+### 한 패널 (좁은 화면)
+
+터미널 너비가 80칸보다 좁으면 활성 패널만 전체 너비로 보여 줍니다(80칸부터는 두 패널). 클래식 화면은 경로 줄 맨 앞에, 개발 모드는 패널 테두리 제목에 `1/2`(왼쪽) 또는 `2/2`(오른쪽)를 붙입니다. Tab으로 다른 쪽을 봅니다. 복사·이동의 대상은 그대로 안 보이는 쪽 패널이고 확인창에 대상 경로가 나옵니다. 창을 넓히면 두 패널이 폴더·커서·선택 그대로 돌아옵니다.
+
+- `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
+- 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스는 한 패널일 때 전체 화면이 됩니다.
+- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
+
+### One panel (narrow terminals)
+
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker and services take the whole screen. When the other panel is not visible (one panel, or quick view or a side view in its place), an alias with `{other}` shows the expanded command and asks first.
+
 ### 정보 열 (넓은 화면)
 
 클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
@@ -700,6 +713,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 - 설정 폴더의 드라이브가 빠져 있거나 잠겨 있을 때, 폴더가 끊어진 링크일 때도 같습니다. `/Volumes`, `/media`, `/run/media`, `/mnt` 바로 아래의 폴더(예: `/mnt/usb`, `/media/<사용자>/usb`)가 없으면 드라이브가 빠진 것으로 봅니다. 로컬 디스크에 새로 쓸 폴더라면 먼저 만들어 두세요. 빈 폴더로 남는 마운트 자리는 처음 실행과 구별하지 못합니다.
 - 파일 하나만 끊어진 링크이면 그 파일만 읽지 못한 것으로 보고, 링크를 바꾸지 않습니다(대상 파일을 아직 만들지 않았다면 빈 파일로 만들어 두세요).
 - `config.toml`, `favorites.toml`, `aliases.toml`, `visits.toml`, `last-place.toml`이 심볼릭 링크이면(dotfiles 등) 저장할 때 링크는 두고 링크가 가리키는 파일을 바꿉니다. root로 실행했을 때 다른 사용자가 만든 링크(설정 폴더까지 가는 길의 링크도)는 따라가지 않고, 저장하지 않았다고 알립니다.
+- `sudo hdir`가 사용자의 홈에 새로 만드는 설정·캐시 파일과 폴더, 서버를 추가할 때 만드는 `~/.ssh`와 그 안의 파일은 그 홈의 사용자 것이 됩니다. 0.1.11까지는 root의 것으로 남아 `sudo` 없이는 읽지 못했습니다. 그런 파일이 있으면 `sudo chown -R "$(id -un)" ~/.config/hdir ~/.cache/hdir`로 되돌리세요(macOS의 캐시 폴더는 `~/Library/Caches/hdir`). 상위 폴더인 `~/.config`나 `~/.cache`도 root의 것이면 `-R` 없이 같은 방법으로 되돌리고, `~/.ssh`는 `sudo chown -R "$(id -un)" ~/.ssh`로 되돌립니다.
+- 다른 사용자의 홈에서 root로 hdir를 실행하지 마세요. 그 홈의 설정에 적힌 명령이 root로 실행될 수 있습니다.
 - `config.toml`이 있는데 읽거나 해석할 수 없으면 새 버전을 저절로 확인하지 않습니다(끄도록 적어 두었을 수 있어서).
 - `~/.ssh/config`가 응답하지 않으면 서버 목록 없이 시작하고, 읽히면 넣습니다.
 
@@ -758,6 +773,8 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
+# 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
+single_panel_width = 80
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]

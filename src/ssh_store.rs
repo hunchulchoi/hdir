@@ -34,6 +34,35 @@ pub enum Ran {
 /// Runs an argv; tests inject fakes.
 pub type Runner = Arc<dyn Fn(&[OsString]) -> Ran + Send + Sync>;
 
+/// Which file it is, whose, and who may read it: of the open file, for
+/// another one may have the name a moment later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    file: (u64, u64),
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl FileId {
+    #[cfg(unix)]
+    fn of(m: &fs::Metadata) -> FileId {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        FileId {
+            file: (m.dev(), m.ino()),
+            owner: (m.uid(), m.gid()),
+            mode: m.permissions().mode() & 0o7777,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> FileId {
+        FileId {}
+    }
+}
+
 /// A file as it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -43,6 +72,8 @@ pub struct Snapshot {
     pub real: PathBuf,
     /// `None`: there is no such file.
     pub bytes: Option<Vec<u8>>,
+    /// The file the bytes are of.
+    file: Option<FileId>,
     /// Who reads and writes it.
     pub euid: u32,
 }
@@ -104,10 +135,15 @@ fn real_of(path: &Path, euid: u32) -> Result<PathBuf, String> {
     }
 }
 
+/// The content of the file ([`look`]).
+pub(crate) fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(look(path)?.map(|(bytes, _)| bytes))
+}
+
 /// The content of the file, `None` when there is none. On Windows a file
 /// being replaced (`ReplaceFileW`, ours or an editor's) is for a moment
 /// missing or in use: it is read again, and never taken for no file.
-pub(crate) fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn look(path: &Path) -> io::Result<Option<(Vec<u8>, FileId)>> {
     // (elsewhere a rename leaves no gap)
     if !cfg!(windows) {
         return match contents_once(path, &mut false) {
@@ -123,14 +159,25 @@ pub(crate) fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// `seen` is set when the file was found to be there.
-fn contents_once(path: &Path, seen: &mut bool) -> io::Result<Vec<u8>> {
+fn contents_once(path: &Path, seen: &mut bool) -> io::Result<(Vec<u8>, FileId)> {
     let meta = fs::metadata(path)?;
     *seen = true;
     // (a pipe would be waited for)
     if !meta.is_file() {
         return Err(io::Error::other("not a file"));
     }
-    fs::read(path)
+    let mut open = fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let mut file = open.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, FileId::of(&meta)))
 }
 
 /// Read a file that another program may be replacing just now: `None` when
@@ -248,9 +295,11 @@ fn gave_up() -> String {
 
 fn read_as(path: &Path, euid: u32) -> Result<Snapshot, String> {
     let real = real_of(path, euid)?;
+    let (bytes, file) = look(&real).map_err(|e| failed(path, e))?.unzip();
     Ok(Snapshot {
         path: path.to_path_buf(),
-        bytes: contents(&real).map_err(|e| failed(path, e))?,
+        bytes,
+        file,
         real,
         euid,
     })
@@ -310,42 +359,42 @@ fn make_folder(path: &Path) -> io::Result<()> {
     let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let mut made = fs::DirBuilder::new();
-    made.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
-    made.create(dir)
+    crate::platform::make_dirs(dir, true)
 }
 
 /// A temporary file beside `target` holding `bytes`, on the disk. It takes
-/// the mode and owner of `like`, else is for its owner only.
+/// the owner of `like`, and its mode unless `private`: for its owner only.
 fn prepared(
     target: &Path,
     bytes: &[u8],
-    like: Option<&fs::Metadata>,
+    like: Option<&FileId>,
+    private: bool,
 ) -> io::Result<tempfile::NamedTempFile> {
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty());
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".hdir-")
-        .tempfile_in(dir.unwrap_or(Path::new(".")))?;
+    let dir = dir.unwrap_or(Path::new("."));
+    let heir = crate::platform::Heir::of(dir);
+    let mut tmp = tempfile::Builder::new().prefix(".hdir-").tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        use std::os::unix::fs::{PermissionsExt, fchown};
         let file = tmp.as_file();
         let mut mode = 0o600;
         if let Some(old) = like {
-            let new = file.metadata()?;
-            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+            if old.owner != FileId::of(&file.metadata()?).owner {
                 // fails rather than change the owner
-                fchown(file, Some(old.uid()), Some(old.gid()))?;
+                fchown(file, Some(old.owner.0), Some(old.owner.1))?;
             }
-            mode = old.permissions().mode() & 0o7777;
+            if !private {
+                mode = old.mode;
+            }
+        } else {
+            heir.give(file);
         }
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = like;
+    let _ = (like, private, heir);
     tmp.as_file().sync_all()?;
     Ok(tmp)
 }
@@ -450,7 +499,7 @@ fn replace_after(
     let real = &snap.real;
     let same = || -> Result<(), String> {
         let now = read_as(&snap.path, snap.euid)?;
-        if now.real != *real || now.bytes != snap.bytes {
+        if now.real != *real || now.bytes != snap.bytes || now.file != snap.file {
             return Err(changed());
         }
         Ok(())
@@ -466,7 +515,7 @@ fn replace_after(
     wanted()?;
     let at = |e| failed(real, e);
     make_folder(real).map_err(at)?;
-    let old = fs::metadata(real).ok();
+    let old = snap.file.as_ref();
     // the backups are got ready here and named only once the save is sure to
     // happen: a refused or given up one leaves them as they were
     let mut copies = Vec::new();
@@ -476,11 +525,11 @@ fn replace_after(
         let first = first.then(|| backup.to_path_buf());
         for to in first.into_iter().chain([rolling(backup)]) {
             wanted()?;
-            let copy = prepared(&to, bytes, None).map_err(|e| failed(&to, e))?;
+            let copy = prepared(&to, bytes, old, true).map_err(|e| failed(&to, e))?;
             copies.push((copy, to));
         }
     }
-    let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
+    let tmp = prepared(real, new, old, false).map_err(at)?;
     meanwhile();
     // (as late as can be)
     same()?;
@@ -502,13 +551,11 @@ fn undo(snap: &Snapshot, written: &[u8]) -> Result<(), String> {
 /// [`undo`]; `meanwhile` runs when the old content is ready to go back.
 fn undo_after(snap: &Snapshot, written: &[u8], meanwhile: &dyn Fn()) -> Result<(), String> {
     let at = |e| failed(&snap.real, e);
-    let ours = || -> Result<(), String> {
-        if contents(&snap.real).map_err(at)?.as_deref() != Some(written) {
-            return Err(changed());
-        }
-        Ok(())
+    let ours = || match look(&snap.real).map_err(at)? {
+        Some((bytes, file)) if bytes == written => Ok(file),
+        _ => Err(changed()),
     };
-    ours()?;
+    let now = ours()?;
     match &snap.bytes {
         None => {
             meanwhile();
@@ -516,8 +563,7 @@ fn undo_after(snap: &Snapshot, written: &[u8], meanwhile: &dyn Fn()) -> Result<(
             fs::remove_file(&snap.real).map_err(at)
         }
         Some(old) => {
-            let now = fs::metadata(&snap.real).ok();
-            let tmp = prepared(&snap.real, old, now.as_ref()).map_err(at)?;
+            let tmp = prepared(&snap.real, old, Some(&now), false).map_err(at)?;
             meanwhile();
             // (as late as can be)
             ours()?;
@@ -1514,6 +1560,44 @@ mod tests {
         assert_eq!(fs::read(&root).unwrap(), bytes);
     }
 
+    /// A link that is not root's, whoever runs the tests.
+    #[cfg(unix)]
+    fn users_link(to: &Path, link: &Path) {
+        std::os::unix::fs::symlink(to, link).unwrap();
+        if euid() == 0 {
+            std::os::unix::fs::lchown(link, Some(12345), None).unwrap();
+        }
+    }
+
+    /// The same bytes in a file of somebody else, put there and taken away
+    /// again: the backup would have their owner.
+    #[cfg(unix)]
+    #[test]
+    fn another_file_with_the_same_bytes_is_a_change() {
+        let (_t, root) = home();
+        fs::write(&root, "Host web\n").unwrap();
+        let backup = backup_path(&root, &root);
+        let twin = root.with_file_name("twin");
+        let swap = || {
+            fs::write(&twin, "Host web\n").unwrap();
+            fs::rename(&twin, &root).unwrap();
+        };
+        let snap = read(&root).unwrap();
+        swap();
+        let gate = Gate::default();
+        assert_eq!(replace(&snap, &backup, b"x", &gate), Err(changed()));
+        let snap = read(&root).unwrap();
+        let done = replace_after(&snap, &backup, b"x", &gate, &swap);
+        assert_eq!(done, Err(changed()));
+        // who may read it was changed: not undone by the save
+        let snap = read(&root).unwrap();
+        let close = || chmod(&root, 0o400);
+        let done = replace_after(&snap, &backup, b"x", &gate, &close);
+        assert_eq!(done, Err(changed()));
+        assert_eq!(names(root.parent().unwrap()), ["config"]);
+        assert_eq!(text(&root), "Host web\n");
+    }
+
     #[test]
     fn a_job_is_given_up_until_the_very_last_step() {
         let (_t, root) = home();
@@ -1542,7 +1626,7 @@ mod tests {
 
     #[cfg(unix)]
     fn changes(root: &Path) -> [Op; 3] {
-        let found = locate(root, "web").0.unwrap();
+        let found = locate_as(root, "web", 501).0.unwrap();
         [
             Op::Add(fields("b", "")),
             Op::Edit {
@@ -1565,7 +1649,7 @@ mod tests {
         let (t, root) = home();
         let target = t.path().join("system 파일");
         fs::write(&target, "Host web\n").unwrap();
-        std::os::unix::fs::symlink(&target, &root).unwrap();
+        users_link(&target, &root);
         assert!(read_as(&root, 0).unwrap_err().contains("root"));
         let anyone = read_as(&root, 501).unwrap();
         assert_eq!(anyone.bytes.as_deref(), Some(&b"Host web\n"[..]));
@@ -1582,7 +1666,7 @@ mod tests {
         fs::create_dir(&real).unwrap();
         fs::write(real.join("config"), "Host web\n").unwrap();
         fs::remove_dir(root.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&real, root.parent().unwrap()).unwrap();
+        users_link(&real, root.parent().unwrap());
         assert!(read_as(&root, 0).unwrap_err().contains("root"));
         root_is_refused(&root, &changes(&root));
         assert_eq!(text(&real.join("config")), "Host web\n");
@@ -1604,7 +1688,7 @@ mod tests {
             } else {
                 dir.join("hosts")
             };
-            std::os::unix::fs::symlink(to, root.with_file_name(link)).unwrap();
+            users_link(&to, &root.with_file_name(link));
             assert!(locate_as(&root, "web", 501).0.is_some());
             root_is_refused(&root, &changes(&root));
             assert_eq!(text(&dir.join("hosts")), "Host web\n");
@@ -1794,7 +1878,7 @@ mod tests {
     fn our_own_new_content_is_not_taken_for_a_replace() {
         let t = tempfile::tempdir().unwrap();
         let config = t.path().join("config");
-        let _new = prepared(&config, b"x", None).unwrap();
+        let _new = prepared(&config, b"x", None, false).unwrap();
         let got = steadily(
             &mut |seen| contents_once(&config, seen),
             &|| replacing(&config),

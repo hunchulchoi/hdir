@@ -60,10 +60,8 @@ impl UserDirs {
 fn ssh_sockets() -> Option<PathBuf> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    Some(crate::session::control_path(
-        dirs::cache_dir().as_deref(),
-        uid,
-    ))
+    let cache = dirs::cache_dir();
+    Some(crate::session::control_path(cache.as_deref(), uid))
 }
 
 #[cfg(not(unix))]

@@ -63,9 +63,15 @@ pub enum Dialog {
         /// it, `n` cancels, other letters put the highlight back on Cancel
         /// ([`Dialog::danger_choice`]).
         danger: bool,
-        /// When (ms) the last key reached a red question; Enter on Delete is
-        /// ignored for [`SETTLE_MS`] after any key.
+        /// When (ms) the last key reached a red or guarded question; Enter on
+        /// Delete (option 0) is ignored for [`SETTLE_MS`] after any key.
         last_key_ms: Option<u64>,
+        /// Option 0 waits like a red question's, without the red, this many
+        /// milliseconds (see [`Dialog::guarded`]).
+        guarded: Option<u64>,
+        /// Message lines that wrap at any character (see
+        /// [`Dialog::exact_lines`]).
+        exact: Vec<usize>,
         /// Left/Right/Tab go round from the last option to the first (and
         /// back); off, they stop at the ends.
         wrap: bool,
@@ -81,6 +87,11 @@ pub enum Dialog {
 
 /// How long Enter on a red `Delete` button is ignored after the last key.
 pub const SETTLE_MS: u64 = 300;
+
+/// The alias question's wait: its yes is highlighted, and a terminal that
+/// does not report repeats sends a held Enter as more presses, the first one
+/// after the system's repeat delay (about 375 ms on macOS, or more).
+pub const ALIAS_SETTLE_MS: u64 = 700;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogResult {
@@ -158,6 +169,8 @@ impl Dialog {
             selected,
             danger: false,
             last_key_ms: None,
+            guarded: None,
+            exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -174,6 +187,8 @@ impl Dialog {
             selected: 1,
             danger: true,
             last_key_ms: None,
+            guarded: None,
+            exact: Vec::new(),
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -199,6 +214,36 @@ impl Dialog {
         self
     }
 
+    /// A yes that waits like a red one's, without the red: `wait_ms` after
+    /// the key before it, and each key that comes sooner starts that over.
+    pub fn guarded(mut self, wait_ms: u64) -> Self {
+        if let Dialog::Choice { guarded, .. } = &mut self {
+            *guarded = Some(wait_ms);
+        }
+        self
+    }
+
+    /// Whether option 0 waits for the keys to settle: red, or guarded.
+    fn waits(&self) -> bool {
+        matches!(
+            self,
+            Dialog::Choice { danger: true, .. }
+                | Dialog::Choice {
+                    guarded: Some(_),
+                    ..
+                }
+        )
+    }
+
+    /// The message lines at `lines` (a command to approve) wrap at any
+    /// character: not one of their spaces is dropped.
+    pub fn exact_lines(mut self, lines: Vec<usize>) -> Self {
+        if let Dialog::Choice { exact, .. } = &mut self {
+            *exact = lines;
+        }
+        self
+    }
+
     /// The choice stops at its first and last option instead of going round.
     pub fn no_wrap(mut self) -> Self {
         if let Dialog::Choice { wrap, .. } = &mut self {
@@ -219,11 +264,8 @@ impl Dialog {
     /// Count a key that was read together with others as one more key at
     /// `now` (ms) for the settle time: an Enter in a burst is not a decision.
     pub fn note_key(&mut self, now: u64) {
-        if let Dialog::Choice {
-            danger: true,
-            last_key_ms,
-            ..
-        } = self
+        if self.waits()
+            && let Dialog::Choice { last_key_ms, .. } = self
         {
             *last_key_ms = Some(now);
         }
@@ -253,16 +295,18 @@ impl Dialog {
     pub fn handle_key_at(&mut self, key: KeyEvent, now: Option<u64>) -> DialogResult {
         // A clock that went backwards counts as time passed.
         let mut settled = true;
-        if let (
-            Some(n),
-            Dialog::Choice {
-                danger: true,
-                last_key_ms,
-                ..
-            },
-        ) = (now, &mut *self)
+        let waits = self.waits();
+        if waits
+            && let (
+                Some(n),
+                Dialog::Choice {
+                    last_key_ms,
+                    guarded,
+                    ..
+                },
+            ) = (now, &mut *self)
         {
-            settled = last_key_ms.is_none_or(|l| n < l || n - l >= SETTLE_MS);
+            settled = last_key_ms.is_none_or(|l| n < l || n - l >= guarded.unwrap_or(SETTLE_MS));
             if key.kind != KeyEventKind::Repeat {
                 *last_key_ms = Some(n);
             }
@@ -272,7 +316,7 @@ impl Dialog {
         }
         // a held key must never answer a question that destroys data
         // (terminals do not report repeats; a front end that does gets this)
-        if key.kind == KeyEventKind::Repeat && matches!(self, Dialog::Choice { danger: true, .. }) {
+        if key.kind == KeyEventKind::Repeat && waits {
             return DialogResult::Pending;
         }
         if key.code == KeyCode::Esc {
@@ -295,6 +339,7 @@ impl Dialog {
                 selected,
                 danger,
                 wrap,
+                guarded,
                 ..
             } => {
                 let n = options.len();
@@ -317,7 +362,8 @@ impl Dialog {
                     KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
                     // Enter on Delete right after other keys is a paste or a
                     // held key, not a decision: it changes nothing
-                    KeyCode::Enter if *danger && *selected == 0 && !settled => {}
+                    KeyCode::Enter
+                        if (*danger || guarded.is_some()) && *selected == 0 && !settled => {}
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab if *wrap => *selected = (*selected + 1) % n,
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1).min(n - 1),
@@ -337,7 +383,9 @@ impl Dialog {
                                 .next()
                                 .is_some_and(|f| f.to_lowercase().eq(c.to_lowercase()))
                         });
-                        if let Some(i) = hit {
+                        // (the letter of a guarded yes waits as Enter does)
+                        if let Some(i) = hit.filter(|&i| !(guarded.is_some() && i == 0 && !settled))
+                        {
                             return DialogResult::Chosen(i);
                         }
                     }
@@ -468,6 +516,25 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
     }
     if !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+/// Cut `s` into rows of `width` cells at any character: every one of them,
+/// spaces too, is on a row.
+fn wrap_exact(s: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut w = 0;
+    for ch in s.chars() {
+        let c = cw(ch);
+        if w + c > width.max(1) && w > 0 {
+            out.push(String::new());
+            w = 0;
+        }
+        if let Some(row) = out.last_mut() {
+            row.push(ch);
+        }
+        w += c;
     }
     out
 }
@@ -763,6 +830,32 @@ fn danger_plan(
 
 /// Whether a red two-button question can be shown whole enough to be
 /// answered in `area` (see [`danger_plan`]); other dialogs always can.
+/// Whether every row of a choice with cut lines is on a screen of `area`:
+/// a text the user is asked to approve must not lose any of it.
+pub fn shows_whole(dialog: &Dialog, area: Rect) -> bool {
+    let Dialog::Choice {
+        message,
+        options,
+        selected,
+        cut,
+        exact,
+        ..
+    } = dialog
+    else {
+        return true;
+    };
+    let theme = theme::builtin("mdir").expect("mdir is built in");
+    let colors = Colors::from_theme(&theme);
+    let (box_w, _) = plain_plan(dialog, area, Style::default(), &colors);
+    let inner_w = (box_w as usize).saturating_sub(4);
+    let text: usize = fit_message(message, cut, exact, inner_w)
+        .iter()
+        .map(Vec::len)
+        .sum();
+    let buttons = buttons_lines(options, *selected, Style::default(), inner_w, &colors).len();
+    text + buttons <= (area.height as usize).saturating_sub(2)
+}
+
 pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
     match dialog {
         Dialog::Choice {
@@ -829,10 +922,17 @@ fn plain_plan(
             value,
             cursor,
             ..
-        } => vec![
-            Line::styled(prompt.clone(), base),
-            input_line(value, *cursor, inner_w, base),
-        ],
+        } => {
+            // a long prompt wraps: it names where the thing goes. On a low
+            // screen its end stays, and the input line with it
+            let mut text = wrap_line(prompt, inner_w);
+            let room = (area.height as usize).saturating_sub(3).max(1);
+            text.drain(..text.len().saturating_sub(room));
+            text.into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain([input_line(value, *cursor, inner_w, base)])
+                .collect()
+        }
         Dialog::Confirm { message, wrap, .. } => {
             let mut text: Vec<String> = if *wrap {
                 message.iter().flat_map(|m| wrap_line(m, inner_w)).collect()
@@ -862,10 +962,11 @@ fn plain_plan(
             selected,
             cut,
             spare,
+            exact,
             ..
         } if !cut.is_empty() => {
             let room = (area.height as usize).saturating_sub(2);
-            let message = fit_message(message, cut, inner_w);
+            let message = fit_message(message, cut, exact, inner_w);
             let buttons = buttons_lines(options, *selected, base, inner_w, colors);
             // lower than the buttons: the one Enter takes is what must show
             let buttons = match options.get(*selected) {
@@ -897,13 +998,20 @@ fn plain_plan(
 
 /// The rows of each message line in a box `width` wide: those at `cut` cut in
 /// the middle, the others wrapped.
-fn fit_message(message: &[String], cut: &[usize], width: usize) -> Vec<Vec<String>> {
+fn fit_message(
+    message: &[String],
+    cut: &[usize],
+    exact: &[usize],
+    width: usize,
+) -> Vec<Vec<String>> {
     message
         .iter()
         .enumerate()
         .map(|(i, m)| {
             if cut.contains(&i) {
                 vec![middle(m, width)]
+            } else if exact.contains(&i) {
+                wrap_exact(m, width)
             } else {
                 wrap_line(m, width)
             }
@@ -2143,6 +2251,144 @@ mod wrap_tests {
 
     const LONG_KO: &str = "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 잠시 기다립니다. 이미 처리한 파일은 되돌아가지 않습니다.";
     const LONG_EN: &str = "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.";
+
+    #[test]
+    fn a_guarded_choice_takes_no_yes_right_after_a_key_or_from_a_held_one() {
+        let ask = || {
+            let mut d =
+                Dialog::choice("Run", vec!["x".into()], vec!["Run".into(), "Cancel".into()])
+                    .guarded(ALIAS_SETTLE_MS);
+            d.note_key(1000);
+            d
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for code in [KeyCode::Enter, KeyCode::Char('r')] {
+            let mut d = ask();
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1100)),
+                DialogResult::Pending
+            );
+            // the passed-over key counts too
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1300)),
+                DialogResult::Pending
+            );
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1300 + ALIAS_SETTLE_MS)),
+                DialogResult::Chosen(0),
+                "{code:?}"
+            );
+        }
+        let mut repeat = key(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        assert_eq!(
+            ask().handle_key_at(repeat, Some(9000)),
+            DialogResult::Pending
+        );
+        // saying no needs no wait
+        let mut d = ask();
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Right), Some(1001)),
+            DialogResult::Pending
+        );
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1002)),
+            DialogResult::Chosen(1)
+        );
+        assert_eq!(
+            ask().handle_key_at(key(KeyCode::Esc), Some(1001)),
+            DialogResult::Cancelled
+        );
+        // shown again, Run is still the answer of Enter
+        let mut d = ask();
+        d.shown_again(5000);
+        assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+    }
+
+    #[test]
+    fn a_guarded_choice_waits_as_long_as_it_was_told() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let mut d = Dialog::choice("Run", vec!["x".into()], vec!["Run".into(), "Cancel".into()])
+            .guarded(ALIAS_SETTLE_MS);
+        d.note_key(1000);
+        // too early, each time from the one before
+        for now in [1375, 2074, 2773] {
+            assert_eq!(
+                d.handle_key_at(enter, Some(now)),
+                DialogResult::Pending,
+                "{now}"
+            );
+        }
+        assert_eq!(d.handle_key_at(enter, Some(3473)), DialogResult::Chosen(0));
+    }
+
+    #[test]
+    fn a_red_question_still_waits_300_ms() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut d = Dialog::danger_choice("t", vec!["x".into()], "Delete", "Cancel");
+        // `y` moves to Delete and starts the wait
+        d.handle_key_at(key(KeyCode::Char('y')), Some(1000));
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1299)),
+            DialogResult::Pending
+        );
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1599)),
+            DialogResult::Chosen(0)
+        );
+    }
+
+    /// The rows of a box as text, on a screen `w` x `h`.
+    fn planned(d: &Dialog, w: u16, h: u16) -> Vec<String> {
+        let colors = Colors::from_theme(&theme::builtin("mdir").unwrap());
+        let (_, lines) = plain_plan(d, Rect::new(0, 0, w, h), Style::default(), &colors);
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_input_hint_wraps_whole_on_a_tall_screen() {
+        let hint = format!("Target: /{}/end", "segment/".repeat(12));
+        let d = Dialog::input("t", &hint, "value");
+        let rows = planned(&d, 44, 30);
+        assert!(rows.len() > 3, "{rows:?}");
+        // (a break at a space swallows it)
+        let bare = |s: &str| s.replace(' ', "");
+        assert_eq!(bare(&rows[..rows.len() - 1].concat()), bare(&hint));
+        assert!(rows.last().unwrap().contains("value"));
+    }
+
+    #[test]
+    fn a_low_screen_keeps_the_end_of_the_hint_and_the_input_line() {
+        let hint = format!("Target: /{}/end", "segment/".repeat(12));
+        let d = Dialog::input("t", &hint, "value");
+        // two borders and a spare row leave two rows of the box
+        let rows = planned(&d, 44, 5);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[1].ends_with("/end"), "{rows:?}");
+        assert!(!rows[0].starts_with("Target"), "{rows:?}");
+        assert!(rows[2].contains("value"), "{rows:?}");
+    }
+
+    #[test]
+    fn an_exact_line_wraps_without_losing_a_space() {
+        // two spaces of a name fall where the row ends
+        for lead in 30..40 {
+            let command = format!("cp '{}  two  spaces.txt' /x", "a".repeat(lead));
+            let d = Dialog::choice("t", vec!["head".into(), command.clone()], vec!["ok".into()])
+                .cut_lines(vec![0])
+                .exact_lines(vec![1]);
+            let rows = planned(&d, 44, 30);
+            // head, the command, a blank row, the button
+            assert_eq!(
+                rows[1..rows.len() - 2].concat(),
+                command,
+                "{lead}: {rows:?}"
+            );
+        }
+    }
 
     #[test]
     fn wrap_line_breaks_at_spaces_and_anywhere_when_it_must() {

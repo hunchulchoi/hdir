@@ -826,3 +826,12 @@ impl Launcher for Sudo {
         Ok(self.0)
     }
 }
+
+#[test]
+fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
+    let (_fake, _t, mut app) = env();
+    screen(&mut app, 79, 20);
+    assert!(app.services_full());
+    screen(&mut app, 80, 20);
+    assert!(!app.services_full());
+}

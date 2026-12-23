@@ -633,10 +633,14 @@ fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
+    // (for root, where its links were seen to lead)
+    let dir = crate::config::real_dir(dir).map_err(std::io::Error::other)?;
     let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let heir = crate::platform::Heir::of(&dir);
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
-    file.persist(path)?;
+    heir.give(file.as_file());
+    file.persist(dir.join(path.file_name().unwrap_or_default()))?;
     Ok(())
 }
 

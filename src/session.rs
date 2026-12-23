@@ -991,11 +991,13 @@ impl Vfs for SshVfs {
 /// `/tmp/hdir-<uid>/cm-%C` when the socket path could exceed the ~104 byte
 /// unix socket limit (`%C` expands to 40 chars; ssh adds a 17 char suffix
 /// while binding).
+/// Root's are always there: `sudo hdir` may have the cache of a user, who can
+/// put another folder in its place.
 pub fn control_path(cache_dir: Option<&Path>, uid: u32) -> PathBuf {
     // "/cm-" + 40 (%C) + 17 (ssh's temporary suffix)
     const EXTRA: usize = 4 + 40 + 17;
     const LIMIT: usize = 100;
-    if let Some(c) = cache_dir {
+    if let Some(c) = cache_dir.filter(|_| uid != 0) {
         let dir = c.join("hdir");
         if dir.as_os_str().len() + EXTRA <= LIMIT {
             return dir.join("cm-%C");
@@ -1051,6 +1053,12 @@ fn owners_in(dir: &Path) -> std::io::Result<Vec<u32>> {
 /// Accept `dir` for sockets, closed to others (see [`ensure_control_dir`]).
 #[cfg(unix)]
 fn close_dir(dir: &Path) -> std::io::Result<()> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    close_dir_as(dir, unsafe { libc::getuid() })
+}
+
+#[cfg(unix)]
+fn close_dir_as(dir: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let deny = |why: &str, what_to_do: &str| {
         Err(std::io::Error::new(
@@ -1062,8 +1070,6 @@ fn close_dir(dir: &Path) -> std::io::Result<()> {
         "이 폴더를 지우면 새로 만듭니다(sudo가 필요할 수 있음)",
         "Remove this folder, and it is made anew (that may need sudo)",
     );
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
     let not_ours = || {
         deny(
             crate::i18n::t("소유자가 다름", "owned by someone else"),
@@ -1100,15 +1106,24 @@ fn close_dir(dir: &Path) -> std::io::Result<()> {
         let mode = meta.permissions().mode() & 0o700;
         folder.set_permissions(std::fs::Permissions::from_mode(mode))?;
         if open(&folder.metadata()?) {
+            // (macOS has no such setting)
+            let elsewhere = if cfg!(target_os = "macos") {
+                crate::i18n::t(
+                    "이 디스크에서는 권한을 바꿀 수 없습니다",
+                    "This disk does not keep permissions",
+                )
+            } else {
+                crate::i18n::t(
+                    "이 디스크에서는 권한을 바꿀 수 없으니 XDG_CACHE_HOME을 로컬 디스크의 폴더로 정하세요",
+                    "This disk does not keep permissions: set XDG_CACHE_HOME to a folder on a local disk",
+                )
+            };
             return deny(
                 crate::i18n::t(
                     "권한이 너무 넓음 (0700 필요)",
                     "permissions too open (0700 required)",
                 ),
-                crate::i18n::t(
-                    "이 디스크에서는 권한을 바꿀 수 없으니 XDG_CACHE_HOME을 로컬 디스크의 폴더로 정하세요",
-                    "This disk does not keep permissions: set XDG_CACHE_HOME to a folder on a local disk",
-                ),
+                elsewhere,
             );
         }
     }
@@ -1598,6 +1613,10 @@ mod tests {
         let p = control_path(Some(Path::new(long)), 501);
         assert_eq!(p, PathBuf::from("/tmp/hdir-501/cm-%C"));
         assert_eq!(control_path(None, 7), PathBuf::from("/tmp/hdir-7/cm-%C"));
+        for cache in ["/root/.cache", "/home/u/.cache"] {
+            let p = control_path(Some(Path::new(cache)), 0);
+            assert_eq!(p, PathBuf::from("/tmp/hdir-0/cm-%C"), "{cache}");
+        }
     }
 
     #[cfg(unix)]
@@ -1665,37 +1684,26 @@ mod tests {
         }
     }
 
-    /// Only root can make a file of another user: tried where the tests run as
-    /// root (or with `fakeroot`), and nothing is checked elsewhere.
+    /// `/tmp/hdir-0`, made by somebody before root's hdir did.
     #[cfg(unix)]
     #[test]
-    fn a_folder_with_a_file_of_another_user_is_refused_until_it_is_gone() {
-        use std::os::unix::fs::{PermissionsExt, chown};
+    fn a_folder_that_another_user_made_first_is_refused_and_left_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let t = tempfile::tempdir().unwrap();
-        let dir = t.path().join("d");
+        let dir = t.path().join("hdir-0");
         std::fs::create_dir(&dir).unwrap();
-        let planted = dir.join("cm-x");
-        std::fs::write(&planted, "").unwrap();
-        if chown(&planted, Some(12345), None).is_err() {
-            return;
-        }
-        let sock = dir.join("cm-%C");
-        // also once hdir, or the user, has closed the folder
-        for mode in [0o777, 0o755, 0o700] {
+        let mine = dir.metadata().unwrap().uid();
+        // (run by root, root's is the one of somebody else)
+        let other = if mine == 0 { 1000 } else { 0 };
+        for mode in [0o700, 0o755, 0o777] {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
-            for _ in 0..2 {
-                let e = ensure_control_dir(&sock).unwrap_err().to_string();
-                assert!(e.contains("다른 사용자의 파일이 있음"), "{mode:o} {e}");
-                assert!(e.contains("지우면 새로 만듭니다"), "{e}");
-                assert!(e.starts_with(dir.to_str().unwrap()), "{e}");
-            }
+            let e = close_dir_as(&dir, other).unwrap_err().to_string();
+            assert!(e.contains("소유자가 다름"), "{e}");
+            assert!(e.contains("지우면 새로 만듭니다"), "{e}");
+            let now = dir.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode);
         }
-        std::fs::remove_file(&planted).unwrap();
-        ensure_control_dir(&sock).unwrap();
-        chown(&dir, Some(12345), None).unwrap();
-        let e = ensure_control_dir(&sock).unwrap_err().to_string();
-        assert!(e.contains("소유자가 다름"), "{e}");
-        assert!(e.contains("지우면 새로 만듭니다"), "{e}");
+        close_dir_as(&dir, mine).unwrap();
     }
 
     /// The order on a new computer: the first start checks for an update, and
