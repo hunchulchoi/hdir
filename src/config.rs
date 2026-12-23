@@ -1029,42 +1029,57 @@ pub fn set_theme_in_text(text: &str, key: &str, name: &str) -> Result<String, St
     Ok(out)
 }
 
+/// [`write_atomic`] to the file that a symlinked `path` leads to: the link of
+/// a dotfiles folder stays.
+pub(crate) fn write_through(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic(&real_config_path(path)?, text)
+}
+
 /// Resolve a symlinked `config.toml` to its real file so a save replaces the
 /// target and leaves the link intact.
 pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
-    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    if !is_link {
-        return Ok(path.to_path_buf());
-    }
-    match std::fs::canonicalize(path) {
-        Ok(p) => Ok(p),
-        // Dangling link: the file it points to can be created.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let target = std::fs::read_link(path).map_err(|e| {
-                crate::tr!(
-                    "{} 링크 읽기 실패: {e}",
-                    "could not read link {}: {e}",
-                    path.display()
-                )
-            })?;
-            let real = path.parent().map_or(target.clone(), |p| p.join(&target));
+    let mut real = path.to_path_buf();
+    // as many links as the system follows
+    for _ in 0..40 {
+        if !real.is_symlink() {
             // (without its folder the drive is gone: the file may come back)
-            if real.parent().is_some_and(Path::is_dir) {
+            if real == path || real.parent().is_some_and(Path::is_dir) {
                 return Ok(real);
             }
-            Err(crate::tr!(
+            return Err(crate::tr!(
                 "{}: 링크가 가리키는 폴더가 없음: {}",
                 "{}: the folder its link leads to is missing: {}",
                 path.display(),
                 real.display()
-            ))
+            ));
         }
-        Err(e) => Err(crate::tr!(
-            "{} 경로 확인 실패: {e}",
-            "could not resolve {}: {e}",
-            path.display()
-        )),
+        match std::fs::canonicalize(&real) {
+            Ok(p) => return Ok(p),
+            // Dangling link: the file it points to can be created.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let target = std::fs::read_link(&real).map_err(|e| {
+                    crate::tr!(
+                        "{} 링크 읽기 실패: {e}",
+                        "could not read link {}: {e}",
+                        real.display()
+                    )
+                })?;
+                real = real.parent().map_or(target.clone(), |p| p.join(&target));
+            }
+            Err(e) => {
+                return Err(crate::tr!(
+                    "{} 경로 확인 실패: {e}",
+                    "could not resolve {}: {e}",
+                    path.display()
+                ));
+            }
+        }
     }
+    Err(crate::tr!(
+        "{}: 링크가 너무 많이 이어짐",
+        "{}: too many links in a row",
+        path.display()
+    ))
 }
 
 /// Write `text` to `real` via an exclusively created sibling temp file
@@ -1095,7 +1110,7 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
     let result = (|| {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(real) {
-            file.set_permissions(meta.permissions())?;
+            crate::platform::same_access(&file, &meta)?;
         }
         file.sync_all()?;
         drop(file);
@@ -1826,6 +1841,48 @@ cmd = "x {}"
             assert!(fs::read_to_string(&f).unwrap().contains("dark"));
         }
         assert!(leftovers(tmp.path()).is_empty());
+    }
+
+    /// Two links, and the drive behind them is gone: neither is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_is_followed_to_its_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |n: &str| tmp.path().join(n);
+        std::os::unix::fs::symlink("second", at("first")).unwrap();
+        std::os::unix::fs::symlink("drive/file", at("second")).unwrap();
+        write_through(&at("first"), "x").unwrap_err();
+        assert!(at("first").is_symlink() && at("second").is_symlink());
+        fs::create_dir(at("drive")).unwrap();
+        write_through(&at("first"), "x").unwrap();
+        assert!(at("first").is_symlink() && at("second").is_symlink());
+        assert_eq!(fs::read_to_string(at("drive/file")).unwrap(), "x");
+        std::os::unix::fs::symlink("loop", at("loop")).unwrap();
+        write_through(&at("loop"), "x").unwrap_err();
+    }
+
+    /// Seen with a group, as only root can give a file to another user.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_owner_and_group() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f");
+        fs::write(&file, "old").unwrap();
+        let mine = file.metadata().unwrap().gid();
+        let mut groups = [0; 64];
+        // SAFETY: the buffer has room for the 64 groups it is said to.
+        let n = unsafe { libc::getgroups(64, groups.as_mut_ptr()) };
+        let groups = groups.iter().take(usize::try_from(n).unwrap_or(0));
+        let Some(other) = groups.copied().find(|g| *g != mine) else {
+            return; // a user of one group
+        };
+        if std::os::unix::fs::chown(&file, None, Some(other)).is_err() {
+            return; // a group that a container does not know
+        }
+        write_atomic(&file, "new").unwrap();
+        assert_eq!(file.metadata().unwrap().gid(), other);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
     }
 
     #[cfg(unix)]

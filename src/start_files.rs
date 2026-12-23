@@ -92,6 +92,92 @@ fn content(dir: &Path, file: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Whether `e` says that this will never be a folder. Not so for a drive that
+/// is not ready, or locked. (No permission is one on unix: that is set, and
+/// waiting for it would make every start slow.)
+fn blocks(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename
+    )
+}
+
+#[cfg(unix)]
+type Ask<T> = Box<dyn Fn(&Path) -> T>;
+
+/// What [`Mounts::unplugged`] asks the system.
+#[cfg(unix)]
+struct Mounts {
+    /// The device a folder is on.
+    dev: Ask<Option<u64>>,
+    /// Where the links lead.
+    real: Ask<PathBuf>,
+    /// This user can make a folder in it.
+    writable: Ask<bool>,
+}
+
+#[cfg(unix)]
+impl Mounts {
+    /// Whether `missing`, whose parent is there, is on a drive that is not:
+    /// the system makes the folder when it mounts the drive.
+    fn unplugged(&self, missing: &Path) -> bool {
+        let (Ok(below), Some(parent)) = (missing.strip_prefix("/"), missing.parent()) else {
+            return false;
+        };
+        let parts: Vec<_> = below.iter().map(|p| p.to_str().unwrap_or("?")).collect();
+        let area = match parts[..] {
+            ["Volumes", _] => "/Volumes",
+            ["mnt", _] => "/mnt",
+            ["media", _] => "/media",
+            // of a user, whose folder is root's; or in a folder like any other
+            ["media", _, _] if !(self.writable)(parent) => "/media",
+            ["run", "media"] | ["run", "media", _] | ["run", "media", _, _] => "/run/media",
+            _ => return false,
+        };
+        // the folder the area is in (macOS: `/Volumes` is not on the device
+        // of `/`, whatever is mounted)
+        let area = (self.real)(Path::new(area));
+        let around = match area.parent() {
+            Some(p) if area != Path::new("/Volumes") => p,
+            _ => &area,
+        };
+        // on another device: something is mounted there, and the folder is new
+        let dev = (self.dev)(parent);
+        dev.is_some() && dev == (self.dev)(around)
+    }
+}
+
+#[cfg(unix)]
+fn on_missing_drive(missing: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let writable = |p: &Path| {
+        // (root may write anywhere: root's folder is not one of its own there)
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 && p.metadata().is_ok_and(|m| m.uid() == 0) {
+            return false;
+        }
+        // SAFETY: a valid C string; access only reads it.
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
+    };
+    let system = Mounts {
+        dev: Box::new(|p| p.metadata().ok().map(|m| m.dev())),
+        real: Box::new(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())),
+        writable: Box::new(writable),
+    };
+    system.unplugged(missing)
+}
+
+/// (A drive has a letter there, or is a link.)
+#[cfg(windows)]
+fn on_missing_drive(_missing: &Path) -> bool {
+    false
+}
+
 /// The way to a config folder.
 #[derive(Debug, PartialEq, Eq)]
 enum Way {
@@ -100,25 +186,30 @@ enum Way {
     /// Its drive is gone, or a link on the way to it leads nowhere: surely not
     /// a folder that was never made, and it may come back.
     Lost,
-    /// Something else is in the way.
+    /// Something that is no folder is surely in the way.
     Blocked,
 }
 
 fn way(dir: &Path) -> Way {
+    let failed = |e: io::Error| match blocks(&e) {
+        true => Way::Blocked,
+        false => Way::Lost,
+    };
+    let mut missing = None;
     for above in dir.ancestors() {
         // (above a relative path is the current folder)
         if above.as_os_str().is_empty() {
             return Way::Open;
         }
-        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
         match above.symlink_metadata() {
-            Err(e) if gone(&e) => {}
-            Err(_) => return Way::Blocked,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = Some(above),
+            Err(e) => return failed(e),
             Ok(_) => {
                 return match above.metadata() {
-                    Ok(m) if m.is_dir() => Way::Open,
-                    Err(e) if gone(&e) => Way::Lost,
-                    _ => Way::Blocked,
+                    Ok(m) if !m.is_dir() => Way::Blocked,
+                    Ok(_) if missing.is_some_and(on_missing_drive) => Way::Lost,
+                    Ok(_) => Way::Open,
+                    Err(e) => failed(e),
                 };
             }
         }
@@ -421,6 +512,93 @@ mod tests {
             let mut files = Files::default();
             files.collect(&rx, Instant::now());
             assert!(files.visits.is_some(), "{dir:?}");
+        }
+    }
+
+    /// A drive under a folder where drives are mounted: without it, the path
+    /// is not one that was never made.
+    #[cfg(unix)]
+    #[test]
+    fn a_place_for_a_drive_that_is_not_there_is_no_first_start() {
+        // `/media/me/USB` is mounted, and `/var` is a disk of its own
+        let system = |ostree: bool| Mounts {
+            dev: Box::new(|p| {
+                Some(match p.to_str().unwrap() {
+                    p if p.starts_with("/media/me/USB") => 7,
+                    p if p.starts_with("/run") => 2,
+                    p if p.starts_with("/Volumes") => 3,
+                    p if p.starts_with("/var") => 4,
+                    _ => 1,
+                })
+            }),
+            real: Box::new(move |p| match p.to_str().unwrap() {
+                "/mnt" if ostree => "/var/mnt".into(),
+                "/media" if ostree => "/run/media".into(),
+                _ => p.to_path_buf(),
+            }),
+            writable: Box::new(|p| p == Path::new("/media/data")),
+        };
+        for p in [
+            "/Volumes/X",
+            "/mnt/X",
+            "/media/X",
+            "/media/me/X",
+            "/run/media",
+            "/run/media/me",
+            "/run/media/me/큰 디스크",
+        ] {
+            assert!(system(false).unplugged(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/media/me/USB/cfg",
+            "/media/data/hdir", // a folder of the user's own
+            "/Volumes/X/cfg",
+            "/mnt/X/cfg",
+            "/home/me/.config",
+            "/home/mnt/X",
+            "/mnt",
+            "/srv/X",
+        ] {
+            assert!(!system(false).unplugged(Path::new(p)), "{p}");
+        }
+        // Silverblue: links to folders on other devices than `/`
+        let mut linked = system(true);
+        linked.dev = Box::new(|p| {
+            let p = p.to_str().unwrap();
+            Some(match p {
+                p if p.starts_with("/mnt") || p.starts_with("/var") => 4,
+                p if p.starts_with("/media") || p.starts_with("/run") => 2,
+                _ => 1,
+            })
+        });
+        for p in ["/mnt/X", "/media/X", "/media/me/X"] {
+            assert!(linked.unplugged(Path::new(p)), "{p}");
+        }
+        // a disk mounted on `/mnt` itself: a folder there is only new
+        let mut whole = system(false);
+        whole.dev = Box::new(|p| Some(u64::from(p.starts_with("/mnt"))));
+        assert!(!whole.unplugged(Path::new("/mnt/cfg")));
+        whole.dev = Box::new(|_| None);
+        assert!(!whole.unplugged(Path::new("/mnt/cfg")));
+    }
+
+    /// A drive that is there but not ready, or locked, may still open.
+    #[test]
+    fn only_what_surely_blocks_the_way_is_answered_at_once() {
+        let raw = io::Error::from_raw_os_error;
+        assert!(blocks(&io::ErrorKind::NotADirectory.into()));
+        assert!(!blocks(&io::ErrorKind::NotFound.into()));
+        assert!(!blocks(&io::ErrorKind::TimedOut.into()));
+        #[cfg(windows)]
+        for code in [21, 0x8031_0000_u32 as i32, 5] {
+            assert!(!blocks(&raw(code)), "{code}");
+        }
+        #[cfg(unix)]
+        {
+            // settings of the system: they do not come and go like a drive
+            assert!(blocks(&raw(libc::ENAMETOOLONG)));
+            assert!(blocks(&raw(libc::EACCES)) && blocks(&raw(libc::ELOOP)));
+            assert!(!blocks(&raw(libc::EIO)) && !blocks(&raw(libc::ENOTCONN)));
         }
     }
 

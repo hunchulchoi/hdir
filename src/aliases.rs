@@ -603,13 +603,8 @@ fn file_label(path: &Path) -> String {
 /// file is written through, the link stays.
 pub fn save_and_export(dir: &Path, store: &AliasStore) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    write_through(&aliases_file(dir), &aliases_toml(store))?;
+    crate::config::write_through(&aliases_file(dir), &aliases_toml(store))?;
     write_shell_files(dir, store, false).map(|_| ())
-}
-
-fn write_through(path: &Path, text: &str) -> Result<(), String> {
-    let real = crate::config::real_config_path(path)?;
-    crate::config::write_atomic(&real, text)
 }
 
 /// Write the three shell scripts; with `only_stale`, just those that differ
@@ -624,7 +619,7 @@ fn write_shell_files(dir: &Path, store: &AliasStore, only_stale: bool) -> Result
         if only_stale && std::fs::read(&path).is_ok_and(|have| have == text.as_bytes()) {
             continue;
         }
-        write_through(&path, &text)?;
+        crate::config::write_through(&path, &text)?;
         written += 1;
     }
     Ok(written)

@@ -212,6 +212,24 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Give a file made by [`create_private_file`] the owner, group and
+/// permissions of the one it replaces or is a copy of. Without the right to
+/// give it that group, the group gets nothing: it is another one.
+#[cfg(unix)]
+pub fn same_access(file: &fs::File, of: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+    let group = Some(of.gid());
+    // root may be saving a user's file; anyone else cannot give one away
+    let given = fchown(file, Some(of.uid()), group).or_else(|_| fchown(file, None, group));
+    let mask = if given.is_ok() { 0o7777 } else { 0o7707 };
+    file.set_permissions(fs::Permissions::from_mode(of.permissions().mode() & mask))
+}
+
+#[cfg(windows)]
+pub fn same_access(file: &fs::File, of: &fs::Metadata) -> io::Result<()> {
+    file.set_permissions(of.permissions())
+}
+
 /// New directory (atomic, fails if present), private (0700) on unix.
 #[cfg(unix)]
 pub fn create_private_dir(path: &Path) -> io::Result<()> {

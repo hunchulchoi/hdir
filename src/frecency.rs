@@ -361,7 +361,7 @@ pub fn load(dir: &Path) -> Loaded {
 pub fn save(dir: &Path, db: &Frecency) -> Result<usize, String> {
     let (text, skipped) = to_toml(db);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::config::write_atomic(&visits_file(dir), &text)?;
+    crate::config::write_through(&visits_file(dir), &text)?;
     Ok(skipped)
 }
 
