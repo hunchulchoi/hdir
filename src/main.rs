@@ -5,6 +5,7 @@ use hdir::app::App;
 use hdir::burst::{Filter, Step};
 use hdir::config;
 use hdir::key_hints;
+use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Leave, Prepared};
 use hdir::term;
 use hdir::ttyguard;
@@ -43,16 +44,15 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
     // before the first read of the terminal
     ttyguard::install();
-    // before the screen: the terminal is asked for key release events (the
-    // key list of a held Alt/Ctrl) as it is set up
-    term::set_keyboard_enhancement(
-        config::load_ui(config::default_config_dir().as_deref()).keyboard_enhancement,
-    );
-    let mut terminal = term::init()?;
-    app.configure(
+    app.configure_within(
         config::default_config_dir(),
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),
+        START_WAIT,
     );
+    // before the screen: the terminal is asked for key release events (the
+    // key list of a held Alt/Ctrl) as it is set up
+    term::set_keyboard_enhancement(app.settings.ui.keyboard_enhancement);
+    let mut terminal = term::init()?;
     app.enable_auto_refresh();
     app.enable_update_check();
 

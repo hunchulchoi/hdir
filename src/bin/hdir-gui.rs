@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use hdir::config;
 use hdir::gui::ending::Session;
 use hdir::gui::window;
+use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Prepared};
 use hdir::term;
 
@@ -44,7 +45,7 @@ fn run(session: &mut Session) -> anyhow::Result<()> {
     // `icons = auto` is on when the GUI's own font is a Nerd Font
     app.set_auto_icons(Some(fonts.nerd));
     // the window draws 24-bit color
-    app.configure(config::default_config_dir(), Some("truecolor"));
+    app.configure_within(config::default_config_dir(), Some("truecolor"), START_WAIT);
     app.enable_auto_refresh();
     app.enable_update_window();
     // no `term::install_panic_hook`: there is no terminal to restore, and a

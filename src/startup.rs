@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::cli::{self, Cli};
 use crate::i18n;
 pub use crate::restore::Program;
+use crate::start_files::{Job, Reads};
 
 /// An app ready to run.
 pub struct Launch {
@@ -29,6 +30,9 @@ pub enum Prepared {
 /// them, so a test never reaches the real ones: the default is none.
 #[derive(Debug, Clone, Default)]
 pub struct UserDirs {
+    /// Holds `config.toml` and the other files of hdir. They are read while
+    /// the app is made, for [`App::configure_within`].
+    pub config: Option<PathBuf>,
     /// Holds the note of a failed save of the last place.
     pub cache: Option<PathBuf>,
     /// Holds `.ssh/config`.
@@ -43,6 +47,7 @@ impl UserDirs {
     /// The real ones, for the programs.
     pub fn system() -> Self {
         UserDirs {
+            config: crate::config::default_config_dir(),
             cache: dirs::cache_dir(),
             home: dirs::home_dir(),
             ssh_sockets: ssh_sockets(),
@@ -114,10 +119,25 @@ pub fn prepare_with(
         eprintln!("hdir: {e}");
         return Prepared::Exit(2);
     }
+    let report = restore.and_then(|program| report_path(program, user.cache));
+    let ssh_config = user.home.map(|h| h.join(".ssh").join("config"));
+    let reads = user.config.map(|dir| {
+        let job = Job {
+            config_dir: Some(dir.clone()),
+            program: restore,
+            ssh_config: ssh_config.clone(),
+            report: report.clone(),
+            lang,
+        };
+        (dir, Reads::on_workers(&job))
+    });
     let mut app = App::new(start.clone(), start);
+    if let Some((dir, reads)) = reads {
+        app.reads_began(Some(dir), reads);
+    }
     if let Some(program) = restore {
         app.want_restore(program, opts.start_dir.is_some());
-        app.restore.report = report_path(program, user.cache);
+        app.restore.report = report;
     }
     app.base_lang = lang;
     // keys already on their way must not answer a question that opens by itself
@@ -125,7 +145,7 @@ pub fn prepare_with(
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
     app.control_path = user.ssh_sockets.unwrap_or_default();
-    app.ssh_config_path = user.home.map(|h| h.join(".ssh").join("config"));
+    app.ssh_config_path = ssh_config;
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
     Prepared::Run(Box::new(Launch {
@@ -493,6 +513,44 @@ mod tests {
         // the start dir is resolved: macOS has its temp dir behind a link
         let dir = crate::cmdline::canonical_dir(&dir).unwrap();
         assert_eq!(l.app.panels[0].cwd, dir);
+    }
+
+    fn job(dir: &Path) -> Job {
+        Job {
+            config_dir: Some(dir.to_path_buf()),
+            program: None,
+            ssh_config: None,
+            report: None,
+            lang: i18n::lang(),
+        }
+    }
+
+    #[test]
+    fn the_config_is_read_while_the_app_is_made() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::write(cfg.join("config.toml"), "confirm_quit = false\n").unwrap();
+        let user = UserDirs {
+            config: Some(cfg.clone()),
+            ..UserDirs::default()
+        };
+        let at = args(&[t.path().to_str().unwrap()]);
+        let Prepared::Run(l) = prepare_with(at, false, None, user) else {
+            panic!("an app");
+        };
+        let mut app = l.app;
+        assert!(app.is_reading());
+        let long = Duration::from_secs(30);
+        app.configure_within(Some(cfg.clone()), None, long);
+        assert!(!app.settings.confirm_quit);
+        // another folder is read for itself
+        let other = t.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("config.toml"), "splash = false\n").unwrap();
+        app.reads_began(Some(cfg.clone()), Reads::on_workers(&job(&cfg)));
+        app.configure_within(Some(other), None, long);
+        assert!(app.settings.confirm_quit && !app.settings.splash);
     }
 
     #[test]

@@ -1,0 +1,508 @@
+//! A start with files that come late, or never (HDIR-290).
+
+use std::fs;
+use std::sync::mpsc::{Sender, channel};
+
+use super::*;
+use crate::frecency::Frecency;
+use crate::restore::{Place, Program, Saved};
+
+struct Late {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    cfg: PathBuf,
+    app: App,
+    config: Sender<Part>,
+    home: Sender<Part>,
+}
+
+const SETTINGS: &str = "confirm_quit = false\n[theme]\nclassic = \"mdir\"\n";
+const FAVORITES: &str = "[[entries]]\npath = \"/from/file\"\n";
+const ALIASES: &str = "[[alias]]\nname = \"gs\"\ncmd = \"git status\"\n";
+
+/// An app that started while neither folder answered. The files are there:
+/// what hdir writes over them shows.
+fn late() -> Late {
+    late_after(&[])
+}
+
+/// The same, but the first `parts` came in time.
+fn late_after(parts: &[fn(&Path) -> Part]) -> Late {
+    start(parts, false)
+}
+
+fn start(parts: &[fn(&Path) -> Part], healthy: bool) -> Late {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let cfg = tmp.path().join("cfg");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir(&cfg).unwrap();
+    for (name, text) in [
+        ("config.toml", SETTINGS),
+        ("favorites.toml", FAVORITES),
+        ("aliases.toml", ALIASES),
+    ] {
+        fs::write(cfg.join(name), text).unwrap();
+    }
+    crate::restore::save(&cfg, &saved_place(&root)).unwrap();
+    let mut app = App::new(root.clone(), root.clone());
+    app.want_restore(Program::Gui, false);
+    app.want_splash();
+    app.ssh_config_path = Some(tmp.path().join(".ssh/config"));
+    let ((config, crx), (home, hrx)) = (channel(), channel());
+    for part in parts {
+        config.send(part(&cfg)).unwrap();
+    }
+    let reads = Reads {
+        config: crx,
+        home: hrx,
+    };
+    if healthy {
+        home.send(Part::Hosts(Vec::new(), Vec::new())).unwrap();
+        home.send(Part::Report(None)).unwrap();
+    }
+    app.configure_from(Some(cfg.clone()), None, reads, Duration::from_millis(1));
+    Late {
+        _tmp: tmp,
+        root,
+        cfg,
+        app,
+        config,
+        home,
+    }
+}
+
+fn saved_place(root: &Path) -> Saved {
+    let at = Place {
+        dir: root.join("sub"),
+        name: None,
+    };
+    Saved {
+        panels: [Some(at.clone()), Some(at)],
+        active: 1,
+    }
+}
+
+fn settings(cfg: &Path) -> Part {
+    Part::Settings(Box::new(config::load_settings(Some(cfg))))
+}
+fn place(cfg: &Path) -> Part {
+    Part::Place(crate::restore::load(cfg))
+}
+fn favorites(cfg: &Path) -> Part {
+    Part::Favorites(crate::places::load_favorites_checked(Some(cfg)))
+}
+fn aliases(cfg: &Path) -> Part {
+    Part::Aliases(crate::aliases::load_aliases_checked(Some(cfg)))
+}
+fn visits(cfg: &Path) -> Part {
+    Part::Visits(crate::frecency::load(cfg).db)
+}
+const ALL: [fn(&Path) -> Part; 5] = [settings, place, favorites, aliases, visits];
+
+impl Late {
+    fn arrive(&mut self, parts: &[fn(&Path) -> Part]) {
+        for part in parts {
+            self.config.send(part(&self.cfg)).unwrap();
+        }
+        self.app.tick();
+    }
+
+    fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.cfg.join(name)).unwrap_or_default()
+    }
+
+    fn untouched(&self) {
+        assert_eq!(self.text("config.toml"), SETTINGS);
+        assert_eq!(self.text("favorites.toml"), FAVORITES);
+        assert_eq!(self.text("aliases.toml"), ALIASES);
+        assert_eq!(
+            crate::restore::load(&self.cfg),
+            Some(saved_place(&self.root))
+        );
+        assert!(!self.cfg.join("visits.toml").exists());
+        let kept = fs::read_dir(&self.cfg).unwrap().count();
+        assert_eq!(kept, 4, "nothing else was written");
+    }
+
+    fn status(&self) -> &str {
+        self.app.status.as_deref().unwrap_or_default()
+    }
+
+    fn add_favorite(&mut self, path: &str) {
+        self.app.favorites.add(Path::new(path), None);
+        self.app.save_favorites();
+    }
+
+    fn add_alias(&mut self, name: &str, cmd: &str) {
+        self.app.aliases.add(name, cmd).unwrap();
+        self.app.save_aliases();
+    }
+
+    /// The end of the run, as `startup::finish` does it.
+    fn quit(&mut self) -> [bool; 3] {
+        // (what cannot come is not waited for long)
+        let max = match self.app.config_hangs() {
+            true => Duration::from_millis(100),
+            false => LONG,
+        };
+        self.app.finish_visits();
+        let done = [
+            self.app.flush_visits(max),
+            self.app.flush_favorites(max),
+            self.app.flush_aliases(max),
+        ];
+        if let Some((dir, saved)) = self.app.place_to_save() {
+            crate::restore::save(&dir, &saved).unwrap();
+        }
+        done
+    }
+
+    fn visit(&mut self, dir: &Path) {
+        if !self.app.settings.dir_jump.history {
+            return; // as `record_visit` does
+        }
+        let change = crate::frecency::Change::Visit {
+            path: dir.to_path_buf(),
+            at: 1_700_000_000,
+        };
+        self.app.visits.visit(dir, 1_700_000_000);
+        self.app.send_visit_changes(vec![change]);
+    }
+}
+
+fn paths(list: &crate::places::Hotlist) -> Vec<String> {
+    let dirs = list.entries().iter().filter_map(|e| e.path());
+    dirs.map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+fn names(l: &Late) -> Vec<(String, String)> {
+    let all = l.app.aliases.entries().iter();
+    all.map(|a| (a.name.clone(), a.cmd.clone())).collect()
+}
+
+#[test]
+fn a_folder_that_does_not_answer_is_said_and_the_defaults_are_used() {
+    let l = late();
+    assert!(l.status().contains("설정 폴더"), "{:?}", l.app.status);
+    assert!(l.app.settings.confirm_quit, "the default");
+    assert!(!l.app.splash_active(), "the notice is to be read");
+    // no last place either, neither now nor later
+    assert!(l.app.restore.pending.is_none());
+}
+
+#[test]
+fn a_folder_that_answers_says_nothing() {
+    let mut l = start(&ALL, true);
+    assert_eq!(l.app.status, None);
+    assert!(l.app.splash_active() && !l.app.settings.confirm_quit);
+    assert_eq!(paths(&l.app.favorites), ["/from/file"]);
+    assert!(l.app.restore.pending.is_some());
+    l.app.tick();
+    assert_eq!(l.app.status, None);
+}
+
+#[test]
+fn an_end_before_the_folder_answers_writes_nothing() {
+    let mut l = late();
+    l.visit(&l.root.clone());
+    l.add_favorite("/mine");
+    l.add_alias("ll", "ls -l");
+    l.app.commit_theme("mono");
+    assert!(!l.app.busy(), "nothing hangs on the folder");
+    assert_eq!(l.quit(), [false; 3], "and it says so");
+    l.untouched();
+    // nothing to save is nothing lost
+    assert_eq!(late().quit(), [true; 3]);
+}
+
+#[test]
+fn an_end_with_only_some_files_read_leaves_the_others() {
+    let mut l = late_after(&[settings]);
+    l.visit(&l.root.clone());
+    assert!(!l.app.settings.confirm_quit, "the settings came in time");
+    assert!(l.status().contains("설정 폴더"), "{:?}", l.app.status);
+    l.add_favorite("/mine");
+    l.add_alias("ll", "ls -l");
+    assert_eq!(l.quit(), [false; 3]);
+    l.untouched();
+}
+
+#[test]
+fn late_settings_wait_for_the_next_start_and_the_lists_come_in() {
+    let mut l = late();
+    l.arrive(&ALL);
+    assert!(l.app.settings.confirm_quit, "not in the middle of a run");
+    assert!(l.status().contains("다음"), "{:?}", l.app.status);
+    let mut notes = l.app.settings.warnings.iter();
+    assert!(!notes.any(|w| w.contains("설정 폴더")), "it answers now");
+    assert_eq!(paths(&l.app.favorites), ["/from/file"]);
+    assert_eq!(names(&l), [("gs".into(), "git status".into())]);
+    assert!(l.app.restore.pending.is_none(), "no jump to the last place");
+    assert_eq!(l.quit(), [true; 3]);
+    // where this run ended is not the place to come back to: it was not asked
+    let kept = crate::restore::load(&l.cfg);
+    assert_eq!(kept, Some(saved_place(&l.root)));
+}
+
+#[test]
+fn a_list_changed_before_its_file_came_is_joined_with_it() {
+    let mut l = late();
+    l.add_favorite("/mine");
+    l.add_favorite("/from/file");
+    l.add_alias("ll", "ls -l");
+    l.add_alias("gs", "git stash");
+    assert!(l.status().contains("설정 폴더"), "{:?}", l.app.status);
+    l.arrive(&ALL);
+    assert_eq!(paths(&l.app.favorites), ["/from/file", "/mine"]);
+    let want = [("gs", "git status"), ("ll", "ls -l")];
+    assert_eq!(names(&l), want.map(|(n, c)| (n.into(), c.into())));
+    // what was typed is not lost without a word
+    let said = l.status();
+    assert!(said.contains("gs = git stash"), "{said}");
+    assert!(l.app.flush_favorites(LONG) && l.app.flush_aliases(LONG));
+    let list = crate::places::load_favorites(Some(&l.cfg)).0;
+    assert_eq!(paths(&list), ["/from/file", "/mine"]);
+    assert!(l.text("aliases.toml").contains("git status"));
+    assert!(l.text("aliases.toml").contains("ls -l"));
+}
+
+const LONG: Duration = Duration::from_secs(30);
+
+#[test]
+fn a_list_that_comes_as_hdir_ends_is_still_joined_and_saved() {
+    let mut l = late();
+    l.add_favorite("/mine");
+    for part in ALL {
+        l.config.send(part(&l.cfg)).unwrap();
+    }
+    assert!(l.app.flush_favorites(LONG));
+    let list = crate::places::load_favorites(Some(&l.cfg)).0;
+    assert_eq!(paths(&list), ["/from/file", "/mine"]);
+}
+
+#[test]
+fn a_list_does_not_change_under_an_open_window() {
+    let mut l = late();
+    l.app.open_favorites(0);
+    l.arrive(&ALL);
+    assert!(l.app.favorites.is_empty());
+    l.app.menu = None;
+    l.app.tick();
+    assert_eq!(paths(&l.app.favorites), ["/from/file"]);
+}
+
+#[test]
+fn visits_wait_for_the_setting_that_allows_them() {
+    let at = |l: &Late| l.root.join("sub");
+    // allowed: they go to the file, with the ones that are in it
+    let mut l = late();
+    let mut db = Frecency::default();
+    db.visit(Path::new("/before"), 1_700_000_000);
+    crate::frecency::save(&l.cfg, &db).unwrap();
+    l.visit(&at(&l));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(crate::frecency::load(&l.cfg).db.len(), 1, "not yet");
+    l.arrive(&ALL);
+    assert_eq!(l.app.visits.len(), 2);
+    assert!(l.app.flush_visits(LONG));
+    assert_eq!(crate::frecency::load(&l.cfg).db.len(), 2);
+    // not allowed: not written, and forgotten
+    let mut l = late();
+    fs::write(l.cfg.join("config.toml"), "[dir_jump]\nhistory = false\n").unwrap();
+    l.visit(&at(&l));
+    l.arrive(&ALL);
+    l.visit(&at(&l));
+    assert!(l.app.flush_visits(LONG));
+    assert!(l.app.visits.is_empty() && !l.cfg.join("visits.toml").exists());
+}
+
+#[test]
+fn a_theme_or_a_reload_does_not_wait_for_the_folder() {
+    let mut l = late();
+    l.app.commit_theme("mono");
+    assert!(!l.app.busy() && l.status().contains("설정 폴더"));
+    l.app.reload_config();
+    assert!(!l.app.busy() && l.status().contains("설정 폴더"));
+    l.app.commit_theme("mono");
+    assert!(l.status().contains("테마"), "{:?}", l.app.status);
+    // read: both work again, on the file as it is
+    l.arrive(&ALL);
+    l.app.reload_config();
+    assert!(l.app.busy());
+    let start = Instant::now();
+    while l.app.busy() && start.elapsed() < LONG {
+        l.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!l.app.settings.confirm_quit, "asked for: applied");
+}
+
+/// Only `~/.ssh/config` hangs: the servers are missing, and it is said.
+#[test]
+fn a_home_that_does_not_answer_is_said_too() {
+    let l = late_after(&ALL);
+    assert!(l.status().contains(".ssh/config"), "{:?}", l.app.status);
+    assert!(!l.app.settings.confirm_quit && !l.app.splash_active());
+}
+
+/// The folder jump asks zoxide by default: not when the user may have
+/// turned that off.
+#[test]
+fn zoxide_is_not_asked_before_the_settings_allow_it() {
+    let mut l = late();
+    assert!(!l.app.settings.dir_jump.zoxide);
+    l.arrive(&ALL);
+    assert!(l.app.settings.dir_jump.zoxide);
+    let mut l = late();
+    fs::write(l.cfg.join("config.toml"), "[dir_jump]\nzoxide = false\n").unwrap();
+    l.arrive(&ALL);
+    assert!(!l.app.settings.dir_jump.zoxide);
+}
+
+#[test]
+fn what_was_done_to_the_favorites_meanwhile_is_kept() {
+    let mut l = late();
+    l.add_favorite("/from/file");
+    let sep = |e: &crate::places::HotEntry| e.is_separator();
+    l.app.favorites = crate::places::Hotlist::from_entries(vec![
+        crate::places::HotEntry::dir("/from/file", Some("named")),
+        crate::places::HotEntry::dir("/mine", None),
+        crate::places::HotEntry::Separator,
+        crate::places::HotEntry::dir("/other", None),
+    ]);
+    l.arrive(&ALL);
+    assert_eq!(paths(&l.app.favorites), ["/from/file", "/mine", "/other"]);
+    let list = l.app.favorites.entries();
+    assert_eq!(list[0].label(), Some("named"));
+    assert!(sep(&list[2]), "{list:?}");
+}
+
+#[test]
+fn each_thing_is_said_once() {
+    let mut l = late();
+    l.add_favorite("/mine");
+    l.add_favorite("/other");
+    let later = l.status().matches("읽은 뒤에 저장").count();
+    assert_eq!(later, 1, "{:?}", l.app.status);
+    // the favorites still hang: the note stays
+    l.app.status = l.app.settings.warnings.first().cloned();
+    l.arrive(&[settings]);
+    assert!(!l.status().contains("응답하지"), "{:?}", l.app.status);
+    let noted = |l: &Late| {
+        let mut all = l.app.settings.warnings.iter();
+        all.any(|w| w.contains("설정 폴더"))
+    };
+    assert!(noted(&l));
+    l.arrive(&ALL[1..]);
+    assert!(!noted(&l));
+}
+
+/// A drive that was not there at the start looks like an empty folder. The
+/// favorites on it are kept when it is back.
+#[test]
+fn favorites_that_appear_after_the_start_are_kept_aside() {
+    let mut l = late();
+    let file = l.cfg.join("favorites.toml");
+    fs::remove_file(&file).unwrap();
+    l.arrive(&ALL);
+    fs::write(&file, FAVORITES).unwrap();
+    l.add_favorite("/mine");
+    assert!(l.app.flush_favorites(LONG));
+    assert!(l.text("favorites.toml").contains("/mine"));
+    assert_eq!(l.text("favorites.toml.bak"), FAVORITES);
+    // only then: the next save is of what hdir wrote itself
+    l.add_favorite("/more");
+    assert!(l.app.flush_favorites(LONG));
+    assert!(!l.cfg.join("favorites.toml.bak.1").exists());
+}
+
+/// The first save fails, or goes to the empty place of the drive; then the
+/// drive is there. What is on it was never read.
+#[test]
+fn favorites_that_come_back_after_a_save_are_kept_aside_too() {
+    for saved_first in [false, true] {
+        let mut l = late();
+        let file = l.cfg.join("favorites.toml");
+        fs::remove_file(&file).unwrap();
+        l.arrive(&ALL);
+        if !saved_first {
+            // no file can be put here
+            fs::create_dir(&file).unwrap();
+        }
+        l.add_favorite("/mine");
+        l.app.flush_favorites(LONG);
+        if !saved_first {
+            fs::remove_dir(&file).unwrap();
+        }
+        fs::write(&file, FAVORITES).unwrap();
+        l.add_favorite("/more");
+        assert!(l.app.flush_favorites(LONG));
+        assert_eq!(l.text("favorites.toml.bak"), FAVORITES, "{saved_first}");
+        assert!(l.text("favorites.toml").contains("/more"));
+    }
+}
+
+#[test]
+fn a_dead_reader_is_not_waited_for_at_the_end() {
+    let mut l = late();
+    let (gone, _) = channel();
+    l.config = gone;
+    l.add_favorite("/mine");
+    let start = Instant::now();
+    assert!(!l.app.flush_favorites(LONG));
+    assert!(start.elapsed() < LONG / 2);
+}
+
+#[test]
+fn servers_that_come_late_are_taken_in() {
+    let mut l = late();
+    let host = |name: &str| SshHost {
+        alias: name.into(),
+        hostname: None,
+        user: None,
+        port: None,
+        source: PathBuf::new(),
+    };
+    l.home
+        .send(Part::Hosts(vec![host("box")], vec!["ssh warning".into()]))
+        .unwrap();
+    l.home.send(Part::Report(Some("disk full".into()))).unwrap();
+    l.app.tick();
+    assert_eq!(l.app.ssh_hosts.len(), 1);
+    let warnings = &l.app.settings.warnings;
+    assert!(warnings.iter().any(|w| w == "ssh warning"));
+    assert!(!warnings.iter().any(|w| w.contains(".ssh")), "it answered");
+    assert!(l.status().contains("disk full"), "{:?}", l.app.status);
+}
+
+#[test]
+fn a_reader_that_died_leaves_everything_unread() {
+    let mut l = late();
+    let (gone, _) = channel();
+    l.config = gone;
+    l.app.tick();
+    l.add_favorite("/mine");
+    // (the folder it was in is a visit too)
+    assert_eq!(l.quit(), [false, false, true]);
+    l.untouched();
+}
+
+#[test]
+fn no_update_check_while_it_is_not_known_to_be_wanted() {
+    let mut l = late();
+    l.app.enable_update_check();
+    assert!(l.app.update.is_none());
+}
+
+#[test]
+fn the_workers_read_what_the_app_would() {
+    let l = late();
+    let mut app = App::new(l.root.clone(), l.root.clone());
+    app.want_restore(Program::Gui, false);
+    app.configure_within(Some(l.cfg.clone()), None, LONG);
+    assert!(!app.settings.confirm_quit && app.status.is_none());
+    assert_eq!(paths(&app.favorites), ["/from/file"]);
+    assert_eq!(app.aliases.entries().len(), 1);
+    assert!(app.restore.pending.is_some());
+}

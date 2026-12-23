@@ -419,6 +419,8 @@ pub struct Loaded {
     /// The file exists but could not be read or parsed: the list is empty
     /// and the next save would replace what the person wrote.
     pub broken: bool,
+    /// There was no file. One that is there at the next save is not known.
+    pub absent: bool,
 }
 
 /// `paths` was edited by hand: its folders and order win, the labels come
@@ -515,6 +517,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
                     "favorites.toml could not be read: {first}"
                 )],
                 broken: true,
+                absent: false,
             };
         }
     };
@@ -577,6 +580,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
         list,
         warnings,
         broken: false,
+        absent: false,
     }
 }
 
@@ -646,7 +650,10 @@ pub fn load_favorites_checked(dir: Option<&Path>) -> Loaded {
     };
     match std::fs::read_to_string(favorites_file(dir)) {
         Ok(t) => parse_favorites_checked(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
+            absent: true,
+            ..Loaded::default()
+        },
         Err(e) => Loaded {
             list: Hotlist::default(),
             warnings: vec![crate::tr!(
@@ -654,6 +661,7 @@ pub fn load_favorites_checked(dir: Option<&Path>) -> Loaded {
                 "favorites.toml could not be read: {e}"
             )],
             broken: true,
+            absent: false,
         },
     }
 }
@@ -693,6 +701,23 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
         }
     }
     Err(crate::i18n::t("백업 이름이 모두 사용 중", "All backup names are taken").into())
+}
+
+/// For an hdir that found no `favorites.toml`: whether the one that is there
+/// now is what it wrote itself (`known`). Any other (its drive came back) is
+/// copied aside, and is `known` then. Blocking.
+pub fn keep_unknown(dir: &Path, known: &mut Option<Vec<u8>>) -> Result<Option<PathBuf>, String> {
+    let now = match std::fs::read(favorites_file(dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if known.as_ref() == Some(&now) {
+        return Ok(None);
+    }
+    let to = backup_broken(dir)?;
+    *known = Some(now);
+    Ok(Some(to))
 }
 
 /// Write the list to `<dir>/favorites.toml` (creating `dir`), replacing the
