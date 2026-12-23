@@ -23,6 +23,10 @@ pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 /// alone this long.
 pub const BACKOFF: Duration = Duration::from_secs(60);
 
+/// The same after an answer whose end did not come: that was quick, and is
+/// likely to go well the next time.
+pub const BACKOFF_NO_END: Duration = Duration::from_secs(5);
+
 /// How long what was learned about a folder (repository or not, safe or
 /// not) is believed.
 pub const VERDICT_TTL: Duration = Duration::from_secs(30);
@@ -146,6 +150,63 @@ pub fn config_is_inert(out: &[u8]) -> bool {
     refused_keys(out).is_empty()
 }
 
+/// May a repository be browsed with `key`, set in `scope`?
+fn is_known(scope: &str, key: &str) -> bool {
+    match scope {
+        "system" | "global" => true,
+        "local" | "worktree" => key_is_inert(key),
+        // Apple's git says this of the settings file it comes with
+        // (`credential.helper`, `init.defaultBranch`). As the origin is not
+        // told, only keys `status` has no use for: it never asks for
+        // credentials
+        "unknown" => key_is_inert(key) || key.eq_ignore_ascii_case("credential.helper"),
+        _ => false,
+    }
+}
+
+/// A line of the settings, as git has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    pub scope: Vec<u8>,
+    pub key: Vec<u8>,
+    /// `None`: the key alone, which is not the same as an empty value.
+    pub value: Option<Vec<u8>>,
+}
+
+/// [`config_args`] with the values.
+pub fn settings_args(dir: &Path) -> Vec<OsString> {
+    let mut a = plain_args(dir);
+    a.extend(["config", "--show-scope", "-z", "--list"].map(OsString::from));
+    a
+}
+
+/// The settings in the output of [`settings_args`] that are not known to be
+/// inert (see [`config_is_inert`]), in git's order.
+pub fn refused_settings(out: &[u8]) -> Vec<Setting> {
+    let whole = out.strip_suffix(b"\0").unwrap_or(out);
+    if whole.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<&[u8]> = whole.split(|b| *b == 0).collect();
+    let pairs = parts.chunks(2).map(|pair| {
+        // (one left over is a key without a scope: not known)
+        let (scope, line) = match pair {
+            [scope, line] => (*scope, *line),
+            _ => (&b""[..], pair[0]),
+        };
+        let end = line.iter().position(|b| *b == b'\n');
+        Setting {
+            scope: scope.to_vec(),
+            key: line[..end.unwrap_or(line.len())].to_vec(),
+            value: end.map(|end| line[end + 1..].to_vec()),
+        }
+    });
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    pairs
+        .filter(|s| !is_known(&text(&s.scope), &text(&s.key)))
+        .collect()
+}
+
 /// The keys (see [`config_is_inert`]) that are not known to be inert, each
 /// once; a line that is not understood stands for itself.
 pub fn refused_keys(out: &[u8]) -> Vec<String> {
@@ -154,18 +215,9 @@ pub fn refused_keys(out: &[u8]) -> Vec<String> {
         .lines()
         .filter(|l| !l.is_empty())
     {
-        let known = match l.split_once('\t') {
-            Some(("system" | "global", _)) => true,
-            Some(("local" | "worktree", key)) => key_is_inert(key),
-            // Apple's git says this of the settings file it comes with
-            // (`credential.helper`, `init.defaultBranch`). As the origin is
-            // not told, only keys `status` has no use for: it never asks
-            // for credentials
-            Some(("unknown", key)) => {
-                key_is_inert(key) || key.eq_ignore_ascii_case("credential.helper")
-            }
-            _ => false,
-        };
+        let known = l
+            .split_once('\t')
+            .is_some_and(|(scope, key)| is_known(scope, key));
         let key = l.split_once('\t').map_or(l, |(_, key)| key);
         if !known && !found.iter().any(|f| f == key) {
             found.push(key.to_string());
@@ -196,10 +248,11 @@ pub fn filters_args(dir: &Path) -> Vec<OsString> {
 /// be passed on the command line.
 pub fn parse_filter_names(out: &[u8]) -> Option<Vec<String>> {
     let mut names = Vec::new();
-    for line in String::from_utf8_lossy(out)
-        .lines()
-        .filter(|l| !l.is_empty())
-    {
+    // (one that is not UTF-8 would be switched off under another name)
+    for line in std::str::from_utf8(out).ok()?.lines() {
+        if line.is_empty() {
+            continue;
+        }
         let (_scope, key) = line.split_once('\t')?;
         let rest = key.strip_prefix("filter.")?;
         let (name, _var) = rest.rsplit_once('.')?;
@@ -451,7 +504,7 @@ pub fn run_capture(
     timeout: Duration,
     cap: usize,
 ) -> Option<Ran> {
-    run_capture_env(program, args, timeout, cap, &[])
+    run_capture_env(program, args, timeout, cap, &[]).ok()
 }
 
 /// [`run_capture`] with more environment variables for the process.
@@ -461,9 +514,9 @@ pub fn run_capture_env(
     timeout: Duration,
     cap: usize,
     envs: &[(OsString, OsString)],
-) -> Option<Ran> {
-    let done = run_until(program, args, (timeout, cap), envs, false, &|| false).ok()?;
-    Some(Ran {
+) -> Result<Ran, RunError> {
+    let done = run_until(program, args, (timeout, cap), envs, false, &|| false)?;
+    Ok(Ran {
         code: done.code,
         out: done.out,
         truncated: done.truncated,
@@ -622,7 +675,7 @@ pub fn run_until(
         }
         match exited {
             Some(_) if eof => break,
-            Some(at) if now >= at + GRACE => {
+            Some(at) if now >= (at + GRACE).min(end) => {
                 // a stray child still holds the pipe: end it
                 crate::preview_hook::kill_pids(&[pid]);
                 return Err(RunError::NoEnd);
@@ -634,7 +687,7 @@ pub fn run_until(
             _ => {}
         }
     }
-    let end = Instant::now() + GRACE;
+    let end = (Instant::now() + GRACE).min(end);
     while let Some(errors) = &errors {
         let left = end.saturating_duration_since(Instant::now());
         let Ok(chunk) = errors.recv_timeout(left) else {
@@ -669,9 +722,8 @@ fn stop(child: &mut std::process::Child) {
     }
 }
 
-/// Run git with `args` (see [`system_runner`]); `None` = could not run it
-/// or it took too long.
-pub type Runner = Arc<dyn Fn(&[OsString]) -> Option<Ran> + Send + Sync>;
+/// Run git with `args` (see [`system_runner`]).
+pub type Runner = Arc<dyn Fn(&[OsString]) -> Result<Ran, RunError> + Send + Sync>;
 
 /// The real thing: the `git` found on the PATH.
 pub fn system_runner() -> Runner {
@@ -681,7 +733,7 @@ pub fn system_runner() -> Runner {
 /// [`system_runner`] with more environment variables for git.
 pub fn system_runner_env(envs: Vec<(OsString, OsString)>) -> Runner {
     Arc::new(move |args| {
-        let git = git_program()?;
+        let git = git_program().ok_or(RunError::Missing)?;
         run_capture_env(git.as_os_str(), args, TIMEOUT, OUTPUT_CAP, &envs)
     })
 }
@@ -750,6 +802,47 @@ pub struct Git {
     state: Mutex<State>,
 }
 
+impl State {
+    fn rests(&self, place: &Path, now: Instant) -> bool {
+        self.backoff.get(place).is_some_and(|until| *until > now)
+    }
+
+    /// Leave a repository, or a folder nothing is known of, alone.
+    fn rest(&mut self, place: PathBuf, now: Instant, why: &RunError) {
+        let time = match why {
+            RunError::NoEnd => BACKOFF_NO_END,
+            _ => BACKOFF,
+        };
+        self.backoff.insert(place, now + time);
+    }
+}
+
+/// Why there is no verdict on a folder.
+enum Unanswered {
+    /// Its repository, with this root, is left alone for now.
+    Resting(PathBuf),
+    /// And what to leave alone: the repository, if that is known.
+    Failed(PathBuf, RunError),
+}
+
+/// An answer to read (it may be cut); git's own failure is an error too.
+fn answered(ran: Result<Ran, RunError>) -> Result<Ran, RunError> {
+    let r = ran?;
+    if r.code == Some(0) || r.truncated {
+        return Ok(r);
+    }
+    Err(RunError::NotStarted(String::new()))
+}
+
+/// What the badges leave out: files that are not downloaded, or whatever
+/// came after the most that is read.
+fn note(left_out: usize, cut: bool) -> Option<String> {
+    let cut = cut.then(|| crate::i18n::t("변경이 많아 일부만", "too many changes, some shown"));
+    let parts = [gitcloud::left_out_note(left_out), cut.map(Into::into)];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 impl Git {
     pub fn new(runner: Runner, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Git {
         Git {
@@ -813,7 +906,7 @@ impl Git {
     pub fn fetch_until(&self, dir: &Path, stop: &dyn Fn() -> bool) -> Fetched<Badge> {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.backoff.get(dir).is_some_and(|until| *until > now) {
+        if st.rests(dir, now) {
             return Self::stale(&st, dir);
         }
         let mut budget = Budget {
@@ -853,9 +946,21 @@ impl Git {
         let verdict = match st.verdicts.get(dir) {
             Some((at, v)) if now.duration_since(*at) < VERDICT_TTL => v.clone(),
             _ => {
-                let Some(v) = self.judge(dir) else {
-                    st.backoff.insert(dir.to_path_buf(), now + BACKOFF);
-                    return Self::stale(&st, dir);
+                let v = match self.judge(&st, dir, now) {
+                    Ok(v) => v,
+                    // the folder rests along with it, or it would be asked
+                    // where it is again and again
+                    Err(Unanswered::Resting(root)) => {
+                        if let Some(until) = st.backoff.get(&root).copied() {
+                            st.backoff.insert(dir.to_path_buf(), until);
+                        }
+                        return Self::stale(&st, dir);
+                    }
+                    Err(Unanswered::Failed(place, why)) => {
+                        st.rest(dir.to_path_buf(), now, &why);
+                        st.rest(place, now, &why);
+                        return Self::stale(&st, dir);
+                    }
                 };
                 st.verdicts.insert(dir.to_path_buf(), (now, v.clone()));
                 v
@@ -865,20 +970,19 @@ impl Git {
             st.last.remove(dir);
             return Fetched::inactive();
         };
-        if st
-            .backoff
-            .get(&probe.root)
-            .is_some_and(|until| *until > now)
-        {
+        if st.rests(&probe.root, now) {
             return Self::stale(&st, dir);
         }
         let files = match (files, &self.cloud) {
             (None, Some(_)) if stop() => Files::Halt(Halt::Stopped),
             (None, Some(ask)) => {
                 let list = (self.runner)(&files_args(dir, &filters));
-                let Some(list) = list.filter(|r| r.code == Some(0) || r.truncated) else {
-                    st.backoff.insert(probe.root.clone(), now + BACKOFF);
-                    return Self::stale(&st, dir);
+                let list = match answered(list) {
+                    Ok(list) => list,
+                    Err(why) => {
+                        st.rest(probe.root, now, &why);
+                        return Self::stale(&st, dir);
+                    }
                 };
                 // (git had a limit of its own)
                 budget.end = (self.clock)() + gitcloud::MAX_TIME;
@@ -905,9 +1009,12 @@ impl Git {
         }
         // (the lock is held while git runs: one worker asks, nobody waits)
         let ran = (self.runner)(&status_args(dir, &filters, &left_out));
-        let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
-            st.backoff.insert(probe.root.clone(), now + BACKOFF);
-            return Self::stale(&st, dir);
+        let r = match answered(ran) {
+            Ok(r) => r,
+            Err(why) => {
+                st.rest(probe.root, now, &why);
+                return Self::stale(&st, dir);
+            }
         };
         let mut out = r.out;
         if r.truncated {
@@ -920,7 +1027,7 @@ impl Git {
             complete: true,
             active: true,
             label: parsed.branch,
-            note: gitcloud::left_out_note(left_out.len()),
+            note: note(left_out.len(), r.truncated),
         };
         if st.last.len() >= 64 {
             st.last.clear();
@@ -953,30 +1060,38 @@ impl Git {
         st.last.get(dir).cloned().unwrap_or_else(Fetched::inactive)
     }
 
-    /// Is `dir` in a work tree, and is it safe to ask git about it; `None`
-    /// when git did not answer in time (or is not there).
-    fn judge(&self, dir: &Path) -> Option<Verdict> {
-        let probe = (self.runner)(&probe_args(dir))?;
+    /// Is `dir` in a work tree, and is it safe to ask git about it?
+    fn judge(&self, st: &State, dir: &Path, now: Instant) -> Result<Verdict, Unanswered> {
+        let at = |place: &Path| {
+            let place = place.to_path_buf();
+            |why| Unanswered::Failed(place, why)
+        };
+        let probe = (self.runner)(&probe_args(dir)).map_err(at(dir))?;
         let Some(probe) = Some(probe)
             .filter(|p| p.code == Some(0))
             .and_then(|p| parse_probe(&p.out))
         else {
-            return Some(Verdict::NotRepo);
+            return Ok(Verdict::NotRepo);
         };
-        let cfg = (self.runner)(&config_args(dir))?;
+        // (another folder of it may have been asked about)
+        if st.rests(&probe.root, now) {
+            return Err(Unanswered::Resting(probe.root));
+        }
+        let root = &probe.root;
+        let cfg = (self.runner)(&config_args(dir)).map_err(at(root))?;
         if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
-            return Some(Verdict::Unsafe);
+            return Ok(Verdict::Unsafe);
         }
         // the user's own filters (global, system) are switched off for the
         // read: the allowlist has made sure there are none in the repository
-        let filters = (self.runner)(&filters_args(dir))?;
+        let filters = (self.runner)(&filters_args(dir)).map_err(at(root))?;
         let names = match filters.code {
             // 1: no such key
             Some(1) => Some(Vec::new()),
             Some(0) => parse_filter_names(&filters.out),
             _ => None,
         };
-        Some(match names {
+        Ok(match names {
             Some(names) => Verdict::Repo(probe, names),
             None => Verdict::Unsafe,
         })
@@ -1331,6 +1446,12 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+        // the wait for the end is within the limit too
+        let start = Instant::now();
+        let limits = (Duration::from_millis(400), 1000);
+        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
+        assert!(matches!(r, Err(RunError::NoEnd | RunError::TimedOut)));
+        assert!(start.elapsed() < Duration::from_millis(900));
     }
 
     #[cfg(unix)]
@@ -2152,6 +2273,8 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert_eq!(parse_filter_names(b"global\tother.x.clean\n"), None);
         assert_eq!(parse_filter_names(b"global\tfilter.a=b.clean\n"), None);
         assert_eq!(parse_filter_names(b"global\tfilter.clean\n"), None);
+        // a name that is not UTF-8 would be switched off under another one
+        assert_eq!(parse_filter_names(b"local\tfilter.\xff.clean\n"), None);
     }
 
     #[test]
@@ -2211,8 +2334,8 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         calls: Arc<Mutex<Vec<String>>>,
         now: Arc<Mutex<Instant>>,
         /// The status answer; `None` = timed out.
-        status: Arc<Mutex<Option<Ran>>>,
-        config: Arc<Mutex<Ran>>,
+        status: Arc<Mutex<Result<Ran, RunError>>>,
+        config: Arc<Mutex<Result<Ran, RunError>>>,
         /// The answer for the filter names.
         filters: Arc<Mutex<Ran>>,
         /// The tracked files.
@@ -2232,12 +2355,11 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
                 out: Vec::new(),
                 truncated: true,
             };
-            let of = if sub == "config" {
-                &f.config
+            if sub == "config" {
+                *f.config.lock().unwrap() = Ok(cut);
             } else {
-                &f.filters
-            };
-            *of.lock().unwrap() = cut;
+                *f.filters.lock().unwrap() = cut;
+            }
             assert!(!git.fetch(Path::new("/repo")).active, "{sub}");
             assert_eq!(f.count("status"), 0);
         }
@@ -2255,8 +2377,8 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         let f = Fake {
             calls: Arc::default(),
             now: Arc::new(Mutex::new(Instant::now())),
-            status: Arc::new(Mutex::new(Some(ran(0, &z(&["## main", " M a.txt"]))))),
-            config: Arc::new(Mutex::new(ran(0, b"local\tcore.bare\n"))),
+            status: Arc::new(Mutex::new(Ok(ran(0, &z(&["## main", " M a.txt"]))))),
+            config: Arc::new(Mutex::new(Ok(ran(0, b"local\tcore.bare\n")))),
             filters: Arc::new(Mutex::new(ran(1, b""))),
             files: Arc::default(),
             files_args: Arc::default(),
@@ -2278,14 +2400,14 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
                 g.status_args.lock().unwrap().push(a.collect());
             }
             match sub.as_str() {
-                "rev-parse" => Some(ran(0, b"true\n\n/repo\n")),
-                "config" => Some(g.config.lock().unwrap().clone()),
+                "rev-parse" => Ok(ran(0, b"true\n\n/repo\n")),
+                "config" => g.config.lock().unwrap().clone(),
                 "ls-files" => {
                     let a = args.iter().map(|a| a.to_string_lossy().into_owned());
                     g.files_args.lock().unwrap().push(a.collect());
-                    Some(ran(0, &g.files.lock().unwrap()))
+                    Ok(ran(0, &g.files.lock().unwrap()))
                 }
-                "filters" => Some(g.filters.lock().unwrap().clone()),
+                "filters" => Ok(g.filters.lock().unwrap().clone()),
                 _ => g.status.lock().unwrap().clone(),
             }
         });
@@ -2332,7 +2454,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
     #[test]
     fn a_repository_with_its_own_filter_is_never_asked_for_status() {
         let (git, f) = fake();
-        *f.config.lock().unwrap() = ran(0, b"local\tfilter.x.clean\n");
+        *f.config.lock().unwrap() = Ok(ran(0, b"local\tfilter.x.clean\n"));
         let r = git.fetch(Path::new("/repo"));
         assert!(!r.active && r.notes.is_empty());
         assert_eq!(f.count("status"), 0);
@@ -2341,10 +2463,10 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
     #[test]
     fn the_users_own_filters_do_not_stop_it_and_a_config_error_does() {
         let (git, f) = fake();
-        *f.config.lock().unwrap() = ran(0, b"global\tfilter.lfs.clean\n");
+        *f.config.lock().unwrap() = Ok(ran(0, b"global\tfilter.lfs.clean\n"));
         assert!(has_a(&git.fetch(Path::new("/repo"))));
         let (git, f) = fake();
-        *f.config.lock().unwrap() = ran(129, b"");
+        *f.config.lock().unwrap() = Ok(ran(129, b""));
         assert!(!git.fetch(Path::new("/repo")).active);
         assert_eq!(f.count("status"), 0);
     }
@@ -2383,7 +2505,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         let (git, f) = fake();
         let d = Path::new("/repo");
         assert!(has_a(&git.fetch(d)));
-        *f.status.lock().unwrap() = None;
+        *f.status.lock().unwrap() = Err(RunError::TimedOut);
         let r = git.fetch(d);
         assert!(has_a(&r) && r.active, "the badges stay");
         assert_eq!(f.count("status"), 2);
@@ -2396,7 +2518,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert_eq!(f.count("status"), 2);
         // later it is asked again
         f.advance(BACKOFF);
-        *f.status.lock().unwrap() = Some(ran(0, &z(&["## main", "?? n"])));
+        *f.status.lock().unwrap() = Ok(ran(0, &z(&["## main", "?? n"])));
         let r = git.fetch(d);
         assert_eq!(r.notes, vec![(os("n"), Badge::Untracked)]);
         assert_eq!(f.count("status"), 3);
@@ -2405,7 +2527,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
     #[test]
     fn a_late_answer_with_nothing_before_is_no_badges() {
         let (git, f) = fake();
-        *f.status.lock().unwrap() = None;
+        *f.status.lock().unwrap() = Err(RunError::TimedOut);
         let r = git.fetch(Path::new("/repo"));
         assert!(!r.active && r.notes.is_empty());
     }
@@ -2415,13 +2537,71 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         let (git, f) = fake();
         let mut out = z(&["## main", " M a.txt"]);
         out.extend_from_slice(b"?? half-writ");
-        *f.status.lock().unwrap() = Some(Ran {
+        *f.status.lock().unwrap() = Ok(Ran {
             code: None,
             out,
             truncated: true,
         });
         let r = git.fetch(Path::new("/repo"));
         assert!(has_a(&r) && r.active, "{r:?}");
+        let told = r.note.unwrap();
+        assert_eq!(told, note(0, true).unwrap());
+        assert!(note(2, true).unwrap().ends_with(&format!(" · {told}")));
+        assert_eq!(note(0, false), None);
+    }
+
+    #[test]
+    fn half_an_answer_is_asked_again_soon() {
+        let (git, f) = fake();
+        let d = Path::new("/repo");
+        assert!(has_a(&git.fetch(d)));
+        *f.status.lock().unwrap() = Err(RunError::NoEnd);
+        assert!(has_a(&git.fetch(d)));
+        *f.status.lock().unwrap() = Ok(ran(0, &z(&["## main"])));
+        assert!(has_a(&git.fetch(d)), "not at once");
+        f.advance(BACKOFF_NO_END);
+        assert!(git.fetch(d).notes.is_empty());
+    }
+
+    #[test]
+    fn a_repository_whose_settings_do_not_come_is_left_alone_as_a_whole() {
+        let (git, f) = fake();
+        *f.config.lock().unwrap() = Err(RunError::TimedOut);
+        git.fetch(Path::new("/repo/sub"));
+        git.fetch(Path::new("/repo"));
+        git.fetch(Path::new("/repo/other"));
+        assert_eq!(f.count("config"), 1);
+        // not even asked where it is, from any folder that was there
+        let probes = f.count("rev-parse");
+        git.fetch(Path::new("/repo/sub"));
+        git.fetch(Path::new("/repo/other"));
+        assert_eq!(f.count("rev-parse"), probes);
+        f.advance(BACKOFF);
+        git.fetch(Path::new("/repo/sub"));
+        assert_eq!(f.count("config"), 2);
+    }
+
+    #[test]
+    fn the_settings_that_refuse_come_with_their_values() {
+        let out = b"global\0alias.x\n!y\0local\0core.bare\nfalse\0local\0core.sshcommand\na b\nc\0\
+                    worktree\0diff.novalue\0local\0lfs.url\n\0";
+        let got = refused_settings(out);
+        let of = |scope: &str, key: &str, value: Option<&str>| Setting {
+            scope: scope.into(),
+            key: key.into(),
+            value: value.map(Into::into),
+        };
+        assert_eq!(
+            got,
+            [
+                of("local", "core.sshcommand", Some("a b\nc")),
+                of("worktree", "diff.novalue", None),
+                of("local", "lfs.url", Some("")),
+            ]
+        );
+        assert!(refused_settings(b"").is_empty());
+        // what is not understood is not known
+        assert_eq!(refused_settings(b"local\0core.bare\nx\0odd\0").len(), 1);
     }
 
     /// (what the tests above call a late answer)
@@ -2932,7 +3112,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert_eq!(list[at..], ["ls-files", "-z", "--", "."]);
         // a repository that names programs is asked nothing
         let c = cloudy(true, &["a.txt"]);
-        *c.f.config.lock().unwrap() = ran(0, b"local\tfilter.x.clean\n");
+        *c.f.config.lock().unwrap() = Ok(ran(0, b"local\tfilter.x.clean\n"));
         assert!(!c.fetch().active);
         assert_eq!((c.f.count("ls-files"), c.f.count("status")), (0, 0));
     }

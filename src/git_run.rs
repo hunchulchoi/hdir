@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::git::{self, Branch, Change, Commit, Oid, Stash, Status};
+use crate::git_trust::Seal;
 use crate::gitcloud::{self, Ask, Budget, Halt};
 use crate::gitstat::{self, Done, RunError};
 use crate::i18n::t;
@@ -75,14 +76,30 @@ pub enum Trouble {
     /// The folder is another user's, and git refuses it.
     Owner,
     /// The repository's own settings have keys that are not known to be
-    /// harmless (their names: a value may be a secret).
-    Settings(Vec<String>),
+    /// harmless.
+    Settings(Refused),
+    /// Its settings make git take this folder for the work tree, which is
+    /// not where the repository is: its files would be shown and changed.
+    Elsewhere(PathBuf),
     Cloud(Halt),
     TimedOut,
+    /// See [`RunError::NoEnd`].
+    NoEnd,
     /// Nobody waits for the answer.
     Stopped,
     /// git's own words.
     Failed(String),
+}
+
+/// See [`Trouble::Settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// The names, to show: a value may be a secret.
+    pub keys: Vec<String>,
+    /// What the user may say yes to, and git's folder. `None`: not even then
+    /// (what the settings are is not known, or a filter cannot be switched
+    /// off).
+    pub ask: Option<(PathBuf, Seal)>,
 }
 
 impl Trouble {
@@ -104,10 +121,15 @@ impl Trouble {
                 "git does not open it: the folder belongs to another user (git's safe.directory)",
             )
             .into(),
-            Trouble::Settings(keys) => crate::tr!(
+            Trouble::Settings(refused) => crate::tr!(
                 "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
                 "Not opened: the repository's settings have keys hdir does not know: {}",
-                keys.join(", ")
+                refused.keys.join(", ")
+            ),
+            Trouble::Elsewhere(top) => crate::tr!(
+                "저장소의 설정이 다른 폴더를 작업 폴더로 가리켜 열지 않습니다: {}",
+                "Not opened: the repository's settings name another folder as its work tree: {}",
+                shown(&top.to_string_lossy())
             ),
             Trouble::Cloud(Halt::NotDownloaded) => t(
                 "내려받지 않은 git 파일이 있습니다",
@@ -129,6 +151,11 @@ impl Trouble {
                 "git did not answer in time",
             )
             .into(),
+            Trouble::NoEnd => t(
+                "git은 끝났지만 답이 끝까지 오지 않았습니다. 다시 읽어 보세요",
+                "git ended, but not all of its answer came. Read it again",
+            )
+            .into(),
             Trouble::Stopped => t("멈췄습니다", "Stopped").into(),
             Trouble::Failed(why) => crate::tr!("git 오류: {why}", "git failed: {why}"),
         }
@@ -140,7 +167,8 @@ impl From<RunError> for Trouble {
         match e {
             RunError::Missing => Trouble::NoGit,
             RunError::NotStarted(why) => Trouble::Failed(shown(&why)),
-            RunError::TimedOut | RunError::NoEnd => Trouble::TimedOut,
+            RunError::TimedOut => Trouble::TimedOut,
+            RunError::NoEnd => Trouble::NoEnd,
             RunError::Stopped => Trouble::Stopped,
         }
     }
@@ -186,6 +214,25 @@ fn not_opened(done: &Done) -> Trouble {
     } else {
         Trouble::Failed(reason(done))
     }
+}
+
+/// The names of `settings`, each once. A part of a name may be an address
+/// with a login in it (`http.<address>.extraheader`): that is left out.
+fn shown_keys(settings: &[gitstat::Setting]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for s in settings {
+        let mut key = String::from_utf8_lossy(&s.key).into_owned();
+        if let Some(from) = key.find("://").map(|at| at + 3)
+            && let Some(at) = key[from..].rfind('@')
+        {
+            key.replace_range(from..from + at, "…");
+        }
+        let key = shown(&key);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 /// What git is in the middle of.
@@ -261,8 +308,13 @@ impl Reader {
     }
 
     /// The repository of `dir`, when its own settings are known to be
-    /// harmless.
-    pub fn open(&self, dir: &Path, stop: Stop) -> Result<Repo, Trouble> {
+    /// harmless, or `trusted` has the user's yes for them.
+    pub fn open(
+        &self,
+        dir: &Path,
+        trusted: &dyn Fn(&Seal) -> bool,
+        stop: Stop,
+    ) -> Result<Repo, Trouble> {
         let synced = match &self.ask {
             Some(ask) => gitcloud::in_cloud(dir, ask)?,
             None => false,
@@ -280,13 +332,23 @@ impl Reader {
         let Some((top, own)) = git::parse_probe(&probe.out) else {
             return Err(Trouble::NoWorkTree);
         };
-        let settings = self.ok(&gitstat::config_args(dir), PLAIN, stop)?;
-        let refused = gitstat::refused_keys(&settings.out);
-        if settings.truncated || !refused.is_empty() {
-            let keys = refused.iter().map(|k| shown(k)).collect();
-            return Err(Trouble::Settings(keys));
+        let (top, own) = (PathBuf::from(top), PathBuf::from(own));
+        if !self.found_at(&top, &own, stop)? {
+            return Err(Trouble::Elsewhere(top));
         }
-        let filters = (self.run)(&gitstat::filters_args(dir), PLAIN, stop)?;
+        // at the top, where the commands run: an `includeIf` goes by the way
+        // git came to the repository
+        let settings = self.ok(&gitstat::settings_args(&top), PLAIN, stop)?;
+        let refused = gitstat::refused_settings(&settings.out);
+        if settings.truncated || !refused.is_empty() {
+            let seal = Seal::of(&own, &refused);
+            if settings.truncated || !trusted(&seal) {
+                let ask = (!settings.truncated).then_some((own, seal));
+                let keys = shown_keys(&refused);
+                return Err(Trouble::Settings(Refused { keys, ask }));
+            }
+        }
+        let filters = (self.run)(&gitstat::filters_args(&top), PLAIN, stop)?;
         let names = match filters.code {
             // no such key
             Some(1) => Some(Vec::new()),
@@ -294,13 +356,27 @@ impl Reader {
             _ => return Err(Trouble::Failed(reason(&filters))),
         };
         // a name that cannot be switched off
-        let filters = names.ok_or_else(|| Trouble::Settings(vec!["filter.*".into()]))?;
+        let filters = names.ok_or_else(|| {
+            let keys = vec!["filter.*".into()];
+            Trouble::Settings(Refused { keys, ask: None })
+        })?;
         Ok(Repo {
-            top: top.into(),
-            own: own.into(),
+            top,
+            own,
             filters,
             synced,
         })
+    }
+
+    /// Does git find the repository `own` at `top` too? The commands run
+    /// there, and `core.worktree` can name any folder, also one that is in
+    /// another repository, whose settings nobody has looked at.
+    fn found_at(&self, top: &Path, own: &Path, stop: Stop) -> Result<bool, Trouble> {
+        let probe = (self.run)(&git::probe_args(top), PLAIN, stop)?;
+        let found = (probe.code == Some(0)).then(|| git::parse_probe(&probe.out));
+        Ok(found.flatten().is_some_and(|(_, there)| {
+            crate::cloud::resolved(Path::new(&there)) == crate::cloud::resolved(own)
+        }))
     }
 
     /// The status, and how many files were left out of it because they are
@@ -491,14 +567,37 @@ mod tests {
 
     const NEVER: Stop = &|| false;
 
-    fn reader() -> Reader {
+    /// Opens without anybody's yes.
+    struct Wary {
+        reader: Reader,
+    }
+
+    impl std::ops::Deref for Wary {
+        type Target = Reader;
+        fn deref(&self) -> &Reader {
+            &self.reader
+        }
+    }
+
+    impl Wary {
+        fn new(run: Run, ask: Option<Ask>) -> Wary {
+            let reader = Reader::new(run, ask);
+            Wary { reader }
+        }
+
+        fn open(&self, dir: &Path, stop: Stop) -> Result<Repo, Trouble> {
+            self.reader.open(dir, &|_| false, stop)
+        }
+    }
+
+    fn reader() -> Wary {
         let run = run_with(alone());
         // time for a busy computer
         let patient: Run = Arc::new(move |args, limits, stop| {
             let time = limits.time * 4;
             run(args, Limits { time, ..limits }, stop)
         });
-        Reader::new(patient, None)
+        Wary::new(patient, None)
     }
 
     fn write(dir: &Path, name: &str, text: &str) {
@@ -671,7 +770,7 @@ mod tests {
             let time = Duration::from_secs(if first { 3 } else { 40 });
             run(args, Limits { time, ..limits }, stop)
         });
-        let r = Reader::new(brief, None);
+        let r = Wary::new(brief, None);
         let repo = r.open(d, NEVER).unwrap();
         let branches = r.branches(&repo, NEVER).unwrap().items;
         let got: Vec<_> = branches
@@ -888,12 +987,16 @@ mod tests {
         );
         git(tmp.path(), &["config", "core.sshCommand", "secret-value"]);
         let refused = r.open(tmp.path(), NEVER).unwrap_err();
-        assert_eq!(refused, Trouble::Settings(vec!["core.sshcommand".into()]));
+        let Trouble::Settings(Refused { keys, ask }) = &refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!(*keys, ["core.sshcommand"]);
+        assert!(ask.is_some());
         assert!(!refused.text().contains("secret"), "{}", refused.text());
         assert_eq!(r.open(tmp.path(), &|| true), Err(Trouble::Stopped));
         let gone: Run = Arc::new(|_, _, _| Err(RunError::Missing));
         assert_eq!(
-            Reader::new(gone, None).open(tmp.path(), NEVER),
+            Wary::new(gone, None).open(tmp.path(), NEVER),
             Err(Trouble::NoGit)
         );
         let failed = |err: &str| {
@@ -905,7 +1008,7 @@ mod tests {
                     ..Done::default()
                 })
             });
-            Reader::new(run, None).open(tmp.path(), NEVER).unwrap_err()
+            Wary::new(run, None).open(tmp.path(), NEVER).unwrap_err()
         };
         assert_eq!(
             failed("fatal: detected dubious ownership in repository at '/x'\n"),
@@ -918,11 +1021,142 @@ mod tests {
         assert!(matches!(failed(""), Trouble::Failed(_)));
     }
 
+    #[test]
+    fn a_repository_the_user_said_yes_to_opens_until_its_settings_change() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "1\n");
+        commit_all(d, "one");
+        // (a filter of its own is switched off all the same)
+        git(d, &["config", "filter.k.clean", "exit 1"]);
+        git(d, &["config", "filter.k.required", "true"]);
+        git(d, &["config", "http.https://me:secret@host/.proxy", "p"]);
+        write(d, ".gitattributes", "* filter=k\n");
+        write(d, "f", "2\n");
+        let r = reader();
+        let asked = |trusted: &dyn Fn(&Seal) -> bool| match r.reader.open(d, trusted, NEVER) {
+            Err(Trouble::Settings(Refused { keys, ask })) => (keys, ask.unwrap().1),
+            other => panic!("{other:?}"),
+        };
+        let (keys, seal) = asked(&|_| false);
+        let names = [
+            "filter.k.clean",
+            "filter.k.required",
+            "http.https://…@host/.proxy",
+        ];
+        assert_eq!(keys, names);
+        let yes = |s: &Seal| *s == seal;
+        let repo = r.reader.open(d, &yes, NEVER).unwrap();
+        let (st, _) = r.status(&repo, NEVER).unwrap();
+        assert_eq!(st.items.len(), 2, "{st:?}");
+        // an ordinary setting more is fine, another value is not
+        git(d, &["config", "user.name", "x"]);
+        assert!(r.reader.open(d, &yes, NEVER).is_ok());
+        git(d, &["config", "filter.k.clean", "exit 2"]);
+        assert_ne!(asked(&yes).1, seal);
+    }
+
+    #[test]
+    fn settings_that_name_another_work_tree_do_not_open() {
+        let Some(tmp) = repo() else { return };
+        let home = tmp.path();
+        // the folder above is a repository too
+        let d = home.join("inner");
+        std::fs::create_dir(&d).unwrap();
+        git(&d, &["init", "-q", "-b", "main"]);
+        let r = reader();
+        assert!(r.reader.open(&d, &|_| true, NEVER).is_ok());
+        git(&d, &["config", "core.worktree", "../.."]);
+        let got = r.reader.open(&d, &|_| true, NEVER);
+        let Err(Trouble::Elsewhere(top)) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(crate::cloud::resolved(&top), crate::cloud::resolved(home));
+        // a submodule names its own folder that way
+        git(&d, &["config", "core.worktree", ".."]);
+        assert!(r.reader.open(&d, &|_| true, NEVER).is_ok());
+    }
+
+    /// The commands run at the top: what git finds there has to be what the
+    /// yes was for.
+    #[test]
+    fn a_yes_does_not_open_the_repository_around() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "1\n");
+        write(d, ".gitattributes", "* filter=evil\n");
+        commit_all(d, "one");
+        git(d, &["config", "filter.evil.clean", "echo ran"]);
+        // git's files right in a folder, which says that it is above
+        let x = d.join("x");
+        git(d, &["init", "-q", "--bare", "-b", "main", "x"]);
+        git(&x, &["config", "core.bare", "false"]);
+        git(&x, &["config", "core.worktree", ".."]);
+        let r = reader();
+        let got = r.reader.open(&x, &|_| true, NEVER);
+        assert!(matches!(got, Err(Trouble::Elsewhere(_))), "{got:?}");
+    }
+
+    /// The settings can depend on the way git came to the repository.
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_are_those_of_the_place_the_commands_run_at() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "1\n");
+        commit_all(d, "one");
+        std::fs::rename(d.join(".git"), d.join("real.git")).unwrap();
+        std::os::unix::fs::symlink("real.git", d.join(".git")).unwrap();
+        write(
+            d,
+            "real.git/more",
+            "[filter \"evil\"]\n\tclean = echo ran\n",
+        );
+        git(d, &["config", "core.worktree", ".."]);
+        git(d, &["config", "includeIf.gitdir:**/.git.path", "more"]);
+        let got = reader().reader.open(&d.join("real.git"), &|_| false, NEVER);
+        let Err(Trouble::Settings(refused)) = got else {
+            panic!("{got:?}")
+        };
+        let named = |k: &str| refused.keys.iter().any(|n| n == k);
+        assert!(named("filter.evil.clean"), "{refused:?}");
+        let repo = reader()
+            .reader
+            .open(&d.join("real.git"), &|_| true, NEVER)
+            .unwrap();
+        assert_eq!(repo.filters, ["evil"]);
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_a_repository_is_passed_over() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "sub/.git/HEAD", "ref: refs/heads/main\n");
+        let r = reader();
+        let repo = r.open(&d.join("sub"), NEVER).unwrap();
+        assert_eq!(crate::cloud::resolved(&repo.top), crate::cloud::resolved(d));
+    }
+
+    #[test]
+    fn a_filter_that_cannot_be_switched_off_is_not_opened_with_a_yes() {
+        use std::io::Write;
+        let Some(tmp) = repo() else { return };
+        let config = tmp.path().join(".git/config");
+        let mut file = std::fs::File::options().append(true).open(config).unwrap();
+        file.write_all(b"[filter \"\xff\"]\n\tclean = echo ran\n")
+            .unwrap();
+        let got = reader().reader.open(tmp.path(), &|_| true, NEVER);
+        let Err(Trouble::Settings(refused)) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(refused.ask, None);
+    }
+
     /// A fake git, the commands it was given, and files that are away.
     fn cloudy(
         away: &'static [&'static str],
         tracked: &'static str,
-    ) -> (Reader, Arc<Mutex<Vec<String>>>) {
+    ) -> (Wary, Arc<Mutex<Vec<String>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&calls);
         let run: Run = Arc::new(move |args, _, _| {
@@ -952,7 +1186,7 @@ mod tests {
             away: Arc::new(move |p| away.iter().any(|a| p.ends_with(a))),
             listed: None,
         };
-        (Reader::new(run, Some(ask)), calls)
+        (Wary::new(run, Some(ask)), calls)
     }
 
     fn git_folder() -> tempfile::TempDir {
@@ -1073,6 +1307,21 @@ mod tests {
             ..Done::default()
         };
         assert_eq!(one(cut), Ok(Content::TooLarge));
+        // the list of branches is not read twice for want of its end
+        let calls = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&calls);
+        let run: Run = Arc::new(move |_, _, _| {
+            *counted.lock().unwrap() += 1;
+            Err(RunError::NoEnd)
+        });
+        let repo = Repo {
+            top: "/r".into(),
+            own: "/r/.git".into(),
+            filters: Vec::new(),
+            synced: false,
+        };
+        let got = Reader::new(run, None).branches(&repo, NEVER);
+        assert_eq!((got, *calls.lock().unwrap()), (Err(Trouble::NoEnd), 1));
         let failed = |err: &str| Done {
             code: Some(128),
             err: err.into(),
