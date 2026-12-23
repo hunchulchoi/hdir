@@ -1,0 +1,868 @@
+//! What `crontab` and the system's job sources say (HDIR-326): the commands,
+//! telling an empty crontab from a failed read, the checks around a write,
+//! `/etc/crontab`-style files and systemd timers. Pure; see `docs/cron.md`.
+
+use std::ffi::OsString;
+
+use crate::cron::{Crontab, Kind, env_setting, is_column_header, kind, split_job};
+use crate::docker::clip;
+use crate::services::MISSING_CODE;
+use crate::session::CmdOutput;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// No `crontab` program.
+    Missing,
+    /// `cron.allow`/`cron.deny` or PAM.
+    Refused(String),
+    /// macOS privacy: "Operation not permitted".
+    Privacy,
+    /// Not the whole output.
+    Cut,
+    /// Anything else, a timeout among them.
+    Other(String),
+}
+
+impl ReadError {
+    pub fn message(&self) -> String {
+        match self {
+            ReadError::Missing => crate::tr!("crontab을 찾을 수 없음", "crontab was not found"),
+            ReadError::Refused(why) => crate::tr!(
+                "이 사용자는 crontab을 쓸 수 없음 (cron.allow / cron.deny): {why}",
+                "This user may not use crontab (cron.allow / cron.deny): {why}"
+            ),
+            ReadError::Privacy => crate::tr!(
+                "crontab이 허용되지 않음(Operation not permitted). macOS라면 개인정보 보호 설정의 전체 디스크 접근에서 터미널(또는 hdir.app)을 허용",
+                "crontab: Operation not permitted. On macOS this is Privacy: allow the terminal (or hdir.app) under Full Disk Access"
+            ),
+            ReadError::Cut => crate::tr!(
+                "crontab이 너무 커서 다 읽지 못함",
+                "The crontab is too large to be read whole"
+            ),
+            ReadError::Other(why) => crate::tr!(
+                "crontab을 읽지 못함: {why}",
+                "Could not read the crontab: {why}"
+            ),
+        }
+    }
+}
+
+/// What `crontab -l` came to. Only `Empty` and `Content` allow a write.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Read {
+    /// "no crontab for USER".
+    Empty,
+    Content(Vec<u8>),
+    Failed(ReadError),
+}
+
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Read::Empty => f.write_str("Empty"),
+            Read::Content(b) => write!(f, "Content({} bytes)", b.len()),
+            Read::Failed(e) => write!(f, "Failed({e:?})"),
+        }
+    }
+}
+
+/// The first line of stderr, or the exit code.
+fn said(out: &CmdOutput) -> String {
+    let text = String::from_utf8_lossy(&out.stderr);
+    match text.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(l) => clip(l, 300),
+        None => match out.code {
+            Some(c) => crate::tr!("종료 코드 {c}", "exit code {c}"),
+            None => crate::tr!("실행하지 못함", "could not run"),
+        },
+    }
+}
+
+fn failure(out: &CmdOutput) -> ReadError {
+    let low = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    if out.code == Some(MISSING_CODE) {
+        ReadError::Missing
+    } else if low.contains("operation not permitted") {
+        ReadError::Privacy
+    } else if low.contains("not allowed") || low.starts_with("pam ") {
+        ReadError::Refused(said(out))
+    } else {
+        ReadError::Other(said(out))
+    }
+}
+
+/// `[crontab: ]no crontab for USER`, the whole of stderr.
+fn says_no_crontab(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let line = line.strip_prefix("crontab: ").unwrap_or(line);
+    line.strip_prefix("no crontab for ")
+        .is_some_and(|user| !user.is_empty() && !user.contains(char::is_whitespace))
+}
+
+/// `cap`: output of this length or more may have been cut.
+pub fn classify_read(out: &CmdOutput, cap: usize) -> Read {
+    if out.stdout.len() >= cap {
+        return Read::Failed(ReadError::Cut);
+    }
+    match out.code {
+        Some(0) => Read::Content(out.stdout.clone()),
+        Some(1) if out.stdout.is_empty() && says_no_crontab(&out.stderr) => Read::Empty,
+        _ => Read::Failed(failure(out)),
+    }
+}
+
+/// Why nothing is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteRefusal {
+    Changed,
+    Unreadable(ReadError),
+    /// The new content is empty and nobody asked for that.
+    Empty,
+    /// This place cannot be written, and why.
+    NotAllowed(String),
+    Unwritable(Unwritable),
+}
+
+impl WriteRefusal {
+    pub fn message(&self) -> String {
+        match self {
+            WriteRefusal::Changed => crate::tr!(
+                "crontab이 그사이에 바뀜: 다시 읽은 뒤 해야 함",
+                "The crontab changed meanwhile: reload first"
+            ),
+            WriteRefusal::Unreadable(e) => e.message(),
+            WriteRefusal::NotAllowed(why) => why.clone(),
+            WriteRefusal::Unwritable(u) => u.message(),
+            WriteRefusal::Empty => crate::tr!(
+                "빈 내용은 crontab을 모두 지우므로 설치하지 않음",
+                "Not installed: empty content would empty the whole crontab"
+            ),
+        }
+    }
+}
+
+/// The bytes of a read that succeeded.
+fn bytes_of(r: &Read) -> Result<&[u8], WriteRefusal> {
+    match r {
+        Read::Empty => Ok(b""),
+        Read::Content(b) => Ok(b),
+        Read::Failed(e) => Err(WriteRefusal::Unreadable(e.clone())),
+    }
+}
+
+/// Just before writing: is it still what was loaded?
+pub fn check_unchanged(loaded: &Read, now: &Read) -> Result<(), WriteRefusal> {
+    if bytes_of(loaded)? == bytes_of(now)? {
+        Ok(())
+    } else {
+        Err(WriteRefusal::Changed)
+    }
+}
+
+/// After writing: does it read back as written?
+pub fn verify(written: &[u8], now: &Read) -> Result<(), WriteRefusal> {
+    if bytes_of(now)? == written {
+        Ok(())
+    } else {
+        Err(WriteRefusal::Changed)
+    }
+}
+
+/// What a failed install says: only lines known to be diagnostics, never an
+/// echo of the crontab.
+pub fn install_error(out: &CmdOutput) -> String {
+    match failure(out) {
+        ReadError::Other(_) => {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let why = text
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with('"') && l.contains("\":"))
+                .or_else(|| {
+                    text.lines().map(str::trim).find(|l| {
+                        l.contains("errors in crontab file") || l.contains("Invalid crontab file")
+                    })
+                })
+                .map(|l| clip(l, 200))
+                .unwrap_or_else(|| match out.code {
+                    Some(c) => crate::tr!("종료 코드 {c}", "exit code {c}"),
+                    None => crate::tr!("시간 초과 또는 실행 실패", "timed out or could not run"),
+                });
+            crate::tr!(
+                "crontab을 설치하지 못함: {why}",
+                "Could not install the crontab: {why}"
+            )
+        }
+        e => e.message(),
+    }
+}
+
+fn words(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+pub fn list_args() -> Vec<String> {
+    words(&["crontab", "-l"])
+}
+
+/// `crontab -`: the text comes on stdin, never in an argument.
+pub fn install_stdin_args() -> Vec<String> {
+    words(&["crontab", "-"])
+}
+
+/// The argv that runs `argv` on this computer with plain messages.
+pub fn local_argv(argv: &[String]) -> Vec<OsString> {
+    ["env", "LC_ALL=C"]
+        .into_iter()
+        .map(OsString::from)
+        .chain(argv.iter().map(OsString::from))
+        .collect()
+}
+
+pub fn timers_args(user: bool) -> Vec<String> {
+    let mut a = words(&["systemctl"]);
+    if user {
+        a.push("--user".into());
+    }
+    a.extend(words(&[
+        "list-timers",
+        "--all",
+        "--no-legend",
+        "--no-pager",
+    ]));
+    a
+}
+
+/// The name of the backup made before a write.
+pub fn backup_name(unix: i64, host: Option<&str>, seq: u32) -> String {
+    let (y, mo, d, h, mi, s) = utc_parts(unix);
+    let host: String = host
+        .unwrap_or("local")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    format!("crontab-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z-{host}-{seq:02}")
+}
+
+fn utc_parts(unix: i64) -> (i64, u32, u32, i64, i64, i64) {
+    let (y, mo, d) = crate::cron_schedule::civil_from_days(unix.div_euclid(86_400));
+    let secs = unix.rem_euclid(86_400);
+    (y, mo, d, secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// Whether cron reads this file of `/etc/cron.d`, by what the containers
+/// did: Debian and Ubuntu only names of letters, digits, `_` and `-`; cronie
+/// all but `.hidden`, `#name`, `name~` and rpm leftovers (`a.bak`, `a.swp`,
+/// `a,v` are run).
+pub fn cron_d_name(name: &str, family: Family) -> bool {
+    match family {
+        Family::Debian => {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        Family::Cronie => {
+            !name.is_empty()
+                && !name.starts_with(['.', '#'])
+                && ![".rpmsave", ".rpmorig", ".rpmnew", "~"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+        }
+    }
+}
+
+/// A job of `/etc/crontab` or `/etc/cron.d/*` (read-only).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SystemJob {
+    pub source: String,
+    pub schedule: String,
+    pub user: String,
+    pub command: Vec<u8>,
+    pub comment: Option<String>,
+    /// The `CRON_TZ` above it in its file.
+    pub cron_tz: Option<String>,
+}
+
+impl std::fmt::Debug for SystemJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemJob")
+            .field("source", &self.source)
+            .field("schedule", &self.schedule)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
+    let tab = Crontab::parse(bytes);
+    let mut out = Vec::new();
+    let mut comment = None;
+    let mut cron_tz = None;
+    for body in (0..tab.len()).filter_map(|i| tab.body(i)) {
+        if let Some(p) = split_job(body, true) {
+            out.push(SystemJob {
+                source: source.to_string(),
+                schedule: p.schedule.to_string(),
+                user: p.user.unwrap_or_default().to_string(),
+                command: p.command.to_vec(),
+                comment: comment.take(),
+                cron_tz: cron_tz.clone(),
+            });
+        }
+        if kind(body) == Kind::Env
+            && let Some((name, value)) = env_setting(body)
+            && name == "CRON_TZ"
+        {
+            cron_tz = (!value.is_empty()).then_some(value);
+        }
+        comment = match kind(body) {
+            Kind::Comment => {
+                let text = String::from_utf8_lossy(body);
+                let text = text.trim().trim_start_matches('#').trim();
+                (!text.is_empty() && !is_column_header(text)).then(|| clip(text, 200))
+            }
+            _ => None,
+        };
+    }
+    out
+}
+
+/// A line of `systemctl list-timers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timer {
+    pub unit: String,
+    pub activates: String,
+    /// As systemd printed it; `None` when nothing is scheduled.
+    pub next: Option<String>,
+}
+
+/// `YYYY-MM-DD`.
+fn is_date(w: &str) -> bool {
+    w.len() == 10
+        && w.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+pub fn parse_timers(out: &[u8]) -> Vec<Timer> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter_map(|line| {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            // the times hold spaces: the unit is found from the right
+            let at = w.iter().rposition(|w| w.ends_with(".timer"))?;
+            let next = (w.get(1).is_some_and(|d| is_date(d)) && at >= 4).then(|| w[..4].join(" "));
+            Some(Timer {
+                unit: clip(w[at], 256),
+                activates: clip(&w[at + 1..].join(" "), 256),
+                next,
+            })
+        })
+        .take(1000)
+        .collect()
+}
+
+/// Which `/etc/cron.d` names cron reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Debian and Ubuntu cron.
+    Debian,
+    /// cronie (Rocky, Fedora...) and the rest.
+    Cronie,
+}
+
+/// The warning a successful install printed, if it did.
+pub fn install_warning(out: &CmdOutput) -> Option<String> {
+    if out.code != Some(0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Warning"))
+        .map(|l| clip(l, 200))
+}
+
+/// Why a crontab cannot be written back as it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritable {
+    Cr,
+    Nul,
+}
+
+impl Unwritable {
+    pub fn message(self) -> String {
+        match self {
+            Unwritable::Cr => crate::tr!(
+                "읽기 전용: Windows 줄 끝(CR)이 있음. crontab -e로 고칠 것",
+                "Read-only: it has Windows line endings (CR); fix it with crontab -e"
+            ),
+            Unwritable::Nul => crate::tr!(
+                "읽기 전용: NUL 바이트가 있음. crontab -e로 고칠 것",
+                "Read-only: it holds a NUL byte; fix it with crontab -e"
+            ),
+        }
+    }
+}
+
+///
+/// Debian 12 and Ubuntu 24.04 print a stored CR as the two characters `\r`,
+/// so writing back what `crontab -l` said would change every such line while
+/// reading back the same: a line ending in either is not touched. One in the
+/// middle of a line is ordinary (`tr -d '\r'`). cron does not run what
+/// follows a NUL (Ubuntu), or refuses the file (cronie).
+pub fn unwritable(content: &[u8]) -> Option<Unwritable> {
+    if content.contains(&0) {
+        return Some(Unwritable::Nul);
+    }
+    content
+        .split(|c| *c == b'\n')
+        .any(|l| l.ends_with(b"\r") || l.ends_with(b"\\r"))
+        .then_some(Unwritable::Cr)
+}
+
+/// Whether `content` may be installed. `crontab -` with nothing empties the
+/// crontab, so that needs `allow_empty`: the last job was just deleted.
+pub fn check_install(content: &[u8], allow_empty: bool) -> Result<(), WriteRefusal> {
+    if !allow_empty && content.iter().all(u8::is_ascii_whitespace) {
+        Err(WriteRefusal::Empty)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, with_lang};
+    #[cfg(unix)]
+    use crate::services::{Mode, remote_script};
+
+    const CAP: usize = 1000;
+
+    fn out(code: Option<i32>, stdout: &str, stderr: &str) -> CmdOutput {
+        CmdOutput {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn read(code: Option<i32>, stdout: &str, stderr: &str) -> Read {
+        classify_read(&out(code, stdout, stderr), CAP)
+    }
+
+    #[test]
+    fn no_crontab_is_empty_in_each_crons_words() {
+        for stderr in [
+            "no crontab for choi\n",          // cronie, Debian vixie
+            "crontab: no crontab for choi\n", // macOS
+            "no crontab for 홍길동\n",
+            "crontab: no crontab for DOM\\user.name\n",
+        ] {
+            assert_eq!(read(Some(1), "", stderr), Read::Empty, "{stderr:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_is_never_empty() {
+        use ReadError::*;
+        let allow = "You (choi) are not allowed to use this program (crontab)\n\
+See crontab(1) for more information\n";
+        let cases: &[(Option<i32>, &str, &str)] = &[
+            (Some(1), "", allow),
+            (
+                Some(1),
+                "",
+                "crontab: you (choi) are not allowed to use this program\n",
+            ),
+            (
+                Some(1),
+                "",
+                "crontab: /var/spool/cron/choi: Permission denied\n",
+            ),
+            (
+                Some(1),
+                "",
+                "PAM account management error: Permission denied\n",
+            ),
+            (Some(1), "", "crontab: tabs/choi: Operation not permitted\n"),
+            (
+                Some(1),
+                "",
+                "crontab: can't open 'choi': No such file or directory\n",
+            ),
+            (Some(1), "", ""),
+            (Some(1), "", "Warning: x\nno crontab for choi\n"),
+            (Some(1), "", "no crontab for choi - permission denied\n"),
+            (Some(1), "0 1 * * * a\n", "no crontab for choi\n"),
+            (Some(127), "", "hdir: crontab not found\n"),
+            (Some(127), "", "no crontab for choi\n"),
+            (Some(255), "", "no crontab for choi\n"),
+            (
+                Some(255),
+                "",
+                "ssh: connect to host x: Connection refused\n",
+            ),
+            (Some(2), "", "no crontab for choi\n"),
+            (None, "", "시간 초과"),
+            (None, "", "no crontab for choi\n"),
+            (None, "partial", ""),
+        ];
+        for (code, so, se) in cases {
+            let got = read(*code, so, se);
+            assert!(
+                matches!(got, Read::Failed(_)),
+                "{code:?} {so:?} {se:?}: {got:?}"
+            );
+        }
+        assert_eq!(read(Some(127), "", ""), Read::Failed(Missing));
+        assert!(matches!(read(Some(1), "", allow), Read::Failed(Refused(_))));
+        assert!(matches!(
+            read(Some(1), "", "PAM account management error: x\n"),
+            Read::Failed(Refused(_))
+        ));
+        assert_eq!(
+            read(Some(1), "", "crontab: x: Operation not permitted\n"),
+            Read::Failed(Privacy)
+        );
+    }
+
+    #[test]
+    fn success_is_the_content_unless_it_was_cut() {
+        assert_eq!(read(Some(0), "A=1\n", ""), Read::Content(b"A=1\n".to_vec()));
+        assert_eq!(read(Some(0), "", ""), Read::Content(Vec::new()));
+        let long = "x".repeat(CAP);
+        assert_eq!(read(Some(0), &long, ""), Read::Failed(ReadError::Cut));
+        assert_eq!(read(Some(141), &long, ""), Read::Failed(ReadError::Cut));
+    }
+
+    #[test]
+    fn a_write_needs_the_same_content_as_loaded() {
+        let c = |s: &str| Read::Content(s.into());
+        let failed = Read::Failed(ReadError::Privacy);
+        assert_eq!(check_unchanged(&c("a\n"), &c("a\n")), Ok(()));
+        assert_eq!(check_unchanged(&Read::Empty, &Read::Empty), Ok(()));
+        assert_eq!(check_unchanged(&c(""), &Read::Empty), Ok(()));
+        for (loaded, now) in [
+            (c("a\n"), c("b\n")),
+            (c("a\n"), Read::Empty),
+            (Read::Empty, c("a\n")),
+            (c("a\n"), c("a")),
+        ] {
+            assert_eq!(check_unchanged(&loaded, &now), Err(WriteRefusal::Changed));
+        }
+        for loaded in [c("a\n"), Read::Empty, failed.clone()] {
+            assert!(matches!(
+                check_unchanged(&loaded, &failed),
+                Err(WriteRefusal::Unreadable(_))
+            ));
+        }
+        assert!(matches!(
+            check_unchanged(&failed, &Read::Empty),
+            Err(WriteRefusal::Unreadable(_))
+        ));
+    }
+
+    #[test]
+    fn what_was_written_must_read_back() {
+        let c = |s: &str| Read::Content(s.into());
+        assert_eq!(verify(b"a\n", &c("a\n")), Ok(()));
+        assert_eq!(verify(b"", &Read::Empty), Ok(()));
+        assert_eq!(verify(b"a\n", &c("b\n")), Err(WriteRefusal::Changed));
+        assert_eq!(verify(b"a\n", &Read::Empty), Err(WriteRefusal::Changed));
+        assert!(matches!(
+            verify(b"a\n", &Read::Failed(ReadError::Cut)),
+            Err(WriteRefusal::Unreadable(_))
+        ));
+    }
+
+    #[test]
+    fn refusals_say_what_happened_in_both_languages() {
+        for (e, ko, en) in [
+            (ReadError::Privacy, "개인정보 보호", "Privacy"),
+            (
+                ReadError::Missing,
+                "crontab을 찾을 수 없음",
+                "crontab was not found",
+            ),
+        ] {
+            assert!(with_lang(Lang::Ko, || e.message()).contains(ko));
+            assert!(with_lang(Lang::En, || e.message()).contains(en));
+        }
+        let changed = with_lang(Lang::En, || WriteRefusal::Changed.message());
+        assert!(changed.contains("changed"), "{changed}");
+        let denied = out(Some(1), "", "crontab: tabs/x: Operation not permitted\n");
+        let m = with_lang(Lang::En, || install_error(&denied));
+        assert!(m.contains("Privacy"), "{m}");
+    }
+
+    #[test]
+    fn an_install_error_does_not_quote_the_crontab() {
+        // vixie names the line number; a command echoed back is not shown
+        let o = out(
+            Some(1),
+            "",
+            "\"-\":3: bad minute\nerrors in crontab file, can't install.\nSECRET\n",
+        );
+        let m = install_error(&o);
+        assert!(m.contains("bad minute") && !m.contains("SECRET"), "{m}");
+    }
+
+    #[test]
+    fn commands_have_a_plain_locale_and_no_content() {
+        assert_eq!(list_args(), ["crontab", "-l"]);
+        assert_eq!(install_stdin_args(), ["crontab", "-"]);
+        assert_eq!(
+            local_argv(&list_args()),
+            ["env", "LC_ALL=C", "crontab", "-l"].map(OsString::from)
+        );
+        assert_eq!(timers_args(false)[..2], ["systemctl", "list-timers"]);
+        assert_eq!(
+            timers_args(true)[..3],
+            ["systemctl", "--user", "list-timers"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fake_crontab_answers_through_the_built_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a b '한글\"");
+        std::fs::create_dir(&sub).unwrap();
+        let fake = sub.join("crontab");
+        crate::testutil::write_script(
+            &fake,
+            "#!/bin/sh\n[ \"$1\" = -l ] && { echo \"no crontab for tester\" >&2; exit 1; }\nexit 9\n",
+        );
+        let script = remote_script(&list_args(), Mode::Plain);
+        // PATH holds the fake's folder alone: the real crontab cannot be found
+        assert!(fake.exists());
+        let o = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::new(&String::from_utf8(script).unwrap()))
+            .env("PATH", &sub)
+            .output()
+            .unwrap();
+        let o = CmdOutput {
+            code: o.status.code(),
+            stdout: o.stdout,
+            stderr: o.stderr,
+        };
+        assert_eq!(classify_read(&o, CAP), Read::Empty, "{:?}", o.code);
+    }
+
+    #[test]
+    fn backup_names_are_plain_file_names() {
+        assert_eq!(
+            backup_name(1_700_000_000, None, 0),
+            "crontab-20231114-221320Z-local-00"
+        );
+        assert_eq!(
+            backup_name(0, Some("../a b/한'"), 2),
+            "crontab-19700101-000000Z-.._a_b_한_-02"
+        );
+    }
+
+    #[test]
+    fn cron_d_names() {
+        use Family::*;
+        for ok in ["plain", "under_score", "e2scrub_all", "my-job2"] {
+            assert!(cron_d_name(ok, Debian) && cron_d_name(ok, Cronie), "{ok}");
+        }
+        for name in ["with.dot", "x.dpkg-old"] {
+            assert!(!cron_d_name(name, Debian), "{name}");
+            assert!(cron_d_name(name, Cronie), "{name}");
+        }
+        for no in [".hidden", "tilde~", "x.rpmsave", ""] {
+            assert!(!cron_d_name(no, Debian) && !cron_d_name(no, Cronie), "{no}");
+        }
+        // every name tried on Rocky 9 (cronie 1.5.7)
+        for (name, run) in [
+            ("plain", true),
+            ("a.bak", true),
+            ("a.swp", true),
+            ("a.cfsaved", true),
+            ("a,v", true),
+            ("a.rpmorig", false),
+            ("a.rpmnew", false),
+            ("a.rpmsave", false),
+            ("#x", false),
+            (".hidden", false),
+            ("tilde~", false),
+        ] {
+            assert_eq!(cron_d_name(name, Cronie), run, "{name}");
+        }
+    }
+
+    #[test]
+    fn system_files_have_a_user_column() {
+        let text = b"SHELL=/bin/sh\n\
+# hourly things\n\
+17 *\t* * *\troot    cd / && run-parts --report /etc/cron.hourly\n\
+@reboot www-data /srv/start 'a b'\n\
+#hdir-off# 1 * * * * root x\n\
+25 6 * * * root\n\
+broken\n";
+        let j = parse_system_crontab("/etc/crontab", text);
+        assert_eq!(j.len(), 2);
+        assert_eq!(
+            (
+                j[0].schedule.as_str(),
+                j[0].user.as_str(),
+                j[0].comment.as_deref()
+            ),
+            ("17 *\t* * *", "root", Some("hourly things"))
+        );
+        assert!(j[0].command.starts_with(b"cd /"));
+        assert_eq!(
+            (j[1].schedule.as_str(), j[1].user.as_str()),
+            ("@reboot", "www-data")
+        );
+        assert_eq!(j[1].source, "/etc/crontab");
+    }
+
+    #[test]
+    fn timers_are_read_from_both_ends() {
+        let text = "\
+Tue 2026-12-23 10:00:00 KST 5min left      Tue 2026-12-23 09:00:00 KST 54min ago  logrotate.timer logrotate.service
+n/a                         n/a            Mon 2026-12-22 00:00:00 KST 1 day ago  old.timer       old.service
+-                              - -                                      -  idle.timer      idle.service
+Wed 2026-12-24 00:00:00 UTC 13h left       n/a                         n/a        new.timer       new.service
+                                                                                 2 timers listed.
+";
+        let t = parse_timers(text.as_bytes());
+        let got: Vec<(&str, &str, Option<&str>)> = t
+            .iter()
+            .map(|t| (t.unit.as_str(), t.activates.as_str(), t.next.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "logrotate.timer",
+                    "logrotate.service",
+                    Some("Tue 2026-12-23 10:00:00 KST")
+                ),
+                ("old.timer", "old.service", None),
+                ("idle.timer", "idle.service", None),
+                (
+                    "new.timer",
+                    "new.service",
+                    Some("Wed 2026-12-24 00:00:00 UTC")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn cron_deny_says_who_may_not() {
+        let deny = "You (tester) are not allowed to use this program (crontab)\n\
+See crontab(1) for more information\n";
+        let Read::Failed(e) = read(Some(1), "", deny) else {
+            panic!("a refusal is a failure");
+        };
+        let en = with_lang(Lang::En, || e.message());
+        assert!(en.contains("cron.allow") && en.contains("tester"), "{en}");
+    }
+
+    #[test]
+    fn a_syntax_refusal_in_both_families_words() {
+        for (stderr, want) in [
+            (
+                "\"-\":1: bad command\nerrors in crontab file, can't install.\n",
+                "bad command",
+            ),
+            (
+                "\"-\":1: bad minute\nInvalid crontab file, can't install.\n",
+                "bad minute",
+            ),
+            (
+                "Invalid crontab file, can't install.\n",
+                "Invalid crontab file",
+            ),
+        ] {
+            let m = with_lang(Lang::En, || install_error(&out(Some(1), "", stderr)));
+            assert!(m.contains(want), "{stderr}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_warning_on_success_is_shown() {
+        let w = "Warning: Step size 90 higher than possible maximum of 59\n";
+        assert_eq!(
+            install_warning(&out(Some(0), "", w)).as_deref(),
+            Some("Warning: Step size 90 higher than possible maximum of 59")
+        );
+        assert_eq!(install_warning(&out(Some(0), "", "")), None);
+        assert_eq!(install_warning(&out(Some(0), "", "other noise\n")), None);
+        assert_eq!(install_warning(&out(Some(1), "", w)), None);
+    }
+
+    #[test]
+    fn nothing_is_installed_unless_the_last_job_was_deleted() {
+        for empty in [&b""[..], b"\n", b"  \n\t\n"] {
+            assert_eq!(check_install(empty, false), Err(WriteRefusal::Empty));
+            assert_eq!(check_install(empty, true), Ok(()));
+        }
+        assert_eq!(check_install(b"# c\n", false), Ok(()));
+        let m = with_lang(Lang::En, || WriteRefusal::Empty.message());
+        assert!(m.contains("empty"), "{m}");
+    }
+
+    #[test]
+    fn a_system_file_keeps_its_cron_tz() {
+        let j = parse_system_crontab(
+            "/etc/cron.d/a",
+            b"1 * * * * root a\nCRON_TZ=Asia/Seoul\n2 * * * * root b\nCRON_TZ=\n3 * * * * root c\n",
+        );
+        let got: Vec<Option<&str>> = j.iter().map(|j| j.cron_tz.as_deref()).collect();
+        assert_eq!(got, [None, Some("Asia/Seoul"), None]);
+    }
+
+    #[test]
+    fn what_cannot_be_written_back_as_read() {
+        use Unwritable::*;
+        for (text, want) in [
+            (&b"1 * * * * a\r\n"[..], Some(Cr)),
+            (b"A=1\n1 * * * * a\r", Some(Cr)),
+            // as Debian 12 and Ubuntu 24.04 print a CR
+            (b"1 * * * * a\\r\n", Some(Cr)),
+            (b"# c\\r\nA=1\n", Some(Cr)),
+            (b"1 * * * * printf 'a\\r' | tr -d '\\r'\n", None),
+            (b"1 * * * * grep '\\bx\\b'\n", None),
+            (b"1 * * * * a\0b\n", Some(Nul)),
+            (b"1 * * * * a\n\xff\n", None),
+            (b"", None),
+        ] {
+            assert_eq!(
+                unwritable(text),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        for u in [Cr, Nul] {
+            assert!(with_lang(Lang::En, || u.message()).contains("crontab -e"));
+            assert!(with_lang(Lang::Ko, || u.message()).contains("crontab -e"));
+        }
+    }
+
+    #[test]
+    fn the_privacy_hint_names_the_app_too() {
+        for lang in [Lang::Ko, Lang::En] {
+            let m = with_lang(lang, || ReadError::Privacy.message());
+            assert!(m.contains("hdir.app"), "{m}");
+        }
+    }
+}

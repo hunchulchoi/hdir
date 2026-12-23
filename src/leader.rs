@@ -71,13 +71,14 @@ pub struct Leader {
     pub cleanup: Group,
     pub docker: Group,
     pub services: Group,
+    pub cron: Group,
     pub favorites: Group,
     pub aliases: Group,
     pub locations: Group,
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 10] = [
+pub const MENUS: [(Context, &str); 11] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -85,6 +86,7 @@ pub const MENUS: [(Context, &str); 10] = [
     (Context::Cleanup, "keys.leader_cleanup"),
     (Context::Docker, "keys.leader_docker"),
     (Context::Services, "keys.leader_services"),
+    (Context::Cron, "keys.leader_cron"),
     (Context::Favorites, "keys.leader_favorites"),
     (Context::Aliases, "keys.leader_aliases"),
     (Context::Locations, "keys.leader_locations"),
@@ -211,6 +213,14 @@ impl Cmd {
             }
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
+            (Context::Cron, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 7 | 8),
+            (Context::Cron, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
+                    )
+            }
             (Context::Docker | Context::Services, Cmd::Action(a)) => {
                 let own = if ctx == Context::Docker {
                     A::Docker
@@ -430,6 +440,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::SystemMonitor => ("시스템 모니터", "System monitor"),
         A::Docker => ("Docker", "Docker"),
         A::Services => ("서비스", "Services"),
+        A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
@@ -630,6 +641,7 @@ fn panel_menu() -> Group {
                 act('b', A::SystemMonitor),
                 act('k', A::Docker),
                 act('u', A::Services),
+                act('e', A::Cron),
                 act('l', A::FollowLog),
                 act('c', A::CompareFiles),
                 act('r', A::CompareDirs),
@@ -796,6 +808,26 @@ fn services_menu() -> Group {
     ])
 }
 
+fn cron_menu() -> Group {
+    use Action as A;
+    root(vec![
+        fk(2, "켜기/끄기", "On/off"),
+        f('3', A::View, "전체 화면", "Full screen"),
+        fk(4, "편집", "Edit"),
+        fk(5, "새로고침", "Reload"),
+        fk(7, "추가", "Add"),
+        fk(8, "삭제", "Delete"),
+        f('0', A::Quit, "닫기", "Close"),
+        kk('a', 7, "추가", "Add"),
+        kk('e', 4, "편집", "Edit"),
+        kk('t', 2, "켜기/끄기", "On/off"),
+        kk('d', 8, "삭제", "Delete"),
+        kk('r', 5, "새로고침", "Reload"),
+        named('f', A::View, "전체 화면", "Full screen"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
 fn favorites_menu() -> Group {
     use Action as A;
     root(vec![
@@ -849,6 +881,7 @@ impl Leader {
             Context::Cleanup => Some(cleanup_menu()),
             Context::Docker => Some(docker_menu()),
             Context::Services => Some(services_menu()),
+            Context::Cron => Some(cron_menu()),
             Context::Favorites => Some(favorites_menu()),
             Context::Aliases => Some(aliases_menu()),
             Context::Locations => Some(locations_menu()),
@@ -867,6 +900,7 @@ impl Leader {
             Context::Cleanup => Some(&self.cleanup),
             Context::Docker => Some(&self.docker),
             Context::Services => Some(&self.services),
+            Context::Cron => Some(&self.cron),
             Context::Favorites => Some(&self.favorites),
             Context::Aliases => Some(&self.aliases),
             Context::Locations => Some(&self.locations),
@@ -882,6 +916,7 @@ impl Leader {
             Context::Cleanup => &mut self.cleanup,
             Context::Docker => &mut self.docker,
             Context::Services => &mut self.services,
+            Context::Cron => &mut self.cron,
             Context::Favorites => &mut self.favorites,
             Context::Aliases => &mut self.aliases,
             Context::Locations => &mut self.locations,
@@ -910,6 +945,7 @@ impl Default for Leader {
             cleanup: cleanup_menu(),
             docker: docker_menu(),
             services: services_menu(),
+            cron: cron_menu(),
             favorites: favorites_menu(),
             aliases: aliases_menu(),
             locations: locations_menu(),
@@ -1147,6 +1183,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_cleanup.as_ref(),
         cfg.leader_docker.as_ref(),
         cfg.leader_services.as_ref(),
+        cfg.leader_cron.as_ref(),
         cfg.leader_favorites.as_ref(),
         cfg.leader_aliases.as_ref(),
         cfg.leader_locations.as_ref(),
@@ -1288,6 +1325,7 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
         (Context::Cleanup, t("다운로드 정리", "Cleanup")),
         (Context::Docker, "Docker"),
         (Context::Services, t("서비스", "Services")),
+        (Context::Cron, t("예약 작업", "Scheduled jobs")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
         (Context::Aliases, t("별칭", "Aliases")),
         (Context::Locations, t("드라이브·서버", "Drives & servers")),
@@ -2146,9 +2184,9 @@ mod tests {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         with_lang(Lang::Ko, || {
-            // 20 tools in two columns: the table, without row lines
+            // 21 tools in two columns: the table, without row lines
             let text = screen(&l, Context::Panel, "x", 60, 18);
-            assert_eq!(box_lines(&text), 10 + 2, "{text}");
+            assert_eq!(box_lines(&text), 11 + 2, "{text}");
             assert!(text.contains('\u{252c}'), "{text}");
             // the main menu is too long even so: the compact list
             let text = screen(&l, Context::Panel, "", 60, 18);
@@ -2261,7 +2299,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 16] = [
+    const SCREENS: [(Context, Context); 17] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -2269,6 +2307,7 @@ mod tests {
         (Context::Cleanup, Context::Panel),
         (Context::Docker, Context::Panel),
         (Context::Services, Context::Panel),
+        (Context::Cron, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
         (Context::Locations, Context::Menu),
@@ -2388,6 +2427,7 @@ mod tests {
         vec![
             screen!("docker_view.rs", Context::Docker, &[], &[]),
             screen!("services_view.rs", Context::Services, &[], &[]),
+            screen!("cron_view.rs", Context::Cron, &[], &[]),
             screen!(
                 "cleanup_view.rs",
                 Context::Cleanup,

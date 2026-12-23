@@ -25,6 +25,7 @@ impl App {
             || self.job_list.is_some()
             || self.splash.is_some()
             || self.server_ui.form.is_some()
+            || self.cron_form.is_some()
         {
             return None;
         }
@@ -70,6 +71,9 @@ impl App {
         if self.services_takes_keys() {
             let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
             return (!typing).then_some(Context::Services);
+        }
+        if self.cron_takes_keys() {
+            return Some(Context::Cron);
         }
         self.hint_context()
     }
@@ -172,6 +176,7 @@ impl App {
             (Context::Cleanup, Cmd::Action(a)) => self.cleanup_action(a),
             (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.docker_command(c),
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
+            (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
             (Context::Favorites, Cmd::Action(a)) => self.menu_action(a),
             (Context::Aliases, Cmd::Action(a)) => self.alias_action(a),
             (Context::Locations, Cmd::Action(Action::Cancel)) => self.menu = None,
