@@ -1,6 +1,6 @@
 //! The leader menu in the app (HDIR-247): where `\` may open it, how keys
 //! drive it, what its commands run. The menu tree and the state machine are
-//! `leader`; the popup look is `key_hints::render_box`.
+//! `leader`; the popup look is `leader::render`.
 
 use super::*;
 use crate::leader::{Cmd, Nav, NavKey, Step};
@@ -196,7 +196,7 @@ impl App {
         self.loader.set_sort(a, sort);
     }
 
-    /// The popup, drawn over the bottom of the screen.
+    /// The popup, drawn over the screen.
     pub(super) fn draw_leader(&self, frame: &mut Frame) {
         let Some((ctx, nav)) = &self.leader else {
             return;

@@ -6,6 +6,7 @@
 use super::*;
 use crate::docker_run::fake::Fake as FakeDocker;
 use crate::i18n::{Lang, with_lang};
+use crate::leader_table::squeeze;
 use crate::services::Scope;
 use crate::services_run::fake::Fake as FakeSystemd;
 
@@ -118,7 +119,7 @@ fn the_search_results_show_the_way_into_the_menu_at_80_columns() {
         let s = screen(&mut app, 80, 24);
         assert!(s.contains("\\ 메뉴"), "{s}");
         press(&mut app, KeyCode::Char('\\'));
-        let s = screen(&mut app, 80, 24);
+        let s = squeeze(&screen(&mut app, 80, 24));
         assert!(s.contains("3 보기") && s.contains("r 정규식"), "{s}");
     });
 }
@@ -265,7 +266,7 @@ fn a_pane_footer_and_popup_show_the_menu_at_80_columns() {
             let s = screen(&mut app, 80, 24);
             assert!(s.contains("\\ 메뉴"), "{s}");
             press(&mut app, KeyCode::Char('\\'));
-            let s = screen(&mut app, 80, 24);
+            let s = squeeze(&screen(&mut app, 80, 24));
             assert!(s.contains("F키") && s.contains("4 중지"), "{s}");
         }
     });

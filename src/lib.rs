@@ -58,6 +58,7 @@ pub mod key_hints;
 pub mod keymap;
 pub mod launcher;
 pub mod leader;
+pub mod leader_table;
 pub mod loader;
 pub mod mark;
 pub mod markdown;
