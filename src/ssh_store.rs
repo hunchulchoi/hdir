@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::ssh_edit::{self, Block, Fields};
 
@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub real: PathBuf,
     /// `None`: there is no such file.
     pub bytes: Option<Vec<u8>>,
+    /// Who reads and writes it.
+    pub euid: u32,
 }
 
 /// Where ssh reads a host first.
@@ -89,22 +91,17 @@ fn failed(path: &Path, e: impl std::fmt::Display) -> String {
     crate::tr!("{p}: {e}", "{p}: {e}")
 }
 
-/// Where the links of `path` lead, whether or not a file is there.
-// TODO(HDIR-307): after PR #240, root must not follow another user's link:
-// wire this, replace() and the includes to its check.
-fn follow(path: &Path) -> io::Result<PathBuf> {
-    let mut at = path.to_path_buf();
-    for _ in 0..40 {
-        if !fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink()) {
-            return Ok(at);
-        }
-        let to = fs::read_link(&at)?;
-        at = match at.parent() {
-            Some(dir) => dir.join(to),
-            None => to,
-        };
+/// Where `path` leads for the user `euid`, the one check of every read and
+/// write: root does not follow another user's link
+/// ([`crate::config::real_config_path`]). What is returned is what is opened.
+fn real_of(path: &Path, euid: u32) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    return crate::config::real_path_as(path, euid);
+    #[cfg(not(unix))]
+    {
+        let _ = euid;
+        crate::config::real_config_path(path)
     }
-    Err(io::Error::other("too many links"))
 }
 
 fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -161,14 +158,63 @@ fn gave_up() -> String {
     .into()
 }
 
-pub fn read(path: &Path) -> Result<Snapshot, String> {
-    let at = |e| failed(path, e);
-    let real = follow(path).map_err(at)?;
+fn read_as(path: &Path, euid: u32) -> Result<Snapshot, String> {
+    let real = real_of(path, euid)?;
     Ok(Snapshot {
         path: path.to_path_buf(),
-        bytes: contents(&real).map_err(at)?,
+        bytes: contents(&real).map_err(|e| failed(path, e))?,
         real,
+        euid,
     })
+}
+
+#[cfg(test)]
+fn read(path: &Path) -> Result<Snapshot, String> {
+    read_as(path, euid())
+}
+
+/// The user hdir runs as (not asked on Windows: 1, not root).
+pub fn euid() -> u32 {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    return unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    1
+}
+
+/// The name [`check_copy`] gives: this and six letters or digits.
+const CHECK_PREFIX: &str = ".hdir-check-";
+
+/// Take away the copies in `dir` that a killed hdir left: only files (no
+/// links) with the name of one, of the user `me`, older than an hour.
+fn sweep_checks(dir: &Path, me: u32, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let tail = name.to_str().and_then(|n| n.strip_prefix(CHECK_PREFIX));
+        if !tail.is_some_and(|t| t.len() == 6 && t.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let ours = std::os::unix::fs::MetadataExt::uid(&meta) == me;
+        #[cfg(not(unix))]
+        let ours = {
+            let _ = me;
+            true
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok());
+        if ours && meta.is_file() && age.is_some_and(|a| a > Duration::from_secs(60 * 60)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The folder of the file, private if it is made here.
@@ -315,7 +361,7 @@ fn replace_after(
 ) -> Result<(), String> {
     let real = &snap.real;
     let same = || -> Result<(), String> {
-        let now = read(&snap.path)?;
+        let now = read_as(&snap.path, snap.euid)?;
         if now.real != *real || now.bytes != snap.bytes {
             return Err(changed());
         }
@@ -415,11 +461,26 @@ struct Walk<'a> {
     /// Reading the config may run a command, or not all of it is known.
     unsafe_to_run: bool,
     stack: Vec<PathBuf>,
+    euid: u32,
+    /// Why root does not read a part of it.
+    refused: Option<String>,
 }
 
 impl Walk<'_> {
     fn visit(&mut self, path: &Path, conditional: bool) {
-        let bytes = match contents(path) {
+        if fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return;
+        }
+        let real = match real_of(path, self.euid) {
+            Ok(real) => real,
+            Err(why) => {
+                if self.euid == 0 {
+                    self.refused.get_or_insert(why);
+                }
+                return self.unsafe_to_run = true;
+            }
+        };
+        let bytes = match contents(&real) {
             Ok(Some(b)) => b,
             Ok(None) => return,
             Err(_) => return self.unsafe_to_run = true,
@@ -494,21 +555,44 @@ impl Walk<'_> {
 
 /// Where ssh reads `name` first, and whether running `ssh -G` on this config
 /// is not safe (`Match exec`, or a part that cannot be followed).
-pub fn locate(root: &Path, name: &str) -> (Option<Located>, bool) {
+#[cfg(test)]
+fn locate(root: &Path, name: &str) -> (Option<Located>, bool) {
+    let (found, unsafe_to_run, _) = locate_as(root, name, euid());
+    (found, unsafe_to_run)
+}
+
+/// [`locate`](locate_as) for the user `euid`: the block, whether `ssh -G` must
+/// not run, and why root does not read a part of the config.
+pub fn locate_as(root: &Path, name: &str, euid: u32) -> (Option<Located>, bool, Option<String>) {
     let mut walk = Walk {
         name,
         ssh_dir: root.parent().unwrap_or(Path::new(".")),
         found: None,
         unsafe_to_run: false,
         stack: vec![root.to_path_buf()],
+        euid,
+        refused: None,
     };
     walk.visit(root, false);
-    (walk.found, walk.unsafe_to_run)
+    (walk.found, walk.unsafe_to_run, walk.refused)
 }
 
+/// [`locate_as`], or why nothing may be changed.
+fn all_of(root: &Path, name: &str, euid: u32) -> Result<(Option<Located>, bool), String> {
+    match locate_as(root, name, euid) {
+        (_, _, Some(why)) => Err(why),
+        (found, unsafe_to_run, None) => Ok((found, unsafe_to_run)),
+    }
+}
+
+/// `ssh -G` of `name` with `config`, given without a `\\?\` prefix where the
+/// plain path names the same file (Windows OpenSSH may not open one).
 pub fn check_argv(config: &Path, name: &str) -> Vec<OsString> {
     let mut argv: Vec<OsString> = ["ssh", "-G", "-F"].map(Into::into).into();
-    argv.push(config.into());
+    argv.push(match config.to_str() {
+        Some(text) => crate::platform::simplify_verbatim(text).into(),
+        None => config.into(),
+    });
     argv.extend(["--".into(), name.into()]);
     argv
 }
@@ -536,7 +620,7 @@ pub fn overridden(said: &str, new: &Fields) -> Vec<&'static str> {
 }
 
 /// How long `ssh -G` may take (a canonical host name is looked up).
-/// Under the 5 s a quit waits, so that a file can still be put back.
+/// Under the 10 s a quit waits, so that a file can still be put back.
 const CHECK_LIMIT: Duration = Duration::from_secs(4);
 
 /// Run `argv`, and kill it when it takes longer than `limit`. What it says
@@ -592,8 +676,14 @@ pub fn conditional_text() -> &'static str {
 
 /// The snapshot of the file the form read `name` from, if nothing of it has
 /// changed, and whether `ssh -G` must not run.
-fn as_seen(root: &Path, name: &str, file: &Path, seen: &[u8]) -> Result<(Snapshot, bool), String> {
-    let (found, unsafe_to_run) = locate(root, name);
+fn as_seen(
+    root: &Path,
+    name: &str,
+    file: &Path,
+    seen: &[u8],
+    euid: u32,
+) -> Result<(Snapshot, bool), String> {
+    let (found, unsafe_to_run) = all_of(root, name, euid)?;
     let found = found.ok_or_else(changed)?;
     if found.conditional {
         return Err(conditional_text().into());
@@ -601,7 +691,7 @@ fn as_seen(root: &Path, name: &str, file: &Path, seen: &[u8]) -> Result<(Snapsho
     if let Some(why) = found.block.refuse {
         return Err(why.text().into());
     }
-    let snap = read(file)?;
+    let snap = read_as(file, euid)?;
     if found.file != file || snap.bytes.as_deref() != Some(seen) {
         return Err(changed());
     }
@@ -615,15 +705,18 @@ fn check_copy(config: &Path, run: &Runner, name: &str, bytes: &[u8]) -> Result<R
     let at = |e| failed(config, e);
     let dir = config.parent().filter(|d| !d.as_os_str().is_empty());
     let mut tmp = tempfile::Builder::new()
-        .prefix(".hdir-check-")
+        .prefix(CHECK_PREFIX)
         .tempfile_in(dir.unwrap_or(Path::new(".")))
         .map_err(at)?;
     tmp.write_all(bytes).map_err(at)?;
     // (closed: ssh reads it; removed when dropped)
     let copy = tmp.into_temp_path();
-    Ok(match run(&check_argv(&copy, name)) {
+    let argv = check_argv(&copy, name);
+    Ok(match run(&argv) {
+        // (ssh names the copy as it was given it)
         Ran::Failed(why) => {
-            Ran::Failed(why.replace(&copy.display().to_string(), &config.display().to_string()))
+            let given = argv[3].to_string_lossy();
+            Ran::Failed(why.replace(&*given, &config.display().to_string()))
         }
         other => other,
     })
@@ -648,23 +741,29 @@ fn already_unreadable(why: &str) -> String {
 }
 
 #[cfg(test)]
+fn apply_gated(root: &Path, run: &Runner, op: &Op, gate: &Gate) -> Result<Option<String>, String> {
+    apply_as(root, run, op, gate, euid())
+}
+
+#[cfg(test)]
 fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, String> {
     apply_gated(root, run, op, &Gate::default())
 }
 
-pub fn apply_gated(
+pub fn apply_as(
     root: &Path,
     run: &Runner,
     op: &Op,
     gate: &Gate,
+    euid: u32,
 ) -> Result<Option<String>, String> {
     let (snap, unsafe_to_run, text, checked) = match op {
         Op::Add(new) => {
-            let (found, unsafe_to_run) = locate(root, &new.name);
+            let (found, unsafe_to_run) = all_of(root, &new.name, euid)?;
             if found.is_some() {
                 return Err(ssh_edit::exists(&new.name));
             }
-            let snap = read(root)?;
+            let snap = read_as(root, euid)?;
             let old = utf8(snap.bytes.as_deref().unwrap_or_default())?;
             let text = ssh_edit::add(old, new)?;
             (snap, unsafe_to_run, text, (new.name.as_str(), Some(new)))
@@ -675,15 +774,15 @@ pub fn apply_gated(
             file,
             seen,
         } => {
-            let (snap, unsafe_to_run) = as_seen(root, name, file, seen)?;
-            if new.name != *name && locate(root, &new.name).0.is_some() {
+            let (snap, unsafe_to_run) = as_seen(root, name, file, seen, euid)?;
+            if new.name != *name && all_of(root, &new.name, euid)?.0.is_some() {
                 return Err(ssh_edit::exists(&new.name));
             }
             let text = ssh_edit::edit(utf8(seen)?, name, new)?;
             (snap, unsafe_to_run, text, (new.name.as_str(), Some(new)))
         }
         Op::Delete { name, file, seen } => {
-            let (snap, unsafe_to_run) = as_seen(root, name, file, seen)?;
+            let (snap, unsafe_to_run) = as_seen(root, name, file, seen, euid)?;
             let text = ssh_edit::delete(utf8(seen)?, name)?;
             (snap, unsafe_to_run, text, (name.as_str(), None))
         }
@@ -698,6 +797,14 @@ pub fn apply_gated(
     // The config itself is checked as a copy before anything is written. An
     // included file cannot be: `-F` has to name the config.
     let main = snap.path == root;
+    // where its links lead, as looked at: ssh and the backup get these paths
+    let config = real_of(root, euid)?;
+    let backup = backup_path(&snap.path, root);
+    let folder = backup.parent().unwrap_or(Path::new("."));
+    let backup = real_of(folder, euid)?.join(backup.file_name().unwrap_or_default());
+    if let Some(dir) = config.parent() {
+        sweep_checks(dir, euid, SystemTime::now());
+    }
     let mut said = None;
     if main && !unsafe_to_run {
         make_folder(&snap.real).map_err(|e| failed(&snap.real, e))?;
@@ -719,7 +826,7 @@ pub fn apply_gated(
             ran => said = Some(ran),
         }
     }
-    replace(&snap, &backup_path(&snap.path, root), text.as_bytes(), gate)?;
+    replace(&snap, &backup, text.as_bytes(), gate)?;
     let skipped = |why: &str| {
         Some(crate::tr!(
             "ssh -G 확인 건너뜀 ({why})",
@@ -732,7 +839,7 @@ pub fn apply_gated(
             "Match exec, or an Include hdir cannot follow",
         )));
     }
-    let argv = check_argv(root, name);
+    let argv = check_argv(&config, name);
     match said.unwrap_or_else(|| run(&argv)) {
         Ran::Missing => Ok(skipped(crate::i18n::t("ssh 없음", "no ssh here"))),
         Ran::TimedOut => Ok(skipped(crate::i18n::t(
@@ -755,9 +862,7 @@ pub fn apply_gated(
                 let file = snap.real.display();
                 let why = first_lines(&why);
                 let before = match snap.bytes {
-                    Some(_) => rolling(&backup_path(&snap.path, root))
-                        .display()
-                        .to_string(),
+                    Some(_) => rolling(&backup).display().to_string(),
                     None => crate::i18n::t("(없던 파일)", "(there was no file)").to_string(),
                 };
                 crate::tr!(
@@ -1323,5 +1428,175 @@ mod tests {
         assert_eq!(text(&root), "old");
         let left = names(root.parent().unwrap());
         assert_eq!(left, ["config", "config.bak", "config.bak.1"]);
+    }
+    /// hdir as root (a fake one: the files are ours, so their links are not
+    /// root's) writes nothing for any change, and says why.
+    #[cfg(unix)]
+    #[track_caller]
+    fn root_is_refused(root: &Path, ops: &[Op]) {
+        let (run, asked) = says(Ran::Said(String::new()));
+        for op in ops {
+            let why = apply_as(root, &run, op, &Gate::default(), 0).unwrap_err();
+            assert!(why.contains("root"), "{why}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn changes(root: &Path) -> [Op; 3] {
+        let found = locate(root, "web").0.unwrap();
+        [
+            Op::Add(fields("b", "")),
+            Op::Edit {
+                name: "web".into(),
+                new: fields("web", "w"),
+                file: found.file.clone(),
+                seen: found.bytes.clone(),
+            },
+            Op::Delete {
+                name: "web".into(),
+                file: found.file,
+                seen: found.bytes,
+            },
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_does_not_write_through_a_users_config_link() {
+        let (t, root) = home();
+        let target = t.path().join("system 파일");
+        fs::write(&target, "Host web\n").unwrap();
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        assert!(read_as(&root, 0).unwrap_err().contains("root"));
+        let anyone = read_as(&root, 501).unwrap();
+        assert_eq!(anyone.bytes.as_deref(), Some(&b"Host web\n"[..]));
+        root_is_refused(&root, &changes(&root));
+        assert_eq!(text(&target), "Host web\n");
+        assert_eq!(names(root.parent().unwrap()), ["config"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_does_not_go_into_a_linked_ssh_folder() {
+        let (t, root) = home();
+        let real = t.path().join("elsewhere");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config"), "Host web\n").unwrap();
+        fs::remove_dir(root.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, root.parent().unwrap()).unwrap();
+        assert!(read_as(&root, 0).unwrap_err().contains("root"));
+        root_is_refused(&root, &changes(&root));
+        assert_eq!(text(&real.join("config")), "Host web\n");
+        assert_eq!(names(&real), ["config"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_does_not_include_through_a_users_link() {
+        for (include, link) in [("mine", "mine"), ("d/*", "d")] {
+            let (t, root) = home();
+            let dir = t.path().join("theirs");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("hosts"), "Host web\n").unwrap();
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            fs::write(&root, format!("Include {include}\n")).unwrap();
+            let to = if link == "d" {
+                dir.clone()
+            } else {
+                dir.join("hosts")
+            };
+            std::os::unix::fs::symlink(to, root.with_file_name(link)).unwrap();
+            assert!(locate_as(&root, "web", 501).0.is_some());
+            root_is_refused(&root, &changes(&root));
+            assert_eq!(text(&dir.join("hosts")), "Host web\n");
+            assert_eq!(text(&root), format!("Include {include}\n"));
+            assert_eq!(names(&dir), ["hosts"]);
+            assert_eq!(names(root.parent().unwrap()).len(), 2);
+        }
+    }
+
+    /// A file of ours in `dir`, last written `age` ago.
+    fn aged(dir: &Path, name: &str, age: u64) -> PathBuf {
+        let path = dir.join(name);
+        let file = fs::File::create(&path).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(age);
+        file.set_modified(then).unwrap();
+        path
+    }
+
+    #[test]
+    fn only_our_old_check_copies_are_taken_away() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let old = 2 * 60 * 60;
+        // a name as hdir makes them
+        let made = tempfile::Builder::new()
+            .prefix(".hdir-check-")
+            .tempfile_in(dir)
+            .unwrap();
+        let (file, stale) = made.keep().unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(old))
+            .unwrap();
+        drop(file);
+        let kept = [
+            aged(dir, ".hdir-check-abc12", old),
+            aged(dir, ".hdir-check-abc1234", old),
+            aged(dir, ".hdir-check-ab.c12", old),
+            aged(dir, ".hdir-abc123", old),
+            aged(dir, "hdir-check-abc123", old),
+            aged(dir, ".hdir-check-fresh1", 59 * 60),
+        ];
+        fs::create_dir(dir.join(".hdir-check-folder")).unwrap();
+        let now = SystemTime::now();
+        // another user's
+        #[cfg(unix)]
+        {
+            sweep_checks(dir, euid() + 1, now);
+            assert!(stale.exists());
+        }
+        sweep_checks(dir, euid(), now);
+        assert!(!stale.exists());
+        for p in kept {
+            assert!(p.exists(), "{p:?}");
+        }
+        assert!(dir.join(".hdir-check-folder").exists());
+        // a link of that name, and what it points to (all old by then)
+        #[cfg(unix)]
+        {
+            let target = aged(dir, "target", old);
+            let link = dir.join(".hdir-check-link12");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            sweep_checks(dir, euid(), now + Duration::from_secs(old));
+            assert!(link.symlink_metadata().is_ok() && target.exists());
+        }
+    }
+
+    #[test]
+    fn a_save_takes_old_check_copies_away() {
+        let (_t, root) = home();
+        fs::write(&root, "Host a\n").unwrap();
+        let ssh = root.parent().unwrap();
+        aged(ssh, ".hdir-check-Old123", 2 * 60 * 60);
+        apply(&root, &fine(), &Op::Add(fields("web", "w"))).unwrap();
+        assert!(!ssh.join(".hdir-check-Old123").exists());
+    }
+    /// Windows OpenSSH may not open a `\\?\` path.
+    #[test]
+    fn ssh_gets_no_verbatim_path() {
+        for (given, told) in [
+            (
+                r"\\?\C:\Users\홍 길동\.ssh\config",
+                r"C:\Users\홍 길동\.ssh\config",
+            ),
+            (r"\\?\UNC\srv\share\it's\config", r"\\srv\share\it's\config"),
+            (r"C:\x\config", r"C:\x\config"),
+            (r"\\srv\share\config", r"\\srv\share\config"),
+            (r"\\?\Volume{1}\config", r"\\?\Volume{1}\config"),
+            ("/home/a b/.ssh/config", "/home/a b/.ssh/config"),
+        ] {
+            let argv = check_argv(Path::new(given), "web");
+            assert_eq!(argv[3], OsString::from(told), "{given}");
+        }
     }
 }

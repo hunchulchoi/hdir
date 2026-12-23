@@ -6683,10 +6683,9 @@ impl App {
         let left = end.saturating_duration_since(Instant::now());
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
-        let saved = self.finish_server_write(end, err);
         let over = self.finish_jobs_by(end);
         let problems = std::mem::take(&mut self.quit_problems);
-        let clean = saved && clean && problems.is_empty();
+        let clean = clean && problems.is_empty();
         for p in &problems {
             let _ = writeln!(
                 err,

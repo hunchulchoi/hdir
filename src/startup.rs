@@ -249,6 +249,7 @@ fn steps() -> Vec<Step> {
         ("place", place),
         ("cwd", cwd),
         ("zoxide", zoxide),
+        ("save", save),
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
@@ -360,6 +361,14 @@ fn place(q: &mut Quit) {
 /// Only a hint for another program's database: a miss is not reported.
 fn zoxide(q: &mut Quit) {
     q.app.flush_zoxide(ZOXIDE_WAIT);
+}
+
+/// A server being saved gets longer than the other jobs: what ssh rejects in
+/// an included file is put back only after its check.
+fn save(q: &mut Quit) {
+    let by = hurry(&mut q.by, q.stopped);
+    let limit = wait_left(by, Duration::from_secs(10));
+    q.ok &= q.app.quit_server_write(limit, &mut std::io::stderr());
 }
 
 /// One wait for everything the quit stopped: a cancelled copy removes its
@@ -751,6 +760,7 @@ mod tests {
                 "place",
                 "cwd",
                 "zoxide",
+                "save",
                 "jobs",
                 "notices",
                 "uploads",

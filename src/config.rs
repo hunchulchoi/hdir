@@ -1048,7 +1048,7 @@ pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
 /// [`real_config_path`] for the user `euid`. Root goes exactly where the
 /// links that were looked at lead: asked again, they could be others.
 #[cfg(unix)]
-fn real_path_as(path: &Path, euid: u32) -> Result<PathBuf, String> {
+pub(crate) fn real_path_as(path: &Path, euid: u32) -> Result<PathBuf, String> {
     if euid != 0 {
         return followed(path);
     }

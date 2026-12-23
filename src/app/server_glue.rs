@@ -48,6 +48,8 @@ pub(super) enum Done {
         want: Want,
         name: String,
         found: Option<Box<Located>>,
+        /// Why root does not read a part of the config.
+        refused: Option<String>,
     },
     /// A `[[servers]]` entry of `config.toml`.
     Entry {
@@ -84,6 +86,8 @@ pub(crate) struct ServerUi {
     pub(super) reread: bool,
     /// A job that takes longer is given up.
     pub(super) limit: std::time::Duration,
+    /// Who hdir runs as (tests play root).
+    pub(super) user: u32,
 }
 
 impl ServerUi {
@@ -122,6 +126,7 @@ impl Default for ServerUi {
             editing: false,
             reread: false,
             limit: std::time::Duration::from_secs(15),
+            user: ssh_store::euid(),
         }
     }
 }
@@ -306,7 +311,7 @@ impl App {
         // (two: one given up, and one that still works)
         let free = self.server_ui.job.is_none();
         let Some(done) = free.then(|| Worker::start(count, 2)).flatten() else {
-            self.status = Some(busy_text().into());
+            self.status = Some(self.server_busy_text().into());
             return false;
         };
         let (tx, rx) = mpsc::channel();
@@ -334,6 +339,17 @@ impl App {
         }
     }
 
+    fn server_busy_text(&self) -> &'static str {
+        if self.server_ui.saving() {
+            crate::i18n::t(
+                "이전 저장이 끝나지 않았음",
+                "The previous save has not finished",
+            )
+        } else {
+            busy_text()
+        }
+    }
+
     /// The job ended without an answer: say why, in the form if it waits.
     fn server_job_failed(&mut self, why: &str) {
         self.status = Some(why.to_string());
@@ -345,11 +361,8 @@ impl App {
 
     /// For the quit: wait until `end` for a save or delete under way, so that
     /// a file ssh rejects is still put back. `false` = it did not end well.
-    pub(super) fn finish_server_write(
-        &mut self,
-        end: Instant,
-        err: &mut dyn std::io::Write,
-    ) -> bool {
+    pub fn quit_server_write(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        let end = Instant::now() + timeout;
         while self.server_ui.saving() {
             let Some(rx) = &self.server_ui.job else {
                 break;
@@ -391,9 +404,15 @@ impl App {
             self.status = Some(no_config().into());
             return;
         };
+        let user = self.server_ui.user;
         self.spawn_server_job(false, move |_| {
-            let found = ssh_store::locate(&root, &name).0.map(Box::new);
-            Done::Host { want, name, found }
+            let (found, _, refused) = ssh_store::locate_as(&root, &name, user);
+            Done::Host {
+                want,
+                name,
+                found: found.map(Box::new),
+                refused,
+            }
         });
     }
 
@@ -488,12 +507,13 @@ impl App {
             return false;
         };
         let run = Arc::clone(&self.server_ui.run);
+        let user = self.server_ui.user;
         let deleted = matches!(op, Op::Delete { .. });
         self.spawn_server_job(true, move |gate| Done::Wrote {
             name,
             panel,
             deleted,
-            result: ssh_store::apply_gated(&root, &run, &op, gate),
+            result: ssh_store::apply_as(&root, &run, &op, gate, user),
             hosts: crate::servers::load_ssh_config(&root),
         })
     }
@@ -515,9 +535,10 @@ impl App {
             };
             if !self.write_servers(op, name.clone(), panel) {
                 let shown = crate::search_view::clean(&name);
+                let why = self.server_busy_text();
                 self.status = Some(crate::tr!(
-                    "다른 작업 중이라 삭제하지 않음: {shown}",
-                    "Another job is under way: {shown} was not deleted"
+                    "{why}: {shown} 삭제하지 않음",
+                    "{why}: {shown} was not deleted"
                 ));
             }
         }
@@ -553,7 +574,18 @@ impl App {
         };
         self.server_ui.job = None;
         match done {
-            Done::Host { want, name, found } => self.host_found(want, &name, found),
+            Done::Host {
+                name,
+                refused: Some(why),
+                ..
+            } => {
+                if self.answer_is_wanted(&name) {
+                    self.status = Some(why);
+                }
+            }
+            Done::Host {
+                want, name, found, ..
+            } => self.host_found(want, &name, found),
             Done::Entry { name, file, line } => {
                 if self.answer_is_wanted(&name) {
                     self.open_server_file(&file, line);

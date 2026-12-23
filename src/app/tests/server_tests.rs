@@ -576,7 +576,7 @@ fn quitting_in_the_check_of_the_main_config_writes_nothing() {
     let mut h = home("Host a\n");
     let answer = saving(&mut h);
     let mut err = Vec::new();
-    h.app.quit_jobs(Duration::from_millis(50), &mut err);
+    h.app.quit_server_write(Duration::from_millis(50), &mut err);
     answer.send(Ran::Said(String::new())).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(h.text(), "Host a\n");
@@ -607,7 +607,7 @@ fn quitting_waits_for_an_included_file_to_be_put_back() {
         answer.send(Ran::Said(String::new())).unwrap();
     });
     let mut err = Vec::new();
-    h.app.quit_jobs(Duration::from_secs(30), &mut err);
+    h.app.quit_server_write(Duration::from_secs(30), &mut err);
     assert_eq!(fs::read_to_string(&more).unwrap(), "Host web\n");
     later.join().unwrap();
 }
@@ -673,4 +673,97 @@ fn a_job_speaks_the_language_of_the_screen() {
     });
     let lang = heard.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(lang == Lang::En);
+}
+
+/// hdir as root: a config that is a user's link is not written, and both the
+/// form and the status say why.
+#[cfg(unix)]
+#[test]
+fn root_is_told_why_a_linked_config_is_left_alone() {
+    let mut h = home("");
+    let real = h.t.path().join("real");
+    fs::write(&real, TWO).unwrap();
+    fs::remove_file(&h.ssh).unwrap();
+    std::os::unix::fs::symlink(&real, &h.ssh).unwrap();
+    h.app.server_ui.user = 0;
+    on(&mut h.app, "web");
+    press(&mut h.app, KeyCode::Delete);
+    until(&mut h.app, |a| {
+        a.status.as_ref().is_some_and(|s| s.contains("root"))
+    });
+    assert!(h.app.dialog.is_none());
+    press(&mut h.app, KeyCode::Esc);
+    on(&mut h.app, "로컬");
+    choose(&mut h.app, "추가");
+    form(&mut h.app);
+    keys(&mut h.app, "new");
+    save(&mut h.app);
+    let shown = h.app.server_ui.form.as_ref().expect("the form stays");
+    assert!(
+        shown.error.as_deref().unwrap().contains("root"),
+        "{shown:?}"
+    );
+    assert_eq!(fs::read_to_string(&real).unwrap(), TWO);
+}
+
+/// An included file written, and `ssh -G` not yet done.
+fn writing(h: &mut Home) -> (std::sync::mpsc::Sender<Ran>, PathBuf) {
+    let more = h.ssh.with_file_name("more");
+    fs::write(&more, "Host web\n").unwrap();
+    let answer = held(&mut h.app);
+    on(&mut h.app, "web");
+    choose(&mut h.app, "편집");
+    form(&mut h.app);
+    press(&mut h.app, KeyCode::Tab);
+    keys(&mut h.app, "new");
+    h.app
+        .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let start = Instant::now();
+    while fs::read_to_string(&more).unwrap() == "Host web\n" {
+        assert!(start.elapsed() < Duration::from_secs(30), "not written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (answer, more)
+}
+
+#[test]
+fn quitting_gives_a_running_save_ten_seconds() {
+    let mut h = home("Include more\n");
+    let (answer, more) = writing(&mut h);
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5500));
+        let _ = answer.send(Ran::Failed("bad".into()));
+        let _ = answer.send(Ran::Said(String::new()));
+    });
+    crate::startup::finish(&mut h.app, None, Ok(()));
+    assert_eq!(fs::read_to_string(&more).unwrap(), "Host web\n");
+    later.join().unwrap();
+}
+
+#[test]
+fn an_edit_during_a_save_that_hangs_is_refused_as_such() {
+    let mut h = home("Include more\n");
+    let (answer, more) = writing(&mut h);
+    h.app.server_ui.limit = Duration::ZERO;
+    for _ in 0..5 {
+        h.app.tick();
+    }
+    let written = fs::read_to_string(&more).unwrap();
+    press(&mut h.app, KeyCode::Esc);
+    press(&mut h.app, KeyCode::Delete);
+    let status = h.app.status.clone().unwrap_or_default();
+    assert!(status.contains("이전 저장"), "{status}");
+    assert_eq!(fs::read_to_string(&more).unwrap(), written);
+    drop(answer);
+}
+
+#[test]
+fn quitting_past_a_write_says_to_check_the_config() {
+    let mut h = home("Include more\n");
+    let (answer, _) = writing(&mut h);
+    let mut err = Vec::new();
+    assert!(!h.app.quit_server_write(Duration::from_millis(50), &mut err));
+    let said = String::from_utf8(err).unwrap();
+    assert!(said.contains("확인하세요"), "{said}");
+    drop(answer);
 }
