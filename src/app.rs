@@ -13559,6 +13559,7 @@ impl App {
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 self.settings = *settings;
+                self.settings_reloaded();
                 self.start_history();
                 // a set the new config no longer has falls back to the default
                 let sets = self.settings.columns.len();
