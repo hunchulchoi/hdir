@@ -99,7 +99,7 @@
 | stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%ct%x00%gs` | 10초 | 1 MiB |
 
 - 상태는 저장소 전체를 본다(지금의 배지는 패널 폴더 아래만).
-- 하위 저장소는 배지처럼 `=all`로 숨기면 안 된다. **stage된 하위 저장소 변경까지 사라져**(측정) 목록에 없는 것을 커밋하게 된다. `=dirty`는 해시가 바뀐 것만 보이고, 하위 저장소에 심은 필터를 실행하지 않았다(측정. `=none`은 실행했다).
+- 하위 저장소는 배지처럼 `=all`로 숨기면 안 된다. **stage된 하위 저장소 변경까지 사라져**(측정) 목록에 없는 것을 커밋하게 된다. `=dirty`는 해시가 바뀐 것만 보이고, 하위 저장소에 심은 clean 필터를 실행하지 않았다. `=none`은 실행했다(측정, git 2.53 Linux와 Apple git 2.54). 조건: 하위 저장소에서 필터가 걸린 파일이 **크기는 같고 내용이 다를 때**다. 크기가 다르면 git이 내용을 읽지 않고 바뀐 것으로 보므로 `=none`에서도 실행되지 않는다.
 - **diff는 git에게 시키지 않는다.** 상태(v2)와 `diff-tree --raw`가 양쪽 내용의 해시를 준다. hdir가 `cat-file`로 내용을 받고 `diff::diff_strings`로 비교한다. 작업 폴더 쪽은 hdir가 `cloud::open_here`로 직접 읽는다.
   - 얻는 것: 외부 diff, textconv, 색, 사용자의 `diff.*` 설정이 끼어들 자리가 없다. 경로를 인자로 넘기지 않는다. 화면을 새로 만들지 않는다.
   - 잃는 것: `core.autocrlf`를 쓰면 "줄 끝이 다름" 표시가 나올 수 있다. 필터를 거치는 파일(git-lfs)은 저장소 쪽이 포인터라 전체가 다르게 보인다. 이때는 포인터임을 알아보고 "git-lfs 파일"이라고 적는다.
@@ -147,7 +147,7 @@
   | promisor의 `uploadpack` (없는 내용) | `cat-file`이 실행 | `cat-file`, `diff-tree`, `status`: 실행 안 함 |
   | 외부 diff, textconv | `diff`가 실행 | `diff`를 쓰지 않음 |
 
-  페이저, `core.sshCommand`, 훅 폴더도 심었고 아무것도 실행되지 않았지만, 이 셋은 보통 명령이 실행하는지 따로 보지 않았다.
+  `core.sshCommand`는 없는 내용을 읽는 `cat-file`이 실행했고, 창의 `cat-file`은 실행하지 않았다. 훅 폴더의 `post-index-change`는 그냥 `git status`가 실행했고, 창의 `status`는 실행하지 않았다. 페이저는 터미널에 쓸 때만 켜져 대조하지 못했으므로 근거로 삼지 않는다.
 
 ### 허용 목록에 걸리는 저장소
 
@@ -156,6 +156,7 @@
 1. **목록 넓히기** (PR 1a, 이 문서와 함께): `branch.*.{base,description,pushremote,vscode-merge-base,gh-merge-base}`, `push.autosetupremote`, `remote.*.gh-resolved`, `fetch.prune`, `commit.gpgsign`, `core.hookspath`(훅 폴더를 끄는 인자와 함께). 값이 프로그램 이름이 아니거나 보기에서 쓰이지 않는 키만이다. 배지도 함께 좋아진다. 키마다 테스트를 둔다.
 2. **믿고 열기**: 그래도 걸리면 키 이름을 보이고 묻는다. 믿으면 허용 목록만 건너뛰고 "끄기"는 그대로 한다. 위 표가 그 경우다. 허용 목록은 우리가 모르는 키에 대비한 겹이므로 저절로 건너뛰지 않는다.
    - 믿은 저장소는 상태 폴더의 파일(0600)에 경로와 걸린 설정의 해시로 적는다. 해시는 키 이름과 **값**을 함께 넣어 만들고 값 자체는 적지 않는다. 키가 늘거나 `core.sshCommand` 같은 키의 값이 바뀌면 다시 묻는다. 배지는 이 기록을 쓰지 않는다.
+   - `core.worktree`가 저장소 밖을 가리키면 믿어도 열지 않는다. 저장소가 고른 다른 폴더의 파일을 보고 바꾸게 되기 때문이다. `rev-parse --show-toplevel`이 패널 폴더를 담고 있지 않으면 거절한다.
 
 ## 5. 단계 2: 바꾸기
 
@@ -168,13 +169,24 @@
 | unstage | `reset -q -- <경로>` | clean, `post-index-change` |
 | 커밋 | `commit -F <파일> --cleanup=whitespace` | clean, `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-index-change`, `reference-transaction` |
 | 전환 | `switch <브랜치>`, 원격이면 `switch -c <이름> --track <원격/이름>` | clean, smudge, `post-checkout`, `post-index-change`, `reference-transaction` |
-| 새 브랜치 | `switch -c <이름>` | `post-checkout`, `reference-transaction` |
+| 새 브랜치 | `switch -c <이름>` (이름은 `check-ref-format --branch`로 먼저 확인) | `post-checkout`, `reference-transaction` |
 | stash | `stash push -m <메시지>` (`-u`는 고르기) | clean, smudge, `post-index-change`, `reference-transaction` |
 | 꺼내기 | `stash apply <해시>` 뒤 `stash drop` | 위와 같음 |
 | 변경 버리기 | 휴지통으로 옮긴 뒤 `restore --worktree -- <경로>` | smudge, `post-checkout`, `post-index-change` |
 
 - unstage에 `restore --staged`를 쓰지 않는다. 첫 커밋 전에는 실패하고, `reset -- <경로>`는 된다(측정).
 - 경로는 `--literal-pathspecs`와 `--pathspec-from-file=<0600 임시 파일> --pathspec-file-nul`로 넘긴다. `*`, `:(top)x`, `-n`, 줄바꿈과 따옴표가 든 한글 이름이 그 파일 하나로만 처리됐다(측정). 명령줄 길이도 문제되지 않는다.
+
+### 저장소에서 온 이름을 인자로 쓸 때
+
+원격과 브랜치의 이름은 저장소가 정한다. `[remote "--upload-pack=touch X"]`가 있는 저장소에서 이름을 그대로 넘긴 `git fetch`는 `touch X`를 실행했다(측정). pull과 push(`--receive-pack`)도 같다. `refs/heads/-x`, `refs/heads/--detach`라는 브랜치도 만들 수 있다(측정). 단계 2와 3의 모든 명령에 적용한다.
+
+- `-`로 시작하는 이름은 쓰지 않는다. 목록에는 보이고, 고르면 이유를 알린다.
+- 원격은 `git remote`의 목록에 있고 url이 있는 이름만 쓴다. 사용자가 친 이름이나 `branch.*.remote`의 값(주소일 수 있음)을 그대로 넘기지 않는다.
+- 그래도 이름 앞에 `--`를 둔다. 하나를 빠뜨려도 다른 하나가 막는다. `fetch -- <이름>`은 실행하지 않았다(측정).
+- 커밋과 stash는 이름이 아니라 해시로 넘긴다. 해시는 16진수 40자 또는 64자만 받는다. `stash drop`에는 hdir가 만든 `stash@{숫자}`만 넘긴다.
+- push의 대상은 `refs/heads/`로 시작하는 전체 이름이다.
+- 단계 1의 명령에는 이름이 들어가지 않는다. 모두 해시와 고정된 글자다.
 
 ### 훅과 필터: 실행한다
 
@@ -206,6 +218,7 @@
 - hdir에는 여러 줄 입력이 없어 본문 칸을 새로 만든다(줄 나누기, 붙여넣기, 커서 이동만). Tab으로 버튼에 간다. Ctrl 키가 필요 없다.
 - `편집기로`는 지금의 메시지를 파일에 담아 `$EDITOR`로 연다. 돌아오면 폼에 들어온다.
 - 메시지는 0600 임시 파일로 넘긴다. `ps`에 보이지 않는다. `#`으로 시작하는 줄도 남는다(측정). `-c i18n.commitEncoding=UTF-8`을 함께 준다.
+- **커밋 직전에** stage된 목록(경로, 모드, 해시)을 다시 읽는다. 폼을 열 때와 다르면 커밋하지 않고 달라진 파일을 보이고 다시 묻는다. 그사이 다른 터미널이 stage한 것을 보지 않고 커밋하지 않기 위해서다. 다시 읽고 커밋하는 사이의 짧은 틈은 남는다.
 - 실패하면 폼과 메시지가 남고, 훅의 출력을 보인다. 메시지는 창을 닫아도 hdir가 끝날 때까지 기억한다.
 - stage된 것이 없으면 폼을 열지 않고 알린다. 병합·rebase 중에는 커밋을 막고 터미널에서 하라고 한다.
 
@@ -226,6 +239,7 @@
 
 - 확인 창에 파일 이름(많으면 10개와 나머지 수)을 보이고, 기본 선택은 취소다.
 - **지금 내용을 휴지통으로 옮긴 뒤 되돌린다.** git에는 stage하지 않은 내용의 사본이 없어 그냥 되돌리면 찾을 수 없다. 추적 안 하는 파일은 휴지통으로 가는 것이 전부다.
+- 추적 안 하는 폴더(`notes/` 한 줄)에는 `.env` 같은 **무시된 파일**이 함께 있을 수 있고, 폴더를 옮기면 그것도 간다. 확인 창에 폴더 안의 파일 수와, 무시된 파일의 수와 이름을 따로 보인다(`status --ignored=matching --untracked-files=all -- <폴더>`).
 - 휴지통에 넣지 못하면 버리지 않는다. 되돌리기에 실패하면 휴지통에 있다고 알린다.
 - stage한 변경과 충돌은 버리지 않는다. 먼저 unstage하게 한다.
 - stash 버리기도 묻고, 버린 stash의 해시를 상태 줄에 남긴다. `git stash apply <해시>`로 한동안 되살릴 수 있다.
@@ -234,14 +248,15 @@
 
 | 동작 | 명령 |
 |---|---|
-| fetch | `fetch <원격>` |
-| pull | `pull --ff-only <원격> <브랜치>` |
-| push | `push <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
+| fetch | `fetch --no-recurse-submodules -- <원격>` |
+| pull | `pull --ff-only --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>` |
+| push | `push --no-follow-tags --recurse-submodules=no -- <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위에 `-u`. 원격이 여럿이면 고른다 |
 
 - pull: 사용자 설정이 `pull.rebase=true`여도 `--ff-only`는 갈라진 기록을 바꾸지 않고 거절했다(측정).
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
-- push 전에 원격 이름, 주소(비밀번호 부분은 가림), 브랜치, 커밋 수를 보이고 묻는다.
+- 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).
+- push 전에 원격 이름, **실제로 가는 주소**, 브랜치, 커밋 수를 보이고 묻는다. push는 `url`이 아니라 `pushurl`로 가고 여러 곳일 수 있다. `remote get-url --push --all -- <원격>`(`pushInsteadOf` 포함)의 결과를 모두 보이고, fetch 주소와 다르면 다르다고 적는다. 주소의 비밀번호 부분은 가린다. 측정에서도 `pushurl`이 둘이면 두 곳 모두에 올라갔다.
 - §5의 첫 쓰기 전 확인이 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.
 
 ### 터미널 `hdir`
@@ -300,7 +315,8 @@
 | PR | 내용 | 줄 (테스트 포함) |
 |---|---|---|
 | 1a | 허용 목록 넓히기 (배지에도 적용) | 200 |
-| 1b | `git.rs`, 실행기, "볼 수 없을 때", 믿고 열기 | 1,300 |
+| 1b | `git.rs`, 실행기, "볼 수 없을 때"의 판정 | 1,300 |
+| 1b-2 | 믿고 열기 (질문 2의 답을 받은 뒤, 1c와 함께일 수 있음) | 300 |
 | 1c | 창, 변경 목록, diff, 키와 메뉴 | 2,000 |
 | 1d | 기록, 브랜치, stash 목록 | 1,300 |
 | 2a | stage, unstage, 첫 쓰기 전 확인 | 1,000 |
