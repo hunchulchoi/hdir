@@ -265,16 +265,16 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases | FeedPanel
         | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | CompareFiles | QuickView | ThirdColumn | FollowLog | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
-        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel
-        | CopyPathMenu | ToggleExec | Chmod | Chown => None,
+        | Properties | CompareFiles | QuickView | ThirdColumn | PanelCount | FollowLog
+        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
+        | CompareChecksum | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip
+        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob
+        | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
+        | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm
+        | Cancel | CopyPathMenu | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -291,12 +291,12 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | Tree | FindFiles | FileJump | DirJump | Aliases | CommandPalette | FeedPanel
         | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | FollowLog
-        | DiskUsage | Monitor | SystemMonitor | Docker | Services | GoToPath | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
+        | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | PanelCount
+        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | GoToPath
+        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
+        | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
         | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
         | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1

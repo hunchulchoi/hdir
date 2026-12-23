@@ -232,10 +232,10 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `w` | 작업 목록 | `D` | 영구 삭제 |
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다).
 
@@ -623,6 +623,19 @@ Checksum and compare checksums (leader key) and the properties window check the 
 
 For a folder the properties window (Alt+I) also shows the total size of the files, the size on disk (not on Windows) and the number of files and folders, counted on a worker like the disk usage pane (links not followed, other file systems not entered, hard links once, cloud folders below it and folders not downloaded left out and named; a cloud folder itself is counted); the numbers grow while `counting…` is shown, and closing the window stops the count. A folder on a server shows the one size its `du` gives.
 
+### 한 패널 (좁은 화면)
+
+터미널 너비가 80칸보다 좁으면 활성 패널만 전체 너비로 보여 줍니다(80칸부터는 두 패널). 클래식 화면은 경로 줄 맨 앞에, 개발 모드는 패널 테두리 제목에 `1/2`(왼쪽) 또는 `2/2`(오른쪽)를 붙입니다. Tab으로 다른 쪽을 봅니다. 복사·이동의 대상은 그대로 안 보이는 쪽 패널이고 확인창에 대상 경로가 나옵니다. 창을 넓히면 두 패널이 폴더·커서·선택 그대로 돌아옵니다.
+
+- `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
+- 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스는 한 패널일 때 전체 화면이 됩니다.
+- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
+
+### One panel (narrow terminals)
+
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker and services take the whole screen. When the other panel is not visible (one panel, or quick view or a side view in its place), an alias with `{other}` shows the expanded command and asks first.
+
 ### 내려받지 않은 클라우드 파일
 
 OneDrive, iCloud Drive 같은 곳의 파일 중 내용이 이 컴퓨터에 없는 것(macOS dataless, Windows의 `RECALL_ON_DATA_ACCESS`·`RECALL_ON_OPEN`·`OFFLINE` 속성)은 읽는 것만으로 내려받기가 시작됩니다. 그래서 커서를 따라 저절로 읽는 곳은 이런 파일을 열지 않고 `내려받지 않은 클라우드 파일`(폴더는 `내려받지 않은 클라우드 폴더`)이라고만 보여 줍니다: 빠른 보기, 정보 열, 개발 모드 미리보기(앞뒤 항목 미리 읽기 포함; 파일·이미지 정보도 같은 읽기에서 나옵니다), 외부 미리보기 명령(`[[preview]]`, 실행하지 않음), 파일 찾기 결과의 미리보기, 내려받지 않은 압축 파일 안 항목의 미리보기. 직접 시킨 일(F3 보기, F4 편집, 복사·이동, 체크섬과 체크섬 비교)은 그대로 내려받습니다. 파일 찾기의 내용 검색은 이런 파일을 읽지 않고 `읽지 못함`에 셉니다(이름 검색에는 나옵니다). 폴더 비교의 내용 비교도 읽지 않고, 크기와 시간이 같으면 `=` 대신 `?`(확인 못 함)로 두며 상태 줄에 개수를 적습니다(시간이 다르면 지금처럼 새로운 쪽을 표시). 다운로드 정리의 중복 검사는 이런 파일을 열거나 비교하지 않고 `[클라우드]`로 표시합니다. 속성 보기는 내용을 읽지 않고 알 수 있는 것만 보여 줍니다. Linux에는 이런 표시가 없어 해당하지 않습니다.
@@ -768,6 +781,8 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
+# 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
+single_panel_width = 80
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]

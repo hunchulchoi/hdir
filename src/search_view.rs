@@ -933,6 +933,20 @@ pub(crate) fn clean(s: &str) -> String {
         .collect()
 }
 
+/// Unsafe characters written out (`\n`, `\t`, `\u{202e}`), for a text that
+/// must name exactly what it stands for. Everything else stays as it is.
+pub(crate) fn escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_unsafe(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Path text with unsafe characters made harmless; a folder ends in the
 /// separator.
 fn name_text(h: &Hit) -> String {
@@ -1290,6 +1304,15 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn escaped_writes_out_what_would_not_show_and_leaves_the_rest() {
+        let name = "a\nb\tc\rd\u{202e}e\u{200b}f\u{7}";
+        assert_eq!(escaped(name), r"a\nb\tc\rd\u{202e}e\u{200b}f\u{7}");
+        // spaces, quotes, backslashes and 한글 are what they look like
+        let plain = r"cp 'a  b' \x 한글";
+        assert_eq!(escaped(plain), plain);
+    }
 
     fn wait(v: &mut SearchView) {
         let t = Instant::now();
