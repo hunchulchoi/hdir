@@ -105,7 +105,9 @@ impl Glyphs {
         (self.cell_w, self.cell_h) = (cell.w, cell.h);
         self.map.clear();
         self.bytes = 0;
-        // another size may well work
+        // another size may well work: each broken glyph is tried once more
+        // after every rescale (`noted` stays, so hdir says nothing again; the
+        // default panic hook prints its own line each time)
         self.broken.clear();
         Some(cell)
     }
@@ -901,6 +903,10 @@ mod tests {
             }
             self.font.glyph(ch, bold, scale)
         }
+
+        fn rescale(&mut self, px: u32) -> Option<CellSize> {
+            self.font.rescale(px)
+        }
     }
 
     type Counts = (
@@ -973,6 +979,22 @@ mod tests {
         masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
         assert_eq!(blasts.get(), once);
         assert_eq!(once, 4);
+        assert_eq!(notes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_glyph_that_panicked_is_tried_once_more_after_a_rescale() {
+        let (mut g, (blasts, notes)) = bomb(1 << 20);
+        masks(&mut g, "X", 1, false, false);
+        for (round, px) in [(2, 40), (3, 20)] {
+            assert!(g.rescale(px).is_some());
+            let missing = masks(&mut g, "😀", 1, false, false);
+            for _ in 0..3 {
+                assert_eq!(masks(&mut g, "X", 1, false, false), missing);
+            }
+            assert_eq!(blasts.get(), round);
+        }
+        // but hdir says so only once
         assert_eq!(notes.borrow().len(), 1);
     }
 

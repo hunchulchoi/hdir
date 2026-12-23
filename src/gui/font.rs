@@ -273,10 +273,13 @@ pub fn choose_fonts<T>(
             .map_err(|why| {
                 let file = path.display();
                 warn(match how {
-                    Load::AsIs => {
-                        format!("{FONT_ENV}: {file}: {why}, using the installed fonts")
+                    Load::AsIs => crate::tr!(
+                        "{FONT_ENV}: {file}: {why}, 설치된 글꼴을 씁니다",
+                        "{FONT_ENV}: {file}: {why}, using the installed fonts"
+                    ),
+                    Load::Searched => {
+                        crate::tr!("{file}: {why}, 건너뜁니다", "{file}: {why}, skipped")
                     }
-                    Load::Searched => format!("{file}: {why}, skipped"),
                 });
                 broken.insert(path.to_path_buf());
             })
@@ -956,6 +959,23 @@ mod tests {
         let (c, _, warnings) = traced(Os::Mac, &["a/Menlo.ttc"], &["a/Menlo.ttc"], None);
         assert_eq!(c, None);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn the_skip_and_refuse_notes_follow_the_language() {
+        use crate::i18n::{Lang, with_lang};
+        let have = ["a/My.ttf", "a/D2Coding.ttf", "a/Menlo.ttc"];
+        for (lang, refused, skipped) in [
+            (Lang::Ko, "설치된 글꼴을 씁니다", "건너뜁니다"),
+            (Lang::En, "using the installed fonts", "skipped"),
+        ] {
+            let (_, _, warnings) =
+                with_lang(lang, || traced(Os::Mac, &have, &have[..2], Some(have[0])));
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].starts_with(FONT_ENV), "{warnings:?}");
+            assert!(warnings[0].ends_with(refused), "{warnings:?}");
+            assert!(warnings[1].ends_with(skipped), "{warnings:?}");
+        }
     }
 
     #[test]

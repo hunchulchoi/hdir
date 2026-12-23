@@ -3,7 +3,6 @@
 //! terminal shows. Thin on purpose; the logic that can be tested without a
 //! window lives in the sibling modules.
 
-use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,7 +52,7 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let os = font::Os::current();
     let home = env("HOME").map(PathBuf::from);
     let roots = font::font_dirs(os, &env, home.as_deref());
-    let mut warn = |note| eprintln!("hdir-gui: {note}");
+    let mut warn = note;
     let dirs = fontwalk::search_folders(os, &roots, &mut warn);
     let custom = env(FONT_ENV).map(PathBuf::from);
     fontset::load_choice(
@@ -67,10 +66,14 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))
 }
 
-/// A line for stderr from the middle of a paint: unlike `eprintln!`, no panic
-/// when nobody can read it.
+/// A line for stderr: unlike `eprintln!`, no panic when nobody can read it
+/// (a closed pipe would end the start, or the window in the middle of a paint).
 fn note(line: String) {
-    let _ = writeln!(std::io::stderr(), "hdir-gui: {line}");
+    note_to(&mut std::io::stderr(), &line);
+}
+
+fn note_to(out: &mut dyn std::io::Write, line: &str) {
+    let _ = writeln!(out, "hdir-gui: {line}");
 }
 
 /// Open the window and run the app until it quits or the window closes. The
@@ -492,7 +495,7 @@ impl Gui<'_> {
                 self.dump_first_frame();
             }
             Err(e) => {
-                eprintln!("hdir-gui: the picture could not be shown: {e:#}");
+                note(format!("the picture could not be shown: {e:#}"));
                 // the screen may hold anything now: size and contents are suspect
                 self.surface_size = None;
                 terminal.backend_mut().invalidate();
@@ -517,14 +520,14 @@ impl Gui<'_> {
         self.dumped = true;
         let r = t.backend();
         let size = ratatui::backend::Backend::size(r).unwrap_or_default();
-        eprintln!(
-            "hdir-gui: {}x{} cells, {}x{} px each\n{}",
+        note(format!(
+            "{}x{} cells, {}x{} px each\n{}",
             size.width,
             size.height,
             self.cell.w,
             self.cell.h,
             r.text()
-        );
+        ));
     }
 }
 
@@ -744,6 +747,23 @@ mod tests {
     use super::super::fakefont::FakeFont;
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_note_nobody_can_read_is_dropped_not_a_panic() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        super::note_to(&mut Closed, "a font was skipped");
+        let mut out = Vec::new();
+        super::note_to(&mut out, "글꼴 'x'");
+        assert_eq!(out, "hdir-gui: 글꼴 'x'\n".as_bytes());
+    }
 
     #[test]
     fn nothing_is_handled_once_the_end_was_asked_for() {

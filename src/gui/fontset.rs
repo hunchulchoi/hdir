@@ -39,12 +39,16 @@ impl Lazy {
         self.paths.iter().find_map(|path| {
             let font = (self.read)(path)
                 .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    parse_font(data)
-                        .filter(|f| unpanicked(|| Some(draws(f, '한'))) == Some(true))
-                        .ok_or_else(|| {
-                            crate::tr!("쓸 수 없는 한글 글꼴", "not a usable Hangul font")
-                        })
+                .and_then(|data| parse_font(data).map_err(Unfit::reason))
+                .and_then(|font| {
+                    if unpanicked(|| Some(draws(&font, '한'))) == Some(true) {
+                        Ok(font)
+                    } else {
+                        Err(crate::tr!(
+                            "쓸 수 없는 한글 글꼴",
+                            "not a usable Hangul font"
+                        ))
+                    }
                 });
             font.map_err(|why| {
                 let file = path.display();
@@ -64,36 +68,58 @@ fn visible(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && ch.width().is_some_and(|w| w > 0)
 }
 
+/// Why a file is not used as a font.
+#[derive(Debug, Clone, Copy)]
+enum Unfit {
+    NotAFont,
+    /// A table ends past the end of the file.
+    CutShort,
+    /// No `m` with a shape.
+    NoText,
+    /// A cell as wide as its `m` would be under a pixel.
+    TooNarrow,
+}
+
+impl Unfit {
+    fn reason(self) -> String {
+        match self {
+            Self::NotAFont => crate::tr!("글꼴이 아닙니다", "not a font"),
+            Self::CutShort => crate::tr!("파일이 잘렸습니다", "the file is cut short"),
+            Self::NoText => crate::tr!(
+                "칸 크기를 정할 'm' 글자가 없습니다",
+                "no 'm' to size the cells by"
+            ),
+            Self::TooNarrow => crate::tr!("글자 폭이 너무 좁습니다", "too narrow to draw with"),
+        }
+    }
+}
+
 /// Parse a font file; of a collection, the face [`pick_face`] names; of a
 /// variable font, the regular weight.
-fn parse_font(data: Vec<u8>) -> Option<FontVec> {
-    unpanicked(|| {
+fn parse_font(data: Vec<u8>) -> Result<FontVec, Unfit> {
+    checked(|| {
         let index = face_index(&data);
         let mut font = parse_face(data, index)?;
         // a variable font's default instance need not be the regular one; a
         // static font has no such axis and stays as it is
         font.set_variation(b"wght", 400.0);
-        Some(font)
+        Ok(font)
     })
 }
 
-/// Face `index` of a font file that has all of its tables.
-fn parse_face(data: Vec<u8>, index: u32) -> Option<FontVec> {
-    if !tables_fit(&data, index) {
-        return None;
+/// Face `index` of a font file that has all of its tables. The parser just
+/// leaves out a table that does not lie inside the file, so a cut-off file
+/// would pass and draw blanks. Padding after the last table is not required.
+fn parse_face(data: Vec<u8>, index: u32) -> Result<FontVec, Unfit> {
+    let face = ttf_parser::RawFace::parse(&data, index).map_err(|_| Unfit::NotAFont)?;
+    let whole = face
+        .table_records
+        .into_iter()
+        .all(|t| u64::from(t.offset) + u64::from(t.length) <= data.len() as u64);
+    if !whole {
+        return Err(Unfit::CutShort);
     }
-    FontVec::try_from_vec_and_index(data, index).ok()
-}
-
-/// Whether every table of face `index` lies inside the file. The parser just
-/// leaves out one that does not, so a cut-off file would pass and draw blanks.
-/// Padding after the last table is not required.
-fn tables_fit(data: &[u8], index: u32) -> bool {
-    ttf_parser::RawFace::parse(data, index).is_ok_and(|face| {
-        face.table_records
-            .into_iter()
-            .all(|t| u64::from(t.offset) + u64::from(t.length) <= data.len() as u64)
-    })
+    FontVec::try_from_vec_and_index(data, index).map_err(|_| Unfit::NotAFont)
 }
 
 /// A corrupt file must not take the window down: the font parser asserts on
@@ -104,12 +130,25 @@ fn unpanicked<T>(parse: impl FnOnce() -> Option<T>) -> Option<T> {
         .flatten()
 }
 
+/// [`unpanicked`] for a check that gives its reason: a panic means the file is
+/// no font.
+fn checked<T>(check: impl FnOnce() -> Result<T, Unfit>) -> Result<T, Unfit> {
+    unpanicked(|| Some(check())).unwrap_or(Err(Unfit::NotAFont))
+}
+
 /// Whether `font` can size the cells: it has an `m` with a shape, and a width
 /// of a pixel or more at every font height (the display scale is not known yet
 /// when fonts are chosen).
-fn draws_text(font: &FontVec) -> bool {
-    let advance = font.h_advance_unscaled(font.glyph_id('m'));
-    draws(font, 'm') && cell_width_px(advance, font.height_unscaled(), MIN_FONT_PX) > 0
+fn sizes_cells(font: &FontVec) -> Result<(), Unfit> {
+    let m = font.glyph_id('m');
+    if m.0 == 0 || font.height_unscaled() <= 0.0 || font.outline(m).is_none() {
+        return Err(Unfit::NoText);
+    }
+    let advance = font.h_advance_unscaled(m);
+    if cell_width_px(advance, font.height_unscaled(), MIN_FONT_PX) == 0 {
+        return Err(Unfit::TooNarrow);
+    }
+    Ok(())
 }
 
 /// Whether `font` has `ch`, with an advance and a shape.
@@ -124,19 +163,22 @@ fn draws(font: &FontVec, ch: char) -> bool {
 /// A font from the bytes of a file, the way `how` says; the reason when it
 /// cannot draw text.
 pub fn load_font(data: Vec<u8>, how: Load) -> Result<FontVec, String> {
-    match how {
-        Load::AsIs => unpanicked(|| parse_face(data, 0)),
+    let font = match how {
+        Load::AsIs => checked(|| parse_face(data, 0)),
         Load::Searched => parse_font(data),
-    }
-    .filter(|font| unpanicked(|| Some(draws_text(font))) == Some(true))
-    .ok_or_else(|| "not a font".to_string())
+    };
+    font.and_then(|font| checked(|| sizes_cells(&font)).map(|()| font))
+        .map_err(Unfit::reason)
 }
 
 /// The bytes of a font file. A directory, a pipe or a device is not read.
 pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     // asked first: reading a pipe would wait for a writer
     if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a file"));
+        return Err(std::io::Error::other(crate::tr!(
+            "파일이 아닙니다",
+            "not a file"
+        )));
     }
     std::fs::read(path)
 }
@@ -219,7 +261,10 @@ impl FontSet {
     /// fonts are skipped; it is an error when no regular font is left.
     pub fn new(regular: Vec<Vec<u8>>, bold: Vec<Vec<u8>>, px: u32) -> anyhow::Result<Self> {
         let parse = |files: Vec<Vec<u8>>| -> Vec<FontVec> {
-            files.into_iter().filter_map(parse_font).collect()
+            files
+                .into_iter()
+                .filter_map(|data| parse_font(data).ok())
+                .collect()
         };
         Self::from_fonts(parse(regular), parse(bold), px)
     }
@@ -697,7 +742,7 @@ mod tests {
     fn a_font_with_a_table_cut_off_is_refused() {
         // the premise: the parser accepts it and `m` is there
         let parsed = FontVec::try_from_vec_and_index(cut_font(), 0).expect("parses");
-        assert!(draws_text(&parsed));
+        assert!(sizes_cells(&parsed).is_ok());
         for how in [Load::AsIs, Load::Searched] {
             let whole = with_tables(tiny_font(), &[(*b"zzzz", vec![7; 64])]);
             assert!(load_font(whole, how).is_ok());
@@ -775,9 +820,51 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_a_font_is_refused_matches_the_cause() {
+        use crate::i18n::{Lang, with_lang};
+        let mut cut_in_half = tiny_font();
+        cut_in_half.truncate(cut_in_half.len() / 2);
+        let causes = [
+            (b"not a font".to_vec(), "글꼴이 아닙니다", "not a font"),
+            (cut_font(), "잘렸습니다", "cut short"),
+            (cut_in_half, "잘렸습니다", "cut short"),
+            (tiny_font_advancing(99), "너무 좁습니다", "too narrow"),
+            (tiny_font_for('x'), "'m'", "no 'm'"),
+        ];
+        for how in [Load::AsIs, Load::Searched] {
+            for (data, ko, en) in &causes {
+                for (lang, word) in [(Lang::Ko, ko), (Lang::En, en)] {
+                    let why = with_lang(lang, || load_font(data.clone(), how).err());
+                    let why = why.expect("refused");
+                    assert!(why.contains(word), "{how:?} {word}: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_face_that_would_be_drawn_is_the_one_checked() {
+        // a whole JP face first, then the KR face, which is picked, with a
+        // table cut off
+        let jp = tiny_font_named(&['m'], '가', Some("Test CJK JP"));
+        let kr = with_tables(
+            tiny_font_named(&['m'], '가', Some("Test CJK KR")),
+            &[(*b"zzzz", vec![7; 64])],
+        );
+        let mut ttc = collection(&[jp, kr]);
+        ttc.truncate(ttc.len() - 32);
+        assert_eq!(face_index(&ttc), 1, "the premise");
+        assert!(load_font(ttc.clone(), Load::Searched).is_err());
+        // as it is, face 0 is drawn, which is whole
+        assert!(load_font(ttc, Load::AsIs).is_ok());
+    }
+
+    #[test]
     fn a_directory_is_not_read_as_a_font() {
         let tmp = tempfile::tempdir().unwrap();
-        let why = read_file(tmp.path()).unwrap_err().to_string();
+        let why = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            read_file(tmp.path()).unwrap_err().to_string()
+        });
         assert!(why.contains("not a file"), "{why}");
     }
 
@@ -828,7 +915,8 @@ mod tests {
         let mine = tmp.path().join("내 글꼴.ttf");
         std::fs::write(&mine, b"hello").unwrap();
         std::fs::write(tmp.path().join("Menlo.ttc"), tiny_font()).unwrap();
-        let (choice, reads, warnings) = choose_in(tmp.path(), Some(&mine));
+        let (choice, reads, warnings) =
+            crate::i18n::with_lang(crate::i18n::Lang::En, || choose_in(tmp.path(), Some(&mine)));
         assert_eq!(choice.expect("Menlo").regular.len(), 1);
         assert_eq!(reads.len(), 2);
         assert!(warnings[0].contains("내 글꼴.ttf"), "{warnings:?}");
