@@ -555,7 +555,7 @@ fn hung_drives_hold_no_more_than_the_cap_of_threads() {
         ticks(&mut app);
         press(&mut app, KeyCode::Esc);
     }
-    // two of the eight are kept for the mount list and the ssh config
+    // six ask drives at most; the mounts and the ssh config count apart
     assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert_eq!(reads.load(Ordering::SeqCst), 4, "the mounts are still read");
     fs::write(&cfg, "Host second\n").unwrap();
@@ -593,4 +593,59 @@ fn a_hung_ssh_config_read_is_given_up_for_a_new_one() {
     fs::write(&old, "Host stale\n").unwrap();
     ticks(&mut app);
     assert!(!all_text(&app).contains("stale"), "{}", all_text(&app));
+}
+
+/// The place of `~/.ssh/config` hangs: its reads must not use up the threads
+/// the mount list is read with.
+#[cfg(unix)]
+#[test]
+fn a_hung_ssh_config_takes_two_threads_and_leaves_the_drives_their_own() {
+    let (t, mut app) = fixture();
+    let cfg = t.path().join("sshc");
+    let fifo = std::ffi::CString::new(cfg.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path in the test's own folder.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    app.ssh_config_path = Some(cfg.clone());
+    app.drive_slow_after = Duration::ZERO;
+    let root = t.path().join("adir");
+    let name = Arc::new(Mutex::new("one"));
+    let now = Arc::clone(&name);
+    app.drive_source = source(
+        move || vec![drive(*now.lock().unwrap(), &root)],
+        |_| space(),
+    );
+    for _ in 0..10 {
+        open(&mut app);
+        ticks(&mut app);
+        press(&mut app, KeyCode::Esc);
+    }
+    *name.lock().unwrap() = "two";
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("two"));
+    assert_eq!(app.places.live_reads(), (0, 2));
+    // one writer ends both waiting reads (a second one could find no reader
+    // left, and wait for ever)
+    fs::write(&cfg, "").unwrap();
+}
+
+#[test]
+fn a_volume_without_a_name_any_more_loses_the_old_one() {
+    let (t, mut app) = fixture();
+    let root = t.path().join("adir");
+    let card = Arc::new(Mutex::new(Some("CARD")));
+    let now = Arc::clone(&card);
+    app.drive_source = source(
+        move || vec![drive("", &root)],
+        move |_| Info {
+            space: Some((1 << 30, 4 << 30)),
+            name: now.lock().unwrap().map(String::from),
+        },
+    );
+    open(&mut app);
+    tick_until(&mut app, |a| all_text(a).contains("CARD"));
+    press(&mut app, KeyCode::Esc);
+    // the card is out
+    *card.lock().unwrap() = None;
+    open(&mut app);
+    tick_until(&mut app, |a| !all_text(a).contains("CARD"));
 }
