@@ -227,9 +227,21 @@ impl App {
 
     /// What an action answered: a message, or `sudo` on the terminal.
     fn services_reply(&mut self, reply: Reply) {
-        match reply.result {
-            Ok(Answer::NeedsTerminal(args)) => self.open_services_sudo(&reply.unit, &args),
-            _ => self.status = Some(reply_text(&reply)),
+        match &reply.result {
+            Ok(Answer::NeedsTerminal(args)) => self.open_services_sudo(&reply.unit, args),
+            result => {
+                if let Err(why) = result {
+                    let unit = crate::compare_view::sanitize(&reply.unit);
+                    let host = host_suffix(self.services.as_ref().and_then(ServicesPane::host));
+                    let title = match reply.op {
+                        Op::Start => t("서비스 시작 실패", "Service not started"),
+                        Op::Stop => t("서비스 중지 실패", "Service not stopped"),
+                        Op::Restart => t("서비스 재시작 실패", "Service not restarted"),
+                    };
+                    self.tell_item_failure(title, &format!("{unit}{host}"), why);
+                }
+                self.status = Some(reply_text(&reply));
+            }
         }
     }
 
@@ -280,6 +292,7 @@ impl App {
                         "sudo systemctl {word} finished: {clean}"
                     )),
                     label: clean,
+                    action: true,
                     ..Default::default()
                 });
             }

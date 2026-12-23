@@ -669,7 +669,7 @@ pub(crate) fn middle(s: &str, width: usize) -> String {
 
 /// `s` broken into rows of at most `width` cells: at a space when there is
 /// one in the row, else in the middle of a word. Nothing is dropped.
-fn wrap(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
     let mut used = 0;
