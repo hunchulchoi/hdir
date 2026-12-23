@@ -187,6 +187,8 @@ pub struct Summary {
     pub skipped: usize,
     /// Files with more than [`PER_FILE`] matching lines (the rest not shown).
     pub trimmed: usize,
+    /// Files whose text was not searched: not downloaded.
+    pub not_downloaded: usize,
 }
 
 /// Longest stretch of a line read at once; a longer line is read in parts
@@ -372,6 +374,7 @@ struct Finder {
     /// Hits reserved (at most [`MAX_RESULTS`]).
     found: AtomicUsize,
     skipped: AtomicUsize,
+    not_downloaded: AtomicUsize,
     trimmed: AtomicUsize,
     /// A hit beyond the cap was found.
     capped: AtomicBool,
@@ -397,6 +400,7 @@ impl Finder {
             away,
             found: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            not_downloaded: AtomicUsize::new(0),
             trimmed: AtomicUsize::new(0),
             capped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -512,7 +516,8 @@ impl crate::pwalk::Visit for Finder {
             return Flow::Skip;
         }
         if (self.away)(leaf.path) {
-            self.skip(); // reading would download it
+            // reading would download it
+            self.not_downloaded.fetch_add(1, Ordering::Relaxed);
             return Flow::Skip;
         }
         Flow::Continue
@@ -614,6 +619,7 @@ pub fn run_with(
         cancelled: !complete && !capped,
         skipped: finder.skipped.load(Ordering::SeqCst),
         trimmed: finder.trimmed.load(Ordering::SeqCst),
+        not_downloaded: finder.not_downloaded.load(Ordering::SeqCst),
     }
 }
 
@@ -1104,11 +1110,11 @@ mod tests {
         };
         let (hits, s) = search_arrival(t.path(), &q("*", Some("needle")), &away);
         assert_eq!(rels(&hits), ["here.txt"]);
-        assert_eq!(s.skipped, 1);
+        assert_eq!((s.skipped, s.not_downloaded), (0, 1));
         // a name search opens nothing: the file is found all the same
         let (hits, s) = search_arrival(t.path(), &q("*", None), &away);
         assert_eq!(hits.len(), 2);
-        assert_eq!(s.skipped, 0);
+        assert_eq!((s.skipped, s.not_downloaded), (0, 0));
     }
 
     #[test]

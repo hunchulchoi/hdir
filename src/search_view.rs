@@ -838,6 +838,13 @@ impl SearchView {
                         search::PER_FILE
                     ));
                 }
+                if s.not_downloaded > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 내려받지 않아 검색 안 함 {}",
+                        " · {} not downloaded, not searched",
+                        s.not_downloaded
+                    ));
+                }
                 if s.skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", s.skipped));
                 }
@@ -1889,6 +1896,15 @@ mod tests {
         v.state = State::Done(Summary::default());
         assert_eq!(v.status(), "1 found");
         v.state = State::Done(Summary {
+            skipped: 2,
+            not_downloaded: 3,
+            ..Summary::default()
+        });
+        assert_eq!(
+            v.status(),
+            "1 found · 3 not downloaded, not searched · 2 not read"
+        );
+        v.state = State::Done(Summary {
             found: 1,
             trimmed: 2,
             ..Summary::default()
@@ -2281,6 +2297,7 @@ mod tests {
         let (mut v, tx) = fed(vec![], State::Running);
         send_hits(&tx, &["b", "a"]);
         let sum = Summary {
+            not_downloaded: 0,
             found: 2,
             capped: true,
             skipped: 3,

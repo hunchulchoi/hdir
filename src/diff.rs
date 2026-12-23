@@ -365,8 +365,8 @@ fn reject(is_file: bool, offline: bool) -> Option<&'static str> {
         Some(crate::i18n::t("일반 파일이 아님", "not a regular file"))
     } else if offline {
         Some(crate::i18n::t(
-            "클라우드에만 있는 파일은 내려받지 않음",
-            "cloud-only file is not downloaded",
+            "내려받지 않은 클라우드 파일, 패널에서 F3로 먼저 열면 내려받음",
+            "not downloaded, F3 in the panel downloads it",
         ))
     } else {
         None
@@ -391,18 +391,31 @@ fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
 /// Open `p` once and check the opened handle: a regular file, not a cloud
 /// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
 pub(crate) fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
-    open_regular_with(p, &crate::cloud::is_not_downloaded)
+    open_regular_with(
+        p,
+        &crate::cloud::path_not_downloaded,
+        &crate::cloud::is_not_downloaded,
+    )
 }
 
 /// [`open_regular`] with what tells that a file is not downloaded.
 fn open_regular_with(
     p: &Path,
+    before: &dyn Fn(&Path) -> bool,
     away: &dyn Fn(&std::fs::Metadata) -> bool,
 ) -> Result<(std::fs::File, u64), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
     // reading a placeholder downloads it, and so may opening it
-    if std::fs::metadata(p).is_ok_and(|m| away(&m)) {
-        return Err(err(&reject(true, true).unwrap_or_default()));
+    // the reason first: a title cuts the long path, not it
+    let cloud = || {
+        format!(
+            "{}: {}",
+            reject(true, true).unwrap_or_default(),
+            p.display()
+        )
+    };
+    if before(p) {
+        return Err(cloud());
     }
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
@@ -410,8 +423,9 @@ fn open_regular_with(
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let f = open.open(p).map_err(|e| err(&e))?;
     let meta = f.metadata().map_err(|e| err(&e))?;
-    if let Some(why) = reject(meta.is_file(), away(&meta)) {
-        return Err(err(&why));
+    let gone = away(&meta);
+    if let Some(why) = reject(meta.is_file(), gone) {
+        return Err(if meta.is_file() { cloud() } else { err(&why) });
     }
     // a regular file: reads may block again like any other
     #[cfg(unix)]
@@ -893,7 +907,7 @@ mod tests {
         assert_eq!(reject(false, false), Some("not a regular file"));
         assert_eq!(
             reject(true, true),
-            Some("cloud-only file is not downloaded")
+            Some("not downloaded, F3 in the panel downloads it")
         );
         assert_eq!(reject(true, false), None);
     }
@@ -1002,9 +1016,16 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("한 글 it's.txt");
         std::fs::write(&p, "x").unwrap();
-        let why = open_regular_with(&p, &|_| true).unwrap_err();
-        let want = reject(true, true).unwrap();
-        assert!(why.ends_with(want), "{why}");
-        assert!(open_regular_with(&p, &|_| false).is_ok());
+        // told by the path before it is opened, or by the handle after
+        for (before, handle) in [(true, false), (false, true)] {
+            let why = open_regular_with(&p, &|_| before, &|_| handle).unwrap_err();
+            // the reason comes first: a title cuts the long path, not it
+            let want = reject(true, true).unwrap();
+            assert!(why.starts_with(want), "{why}");
+            assert!(want.contains("F3"), "{want}");
+            // the path follows after a colon: not a second one
+            assert!(!want.contains(':'), "{want}");
+        }
+        assert!(open_regular_with(&p, &|_| false, &|_| false).is_ok());
     }
 }

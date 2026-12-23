@@ -1046,6 +1046,13 @@ fn away_note(away: &crate::cloud::AwayPath, path: &std::path::Path) -> Option<Pr
     away(path).then(|| Preview::Info(crate::cloud::not_downloaded_note(path.is_dir())))
 }
 
+/// Is this preview what stands for content that is not downloaded?
+fn is_away_note(p: &Preview) -> bool {
+    matches!(p, Preview::Info(m) if [false, true]
+        .iter()
+        .any(|&dir| *m == crate::cloud::not_downloaded_note(dir)))
+}
+
 /// One local preview read, on a worker: the hook's output when a rule
 /// matches a plain file, else (or when the hook fails) the built-in read;
 /// neither for what is not downloaded. The flag says the result is shown but
@@ -1067,7 +1074,12 @@ fn read_local(
             let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
             (r.preview, r.failed)
         }
-        _ => (runner(path), false),
+        _ => {
+            let p = runner(path);
+            // the read itself may find it gone to the cloud
+            let keep_out = is_away_note(&p);
+            (p, keep_out)
+        }
     }
 }
 
@@ -9614,13 +9626,11 @@ impl App {
         std::thread::spawn(move || {
             let mut key = Some(c.key);
             let result = preview_sched::guarded(|| {
-                away_note(&away, &c.path).map_or_else(
-                    || runner(&c.path),
-                    |note| {
-                        key = None;
-                        note
-                    },
-                )
+                let p = away_note(&away, &c.path).unwrap_or_else(|| runner(&c.path));
+                if is_away_note(&p) {
+                    key = None;
+                }
+                p
             });
             let target = PreviewTarget {
                 path: c.path,
@@ -11933,10 +11943,10 @@ impl App {
         self.reread_local_note();
     }
 
-    /// Read again when a local preview shows only a note: what it left unread
-    /// may be here now, with the size and time it had.
+    /// Read again when the preview says its content is not downloaded: it may
+    /// be here now, with the size and time it had.
     fn reread_local_note(&mut self) {
-        if matches!(&self.preview.shown, Some((t, Preview::Info(_))) if t.session.is_none()) {
+        if matches!(&self.preview.shown, Some((t, p)) if t.session.is_none() && is_away_note(p)) {
             self.preview_refresh();
         }
     }

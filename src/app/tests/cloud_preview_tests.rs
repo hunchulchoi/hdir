@@ -267,3 +267,65 @@ fn a_checksum_reads_a_marked_file() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Downloaded when asked, gone by the time it is opened.
+#[test]
+fn a_note_from_the_read_itself_is_shown_and_not_kept() {
+    let (_t, mut app, gone) = marked();
+    gone.store(false, std::sync::atomic::Ordering::SeqCst);
+    let reads = Log::default();
+    let r = Arc::clone(&reads);
+    app.preview_runner = Arc::new(move |p: &Path| {
+        r.lock()
+            .unwrap()
+            .push(p.file_name().unwrap().to_string_lossy().into_owned());
+        crate::preview::preview_unbidden(p, &|_| p.ends_with(NAME))
+    });
+    app.set_mode(Mode::Dev);
+    settle_preview(&mut app);
+    assert_eq!(app.preview_shown(), Some(&note()));
+    cursor_to(&mut app, "f.txt");
+    settle_preview(&mut app);
+    cursor_to(&mut app, NAME);
+    settle_preview(&mut app);
+    let count = reads.lock().unwrap().iter().filter(|n| *n == NAME).count();
+    assert_eq!(count, 2, "read again, not from the cache");
+}
+
+/// The decision itself, with the mark read from a given place: a link to a
+/// marked file shows the note too.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_marked_file_shows_the_note() {
+    let (t, mut app, _) = marked();
+    let log = counting_runner(&mut app);
+    std::os::unix::fs::symlink(t.path().join(NAME), t.path().join("link.txt")).unwrap();
+    app.panels[0].reload();
+    settle(&mut app);
+    app.away = Arc::new(|p: &Path| {
+        let attrs = crate::cloud::Attrs {
+            // the marked file is the six bytes "secret"
+            own: &|md| if md.len() == 6 { 0x4000_0000 } else { 0 },
+            listed: &|_| None,
+        };
+        crate::cloud::path_marked(crate::cloud::Os::Mac, p, &attrs)
+    });
+    cursor_to(&mut app, "link.txt");
+    app.set_mode(Mode::Dev);
+    settle_preview(&mut app);
+    assert_eq!(app.preview_shown(), Some(&note()));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_quiet_reload_leaves_another_note_alone() {
+    let (_t, mut app, gone) = marked();
+    gone.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.preview_runner = Arc::new(|_: &Path| Preview::Info("something else".into()));
+    app.set_mode(Mode::Dev);
+    settle_preview(&mut app);
+    let asked = app.preview.latest_id;
+    app.reload_panel_quiet(0);
+    settle(&mut app);
+    assert_eq!(app.preview.latest_id, asked, "nothing to read again");
+}

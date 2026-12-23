@@ -311,6 +311,11 @@ pub fn run_with(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
+            // two empty files: the same, and there is nothing to fetch
+            if a.size == 0 && b.size == 0 {
+                progress.content_done.fetch_add(1, Ordering::Relaxed);
+                return Some(true);
+            }
             if l.offline.contains(&a.rel) || r.offline.contains(&b.rel) {
                 unread.insert(a.rel.clone());
                 return None;
@@ -763,6 +768,33 @@ mod tests {
             1,
             "only the pair on this computer was read"
         );
+    }
+
+    #[test]
+    fn two_empty_files_are_the_same_with_nothing_to_download() {
+        let (l, r) = pair();
+        put(l.path(), "empty", "", 9_000_000);
+        put(r.path(), "empty", "", 9_000_000);
+        let opts = Options {
+            content: true,
+            ..Options::default()
+        };
+        let out = run_with(
+            l.path(),
+            r.path(),
+            opts,
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &World {
+                device: &crate::search::device_of,
+                away: &|p, _| p.starts_with(l.path()),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.rows[0].state, State::Same);
+        assert_eq!(out.rows[0].why, None);
+        assert_eq!(out.not_downloaded, 0);
     }
 
     #[test]

@@ -278,8 +278,8 @@ impl DirCmpView {
                 // first: the title is cut at the edge, the counts can be
                 if self.current().and_then(|r| r.why) == Some(dircmp::Why::NotDownloaded) {
                     out.push_str(crate::i18n::t(
-                        " · 커서: 내려받지 않아 내용 비교 안 함",
-                        " · cursor: not downloaded: content not compared",
+                        " · 커서: 내려받지 않음, 패널에서 F3로 열면 받음",
+                        " · cursor: not downloaded, F3 in the panel gets it",
                     ));
                 }
                 if skipped > 0 {
@@ -677,7 +677,7 @@ mod tests {
     fn the_status_says_why_the_cursor_row_was_not_compared_by_content() {
         crate::i18n::set_lang(crate::i18n::Lang::En);
         let mut v = sample();
-        let why = "not downloaded: content not compared";
+        let why = "not downloaded, F3 in the panel gets it";
         assert!(!v.status().contains(why), "{}", v.status());
         let first = v.current().unwrap().rel().to_path_buf();
         for row in &mut v.rows {
@@ -694,8 +694,8 @@ mod tests {
     fn the_cursor_rows_reason_is_on_an_80_column_screen() {
         use crate::i18n::{Lang, set_lang};
         for (lang, why) in [
-            (Lang::En, "cursor: not downloaded: content not compared"),
-            (Lang::Ko, "커서: 내려받지 않아 내용 비교 안 함"),
+            (Lang::En, "cursor: not downloaded, F3 in the panel gets it"),
+            (Lang::Ko, "커서: 내려받지 않음, 패널에서 F3로 열면 받음"),
         ] {
             set_lang(lang);
             let mut v = sample();
