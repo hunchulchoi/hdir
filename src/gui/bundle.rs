@@ -126,25 +126,30 @@ pub fn locale_for(languages: &[u8]) -> &'static str {
 }
 
 /// The variables to set for a start without a shell. `run` gives the output
-/// of a command, or `None` when it cannot be run or takes too long.
+/// of a command, or `None` when it cannot be run or takes too long. Both
+/// commands run at once, and no thread of this is left when it returns.
 pub fn environment(
     var: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
     exists: impl Fn(&Path) -> bool,
-    run: impl Fn(&[OsString]) -> Option<Vec<u8>>,
+    run: impl Fn(&[OsString]) -> Option<Vec<u8>> + Sync,
 ) -> Vec<(&'static str, String)> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty());
     let shell = set("SHELL").map(OsString::from);
-    let login = run(&shell_argv(shell.as_deref())).and_then(|out| marked_path(&out));
+    // without a locale hdir would speak English, and so would what it runs
+    let no_locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .all(|k| set(k).is_none_or(|v| crate::i18n::is_blank(&v)));
+    let (login, languages) = std::thread::scope(|scope| {
+        let languages = no_locale.then(|| scope.spawn(|| run(&languages_argv())));
+        let login = run(&shell_argv(shell.as_deref())).and_then(|out| marked_path(&out));
+        // joined by hand: the scope alone does not wait for the thread's end
+        (login, languages.and_then(|t| t.join().ok().flatten()))
+    });
     let current = set("PATH").unwrap_or_else(|| SYSTEM_PATH.to_string());
     let path = merged_path(&current, login.as_deref(), home, exists);
     let mut vars = vec![("PATH", path)];
-    // without one hdir would speak English, and so would what it runs
-    if ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .all(|k| set(k).is_none())
-        && let Some(languages) = run(&languages_argv())
-    {
+    if let Some(languages) = languages {
         vars.push(("LANG", locale_for(&languages).to_string()));
     }
     vars
@@ -193,14 +198,6 @@ pub fn output_within(argv: &[OsString], limit: Duration) -> Option<Vec<u8>> {
 
 /// The most of an error that an alert shows.
 const ALERT_CHARS: usize = 2000;
-
-/// What the alert says when the command line ends hdir before it starts.
-pub fn arguments_error(args: &[OsString]) -> String {
-    crate::tr!(
-        "명령줄 인자를 처리할 수 없습니다: {args:?}",
-        "cannot use the command line arguments: {args:?}"
-    )
-}
 
 /// The command that shows `error` in an alert, when nobody would see it on
 /// stderr.
@@ -396,23 +393,90 @@ mod tests {
         assert_eq!(got, [("PATH", path.to_string())]);
     }
 
+    #[test]
+    fn a_blank_locale_is_no_locale() {
+        for blank in ["", "  ", "\t\n"] {
+            let var = |k: &str| (k != "PATH" && k != "SHELL").then(|| blank.to_string());
+            let got = environment(var, None, |_| false, fake);
+            assert_eq!(
+                got.last(),
+                Some(&("LANG", "ko_KR.UTF-8".to_string())),
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_probes_wait_at_the_same_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (begun, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        environment(
+            |_| None,
+            None,
+            |_| false,
+            |argv| {
+                begun.fetch_add(1, Ordering::SeqCst);
+                // the other one starts while this one is still running
+                let until = Instant::now() + Duration::from_secs(2);
+                while begun.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                met.fetch_add(
+                    usize::from(begun.load(Ordering::SeqCst) == 2),
+                    Ordering::SeqCst,
+                );
+                fake(argv)
+            },
+        );
+        assert_eq!(begun.load(Ordering::SeqCst), 2);
+        assert_eq!(met.load(Ordering::SeqCst), 2);
+    }
+
+    /// Whether process `pid` has ended (a zombie nobody reaps has: a
+    /// container's first process may not).
+    #[cfg(unix)]
+    fn gone(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only asks whether the process is there.
+        let none = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        none || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            s.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        })
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_command_that_hangs_is_not_waited_for() {
+        // `$0` of each script is a file of its own
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("내 'pid'");
         let sh = |script: &str| -> Vec<OsString> {
-            ["/bin/sh", "-c", script].map(OsString::from).into()
+            let mut argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).into();
+            argv.push(file.clone().into());
+            argv
         };
-        let begun = std::time::Instant::now();
-        let out = output_within(&sh("echo early; sleep 30"), Duration::from_secs(5));
-        assert_eq!(out.as_deref(), Some(&b"early\n"[..]));
-        // nor is one that leaves a program holding its output
-        let out = output_within(&sh("sleep 30 & echo done"), Duration::from_secs(20));
-        assert_eq!(out.as_deref(), Some(&b"done\n"[..]));
-        assert!(
-            begun.elapsed() < Duration::from_secs(25),
-            "{:?}",
-            begun.elapsed()
+        let out = output_within(
+            &sh("sleep 30 & echo $! > \"$0\"; echo early; wait"),
+            Duration::from_secs(5),
         );
+        assert_eq!(out.as_deref(), Some(&b"early\n"[..]));
+        // what the command had started is killed with it
+        let pid = std::fs::read_to_string(&file).unwrap();
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !gone(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gone(pid), "{pid} is left running");
+        std::fs::remove_file(&file).unwrap();
+        // nor is one that leaves a program holding its output
+        let out = output_within(
+            &sh("{ sleep 1; : > \"$0\"; } & echo done"),
+            Duration::from_secs(20),
+        );
+        assert_eq!(out.as_deref(), Some(&b"done\n"[..]));
+        assert!(!file.exists(), "the background program was waited for");
         let none = [OsString::from("/nonexistent/셸")];
         assert_eq!(output_within(&none, Duration::from_secs(1)), None);
     }
@@ -447,20 +511,6 @@ mod tests {
         );
         let ko = with_lang(Lang::Ko, || alert_argv(NO_SHELL, Some("e"))).unwrap();
         assert_eq!(words(&ko)[7], "hdir가 오류로 끝났습니다");
-    }
-
-    #[test]
-    fn refused_arguments_are_named_in_the_alert() {
-        let args = ["--no 'such'", "한글 \"폴더\""].map(OsString::from);
-        for (lang, start) in [
-            (Lang::Ko, "명령줄 인자를 처리할 수 없습니다"),
-            (Lang::En, "cannot use the command line arguments"),
-        ] {
-            let got = with_lang(lang, || arguments_error(&args));
-            assert!(got.starts_with(start), "{got}");
-            assert!(got.contains("--no 'such'"), "{got}");
-            assert!(got.contains("한글 \\\"폴더\\\""), "{got}");
-        }
     }
 
     #[test]

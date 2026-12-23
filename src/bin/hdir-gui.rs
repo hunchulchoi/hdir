@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     hdir::archive_io::init_umask();
     // macOS may start it with only 256 open files (HDIR-267)
     hdir::platform::raise_open_file_limit();
-    // also before any thread: it sets variables, which the app reads as it is made
+    // also before any lasting thread: it sets variables, which the app reads as it is made
     let started = start_from_app();
     // the GUI has its own window: no terminal needed
     let launch = match startup::prepare_with(
@@ -26,12 +26,9 @@ fn main() -> ExitCode {
         startup::UserDirs::system(),
     ) {
         Prepared::Run(l) => l,
-        Prepared::Exit(code) => {
-            if code != 0 {
-                // `open --args`: the reason went to a stderr nobody reads
-                let args: Vec<_> = std::env::args_os().skip(1).collect();
-                alert(started, Some(&bundle::arguments_error(&args)));
-            }
+        Prepared::Exit(code, error) => {
+            // `open --args`: the reason went to a stderr nobody reads
+            alert(started, error.as_deref());
             return ExitCode::from(code);
         }
     };
@@ -72,7 +69,8 @@ fn start_from_app() -> Started {
             |argv| bundle::output_within(argv, bundle::COMMAND_WAIT),
         );
         for (name, value) in vars {
-            // SAFETY: no other thread has been started yet.
+            // SAFETY: no other thread is running: `environment` has joined its own,
+            // and nothing else has started one yet.
             unsafe { std::env::set_var(name, value) };
         }
     }

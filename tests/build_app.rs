@@ -107,3 +107,72 @@ fn a_missing_program_makes_no_bundle() {
     let out = build(t.path(), &[]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// An exported `CDPATH` makes `cd` go elsewhere, and print where.
+#[test]
+fn an_exported_cdpath_does_not_move_the_script() {
+    let t = scratch();
+    let decoy = t.path().join("decoy");
+    fs::create_dir_all(decoy.join("scripts")).unwrap();
+    let bin = t.path().join("bin");
+    fs::copy("/usr/bin/true", &bin).unwrap();
+    let out_dir = t.path().join("out");
+    // by a relative name, as the formula runs it
+    let out = Command::new("bash")
+        .arg("scripts/build-app.sh")
+        .args([&bin, &out_dir])
+        .env("TMPDIR", t.path())
+        .env("CDPATH", &decoy)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out_dir.join("hdir.app/Contents/Info.plist").is_file());
+}
+
+/// The new bundle is checked where it will be, before the old one goes.
+#[test]
+fn a_bundle_that_does_not_verify_leaves_the_old_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = scratch();
+    let bin = t.path().join("bin");
+    fs::copy("/usr/bin/true", &bin).unwrap();
+    let out_dir = t.path().join("출력 'q'");
+    let old = out_dir.join("hdir.app/old");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "old").unwrap();
+    // a `codesign` that refuses the bundle staged in the output folder
+    let shims = t.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    let shim = shims.join("codesign");
+    fs::write(
+        &shim,
+        "#!/bin/sh\ncase \"$*\" in *--verify*/.hdir.app.*) exit 1 ;; esac\n\
+         exec /usr/bin/codesign \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = shims.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+
+    let out = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build-app.sh"))
+        .args([&bin, &out_dir])
+        .env("TMPDIR", t.path())
+        .env("PATH", path)
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    let left: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["hdir.app"]);
+}

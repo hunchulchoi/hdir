@@ -13,7 +13,8 @@ if [ $# -ne 2 ]; then
 fi
 bin=$1
 out=$2
-root=$(cd "$(dirname "$0")/.." && pwd)
+# an exported CDPATH would send `cd` elsewhere, and print the folder
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 [ -f "$bin" ] || { echo "$0: no such program: $bin" >&2; exit 1; }
 version=$(awk -F'"' '/^\[/ { package = ($0 == "[package]") }
@@ -24,7 +25,8 @@ version=$(awk -F'"' '/^\[/ { package = ($0 == "[package]") }
 # TMPDIR by name: macOS mktemp alone does not read it, and a build sandbox
 # (Homebrew) gives its own
 work=$(mktemp -d "${TMPDIR:-/tmp}/hdir-app.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+staged=
+trap 'rm -rf "$work" ${staged:+"$staged"}' EXIT
 app=$work/hdir.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/hdir.iconset"
 
@@ -79,9 +81,14 @@ PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 # last: nothing in the bundle may change after it is signed
 codesign --force --sign - "$app"
-codesign --verify --strict "$app"
 
+# into the output folder under another name (that move may copy), checked
+# there, and only then in place of the old one
 mkdir -p "$out"
+staged=$out/.hdir.app.$$
+rm -rf "$staged"
+mv "$app" "$staged"
+codesign --verify --strict "$staged"
 rm -rf "$out/hdir.app"
-mv "$app" "$out/hdir.app"
+mv "$staged" "$out/hdir.app"
 echo "$out/hdir.app"

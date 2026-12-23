@@ -694,7 +694,7 @@ fn hdir_gui_asked_for_its_version_ends_before_the_window() {
             Some(Program::Gui),
             UserDirs::default(),
         );
-        assert!(matches!(got, Prepared::Exit(0)), "{flag}");
+        assert!(matches!(got, Prepared::Exit(0, _)), "{flag}");
     }
 }
 

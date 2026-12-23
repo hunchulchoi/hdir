@@ -964,7 +964,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 **Finder·Dock에서 열었을 때.** 이때 macOS는 `/` 폴더, 짧은 `PATH`(`/usr/bin:/bin:/usr/sbin:/sbin`), 셸 환경 없이 앱을 시작합니다. hdir는 이렇게 맞춥니다.
 
 - 홈 폴더에서 시작합니다(`restore` 설정으로 마지막 위치가 있으면 그곳으로 돌아갑니다).
-- 로그인 셸(`$SHELL -l`)에서 `PATH`를 한 번 읽고(창을 열기 전, 3초 제한), `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`이 있는데 빠졌으면 더합니다. 읽지 못하면 이 목록만 더합니다. 대화형 셸 설정(`.zshrc`, `.bashrc`)에만 적은 `PATH`는 읽지 않으므로 `.zprofile`이나 `.bash_profile`에 두세요. 다른 환경 변수는 가져오지 않습니다.
+- 로그인 셸(`$SHELL -l`)에서 `PATH`를 한 번 읽고(창을 열기 전, 3초 제한), `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`이 있는데 빠졌으면 더합니다. 읽지 못하면 이 목록만 더합니다. 로그인 셸이 느리면 창이 뜨는 것이 최대 3초 늦어질 수 있습니다. 대화형 셸 설정(`.zshrc`, `.bashrc`)에만 적은 `PATH`는 읽지 않으므로 `.zprofile`이나 `.bash_profile`에 두세요. 다른 환경 변수는 가져오지 않습니다.
 - `LANG`이 없으면 macOS의 첫 번째 선호 언어로 정합니다(한국어면 `ko_KR.UTF-8`, 그 밖에는 `en_US.UTF-8`). `language` 설정이 있으면 그것이 우선합니다.
 - 시작하지 못하거나 오류로 끝나면(글꼴 없음 등) 알림 창으로 알립니다.
 
