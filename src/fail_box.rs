@@ -24,6 +24,8 @@ pub struct Failure {
     pub note: Option<String>,
     /// One line per failed item with its reason.
     pub details: Vec<String>,
+    /// Already printed by another report when hdir quits.
+    pub said_at_exit: bool,
 }
 
 impl Failure {
@@ -33,6 +35,7 @@ impl Failure {
             summary: summary.into(),
             note: None,
             details,
+            said_at_exit: false,
         }
     }
 
@@ -43,10 +46,44 @@ impl Failure {
 }
 
 /// Items one box lists, and characters of one item.
-const MAX_ITEMS: usize = 500;
+pub(crate) const MAX_ITEMS: usize = 500;
 const MAX_ITEM_CHARS: usize = 4000;
 /// Widest the box gets.
 const MAX_WIDTH: u16 = 90;
+
+/// `text` wrapped, its own line breaks kept.
+fn lines(text: &str, width: usize) -> Vec<String> {
+    text.lines()
+        .flat_map(|l| crate::dialog::wrap(&clean(l), width))
+        .collect()
+}
+
+/// The scrolled part of a box.
+fn body_rows(f: &Failure, extra: usize, text_w: usize) -> Vec<String> {
+    let mut body = lines(&f.summary, text_w);
+    if !f.details.is_empty() {
+        body.push(String::new());
+    }
+    for d in &f.details {
+        let rows = lines(d, text_w.saturating_sub(2).max(2));
+        for (i, row) in rows.into_iter().enumerate() {
+            let lead = if i == 0 { "• " } else { "  " };
+            body.push(format!("{lead}{row}"));
+        }
+    }
+    if extra > 0 {
+        body.push(String::new());
+        body.extend(crate::dialog::wrap(
+            &crate::tr!(
+                "그 밖에 실패한 작업 {}건은 생략",
+                "{} more failed operations not shown",
+                extra
+            ),
+            text_w,
+        ));
+    }
+    body
+}
 
 #[derive(Default)]
 pub struct FailBox {
@@ -59,6 +96,12 @@ pub struct FailBox {
     seen: bool,
     /// When it came up, or the last key since.
     since: Option<Instant>,
+    /// Goes up whenever what waits changes, for the redraw.
+    rev: u64,
+    /// The front box wrapped to a width: done once, not on every frame.
+    wrapped: Option<(usize, Vec<String>)>,
+    /// The widest line of the front box.
+    longest: Option<usize>,
 }
 
 impl FailBox {
@@ -75,12 +118,29 @@ impl FailBox {
     }
 
     pub fn clear(&mut self) {
-        *self = FailBox::default();
+        let rev = self.rev + 1;
+        *self = FailBox {
+            rev,
+            ..FailBox::default()
+        };
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// What waits, taken away, and how many more there were.
+    pub fn take(&mut self) -> (Vec<Failure>, usize) {
+        let taken = (self.queue.drain(..).collect(), self.extra);
+        self.clear();
+        taken
     }
 
     pub fn push(&mut self, mut f: Failure, now: Instant) {
+        self.rev += 1;
         if self.queue.len() >= MAX_WAITING {
             self.extra += 1;
+            self.wrapped = None;
             return;
         }
         if f.details.len() > MAX_ITEMS {
@@ -103,6 +163,8 @@ impl FailBox {
     fn front_is_new(&mut self, now: Instant) {
         self.scroll = 0;
         self.seen = false;
+        self.wrapped = None;
+        self.longest = None;
         self.since = Some(now);
     }
 
@@ -137,6 +199,7 @@ impl FailBox {
         if !(self.seen && settled && closes(key)) {
             return false;
         }
+        self.rev += 1;
         self.queue.pop_front();
         if self.queue.is_empty() {
             self.extra = 0;
@@ -151,49 +214,35 @@ impl FailBox {
             return;
         };
         if area.width < 8 || area.height < 3 {
+            self.seen = false;
             return;
         }
         let title = match self.queue.len() {
             1 => clean(&f.title),
             n => format!("{} (1/{n})", clean(&f.title)),
         };
-        let longest = std::iter::once(&f.summary)
-            .chain(f.note.iter())
-            .map(|l| l.width())
-            .chain(f.details.iter().map(|d| d.width() + 2))
-            .max()
-            .unwrap_or(0);
+        let longest = *self.longest.get_or_insert_with(|| {
+            std::iter::once(&f.summary)
+                .chain(f.note.iter())
+                .chain(f.details.iter())
+                .flat_map(|l| l.split('\n'))
+                .map(|l| l.width() + 2)
+                .max()
+                .unwrap_or(0)
+        });
         let max_w = area.width.min(MAX_WIDTH);
         let wanted = u16::try_from((longest.max(title.width()) + 4).min(usize::from(MAX_WIDTH)))
             .unwrap_or(MAX_WIDTH);
         let width = wanted.max(max_w.min(50)).min(max_w);
         let text_w = usize::from(width) - 4;
 
-        let mut body = crate::dialog::wrap(&clean(&f.summary), text_w);
-        if !f.details.is_empty() {
-            body.push(String::new());
+        if self.wrapped.as_ref().is_none_or(|(w, _)| *w != text_w) {
+            self.wrapped = Some((text_w, body_rows(f, self.extra, text_w)));
         }
-        for d in &f.details {
-            let rows = crate::dialog::wrap(&clean(d), text_w.saturating_sub(2).max(2));
-            for (i, row) in rows.into_iter().enumerate() {
-                let lead = if i == 0 { "• " } else { "  " };
-                body.push(format!("{lead}{row}"));
-            }
-        }
-        if self.extra > 0 {
-            body.push(String::new());
-            body.extend(crate::dialog::wrap(
-                &crate::tr!(
-                    "그 밖에 실패한 작업 {}건은 생략",
-                    "{} more failed operations not shown",
-                    self.extra
-                ),
-                text_w,
-            ));
-        }
+        let body: &[String] = self.wrapped.as_ref().map_or(&[], |(_, b)| b);
         // the warning stands apart from the list, on rows of its own
         let note = f.note.as_ref().map_or_else(Vec::new, |n| {
-            let mut rows = crate::dialog::wrap(&clean(n), text_w);
+            let mut rows = lines(n, text_w);
             if usize::from(area.height) >= rows.len() + 6 {
                 rows.insert(0, String::new());
             }
@@ -385,7 +434,8 @@ mod tests {
         ));
         let all = screen(&mut b, 60, 20).join("\n");
         assert!(all.contains("a?b: ?no"), "{all}");
-        assert!(all.contains("s?next"), "{all}");
+        // a line break is a row of its own
+        assert!(!all.contains("s?next") && all.contains("next"), "{all}");
         assert!(!all.contains('\u{1b}'));
     }
 
@@ -458,5 +508,29 @@ mod tests {
             b.key(&press(KeyCode::Esc), Instant::now() + SETTLE * 4, SETTLE);
         }
         assert_eq!(b.dropped(), 0);
+    }
+
+    #[test]
+    fn line_breaks_become_rows_and_an_undrawn_small_box_is_not_closed() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let t0 = Instant::now();
+        let mut b = FailBox::default();
+        b.push(Failure::new("t", "첫 줄\n둘째 줄", vec!["a\nb".into()]), t0);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| b.render(f, &theme, t0)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text.contains('?'), "{text}");
+        // shrunk below the smallest size: not on screen any more
+        let mut small = Terminal::new(TestBackend::new(7, 2)).unwrap();
+        small.draw(|f| b.render(f, &theme, t0)).unwrap();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let late = t0 + Duration::from_secs(5);
+        assert!(!b.key(&esc, late, Duration::ZERO));
     }
 }

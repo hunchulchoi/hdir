@@ -418,6 +418,8 @@ pub struct Report {
     /// before anything was touched (refused, changed, missing) or were a
     /// single file or link.
     pub partial: usize,
+    /// `(folder, path inside it)`: what stopped a removal part way.
+    pub inside: Vec<(PathBuf, PathBuf)>,
     /// Left alone because the batch was cancelled before their turn.
     pub untouched: usize,
     pub cancelled: bool,
@@ -663,8 +665,11 @@ fn run_all(
         ) {
             Ok(()) => report.deleted.push(t.path.clone()),
             Err(Stop::Failed(why)) => report.failed.push((t.path.clone(), why)),
-            Err(Stop::FailedPartly(why)) => {
+            Err(Stop::FailedPartly(why, inside)) => {
                 report.partial += 1;
+                if let Some(inside) = inside {
+                    report.inside.push((t.path.clone(), inside));
+                }
                 report.failed.push((t.path.clone(), why));
             }
             Err(Stop::Cancelled) => {
@@ -707,12 +712,37 @@ fn never(
     })
 }
 
+/// What is added to the reason of a folder that is partly gone.
+pub fn partly_note() -> &'static str {
+    crate::i18n::t(
+        " · 일부는 이미 지워졌을 수 있음",
+        " · part of it may already be deleted",
+    )
+}
+
+/// Carried in the error of a removal: the path, inside the folder being
+/// emptied, that it failed on. It reads as the error alone.
+#[derive(Debug)]
+struct At {
+    path: PathBuf,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl std::error::Error for At {}
+
 enum Stop {
     /// Nothing was removed by this item's attempt (a refusal, a changed
     /// kind, a missing item, a single file or link that would not go).
     Failed(String),
-    /// A folder's removal began and failed: part of it may be gone.
-    FailedPartly(String),
+    /// A folder's removal began and failed: part of it may be gone. With
+    /// the path inside it that stopped it, when that is known.
+    FailedPartly(String, Option<PathBuf>),
     Cancelled,
 }
 
@@ -900,10 +930,13 @@ fn delete_one(
             "Refused: it is not the item that was confirmed"
         )),
         // a file or a link goes in one step; a folder goes piece by piece
-        RemoveAt::Io(e) if t.kind == Kind::Dir => Stop::FailedPartly(crate::tr!(
-            "{e} · 일부는 이미 지워졌을 수 있음",
-            "{e} · part of it may already be deleted"
-        )),
+        RemoveAt::Io(e) if t.kind == Kind::Dir => {
+            let inside = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<At>())
+                .map(|at| at.path.clone());
+            Stop::FailedPartly(format!("{e}{}", partly_note()), inside)
+        }
         RemoveAt::Io(e) | RemoveAt::Unopened(e) => io_failed(e),
     })
 }
@@ -982,7 +1015,7 @@ pub(crate) mod by_fd {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     pub(crate) fn cstr(b: &[u8]) -> io::Result<CString> {
         CString::new(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
@@ -1158,11 +1191,18 @@ pub(crate) mod by_fd {
     /// entered through their fd (never a link) and removed after. A folder
     /// on another filesystem than `dev` (a mount made since the checks) is
     /// not entered, nor one more than `depth` levels further down.
-    fn empty(dir: &OwnedFd, dev: u64, depth: usize) -> io::Result<()> {
+    ///
+    /// `at` follows the walk: after an error it is the path, from `dir`, of
+    /// what the walk stopped on.
+    fn empty(dir: &OwnedFd, dev: u64, depth: usize, at: &mut PathBuf) -> io::Result<()> {
         for name in names(dir)? {
+            at.push(OsStr::from_bytes(name.to_bytes()));
             let st = match stat_at(dir, &name) {
                 Ok(st) => st,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    at.pop();
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if is_dir(&st) {
@@ -1184,11 +1224,12 @@ pub(crate) mod by_fd {
                         super::MAX_DEPTH
                     )));
                 }
-                empty(&sub, dev, depth - 1)?;
+                empty(&sub, dev, depth - 1, at)?;
                 gone_ok(unlink_at(dir, &name, true))?;
             } else {
                 gone_ok(unlink_at(dir, &name, false))?;
             }
+            at.pop();
         }
         Ok(())
     }
@@ -1225,7 +1266,14 @@ pub(crate) mod by_fd {
         if id(&stat_fd(&me).map_err(RemoveAt::Unopened)?) != expect {
             return Err(RemoveAt::Changed);
         }
-        empty(&me, expect.0, max_depth).map_err(RemoveAt::Io)?;
+        let mut at = PathBuf::new();
+        empty(&me, expect.0, max_depth, &mut at).map_err(|e| {
+            RemoveAt::Io(if at.as_os_str().is_empty() {
+                e
+            } else {
+                io::Error::new(e.kind(), super::At { path: at, cause: e })
+            })
+        })?;
         unlink_at(&dir, &name, true).map_err(RemoveAt::Io)
     }
 }
@@ -4094,5 +4142,29 @@ mod tests {
             assert!(matches!(r, Err(RemoveAt::Io(_))), "{r:?}");
             assert!(locked.join("f").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_stops_part_way_names_what_inside_stopped_it() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: no arguments, cannot fail
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        struct Back(PathBuf);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        tree(&d);
+        fs::set_permissions(d.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        let _back = Back(d.join("sub"));
+        let (r, _h) = run(&[dir(&d)]);
+        assert_eq!(r.inside, vec![(d.clone(), PathBuf::from("sub/b.txt"))]);
+        assert_eq!(r.partial, 1);
     }
 }

@@ -3,6 +3,14 @@
 use super::*;
 use crate::fail_box::Failure;
 
+/// The bits of [`App::windows_in_the_way`] for screens that only show a list:
+/// the follow view, disk usage, monitor, Docker, services, tree, search
+/// results, both compares, cleanup, the job list and the aliases.
+const LISTS: u32 = 0b11111 | 1 << 10 | 1 << 14 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 24;
+
+/// Lines of one box printed at exit.
+const EXIT_ITEMS: usize = 20;
+
 impl App {
     /// Every failure that gets a box comes through here. The status line is
     /// the caller's, as before.
@@ -16,14 +24,21 @@ impl App {
     fn fail_box_visible(&self) -> bool {
         !self.fail_box.is_empty()
             && self.running
-            && self.calm()
+            // over a screen that only lists, where the action may have been
+            // asked for; typing, a question or a file view comes first
+            && self.windows_in_the_way() & !LISTS == 0
+            && !self.tree.as_ref().is_some_and(|t| t.search_active())
+            && !self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
+            // a login in flight may still ask for a password: the box does
+            // not come between
+            && !self.is_connecting()
             && self.leader.is_none()
             && self.hangul_notice.is_none()
             && self.splash.is_none()
     }
 
-    /// The box's say on a key; `true` = nothing else gets it.
-    pub(super) fn fail_box_key(&mut self, key: &KeyEvent) -> bool {
+    /// Is `key` the box's, so that nothing else hears of it?
+    pub(super) fn fail_box_takes(&self, key: &KeyEvent) -> bool {
         if !self.fail_box_visible()
             || key.kind == KeyEventKind::Release
             || matches!(key.code, KeyCode::Modifier(_))
@@ -32,12 +47,16 @@ impl App {
         }
         // quitting is not blocked (`q` only closes the box)
         let context = self.dispatch_context().unwrap_or(Context::Panel);
-        if !crate::fail_box::closes(key)
-            && matches!(
+        crate::fail_box::closes(key)
+            || !matches!(
                 self.settings.keymap.lookup(context, key),
                 Some(Action::Quit | Action::QuitNoCd)
             )
-        {
+    }
+
+    /// The box's say on a key; `true` = nothing else gets it.
+    pub(super) fn fail_box_key(&mut self, key: &KeyEvent) -> bool {
+        if !self.fail_box_takes(key) {
             return false;
         }
         let settle = Duration::from_millis(crate::dialog::SETTLE_MS);
@@ -47,6 +66,37 @@ impl App {
             self.held_no = Some(key.code);
         }
         true
+    }
+
+    /// The boxes still waiting when hdir quits, on the restored terminal.
+    pub(super) fn say_waiting_failures(&mut self, err: &mut dyn std::io::Write) {
+        let (boxes, dropped) = self.fail_box.take();
+        let safe = crate::compare_view::sanitize;
+        for f in boxes.iter().filter(|f| !f.said_at_exit) {
+            let _ = writeln!(err, "hdir: {}: {}", safe(&f.title), safe(&f.summary));
+            let rows = f.details.iter().flat_map(|d| d.lines());
+            for row in rows.clone().take(EXIT_ITEMS) {
+                let _ = writeln!(err, "  {}", safe(row));
+            }
+            let more = rows.count().saturating_sub(EXIT_ITEMS);
+            if more > 0 {
+                let _ = writeln!(err, "  {}", crate::tr!("외 {more}개", "and {more} more"));
+            }
+            if let Some(note) = &f.note {
+                let _ = writeln!(err, "  {}", safe(note));
+            }
+        }
+        if dropped > 0 {
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::tr!(
+                    "그 밖에 실패한 작업 {}건은 생략",
+                    "{} more failed operations not shown",
+                    dropped
+                )
+            );
+        }
     }
 
     pub(super) fn draw_fail_box(&mut self, frame: &mut Frame) {
@@ -67,10 +117,56 @@ impl App {
         ));
     }
 
+    /// A login to the server of panel `idx` failed with `why`; one the user
+    /// broke off is no failure.
+    pub(super) fn tell_connect_failure(&mut self, idx: usize, why: &str) {
+        if why == session::cancelled_msg() {
+            return;
+        }
+        let host = self.connect_host[idx].clone();
+        self.tell_item_failure(
+            crate::i18n::t("서버 연결 실패", "Connection failed"),
+            &host,
+            why,
+        );
+    }
+
+    /// An editor or program that could not be started.
+    pub(super) fn tell_not_started(&mut self, what: &str, why: &str) {
+        self.tell_failure(not_started(what, why));
+    }
+
+    pub(super) fn take_launch_failures(&mut self) -> bool {
+        let noted = match self.launch_failures.lock() {
+            Ok(mut noted) => std::mem::take(&mut *noted),
+            Err(_) => return false,
+        };
+        let any = !noted.is_empty();
+        for failure in noted {
+            self.tell_failure(failure);
+        }
+        any
+    }
+
     /// For tests of what comes after a failed operation: the boxes are read.
     #[cfg(test)]
     pub(super) fn dismiss_failures(&mut self) {
         self.fail_box.clear();
+    }
+}
+
+fn not_started(what: &str, why: &str) -> Failure {
+    Failure::new(
+        crate::i18n::t("프로그램 실행 실패", "Program not started"),
+        crate::tr!("대상: {what}", "Item: {what}"),
+        vec![why.to_string()],
+    )
+}
+
+/// [`App::tell_not_started`] from a thread.
+pub(super) fn note_not_started(noted: &std::sync::Mutex<Vec<Failure>>, what: &str, why: &str) {
+    if let Ok(mut noted) = noted.lock() {
+        noted.push(not_started(what, why));
     }
 }
 
@@ -102,7 +198,12 @@ pub(super) fn job_failure(
         OpOutcome::Failed(why) => Some(why),
         _ => None,
     };
-    if why.is_none() && report.warnings.is_empty() && report.partial == 0 && report.changed == 0 {
+    if why.is_none()
+        && report.warnings.is_empty()
+        && report.unfinished.is_empty()
+        && report.partial == 0
+        && report.changed == 0
+    {
         return None;
     }
     let mut details: Vec<String> = why.into_iter().filter(|w| !w.is_empty()).cloned().collect();
@@ -112,19 +213,43 @@ pub(super) fn job_failure(
     } else {
         crate::tr!("{label}: 일부 문제", "{label}: problems")
     };
-    let mut failure = Failure::new(title, without_first(status, &details), details);
-    if why.is_some() || report.partial > 0 {
-        failure = failure.note(if kind == JobKind::Delete {
-            crate::i18n::t(
+    let mut summary = without_first(status, &details);
+    // the warning that part is done is said once: on its own line when every
+    // item says it, else with the items that do
+    let part = crate::permdel::partly_note();
+    let carried = details.iter().filter(|d| d.ends_with(part)).count();
+    let all = carried > 0 && carried == details.len();
+    let mut note = None;
+    if kind == JobKind::Delete {
+        if all {
+            for d in &mut details {
+                d.truncate(d.len() - part.len());
+            }
+        }
+        if all || (carried == 0 && (why.is_some() || report.partial > 0)) {
+            note = Some(crate::i18n::t(
                 "일부는 이미 지워졌을 수 있음",
                 "Part of it may already be deleted",
-            )
-        } else {
-            crate::i18n::t(
-                "일부만 처리되었을 수 있음",
-                "Part of it may be done already",
-            )
-        });
+            ));
+            // a stopped worker's summary says it too
+            summary = summary.replace(
+                crate::i18n::t(
+                    " · 일부 항목은 이미 지워졌을 수 있음",
+                    " · some items may already be deleted",
+                ),
+                "",
+            );
+        }
+    } else if why.is_some() || report.partial > 0 {
+        note = Some(crate::i18n::t(
+            "일부만 처리되었을 수 있음",
+            "Part of it may be done already",
+        ));
+    }
+    details.extend(report.unfinished.iter().cloned());
+    let mut failure = Failure::new(title, summary, details);
+    if let Some(note) = note {
+        failure = failure.note(note);
     }
     Some(failure)
 }
@@ -173,10 +298,13 @@ pub(super) fn keep_failed(
     report: crate::perms::BatchReport,
 ) -> crate::perms::BatchReport {
     if let Ok(mut log) = log.lock() {
+        // one past the cap, so the box can say there was more
+        let room = (crate::fail_box::MAX_ITEMS + 1).saturating_sub(log.len());
         log.extend(
             report
                 .failed
                 .iter()
+                .take(room)
                 .map(|(path, why)| format!("{}: {why}", path.display())),
         );
     }
@@ -372,6 +500,30 @@ mod tests {
     }
 
     #[test]
+    fn the_warning_about_a_part_done_is_said_once() {
+        let carried = "project: project/x: no · 일부는 이미 지워졌을 수 있음";
+        let all = report(0, &[carried, carried], 2, OpOutcome::Done);
+        let f = job_failure(JobKind::Delete, "영구 삭제", &all, &delete_summary(&all)).unwrap();
+        assert!(f.note.is_some());
+        assert!(
+            f.details.iter().all(|d| !d.contains("지워졌")),
+            "{:?}",
+            f.details
+        );
+        assert!(!f.summary.contains("지워졌을"), "{}", f.summary);
+
+        // only some of them: it stays with those, and is not repeated below
+        let some = report(0, &[carried, "b: refused"], 1, OpOutcome::Done);
+        let f = job_failure(JobKind::Delete, "영구 삭제", &some, &delete_summary(&some)).unwrap();
+        assert_eq!((f.note, f.details), (None, some.warnings.clone()));
+
+        let died = report(0, &[], 0, OpOutcome::Failed("panic".into()));
+        let f = job_failure(JobKind::Delete, "영구 삭제", &died, &delete_summary(&died)).unwrap();
+        assert!(f.note.is_some());
+        assert!(!f.summary.contains("이미 지워졌"), "{}", f.summary);
+    }
+
+    #[test]
     fn a_clean_or_cancelled_job_has_no_box() {
         for o in [OpOutcome::Done, OpOutcome::Cancelled] {
             let r = report(3, &[], 0, o);
@@ -428,6 +580,20 @@ mod tests {
         assert!(s.contains('…'), "{s}");
     }
 
+    #[test]
+    fn the_permission_log_is_capped() {
+        let log = std::sync::Mutex::new(Vec::new());
+        for _ in 0..2 {
+            let report = crate::perms::BatchReport {
+                failed: vec![(PathBuf::from("a"), "no".into()); 400],
+                ..Default::default()
+            };
+            keep_failed(&log, report);
+        }
+        assert_eq!(log.lock().unwrap().len(), crate::fail_box::MAX_ITEMS + 1);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_perm_change_keeps_every_failed_item() {
         let (_t, mut app) = app();

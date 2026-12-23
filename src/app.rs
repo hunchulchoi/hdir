@@ -928,6 +928,8 @@ struct ShellJob {
 /// A system monitor waiting for the main loop to suspend the TUI.
 #[derive(Default)]
 struct MonitorJob {
+    /// A change the user asked for (`sudo systemctl`): its failure is told.
+    action: bool,
     /// Added to the program's environment (`SUDO_EDITOR`).
     env: Vec<(OsString, OsString)>,
     /// The panels are read again when it ends (an edit changed files).
@@ -1814,6 +1816,8 @@ pub struct App {
     fail_box: crate::fail_box::FailBox,
     /// The undo that runs only answers that it cannot be done.
     undo_refused: bool,
+    /// Programs that did not start, noted by the threads that start them.
+    launch_failures: Arc<std::sync::Mutex<Vec<Failure>>>,
     /// Every item the running permission change could not do.
     perm_failed: Arc<std::sync::Mutex<Vec<String>>>,
     pub job: Option<RunningJob>,
@@ -2097,6 +2101,8 @@ pub struct App {
     local_cwds: [Option<PathBuf>; 2],
     /// Per panel: generation of the connect attempt in flight.
     connecting: [Option<u64>; 2],
+    /// The server that attempt is for.
+    connect_host: [String; 2],
     connect_gen: u64,
     connect_tx: Sender<ConnectMsg>,
     connect_rx: Receiver<ConnectMsg>,
@@ -2441,6 +2447,7 @@ impl App {
             held_no: None,
             hangul_notice: None,
             fail_box: Default::default(),
+            launch_failures: Default::default(),
             undo_refused: false,
             perm_failed: Default::default(),
             job: None,
@@ -2608,6 +2615,7 @@ impl App {
             drive_slow_after: Duration::from_millis(1500),
             local_cwds: [None, None],
             connecting: [None, None],
+            connect_host: Default::default(),
             connect_gen: 0,
             connect_tx,
             connect_rx,
@@ -6357,6 +6365,7 @@ impl App {
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
             && !matches!(key.code, KeyCode::Modifier(_))
+            && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
         self.handle_user_key(key);
         if cancelled {
@@ -6652,6 +6661,8 @@ impl App {
     /// once. `false` = something did not end cleanly (exit non-zero).
     pub fn quit_jobs(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
         let end = Instant::now() + timeout;
+        // before the waits: what ends during them is said by its own line
+        self.say_waiting_failures(err);
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
         if let Some(pk) = self.pack.take() {
@@ -6662,6 +6673,8 @@ impl App {
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
         let over = self.finish_jobs_by(end);
+        // a box made during the waits repeats what was printed here
+        self.fail_box.clear();
         let problems = std::mem::take(&mut self.quit_problems);
         let clean = clean && problems.is_empty();
         for p in &problems {
@@ -8093,6 +8106,7 @@ impl App {
             target,
         };
         self.connecting[idx] = Some(job.attempt);
+        self.connect_host[idx] = job.target.host.clone();
         self.pending_master.retain(|j| j.idx != idx);
         self.note_connect(idx, job.attempt, &job.kind);
         self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
@@ -8246,6 +8260,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let job = loop {
             let Some(job) = self.pending_master.pop_front() else {
                 return;
@@ -8276,6 +8291,7 @@ impl App {
             }
             (Ok(_), Err(e)) => {
                 self.connecting[job.idx] = None;
+                self.tell_connect_failure(job.idx, &e);
                 self.status = Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"));
             }
         }
@@ -8321,6 +8337,7 @@ impl App {
                             self.reload_remote_panels();
                         }
                         Err(e) => {
+                            self.tell_connect_failure(idx, &e);
                             self.status =
                                 Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"))
                         }
@@ -8455,6 +8472,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let Some(job) = self.pending_shell.take() else {
             return;
         };
@@ -8487,6 +8505,11 @@ impl App {
             out
         });
         self.reload_both();
+        if let Err(e) = &result
+            && outcome.is_ok()
+        {
+            self.tell_not_started(&job.cmd, e);
+        }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
             (Ok(_), Ok(code)) => {
@@ -8581,6 +8604,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let Some(job) = self.pending_monitor.take() else {
             return;
         };
@@ -8602,6 +8626,26 @@ impl App {
         });
         if job.reload {
             self.reload_both();
+        }
+        if outcome.is_ok() {
+            match &result {
+                Err(e) => self.tell_not_started(&job.label, e),
+                // (130 and no code at all: the user broke it off)
+                Ok(code) if job.action && *code > 0 && *code != 130 => {
+                    let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
+                    self.tell_item_failure(
+                        crate::i18n::t("서비스 작업 실패", "Service action failed"),
+                        &job.label,
+                        &why,
+                    );
+                }
+                // the monitor itself was not there
+                Ok(code) if job.done.is_none() && launcher::shell_could_not_start(*code) => {
+                    let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
+                    self.tell_not_started(&job.label, &why);
+                }
+                Ok(_) => {}
+            }
         }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
@@ -9468,12 +9512,21 @@ impl App {
             msg.clone(),
             left,
         );
+        // taken however it ended: a cancelled one leaves nothing behind
+        let mut details = self
+            .perm_failed
+            .lock()
+            .map(|mut l| std::mem::take(&mut *l))
+            .unwrap_or_default();
+        // a server's answer with a line for each item: the rest are rows
+        let msg = match msg.split_once('\n') {
+            Some((first, rest)) => {
+                details.extend(rest.lines().map(str::to_string));
+                first.to_string()
+            }
+            None => msg,
+        };
         if matches!(state, tasks::State::Failed | tasks::State::Partial) {
-            let details = self
-                .perm_failed
-                .lock()
-                .map(|mut l| std::mem::take(&mut *l))
-                .unwrap_or_default();
             let mut failure = Failure::new(
                 crate::i18n::t("권한·소유자·링크 작업 실패", "Permission/owner/link failed"),
                 msg.clone(),
@@ -9922,7 +9975,11 @@ impl App {
                 return;
             }
         };
-        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+        let started = self.launcher.spawn_detached(&argv, &cwd);
+        if let Err(e) = &started {
+            self.tell_not_started(&cmd, e);
+        }
+        self.status = Some(match started {
             Ok(()) => crate::tr!("IDE로 열기: {cmd}", "Opened in IDE: {cmd}"),
             Err(e) => crate::tr!("IDE 실행 실패: {e}", "Failed to open IDE: {e}"),
         });
@@ -9970,7 +10027,11 @@ impl App {
             }
         };
         let name = argv[0].to_string_lossy().into_owned();
-        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+        let started = self.launcher.spawn_detached(&argv, &cwd);
+        if let Err(e) = &started {
+            self.tell_not_started(&name, e);
+        }
+        self.status = Some(match started {
             Ok(()) => crate::tr!("새 터미널 열기: {name}", "Opened terminal: {name}"),
             Err(e) => crate::tr!("터미널 실행 실패: {e}", "Failed to open terminal: {e}"),
         });
@@ -11100,6 +11161,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let (job, remote) = if let Some(job) = self.pending_edit.take() {
             (job, None)
         } else if let Some(w) = self.waiting_edit.take() {
@@ -11123,6 +11185,15 @@ impl App {
             self.reload_after_op(1 - job.panel, None);
         }
         let name = job.name.to_string_lossy().into_owned();
+        if let Ok(Err(e)) = &outcome
+            && crate::editor::did_not_start(e)
+        {
+            self.tell_item_failure(
+                crate::i18n::t("편집기 실행 실패", "Editor not started"),
+                &name,
+                e,
+            );
+        }
         if let Some(path) = self.viewer.as_ref().map(|v| v.path.clone()) {
             self.start_viewer_load(path); // show what the editor saved
         }
@@ -11287,11 +11358,14 @@ impl App {
                         session.target.host,
                         remote.display()
                     ));
-                    failures.push(Failure::new(
+                    let mut failure = Failure::new(
                         crate::i18n::t("업로드 실패", "Upload failed"),
                         name.clone(),
                         details,
-                    ));
+                    );
+                    // the kept copy is named again at exit
+                    failure.said_at_exit = d.kept.is_some();
+                    failures.push(failure);
                     crate::tr!(
                         "업로드 실패: {name}: {e}{kept}",
                         "Upload failed: {name}: {e}{kept}"
@@ -11854,15 +11928,24 @@ impl App {
             let tx = self.spawn_tx.clone();
             let shown = name.to_string_lossy().into_owned();
             let err_label = label.clone();
+            let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()
                 .name("hdir-spawn".into())
                 .spawn(move || {
                     let started = plan.prepare().and_then(|(argv, script)| {
                         let (tx, label, left) = (tx.clone(), err_label.clone(), script.clone());
+                        let failures = Arc::clone(&failures);
                         let on_exit = move |code: Option<i32>| {
                             assoc::remove_script(left);
                             // a background program has no screen to say it on
-                            if let Some(e) = code.and_then(assoc::guard_msg) {
+                            let why = code.and_then(|c| {
+                                assoc::guard_msg(c).map(str::to_string).or_else(|| {
+                                    launcher::shell_could_not_start(c)
+                                        .then(|| crate::tr!("종료 코드 {c}", "Exit code {c}"))
+                                })
+                            });
+                            if let Some(e) = why {
+                                fail_glue::note_not_started(&failures, &label, &e);
                                 let _ = tx
                                     .send(crate::tr!("오류: {label}: {e}", "Error: {label}: {e}"));
                             }
@@ -11873,11 +11956,15 @@ impl App {
                     });
                     let msg = match started {
                         Ok(()) => crate::tr!("실행: {shown}", "Run: {shown}"),
-                        Err(e) => crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}"),
+                        Err(e) => {
+                            fail_glue::note_not_started(&failures, &err_label, &e);
+                            crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}")
+                        }
                     };
                     let _ = tx.send(msg);
                 });
             if let Err(e) = spawned {
+                self.tell_not_started(&label, &e.to_string());
                 self.status = Some(crate::tr!("오류: {label}: {e}", "Error: {label}: {e}"));
                 return false;
             }
@@ -11979,6 +12066,7 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        self.fail_box.hide();
         let late = self.run_is_late();
         let (job, discard) = if let Some(job) = self.pending_run.take() {
             (job, None)
@@ -11989,6 +12077,7 @@ impl App {
         };
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
+        let mut not_started = None;
         let outcome = suspend(&mut || {
             if let Some(discard) = &discard {
                 discard();
@@ -11996,11 +12085,19 @@ impl App {
             // nothing ran: no output to wait for
             let (argv, script) = match job.plan.clone().prepare() {
                 Ok(a) => a,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    not_started = Some(e.clone());
+                    return Err(e);
+                }
             };
             let r = launcher.run(&argv, &job.cwd).map_err(|e| {
+                let never_ran = launcher::did_not_start(&e);
                 let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
-                guard.map_or(e, str::to_string)
+                let said = guard.map_or(e, str::to_string);
+                if never_ran {
+                    not_started = Some(said.clone());
+                }
+                said
             });
             assoc::remove_script(script);
             if wait {
@@ -12018,6 +12115,9 @@ impl App {
             }
         }
         let name = job.name.to_string_lossy();
+        if let Some(why) = not_started {
+            self.tell_not_started(&job.label, &why);
+        }
         self.status = Some(match outcome {
             Ok(Ok(())) => crate::tr!("실행 완료: {name}", "Finished: {name}"),
             Ok(Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
@@ -12752,6 +12852,11 @@ impl App {
             self.give_back_selection(*id, &[]);
         }
         if !failed.is_empty() {
+            let names: Vec<String> = failed
+                .iter()
+                .filter_map(|id| self.queue.get(*id))
+                .map(|j| format!("{} → {}", j.meta.from, j.meta.to))
+                .collect();
             let mut status = crate::tr!(
                 "서버 연결이 끊겨 대기 작업 {}개가 실패함 (Alt+J)",
                 "Connection lost: {} waiting jobs failed (Alt+J)",
@@ -12763,7 +12868,7 @@ impl App {
             self.tell_failure(Failure::new(
                 crate::i18n::t("작업 실패", "Operation failed"),
                 status.clone(),
-                Vec::new(),
+                names,
             ));
             self.status = Some(status);
         }
@@ -13130,6 +13235,7 @@ impl App {
 
     /// Poll background loads and the job; returns true when the screen needs a redraw.
     pub fn tick(&mut self) -> bool {
+        let boxes = self.fail_box.rev();
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
@@ -13190,7 +13296,17 @@ impl App {
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
         let asking = self.refresh_quit_question();
-        job || asking || loaded || task || preview || spawned || minute || asked || pumped || splash
+        let told = self.fail_box.rev() != boxes;
+        job || asking
+            || loaded
+            || task
+            || preview
+            || spawned
+            || minute
+            || asked
+            || pumped
+            || splash
+            || told
     }
 
     /// Drop the start screen when something else is open: that wins, and the
@@ -13275,6 +13391,7 @@ impl App {
             self.status = Some(msg);
             changed = true;
         }
+        changed |= self.take_launch_failures();
         changed
     }
 
@@ -33367,7 +33484,7 @@ mod tests {
 
         pub(super) struct FakeSsh {
             master_up: AtomicBool,
-            auth_ok: AtomicBool,
+            pub(super) auth_ok: AtomicBool,
             down: AtomicBool,
             pub(super) interactive: Mutex<Vec<Vec<String>>>,
             checks: Mutex<usize>,
@@ -36088,6 +36205,8 @@ mod tests {
             assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
             let note = app.queue.get(1).unwrap().note.clone().unwrap();
             assert!(note.contains("서버 연결이 끊겨"), "{note}");
+            let b = app.fail_box.waiting().next().expect("a box");
+            assert!(b.details.iter().any(|d| d.contains("f.txt")), "{b:?}");
             assert_eq!(app.queue.waiting(), 0);
             // even when the connection is back (the same session revived),
             // the failed job does not run
@@ -43047,9 +43166,11 @@ mod tests {
             fs::remove_file(tmp.path().join("src/b.txt")).unwrap();
             release(&mut app);
             wait_idle(&mut app);
+            let b = app.fail_box.waiting().next().expect("a box waits");
+            assert!(b.title.contains("실패"), "{b:?}");
+            app.dismiss_failures(); // its box is read
             press(&mut app, KeyCode::Esc); // closed without ever drawing the failure
             assert!(app.queue.has_problem(), "still there to be seen");
-            app.dismiss_failures(); // its box is read
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             let text = draw_text(&mut app, 80, 24);
             assert!(text.contains("#2") && text.contains("실패"), "{text}");
@@ -49555,6 +49676,9 @@ mod tests {
 
     #[path = "update_tests.rs"]
     mod update_tests;
+
+    #[path = "fail_tests.rs"]
+    mod failed_work;
 
     #[path = "cleanup_tests.rs"]
     mod cleanup_view_app;

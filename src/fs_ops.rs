@@ -70,6 +70,8 @@ pub struct OpReport {
     pub done_sources: Vec<PathBuf>,
     /// Rows a folder compare skipped because they changed after it ran.
     pub changed: usize,
+    /// Items left undone that no warning names, one line each.
+    pub unfinished: Vec<String>,
 }
 
 impl OpReport {
@@ -86,6 +88,7 @@ impl OpReport {
             warnings: vec![],
             done_sources: vec![],
             changed: 0,
+            unfinished: vec![],
         }
     }
 }
@@ -107,9 +110,42 @@ struct Acc {
     /// when rolling back).
     created: Vec<PathBuf>,
     done_sources: Vec<PathBuf>,
+    /// The innermost source an error came from.
+    failed_at: Option<PathBuf>,
+    /// See [`OpReport::unfinished`].
+    unfinished: Vec<String>,
+    /// The top item being worked on.
+    top: Option<PathBuf>,
+}
+
+/// Items [`OpReport::unfinished`] names.
+const MAX_UNFINISHED: usize = 100;
+
+/// `src` from the top item being copied, or as it is.
+fn shown_from_top(src: &Path, acc: &Acc) -> String {
+    let base = acc.top.as_deref().and_then(Path::parent);
+    let rel = base.and_then(|b| src.strip_prefix(b).ok()).unwrap_or(src);
+    rel.display().to_string()
 }
 
 impl Acc {
+    fn undone(&mut self, line: String) {
+        if self.unfinished.len() < MAX_UNFINISHED {
+            self.unfinished.push(line);
+        }
+    }
+
+    /// The top item `src` was only partly done.
+    fn partly(&mut self, src: &Path, named_before: usize) {
+        self.partial += 1;
+        // unless something inside it was named already
+        if self.unfinished.len() == named_before {
+            let name = src.file_name().unwrap_or_default().to_string_lossy();
+            let why = crate::i18n::t("일부만 처리됨", "only partly done");
+            self.undone(format!("{name}: {why}"));
+        }
+    }
+
     /// `src` is at `dest` now. What it is there is looked at right away: a
     /// copy to another drive is a new file.
     fn moved(&mut self, src: &Path, dest: &Path) {
@@ -129,6 +165,7 @@ impl Acc {
             removed_dirs: self.removed_dirs,
             warnings: self.warnings,
             done_sources: self.done_sources,
+            unfinished: self.unfinished,
             changed: 0,
         }
     }
@@ -741,9 +778,42 @@ fn copy_entry(
     copy_entry_in(None, src, dest, ctl, prompt, replace_ok, acc)
 }
 
+/// Why the top-level source `top` failed, with the item inside it that did.
+fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
+    let why = e.to_string();
+    // the top item itself is what was asked for: only an inner one is named
+    let Some(at) = failed_at.filter(|at| *at != top) else {
+        return why;
+    };
+    let base = top.parent().unwrap_or(top);
+    let inside = at.strip_prefix(base).unwrap_or(at);
+    let inside = inside.display().to_string();
+    if why.contains(&inside) {
+        why
+    } else {
+        format!("{inside}: {why}")
+    }
+}
+
 /// [`copy_entry`] with `src` reached through its open folder `parent` (only
 /// its last component is used then).
 fn copy_entry_in(
+    parent: Option<&DirFd>,
+    src: &Path,
+    dest: &Path,
+    ctl: &mut dyn OpControl,
+    prompt: bool,
+    replace_ok: bool,
+    acc: &mut Acc,
+) -> io::Result<Step> {
+    let done = copy_one(parent, src, dest, ctl, prompt, replace_ok, acc);
+    if done.is_err() && acc.failed_at.is_none() {
+        acc.failed_at = Some(src.to_path_buf());
+    }
+    done
+}
+
+fn copy_one(
     parent: Option<&DirFd>,
     src: &Path,
     dest: &Path,
@@ -758,6 +828,8 @@ fn copy_entry_in(
     let (kind, dev, ino) = src_kind(parent, src)?;
     if kind == SrcKind::Other {
         acc.skipped += 1;
+        let why = crate::i18n::t("특수 파일이라 건너뜀", "skipped, special file");
+        acc.undone(format!("{}: {why}", shown_from_top(src, acc)));
         return Ok(Step::Skipped);
     }
     let mut approved = replace_ok;
@@ -823,15 +895,24 @@ fn copy_loop(
     let dests = check_all(sources, dest_dir)?;
     for (src, dest) in sources.iter().zip(&dests) {
         let skipped_before = acc.skipped;
-        match copy_entry(src, dest, ctl, true, false, acc)? {
+        let named_before = acc.unfinished.len();
+        acc.top = Some(src.clone());
+        let step = match copy_entry(src, dest, ctl, true, false, acc) {
+            Ok(step) => step,
+            Err(e) => {
+                let why = failed_why(&e, acc.failed_at.as_deref(), src);
+                return Ok(OpOutcome::Failed(why));
+            }
+        };
+        match step {
             Step::Cancelled => return Ok(OpOutcome::Cancelled),
             // A directory whose children were skipped is incomplete.
-            Step::Done if acc.skipped != skipped_before => acc.partial += 1,
+            Step::Done if acc.skipped != skipped_before => acc.partly(src, named_before),
             Step::Done => {
                 acc.copied += 1;
                 acc.done_sources.push(src.clone());
             }
-            Step::Partial => acc.partial += 1,
+            Step::Partial => acc.partly(src, named_before),
             Step::Skipped | Step::SourceLeft => {}
         }
         ctl.on_item_done(src);
@@ -923,13 +1004,22 @@ fn move_loop(
 ) -> io::Result<OpOutcome> {
     let dests = check_all(sources, dest_dir)?;
     for (src, dest) in sources.iter().zip(&dests) {
-        match move_entry(src, dest, ctl, r, acc)? {
+        let named_before = acc.unfinished.len();
+        acc.top = Some(src.clone());
+        let step = match move_entry(src, dest, ctl, r, acc) {
+            Ok(step) => step,
+            Err(e) => {
+                let why = failed_why(&e, acc.failed_at.as_deref(), src);
+                return Ok(OpOutcome::Failed(why));
+            }
+        };
+        match step {
             Step::Cancelled => return Ok(OpOutcome::Cancelled),
             Step::Done => {
                 acc.copied += 1;
                 acc.done_sources.push(src.clone());
             }
-            Step::Partial | Step::SourceLeft => acc.partial += 1,
+            Step::Partial | Step::SourceLeft => acc.partly(src, named_before),
             Step::Skipped => {}
         }
         ctl.on_item_done(src);
@@ -938,6 +1028,20 @@ fn move_loop(
 }
 
 fn move_entry(
+    src: &Path,
+    dest: &Path,
+    ctl: &mut dyn OpControl,
+    r: &Renamer,
+    acc: &mut Acc,
+) -> io::Result<Step> {
+    let done = move_one(src, dest, ctl, r, acc);
+    if done.is_err() && acc.failed_at.is_none() {
+        acc.failed_at = Some(src.to_path_buf());
+    }
+    done
+}
+
+fn move_one(
     src: &Path,
     dest: &Path,
     ctl: &mut dyn OpControl,
@@ -4288,5 +4392,77 @@ mod tests {
         assert_eq!(back.anew, [s.join("k")]);
         assert!(s.join("k/in").exists() && s.join("k/new").exists());
         assert!(!s.join("x").exists() && !d.join("k").exists());
+    }
+
+    /// A failure inside a folder says where in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_or_move_that_fails_inside_a_folder_names_the_item() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: no arguments, cannot fail
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        struct Back(PathBuf);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+        struct Go;
+        impl OpControl for Go {
+            fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+                ConflictAction::Overwrite
+            }
+            fn on_progress(&mut self, _: u64, _: &Path) {}
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("s"), t.path().join("d"));
+        fs::create_dir_all(src.join("project/sub dir")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let file = src.join("project/sub dir/한 '1'");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o0)).unwrap();
+        let _back = Back(file);
+        let cross: RenameFn = &|_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices));
+        for r in [
+            copy_items(&[src.join("project")], &dst, &mut Go),
+            move_items_with(&[src.join("project")], &dst, &mut Go, cross),
+        ] {
+            let OpOutcome::Failed(why) = &r.outcome else {
+                panic!("{:?}", r.outcome);
+            };
+            assert!(why.starts_with("project/sub dir/한 '1': "), "{why}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_skips_a_special_file_names_it() {
+        use std::os::unix::ffi::OsStrExt;
+        struct Go;
+        impl OpControl for Go {
+            fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+                ConflictAction::Overwrite
+            }
+            fn on_progress(&mut self, _: u64, _: &Path) {}
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("s"), t.path().join("d"));
+        fs::create_dir_all(src.join("p q")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let pipe = src.join("p q/한 '1'");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path that outlives the call
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let r = copy_items(&[src.join("p q")], &dst, &mut Go);
+        assert_eq!(r.partial, 1);
+        assert_eq!(r.unfinished, vec!["p q/한 '1': 특수 파일이라 건너뜀"]);
     }
 }
