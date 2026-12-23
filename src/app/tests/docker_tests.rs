@@ -720,3 +720,19 @@ fn a_finished_checksum_waits_while_the_filter_is_typed() {
     app.tick_checksum();
     assert!(app.dialog.is_some());
 }
+
+#[test]
+fn a_failed_docker_action_opens_the_box() {
+    let fake = FakeDocker::new(|a| {
+        if a.first().map(String::as_str) == Some("ps") {
+            crate::testutil::ok(&sample())
+        } else {
+            crate::testutil::fail(1, "boom: no such container")
+        }
+    });
+    let (_t, mut app) = open_with(&fake);
+    app.run_docker_op(crate::docker::Op::Stop, &id('a'), "web");
+    wait_for(&mut app, "the answer", |a| !a.fail_box.is_empty());
+    let b = app.fail_box.waiting().next().unwrap();
+    assert!(b.details[0].contains("no such container"), "{b:?}");
+}

@@ -239,6 +239,24 @@ pub fn exit_code_of(msg: &str) -> Option<i32> {
         .and_then(|c| c.parse().ok())
 }
 
+fn killed_msg() -> &'static str {
+    crate::i18n::t("신호로 종료됨", "Killed by a signal")
+}
+
+/// Is `code` how a shell says it could not start the program it was given?
+pub fn shell_could_not_start(code: i32) -> bool {
+    cfg!(unix) && matches!(code, 126 | 127)
+}
+
+/// Was `error` of [`Launcher::run`] a program that never ran (not one that
+/// ran and ended badly, or was broken off)?
+pub fn did_not_start(error: &str) -> bool {
+    match exit_code_of(error) {
+        Some(code) => shell_could_not_start(code) || crate::assoc::guard_msg(code).is_some(),
+        None => error != killed_msg(),
+    }
+}
+
 /// Starts external programs. `Err` carries the user-facing reason.
 pub trait Launcher: Send + Sync {
     /// Run `argv` (program first) in `cwd` with the terminal attached and wait
@@ -320,7 +338,7 @@ impl Launcher for SystemLauncher {
         } else {
             Err(match status.code() {
                 Some(c) => exit_code_msg(c),
-                None => crate::i18n::t("신호로 종료됨", "Killed by a signal").to_string(),
+                None => killed_msg().to_string(),
             })
         }
     }

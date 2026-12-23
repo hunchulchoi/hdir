@@ -376,7 +376,13 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            format!("{name}: {why}")
+            match done.inside.iter().find(|(item, _)| item == path) {
+                Some((_, inside)) => {
+                    let inside = Path::new(&name).join(inside);
+                    format!("{}: {why}", inside.display())
+                }
+                None => format!("{name}: {why}"),
+            }
         })
         .collect();
     report.done_sources = done.deleted;
@@ -398,6 +404,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     // What changed since the compare is left out, before anything is
     // measured or copied: a source that is gone is no reason to give up.
     let mut changed = 0;
+    let mut left: Vec<String> = Vec::new();
     let mut live: Vec<CopyBatch> = Vec::new();
     for b in batches {
         if b.checks.is_empty() {
@@ -418,6 +425,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 keep.checks.push(check.clone());
             } else {
                 changed += 1;
+                note_left(&mut left, changed_row(src));
             }
         }
         if !keep.sources.is_empty() {
@@ -455,6 +463,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     let mut total = OpReport {
         outcome: OpOutcome::Done,
         changed,
+        unfinished: left,
         skipped: unmeasured.len(),
         warnings: unmeasured,
         ..OpReport::failed("")
@@ -489,6 +498,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 && !check.holds(src)
             {
                 total.changed += 1;
+                note_left(&mut total.unfinished, changed_row(src));
                 // counted as done, so the progress still reaches its total
                 if let Some(t) = sizes.get(bi).and_then(|v| v.get(k)) {
                     w.files_done += t.files;
@@ -506,6 +516,9 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             total.removed_dirs.extend(r.removed_dirs);
             total.warnings.extend(r.warnings);
             total.done_sources.extend(r.done_sources);
+            for line in r.unfinished {
+                note_left(&mut total.unfinished, line);
+            }
             match r.outcome {
                 OpOutcome::Done => {}
                 OpOutcome::Cancelled => {
@@ -878,6 +891,21 @@ impl ProgressView {
         }
         s
     }
+}
+
+/// The box lists these: bounded.
+fn note_left(left: &mut Vec<String>, line: String) {
+    if left.len() < 100 {
+        left.push(line);
+    }
+}
+
+fn changed_row(src: &Path) -> String {
+    let why = crate::i18n::t(
+        "비교 뒤에 바뀌어 건너뜀",
+        "skipped, changed since the compare",
+    );
+    format!("{}: {why}", crate::platform::shown(src))
 }
 
 #[cfg(test)]
