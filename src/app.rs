@@ -22538,6 +22538,7 @@ mod tests {
             settle(&mut app);
             for p in &app.panels {
                 let e = p.entries.iter().find(|e| e.name == "f.txt").unwrap();
+                // (its name may come a little later)
                 #[cfg(unix)]
                 assert!(e.extra.owner.is_some(), "{:?}", e.extra);
                 #[cfg(not(unix))]

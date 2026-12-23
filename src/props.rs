@@ -433,7 +433,7 @@ pub fn facts_from_entry(e: &Entry, dir: &Path, origin: Origin, win_attrs: bool) 
         size: (!e.extra.no_size && kind != Kind::Dir).then_some(e.size),
         modified: e.modified,
         mode: (!e.extra.no_mode && !own_attrs).then_some(e.mode),
-        owner: e.extra.owner.as_ref().map(|n| Ident {
+        owner: e.extra.owner_name().map(|n| Ident {
             name: Some(n.to_string()),
             id: e.extra.uid,
         }),
