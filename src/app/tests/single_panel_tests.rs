@@ -686,7 +686,12 @@ fn a_panel_that_changed_under_the_question_runs_nothing() {
 
 #[test]
 fn a_command_that_does_not_fit_the_screen_is_not_run() {
-    let (_t, _cfg, mut app, _other) = alias_setup();
+    let (_t, _cfg, mut app, other) = alias_setup();
+    // too long wherever the temp folder is
+    let long = other.join("long-".repeat(24));
+    fs::create_dir(&long).unwrap();
+    app.go_local_dir(1, long);
+    settle(&mut app);
     screen(&mut app, 30, 7);
     run_line(&mut app, "send");
     screen(&mut app, 30, 7);
