@@ -16,6 +16,7 @@ use crate::gitstat::Badge;
 use crate::host_name::{Host, Owners};
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
+use crate::panels_layout::{Input, OtherView, PanelsLayout, Place, Rule, compute};
 use crate::preview::Preview;
 use crate::theme::Theme;
 use crate::trash::{TrashEntry, TrashSort, TrashView, format_local};
@@ -42,6 +43,8 @@ pub struct View<'a> {
     /// Classic: Quick View is on and fits the screen, so the preview takes
     /// the inactive panel's half. Decided once, by the app.
     pub quick: bool,
+    /// One panel or two ([`compute`] decides from the width).
+    pub rule: Rule,
     pub mode: Mode,
     pub panels: [&'a Panel; 2],
     pub active: usize,
@@ -429,21 +432,18 @@ fn row_text(e: &Entry, selected: bool, width: usize, icons: bool) -> String {
     format!("{} {:>8}", fit_width(&name, width - 9), right)
 }
 
-fn draw_panel(
-    frame: &mut Frame,
-    area: Rect,
-    panel: &Panel,
-    active: bool,
-    assoc: &AssocTable,
-    theme: &Theme,
-    icons: bool,
-) {
+/// The Dev box of panel `i`; `side` numbers it when it is shown alone.
+fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option<&str>) {
+    let (panel, theme) = (view.panels[i], view.panel_themes[i]);
+    let (active, assoc, icons) = (view.active == i, view.assoc, view.icons);
     let border = if active {
         theme.border_active
     } else {
         theme.border
     };
-    let title = title_for(panel, (area.width as usize).saturating_sub(4));
+    let mark = side.map_or_else(String::new, |s| format!(" {s} "));
+    let room = (area.width as usize).saturating_sub(4 + mark.width());
+    let title = format!("{mark}{}", title_for(panel, room));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border).bg(theme.bg))
@@ -643,14 +643,16 @@ fn draw_trash_panel(
     active: bool,
     theme: &Theme,
     icons: bool,
+    side: Option<&str>,
 ) {
     let border = if active {
         theme.border_active
     } else {
         theme.border
     };
-    let room = (area.width as usize).saturating_sub(4);
-    let title = trash_title(tv, room);
+    let mark = side.map_or_else(String::new, |s| format!(" {s} "));
+    let room = (area.width as usize).saturating_sub(4 + mark.width());
+    let title = format!("{mark}{}", trash_title(tv, room));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border).bg(theme.bg))
@@ -944,6 +946,25 @@ pub fn panel_rows(mode: Mode, total_height: u16) -> usize {
     body_split(mode, body).0.saturating_sub(2) as usize
 }
 
+/// Where the panels of `view` go in `body`, on a screen `width` wide.
+fn panels_in(view: &View, width: u16, body: Rect) -> PanelsLayout {
+    compute(&Input {
+        term_width: width,
+        threshold: view.rule.threshold,
+        user: view.rule.user,
+        screen: view.mode,
+        body,
+        active: view.active,
+        view: view.quick.then_some(OtherView::QuickView),
+        input_open: view.cmdline.is_some(),
+    })
+}
+
+/// `1/2 ` before the place of the one panel shown.
+fn side_mark(side: Option<&str>) -> String {
+    side.map_or_else(String::new, |s| format!("{s} "))
+}
+
 pub fn draw(frame: &mut Frame, view: &View) {
     if view.mode == Mode::Classic {
         return draw_classic(frame, view, None, &Default::default());
@@ -966,29 +987,23 @@ pub fn draw(frame: &mut Frame, view: &View) {
         areas.header,
     );
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(areas.panels);
+    let shown = panels_in(view, area.width, areas.panels);
     for i in 0..2 {
+        let Some(r) = shown.panels[i] else {
+            continue;
+        };
+        let side = shown.label();
         match view.trash[i] {
             Some(tv) => draw_trash_panel(
                 frame,
-                cols[i],
+                r,
                 tv,
                 view.active == i,
                 view.panel_themes[i],
                 view.icons,
+                side,
             ),
-            None => draw_panel(
-                frame,
-                cols[i],
-                view.panels[i],
-                view.active == i,
-                view.assoc,
-                view.panel_themes[i],
-                view.icons,
-            ),
+            None => draw_panel(frame, r, view, i, side),
         }
     }
 
@@ -1516,15 +1531,21 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
     frame.render_widget(Paragraph::new(Line::from(named)), a.fkeys);
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
-    for (i, r) in halves(a.path).into_iter().enumerate() {
+    let path = panels_in(view, area.width, a.path);
+    for i in 0..2 {
         // the half a preview covers has no path of its own to label
-        let covered = view.quick && i != view.active;
+        let (r, covered) = match (path.panels[i], path.other) {
+            (Some(r), _) => (r, false),
+            (None, Place::Side(r)) => (r, true),
+            (None, _) => continue,
+        };
         let label = if covered {
             ""
         } else {
             crate::i18n::t("경로 ", "Path ")
         };
-        let room = (r.width as usize).saturating_sub(label.width() + 1);
+        let side = side_mark(path.label().filter(|_| i == view.active));
+        let room = (r.width as usize).saturating_sub(side.width() + label.width() + 1);
         let place = match view.trash[i] {
             // the half the preview covers has no path to show
             _ if covered => {
@@ -1544,7 +1565,11 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             style = style.add_modifier(Modifier::BOLD);
         }
         frame.render_widget(
-            Paragraph::new(fit_width(&format!(" {label}{place}"), r.width as usize)).style(style),
+            Paragraph::new(fit_width(
+                &format!(" {side}{label}{place}"),
+                r.width as usize,
+            ))
+            .style(style),
             r,
         );
     }
@@ -1555,7 +1580,17 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
     }
 
     let rows = a.body.height as usize;
-    for (i, r) in halves(a.body).into_iter().enumerate() {
+    let body = panels_in(view, area.width, a.body);
+    for i in 0..2 {
+        let r = match (body.panels[i], body.other) {
+            (Some(r), _) => r,
+            // Quick View: the preview takes the other half's place
+            (None, Place::Side(r)) => {
+                draw_preview(frame, r, view.preview.as_ref(), theme);
+                continue;
+            }
+            (None, _) => continue,
+        };
         let pt = view.panel_themes[i];
         let list = Rect {
             width: r.width.saturating_sub(1),
@@ -1567,11 +1602,6 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             ..r
         };
         let active = view.active == i;
-        // Quick View: the preview takes the inactive half's place.
-        if !active && view.quick {
-            draw_preview(frame, r, view.preview.as_ref(), theme);
-            continue;
-        }
         let (lines, total, cursor, scroll) = match view.trash[i] {
             Some(tv) => (
                 trash_lines(tv, active, pt, list, view.icons),
@@ -1908,6 +1938,7 @@ mod tests {
             mode,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -1944,6 +1975,7 @@ mod tests {
             mode,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme,
             panel_themes: [theme, theme],
@@ -1981,6 +2013,7 @@ mod tests {
             mode,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2764,6 +2797,7 @@ mod tests {
                     mode: BOXED,
                     preview: None,
                     quick: false,
+                    rule: Rule::TWO,
                     trash: tvs,
                     theme: &th(),
                     panel_themes: [&th(), &th()],
@@ -2821,6 +2855,7 @@ mod tests {
             mode: BOXED,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: if active == 0 { ta } else { tb },
             panel_themes: [ta, tb],
@@ -2885,6 +2920,7 @@ mod tests {
             mode: BOXED,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme,
             panel_themes: [theme, theme],
@@ -3158,6 +3194,7 @@ mod tests {
             mode: BOXED,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -3313,6 +3350,7 @@ mod tests {
             mode: BOXED,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [Some(tv), None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -3525,6 +3563,7 @@ mod tests {
             mode,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -3554,6 +3593,7 @@ mod tests {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
             quick,
+            rule: Rule::TWO,
             panels: [&pa, &pb],
             active,
             status: None,
@@ -3819,6 +3859,7 @@ mod tests {
             mode: Mode::Classic,
             preview: None,
             quick: false,
+            rule: Rule::TWO,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -4102,6 +4143,7 @@ mod tests {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
             quick: false,
+            rule: Rule::TWO,
             preview: Some(pv),
             panels: [&pa, &pb],
             active: 0,
@@ -4474,6 +4516,7 @@ mod third_tests {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third,
             quick,
+            rule: Rule::TWO,
             panels: [&pa, &pb],
             active: 0,
             status: None,

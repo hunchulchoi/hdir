@@ -64,6 +64,7 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         mode: crate::config::Mode::Classic,
         preview: None,
         quick: false,
+        rule: crate::panels_layout::Rule::TWO,
         trash: [None, None],
         theme,
         panel_themes: [theme, theme],
