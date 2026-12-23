@@ -296,12 +296,20 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
 }
 
 /// [`check_repository`], and what the history and the lists of branches and
-/// stashes read as well: every ref, and the log of the stash.
+/// stashes read as well: every ref, the log of the stash, and what each
+/// other work tree has checked out.
 pub fn check_refs(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
     let Some(common) = checked_folders(dir, ask, b)? else {
         return Ok(());
     };
     b.need_way(ask, &common, Path::new("logs/refs/stash"))?;
+    let trees = common.join("worktrees");
+    b.need(ask, &trees)?;
+    for name in names_in(&trees)? {
+        for file in ["HEAD", "gitdir"] {
+            b.need_way(ask, &trees, &Path::new(&name).join(file))?;
+        }
+    }
     let mut left = vec![common.join("refs"), common.join("reftable")];
     while let Some(at) = left.pop() {
         b.need(ask, &at)?;
@@ -363,17 +371,21 @@ fn checked_folders(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<Option<PathB
         "info",
         "info/exclude",
         "info/attributes",
+        "shallow",
         "objects",
         "objects/info",
         "objects/info/alternates",
         "objects/info/commit-graph",
+        "objects/info/commit-graphs",
         "objects/pack",
     ] {
         b.need(ask, &common.join(name))?;
     }
-    let packs = common.join("objects/pack");
-    for name in names_in(&packs)? {
-        b.need(ask, &packs.join(name))?;
+    for folder in ["objects/pack", "objects/info/commit-graphs"] {
+        let folder = common.join(folder);
+        for name in names_in(&folder)? {
+            b.need(ask, &folder.join(name))?;
+        }
     }
     // the branch, and the usual place of its upstream (ahead and behind)
     let head = line_if_there(&own.join("HEAD"))?.unwrap_or_default();

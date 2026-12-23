@@ -212,7 +212,9 @@ pub fn log_args(top: &Path, tip: &Oid, skip: usize) -> Vec<OsString> {
     a
 }
 
-/// The files `commit` changed, against `parent` (`None`: it has none).
+/// The files `commit` changed, against `parent` (`None`: it has none). The
+/// repository's `.gitmodules` may ask to hide a submodule: not here (only
+/// two trees are compared, nothing in the submodule is looked at).
 pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
     a.extend(words([
@@ -224,6 +226,7 @@ pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsStr
         "--no-abbrev",
         "--no-renames",
         "--no-commit-id",
+        "--ignore-submodules=none",
     ]));
     a.extend(parent.map(|p| OsString::from(p.as_str())));
     a.push(commit.as_str().into());
@@ -244,16 +247,24 @@ pub fn tree_args(top: &Path, commit: &Oid) -> Vec<OsString> {
 }
 
 pub fn branches_args(top: &Path) -> Vec<OsString> {
+    for_each_ref(top, "%(committerdate:unix)%00%(contents:subject)")
+}
+
+/// [`branches_args`] without what the commits say (the time is 0 and the
+/// subject empty): no object is read, so none that is gone or damaged
+/// spoils the list.
+pub fn branch_names_args(top: &Path) -> Vec<OsString> {
+    for_each_ref(top, "%00")
+}
+
+fn for_each_ref(top: &Path, commit: &str) -> Vec<OsString> {
+    // (a flag for the work tree: its path may hold a newline)
+    let format = "--format=%(refname)%00%(objectname)%00%(HEAD)%00\
+                  %(if)%(worktreepath)%(then)+%(end)%00%(symref)%00%(upstream:short)%00";
     let mut a = read_args(top, &[]);
-    a.extend(words([
-        "for-each-ref",
-        // (a flag for the work tree: its path may hold a newline)
-        "--format=%(refname)%00%(objectname)%00%(HEAD)%00\
-         %(if)%(worktreepath)%(then)+%(end)%00%(symref)%00%(upstream:short)%00\
-         %(committerdate:unix)%00%(contents:subject)",
-        "refs/heads",
-        "refs/remotes",
-    ]));
+    a.push("for-each-ref".into());
+    a.push(format!("{format}{commit}").into());
+    a.extend(words(["refs/heads", "refs/remotes"]));
     a
 }
 
@@ -442,7 +453,7 @@ pub struct Commit {
     pub oid: Oid,
     pub parents: Vec<Oid>,
     pub author: String,
-    /// Seconds since 1970.
+    /// Seconds since 1970; 0 when git cannot read the date.
     pub time: i64,
     pub subject: String,
 }
@@ -465,7 +476,8 @@ pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
                 oid: Oid::parse(oid)?,
                 parents: oids(parents),
                 author: text(author),
-                time: number(time)?,
+                // (left out, the page would look like the last one)
+                time: number(time).unwrap_or(0),
                 subject: text(subject),
             })
         })
@@ -589,7 +601,7 @@ pub fn parse_stashes(out: &[u8], cut: bool) -> Vec<Stash> {
                 base: parents.next()?,
                 // the second is the index
                 untracked: parents.nth(1),
-                time: number(time)?,
+                time: number(time).unwrap_or(0),
                 message: text(message),
             })
         })
@@ -638,6 +650,7 @@ mod tests {
             changes_args(top, Some(&oid(B)), &o),
             tree_args(top, &o),
             branches_args(top),
+            branch_names_args(top),
             stashes_args(top),
         ]
     }
@@ -897,6 +910,9 @@ mod tests {
         assert_eq!((log[1].subject.as_str(), log[1].parents.len()), ("", 1));
         assert!(log[2].parents.is_empty());
         assert!(parse_log(b"", false).is_empty());
+        // git tells no time when it cannot read the date of a commit
+        let odd = parse_log(&z(&[A, "", "a", "", "odd date"]), false);
+        assert_eq!((odd.len(), odd[0].time), (1, 0));
     }
 
     #[test]

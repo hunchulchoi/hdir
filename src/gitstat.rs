@@ -2002,6 +2002,40 @@ mod tests {
         assert_eq!(got, Err(RunError::Missing));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn why_a_command_did_not_work_is_told_on_windows() {
+        let long = Duration::from_secs(60);
+        let run = |program: &str, args: &[&str], time, stop: &dyn Fn() -> bool| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            run_until(OsStr::new(program), &args, (time, 1 << 20), &[], true, stop)
+        };
+        let done = run(
+            "cmd",
+            &["/C", "echo out& echo why 1>&2& exit 3"],
+            long,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(done.code, Some(3));
+        let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        assert_eq!(
+            (said(&done.out), said(&done.err)),
+            ("out".into(), "why".into())
+        );
+        // a command that takes a minute, through another that waits for it
+        let slow = ["/C", "ping -n 60 127.0.0.1"];
+        let start = Instant::now();
+        let brief = Duration::from_millis(300);
+        assert_eq!(run("cmd", &slow, brief, &|| false), Err(RunError::TimedOut));
+        let begun = Instant::now();
+        let stop = || begun.elapsed() > brief;
+        assert_eq!(run("cmd", &slow, long, &stop), Err(RunError::Stopped));
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let got = run("hdir-no-such-program", &[], long, &|| false);
+        assert_eq!(got, Err(RunError::Missing));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_command_nobody_waits_for_any_more_is_ended() {

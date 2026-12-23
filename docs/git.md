@@ -94,16 +94,19 @@
 | 상태 | `status --porcelain=v2 -z --branch --no-renames --untracked-files=normal --ignore-submodules=dirty` | 15초 | 8 MiB |
 | diff의 내용 | `cat-file blob <oid>` | 10초 | 8 MiB (`diff::MAX_BYTES`) |
 | 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%an%x00%at%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
-| 커밋의 파일 | `diff-tree -r -z --root --raw --no-abbrev --no-renames --no-commit-id <oid>`, 병합이면 `<부모1> <oid>` | 10초 | 8 MiB |
+| 커밋의 파일 | `diff-tree -r -z --root --raw --no-abbrev --no-renames --no-commit-id --ignore-submodules=none <oid>`, 병합이면 `<부모1> <oid>` | 10초 | 8 MiB |
 | 브랜치 | `for-each-ref --format=…%00… refs/heads refs/remotes` | 10초 | 8 MiB |
-| stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%ct%x00%gs` | 10초 | 1 MiB |
+| stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%P%x00%ct%x00%gs` | 10초 | 8 MiB |
+| 추적하는 파일 (클라우드 폴더에서만) | `ls-files --stage -z -- .` | 15초 | 8 MiB |
 
 - 상태는 저장소 전체를 본다(지금의 배지는 패널 폴더 아래만).
 - 하위 저장소는 배지처럼 `=all`로 숨기면 안 된다. **stage된 하위 저장소 변경까지 사라져**(측정) 목록에 없는 것을 커밋하게 된다. `=dirty`는 해시가 바뀐 것만 보이고, 하위 저장소에 심은 clean 필터를 실행하지 않았다. `=none`은 실행했다(측정, git 2.53 Linux와 Apple git 2.54). 조건: 하위 저장소에서 필터가 걸린 파일이 **크기는 같고 내용이 다를 때**다. 크기가 다르면 git이 내용을 읽지 않고 바뀐 것으로 보므로 `=none`에서도 실행되지 않는다.
 - **diff는 git에게 시키지 않는다.** 상태(v2)와 `diff-tree --raw`가 양쪽 내용의 해시를 준다. hdir가 `cat-file`로 내용을 받고 `diff::diff_strings`로 비교한다. 작업 폴더 쪽은 hdir가 `cloud::open_here`로 직접 읽는다.
   - 얻는 것: 외부 diff, textconv, 색, 사용자의 `diff.*` 설정이 끼어들 자리가 없다. 경로를 인자로 넘기지 않는다. 화면을 새로 만들지 않는다.
   - 잃는 것: `core.autocrlf`를 쓰면 "줄 끝이 다름" 표시가 나올 수 있다. 필터를 거치는 파일(git-lfs)은 저장소 쪽이 포인터라 전체가 다르게 보인다. 이때는 포인터임을 알아보고 "git-lfs 파일"이라고 적는다.
-  - 부분 복제 저장소에서 내용이 아직 없으면 `cat-file`이 실패한다(측정). "이 컴퓨터에 없는 내용"이라고 보이고 받아 오지 않는다.
+  - 부분 복제 저장소에서 내용이 아직 없으면 `cat-file`이 실패한다(측정). 받아 오지 않는다. 손상된 내용도 git이 같은 말을 하므로 "이 컴퓨터에 없거나 읽을 수 없는 내용"이라고 보인다.
+- 저장소의 `.gitmodules`에 `ignore = all`이 있으면 `diff-tree`가 하위 저장소 변경을 말없이 뺀다(측정). `--ignore-submodules=none`으로 되살린다. 두 트리의 비교라 하위 저장소 안을 보지 않는다.
+- 없는 커밋을 가리키는 브랜치가 하나라도 있으면 `for-each-ref`가 목록 전체를 실패하거나, Windows에서는 끝나지 않는다(측정). 그때는 날짜와 제목 없이 이름만 다시 읽는다. 객체를 읽지 않아 실패하지 않는다.
 - 특별한 항목: 하위 저장소(모드 160000)는 해시만, 심볼릭 링크(120000)는 가리키는 경로를 비교한다. 내용이 같고 모드만 다르면 "권한만 바뀜"이다. 충돌은 우리 쪽(2단계)과 작업 폴더를 비교한다. 추적 안 하는 파일은 빈 내용과 비교한다.
 - 병합 커밋: `diff-tree`는 병합에 아무것도 내지 않는다(측정). 첫 부모와 비교하고 화면에 그렇게 적는다.
 - stash의 추적 안 하던 파일은 셋째 부모에 있다(측정). `ls-tree -r -z <stash>^3`을 더한다.

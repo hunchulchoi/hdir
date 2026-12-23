@@ -237,8 +237,9 @@ pub enum Content {
     Bytes(Vec<u8>),
     /// Over [`crate::diff::MAX_BYTES`].
     TooLarge,
-    /// Not on this computer (a partial clone); it is not fetched.
-    Missing,
+    /// git cannot give it: not on this computer (a partial clone; it is not
+    /// fetched) or damaged. git says the same of both.
+    Unavailable,
 }
 
 pub struct Reader {
@@ -383,7 +384,14 @@ impl Reader {
 
     pub fn branches(&self, repo: &Repo, stop: Stop) -> Result<Listed<Branch>, Trouble> {
         self.refs_there(repo, stop)?;
-        let done = self.ok(&git::branches_args(&repo.top), PLAIN, stop)?;
+        // one branch to a commit that is gone fails the whole list, or keeps
+        // git from ending: then their names alone
+        let done = match self.ok(&git::branches_args(&repo.top), PLAIN, stop) {
+            Err(Trouble::Failed(_) | Trouble::TimedOut) => {
+                self.ok(&git::branch_names_args(&repo.top), PLAIN, stop)?
+            }
+            done => done?,
+        };
         Ok(Listed {
             items: git::parse_branches(&done.out, done.truncated),
             more: done.truncated,
@@ -399,7 +407,7 @@ impl Reader {
         })
     }
 
-    /// What git stores as `oid`.
+    /// What git stores as `oid`, a file (not the commit of a submodule).
     pub fn content(&self, repo: &Repo, oid: &Oid, stop: Stop) -> Result<Content, Trouble> {
         let done = (self.run)(&git::blob_args(&repo.top, oid), CONTENT, stop)?;
         if done.truncated {
@@ -409,10 +417,10 @@ impl Reader {
             return Ok(Content::Bytes(done.out));
         }
         let err = String::from_utf8_lossy(&done.err);
-        // git's words for it with and without a remote to ask
+        // git's words with and without a remote to ask
         let missing = ["bad file", "could not fetch", "could not get object info"];
         if missing.iter().any(|m| err.contains(m)) {
-            return Ok(Content::Missing);
+            return Ok(Content::Unavailable);
         }
         Err(Trouble::Failed(reason(&done)))
     }
@@ -624,6 +632,29 @@ mod tests {
         assert!(st.branch.is_none() && st.head.is_some());
     }
 
+    /// git gives up the whole list for it, or (on Windows) does not end.
+    #[test]
+    fn a_branch_to_a_commit_that_is_gone_does_not_take_the_others_along() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "f", "0\n");
+        commit_all(d, "base");
+        write(d, ".git/refs/heads/gone", &format!("{}\n", "a".repeat(40)));
+        let run = run_with(alone());
+        let brief: Run = Arc::new(move |args, limits, stop| {
+            let time = Duration::from_secs(3);
+            run(args, Limits { time, ..limits }, stop)
+        });
+        let r = Reader::new(brief, None);
+        let repo = r.open(d, NEVER).unwrap();
+        let branches = r.branches(&repo, NEVER).unwrap().items;
+        let got: Vec<_> = branches
+            .iter()
+            .map(|b| (b.name.as_str(), b.current))
+            .collect();
+        assert_eq!(got, [("gone", false), ("main", true)]);
+    }
+
     #[test]
     fn a_stash_with_its_untracked_files() {
         let Some(tmp) = repo() else { return };
@@ -694,6 +725,18 @@ mod tests {
         };
         assert_eq!(item.section, Section::Staged);
         assert!(item.change.is_submodule());
+        // though the repository asks for silence about it
+        git(
+            d,
+            &["config", "-f", ".gitmodules", "submodule.lib.ignore", "all"],
+        );
+        git(d, &["add", ".gitmodules"]);
+        git(d, &["commit", "-q", "-m", "later lib"]);
+        let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
+        let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
+        let files = r.commit_files(&repo, &log[0], NEVER).unwrap().items;
+        let paths: Vec<_> = files.iter().map(|f| f.path.to_str().unwrap()).collect();
+        assert_eq!(paths, [".gitmodules", "lib"]);
     }
 
     #[test]
@@ -808,9 +851,16 @@ mod tests {
     fn git_is_not_run_when_a_file_of_its_own_is_away() {
         let tmp = git_folder();
         let away = Err(Trouble::Cloud(Halt::NotDownloaded));
-        let (r, calls) = cloudy(&[".git/index"], TRACKED);
-        assert_eq!(r.open(tmp.path(), NEVER), away);
-        assert!(calls.lock().unwrap().is_empty());
+        write(tmp.path(), ".git/objects/info/commit-graphs/graph-1", "");
+        for file in [
+            &[".git/index"],
+            &[".git/shallow"],
+            &["commit-graphs/graph-1"],
+        ] {
+            let (r, calls) = cloudy(file, TRACKED);
+            assert_eq!(r.open(tmp.path(), NEVER), away, "{file:?}");
+            assert!(calls.lock().unwrap().is_empty());
+        }
         // the commit a submodule is at
         write(tmp.path(), "lib/.git/HEAD", "ref: refs/heads/main\n");
         let (r, calls) = cloudy(&["lib/.git/HEAD"], TRACKED);
@@ -826,7 +876,14 @@ mod tests {
     fn the_history_and_the_lists_ask_about_every_ref() {
         let tmp = git_folder();
         let tip = Oid::parse("a".repeat(40).as_bytes()).unwrap();
-        for file in [&["deep/v1"], &["logs/refs/stash"]] {
+        write(tmp.path(), ".git/worktrees/w/HEAD", "ref: refs/heads/w\n");
+        write(tmp.path(), ".git/worktrees/w/gitdir", "/w/.git\n");
+        for file in [
+            &["deep/v1"],
+            &["logs/refs/stash"],
+            &["worktrees/w/HEAD"],
+            &["worktrees/w/gitdir"],
+        ] {
             let (r, calls) = cloudy(file, TRACKED);
             let repo = r.open(tmp.path(), NEVER).unwrap();
             let before = calls.lock().unwrap().len();
@@ -866,7 +923,7 @@ mod tests {
         };
         assert_eq!(
             one(failed("fatal: git cat-file aaa: bad file\n")),
-            Ok(Content::Missing)
+            Ok(Content::Unavailable)
         );
         assert!(matches!(
             one(failed("fatal: other\n")),
@@ -917,7 +974,9 @@ mod tests {
     }
 
     /// [`Reader::open`] refuses such repositories; the commands themselves
-    /// must hold too, as an opened one may get such a setting any time.
+    /// must hold too. (All but one thing: a filter is switched off by its
+    /// name, so one that is added after the repository was opened is not. It
+    /// is opened anew for each reload.)
     #[cfg(unix)]
     #[test]
     fn no_command_of_the_pane_runs_a_program_of_the_repository() {
@@ -1069,7 +1128,7 @@ mod tests {
         assert!(taken(traps).is_empty());
         plain(&copy, &["cat-file", "blob", oid.as_str()]);
         assert_eq!(taken(traps), ["upload"], "the control");
-        assert_eq!(r.content(&repo, oid, NEVER).unwrap(), Content::Missing);
+        assert_eq!(r.content(&repo, oid, NEVER).unwrap(), Content::Unavailable);
         assert!(taken(traps).is_empty());
     }
 }
