@@ -512,13 +512,6 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
     (out, warnings)
 }
 
-/// `[ui]` alone, read before the screen is set up (the terminal needs it
-/// before the app has its settings). Warnings come later with the rest.
-pub fn load_ui(dir: Option<&Path>) -> UiConfig {
-    let (config, _) = load_config(dir);
-    resolve_ui(config.ui.as_ref()).0
-}
-
 pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec<String>) {
     let mut out = crate::rsync::RsyncConfig::default();
     let mut warnings = Vec::new();
@@ -1949,21 +1942,24 @@ cmd = "x {}"
     }
 
     #[test]
-    fn load_ui_reads_only_the_ui_table_and_defaults_without_a_file() {
-        assert_eq!(load_ui(None).keyboard_enhancement, KeyboardMode::Auto);
+    fn ui_settings_come_from_the_ui_table_and_default_without_a_file() {
+        assert_eq!(
+            load_settings(None).ui.keyboard_enhancement,
+            KeyboardMode::Auto
+        );
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            load_ui(Some(dir.path())).keyboard_enhancement,
+            load_settings(Some(dir.path())).ui.keyboard_enhancement,
             KeyboardMode::Auto
         );
         write_cfg(dir.path(), "[ui]\nkeyboard_enhancement = false\n");
         assert_eq!(
-            load_ui(Some(dir.path())).keyboard_enhancement,
+            load_settings(Some(dir.path())).ui.keyboard_enhancement,
             KeyboardMode::Off
         );
         write_cfg(dir.path(), "[ui\n");
         assert_eq!(
-            load_ui(Some(dir.path())).keyboard_enhancement,
+            load_settings(Some(dir.path())).ui.keyboard_enhancement,
             KeyboardMode::Auto,
             "bad file: default"
         );
@@ -1993,7 +1989,7 @@ cmd = "x {}"
         assert_eq!(ui.third_column, ThirdColumn::Auto);
         assert_eq!(ui.third_column_min_width, 180);
         assert!(w.is_empty());
-        assert_eq!(load_ui(None).third_column, ThirdColumn::Auto);
+        assert_eq!(load_settings(None).ui.third_column, ThirdColumn::Auto);
         for (text, want) in [
             ("false", ThirdColumn::Off),
             ("true", ThirdColumn::On),

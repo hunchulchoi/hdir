@@ -1917,6 +1917,8 @@ pub struct App {
     pub mode: Mode,
     /// Directory holding `config.toml` and `themes/`; `None` = defaults only.
     pub config_dir: Option<PathBuf>,
+    /// What of the start's files has not been read yet.
+    start: start_glue::Start,
     /// Config-derived state (keymap, themes, assoc, warnings).
     pub settings: Settings,
     /// Whether the lists show file icons: the `icons` setting resolved.
@@ -2203,6 +2205,10 @@ pub struct App {
     /// `favorites.toml` was unreadable at start: keep a copy before the
     /// first save replaces it.
     fav_backup: Arc<std::sync::atomic::AtomicBool>,
+    /// `favorites.toml` was not there: one that is there at a save and
+    /// that hdir did not write is somebody else's (or its drive came back)
+    /// and is copied aside.
+    fav_absent: Arc<std::sync::atomic::AtomicBool>,
     /// Answers about local folders chosen for a remote panel: listable?
     place_tx: Sender<(PathBuf, bool)>,
     place_rx: Receiver<(PathBuf, bool)>,
@@ -2469,6 +2475,7 @@ impl App {
             theme: theme::builtin("mdir").expect("mdir is built in"),
             mode: Mode::Classic,
             config_dir: None,
+            start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
             // Tests never look at the real terminal: only a forced `nerd` is on.
@@ -2645,6 +2652,7 @@ impl App {
             fav_saver: None,
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fav_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
             place_rx,
             place_asked: Vec::new(),
@@ -2707,78 +2715,6 @@ impl App {
         self.watch = crate::watch::WatchState::real();
     }
 
-    /// Load the config from `config_dir` (synchronous file IO, deliberately:
-    /// it runs once before the first draw, when there is no UI to block; later
-    /// reloads and theme saves use the background runner) and adopt it. `colorterm` is the `COLORTERM` value, injected so
-    /// tests do not depend on the environment. Warnings from every source go to
-    /// the status line (first one plus a count).
-    pub fn configure(&mut self, config_dir: Option<PathBuf>, colorterm: Option<&str>) {
-        self.config_dir = config_dir;
-        self.truecolor = theme::supports_truecolor(colorterm);
-        self.reload_settings();
-        // the panels were listed before the loader knew owners are wanted
-        if self.loader.wants_owner() {
-            self.reload_both();
-        }
-        if let Some(path) = self.ssh_config_path.clone() {
-            let (hosts, warnings) = servers::load_ssh_config(&path);
-            self.ssh_hosts = hosts;
-            self.settings.warnings.extend(warnings);
-        }
-        let loaded = crate::places::load_favorites_checked(self.config_dir.as_deref());
-        self.favorites = loaded.list;
-        self.fav_backup.store(loaded.broken, Ordering::SeqCst);
-        self.settings.warnings.extend(loaded.warnings);
-        let loaded = crate::aliases::load_aliases_checked(self.config_dir.as_deref());
-        self.aliases = loaded.store;
-        self.alias_backup.store(loaded.broken, Ordering::SeqCst);
-        *self.alias_known.lock().unwrap_or_else(|e| e.into_inner()) = loaded.raw.clone();
-        let regenerate = loaded.raw.is_some() && !loaded.broken && loaded.warnings.is_empty();
-        self.settings.warnings.extend(loaded.warnings);
-        if regenerate && self.alias_regen_at_start {
-            self.queue_alias_regen();
-        }
-        if let Some(dir) = self.config_dir.as_deref()
-            && self.settings.dir_jump.history
-        {
-            self.visits = crate::frecency::load(dir).db;
-        }
-        self.begin_restore();
-        if let Some(s) = config::warning_summary(&self.settings.warnings) {
-            self.status = Some(s);
-        }
-        let unsaved = self.restore.report.as_deref();
-        let unsaved = unsaved.and_then(crate::restore::take_report);
-        if let Some(e) = &unsaved {
-            let note = crate::tr!(
-                "마지막 위치를 저장하지 못했습니다: {e}",
-                "The last place was not saved: {e}"
-            );
-            self.status = Some(match self.status.take() {
-                Some(s) => format!("{note} · {s}"),
-                None => note,
-            });
-        }
-        // a warning needs to be read: it wins over the start screen
-        if self.splash_wanted
-            && self.settings.splash
-            && self.settings.warnings.is_empty()
-            && unsaved.is_none()
-        {
-            self.show_splash(crate::splash::SHOW_FOR);
-        }
-    }
-
-    /// Re-read config, themes, keymap and assoc from `config_dir`.
-    /// Synchronous: only for startup, before the first draw.
-    fn reload_settings(&mut self) {
-        self.settings = config::load_settings(self.config_dir.as_deref());
-        self.apply_theme();
-        self.apply_lang();
-        self.apply_icons();
-        self.apply_owner_lookup();
-    }
-
     /// Tell the loader whether any column set shows owners. Returns true when
     /// it was just switched on (listings already shown have no owner names).
     fn apply_owner_lookup(&mut self) -> bool {
@@ -2793,6 +2729,10 @@ impl App {
     pub fn reload_config(&mut self) {
         if self.task.is_some() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        if self.settings_unread(crate::i18n::t("다시 읽을 수 없음", "cannot be read again"))
+        {
             return;
         }
         let dir = self.config_dir.clone();
@@ -2841,7 +2781,8 @@ impl App {
     /// Config file location plus the current bindings.
     pub fn open_key_settings(&mut self) {
         let path = self.config_dir.as_deref().map(config::config_file);
-        let exists = path.as_deref().is_some_and(std::path::Path::is_file);
+        // (a folder that does not answer is not asked again on this thread)
+        let exists = !self.config_hangs() && path.as_deref().is_some_and(std::path::Path::is_file);
         let preset = self
             .settings
             .config
@@ -3457,6 +3398,9 @@ impl App {
 
     /// Write the favorites off the UI thread; only a failure is reported.
     fn save_favorites(&mut self) {
+        if self.favorites_wait() {
+            return;
+        }
         let Some(dir) = self.config_dir.clone() else {
             self.status = Some(
                 crate::i18n::t(
@@ -3472,9 +3416,12 @@ impl App {
             let report = self.spawn_tx.clone();
             let pending = Arc::clone(&self.fav_pending);
             let backup = Arc::clone(&self.fav_backup);
+            let absent = Arc::clone(&self.fav_absent);
             let started = std::thread::Builder::new()
                 .name("hdir-favorites".into())
                 .spawn(move || {
+                    // what this hdir wrote, when it found no file
+                    let mut known: Option<Vec<u8>> = None;
                     // one write at a time, always the newest list
                     while let Ok(mut job) = rx.recv() {
                         let mut taken = 1;
@@ -3511,7 +3458,22 @@ impl App {
                                 job = newer;
                                 taken += 1;
                             }
-                            last = crate::places::save_favorites(&job.0, &job.1);
+                            let kept = match absent.load(Ordering::SeqCst) {
+                                true => crate::places::keep_unknown(&job.0, &mut known),
+                                false => Ok(None),
+                            };
+                            if let Ok(Some(to)) = &kept {
+                                let name = to.file_name().unwrap_or_default().to_string_lossy();
+                                let _ = report.send(crate::tr!(
+                                    "그 사이 생긴 즐겨찾기 파일을 {name}으로 보관함",
+                                    "favorites.toml appeared meanwhile; kept as {name}"
+                                ));
+                            }
+                            last = kept
+                                .and_then(|_| crate::places::save_favorites(&job.0, &job.1));
+                            if last.is_ok() {
+                                known = Some(crate::places::favorites_toml(&job.1).0.into_bytes());
+                            }
                             // only an IO error is worth another try
                             if last.is_ok() {
                                 break;
@@ -3559,8 +3521,11 @@ impl App {
 
     /// Wait (at most `max`) for favorites saves still in flight, before
     /// the program ends. `false` when some did not finish.
-    pub fn flush_favorites(&self, max: std::time::Duration) -> bool {
+    pub fn flush_favorites(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
+        if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
+            return false;
+        }
         while self.fav_pending.load(Ordering::SeqCst) > 0 {
             if start.elapsed() >= max {
                 return false;
@@ -3580,11 +3545,9 @@ impl App {
         self.restore.run = Some(crate::restore::Run { program, arg_given });
     }
 
-    /// Read the saved place and look for its folders on workers; the window
-    /// is up on the start folder meanwhile. Synchronous file IO on the
-    /// config folder only, like the favorites: a saved folder is never
-    /// touched here.
-    fn begin_restore(&mut self) {
+    /// Look for the folders of the `saved` place on workers; the window is up
+    /// on the start folder meanwhile.
+    fn begin_restore(&mut self, saved: Option<crate::restore::Saved>) {
         let Some(run) = self.restore.run else {
             return;
         };
@@ -3594,12 +3557,12 @@ impl App {
         if !self.settings.restore.applies(run.program) {
             return;
         }
-        let swept = dir.clone();
+        let swept = dir;
         // nobody waits for it; a thread that cannot start leaves the files
         let _ = std::thread::Builder::new()
             .name("hdir-restore-sweep".into())
             .spawn(move || crate::restore::sweep_stale(&swept, std::time::SystemTime::now()));
-        let Some(saved) = crate::restore::load(&dir) else {
+        let Some(saved) = saved else {
             return;
         };
         let plan = crate::restore::plan(&saved, run.keeps_start());
@@ -3724,7 +3687,7 @@ impl App {
     pub fn place_to_save(&self) -> Option<(PathBuf, crate::restore::Saved)> {
         use crate::restore::{Showing, keep_unreached, place_of};
         let run = self.restore.run?;
-        if !self.settings.restore.applies(run.program) {
+        if !self.settings.restore.applies(run.program) || self.place_unread() {
             return None;
         }
         let dir = self.config_dir.clone()?;
@@ -4916,6 +4879,9 @@ impl App {
     /// Write visits off the UI thread (one worker, in order, changes sent
     /// meanwhile saved together); only a failure is reported.
     fn send_visit_changes(&mut self, changes: Vec<crate::frecency::Change>) {
+        if self.visits_wait(&changes) {
+            return;
+        }
         let Some(dir) = self.config_dir.clone() else {
             return;
         };
@@ -4976,8 +4942,11 @@ impl App {
 
     /// Wait (at most `max`) until the visits sent are written; false if not,
     /// or when the last write failed.
-    pub fn flush_visits(&self, max: std::time::Duration) -> bool {
+    pub fn flush_visits(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
+        if !self.wait_for_file(start + max, start_glue::Start::visits_held) {
+            return false;
+        }
         while self.visit_pending.load(Ordering::SeqCst) > 0 {
             if start.elapsed() >= max {
                 return false;
@@ -5954,6 +5923,12 @@ impl App {
             }
         }
         self.apply_theme();
+        if self.settings_unread(crate::i18n::t(
+            "테마를 이번에만 쓰고 저장하지 않음",
+            "the theme is for this run, not saved",
+        )) {
+            return;
+        }
         let Some(dir) = self.config_dir.clone() else {
             self.status = Some(
                 crate::i18n::t(
@@ -7145,6 +7120,9 @@ impl App {
     /// Write `aliases.toml` and the three shell files off the UI thread; the
     /// newest list wins and only a failure is reported.
     fn save_aliases(&mut self) {
+        if self.aliases_wait() {
+            return;
+        }
         if self.config_dir.is_none() {
             self.status = Some(
                 crate::i18n::t(
@@ -7278,8 +7256,11 @@ impl App {
 
     /// Wait (at most `max`) for aliases saves still in flight, before the
     /// program ends. `false` when some did not finish.
-    pub fn flush_aliases(&self, max: std::time::Duration) -> bool {
+    pub fn flush_aliases(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
+        if !self.wait_for_file(start + max, start_glue::Start::aliases_held) {
+            return false;
+        }
         while self.alias_pending.load(Ordering::SeqCst) > 0 {
             if start.elapsed() >= max {
                 return false;
@@ -13076,6 +13057,7 @@ impl App {
             | self.tick_rename()
             | self.tick_dir_jump()
             | self.tick_restore()
+            | self.tick_start_files()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.tick_pack()
@@ -13571,6 +13553,7 @@ impl App {
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 self.settings = *settings;
+                self.start_history();
                 // a set the new config no longer has falls back to the default
                 let sets = self.settings.columns.len();
                 for p in &mut self.panels {
@@ -16430,6 +16413,7 @@ mod hint_glue;
 mod leader_glue;
 mod monitor_glue;
 mod services_glue;
+mod start_glue;
 mod sudoedit_glue;
 mod update_glue;
 
@@ -20205,7 +20189,7 @@ mod tests {
     }
 
     /// What is on disk once the saves are done.
-    fn saved(app: &App, cfg: &TempDir) -> Hotlist {
+    fn saved(app: &mut App, cfg: &TempDir) -> Hotlist {
         assert!(app.flush_favorites(Duration::from_secs(30)));
         let (l, w) = crate::places::load_favorites(Some(cfg.path()));
         assert!(w.is_empty(), "{w:?}");
@@ -20307,7 +20291,7 @@ mod tests {
         let m = &app.menu.as_ref().unwrap().menu;
         assert_eq!(m.items[1], "1 내 \"작업\"", "the list is back");
         assert_eq!(m.cursor, 1, "on the same row");
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // `r` on the second one, then clear the first with an empty answer
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Char('r'));
@@ -20326,7 +20310,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.favorites.entries()[0], HotEntry::dir(&dirs[0], None));
         assert!(menu_items(&app)[1].contains("한글 폴더"), "the path again");
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // Esc leaves the label alone
         press(&mut app, KeyCode::F(2));
         type_str(&mut app, "x");
@@ -20382,7 +20366,7 @@ mod tests {
             fav_paths(&app),
             [dirs[1].clone(), dirs[0].clone(), dirs[2].clone()]
         );
-        assert_eq!(saved(&app, &cfg), app.favorites, "the order is on disk");
+        assert_eq!(saved(&mut app, &cfg), app.favorites, "the order is on disk");
         // on the add row nothing moves
         press(&mut app, KeyCode::Home);
         shift(&mut app, KeyCode::Down);
@@ -20407,7 +20391,7 @@ mod tests {
             (m.cursor, m.rules.clone()),
             (2, vec![false, false, true, false])
         );
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // `-` again below a separator does nothing
         press(&mut app, KeyCode::Char('-'));
         assert_eq!(app.favorites.len(), 3);
@@ -20425,7 +20409,7 @@ mod tests {
         assert_eq!(fav_paths(&app), dirs);
         assert_eq!(app.favorites.len(), 2, "the separator is gone");
         assert!(app.menu.is_some());
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
     }
 
     #[test]
@@ -20492,7 +20476,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.favorites.entries(), [labeled(&root, "프로젝트 루트")]);
         assert!(app.status.as_deref().unwrap().contains("즐겨찾기에 추가"));
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // already there: said before any question
         press(&mut app, KeyCode::F(11));
         shift(&mut app, KeyCode::Enter);
@@ -20620,7 +20604,7 @@ mod tests {
         press(&mut app, KeyCode::F(2));
         type_str(&mut app, "A");
         press(&mut app, KeyCode::Enter);
-        let back = saved(&app, &cfg);
+        let back = saved(&mut app, &cfg);
         assert_eq!(back.entries()[0].label(), Some("A"));
         assert_eq!(back.entries()[1], HotEntry::dir("/홈/c", None));
     }
@@ -20878,7 +20862,7 @@ mod tests {
             "{:?}",
             app.status
         );
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // the same pair twice: said, not added
         press(&mut app, KeyCode::F(11));
         press(&mut app, KeyCode::Char('p'));
@@ -20918,7 +20902,7 @@ mod tests {
         );
         assert!(app.menu.is_some(), "back on the list");
         assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1, "on the new row");
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         // the pair is there now: said before any question
         press(&mut app, KeyCode::Char('P'));
         assert!(app.dialog.is_none(), "already there: said before asking");
@@ -21133,7 +21117,7 @@ mod tests {
         );
         press(&mut app, KeyCode::Char('-'));
         assert!(app.favorites.entries()[1].is_separator());
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Delete);
         assert!(
@@ -21143,7 +21127,7 @@ mod tests {
                 .all(|e| e.pair_paths() != Some((l.as_path(), r.as_path())))
         );
         assert!(app.status.as_deref().unwrap().contains("지움"));
-        assert_eq!(saved(&app, &cfg), app.favorites);
+        assert_eq!(saved(&mut app, &cfg), app.favorites);
     }
 
     #[test]

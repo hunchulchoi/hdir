@@ -16,14 +16,12 @@ pub enum Lang {
 
 static GLOBAL: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(test)]
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
 }
 
 /// The language messages are shown in.
 pub fn lang() -> Lang {
-    #[cfg(test)]
     if let Some(l) = OVERRIDE.with(|o| o.get()) {
         return l;
     }
@@ -51,7 +49,6 @@ pub fn set_lang(l: Lang) {
 }
 
 /// Run `f` with this thread's messages in `l`.
-#[cfg(test)]
 pub fn with_lang<T>(l: Lang, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Lang>);
     impl Drop for Restore {

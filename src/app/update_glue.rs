@@ -52,12 +52,18 @@ impl App {
     /// Turn the check on for the real program in a terminal; `new` leaves it
     /// off, so tests never ask a server.
     pub fn enable_update_check(&mut self) {
-        self.enable_updates(Env::real(true));
+        // not before the settings say that it is wanted
+        if !self.starts_blind() {
+            self.enable_updates(Env::real(true));
+        }
     }
 
     /// The same for the window, which shows the commands and runs none.
     pub fn enable_update_window(&mut self) {
-        self.enable_updates(Env::real(false));
+        // not before the settings say that it is wanted
+        if !self.starts_blind() {
+            self.enable_updates(Env::real(false));
+        }
     }
 
     pub fn enable_updates(&mut self, env: Env) {

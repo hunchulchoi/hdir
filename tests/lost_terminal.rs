@@ -1272,3 +1272,27 @@ fn an_upload_survives_the_terminal() {
     p.ended_cleanly(&home);
     assert_eq!(std::fs::read_to_string(&edited).unwrap(), "xedited\n");
 }
+
+/// A config file that nobody ever writes to: opening it hangs, as on a drive
+/// that does not answer. hdir starts all the same, and leaves the folder as
+/// it is (HDIR-290).
+#[test]
+fn a_config_folder_that_does_not_answer_does_not_keep_hdir_from_starting() {
+    let home = Home::new();
+    let file = |n: &str| home.path(".config/hdir").join(n);
+    std::fs::remove_file(file("config.toml")).unwrap();
+    let made = Command::new("mkfifo").arg(file("config.toml")).status();
+    assert!(made.unwrap().success());
+    for name in ["favorites.toml", "aliases.toml", "last-place.toml"] {
+        std::fs::write(file(name), "# mine\n").unwrap();
+    }
+    let mut p = start(&home, false);
+    p.wait_text("does not answer");
+    p.signal(libc::SIGTERM);
+    p.ended_cleanly(&home);
+    for name in ["favorites.toml", "aliases.toml", "last-place.toml"] {
+        assert_eq!(std::fs::read_to_string(file(name)).unwrap(), "# mine\n");
+    }
+    let all = std::fs::read_dir(home.path(".config/hdir")).unwrap();
+    assert_eq!(all.count(), 4, "nothing else was written");
+}
