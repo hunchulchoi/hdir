@@ -132,7 +132,11 @@ pub fn parse_ssh_config(text: &str, base_dir: &Path) -> (Vec<SshHost>, Vec<PathB
             "host" => {
                 current.clear();
                 (got_host, got_user, got_port) = (false, false, false);
-                for v in vals.iter().filter(|v| !has_wildcard(v)) {
+                // (`-…` would be read as an option of ssh)
+                for v in vals
+                    .iter()
+                    .filter(|v| !has_wildcard(v) && !v.starts_with('-'))
+                {
                     hosts.push(SshHost {
                         alias: v.clone(),
                         hostname: None,
@@ -632,6 +636,22 @@ mod tests {
         assert_eq!(at("db"), (ssh.join("config"), 3));
         assert_eq!(at("last"), (ssh.join("config"), 6));
         assert_eq!(at("inner"), (ssh.join("more"), 2));
+    }
+
+    #[test]
+    fn a_host_name_that_looks_like_an_option_is_not_listed() {
+        let (h, _, _) = parse_ssh_config(
+            "Host -oProxyCommand=x ok\nHost -v\n  User a\n",
+            Path::new("/x"),
+        );
+        assert_eq!(
+            h.iter().map(|h| h.alias.as_str()).collect::<Vec<_>>(),
+            ["ok"]
+        );
+        assert_eq!(
+            h[0].user, None,
+            "the options of the other block are not its"
+        );
     }
 
     fn ssh(alias: &str) -> SshHost {

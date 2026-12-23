@@ -129,31 +129,38 @@ pub fn linux_drives(text: &[u8]) -> Vec<Drive> {
         };
         if point.first() == Some(&b'/') {
             let fstype = String::from_utf8_lossy(fstype).into_owned();
-            mounts.insert(point, (fstype, source.starts_with(b"/dev/")));
+            // the device and the folder of it that is mounted
+            let what = [fields[2], fields[3]].join(&b' ');
+            mounts.insert(point, (fstype, source.starts_with(b"/dev/"), what));
         }
     }
-    mounts
-        .into_iter()
-        .filter(|(point, (fstype, device))| {
-            if point == b"/" {
-                return true;
-            }
-            if PSEUDO.contains(&fstype.as_str()) {
-                return false;
-            }
-            if ["/media", "/run/media", "/mnt"]
-                .into_iter()
-                .any(|top| under(point, top))
-            {
-                return true;
-            }
-            !SYSTEM.into_iter().any(|top| under(point, top))
-                && (*device
-                    || DISKS.contains(&fstype.as_str())
-                    || NETWORK.contains(&fstype.as_str()))
-        })
-        .map(|(point, _)| drive_at(path_of(point)))
-        .collect()
+    let listed = mounts.into_iter().filter(|(point, (fstype, device, _))| {
+        if point == b"/" {
+            return true;
+        }
+        if PSEUDO.contains(&fstype.as_str()) {
+            return false;
+        }
+        let within = |tops: &[&str]| tops.iter().any(|top| under(point, top));
+        // (ostree systems keep /mnt and /media under /var)
+        if within(&["/media", "/run/media", "/mnt", "/var/mnt", "/var/media"]) {
+            return true;
+        }
+        (within(&["/var/home", "/var/srv", "/var/opt"]) || !within(&SYSTEM))
+            && (*device || DISKS.contains(&fstype.as_str()) || NETWORK.contains(&fstype.as_str()))
+    });
+    // one row for a folder mounted twice (a bind mount): `/`, else the
+    // shortest path (`/` is the shortest there is)
+    let mut shown: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for (point, (_, _, what)) in listed {
+        let kept = shown.entry(what).or_insert_with(|| point.clone());
+        if (point.len(), &point) < (kept.len(), kept) {
+            *kept = point;
+        }
+    }
+    let mut points: Vec<Vec<u8>> = shown.into_values().collect();
+    points.sort();
+    points.into_iter().map(|p| drive_at(path_of(p))).collect()
 }
 
 /// Network and FUSE filesystems of macOS: listed wherever they are mounted.
@@ -246,7 +253,7 @@ fn volume_name(root: &Path) -> Option<String> {
     let mut name = [0u16; 261];
     // SAFETY: a NUL-terminated root, a buffer with its length, and null for
     // what is not asked for.
-    let ok = unsafe {
+    let ok = crate::platform::without_disk_dialog(|| unsafe {
         GetVolumeInformationW(
             wide.as_ptr(),
             name.as_mut_ptr(),
@@ -257,7 +264,7 @@ fn volume_name(root: &Path) -> Option<String> {
             std::ptr::null_mut(),
             0,
         )
-    };
+    });
     let len = name.iter().position(|&c| c == 0)?;
     (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&name[..len]))
 }
@@ -471,5 +478,45 @@ mod tests {
         let mut want: Vec<String> = types.iter().map(|t| format!("/Users/me/{t}")).collect();
         want.sort();
         assert_eq!(paths(&mac_drives(&mounts)), want);
+    }
+
+    #[test]
+    fn ostree_keeps_the_users_folders_under_var() {
+        let t = "1 0 0:1 / / rw - overlay overlay rw\n\
+                 2 1 8:1 /a /var/home rw - btrfs /dev/sda3 rw\n\
+                 3 1 8:2 / /var/mnt/disk rw - ext4 /dev/sdb1 rw\n\
+                 4 1 0:7 / /var/mnt/fuse rw - fuse.something x rw\n\
+                 5 1 8:3 / /var/media/stick rw - vfat /dev/sdc1 rw\n\
+                 6 1 0:8 / /var/srv/share rw - nfs4 h:/x rw\n\
+                 7 1 8:4 / /var/opt rw - ext4 /dev/sdd1 rw\n\
+                 8 1 8:5 / /var/log rw - ext4 /dev/sde1 rw\n\
+                 9 1 0:9 / /var/homeless rw - nfs4 h:/y rw\n";
+        assert_eq!(
+            paths(&linux_drives(t.as_bytes())),
+            [
+                "/",
+                "/var/home",
+                "/var/media/stick",
+                "/var/mnt/disk",
+                "/var/mnt/fuse",
+                "/var/opt",
+                "/var/srv/share",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_bound_twice_is_one_drive() {
+        let t = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                 2 1 8:1 / /home/me/again-root rw - ext4 /dev/sda1 rw\n\
+                 3 1 8:2 / /srv/a-long-name rw - ext4 /dev/sdb1 rw\n\
+                 4 1 8:2 / /data rw - ext4 /dev/sdb1 rw\n\
+                 5 1 0:30 /@ /pool rw - btrfs /dev/sdc1 rw\n\
+                 6 1 0:30 /@home /home rw - btrfs /dev/sdc1 rw\n\
+                 7 1 8:2 /sub /srv/part rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(
+            paths(&linux_drives(t.as_bytes())),
+            ["/", "/data", "/home", "/pool", "/srv/part"]
+        );
     }
 }

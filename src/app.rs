@@ -2684,7 +2684,11 @@ impl App {
             pair_seq: 0,
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
-            place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
+            place_check: Arc::new(|dir| {
+                crate::platform::without_disk_dialog(|| {
+                    std::fs::read_dir(crate::platform::exact(dir)).is_ok()
+                })
+            }),
             cd_pending: None,
             connect_from: [None, None],
             cd_running: Arc::default(),

@@ -61,13 +61,13 @@ impl App {
     }
 
     /// Read `~/.ssh/config` again, on a worker.
-    pub(super) fn reread_hosts(&self) -> Option<Receiver<Part>> {
+    pub(super) fn reread_hosts(&self, done: impl Send + 'static) -> Option<Receiver<Part>> {
         // (the report of the last run is for the start only)
         let job = Job {
             report: None,
             ..self.read_job(None)
         };
-        Reads::home_on_worker(job)
+        Reads::home_on_worker(job, done)
     }
 
     /// The servers of the ssh config as read just now.
