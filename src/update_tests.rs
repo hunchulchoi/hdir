@@ -165,7 +165,7 @@ fn curl_asks_over_https_only_with_no_config_and_nothing_about_the_user() {
     assert!(has("--user-agent", "hdir"));
     assert_eq!(&a[a.len() - 2..], ["--", SITE_URL]);
     assert!(!a.iter().any(|s| s.contains(crate::VERSION)));
-    for url in [SITE_URL, FORMULA_URL, RELEASES_URL] {
+    for url in [SITE_URL, FORMULA_URL, GUI_FORMULA_URL, RELEASES_URL] {
         assert!(url.starts_with("https://"));
     }
 }
@@ -176,7 +176,7 @@ fn the_path_tells_homebrew_cargo_and_a_build() {
     let at = |p: &str| installed_by_path(Path::new(p), Some(cargo));
     assert_eq!(
         at("/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir"),
-        Some(Installed::Brew)
+        Some(Installed::Brew { gui: false })
     );
     assert_eq!(
         at("/home/me/.cargo/bin/hdir"),
@@ -243,7 +243,7 @@ fn each_installation_has_its_own_commands() {
     let to = v("0.1.3");
     let cmds = |how, root| lines(plan(how, to, false, root));
     assert_eq!(
-        cmds(Installed::Brew, false),
+        cmds(Installed::Brew { gui: false }, false),
         ["brew update", "brew upgrade hunchulchoi/tap/hdir"]
     );
     assert_eq!(
@@ -299,7 +299,7 @@ fn homebrew_is_asked_through_its_bin_link() {
             "/home/linuxbrew/.linuxbrew/bin/hdir",
         ),
     ] {
-        let got = installed_program(Path::new(exe), Installed::Brew);
+        let got = installed_program(Path::new(exe), Installed::Brew { gui: false });
         assert_eq!(got, Path::new(link), "{exe}");
     }
     let exe = Path::new("/usr/bin/hdir");
@@ -314,7 +314,7 @@ fn a_newer_version_is_reported_and_kept() {
     let r = check(&e, 1000, false);
     assert_eq!(r.newer, Some((v("0.1.3"), Installed::Other)));
     assert!(r.ok && !r.skipped && r.checked == 1000);
-    let kept = std::fs::read_to_string(e.state.as_ref().unwrap()).unwrap();
+    let kept = std::fs::read_to_string(kept_path(e.state.as_ref().unwrap(), Source::Site)).unwrap();
     assert_eq!(kept, "1000 site 0.1.3\n");
 }
 
@@ -381,7 +381,7 @@ fn an_odd_answer_is_a_failed_check_and_none_of_it_is_kept() {
     let e = env(t.path(), fake, "/usr/local/bin/hdir");
     let r = check(&e, 1000, false);
     assert!(!r.ok && r.newer.is_none());
-    assert!(!e.state.as_ref().unwrap().exists());
+    assert!(!e.state.as_ref().unwrap().parent().unwrap().exists());
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn homebrew_reads_the_formula_and_keeps_it_apart() {
         "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir",
     );
     let r = check(&brew, 1000, false);
-    assert_eq!(r.newer, Some((v("0.1.2"), Installed::Brew)));
+    assert_eq!(r.newer, Some((v("0.1.2"), Installed::Brew { gui: false })));
     assert_eq!(fake.calls.lock().unwrap()[0].last().unwrap(), FORMULA_URL);
     // another installation's start does not take the formula's answer
     let other = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
@@ -410,7 +410,7 @@ fn a_build_in_target_is_only_checked_when_asked() {
     let r = check(&e, 1000, false);
     assert!(r.skipped && r.newer.is_none());
     assert_eq!(fake.curls(), 0);
-    assert!(!e.state.as_ref().unwrap().exists());
+    assert!(!e.state.as_ref().unwrap().parent().unwrap().exists());
     let r = check(&e, 1000, true);
     assert_eq!(r.newer, Some((v("0.1.3"), Installed::Dev)));
 }
@@ -473,4 +473,152 @@ fn stop_kills_the_running_program_and_starts_no_other() {
     assert!(start.elapsed() < Duration::from_secs(5));
     let echo = ["/bin/sh", "-c", "echo x"].map(OsString::from);
     assert_eq!(p.output(&echo, 10), None);
+}
+
+const GUI_CELLAR: &str = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";
+const TUI_CELLAR: &str = "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir";
+
+#[test]
+fn each_homebrew_formula_reads_and_upgrades_only_itself() {
+    // both installed: one prefix, one kept-answer file
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("url \"https://x/refs/tags/v0.1.2.tar.gz\"");
+    for (now, exe, url, upgrade, link) in [
+        (
+            1000,
+            TUI_CELLAR,
+            FORMULA_URL,
+            "brew upgrade hunchulchoi/tap/hdir",
+            "/opt/homebrew/bin/hdir",
+        ),
+        (
+            1001,
+            GUI_CELLAR,
+            "https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir-gui.rb",
+            "brew upgrade hunchulchoi/tap/hdir-gui",
+            "/opt/homebrew/bin/hdir-gui",
+        ),
+    ] {
+        let before = fake.curls();
+        let r = check(&env(t.path(), fake.clone(), exe), now, false);
+        assert_eq!(fake.curls(), before + 1, "{exe}: the other one's answer");
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.last().unwrap().last().unwrap(), url, "{exe}");
+        drop(calls);
+        let (version, how) = r.newer.expect(exe);
+        assert_eq!(
+            lines(plan(how, version, false, false)),
+            ["brew update", upgrade]
+        );
+        assert_eq!(r.program.as_deref(), Some(Path::new(link)), "{exe}");
+    }
+}
+
+#[test]
+fn the_formula_is_a_whole_path_part() {
+    let at = |p: &str| installed_by_path(Path::new(p), None);
+    for prefix in ["/opt/homebrew", "/home/linuxbrew/.linuxbrew", "/x/한글 'q'"] {
+        for (formula, gui) in [("hdir", false), ("hdir-gui", true)] {
+            let exe = format!("{prefix}/Cellar/{formula}/0.1.1/bin/{formula}");
+            assert_eq!(at(&exe), Some(Installed::Brew { gui }), "{exe}");
+        }
+    }
+    for other in ["hdir-git", "hdir-gui-beta", "xhdir"] {
+        let exe = format!("/opt/homebrew/Cellar/{other}/0.1.1/bin/hdir");
+        assert_eq!(at(&exe), None, "{exe}");
+    }
+}
+
+#[test]
+fn a_cargo_installed_hdir_gui_is_told_apart() {
+    let t = tempfile::tempdir().unwrap();
+    let exe = t
+        .path()
+        .join(format!("hdir-gui{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&exe, "").unwrap();
+    let how = installed_by_path(&exe, Some(t.path())).unwrap();
+    assert_eq!(how, Installed::CargoGui);
+}
+
+#[test]
+fn without_a_terminal_the_commands_are_only_shown() {
+    let cmds = vec![vec![OsString::from("brew"), OsString::from("update")]];
+    let run = Plan::Run(cmds.clone());
+    let later = Plan::AfterQuit(cmds);
+    assert_eq!(run.clone().in_front(true), run);
+    assert_eq!(run.in_front(false), later);
+    for terminal in [true, false] {
+        assert_eq!(later.clone().in_front(terminal), later);
+        assert_eq!(Plan::Page.in_front(terminal), Plan::Page);
+    }
+}
+
+#[test]
+fn the_version_line_of_both_programs_is_read_back() {
+    let line = format!("{}\n", crate::cli::version_line());
+    assert_eq!(line, format!("hdir {}\n", crate::VERSION));
+    assert_eq!(printed_version(line.as_bytes()), Some(v(crate::VERSION)));
+}
+
+#[test]
+fn hdir_gui_asked_for_its_version_ends_before_the_window() {
+    use crate::startup::{Prepared, Program, UserDirs, prepare_with};
+    for flag in ["--version", "-V"] {
+        let got = prepare_with(
+            [OsString::from(flag)],
+            false,
+            Some(Program::Gui),
+            UserDirs::default(),
+        );
+        assert!(matches!(got, Prepared::Exit(0)), "{flag}");
+    }
+}
+
+#[test]
+fn a_cargo_installed_program_updates_only_itself_from_hdir_gui() {
+    // `hdir` beside it or not: it must not appear or be replaced
+    for beside in [false, true] {
+        let t = tempfile::Builder::new()
+            .prefix("cargo 한글 'q' ")
+            .tempdir()
+            .unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let exe = t.path().join(format!("hdir-gui{suffix}"));
+        std::fs::write(&exe, "").unwrap();
+        if beside {
+            std::fs::write(t.path().join(format!("hdir{suffix}")), "").unwrap();
+        }
+        let how = installed_by_path(&exe, Some(t.path())).unwrap();
+        for windows in [false, true] {
+            assert_eq!(
+                lines(plan(how, v("0.1.3"), windows, false)),
+                [
+                    "cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v0.1.3 \
+                     --features gui --bin hdir-gui"
+                ],
+                "beside: {beside}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_kept_answers_of_hdir_and_hdir_gui_both_survive() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("url \"https://x/refs/tags/v0.1.2.tar.gz\"");
+    let tui = env(t.path(), fake.clone(), TUI_CELLAR);
+    let gui = env(t.path(), fake.clone(), GUI_CELLAR);
+    check(&tui, 1000, false);
+    *fake.body.lock().unwrap() = Some(b"url \"https://x/refs/tags/v0.1.3.tar.gz\"".to_vec());
+    check(&gui, 1001, false);
+    assert_eq!(fake.curls(), 2);
+    // both still fresh: neither asks again, each has its own
+    for (e, checked, version) in [(&tui, 1000, "0.1.2"), (&gui, 1001, "0.1.3")] {
+        let r = check(e, 1002, false);
+        assert_eq!(
+            (r.checked, r.newer.map(|n| n.0)),
+            (checked, Some(v(version)))
+        );
+    }
+    assert_eq!(fake.curls(), 2);
 }

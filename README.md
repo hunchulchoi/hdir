@@ -48,7 +48,7 @@ sudo dnf install hdir
 
 apt와 dnf 저장소의 서명 키 지문은 `1202 91F1 C352 5712 5CE4  DA69 1499 E3B2 1683 F2F1`입니다. dnf는 처음 설치할 때 이 키를 받을지 묻습니다.
 
-모든 패키지는 터미널용 `hdir`만 설치합니다(창 버전 `hdir-gui`는 없음). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
+위의 패키지는 모두 터미널용 `hdir`만 설치합니다. 창 버전 `hdir-gui`는 macOS용 Homebrew formula가 따로 있습니다([GUI 창](#gui-창-시제품)). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
 
 ```sh
 source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
@@ -67,22 +67,23 @@ cargo build --release         # target/release/hdir
 
 ### 업데이트
 
-hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/update-check`에 둡니다.
+hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`).
 
 새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 `hdir --version`(Homebrew는 `bin/hdir` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
 
 | 설치 방법 (실행 파일로 판단) | 실행하는 명령 |
 |---|---|
-| Homebrew | `brew update`, `brew upgrade hunchulchoi/tap/hdir` |
+| Homebrew (`hdir`) | `brew update`, `brew upgrade hunchulchoi/tap/hdir` |
+| Homebrew (`hdir-gui`) | `brew update`, `brew upgrade hunchulchoi/tap/hdir-gui` |
 | apt (Debian·Ubuntu) | `sudo apt-get update`, `sudo apt-get install --only-upgrade hdir` |
 | dnf (Fedora·RHEL 계열) | `sudo dnf upgrade --refresh hdir` |
-| `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir-gui`가 함께 있으면 `--features gui`) |
+| `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir`는 `hdir-gui`가 함께 있으면 `--features gui`, `hdir-gui`에서는 `--features gui --bin hdir-gui`로 자신만) |
 | Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir를 끝낸 뒤 실행하세요. |
 | 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창은 명령을 실행하지 않고 보여 주기만 합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다).
 
-hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, or for Homebrew installs from the tap's formula, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` install is only shown the command, because a running exe cannot be replaced. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
+hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, or for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` install is only shown the command, because a running exe cannot be replaced. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
 
 ### 설치 스크립트
 
@@ -910,7 +911,17 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 ## GUI 창 (시제품)
 
-같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다(macOS·Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
+같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다(macOS·Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
+
+Homebrew (macOS 전용, v0.1.10부터; 소스에서 빌드하므로 몇 분 걸립니다):
+
+```sh
+brew install hunchulchoi/tap/hdir-gui
+```
+
+`hdir-gui` 하나만 설치하며, 터미널용 `hdir` formula와 함께 설치할 수 있습니다. 업데이트는 서로 따로 합니다(`brew upgrade hunchulchoi/tap/hdir-gui`).
+
+저장소에서 바로 실행하려면:
 
 ```sh
 cargo run --release --features gui --bin hdir-gui [폴더]

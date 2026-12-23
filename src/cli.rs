@@ -28,6 +28,12 @@ pub enum Cli {
     Version,
 }
 
+/// What `--version` of `hdir` and `hdir-gui` prints; an update reads it back
+/// ([`crate::update::printed_version`]).
+pub fn version_line() -> String {
+    format!("{} {}", crate::APP_NAME, crate::VERSION)
+}
+
 /// Why the screen cannot open, if stdin or stdout is not a terminal
 /// (a pipe, a file, or a tool's command runner).
 pub fn no_terminal(stdin_tty: bool, stdout_tty: bool) -> Option<String> {
