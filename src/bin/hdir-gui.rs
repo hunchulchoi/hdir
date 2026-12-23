@@ -1,8 +1,10 @@
 //! `hdir-gui`: the hdir screen in a native window (prototype, HDIR-157).
 
-use std::process::ExitCode;
+use std::io::IsTerminal;
+use std::process::{Command, ExitCode, Stdio};
 
 use hdir::config;
+use hdir::gui::bundle::{self, Started};
 use hdir::gui::ending::Session;
 use hdir::gui::window;
 use hdir::start_files::START_WAIT;
@@ -14,6 +16,8 @@ fn main() -> ExitCode {
     hdir::archive_io::init_umask();
     // macOS may start it with only 256 open files (HDIR-267)
     hdir::platform::raise_open_file_limit();
+    // also before any thread: it sets variables, which the app reads as it is made
+    let started = start_from_app();
     // the GUI has its own window: no terminal needed
     let launch = match startup::prepare_with(
         std::env::args_os().skip(1),
@@ -22,7 +26,14 @@ fn main() -> ExitCode {
         startup::UserDirs::system(),
     ) {
         Prepared::Run(l) => l,
-        Prepared::Exit(code) => return ExitCode::from(code),
+        Prepared::Exit(code) => {
+            if code != 0 {
+                // `open --args`: the reason went to a stderr nobody reads
+                let args: Vec<_> = std::env::args_os().skip(1).collect();
+                alert(started, Some(&bundle::arguments_error(&args)));
+            }
+            return ExitCode::from(code);
+        }
     };
     let startup::Launch { app, cwd_file } = *launch;
     let mut session = Session::new(app, cwd_file).hurried_by(term::kill_requested);
@@ -34,7 +45,56 @@ fn main() -> ExitCode {
     let code = session.end(result, hdir::preview_hook::kill_live);
     // nothing is left to wait for: a signal ends what may still hang
     term::remove_signal_handlers();
+    // last: the saves do not wait for someone to read it
+    alert(started, session.error());
     ExitCode::from(code)
+}
+
+/// Opened from Finder or the Dock (macOS, `hdir.app`): start in the home
+/// folder, with the shell's `PATH` and the user's language.
+fn start_from_app() -> Started {
+    if !cfg!(target_os = "macos") {
+        return Started {
+            no_shell: false,
+            go_home: false,
+        };
+    }
+    let tty = std::io::stdin().is_terminal() || std::io::stderr().is_terminal();
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let started = bundle::started(exe.as_deref(), cwd.as_deref(), tty);
+    let home = dirs::home_dir();
+    if started.no_shell {
+        let vars = bundle::environment(
+            |k| std::env::var(k).ok(),
+            home.as_deref(),
+            |dir| dir.is_dir(),
+            |argv| bundle::output_within(argv, bundle::COMMAND_WAIT),
+        );
+        for (name, value) in vars {
+            // SAFETY: no other thread has been started yet.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+    if started.go_home
+        && let Some(home) = home
+    {
+        // a folder given on the command line still wins over this one
+        let _ = std::env::set_current_dir(home);
+    }
+    started
+}
+
+fn alert(started: Started, error: Option<&str>) {
+    if let Some(argv) = bundle::alert_argv(started, error)
+        && let Some((program, args)) = argv.split_first()
+    {
+        let _ = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status();
+    }
 }
 
 fn run(session: &mut Session) -> anyhow::Result<()> {

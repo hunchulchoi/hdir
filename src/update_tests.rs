@@ -396,6 +396,40 @@ fn homebrew_is_asked_through_its_bin_link() {
     assert_eq!(installed_program(exe, Installed::Deb), exe);
 }
 
+/// HDIR-304: `hdir.app` is in the formula's own prefix, and the user's link
+/// goes to it through `opt`.
+#[cfg(unix)]
+#[test]
+fn the_apps_program_is_still_homebrews_through_links() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap().join("내 brew's");
+    let keg = root.join("Cellar/hdir-gui/0.1.12");
+    let inside = "hdir.app/Contents/MacOS/hdir-gui";
+    let program = keg.join(inside);
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, "").unwrap();
+    std::fs::create_dir_all(root.join("opt")).unwrap();
+    symlink("../Cellar/hdir-gui/0.1.12", root.join("opt/hdir-gui")).unwrap();
+    std::fs::create_dir_all(root.join("Applications")).unwrap();
+    let app = root.join("Applications/hdir.app");
+    symlink(root.join("opt/hdir-gui/hdir.app"), &app).unwrap();
+
+    let brew = Installed::Brew { gui: true };
+    for run_as in [
+        root.join("opt/hdir-gui").join(inside),
+        app.join("Contents/MacOS/hdir-gui"),
+    ] {
+        let exe = resolved(&run_as);
+        assert_eq!(exe, program);
+        assert_eq!(installed_by_path(&exe, None), Some(brew));
+        assert_eq!(installed_program(&exe, brew), root.join("bin/hdir-gui"));
+    }
+    // a copy is not Homebrew's any more: an upgrade would not reach it
+    let copy = Path::new("/Applications").join(inside);
+    assert_eq!(installed_by_path(&copy, None), None);
+}
+
 #[test]
 fn a_newer_version_is_reported_and_kept() {
     let t = tempfile::tempdir().unwrap();

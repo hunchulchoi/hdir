@@ -1,0 +1,109 @@
+//! HDIR-304: `scripts/build-app.sh` makes `hdir.app`. It runs the real
+//! `sips`, `iconutil`, `plutil` and `codesign` on a copy of a system program,
+//! all under the target folder.
+
+#![cfg(target_os = "macos")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn scratch() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+fn build(tmp: &Path, args: &[&Path]) -> Output {
+    Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build-app.sh"))
+        .args(args)
+        // the script's working folder stays inside the test's
+        .env("TMPDIR", tmp)
+        .current_dir(tmp)
+        .output()
+        .expect("scripts/build-app.sh runs")
+}
+
+fn ok(mut c: Command) -> String {
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{c:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn plist(app: &Path, key: &str) -> String {
+    let mut c = Command::new("/usr/bin/plutil");
+    c.args(["-extract", key, "raw", "-o", "-"])
+        .arg(app.join("Contents/Info.plist"));
+    ok(c).trim_end().to_string()
+}
+
+#[test]
+fn the_script_builds_a_signed_bundle() {
+    let t = scratch();
+    let dir = t.path().join("앱 'q' \"w\" $x");
+    fs::create_dir(&dir).unwrap();
+    let bin: PathBuf = dir.join("hdir-gui 원본");
+    fs::copy("/usr/bin/true", &bin).unwrap();
+    let out_dir = dir.join("out");
+
+    let app = out_dir.join("hdir.app");
+    // twice: a rebuild replaces the old bundle
+    for round in 0..2 {
+        let out = build(t.path(), &[&bin, &out_dir]);
+        assert!(
+            out.status.success(),
+            "{round}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!app.join("Contents/stale").exists());
+        fs::write(app.join("Contents/stale"), "").unwrap();
+    }
+    fs::remove_file(app.join("Contents/stale")).unwrap();
+
+    for (key, value) in [
+        ("CFBundleExecutable", "hdir-gui"),
+        ("CFBundleIdentifier", "io.github.hunchulchoi.hdir"),
+        ("CFBundleName", "hdir"),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", env!("CARGO_PKG_VERSION")),
+        ("CFBundleVersion", env!("CARGO_PKG_VERSION")),
+        ("CFBundleIconFile", "hdir.icns"),
+        ("LSMinimumSystemVersion", "11.0"),
+        ("NSHighResolutionCapable", "true"),
+        ("LSApplicationCategoryType", "public.app-category.utilities"),
+    ] {
+        assert_eq!(plist(&app, key), value, "{key}");
+    }
+    let exe = app.join("Contents/MacOS/hdir-gui");
+    assert!(fs::symlink_metadata(&exe).unwrap().is_file());
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify.args(["--verify", "--strict"]).arg(&app);
+    ok(verify);
+    let set = t.path().join("back.iconset");
+    let mut back = Command::new("/usr/bin/iconutil");
+    back.args(["-c", "iconset", "-o"])
+        .arg(&set)
+        .arg(app.join("Contents/Resources/hdir.icns"));
+    ok(back);
+    assert!(set.join("icon_512x512@2x.png").is_file());
+    // nothing is left of the script's working folder
+    let left: Vec<_> = fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with("hdir-app."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_missing_program_makes_no_bundle() {
+    let t = scratch();
+    let out_dir = t.path().join("out");
+    let out = build(t.path(), &[&t.path().join("none"), &out_dir]);
+    assert!(!out.status.success());
+    assert!(!out_dir.join("hdir.app").exists());
+    let out = build(t.path(), &[]);
+    assert_eq!(out.status.code(), Some(2));
+}
