@@ -34,7 +34,7 @@ fn sample() -> String {
     .concat()
 }
 
-fn later(app: &mut App) {
+pub(super) fn later(app: &mut App) {
     thread_local! {
         static BASE: Instant = Instant::now();
         static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };

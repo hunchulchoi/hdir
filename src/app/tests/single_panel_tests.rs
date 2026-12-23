@@ -1,5 +1,6 @@
 //! HDIR-323: a narrow screen shows one panel.
 
+use super::docker_pane::later;
 use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::{Lang, with_lang};
@@ -324,10 +325,13 @@ fn the_copy_and_move_questions_name_the_hidden_folder_at_60_columns() {
         screen(&mut app, 60, 20);
         press(&mut app, code);
         let inside = box_text(&mut app, 60, 20);
-        assert!(inside.contains("/adir"), "{code:?}: {inside}");
+        let hidden = format!("{}adir", std::path::MAIN_SEPARATOR);
+        assert!(inside.contains(&hidden), "{code:?}: {inside}");
     }
 }
 
+// (Windows local panels make no links)
+#[cfg(unix)]
 #[test]
 fn the_symlink_question_names_the_hidden_folder_at_60_columns() {
     let (_t, mut app) = two_folders();
@@ -341,6 +345,19 @@ fn the_symlink_question_names_the_hidden_folder_at_60_columns() {
 
 const ODD: &str = "빈 칸 it's";
 
+/// The shell, and a copy and a listing it takes placeholders in.
+const SHELL: &str = if cfg!(windows) { "pwsh" } else { "/bin/sh" };
+const COPY: &str = if cfg!(windows) {
+    "Copy-Item {file} {other}"
+} else {
+    "cp {file} {other}"
+};
+const LIST: &str = if cfg!(windows) {
+    "Get-ChildItem {dir}"
+} else {
+    "ls {dir}"
+};
+
 /// Two folders, the right one with a space, 한글 and a quote in its name, and
 /// the alias `send` that uses it.
 fn alias_setup() -> (TempDir, TempDir, App, PathBuf) {
@@ -353,9 +370,9 @@ fn alias_setup() -> (TempDir, TempDir, App, PathBuf) {
     app.go_local_dir(1, other.clone());
     settle(&mut app);
     point(&mut app, 0, "f.txt");
-    app.shell_path = OsString::from("/bin/sh");
-    app.aliases.add("send", "cp {file} {other}").unwrap();
-    app.aliases.add("here", "ls {dir}").unwrap();
+    app.shell_path = OsString::from(SHELL);
+    app.aliases.add("send", COPY).unwrap();
+    app.aliases.add("here", LIST).unwrap();
     (t, cfg, app, other)
 }
 
@@ -369,9 +386,12 @@ fn job(app: &mut App) -> Option<String> {
     app.pending_shell.take().map(|j| j.cmd)
 }
 
-fn expected(other: &Path) -> String {
-    let quoted = other.to_string_lossy().replace('\'', "'\\''");
-    format!("cp 'f.txt' '{quoted}' -v")
+/// What `send -v` stands for now, quoted as the product quotes for this
+/// platform's shell. Taken while the cursor is on `f.txt`.
+fn expected(app: &App) -> String {
+    let line = crate::aliases::expand_template(COPY, &app.alias_context()).unwrap();
+    assert!(line.contains("f.txt") && line.contains("빈 칸"), "{line}");
+    format!("{line} -v")
 }
 
 /// The text without borders and blanks: a wrapped command reads as one.
@@ -383,7 +403,7 @@ fn squeezed(text: &str) -> String {
 
 #[test]
 fn an_alias_with_other_shows_the_command_first_in_one_panel_mode() {
-    let (_t, _cfg, mut app, other) = alias_setup();
+    let (_t, _cfg, mut app, _other) = alias_setup();
     screen(&mut app, 60, 30);
     run_line(&mut app, "send -v");
     assert_eq!(job(&mut app), None, "not yet");
@@ -393,15 +413,37 @@ fn an_alias_with_other_shows_the_command_first_in_one_panel_mode() {
     };
     assert_eq!(*selected, 0, "Run is highlighted");
     let text = screen(&mut app, 60, 30);
-    let want = squeezed(&expected(&other));
+    let line = expected(&app);
+    let want = squeezed(&line);
     // the box's text stands between its borders, panel cells around it
     let inside: String = rows(&mut app, 60, 30)
         .iter()
         .filter_map(|r| r.split('│').nth(1).map(str::to_string))
         .collect();
     assert!(squeezed(&inside).contains(&want), "{want}\n{text}");
+    later(&mut app);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(job(&mut app), Some(expected(&other)));
+    assert_eq!(job(&mut app), Some(line));
+}
+
+#[test]
+fn a_held_or_hasty_enter_does_not_run_the_command() {
+    let (_t, _cfg, mut app, _other) = alias_setup();
+    screen(&mut app, 60, 30);
+    later(&mut app);
+    let line = expected(&app);
+    run_line(&mut app, "send -v");
+    // the Enter that opened the question, again at once
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(job(&mut app), None);
+    assert!(app.dialog.is_some());
+    assert!(app.status.is_some(), "says why");
+    later(&mut app);
+    app.handle_key(key(KeyCode::Enter, KeyEventKind::Repeat));
+    assert_eq!(job(&mut app), None);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(job(&mut app), Some(line));
 }
 
 #[test]
@@ -417,26 +459,29 @@ fn cancelling_runs_nothing() {
 
 #[test]
 fn the_confirmed_text_runs_as_shown_and_is_not_expanded_again() {
-    let (_t, _cfg, mut app, other) = alias_setup();
+    let (_t, _cfg, mut app, _other) = alias_setup();
     screen(&mut app, 60, 30);
+    let line = expected(&app);
     run_line(&mut app, "send -v");
     assert!(app.dialog.is_some(), "asked: {:?}", app.status);
     // the cursor moves under the question: what was shown is what runs
     point(&mut app, 0, "adir");
     let history = format!("{:?}", app.cmd_history);
+    later(&mut app);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(job(&mut app), Some(expected(&other)));
+    assert_eq!(job(&mut app), Some(line));
     // nothing typed it again
     assert_eq!(format!("{:?}", app.cmd_history), history);
 }
 
 #[test]
 fn no_question_with_both_panels_on_screen_or_without_other() {
-    let (_t, _cfg, mut app, other) = alias_setup();
+    let (_t, _cfg, mut app, _other) = alias_setup();
     screen(&mut app, 100, 30);
+    let line = expected(&app);
     run_line(&mut app, "send -v");
     assert!(app.dialog.is_none());
-    assert_eq!(job(&mut app), Some(expected(&other)));
+    assert_eq!(job(&mut app), Some(line));
     screen(&mut app, 60, 30);
     run_line(&mut app, "here");
     assert!(app.dialog.is_none());
@@ -463,6 +508,7 @@ fn a_panel_that_changed_under_the_question_runs_nothing() {
     run_line(&mut app, "send");
     app.go_local_dir(1, t.path().join("bdir"));
     settle(&mut app);
+    later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert_eq!(job(&mut app), None);
     assert!(app.status.is_some());
@@ -474,6 +520,7 @@ fn a_command_that_does_not_fit_the_screen_is_not_run() {
     screen(&mut app, 30, 7);
     run_line(&mut app, "send");
     screen(&mut app, 30, 7);
+    later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert_eq!(job(&mut app), None);
     assert!(app.dialog.is_some(), "still asking");

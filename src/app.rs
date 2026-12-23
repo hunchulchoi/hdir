@@ -8041,13 +8041,16 @@ impl App {
             crate::i18n::t("실행", "Run"),
             crate::i18n::t("취소", "Cancel"),
         ];
-        let dialog = Dialog::choice(
+        let mut dialog = Dialog::choice(
             crate::i18n::t("별칭 실행", "Run alias"),
             vec![head.to_string(), crate::search_view::clean(cmd)],
             options.map(String::from).to_vec(),
         )
         // (the first line is cut, the command wraps: all of it shows)
-        .cut_lines(vec![0]);
+        .cut_lines(vec![0])
+        // the Enter that sent the line, held or repeated, is no answer
+        .guarded();
+        dialog.note_key(self.mono_ms());
         let at = self.panels_at();
         self.dialog = Some((
             dialog,
@@ -15533,6 +15536,10 @@ impl App {
                 dlg,
                 Dialog::Choice {
                     danger: true,
+                    selected: 0,
+                    ..
+                } | Dialog::Choice {
+                    guarded: true,
                     selected: 0,
                     ..
                 }
@@ -32265,9 +32272,16 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
             let buf = term.backend().buffer().clone();
+            // the whole word: the random temp folder name may hold "QU"
+            let word = |x: u16, y: u16| {
+                "QUICKHOOK"
+                    .chars()
+                    .zip(x..)
+                    .all(|(c, x)| x < 100 && buf[(x, y)].symbol() == c.to_string())
+            };
             let hit = (0..20u16)
                 .flat_map(|y| (0..100u16).map(move |x| (x, y)))
-                .find(|&(x, y)| buf[(x, y)].symbol() == "Q" && buf[(x + 1, y)].symbol() == "U");
+                .find(|&(x, y)| word(x, y));
             let (x, y) = hit.expect("the hook text is on screen");
             assert!(x >= 50, "in the covered half");
             assert_eq!(buf[(x, y)].fg, ratatui::style::Color::Red);

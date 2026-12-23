@@ -63,9 +63,12 @@ pub enum Dialog {
         /// it, `n` cancels, other letters put the highlight back on Cancel
         /// ([`Dialog::danger_choice`]).
         danger: bool,
-        /// When (ms) the last key reached a red question; Enter on Delete is
-        /// ignored for [`SETTLE_MS`] after any key.
+        /// When (ms) the last key reached a red or guarded question; Enter on
+        /// Delete (option 0) is ignored for [`SETTLE_MS`] after any key.
         last_key_ms: Option<u64>,
+        /// Option 0 waits like a red question's, without the red (see
+        /// [`Dialog::guarded`]).
+        guarded: bool,
         /// Left/Right/Tab go round from the last option to the first (and
         /// back); off, they stop at the ends.
         wrap: bool,
@@ -158,6 +161,7 @@ impl Dialog {
             selected,
             danger: false,
             last_key_ms: None,
+            guarded: false,
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -174,6 +178,7 @@ impl Dialog {
             selected: 1,
             danger: true,
             last_key_ms: None,
+            guarded: false,
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
@@ -199,6 +204,22 @@ impl Dialog {
         self
     }
 
+    /// A yes that waits like a red one's, without the red.
+    pub fn guarded(mut self) -> Self {
+        if let Dialog::Choice { guarded, .. } = &mut self {
+            *guarded = true;
+        }
+        self
+    }
+
+    /// Whether option 0 waits for the keys to settle: red, or guarded.
+    fn waits(&self) -> bool {
+        matches!(
+            self,
+            Dialog::Choice { danger: true, .. } | Dialog::Choice { guarded: true, .. }
+        )
+    }
+
     /// The choice stops at its first and last option instead of going round.
     pub fn no_wrap(mut self) -> Self {
         if let Dialog::Choice { wrap, .. } = &mut self {
@@ -219,11 +240,8 @@ impl Dialog {
     /// Count a key that was read together with others as one more key at
     /// `now` (ms) for the settle time: an Enter in a burst is not a decision.
     pub fn note_key(&mut self, now: u64) {
-        if let Dialog::Choice {
-            danger: true,
-            last_key_ms,
-            ..
-        } = self
+        if self.waits()
+            && let Dialog::Choice { last_key_ms, .. } = self
         {
             *last_key_ms = Some(now);
         }
@@ -253,15 +271,8 @@ impl Dialog {
     pub fn handle_key_at(&mut self, key: KeyEvent, now: Option<u64>) -> DialogResult {
         // A clock that went backwards counts as time passed.
         let mut settled = true;
-        if let (
-            Some(n),
-            Dialog::Choice {
-                danger: true,
-                last_key_ms,
-                ..
-            },
-        ) = (now, &mut *self)
-        {
+        let waits = self.waits();
+        if waits && let (Some(n), Dialog::Choice { last_key_ms, .. }) = (now, &mut *self) {
             settled = last_key_ms.is_none_or(|l| n < l || n - l >= SETTLE_MS);
             if key.kind != KeyEventKind::Repeat {
                 *last_key_ms = Some(n);
@@ -272,7 +283,7 @@ impl Dialog {
         }
         // a held key must never answer a question that destroys data
         // (terminals do not report repeats; a front end that does gets this)
-        if key.kind == KeyEventKind::Repeat && matches!(self, Dialog::Choice { danger: true, .. }) {
+        if key.kind == KeyEventKind::Repeat && waits {
             return DialogResult::Pending;
         }
         if key.code == KeyCode::Esc {
@@ -295,6 +306,7 @@ impl Dialog {
                 selected,
                 danger,
                 wrap,
+                guarded,
                 ..
             } => {
                 let n = options.len();
@@ -317,7 +329,7 @@ impl Dialog {
                     KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
                     // Enter on Delete right after other keys is a paste or a
                     // held key, not a decision: it changes nothing
-                    KeyCode::Enter if *danger && *selected == 0 && !settled => {}
+                    KeyCode::Enter if (*danger || *guarded) && *selected == 0 && !settled => {}
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab if *wrap => *selected = (*selected + 1) % n,
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1).min(n - 1),
@@ -337,7 +349,8 @@ impl Dialog {
                                 .next()
                                 .is_some_and(|f| f.to_lowercase().eq(c.to_lowercase()))
                         });
-                        if let Some(i) = hit {
+                        // (the letter of a guarded yes waits as Enter does)
+                        if let Some(i) = hit.filter(|&i| !(*guarded && i == 0 && !settled)) {
                             return DialogResult::Chosen(i);
                         }
                     }
@@ -2175,6 +2188,59 @@ mod wrap_tests {
 
     const LONG_KO: &str = "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 잠시 기다립니다. 이미 처리한 파일은 되돌아가지 않습니다.";
     const LONG_EN: &str = "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.";
+
+    #[test]
+    fn a_guarded_choice_takes_no_yes_right_after_a_key_or_from_a_held_one() {
+        let ask = || {
+            let mut d =
+                Dialog::choice("Run", vec!["x".into()], vec!["Run".into(), "Cancel".into()])
+                    .guarded();
+            d.note_key(1000);
+            d
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for code in [KeyCode::Enter, KeyCode::Char('r')] {
+            let mut d = ask();
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1100)),
+                DialogResult::Pending
+            );
+            // the passed-over key counts too
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1300)),
+                DialogResult::Pending
+            );
+            assert_eq!(
+                d.handle_key_at(key(code), Some(1300 + SETTLE_MS)),
+                DialogResult::Chosen(0),
+                "{code:?}"
+            );
+        }
+        let mut repeat = key(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        assert_eq!(
+            ask().handle_key_at(repeat, Some(9000)),
+            DialogResult::Pending
+        );
+        // saying no needs no wait
+        let mut d = ask();
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Right), Some(1001)),
+            DialogResult::Pending
+        );
+        assert_eq!(
+            d.handle_key_at(key(KeyCode::Enter), Some(1002)),
+            DialogResult::Chosen(1)
+        );
+        assert_eq!(
+            ask().handle_key_at(key(KeyCode::Esc), Some(1001)),
+            DialogResult::Cancelled
+        );
+        // shown again, Run is still the answer of Enter
+        let mut d = ask();
+        d.shown_again(5000);
+        assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+    }
 
     #[test]
     fn wrap_line_breaks_at_spaces_and_anywhere_when_it_must() {
