@@ -253,11 +253,7 @@ impl DuPane {
                 // it stays queued; say why once
                 changed |= !std::mem::replace(&mut self.stuck, true);
             } else {
-                match self.queued.take() {
-                    Some(Queued::Refresh) => self.refresh(),
-                    Some(Queued::Move(root, keep)) => self.begin(root, keep),
-                    None => {}
-                }
+                self.run_queued();
                 changed = true;
             }
         }
@@ -438,7 +434,16 @@ impl DuPane {
         }
     }
 
-    /// A new folder: the old rows go, the old worker stops.
+    /// Start what was queued; a move that is refused stays queued.
+    fn run_queued(&mut self) {
+        match self.queued.take() {
+            Some(Queued::Refresh) => self.refresh(),
+            Some(Queued::Move(root, keep)) if self.may_start() => self.enter(root, keep),
+            refused => self.queued = refused,
+        }
+    }
+
+    /// Go to another folder, if a count of it may start.
     fn begin(&mut self, root: PathBuf, keep: Option<OsString>) {
         if !self.may_start() {
             // over the cap it waits; a stuck folder is refused, as said,
@@ -446,6 +451,11 @@ impl DuPane {
             self.queued = self.capped.then_some(Queued::Move(root, keep));
             return;
         }
+        self.enter(root, keep);
+    }
+
+    /// A new folder: the old rows go, the old worker stops.
+    fn enter(&mut self, root: PathBuf, keep: Option<OsString>) {
         self.queued = None;
         let scan = self.scan_of(root.clone());
         self.replace_scan(scan);
@@ -525,13 +535,14 @@ impl DuPane {
     /// [`Self::settle_cursor`].
     pub fn refresh(&mut self) {
         // a folder still asked for is counted afresh anyway
-        if let Some(Queued::Move(root, keep)) =
-            self.queued.take_if(|q| matches!(q, Queued::Move(..)))
-        {
-            return self.begin(root, keep);
+        if matches!(self.queued, Some(Queued::Move(..))) {
+            return self.run_queued();
         }
         if !self.may_start() {
-            self.queued = self.capped.then_some(Queued::Refresh);
+            // what already waits stays asked for
+            if self.capped {
+                self.queued = Some(Queued::Refresh);
+            }
             return;
         }
         self.queued = None;
@@ -711,8 +722,8 @@ fn left_out_text(rows: &[Row]) -> Option<String> {
 /// The words when as many counts as may run are running.
 pub(crate) fn full_text() -> String {
     crate::tr!(
-        "끝나지 않은 계산이 너무 많음",
-        "too many counts are still running"
+        "끝나지 않은 계산이 너무 많음 (응답 없는 드라이브일 수 있음)",
+        "too many counts are still running (a drive may not be answering)"
     )
 }
 
@@ -1709,8 +1720,14 @@ mod tests {
     #[test]
     fn closing_and_opening_again_starts_no_more_threads_than_the_cap() {
         for (lang, want) in [
-            (Lang::Ko, "끝나지 않은 계산이 너무 많음"),
-            (Lang::En, "too many counts are still running"),
+            (
+                Lang::Ko,
+                "끝나지 않은 계산이 너무 많음 (응답 없는 드라이브일 수 있음)",
+            ),
+            (
+                Lang::En,
+                "too many counts are still running (a drive may not be answering)",
+            ),
         ] {
             with_lang(lang, || {
                 let threads = CountThreads::default();
@@ -1813,6 +1830,32 @@ mod tests {
         held.borrow_mut().remove(0);
         p.refresh();
         assert_eq!(p.root, PathBuf::from("/x/a"));
+    }
+
+    #[test]
+    fn a_queued_move_survives_a_refresh_refused_for_stuck_scans() {
+        let (mut p, held) = full_pane();
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Enter);
+        // two of the cancelled scans turn stuck, then a job ends
+        p.skew = STUCK_AFTER + Duration::from_secs(1);
+        p.refresh();
+        assert!(title_text(&p, 120).contains(&stuck_text()));
+        held.borrow_mut().drain(..2);
+        p.tick();
+        assert_eq!(p.root, PathBuf::from("/x/b"));
+    }
+
+    #[test]
+    fn a_queued_refresh_survives_a_refresh_refused_for_stuck_scans() {
+        let (mut p, held) = full_pane();
+        p.refresh();
+        p.skew = STUCK_AFTER + Duration::from_secs(1);
+        p.refresh();
+        let starts = held.borrow().len();
+        held.borrow_mut().drain(..2);
+        p.tick();
+        assert_eq!(held.borrow().len(), starts - 2 + 1);
     }
 
     #[test]

@@ -840,8 +840,14 @@ mod tests {
     #[test]
     fn a_box_opened_again_and_again_starts_no_more_counts_than_the_cap() {
         for (lang, want) in [
-            (Lang::Ko, "끝나지 않은 계산이 너무 많음"),
-            (Lang::En, "too many counts are still running"),
+            (
+                Lang::Ko,
+                "끝나지 않은 계산이 너무 많음 (응답 없는 드라이브일 수 있음)",
+            ),
+            (
+                Lang::En,
+                "too many counts are still running (a drive may not be answering)",
+            ),
         ] {
             with_lang(lang, || {
                 let (release, held) = mpsc::channel::<()>();
@@ -910,7 +916,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(state(&p), Some(State::Full));
-            assert_eq!(notes(&p), ["too many counts are still running"]);
+            assert_eq!(
+                notes(&p),
+                ["too many counts are still running (a drive may not be answering)"]
+            );
             assert!(!p.tick(), "nothing new to draw");
         });
     }
