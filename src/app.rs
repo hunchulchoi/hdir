@@ -1047,22 +1047,46 @@ fn hook_for<'a>(
     hooks.find(&target.path)
 }
 
+/// What the preview shows instead of reading `path`, when reading it would
+/// download it (blocking: ask on a worker).
+fn away_note(away: &crate::cloud::AwayPath, path: &std::path::Path) -> Option<Preview> {
+    away(path).then(|| Preview::Info(crate::cloud::not_downloaded_note(path.is_dir())))
+}
+
+/// Is this preview what stands for content that is not downloaded?
+fn is_away_note(p: &Preview) -> bool {
+    matches!(p, Preview::Info(m) if [false, true]
+        .iter()
+        .any(|&dir| *m == crate::cloud::not_downloaded_note(dir)))
+}
+
 /// One local preview read, on a worker: the hook's output when a rule
-/// matches a plain file, else (or when the hook fails) the built-in read.
-/// The flag says the hook failed: the result is shown but not cached.
+/// matches a plain file, else (or when the hook fails) the built-in read;
+/// neither for what is not downloaded. The flag says the result is shown but
+/// not cached: the hook failed, or the content may arrive without the size
+/// or time of the file changing.
 fn read_local(
+    away: &crate::cloud::AwayPath,
     runner: &PreviewRunner,
     hook: Option<&crate::preview_hook::Hook>,
     path: &std::path::Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> (Preview, bool) {
+    if let Some(note) = away_note(away, path) {
+        return (note, true);
+    }
     match hook {
         // a folder named like a match is not run through the command
         Some(h) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
             let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
             (r.preview, r.failed)
         }
-        _ => (runner(path), false),
+        _ => {
+            let p = runner(path);
+            // the read itself may find it gone to the cloud
+            let keep_out = is_away_note(&p);
+            (p, keep_out)
+        }
     }
 }
 
@@ -2017,6 +2041,9 @@ pub struct App {
     keep_temp: Vec<tempfile::TempDir>,
     pub preview: PreviewState,
     pub preview_runner: PreviewRunner,
+    /// Whether reading a path would download it: asked (on the worker)
+    /// before every read the user did not ask for.
+    pub away: crate::cloud::AwayPath,
     /// Wait this long after the cursor stops before computing a preview.
     pub preview_debounce: Duration,
     /// The F3 file viewer (full screen).
@@ -2578,6 +2605,7 @@ impl App {
             keep_temp: Vec::new(),
             preview: PreviewState::new(),
             preview_runner: Arc::new(preview::preview_path),
+            away: Arc::new(crate::cloud::path_not_downloaded),
             preview_debounce: Duration::from_millis(80),
             viewer: None,
             viewer_loader: Arc::new(|p| preview::preview_path_with(p, preview::Limits::VIEWER)),
@@ -9560,34 +9588,40 @@ impl App {
                 st.wanted_worker = Some(w);
                 let (id, tx) = (st.latest_id, st.tx.clone());
                 let runner = Arc::clone(&self.preview_runner);
+                let away = Arc::clone(&self.away);
                 let cancel = Arc::clone(&st.cancel);
                 std::thread::spawn(move || {
-                    let hook_failed = std::cell::Cell::new(false);
+                    let uncached = std::cell::Cell::new(false);
                     let result =
                         preview_sched::guarded(|| match (&target.archive, &target.session) {
                             (Some(a), _) if !a.file => Preview::Info(
                                 crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive")
                                     .into(),
                             ),
-                            (Some(a), _) => {
+                            (Some(a), _) => away_note(&away, &a.sess.path).unwrap_or_else(|| {
                                 // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
                                 let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
                                 archive_entry_preview(
                                     &a.sess, &a.inner, &a.name, &runner, max, &cancel,
                                 )
-                            }
+                            }),
                             (None, Some(sess)) => {
                                 remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                             }
                             (None, None) => {
-                                let (p, failed) =
-                                    read_local(&runner, hook.as_ref(), &target.path, &cancel);
-                                hook_failed.set(failed);
+                                let (p, keep_out) = read_local(
+                                    &away,
+                                    &runner,
+                                    hook.as_ref(),
+                                    &target.path,
+                                    &cancel,
+                                );
+                                uncached.set(keep_out);
                                 p
                             }
                         });
                     // a failed hook is not cached: it may work next time
-                    let key = key.filter(|_| !hook_failed.get());
+                    let key = key.filter(|_| !uncached.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
             } else if st.workers.locked() && st.shown_for_wanted().is_none() {
@@ -9668,14 +9702,22 @@ impl App {
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
         let runner = Arc::clone(&self.preview_runner);
+        let away = Arc::clone(&self.away);
         std::thread::spawn(move || {
-            let result = preview_sched::guarded(|| runner(&c.path));
+            let mut key = Some(c.key);
+            let result = preview_sched::guarded(|| {
+                let p = away_note(&away, &c.path).unwrap_or_else(|| runner(&c.path));
+                if is_away_note(&p) {
+                    key = None;
+                }
+                p
+            });
             let target = PreviewTarget {
                 path: c.path,
                 session: None,
                 archive: None,
             };
-            let _ = tx.send((id, target, result, Some(c.key), PreviewRead::Ahead(r)));
+            let _ = tx.send((id, target, result, key, PreviewRead::Ahead(r)));
         });
     }
 
@@ -11977,6 +12019,16 @@ impl App {
         self.viewer_readonly = false;
         self.viewer_session = None;
         self.viewer_load = None; // abandon: the worker's send just fails
+        // the viewer may have downloaded what the preview left unread
+        self.reread_local_note();
+    }
+
+    /// Read again when the preview says its content is not downloaded: it may
+    /// be here now, with the size and time it had.
+    fn reread_local_note(&mut self) {
+        if matches!(&self.preview.shown, Some((t, p)) if t.session.is_none() && is_away_note(p)) {
+            self.preview_refresh();
+        }
     }
 
     /// Apply a finished viewer load; returns true when the screen changed.
@@ -13469,6 +13521,8 @@ impl App {
                     // the file under the cursor is not the one it showed
                     if idx == self.active && cursor_before != self.cursor_sig(idx) {
                         self.preview_refresh();
+                    } else if idx == self.active {
+                        self.reread_local_note();
                     }
                     let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
                     // not while hdir's own job runs: those files are its work
@@ -50220,6 +50274,9 @@ mod tests {
 
     #[path = "update_tests.rs"]
     mod update_tests;
+
+    #[path = "cloud_preview_tests.rs"]
+    mod cloud_preview;
 
     #[path = "fail_tests.rs"]
     mod failed_work;

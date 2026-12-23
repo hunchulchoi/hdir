@@ -40,6 +40,8 @@ pub struct DirCmpView {
     cancel: Arc<AtomicBool>,
     progress: Arc<Progress>,
     rx: Receiver<Option<Outcome>>,
+    /// Pairs not compared by content: a side is not downloaded.
+    not_downloaded: usize,
 }
 
 impl Drop for DirCmpView {
@@ -80,6 +82,7 @@ impl DirCmpView {
             cancel,
             progress,
             rx,
+            not_downloaded: 0,
         }
     }
 
@@ -99,6 +102,7 @@ impl DirCmpView {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Progress::default()),
             rx,
+            not_downloaded: 0,
         }
     }
 
@@ -128,6 +132,7 @@ impl DirCmpView {
         match self.rx.try_recv() {
             Ok(Some(out)) => {
                 self.rows = out.rows;
+                self.not_downloaded = out.not_downloaded;
                 self.state = match out.error {
                     Some(msg) => State::Failed(msg),
                     None => State::Done {
@@ -270,8 +275,22 @@ impl DirCmpView {
             State::Done { skipped } => {
                 let n = self.rows.len();
                 let mut out = crate::tr!("{n}개 항목", "{n} rows");
+                // first: the title is cut at the edge, the counts can be
+                if self.current().and_then(|r| r.why) == Some(dircmp::Why::NotDownloaded) {
+                    out.push_str(crate::i18n::t(
+                        " · 커서: 내려받지 않음, 패널에서 F3로 열면 받음",
+                        " · cursor: not downloaded, F3 in the panel gets it",
+                    ));
+                }
                 if skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
+                }
+                if self.not_downloaded > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 내려받지 않아 내용 비교 안 함 {}",
+                        " · {} not downloaded, content not compared",
+                        self.not_downloaded
+                    ));
                 }
                 out
             }
@@ -643,6 +662,59 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         assert!(!v.poll(), "a cancelled view takes nothing more");
         drop(v);
+    }
+
+    #[test]
+    fn the_status_counts_the_files_not_compared_by_content() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = sample();
+        assert!(!v.status().contains("not downloaded"), "{}", v.status());
+        v.not_downloaded = 3;
+        assert!(v.status().contains("3 not downloaded"), "{}", v.status());
+    }
+
+    #[test]
+    fn the_status_says_why_the_cursor_row_was_not_compared_by_content() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = sample();
+        let why = "not downloaded, F3 in the panel gets it";
+        assert!(!v.status().contains(why), "{}", v.status());
+        let first = v.current().unwrap().rel().to_path_buf();
+        for row in &mut v.rows {
+            if row.rel() == first {
+                row.why = Some(dircmp::Why::NotDownloaded);
+            }
+        }
+        assert!(v.status().contains(why), "{}", v.status());
+        v.move_by(1);
+        assert!(!v.status().contains(why), "{}", v.status());
+    }
+
+    #[test]
+    fn the_cursor_rows_reason_is_on_an_80_column_screen() {
+        use crate::i18n::{Lang, set_lang};
+        for (lang, why) in [
+            (Lang::En, "cursor: not downloaded, F3 in the panel gets it"),
+            (Lang::Ko, "커서: 내려받지 않음, 패널에서 F3로 열면 받음"),
+        ] {
+            set_lang(lang);
+            let mut v = sample();
+            for row in &mut v.rows {
+                row.why = Some(dircmp::Why::NotDownloaded);
+            }
+            v.not_downloaded = v.rows.len();
+            v.state = State::Done { skipped: 12 };
+            let theme = crate::theme::builtin("mdir").unwrap();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| render(f, &mut v, &theme, "hint")).unwrap();
+            let buf = term.backend().buffer();
+            // wide characters take two cells: compare without the blanks
+            let title: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
+            let seen: String = title.split_whitespace().collect();
+            let want: String = why.split_whitespace().collect();
+            assert!(seen.contains(&want), "{title}");
+        }
     }
 
     #[test]

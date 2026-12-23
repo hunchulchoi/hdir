@@ -187,6 +187,8 @@ pub struct Summary {
     pub skipped: usize,
     /// Files with more than [`PER_FILE`] matching lines (the rest not shown).
     pub trimmed: usize,
+    /// Files whose text was not searched: not downloaded.
+    pub not_downloaded: usize,
 }
 
 /// Longest stretch of a line read at once; a longer line is read in parts
@@ -196,42 +198,6 @@ const MAX_CHUNK: u64 = 64 * 1024;
 const SNIFF: usize = 8192;
 /// Longest snippet kept for a content hit, in chars.
 const SNIPPET: usize = 200;
-
-/// A file's attributes say its content is not on this machine (a cloud
-/// placeholder): reading it would download it. Windows attribute bits
-/// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
-#[cfg_attr(not(windows), allow(dead_code))] // Windows reads the attributes
-pub(crate) fn is_offline(attrs: u32) -> bool {
-    const OFFLINE: u32 = 0x1000;
-    const RECALL_ON_OPEN: u32 = 0x40000;
-    const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
-    attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
-}
-
-#[cfg(windows)]
-pub(crate) fn offline_entry(entry: &std::fs::DirEntry) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    entry
-        .metadata()
-        .is_ok_and(|m| is_offline(m.file_attributes()))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn offline_entry(_entry: &std::fs::DirEntry) -> bool {
-    false
-}
-
-/// [`offline_entry`] for a path (the walker has no `DirEntry`).
-#[cfg(windows)]
-fn offline_path(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| is_offline(m.file_attributes()))
-}
-
-#[cfg(not(windows))]
-fn offline_path(_path: &Path) -> bool {
-    false
-}
 
 /// The device a folder lives on (None where there is no such thing).
 #[cfg(unix)]
@@ -380,6 +346,8 @@ pub struct Env {
     pub alias: crate::pwalk::AliasFn,
     /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
     pub threads: usize,
+    /// Files whose text is not read: reading would download them.
+    pub away: crate::cloud::AwayPath,
 }
 
 impl Env {
@@ -388,6 +356,7 @@ impl Env {
             device: Arc::new(device_of),
             alias: Arc::new(crate::tree::volume_alias),
             threads: crate::pwalk::MAX_THREADS,
+            away: Arc::new(crate::cloud::path_not_downloaded),
         }
     }
 }
@@ -401,9 +370,11 @@ struct Finder {
     needle: Option<Needle>,
     cancel: Arc<AtomicBool>,
     sink: Sink,
+    away: crate::cloud::AwayPath,
     /// Hits reserved (at most [`MAX_RESULTS`]).
     found: AtomicUsize,
     skipped: AtomicUsize,
+    not_downloaded: AtomicUsize,
     trimmed: AtomicUsize,
     /// A hit beyond the cap was found.
     capped: AtomicBool,
@@ -418,6 +389,7 @@ impl Finder {
         needle: Option<Needle>,
         cancel: Arc<AtomicBool>,
         sink: Sink,
+        away: crate::cloud::AwayPath,
     ) -> Finder {
         Finder {
             root: root.to_path_buf(),
@@ -425,8 +397,10 @@ impl Finder {
             needle,
             cancel,
             sink,
+            away,
             found: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            not_downloaded: AtomicUsize::new(0),
             trimmed: AtomicUsize::new(0),
             capped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -541,8 +515,9 @@ impl crate::pwalk::Visit for Finder {
         if leaf.kind != LeafKind::File {
             return Flow::Skip;
         }
-        if offline_path(leaf.path) {
-            self.skip(); // reading would download it
+        if (self.away)(leaf.path) {
+            // reading would download it
+            self.not_downloaded.fetch_add(1, Ordering::Relaxed);
             return Flow::Skip;
         }
         Flow::Continue
@@ -615,7 +590,14 @@ pub fn run_with(
             Err(_) => return Summary::default(),
         },
     };
-    let finder = Arc::new(Finder::new(root, query, needle, Arc::clone(cancel), sink));
+    let finder = Arc::new(Finder::new(
+        root,
+        query,
+        needle,
+        Arc::clone(cancel),
+        sink,
+        Arc::clone(&env.away),
+    ));
     let rules = crate::pwalk::Rules {
         hidden: query.show_hidden,
         // the root's device only (empty when devices tell nothing)
@@ -637,6 +619,7 @@ pub fn run_with(
         cancelled: !complete && !capped,
         skipped: finder.skipped.load(Ordering::SeqCst),
         trimmed: finder.trimmed.load(Ordering::SeqCst),
+        not_downloaded: finder.not_downloaded.load(Ordering::SeqCst),
     }
 }
 
@@ -877,6 +860,7 @@ mod tests {
             device,
             alias: Arc::new(|_| false),
             threads,
+            away: Arc::new(|_| false),
         }
     }
 
@@ -1115,13 +1099,22 @@ mod tests {
     }
 
     #[test]
-    fn offline_attribute_bits() {
-        assert!(is_offline(0x400000), "recall on data access");
-        assert!(is_offline(0x40000), "recall on open");
-        assert!(is_offline(0x1000), "offline");
-        assert!(is_offline(0x20 | 0x1000));
-        assert!(!is_offline(0x20), "archive");
-        assert!(!is_offline(0));
+    fn content_search_skips_and_counts_what_is_not_downloaded() {
+        let t = tempfile::tempdir().unwrap();
+        let cloud = "클라우드 it's.txt";
+        fs::write(t.path().join(cloud), "needle\n").unwrap();
+        fs::write(t.path().join("here.txt"), "needle\n").unwrap();
+        let away = Env {
+            away: Arc::new(move |p: &Path| p.ends_with(cloud)),
+            ..env(Arc::new(|_| None), 2)
+        };
+        let (hits, s) = search_arrival(t.path(), &q("*", Some("needle")), &away);
+        assert_eq!(rels(&hits), ["here.txt"]);
+        assert_eq!((s.skipped, s.not_downloaded), (0, 1));
+        // a name search opens nothing: the file is found all the same
+        let (hits, s) = search_arrival(t.path(), &q("*", None), &away);
+        assert_eq!(hits.len(), 2);
+        assert_eq!((s.skipped, s.not_downloaded), (0, 0));
     }
 
     #[test]
@@ -1470,6 +1463,7 @@ mod tests {
                     .map(|t| Needle::compile(t, false, false).unwrap()),
                 Arc::new(AtomicBool::new(false)),
                 Arc::clone(&sink),
+                Arc::new(|_| false),
             )
         };
         let leaf = |name: &'static str, path: &'static str, kind| Leaf {
@@ -1622,6 +1616,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             sink,
+            Arc::new(|_| false),
         );
         finder.emit(&gone, false);
         let got = got.lock().unwrap();
