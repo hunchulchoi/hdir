@@ -133,10 +133,9 @@ fn words<const N: usize>(args: [&str; N]) -> impl Iterator<Item = OsString> + us
 }
 
 /// The start of every command that reads: what the badges give, in `dir`,
-/// with the filter drivers `filters` switched off, no pager, and every
-/// object as it is stored: `refs/replace` would put another in its place.
+/// with the filter drivers `filters` switched off, and no pager.
 fn read_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
-    let mut a: Vec<OsString> = words(["--no-pager", "--no-replace-objects"]).collect();
+    let mut a: Vec<OsString> = words(["--no-pager"]).collect();
     // (git tells of `info/grafts` even when [`crate::git_run`] has it off)
     a.extend(words(["-c", "advice.graftFileDeprecated=false"]));
     a.extend(crate::gitstat::base_args(dir));

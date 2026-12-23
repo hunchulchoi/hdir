@@ -271,8 +271,9 @@ pub fn files_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
 /// settings that make `git status` (and the probe) start nothing a
 /// repository's config could name: no fsmonitor, no protocol allowed (a
 /// lazy fetch of a missing object would use one), no hooks folder (git for
-/// Windows knows `/dev/null` too), no index writes. Hooks named in the
-/// settings (`hook.<name>.command`, git 2.54) are not switched off by this:
+/// Windows knows `/dev/null` too), no index writes; and with every object as
+/// it is stored (`refs/replace` would put another in its place). Hooks named
+/// in the settings (`hook.<name>.command`, git 2.54) are not switched off by this:
 /// `hook.*` is no [inert](key_is_inert) key.
 pub(crate) fn base_args(dir: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
@@ -282,6 +283,7 @@ pub(crate) fn base_args(dir: &Path) -> Vec<OsString> {
         "protocol.allow=never",
         "-c",
         "core.hooksPath=/dev/null",
+        "--no-replace-objects",
         "--no-optional-locks",
         "-C",
     ]
@@ -474,16 +476,10 @@ pub struct Done {
     /// See [`Ran::code`].
     pub code: Option<i32>,
     pub out: Vec<u8>,
-    /// Over the limit, or its end did not come after the process was gone.
+    /// Over the limit (then there is no exit code).
     pub truncated: bool,
     /// The start of what it said on stderr, when that was asked for.
     pub err: Vec<u8>,
-}
-
-/// Is there an answer to read? One over the limit has no exit code; one whose
-/// end did not come has, and it may tell of a failure.
-pub(crate) fn worked(code: Option<i32>, truncated: bool) -> bool {
-    code == Some(0) || (truncated && code.is_none())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,6 +488,10 @@ pub enum RunError {
     Missing,
     NotStarted(String),
     TimedOut,
+    /// It ended, but the end of its output did not come: a process that it
+    /// left has the pipe, or the computer is very busy. What did come may
+    /// not be all.
+    NoEnd,
     /// `stop` said so.
     Stopped,
 }
@@ -531,7 +531,7 @@ pub fn run_until(
         return Err(RunError::Stopped);
     }
     /// How long a pipe is waited for after the process itself is gone.
-    const GRACE: Duration = Duration::from_millis(200);
+    const GRACE: Duration = Duration::from_secs(1);
     let mut cmd = Command::new(program);
     cmd.args(args)
         .envs(envs.iter().map(|(k, v)| (k, v)))
@@ -623,11 +623,9 @@ pub fn run_until(
         match exited {
             Some(_) if eof => break,
             Some(at) if now >= at + GRACE => {
-                // a stray child still holds the pipe: end it. What is here
-                // may not be all
+                // a stray child still holds the pipe: end it
                 crate::preview_hook::kill_pids(&[pid]);
-                truncated = true;
-                break;
+                return Err(RunError::NoEnd);
             }
             None if now >= end => {
                 stop(&mut child);
@@ -878,7 +876,7 @@ impl Git {
             (None, Some(_)) if stop() => Files::Halt(Halt::Stopped),
             (None, Some(ask)) => {
                 let list = (self.runner)(&files_args(dir, &filters));
-                let Some(list) = list.filter(|r| worked(r.code, r.truncated)) else {
+                let Some(list) = list.filter(|r| r.code == Some(0) || r.truncated) else {
                     st.backoff.insert(probe.root.clone(), now + BACKOFF);
                     return Self::stale(&st, dir);
                 };
@@ -907,7 +905,7 @@ impl Git {
         }
         // (the lock is held while git runs: one worker asks, nobody waits)
         let ran = (self.runner)(&status_args(dir, &filters, &left_out));
-        let Some(r) = ran.filter(|r| worked(r.code, r.truncated)) else {
+        let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
             st.backoff.insert(probe.root.clone(), now + BACKOFF);
             return Self::stale(&st, dir);
         };
@@ -966,14 +964,13 @@ impl Git {
             return Some(Verdict::NotRepo);
         };
         let cfg = (self.runner)(&config_args(dir))?;
-        if cfg.code != Some(0) || cfg.truncated || !config_is_inert(&cfg.out) {
+        if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
             return Some(Verdict::Unsafe);
         }
         // the user's own filters (global, system) are switched off for the
         // read: the allowlist has made sure there are none in the repository
         let filters = (self.runner)(&filters_args(dir))?;
         let names = match filters.code {
-            _ if filters.truncated => None,
             // 1: no such key
             Some(1) => Some(Vec::new()),
             Some(0) => parse_filter_names(&filters.out),
@@ -1110,6 +1107,7 @@ mod tests {
                 "protocol.allow=never",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "--no-replace-objects",
                 "--no-optional-locks",
                 "-C",
                 "/tmp/a b",
@@ -1323,17 +1321,11 @@ mod tests {
     #[test]
     fn a_stray_child_holding_the_pipe_does_not_hold_the_answer_up() {
         let start = Instant::now();
-        let r = run_capture(
-            OsStr::new("sh"),
-            &[os("-c"), os("sleep 8 & echo hi")],
-            Duration::from_secs(5),
-            1000,
-        )
-        .unwrap();
-        assert_eq!(r.out, b"hi\n");
-        assert_eq!(r.code, Some(0));
+        let args = [os("-c"), os("sleep 8 & echo hi")];
+        let limits = (Duration::from_secs(5), 1000);
+        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
         // nobody knows whether that was all
-        assert!(r.truncated);
+        assert_eq!(r, Err(RunError::NoEnd));
         assert!(
             start.elapsed() < Duration::from_secs(4),
             "{:?}",
@@ -2042,34 +2034,46 @@ mod tests {
             (said(&done.out), said(&done.err)),
             ("out".into(), "why".into())
         );
-        // a command that takes a minute, through another that waits for it
-        // (which has the file open, and so keeps it from being removed)
-        let tmp = tempfile::tempdir().unwrap();
-        let held = tmp.path().join("held");
-        let ping = format!("ping -n 60 127.0.0.1>{}", held.display());
-        let slow = ["/C", ping.as_str()];
-        let gone = || {
-            let end = Instant::now() + Duration::from_secs(20);
-            while std::fs::remove_file(&held).is_err() {
-                assert!(Instant::now() < end, "ping still runs");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        let start = Instant::now();
-        let brief = Duration::from_secs(2);
+        let slow = ["/C", "ping -n 60 127.0.0.1"];
+        let brief = Duration::from_millis(300);
         assert_eq!(run("cmd", &slow, brief, &|| false), Err(RunError::TimedOut));
-        gone();
-        let begun = Instant::now();
-        let stop = || {
-            let now = begun.elapsed() > brief;
-            assert!(!now || std::fs::remove_file(&held).is_err(), "the control");
-            now
-        };
-        assert_eq!(run("cmd", &slow, long, &stop), Err(RunError::Stopped));
-        gone();
-        assert!(start.elapsed() < Duration::from_secs(30));
         let got = run("hdir-no-such-program", &[], long, &|| false);
         assert_eq!(got, Err(RunError::Missing));
+    }
+
+    /// The command starts another only when it is told to, which is after it
+    /// was put into its job; that one writes to a file, and as long as it
+    /// runs the file cannot be removed.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_command_started_is_ended_with_it_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (go, held) = (tmp.path().join("go"), tmp.path().join("held"));
+        let command = format!(
+            "for /L %i in (0,0,1) do @if exist {} ping -n 60 127.0.0.1>{}",
+            go.display(),
+            held.display()
+        );
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            // (the first time is before the command is started)
+            if asked.get() == 2 {
+                std::fs::write(&go, "").unwrap();
+            }
+            let runs = std::fs::read(&held).is_ok_and(|text| !text.is_empty());
+            assert!(!runs || std::fs::remove_file(&held).is_err(), "the control");
+            runs
+        };
+        let args = [os("/C"), os(&command)];
+        let limits = (Duration::from_secs(50), 1 << 20);
+        let got = run_until(OsStr::new("cmd"), &args, limits, &[], true, &stop);
+        assert_eq!(got, Err(RunError::Stopped));
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::fs::remove_file(&held).is_err() {
+            assert!(Instant::now() < end, "ping still runs");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[cfg(unix)]
@@ -2220,25 +2224,22 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
 
     /// Its end may name a program.
     #[test]
-    fn settings_that_were_not_read_to_their_end_refuse() {
-        for cut in ["", "--list", "--get-regexp"] {
-            let asked = Arc::new(Mutex::new(false));
-            let status = Arc::clone(&asked);
-            let runner: Runner = Arc::new(move |args| {
-                let has = |name: &str| args.iter().any(|a| a == name);
-                let mut r = if has("rev-parse") {
-                    ran(0, b"true\n\n/r\n")
-                } else if has("status") {
-                    *status.lock().unwrap() = true;
-                    ran(0, b"## main\0")
-                } else {
-                    ran(0, b"")
-                };
-                r.truncated = has(cut);
-                Some(r)
-            });
-            Git::new(runner, Arc::new(Instant::now)).fetch(Path::new("/r"));
-            assert_eq!(*asked.lock().unwrap(), cut.is_empty(), "{cut}");
+    fn settings_over_the_limit_refuse() {
+        for sub in ["config", "filters"] {
+            let (git, f) = fake();
+            let cut = Ran {
+                code: None,
+                out: Vec::new(),
+                truncated: true,
+            };
+            let of = if sub == "config" {
+                &f.config
+            } else {
+                &f.filters
+            };
+            *of.lock().unwrap() = cut;
+            assert!(!git.fetch(Path::new("/repo")).active, "{sub}");
+            assert_eq!(f.count("status"), 0);
         }
     }
 
@@ -2423,16 +2424,33 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert!(has_a(&r) && r.active, "{r:?}");
     }
 
+    /// (what the tests above call a late answer)
+    #[cfg(unix)]
     #[test]
-    fn a_status_that_failed_and_has_no_end_keeps_the_last_answer() {
-        let (git, f) = fake();
-        let d = Path::new("/repo");
-        assert!(has_a(&git.fetch(d)));
-        let mut failed = ran(128, b"");
-        failed.truncated = true;
-        *f.status.lock().unwrap() = Some(failed);
-        f.advance(BACKOFF * 2);
-        assert!(has_a(&git.fetch(d)));
+    fn an_answer_without_its_end_is_none_for_the_badges() {
+        let args = [os("-c"), os("sleep 8 & echo hi")];
+        let long = Duration::from_secs(5);
+        assert!(run_capture(OsStr::new("sh"), &args, long, 1000).is_none());
+    }
+
+    /// `git replace` puts another commit in the place of HEAD: only reading
+    /// by it would make up staged changes.
+    #[test]
+    fn a_replaced_commit_makes_no_changes_up() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        for text in ["1", "2"] {
+            std::fs::write(d.join("f"), text).unwrap();
+            git(d, &["add", "f"]);
+            git(d, &["commit", "-q", "-m", text]);
+        }
+        git(d, &["replace", "HEAD", "HEAD~1"]);
+        let r = badges(d);
+        assert!(r.active && r.notes.is_empty(), "{r:?}");
     }
 
     #[test]
