@@ -71,6 +71,17 @@ pub trait Cmd: Send + Sync {
     fn run_cancellable(&self, argv: &[OsString], _cancel: &AtomicBool) -> CmdOutput {
         self.run_transfer(argv)
     }
+    /// Like [`run_cancellable`](Self::run_cancellable) with `stdin` on the
+    /// command's standard input, stopped after `limit`.
+    fn run_with_stdin(
+        &self,
+        _argv: &[OsString],
+        _stdin: &[u8],
+        _limit: Duration,
+        _cancel: &AtomicBool,
+    ) -> CmdOutput {
+        spawn_failed("stdin not supported")
+    }
     /// Start a command that keeps running (a log being followed): stdin is a
     /// pipe that stays open and is never written to, so closing it (or
     /// [`StreamHandle::kill`]) is the stop signal.
@@ -636,6 +647,25 @@ impl Cmd for SystemCmd {
     fn run_cancellable(&self, argv: &[OsString], cancel: &AtomicBool) -> CmdOutput {
         run_cancellable(argv, TRANSFER_TIMEOUT, cancel)
     }
+    fn run_with_stdin(
+        &self,
+        argv: &[OsString],
+        stdin: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> CmdOutput {
+        use std::io::{Seek, Write};
+        // a file, not a pipe: see `run_through_files`
+        let file = tempfile::tempfile().and_then(|mut f| {
+            f.write_all(stdin)?;
+            f.rewind()?;
+            Ok(f)
+        });
+        match file {
+            Ok(f) => run_through_files(argv, Some(f), limit, Some(cancel), false).0,
+            Err(e) => spawn_failed(&crate::tr!("임시 파일: {e}", "temp file: {e}")),
+        }
+    }
     fn run_pipe(
         &self,
         from: &[OsString],
@@ -962,6 +992,24 @@ impl RemoteSession {
             .cmd
             .run_cancellable(&exec_argv(&self.target, remote_cmd), cancel);
         self.exec_result_with(out, false)
+    }
+
+    /// Run one remote command that reads `stdin`.
+    /// `Err` only when nothing was started. Once ssh ran, its end is given
+    /// as it is, 255 and none among them: the server may have gone on. The
+    /// session is not marked dead (the panel finds out by itself).
+    pub fn exec_with_stdin(
+        &self,
+        remote_cmd: &[u8],
+        stdin: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<CmdOutput, SessionError> {
+        if !self.is_alive() {
+            return Err(SessionError::Disconnected);
+        }
+        let argv = exec_argv(&self.target, remote_cmd);
+        Ok(self.cmd.run_with_stdin(&argv, stdin, limit, cancel))
     }
 
     /// Like [`scp`](Self::scp), stopped when `cancel` is set.
@@ -1522,6 +1570,75 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn the_system_runner_gives_a_command_its_stdin() {
+        let argv = ["/bin/sh", "-c", "cat"].map(OsString::from);
+        let bytes = b"a\0b\r\n\xff no end";
+        let out = SystemCmd.run_with_stdin(
+            &argv,
+            bytes,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(
+            (out.code, out.stdout.as_slice()),
+            (Some(0), bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn exec_with_stdin_gives_the_end_as_it_is_and_keeps_the_session() {
+        struct In(Mutex<Vec<Vec<u8>>>);
+        impl Cmd for In {
+            fn run(&self, _a: &[OsString]) -> CmdOutput {
+                CmdOutput::default()
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                self.run(a)
+            }
+            fn run_with_stdin(
+                &self,
+                _a: &[OsString],
+                stdin: &[u8],
+                _limit: Duration,
+                _c: &AtomicBool,
+            ) -> CmdOutput {
+                self.0.lock().unwrap().push(stdin.to_vec());
+                CmdOutput {
+                    code: Some(255),
+                    ..CmdOutput::default()
+                }
+            }
+        }
+        let cmd = Arc::new(In(Mutex::new(Vec::new())));
+        let session = RemoteSession::new(
+            "web".into(),
+            SshTarget {
+                host: "web".into(),
+                port: None,
+                control_path: Default::default(),
+            },
+            RemoteOs::Linux,
+            ScpMode::Sftp,
+            cmd.clone(),
+        );
+        let run = || {
+            session.exec_with_stdin(
+                b"cat",
+                b"xy",
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+            )
+        };
+        // 255 is not "did not run": the server may have gone on
+        assert_eq!(run().map(|o| o.code), Ok(Some(255)));
+        assert!(session.is_alive());
+        session.set_alive(false);
+        assert_eq!(run(), Err(SessionError::Disconnected));
+        assert_eq!(cmd.0.lock().unwrap().as_slice(), [b"xy".to_vec()]);
+    }
+
     #[test]
     fn a_program_left_behind_by_a_login_is_not_waited_for() {
         let argv = ["/bin/sh", "-c", "sleep 8 & echo refused >&2; exit 255"].map(OsString::from);

@@ -1940,6 +1940,8 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
     #[test]
     fn exec_argv_sends_the_command_in_login_safe_ascii_even_with_raw_bytes() {
         let a = exec_argv(&t(None), b"cat '\xff'");
+        // stdin reaches the command (a crontab is sent that way)
+        assert!(!a.iter().any(|w| w == "-n" || w == "-f"), "{a:?}");
         let last = a
             .last()
             .unwrap()
@@ -2020,6 +2022,70 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         eprintln!("login shells tried: {ran:?}");
         let (_, code) = through("sh", &login_safe(b"exit 7")).unwrap();
         assert_eq!(code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_installed_login_shell_runs_the_crontab_install_script() {
+        use std::io::{Seek, Write};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("crontab");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncase $1 in -l) cat \"$FAKE_TAB\" ;; *) cat \"$1\" > \"$FAKE_TAB\" ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // run nothing unless the fake is what is found: never the real one
+        let guard = [
+            b"[ \"$(command -v crontab)\" = ".as_slice(),
+            &sh_quote(fake.as_os_str().as_bytes()),
+            b" ] || exit 99; ",
+        ]
+        .concat();
+        let script = [guard, crate::cron_sys::install_script(2, 3, false)].concat();
+        let wrapped = login_safe(&script);
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let mut ran = Vec::new();
+        for shell in [
+            "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh",
+        ] {
+            let tab = dir.path().join(format!("tab-{shell}"));
+            std::fs::write(&tab, "a\n").unwrap();
+            let mut stdin = tempfile::tempfile().unwrap();
+            stdin.write_all(b"a\nbc\n").unwrap();
+            stdin.rewind().unwrap();
+            // no rc files of this account: HOME is the empty test folder
+            // found on this PATH, run with the script's
+            let found = std::env::var_os("PATH").and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join(shell))
+                    .find(|f| f.is_file())
+            });
+            let Some(program) = found else {
+                continue;
+            };
+            let Ok(out) = std::process::Command::new(program)
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&wrapped))
+                .env_clear()
+                .env("PATH", &path)
+                .env("HOME", dir.path())
+                .env("TMPDIR", dir.path())
+                .env("FAKE_TAB", &tab)
+                .stdin(stdin)
+                .output()
+            else {
+                continue;
+            };
+            assert_eq!(out.status.code(), Some(0), "{shell}: {out:?}");
+            assert_eq!(std::fs::read(&tab).unwrap(), b"bc\n", "{shell}");
+            ran.push(shell);
+        }
+        assert!(ran.contains(&"sh"));
+        eprintln!("login shells tried: {ran:?}");
     }
 
     #[test]

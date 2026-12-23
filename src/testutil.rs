@@ -17,6 +17,8 @@ pub struct FakeCmd {
     pub transfers: Mutex<Vec<Vec<String>>>,
     /// The argvs that came through `run_cancellable` (also in the others).
     pub cancellable: Mutex<Vec<Vec<String>>>,
+    /// What came on stdin through `run_with_stdin` (the argv is in `log`).
+    pub stdins: Mutex<Vec<Vec<u8>>>,
     respond: Responder,
 }
 
@@ -26,6 +28,7 @@ impl FakeCmd {
             log: Mutex::new(Vec::new()),
             transfers: Mutex::new(Vec::new()),
             cancellable: Mutex::new(Vec::new()),
+            stdins: Mutex::new(Vec::new()),
             respond: Box::new(respond),
         })
     }
@@ -121,6 +124,16 @@ impl Cmd for FakeCmd {
         out
     }
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+        self.run(argv)
+    }
+    fn run_with_stdin(
+        &self,
+        argv: &[OsString],
+        stdin: &[u8],
+        _limit: std::time::Duration,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> CmdOutput {
+        self.stdins.lock().unwrap().push(stdin.to_vec());
         self.run(argv)
     }
     fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
