@@ -381,25 +381,74 @@ pub fn file(dir: &Path) -> PathBuf {
 
 /// The bytes of a small regular file (a link to one too). On unix the open
 /// does not wait (a FIFO would wait for a writer), and what was opened is
-/// what is checked.
-fn read_small(path: &Path) -> Option<Vec<u8>> {
+/// what is checked. `None`: it is something else.
+fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut open = std::fs::File::options();
     open.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOCTTY);
-    let file = open.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes))
+}
+
+/// The place in `<dir>/last-place.toml` ([`find`]).
+#[cfg(test)]
+pub fn load(dir: &Path) -> Option<Saved> {
+    find(dir).saved
+}
+
+/// What a start finds of `<dir>/last-place.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub saved: Option<Saved>,
+    /// Something is there that must not be replaced: it could not be read, or
+    /// a newer hdir wrote it. (A damaged file may be.)
+    pub unread: bool,
+    pub absent: bool,
 }
 
 /// Read `<dir>/last-place.toml`; a missing, damaged, huge or newer file, or
-/// something that is not a file, is no place.
-pub fn load(dir: &Path) -> Option<Saved> {
-    decode(&String::from_utf8(read_small(&file(dir))?).ok()?)
+/// something that is not a file, is no place. Blocking.
+pub fn find(dir: &Path) -> Found {
+    let none = Found::default();
+    let bytes = match read_small(&file(dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if crate::config::no_file(&file(dir), &e) => {
+            return Found {
+                absent: true,
+                ..none
+            };
+        }
+        // (a folder with its name: no file to lose)
+        Err(_) if file(dir).is_dir() => return none,
+        Err(_) => {
+            return Found {
+                unread: true,
+                ..none
+            };
+        }
+    };
+    let Some(text) = bytes.and_then(|b| String::from_utf8(b).ok()) else {
+        return none;
+    };
+    let version = || {
+        toml::from_str::<toml::Table>(&text)
+            .ok()?
+            .get("version")?
+            .as_integer()
+    };
+    match decode(&text) {
+        None => Found {
+            unread: version().is_some_and(|v| v > VERSION),
+            ..none
+        },
+        saved => Found { saved, ..none },
+    }
 }
 
 /// A temporary file of ours older than this belongs to no save still running:
@@ -497,7 +546,7 @@ fn save_noted(
 
 /// The failure kept by [`save_reported`], once.
 pub fn take_report(report: &Path) -> Option<String> {
-    let bytes = read_small(report)?;
+    let bytes = read_small(report).ok()??;
     let _ = std::fs::remove_file(report);
     // a note cut short, maybe inside a letter, is still shown
     Some(
@@ -513,6 +562,31 @@ pub fn take_report(report: &Path) -> Option<String> {
 pub fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     crate::config::write_atomic(&file(dir), &encode(saved))
+}
+
+const SKEW: Duration = Duration::from_secs(2);
+
+/// [`save`] for a run that found no file at `absent`: one that is older came
+/// back with its drive, and stays. So does one that cannot be read (a start
+/// that was not to restore has not looked at it), which is told. Blocking.
+pub fn save_unless_back(
+    dir: &Path,
+    saved: &Saved,
+    absent: Option<std::time::SystemTime>,
+) -> Result<(), String> {
+    let modified = || file(dir).metadata().ok()?.modified().ok();
+    // (the time of a file is up to 2 s behind the clock)
+    let since = |m| absent.is_some_and(|then| then.duration_since(m).is_ok_and(|d| d > SKEW));
+    if modified().is_some_and(since) {
+        return Ok(());
+    }
+    if find(dir).unread {
+        return Err(crate::tr!(
+            "읽을 수 없거나 더 새로운 hdir의 {FILE}이라 그대로 둠",
+            "{FILE} cannot be read or is from a newer hdir, and is kept"
+        ));
+    }
+    save(dir, saved)
 }
 
 /// Run `job` on a thread and wait at most `max` for it.
@@ -1092,6 +1166,81 @@ mod tests {
         });
         assert!(r.is_err(), "a stuck write is given up on");
         drop(release);
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_read_is_not_an_absent_one() {
+        let t = tempfile::tempdir().unwrap();
+        let found = || {
+            let f = find(t.path());
+            (f.saved.is_some(), f.unread, f.absent)
+        };
+        assert_eq!(found(), (false, false, true));
+        let here = Some(Place {
+            dir: t.path().to_path_buf(),
+            name: None,
+        });
+        let saved = Saved {
+            panels: [here.clone(), here],
+            active: 0,
+        };
+        save(t.path(), &saved).unwrap();
+        assert_eq!(found(), (true, false, false));
+        // damaged: the next save may replace it
+        std::fs::write(file(t.path()), "version = ").unwrap();
+        assert_eq!(found(), (false, false, false));
+        // from a newer hdir, whatever else is in it
+        std::fs::write(file(t.path()), "version = 99\nleft = 3\n").unwrap();
+        assert_eq!(found(), (false, true, false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(file(t.path())).unwrap();
+            save(t.path(), &saved).unwrap();
+            let none = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(file(t.path()), none).unwrap();
+            assert_eq!(found(), (false, true, false));
+        }
+    }
+
+    #[test]
+    fn a_place_that_came_back_with_its_drive_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let place = |name: &str| Saved {
+            panels: [
+                Some(Place {
+                    dir: t.path().join(name),
+                    name: None,
+                }),
+                None,
+            ],
+            active: 0,
+        };
+        let now = std::time::SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        save(t.path(), &place("theirs")).unwrap();
+        // older than the start that did not find it
+        save_unless_back(t.path(), &place("mine"), Some(now + hour)).unwrap();
+        assert_eq!(load(t.path()), Some(place("theirs")));
+        // saved by another window meanwhile: the last one wins
+        save_unless_back(t.path(), &place("mine"), Some(now - hour)).unwrap();
+        assert_eq!(load(t.path()), Some(place("mine")));
+        // its time is a little behind the clock
+        let then = file(t.path()).metadata().unwrap().modified().unwrap();
+        let start = Some(then + Duration::from_millis(20));
+        save_unless_back(t.path(), &place("mine too"), start).unwrap();
+        assert_eq!(load(t.path()), Some(place("mine too")));
+        // it was there at the start
+        save_unless_back(t.path(), &place("again"), None).unwrap();
+        assert_eq!(load(t.path()), Some(place("again")));
+        // nobody looked at it at the start: a newer hdir's stays too
+        let newer = "version = 99\n";
+        std::fs::write(file(t.path()), newer).unwrap();
+        save_unless_back(t.path(), &place("mine"), None).unwrap_err();
+        assert_eq!(std::fs::read_to_string(file(t.path())).unwrap(), newer);
+        std::fs::remove_file(file(t.path())).unwrap();
+        save_unless_back(t.path(), &place("mine"), Some(now + hour)).unwrap();
+        assert_eq!(load(t.path()), Some(place("mine")), "none there");
     }
 
     #[test]
