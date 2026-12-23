@@ -267,6 +267,37 @@ fn checksum_compare_says_which_files_before_it_is_done_in_one_panel_mode() {
 }
 
 #[test]
+fn a_view_over_the_other_panel_puts_the_names_in_the_checksum_status() {
+    let (_t, mut app) = two_folders();
+    screen(&mut app, 100, 20);
+    press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    screen(&mut app, 100, 20);
+    app.panel_action(Action::CompareChecksum);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.contains("f.txt ↔ inner.txt"), "{status}");
+}
+
+#[test]
+fn a_pair_applied_under_a_quick_view_names_both_folders() {
+    let (_t, _cfg, mut app, l, r) = pair_app();
+    let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+    app.favorites =
+        crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::pair(&l, &r, None)]);
+    app.go_local_dir(0, root.clone());
+    app.go_local_dir(1, root);
+    settle(&mut app);
+    screen(&mut app, 100, 20);
+    press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    screen(&mut app, 100, 20);
+    press(&mut app, KeyCode::F(11));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    settle_pair(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.contains('⇄'), "{status}");
+}
+
+#[test]
 fn long_names_in_the_checksum_status_leave_the_hidden_one_on_screen() {
     let (t, mut app) = two_folders();
     let mine = format!("{}.txt", "a".repeat(80));
@@ -318,16 +349,41 @@ fn box_text(app: &mut App, w: u16, h: u16) -> String {
         .collect()
 }
 
+/// The right panel in a folder whose path never fits the input line of a
+/// 60 column box.
+fn long_folder(t: &TempDir, app: &mut App) -> PathBuf {
+    let long = t.path().join(format!("긴 folder {}", "x".repeat(60)));
+    fs::create_dir(&long).unwrap();
+    app.go_local_dir(1, long.clone());
+    settle(app);
+    app.panels[1].cwd.clone()
+}
+
 #[test]
-fn the_copy_and_move_questions_name_the_hidden_folder_at_60_columns() {
+fn the_copy_and_move_questions_name_the_hidden_folder_from_its_start() {
     for code in [KeyCode::F(5), KeyCode::F(6)] {
-        let (_t, mut app) = two_folders();
+        let (t, mut app) = two_folders();
+        let target = long_folder(&t, &mut app);
         screen(&mut app, 60, 20);
         press(&mut app, code);
-        let inside = box_text(&mut app, 60, 20);
-        let hidden = format!("{}adir", std::path::MAIN_SEPARATOR);
-        assert!(inside.contains(&hidden), "{code:?}: {inside}");
+        let inside = squeezed(&box_text(&mut app, 60, 20));
+        let whole = squeezed(&crate::platform::shown(&target));
+        assert!(inside.contains(&whole), "{code:?}: {inside}");
     }
+}
+
+#[test]
+fn with_the_other_panel_on_screen_the_copy_question_is_as_before() {
+    let (t, mut app) = two_folders();
+    let target = long_folder(&t, &mut app);
+    screen(&mut app, 120, 20);
+    // (after `two_folders`, which reads no config: the language is pinned)
+    with_lang(Lang::En, || press(&mut app, KeyCode::F(5)));
+    let Some((Dialog::Input { prompt, value, .. }, _)) = &app.dialog else {
+        panic!("no question: {:?}", app.status);
+    };
+    assert_eq!(prompt, "f.txt → target path:");
+    assert_eq!(value, &crate::platform::shown(&target));
 }
 
 // (Windows local panels make no links)
@@ -566,6 +622,41 @@ fn a_side_pane_over_the_other_panel_asks_too() {
         assert!(app.dialog.is_some(), "{action:?}: {:?}", app.status);
         assert_eq!(job(&mut app), None, "{action:?}");
     }
+}
+
+#[test]
+fn a_trash_list_over_the_other_panel_asks_too() {
+    let (_t, _cfg, mut app, other) = alias_setup();
+    screen(&mut app, 120, 30);
+    app.trash_views[1] = Some(TrashView::new(other));
+    screen(&mut app, 120, 30);
+    run_line(&mut app, "send");
+    assert!(app.dialog.is_some(), "asked");
+    assert_eq!(job(&mut app), None);
+}
+
+/// A name may hold what a box cannot show (Windows allows no control
+/// characters in names).
+#[cfg(unix)]
+#[test]
+fn the_question_writes_out_what_would_not_show_and_runs_the_name_as_it_is() {
+    let (t, _cfg, mut app, _other) = alias_setup();
+    let name = "a\nb\tc\u{202e}d  e";
+    fs::write(t.path().join(name), "x").unwrap();
+    app.panels[0].reload();
+    settle(&mut app);
+    point(&mut app, 0, name);
+    screen(&mut app, 60, 30);
+    let line = crate::aliases::expand_template(COPY, &app.alias_context()).unwrap();
+    run_line(&mut app, "send");
+    let Some((Dialog::Choice { message, .. }, _)) = &app.dialog else {
+        panic!("no question: {:?}", app.status);
+    };
+    assert!(message[1].contains(r"a\nb\tc\u{202e}d  e"), "{message:?}");
+    assert!(!message[1].contains('?'), "{message:?}");
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(job(&mut app), Some(line));
 }
 
 #[test]

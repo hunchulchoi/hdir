@@ -3360,7 +3360,7 @@ impl App {
         self.clear_wait_note();
         if left_ok && right_ok {
             let both = self
-                .one_panel()
+                .other_panel_hidden()
                 .then(|| pair_text(&choice.left, &choice.right));
             self.go_local_dir(0, choice.left);
             self.go_local_dir(1, choice.right);
@@ -8043,7 +8043,7 @@ impl App {
         ];
         let mut dialog = Dialog::choice(
             crate::i18n::t("별칭 실행", "Run alias"),
-            vec![head.to_string(), crate::search_view::clean(cmd)],
+            vec![head.to_string(), crate::search_view::escaped(cmd)],
             options.map(String::from).to_vec(),
         )
         // (the first line is cut, the command wraps: all of it shows)
@@ -9254,9 +9254,13 @@ impl App {
         }
     }
 
-    /// The other panel is not on screen: one panel is shown, or a view
-    /// stands in its place. Decided as the drawing decides.
+    /// The other panel is not on screen: one panel is shown, or a view (a
+    /// trash list too) stands in its place. Decided as the drawing decides.
     fn other_panel_hidden(&self) -> bool {
+        // the folder behind a trash list is out of sight as well
+        if self.trash_views[1 - self.active.min(1)].is_some() {
+            return true;
+        }
         let shown = compute(&Input {
             term_width: self.term_width,
             threshold: self.settings.ui.single_panel_width,
@@ -10347,7 +10351,7 @@ impl App {
         );
         let what = format!("{left_name} ↔ {right_name}");
         // one of the two is out of sight: the names first, they must show
-        let status = if self.one_panel() {
+        let status = if self.other_panel_hidden() {
             let short = |name: &str| crate::dialog::middle(name, 22);
             format!("{} ↔ {} · {status}", short(&left_name), short(&right_name))
         } else {
@@ -12450,6 +12454,14 @@ impl App {
                 "{n}개 ({first} 외) → 대상 경로:",
                 "{n} items ({first} and more) → target path:"
             )
+        };
+        // the input line shows the end of a long path: with the other panel
+        // out of sight, the question names the folder whole
+        let prompt = if self.other_panel_hidden() {
+            let target = crate::search_view::escaped(&initial);
+            format!("{} ({target}):", prompt.trim_end_matches(':'))
+        } else {
+            prompt
         };
         self.status = None;
         let at = self.panels_at();
