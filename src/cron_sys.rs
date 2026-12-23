@@ -100,15 +100,42 @@ fn says_no_crontab(stderr: &[u8]) -> bool {
         .is_some_and(|user| !user.is_empty() && !user.contains(char::is_whitespace))
 }
 
+/// `stderr` without the lines `ssh` itself puts beside a command's words (a
+/// stale control socket, a warning about the link): none of them is why a
+/// command failed.
+pub fn without_ssh_noise(stderr: &[u8]) -> Vec<u8> {
+    const NOISE: [&[u8]; 6] = [
+        b"Control socket connect(",
+        b"ControlSocket ",
+        b"mux_",
+        b"muxclient:",
+        b"** ",
+        b"Warning: Permanently added ",
+    ];
+    stderr
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|line| !NOISE.iter().any(|n| line.starts_with(n)))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 /// `cap`: output of this length or more may have been cut.
 pub fn classify_read(out: &CmdOutput, cap: usize) -> Read {
     if out.stdout.len() >= cap {
         return Read::Failed(ReadError::Cut);
     }
+    if out.code == Some(0) {
+        return Read::Content(out.stdout.clone());
+    }
+    let out = CmdOutput {
+        code: out.code,
+        stdout: out.stdout.clone(),
+        stderr: without_ssh_noise(&out.stderr),
+    };
     match out.code {
-        Some(0) => Read::Content(out.stdout.clone()),
         Some(1) if out.stdout.is_empty() && says_no_crontab(&out.stderr) => Read::Empty,
-        _ => Read::Failed(failure(out)),
+        _ => Read::Failed(failure(&out)),
     }
 }
 
@@ -637,6 +664,8 @@ pub fn install_script(old: usize, new: usize, allow_empty: bool) -> Vec<u8> {
 {lengths}
 [ "$new" -gt 0 ] || [ "$empty_ok" -eq 1 ] || exit {NOT_DONE}
 for p in {tools}; do
+  # (without `cmp` the hashes are compared)
+  [ "$p" = cmp ] && command -v sha256sum >/dev/null 2>&1 && continue
   command -v "$p" >/dev/null 2>&1 || {{ echo "hdir-cron-83: $p not found" >&2; exit {NOT_DONE}; }}
 done
 umask 077
@@ -655,7 +684,18 @@ if [ "$c" -ne 0 ]; then
   case $u in ''|"$e"|*[[:space:]]*) u= ;; esac
   if [ "$c" -ne 1 ] || [ -s "$d/now" ] || [ -z "$u" ]; then echo 'hdir-cron-83: crontab -l failed' >&2; exit {NOT_DONE}; fi
 fi
-cmp -s "$d/old" "$d/now" || exit {CHANGED}
+if command -v cmp >/dev/null 2>&1; then
+  cmp -s "$d/old" "$d/now" || exit {CHANGED}
+else
+  # a hash that did not come out whole is never taken for equal
+  a=$(sha256sum < "$d/old") || exit {NOT_DONE}; b=$(sha256sum < "$d/now") || exit {NOT_DONE}
+  a=${{a%% *}}; b=${{b%% *}}
+  for h in "$a" "$b"; do
+    case $h in *[!0-9a-f]*) exit {NOT_DONE} ;; esac
+    [ ${{#h}} -eq 64 ] || exit {NOT_DONE}
+  done
+  [ "$a" = "$b" ] || exit {CHANGED}
+fi
 {crontab} "$d/new" > /dev/null 2> "$d/err" < /dev/null; c=$?
 [ "$c" -le 128 ] || exit 84
 echo '{MARKER}' >&2
@@ -1129,7 +1169,10 @@ See crontab(1) for more information\n";
             "cat > \"$d/in\"",
             "-eq $((old + new)) ] || exit 81",
             "'crontab' '-l' > \"$d/now\"",
+            "command -v cmp >/dev/null 2>&1; then",
             "cmp -s \"$d/old\" \"$d/now\" || exit 80",
+            "sha256sum < \"$d/old\"",
+            "[ \"$a\" = \"$b\" ] || exit 80",
             "'crontab' \"$d/new\"",
             "exit 82",
         ] {
@@ -1259,6 +1302,7 @@ See crontab(1) for more information\n";
     fn the_script_marks_its_own_lines() {
         let text = String::from_utf8(install_script(1, 1, false)).unwrap();
         for line in [
+            "[ \"$p\" = cmp ] && command -v sha256sum >/dev/null 2>&1 && continue",
             "echo \"hdir-cron-83: $p not found\"",
             "echo 'hdir-cron-83: crontab -l failed'",
             "echo 'hdir-crontab-err:' >&2\nhead -c 4096",
@@ -1322,5 +1366,27 @@ See crontab(1) for more information\n";
                 assert_eq!(why, want, "{stderr:?}");
             }
         }
+    }
+
+    #[test]
+    fn ssh_s_own_lines_are_not_the_reason() {
+        let noise = "Control socket connect(/home/me/.cache/hdir/cm-1): Connection refused\n\
+                     ControlSocket /x already exists, disabling multiplexing\n\
+                     mux_client_request_session: read from master failed: Broken pipe\n\
+                     muxclient: master hello failed\n\
+                     ** WARNING: connection is not using a post-quantum key exchange algorithm.\n";
+        // a user with no crontab is still one who has none
+        let empty = format!("{noise}no crontab for u\n");
+        assert_eq!(read(Some(1), "", &empty), Read::Empty);
+        let failed = format!("{noise}the disk is on fire\n");
+        assert_eq!(
+            read(Some(1), "", &failed),
+            Read::Failed(ReadError::Other("the disk is on fire".into()))
+        );
+        let pam = format!("{noise}PAM permission denied\n");
+        assert!(matches!(
+            read(Some(1), "", &pam),
+            Read::Failed(ReadError::Refused(_))
+        ));
     }
 }

@@ -16,7 +16,7 @@ use crate::cron_sys::{
     Family, Read, ServerEnd, SystemJob, Timer, WriteRefusal, backup_name, check_install,
     check_unchanged, classify_read, cron_d_name, fnv, install_error, install_script,
     install_stdin_args, install_warning, list_args, parse_system_crontab, parse_timers, server_end,
-    timers_args, unwritable, verify,
+    timers_args, unwritable, verify, without_ssh_noise,
 };
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
@@ -304,7 +304,8 @@ fn add_timers(out: &mut System, o: &CmdOutput, user: bool) {
             .extend(parse_timers(&o.stdout).into_iter().map(|t| (t, user)));
         return;
     }
-    let text = String::from_utf8_lossy(&o.stderr);
+    let stderr = without_ssh_noise(&o.stderr);
+    let text = String::from_utf8_lossy(&stderr);
     let why = text.lines().map(str::trim).find(|l| !l.is_empty());
     let why = crate::docker::clip(why.unwrap_or("systemctl"), 200);
     out.notes.push(if user {
@@ -442,7 +443,8 @@ impl Runner for RemoteRunner {
         let o = self.run(REMOTE_SCRIPT, cancel);
         let mut system = parse_remote_system(&o.stdout);
         if o.code != Some(0) {
-            let why = String::from_utf8_lossy(&o.stderr);
+            let stderr = without_ssh_noise(&o.stderr);
+            let why = String::from_utf8_lossy(&stderr);
             let why = crate::docker::clip(why.lines().next().unwrap_or(""), 200);
             system.notes.push(crate::tr!(
                 "서버의 시스템 작업을 읽지 못함: {why}",
@@ -848,7 +850,7 @@ pub fn write(
     let out = match installed {
         Installed::Ran(out) => out,
         Installed::Server(end) => {
-            return server_written(new, end, &read(r, cancel), backup);
+            return server_written(old, new, end, &read(r, cancel), backup);
         }
     };
     let after = read(r, cancel);
@@ -876,6 +878,7 @@ pub fn write(
 /// the script gave is definite: without one the old content still there says
 /// nothing, as the server may go on and install.
 fn server_written(
+    old: &[u8],
     new: &[u8],
     end: ServerEnd,
     after: &Read,
@@ -893,6 +896,13 @@ fn server_written(
         // install nothing
         ServerEnd::Done(_) => match after {
             Read::Failed(e) => WriteError::Unconfirmed(e.message(), backup),
+            _ if verify(old, after).is_ok() => WriteError::Unverified(
+                crate::tr!(
+                    "설치되지 않은 것으로 보임",
+                    "it seems not to have been installed"
+                ),
+                backup,
+            ),
             _ => WriteError::Unverified(WriteRefusal::Changed.message(), backup),
         },
         ServerEnd::Changed => WriteError::Refused(WriteRefusal::Changed),
@@ -1780,6 +1790,35 @@ esac
         assert_eq!(std::fs::read(backup).unwrap(), b"x\n");
         let e = put(&server(done(), false), dir.path(), "x\n", "y\n", false).unwrap_err();
         assert!(matches!(e, WriteError::Unverified(..)), "{e:?}");
+        // the old content still: said as that, not as a change
+        for (lang, want) in [
+            (Lang::Ko, "설치되지 않은 것으로 보임"),
+            (Lang::En, "seems not to have been installed"),
+        ] {
+            let e = with_lang(lang, || {
+                put(&server(done(), false), dir.path(), "x\n", "y\n", false).unwrap_err()
+            });
+            assert!(with_lang(lang, || e.message()).contains(want), "{e:?}");
+        }
+        // other content: it changed
+        let f = server(done(), false);
+        f.state.lock().unwrap().lists = vec![ok(), ok(), out(0, b"z\n", "")];
+        let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+        assert!(e.message().contains("그사이에 바뀜"), "{e:?}");
+    }
+
+    #[test]
+    fn the_notes_give_the_reason_and_not_ssh_s_own_lines() {
+        let noise = "Control socket connect(/home/me/.cache/hdir/cm-1): Connection refused\n";
+        let mut system = System::default();
+        let why = "System has not been booted with systemd as init system.";
+        add_timers(&mut system, &out(1, b"", &format!("{noise}{why}\n")), false);
+        assert!(system.notes[0].contains(why), "{:?}", system.notes);
+        assert!(
+            !system.notes[0].contains("Control socket"),
+            "{:?}",
+            system.notes
+        );
     }
 
     #[test]
@@ -1816,6 +1855,8 @@ esac
         lose: AtomicBool,
         /// Run between the upload and the script (another's change).
         meanwhile: std::sync::Mutex<Option<Vec<u8>>>,
+        /// PATH is the fake's folder and this one alone, not the system's.
+        tools: std::sync::Mutex<Option<PathBuf>>,
     }
 
     #[cfg(unix)]
@@ -1848,6 +1889,7 @@ esac
                 cut: Default::default(),
                 lose: AtomicBool::new(false),
                 meanwhile: Default::default(),
+                tools: Default::default(),
             };
             s.set(tab);
             Arc::new(s)
@@ -1877,7 +1919,13 @@ esac
             use std::os::unix::ffi::{OsStrExt, OsStringExt};
             let bin = self.dir.path().join("bin");
             let mut path = bin.clone().into_os_string().into_vec();
-            path.extend_from_slice(b":/usr/bin:/bin");
+            match &*self.tools.lock().unwrap() {
+                Some(tools) => {
+                    path.push(b':');
+                    path.extend_from_slice(tools.as_os_str().as_bytes());
+                }
+                None => path.extend_from_slice(b":/usr/bin:/bin"),
+            }
             // the real crontab is never reached: the command does not run
             // unless the fake is the one found
             let fake = crate::remote::sh_quote(bin.join("crontab").as_os_str().as_bytes());
@@ -2059,6 +2107,96 @@ esac
             let e = remote_put(&s, dir.path(), b"b\n", false).unwrap_err();
             assert!(matches!(e, WriteError::Install(_)), "{tool}: {e:?}");
             assert_eq!((s.tab().unwrap(), s.left()), (b"a\n".to_vec(), 0), "{tool}");
+        }
+    }
+
+    /// A PATH without `cmp`: links to the other tools the script and the
+    /// fake use, and `sha256sum` as `hash` says (`None`: there is none).
+    #[cfg(unix)]
+    fn without_cmp(s: &ShServer, hash: Option<&str>) {
+        use std::os::unix::fs::PermissionsExt;
+        let find = |name: &str| {
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths)
+                .chain(["/usr/bin", "/bin", "/sbin", "/usr/sbin"].map(PathBuf::from))
+                .map(|d| d.join(name))
+                .find(|f| f.is_file())
+        };
+        let tools = s.dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        for name in [
+            "sh", "mktemp", "wc", "head", "tail", "cat", "rm", "ls", "cut", "grep",
+        ] {
+            std::os::unix::fs::symlink(find(name).unwrap(), tools.join(name)).unwrap();
+        }
+        let script = match hash {
+            // the real one, or what a Mac has for it
+            Some("real") => Some(match find("sha256sum") {
+                Some(p) => format!("#!/bin/sh\nexec {} \"$@\"\n", p.display()),
+                None => format!(
+                    "#!/bin/sh\nexec {} -a 256 \"$@\"\n",
+                    find("shasum").unwrap().display()
+                ),
+            }),
+            Some(body) => Some(format!("#!/bin/sh\n{body}\n")),
+            None => None,
+        };
+        if let Some(script) = script {
+            let path = tools.join("sha256sum");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        *s.tools.lock().unwrap() = Some(tools);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_cmp_the_hashes_are_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ShServer::new(None);
+        without_cmp(&s, Some("real"));
+        // none, then over what is there
+        remote_put(&s, dir.path(), b"a\n", false).unwrap();
+        remote_put(&s, dir.path(), "# 한글\nb\n".as_bytes(), false).unwrap();
+        assert_eq!(s.tab().unwrap(), "# 한글\nb\n".as_bytes());
+        *s.meanwhile.lock().unwrap() = Some(b"theirs\n".to_vec());
+        let e = remote_put(&s, dir.path(), b"c\n", false).unwrap_err();
+        assert_eq!(e, WriteError::Refused(WriteRefusal::Changed));
+        assert_eq!((s.tab().unwrap(), s.left()), (b"theirs\n".to_vec(), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compare_that_cannot_be_made_installs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let same = "0".repeat(64);
+        let failing = format!("echo '{same}  -'; exit 1");
+        for hash in [
+            None,
+            Some("exit 1"),
+            Some("exit 0"),
+            Some("echo"),
+            Some("echo 'sha256sum: broken'"),
+            Some("echo ' -'"),
+            Some(failing.as_str()),
+        ] {
+            let s = ShServer::new(Some(b"a\n"));
+            without_cmp(&s, hash);
+            let e = remote_put(&s, dir.path(), b"b\n", false).unwrap_err();
+            let WriteError::NotStarted(why) = &e else {
+                panic!("{hash:?}: {e:?}");
+            };
+            // for want of the tool, or of a whole hash: nothing else
+            match hash {
+                None => assert!(why.contains("cmp"), "{why}"),
+                Some(_) => assert_eq!(why, "종료 코드 83", "{hash:?}"),
+            }
+            assert_eq!(
+                (s.tab().unwrap(), s.left()),
+                (b"a\n".to_vec(), 0),
+                "{hash:?}"
+            );
         }
     }
 
