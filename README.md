@@ -251,6 +251,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 다운로드 정리 | `1` 도움말, `8` 휴지통으로, `0` 닫기 | `d` 휴지통으로, `u` 되돌리기, `a` 묶음 선택, `?` 도움말, `x` 닫기 |
 | Docker 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `e` 셸, `d` 삭제, `f` 전체 화면, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `f` 전체 화면, `l` 로그, `x` 닫기 |
+| 예약 작업 창 | `2` 켜기/끄기, `3` 전체 화면, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -289,7 +290,7 @@ a = "undo"
 [keys.leader_trash]       # 휴지통 보기 메뉴, 같은 문법
 [keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
 [keys.leader_search]      # 파일 찾기 결과. 그 밖에 leader_cleanup, leader_docker,
-                          # leader_services, leader_favorites, leader_aliases,
+                          # leader_services, leader_cron, leader_favorites, leader_aliases,
                           # leader_locations
 [keys.leader_docker]
 z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적음
@@ -297,7 +298,7 @@ z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적�
 
 정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. 메뉴를 여는 키는 `leader_key`로만 정합니다. TOML에서는 같은 이름의 값과 표를 함께 쓸 수 없으므로 `leader = ","`처럼 `leader`에 값을 쓰면 안 됩니다(쓰면 경고가 나오고 무시됩니다. `[keys.leader]` 표와 함께 쓰면 TOML 오류가 되어 설정 전체가 읽히지 않습니다). 다음은 경고입니다: 리더 키가 맨 위 메뉴의 키와 같을 때(그 그룹에 닿을 수 없음), 리더 키를 `[keys.bind]`·`[keys.trash]`·`[keys.viewer]`가 이미 묶었을 때(그 묶음이 이겨 메뉴가 열리지 않음), 패널 밖의 메뉴에 그 화면이 쓰지 못하는 동작(정렬 등)을 넣었을 때.
 
-Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker and services panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `Q` quit without changing the shell's folder; `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Left, Esc and Backspace go back a level; at the top level Esc and Backspace close it, and `\` closes it from any level; the other arrows (and Left at the top) do nothing; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker and services panes: while the filter is being typed; press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `4` stop, `5` restart, `6` shell, `8` remove (`u s r e d`, `l` logs); services `2 4 5`, `6` system/user; favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) and `+` (F3) in the disk usage and monitor panes, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
+Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker, services and scheduled jobs panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `Q` quit without changing the shell's folder; `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Left, Esc and Backspace go back a level; at the top level Esc and Backspace close it, and `\` closes it from any level; the other arrows (and Left at the top) do nothing; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker and services panes: while the filter is being typed; press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `4` stop, `5` restart, `6` shell, `8` remove (`u s r e d`, `l` logs); services `2 4 5`, `6` system/user; favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) and `+` (F3) in the disk usage and monitor panes, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_cron`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
 
@@ -612,6 +613,41 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
   scope = "user"   # default: "system"
   ```
 - Not there yet: enable / disable, socket and timer units.
+
+### 예약 작업 (crontab) 창
+
+예약 작업 창(리더 키 `\ x e`, 명령 팔레트 `예약 작업`, `[keys.bind]`의 `cron`으로 키를 정할 수 있고 기본 키는 없음): 반대편 패널 자리에 내 crontab을 보여 줍니다. 열마다 켬/끔, 일정(말), 다음 실행, 명령이 있고, 아래에 바로 위 주석과 원래 일정 표기가 보입니다. 그 아래에 `/etc/crontab`, `/etc/cron.d`, systemd 타이머(Linux)를 읽기 전용으로 보여 줍니다. macOS와 Linux에서 되고, Windows에서는 지원하지 않는다는 안내만 나옵니다.
+
+| 키 | 동작 |
+|---|---|
+| `a` | 추가 |
+| `e`, Enter | 편집 |
+| `t`, Space | 켜기/끄기 (끄면 `#hdir-off# `를 앞에 붙임) |
+| `d` | 삭제 (먼저 묻고, 기본은 취소. 위의 주석 줄은 남음) |
+| `r` | 새로고침 |
+| `f` | 전체 화면 |
+| `x`, Esc | 닫기 |
+
+- 같은 동작이 창 안에서 `\` 메뉴에도 있습니다(`[keys.leader_cron]`).
+- 일정을 입력하는 동안 뜻과 다음 실행 3번을 보여 주고, 틀리면 이유를 보여 줍니다. 명령의 `%`는 표준 입력이 되므로 글자로 쓰려면 `\%`입니다.
+- 고친 줄만 바뀌고 나머지는 바이트 그대로입니다. 쓰기 직전에 다시 읽어 그사이 바뀌었으면 쓰지 않고, 이전 내용을 이 컴퓨터의 캐시 폴더 `hdir/cron-backup/`에 본인만 읽을 수 있게(0600) 남긴 뒤 `crontab -`로 설치하고 다시 읽어 확인합니다. 백업은 20개까지 남습니다.
+- 빈 내용은 설치하지 않습니다. 마지막 작업을 직접 삭제할 때만 crontab이 비게 됩니다.
+- hdir가 읽을 수 없는 줄(예: `1~5`, `5-1`)은 읽기 전용으로 보여 줍니다.
+- 서버(ssh) 패널에서는 그 서버의 crontab을 읽기만 합니다. 다음 실행은 서버 시각으로 보여 줍니다. 편집은 다음 버전에서 됩니다.
+- macOS에서 "Operation not permitted"가 나오면 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근에서 터미널을 허용합니다.
+
+### Scheduled jobs (crontab) pane
+
+Scheduled jobs pane (leader `\ x e`, command palette `Scheduled jobs`, bind `cron` under `[keys.bind]`; no default key): your crontab in the other panel's place, with on/off, the schedule in words, the next run and the command, and below them the comment above the entry and the schedule as written. `/etc/crontab`, `/etc/cron.d` and systemd timers (Linux) follow, read-only. macOS and Linux; on Windows the pane only says it is not supported.
+
+Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` before the line), `d` delete (asks, Cancel by default; the comment above stays), `r` reload, `f` full screen, `x` or Esc close. The same actions are in the `\` menu of the pane (`[keys.leader_cron]`).
+
+- While a schedule is typed, its meaning and the next 3 runs are shown, or why it cannot be read. A `%` in a command starts its standard input; write `\%` for a percent sign.
+- Only the edited line changes, byte for byte. Right before writing, the crontab is read again and nothing is written if it changed; the old content is kept in `hdir/cron-backup/` in this computer's cache folder (0600, the last 20), installed with `crontab -`, then read back and checked.
+- Empty content is never installed, except when you delete the last job.
+- Lines hdir cannot read (such as `1~5` or `5-1`) are shown read-only.
+- On a server (ssh) panel the server's crontab is read-only, with next runs in the server's time. Editing comes in the next version.
+- On macOS, if you see "Operation not permitted", allow the terminal under System Settings > Privacy & Security > Full Disk Access.
 
 ### 체크섬
 

@@ -315,8 +315,8 @@ impl Crontab {
         }
     }
 
-    /// [`to_bytes`](Self::to_bytes) as `crontab` takes it: it refuses a
-    /// last line without a newline.
+    /// [`to_bytes`](Self::to_bytes) with a last newline: `crontab` takes a
+    /// file without one, but a line added after it later must not join it.
     pub fn install_bytes(&self) -> Vec<u8> {
         let mut out = self.to_bytes();
         if out.last().is_some_and(|c| *c != b'\n') {
@@ -370,7 +370,8 @@ impl Crontab {
             }
             comment = (kind == Kind::Comment)
                 .then(|| comment_text(body))
-                .flatten();
+                .flatten()
+                .filter(|c| !is_column_header(c));
         }
         out
     }
@@ -454,6 +455,28 @@ impl Crontab {
         self.lines.remove(line);
         Ok(())
     }
+}
+
+impl Crontab {
+    /// The lines hdir cannot read (cron may still run them), for read-only
+    /// rows.
+    pub fn unreadable(&self) -> Vec<(usize, &[u8])> {
+        (0..self.len())
+            .filter_map(|i| self.body(i).map(|b| (i, b)))
+            .filter(|(_, b)| kind(b) == Kind::Unknown)
+            .collect()
+    }
+}
+
+/// Whether this comment text is the column header Debian puts in a new
+/// crontab (or in `/etc/crontab`): it names no job.
+pub fn is_column_header(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    matches!(
+        words[..],
+        ["m", "h", "dom", "mon", "dow", "command"]
+            | ["m", "h", "dom", "mon", "dow", "user", "command"]
+    )
 }
 
 #[cfg(test)]
@@ -864,5 +887,24 @@ junk line\n";
         let e = EditError::EmptyCommand;
         assert_eq!(with_lang(Lang::Ko, || e.message()), "명령이 비어 있음");
         assert_eq!(with_lang(Lang::En, || e.message()), "The command is empty");
+    }
+
+    #[test]
+    fn what_hdir_cannot_read_is_listed_for_a_read_only_row() {
+        let c = tab(b"# c\nA=1\n\n1~5 * * * * r\n5-1 * * * * x\n-5 * * * * y\njunk\n1 * * * * ok\n#hdir-off# 1~5 * * * * z\n");
+        let got: Vec<usize> = c.unreadable().iter().map(|u| u.0).collect();
+        assert_eq!(got, [3, 4, 5, 6]);
+        assert_eq!(c.unreadable()[0].1, b"1~5 * * * * r");
+    }
+
+    #[test]
+    fn debians_column_header_is_not_a_job_name() {
+        let c = tab(b"# m h  dom mon dow   command\n1 * * * * a\n# real\n2 * * * * b\n");
+        let e = c.entries();
+        assert_eq!(e[0].comment, None);
+        assert_eq!(job_label(&e[0]), "1 * * * *");
+        assert_eq!(e[1].comment.as_deref(), Some("real"));
+        assert!(is_column_header("m h dom mon dow user\tcommand"));
+        assert!(!is_column_header("m h command"));
     }
 }

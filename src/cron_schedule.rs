@@ -50,7 +50,10 @@ impl ScheduleError {
             E::UnknownAt(w) => crate::tr!("알 수 없는 단어 '{w}'", "Unknown word '{w}'"),
             E::Bad(f, v) => {
                 let f = f.name();
-                crate::tr!("{f}: 읽을 수 없음 '{v}'", "{f}: cannot read '{v}'")
+                crate::tr!(
+                    "{f}: hdir가 미리 볼 수 없음 '{v}'",
+                    "{f}: hdir cannot preview '{v}'"
+                )
             }
             E::OutOfRange(f, v) => {
                 let (lo, hi) = f.range();
@@ -63,8 +66,8 @@ impl ScheduleError {
             E::Reversed(f, v) => {
                 let f = f.name();
                 crate::tr!(
-                    "{f}: 범위가 거꾸로임 '{v}'",
-                    "{f}: the range is backwards '{v}'"
+                    "{f}: 거꾸로 된 범위는 hdir가 미리 볼 수 없음 '{v}'",
+                    "{f}: hdir cannot preview a backwards range '{v}'"
                 )
             }
             E::Step(f, v) => {
@@ -504,6 +507,45 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// `+0900` (what `date +%z` prints) as seconds east of UTC.
+pub fn parse_offset(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (sign, digits) = match text.split_at_checked(1)? {
+        ("+", d) => (1, d),
+        ("-", d) => (-1, d),
+        _ => return None,
+    };
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    let (h, m) = (n / 100, n % 100);
+    (h <= 23 && m <= 59).then_some(sign * (h * 3600 + m * 60))
+}
+
+/// `UTC+09:00`.
+pub fn offset_label(offset: i64) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let a = offset.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", a / 3600, a % 3600 / 60)
+}
+
+/// The wall clock of a zone with one offset.
+pub fn fixed_local(ts: i64, offset: i64) -> Option<LocalTime> {
+    let wall = ts.checked_add(offset)?;
+    let days = wall.div_euclid(86_400);
+    let secs = wall.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    Some(LocalTime {
+        year: i32::try_from(year).ok()?,
+        month,
+        day,
+        hour: (secs / 3600) as u32,
+        minute: (secs % 3600 / 60) as u32,
+        weekday: (days + 4).rem_euclid(7) as u32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +898,35 @@ mod tests {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(civil_to_unix(y, m.into(), d.into(), 0, 0, 0), days * 86_400);
         }
+    }
+
+    #[test]
+    fn the_spellings_every_cron_takes_are_read() {
+        for ok in ["@reboot", "0 0 * * mon-fri", "0 0 * jan,FEB *"] {
+            assert!(Schedule::parse(ok).is_ok(), "{ok}");
+        }
+        // cron takes these, hdir cannot say when they run: it says that, and
+        // does not call them wrong
+        for odd in ["1~5 * * * *", "5-1 * * * *", "-5 * * * *"] {
+            let e = Schedule::parse(odd).unwrap_err();
+            let en = with_lang(Lang::En, || e.message());
+            let ko = with_lang(Lang::Ko, || e.message());
+            assert!(en.contains("hdir cannot preview"), "{odd}: {en}");
+            assert!(ko.contains("hdir가 미리 볼 수 없음"), "{odd}: {ko}");
+        }
+    }
+
+    #[test]
+    fn a_servers_offset() {
+        assert_eq!(parse_offset("+0900\n"), Some(32_400));
+        assert_eq!(parse_offset("-0330"), Some(-12_600));
+        assert_eq!(parse_offset("+0000"), Some(0));
+        for bad in ["", "0900", "+9", "+09:00", "+2500", "+0970", "UTC"] {
+            assert_eq!(parse_offset(bad), None, "{bad}");
+        }
+        assert_eq!(offset_label(32_400), "UTC+09:00");
+        assert_eq!(offset_label(-12_600), "UTC-03:30");
+        assert_eq!(fixed_local(0, 32_400).unwrap().long(), "1970-01-01 09:00");
+        assert_eq!(fixed_local(0, -3600).unwrap().long(), "1969-12-31 23:00");
     }
 }

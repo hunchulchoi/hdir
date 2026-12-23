@@ -4,7 +4,7 @@
 
 v1에서 하지 않는 것: launchd, Windows 작업 스케줄러, 지금 실행, 시스템 파일 편집, 다른 사용자의 crontab.
 
-1단계(이 문서)는 설계와 순수 함수만이다. `app.rs`, `ui.rs`, `leader.rs`는 2단계에서 고친다.
+1단계는 설계와 순수 함수, 2단계는 이 컴퓨터의 창(`cron_run.rs`, `cron_view.rs`, `app/cron_glue.rs`)이다. 서버의 crontab 쓰기는 다음 PR이다.
 
 ## 1. 화면
 
@@ -83,7 +83,7 @@ v1에서 하지 않는 것: launchd, Windows 작업 스케줄러, 지금 실행,
 - 줄 종류: Job, Disabled, Env, Comment, Blank, Unknown. 알 수 없는 줄(`~` 일정 등)은 보이지 않고 건드리지도 않는다.
 - 바뀌는 곳은 대상 줄뿐이다. 예외 두 가지:
   - 추가할 때 마지막 줄에 줄바꿈이 없으면 붙인다.
-  - 설치할 때(`install_bytes`) 마지막 줄바꿈이 없으면 붙인다. Debian `crontab`은 없으면 거절한다.
+  - 설치할 때(`install_bytes`) 마지막 줄바꿈이 없으면 붙인다. 세 배포판 모두 없어도 받지만, 뒤에 더한 줄이 마지막 줄에 붙지 않게 한다.
 - 삭제는 작업 줄 하나만 지운다. 위의 주석은 남는다(질문 2).
 - "바로 위 주석"은 바로 윗줄 하나다(끈 작업 줄 제외).
 - 추가·편집으로 만든 줄이 같은 작업으로 다시 읽히지 않으면 거절한다. 예: `@daily =x`는 cron에게 환경 설정이다.
@@ -110,15 +110,18 @@ v1에서 하지 않는 것: launchd, Windows 작업 스케줄러, 지금 실행,
 | Empty | 종료 1, 표준 출력 없음, stderr가 **한 줄** `[crontab: ]no crontab for <이름>` |
 | Failed | 그 밖의 전부 (127, 255, 시간 초과, 신호, 경고가 섞인 것 포함) |
 
-근거로 삼은 문구:
+컨테이너에서 확인한 것(Ubuntu 24.04 cron 3.0pl1-184, Debian 12 3.0pl1-162, Rocky 9 cronie 1.5.7):
 
-| 구현 | 빈 crontab | 거절 |
-|---|---|---|
-| macOS (cron-52) | `crontab: no crontab for U` | `you (U) are not allowed to use this program` |
-| Debian vixie | `no crontab for U` | `You (U) are not allowed to use this program (crontab)` |
-| cronie | `no crontab for U` | `You (U) are not allowed to use this program (crontab)` |
+- 빈 crontab: 세 곳 모두 종료 1, 표준 출력 없음, stderr `no crontab for U` 한 줄(접두어 없음).
+- Rocky에서 `/var/spool/cron`이 없으면 첫 `crontab -l`의 stderr가 세 줄이다. 규칙을 넓히지 않고, **읽기 실패면 한 번 더 읽어** 다시 판정한다(읽기, 쓰기 전, 확인 모두).
+- `cron.deny` 거절: 종료 1, `You (U) are not allowed to use this program (crontab)`와 `See crontab(1) for more information`.
+- 문법 거절: 종료 1, `"-":1: bad command` + `errors in crontab file, can't install.`(Debian 계열), `"-":1: bad minute` + `Invalid crontab file, can't install.`(cronie). 옛 crontab은 그대로다.
+- 종료 0이어도 `Warning: ...`가 올 수 있다. 성공으로 보고 경고를 보인다.
+- **`crontab -`에 빈 입력을 주면 종료 0으로 crontab이 비워진다.** 마지막 작업을 삭제할 때(`allow_empty`)가 아니면 빈 내용(공백만 포함)은 설치하지 않는다.
+- `1~5`, `5-1`, `@reboot`, `mon-fri`, `jan,FEB`는 모두 받고, `-5`는 Debian 계열만 받는다. hdir가 뜻을 모르는 것은 Unknown(읽기 전용 행)이고, 폼에서는 "미리 볼 수 없음"이라고 한다.
+- `/etc/cron.d`: Debian/Ubuntu는 글자, 숫자, `_`, `-`로만 된 이름을 읽는다. cronie는 점이 든 이름과 `x.dpkg-old`도 읽고, `.hidden`, `tilde~`, `x.rpmsave`는 건너뛴다(`.rpmorig`, `.rpmnew`는 확인하지 않고 함께 건너뛴다).
 
-macOS 문구는 `strings /usr/bin/crontab`로 형식 문자열(`no crontab for %s`)을 확인했다. `crontab: ` 접두어와 Debian, cronie 문구는 **기억에 의한 것**이라 컨테이너에서 확인해야 한다. 틀려도 결과는 Failed(쓰지 않음)라 안전한 쪽이다.
+macOS의 문구(`crontab: no crontab for U`)는 `strings /usr/bin/crontab`의 형식 문자열로만 확인했다.
 
 ### 쓰기 순서
 
@@ -132,7 +135,7 @@ macOS 문구는 `strings /usr/bin/crontab`로 형식 문자열(`no crontab for %
 - 전부 작업 스레드에서 하고, 동시에 하나만 한다.
 - 3과 5 사이에 다른 곳에서 바꾸면 덮어쓴다. `crontab`에는 잠금이 없어 막을 수 없다. 백업이 남는다.
 - macOS에서 개인정보 보호 창이 뜨면 `crontab`이 기다릴 수 있다. 설치의 시간 제한은 120초다. 시간 초과면 결과를 다시 읽어 판정한다.
-- Debian `crontab -l`은 자기가 붙인 머리말 세 줄을 떼고 보인다. 사용자가 같은 머리말로 시작하는 내용을 쓰면 `verify`가 다르다고 할 수 있다.
+- `crontab -l`의 머리말은 Ubuntu와 Debian에서 설치한 그대로 돌아오고, CRLF의 `\r`도 그대로다(컨테이너에서 확인).
 
 ### 실패 경우
 
@@ -167,16 +170,15 @@ macOS 문구는 `strings /usr/bin/crontab`로 형식 문자열(`no crontab for %
 
 그대로 쓰는 것: `services::remote_script`, `docker_run::run_capped`, `docker::{Notes, clip}`, `services::MISSING_CODE`.
 
-## 10. 메인이 정할 것
+## 10. 정한 것
 
-1. **원격 시간대.** (a) 고정 오프셋 `date +%z`, (b) 서버의 TZif를 받아 해석. 제안: v1은 (a)로 하고 "서버 시각(UTC+09:00)"을 밝힌다. 서버가 DST 지역이면 전환을 넘는 다음 실행이 1시간 틀릴 수 있다. (b)는 `CRON_TZ`도 풀어 주므로 후속 이슈로 둔다.
-2. **삭제할 때 위의 주석.** 제안: 남긴다(바이트 보존 원칙). 확인 창에 "주석은 남음"을 적는다.
-3. **편집에서 주석 고치기.** 제안: v1은 추가할 때만.
-4. **서버의 백업 위치.** 제안: 이 컴퓨터에만 둔다(서버에 파일을 남기지 않음).
-5. **여는 키.** 제안: `x e`.
-6. **`Dst`의 판별.** 로컬 Linux의 busybox cron 등은 다를 수 있다. 제안: Linux는 모두 `CatchUp`.
-7. **표준 입력이 있는 원격 exec (2단계의 가장 큰 결정).** (a) `run_through_files`로 `RemoteSession`을 건너뛴다: `session.rs`를 안 고치지만 `Cmd` 가짜와 세션 생존 판정(255)을 거치지 않는다. (b) `session.rs`에 stdin을 받는 메서드를 더한다. 제안: (b). `session.rs`를 고치는 다른 작업이 끝난 뒤 한다. 급하면 (a)를 `Transport` 뒤에 둔다.
-8. **알 수 없는 줄.** cron은 돌리는데 hdir이 못 읽는 줄(cronie `~` 등)은 보이지 않는다. 제안: "읽을 수 없는 줄" 읽기 전용 행으로 보인다.
-9. **문구 확인.** cronie(Rocky 9), Debian vixie(Ubuntu 24.04) 컨테이너에서 빈 crontab, `cron.allow` 거절의 stderr와 종료 코드, 줄바꿈 없는 파일 설치, `crontab -l`의 머리말을 확인해야 한다. 제안: 2단계 전에 한다(시험 사용자로).
-10. **`cron_d_name`.** Debian 규칙(점이 든 이름 무시)만 구현했다. cronie는 점이 든 이름도 읽는 것으로 기억한다. 제안: Rocky에서 확인하고 다르면 OS별로 나눈다.
-11. **Debian 기본 머리 주석.** 첫 작업이 `# m h dom mon dow command` 바로 아래면 `job_label`과 주석 줄이 그 글이 된다. 제안: 이 문구는 주석으로 치지 않는다.
+1. 원격 시간대는 `date +%z`의 고정 오프셋이고 "서버 시각(UTC+09:00)"을 밝힌다.
+2. 원격 crontab 쓰기(stdin exec)는 HDIR-325 merge 뒤의 PR에서 한다. 지금은 읽기 전용이다.
+3. 삭제해도 위의 주석은 남고, 확인 창에 적는다.
+4. 주석은 추가할 때만 쓴다.
+5. 백업은 이 컴퓨터에만, 0600.
+6. 여는 키는 `\ x e`.
+7. DST 규칙은 모든 Linux에 같다.
+8. 읽을 수 없는 줄은 읽기 전용 행으로 보인다.
+9. `cron.d` 이름은 §7의 OS 규칙을 따른다.
+10. Debian 기본 머리 주석(`# m h dom mon dow command`)은 작업 이름으로 쓰지 않는다.

@@ -30,6 +30,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
+use crate::cron_view::{CronForm, CronPane};
 use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
@@ -352,6 +353,8 @@ pub enum PendingAction {
         name: String,
     },
     /// An action on a unit listed by the Services pane.
+    /// The delete of a crontab job, to be answered.
+    CronDelete(Box<crate::cron_view::Change>),
     ServiceOp {
         op: crate::services::Op,
         scope: crate::services::Scope,
@@ -2031,9 +2034,17 @@ pub struct App {
     /// The systemd services pane (units, journal, start / stop / restart),
     /// in the other panel's place like the Docker pane.
     pub services: Option<ServicesPane>,
+    /// The scheduled jobs pane, in the other panel's place like the services
+    /// pane, and its add or edit form over the screen.
+    pub cron: Option<CronPane>,
+    cron_form: Option<CronForm>,
     /// How this computer's systemd is reached; tests put a fake here (a test
     /// build starts with one that has none). `None`: the real CLI.
     pub services_local: Option<Arc<dyn crate::services_run::Transport>>,
+    /// This computer's cron (`None`: the real `crontab`), and where replaced
+    /// crontabs are kept.
+    pub cron_local: Option<Arc<dyn crate::cron_run::Runner>>,
+    pub cron_backups: Option<PathBuf>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -2573,6 +2584,10 @@ impl App {
             docker_local: docker_glue::default_local(),
             services: None,
             services_local: services_glue::default_local(),
+            cron: None,
+            cron_form: None,
+            cron_local: cron_glue::default_local(),
+            cron_backups: cron_glue::default_backups(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -4650,6 +4665,8 @@ impl App {
             || self.monitor_takes_keys()
             || self.docker_takes_keys()
             || self.services_takes_keys()
+            || self.cron_takes_keys()
+            || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -6474,6 +6491,8 @@ impl App {
             || self.monitor_full()
             || self.docker_full()
             || self.services_full()
+            || self.cron_full()
+            || self.cron_form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -6534,6 +6553,10 @@ impl App {
         }
         if self.server_ui.form.is_some() {
             self.handle_server_form_key(key);
+            return;
+        }
+        if self.cron_form.is_some() {
+            self.handle_cron_form_key(key);
             return;
         }
         // drawn over everything but a dialog, so it takes keys before the rest
@@ -6632,6 +6655,13 @@ impl App {
             return;
         }
         if self.services_focus_key(&key) {
+            return;
+        }
+        if self.cron_takes_keys() {
+            self.handle_cron_key(key);
+            return;
+        }
+        if self.cron_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -7904,6 +7934,8 @@ impl App {
             || self.monitor_full()
             || self.docker_full()
             || self.services_full()
+            || self.cron_full()
+            || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -8930,6 +8962,7 @@ impl App {
             Action::SystemMonitor => self.open_system_monitor(),
             Action::Docker => self.toggle_docker(),
             Action::Services => self.toggle_services(),
+            Action::Cron => self.toggle_cron(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),
             Action::Update => self.open_update(),
@@ -9173,6 +9206,7 @@ impl App {
             && self.monitor.is_none()
             && self.docker.is_none()
             && self.services.is_none()
+            && self.cron.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -10791,6 +10825,7 @@ impl App {
             || self.monitor.is_some()
             || self.docker.is_some()
             || self.services.is_some()
+            || self.cron.is_some()
         {
             return 0;
         }
@@ -11011,6 +11046,7 @@ impl App {
                         self.monitor = None;
                         self.docker = None;
                         self.services = None;
+                        self.close_cron();
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -11102,6 +11138,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.close_cron();
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -12823,6 +12860,7 @@ impl App {
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
             || self.server_ui.form.is_some()
+            || self.cron_form.is_some()
         {
             // the popup takes every key: the list opens after it is closed
             return Some(crate::tr!(
@@ -13337,6 +13375,7 @@ impl App {
             | self.tick_monitor()
             | self.tick_docker()
             | self.tick_services()
+            | self.tick_cron()
             | self.tick_cleanup()
             | self.tick_update()
             | self.tick_hints()
@@ -14468,6 +14507,8 @@ impl App {
             self.alias_view.is_some(),
             self.props.open.is_some(),
             self.server_ui.form.is_some(),
+            self.cron_form.is_some(),
+            self.cron_full(),
         ]
         .iter()
         .rev()
@@ -15839,6 +15880,10 @@ impl App {
                 self.run_sudoedit(path, session)
             }
             (PendingAction::SudoEdit { .. }, _) => {}
+            (PendingAction::CronDelete(change), DialogResult::Chosen(0)) => {
+                self.run_cron_write(*change)
+            }
+            (PendingAction::CronDelete(_), _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
@@ -16257,6 +16302,7 @@ impl App {
         let (docker_full, docker_rect, docker_hint) = self.docker_layout(frame.area(), &notice);
         let (services_full, services_rect, services_hint) =
             self.services_layout(frame.area(), &notice);
+        let (cron_full, cron_rect, cron_hint) = self.cron_layout(frame.area(), &notice);
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -16405,6 +16451,8 @@ impl App {
             crate::docker_view::render(frame, frame.area(), pane, &self.theme, &docker_hint);
         } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
             crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
+        } else if let (true, Some(pane)) = (cron_full, self.cron.as_mut()) {
+            crate::cron_view::render(frame, frame.area(), pane, &self.theme, &cron_hint);
         } else {
             let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
             ui::draw_hosted(frame, &view, host, &self.owners);
@@ -16429,6 +16477,12 @@ impl App {
                     &host,
                     &self.theme,
                 );
+            }
+            if let (Some(rect), Some(pane)) = (cron_rect, self.cron.as_mut()) {
+                crate::cron_view::render(frame, rect, pane, &self.theme, &cron_hint);
+                let host = pane.host().unwrap_or_default();
+                let label = crate::i18n::t("예약 작업", "Scheduled jobs");
+                ui::draw_side_path(frame, self.mode, self.active, label, &host, &self.theme);
             }
             if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
                 du_view::render(frame, rect, pane, &self.theme, &du_hint);
@@ -16478,6 +16532,9 @@ impl App {
         }
         if let Some(form) = &self.server_ui.form {
             crate::server_form::render(frame, form, &self.theme);
+        }
+        if let (Some(form), Some(pane)) = (&self.cron_form, &self.cron) {
+            crate::cron_view::render_form(frame, form, pane, &self.theme);
         }
         let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {
@@ -16891,6 +16948,7 @@ mod hangul_glue;
 use crate::fail_box::Failure;
 use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
+mod cron_glue;
 mod hint_glue;
 mod leader_glue;
 mod location_glue;
@@ -49856,6 +49914,9 @@ mod tests {
 
     #[path = "services_tests.rs"]
     mod services_pane;
+
+    #[path = "cron_tests.rs"]
+    mod cron_pane;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

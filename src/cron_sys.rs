@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 
-use crate::cron::{Crontab, Kind, kind, split_job};
+use crate::cron::{Crontab, Kind, is_column_header, kind, split_job};
 use crate::docker::clip;
 use crate::services::MISSING_CODE;
 use crate::session::CmdOutput;
@@ -28,8 +28,8 @@ impl ReadError {
         match self {
             ReadError::Missing => crate::tr!("crontab을 찾을 수 없음", "crontab was not found"),
             ReadError::Refused(why) => crate::tr!(
-                "crontab 사용이 거절됨: {why}",
-                "crontab refused this user: {why}"
+                "이 사용자는 crontab을 쓸 수 없음 (cron.allow / cron.deny): {why}",
+                "This user may not use crontab (cron.allow / cron.deny): {why}"
             ),
             ReadError::Privacy => crate::tr!(
                 "crontab이 허용되지 않음(Operation not permitted). macOS라면 개인정보 보호 설정의 전체 디스크 접근에서 터미널을 허용",
@@ -117,6 +117,8 @@ pub fn classify_read(out: &CmdOutput, cap: usize) -> Read {
 pub enum WriteRefusal {
     Changed,
     Unreadable(ReadError),
+    /// The new content is empty and nobody asked for that.
+    Empty,
 }
 
 impl WriteRefusal {
@@ -127,6 +129,10 @@ impl WriteRefusal {
                 "The crontab changed meanwhile: reload first"
             ),
             WriteRefusal::Unreadable(e) => e.message(),
+            WriteRefusal::Empty => crate::tr!(
+                "빈 내용은 crontab을 모두 지우므로 설치하지 않음",
+                "Not installed: empty content would empty the whole crontab"
+            ),
         }
     }
 }
@@ -167,8 +173,11 @@ pub fn install_error(out: &CmdOutput) -> String {
             let why = text
                 .lines()
                 .map(str::trim)
-                .find(|l| {
-                    l.starts_with('"') && l.contains("\":") || l.contains("errors in crontab")
+                .find(|l| l.starts_with('"') && l.contains("\":"))
+                .or_else(|| {
+                    text.lines().map(str::trim).find(|l| {
+                        l.contains("errors in crontab file") || l.contains("Invalid crontab file")
+                    })
                 })
                 .map(|l| clip(l, 200))
                 .unwrap_or_else(|| match out.code {
@@ -244,13 +253,25 @@ fn utc_parts(unix: i64) -> (i64, u32, u32, i64, i64, i64) {
     (y, mo, d, secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
-/// Whether cron reads this file of `/etc/cron.d` (Debian's rule: package
-/// leftovers like `x.dpkg-old` are not read).
-pub fn cron_d_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+/// Whether cron reads this file of `/etc/cron.d`, by what the containers
+/// did: Debian and Ubuntu only names of letters, digits, `_` and `-`; cronie
+/// all but hidden ones, backups and rpm leftovers.
+pub fn cron_d_name(name: &str, family: Family) -> bool {
+    match family {
+        Family::Debian => {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        Family::Cronie => {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && ![".rpmsave", ".rpmorig", ".rpmnew", "~"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+        }
+    }
 }
 
 /// A job of `/etc/crontab` or `/etc/cron.d/*` (read-only).
@@ -291,7 +312,7 @@ pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
             Kind::Comment => {
                 let text = String::from_utf8_lossy(body);
                 let text = text.trim().trim_start_matches('#').trim();
-                (!text.is_empty()).then(|| clip(text, 200))
+                (!text.is_empty() && !is_column_header(text)).then(|| clip(text, 200))
             }
             _ => None,
         };
@@ -333,6 +354,37 @@ pub fn parse_timers(out: &[u8]) -> Vec<Timer> {
         })
         .take(1000)
         .collect()
+}
+
+/// Which `/etc/cron.d` names cron reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Debian and Ubuntu cron.
+    Debian,
+    /// cronie (Rocky, Fedora...) and the rest.
+    Cronie,
+}
+
+/// The warning a successful install printed, if it did.
+pub fn install_warning(out: &CmdOutput) -> Option<String> {
+    if out.code != Some(0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Warning"))
+        .map(|l| clip(l, 200))
+}
+
+/// Whether `content` may be installed. `crontab -` with nothing empties the
+/// crontab, so that needs `allow_empty`: the last job was just deleted.
+pub fn check_install(content: &[u8], allow_empty: bool) -> Result<(), WriteRefusal> {
+    if !allow_empty && content.iter().all(u8::is_ascii_whitespace) {
+        Err(WriteRefusal::Empty)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -569,11 +621,16 @@ See crontab(1) for more information\n";
 
     #[test]
     fn cron_d_names() {
-        for ok in ["e2scrub_all", "php", "my-job2"] {
-            assert!(cron_d_name(ok), "{ok}");
+        use Family::*;
+        for ok in ["plain", "under_score", "e2scrub_all", "my-job2"] {
+            assert!(cron_d_name(ok, Debian) && cron_d_name(ok, Cronie), "{ok}");
         }
-        for no in ["x.dpkg-old", ".placeholder", "a~", "", "한글", "a b"] {
-            assert!(!cron_d_name(no), "{no}");
+        for name in ["with.dot", "x.dpkg-old"] {
+            assert!(!cron_d_name(name, Debian), "{name}");
+            assert!(cron_d_name(name, Cronie), "{name}");
+        }
+        for no in [".hidden", "tilde~", "x.rpmsave", ""] {
+            assert!(!cron_d_name(no, Debian) && !cron_d_name(no, Cronie), "{no}");
         }
     }
 
@@ -635,5 +692,60 @@ Wed 2026-12-24 00:00:00 UTC 13h left       n/a                         n/a      
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn cron_deny_says_who_may_not() {
+        let deny = "You (tester) are not allowed to use this program (crontab)\n\
+See crontab(1) for more information\n";
+        let Read::Failed(e) = read(Some(1), "", deny) else {
+            panic!("a refusal is a failure");
+        };
+        let en = with_lang(Lang::En, || e.message());
+        assert!(en.contains("cron.allow") && en.contains("tester"), "{en}");
+    }
+
+    #[test]
+    fn a_syntax_refusal_in_both_families_words() {
+        for (stderr, want) in [
+            (
+                "\"-\":1: bad command\nerrors in crontab file, can't install.\n",
+                "bad command",
+            ),
+            (
+                "\"-\":1: bad minute\nInvalid crontab file, can't install.\n",
+                "bad minute",
+            ),
+            (
+                "Invalid crontab file, can't install.\n",
+                "Invalid crontab file",
+            ),
+        ] {
+            let m = with_lang(Lang::En, || install_error(&out(Some(1), "", stderr)));
+            assert!(m.contains(want), "{stderr}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_warning_on_success_is_shown() {
+        let w = "Warning: Step size 90 higher than possible maximum of 59\n";
+        assert_eq!(
+            install_warning(&out(Some(0), "", w)).as_deref(),
+            Some("Warning: Step size 90 higher than possible maximum of 59")
+        );
+        assert_eq!(install_warning(&out(Some(0), "", "")), None);
+        assert_eq!(install_warning(&out(Some(0), "", "other noise\n")), None);
+        assert_eq!(install_warning(&out(Some(1), "", w)), None);
+    }
+
+    #[test]
+    fn nothing_is_installed_unless_the_last_job_was_deleted() {
+        for empty in [&b""[..], b"\n", b"  \n\t\n"] {
+            assert_eq!(check_install(empty, false), Err(WriteRefusal::Empty));
+            assert_eq!(check_install(empty, true), Ok(()));
+        }
+        assert_eq!(check_install(b"# c\n", false), Ok(()));
+        let m = with_lang(Lang::En, || WriteRefusal::Empty.message());
+        assert!(m.contains("empty"), "{m}");
     }
 }

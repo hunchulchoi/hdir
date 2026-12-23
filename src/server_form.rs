@@ -154,7 +154,7 @@ const WIDTH: u16 = 72;
 
 /// The part of `value` that fits `room` columns with the cursor in it: what
 /// is before the cursor, the cell under it, what is after.
-fn window(value: &str, cursor: usize, room: usize) -> (String, String, String) {
+pub(crate) fn window(value: &str, cursor: usize, room: usize) -> (String, String, String) {
     let chars: Vec<char> = value.chars().collect();
     let width = |c: &char| c.width().unwrap_or(0);
     let under = chars.get(cursor).copied().unwrap_or(' ');
