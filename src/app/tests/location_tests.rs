@@ -540,10 +540,12 @@ fn hung_drives_hold_no_more_than_the_cap_of_threads() {
             space()
         },
     );
+    app.drive_slow_after = Duration::from_secs(600);
     for n in 1..=4 {
         open(&mut app);
+        // (a read of the ssh config left over would stand in for a later one)
         tick_until(&mut app, |a| {
-            reads.load(Ordering::SeqCst) == n && a.places.list.is_none()
+            reads.load(Ordering::SeqCst) == n && a.places.list.is_none() && a.places.hosts.is_none()
         });
         press(&mut app, KeyCode::Esc);
     }
@@ -787,4 +789,64 @@ fn a_pending_list_is_built_again_only_when_a_row_changes() {
     assert_eq!(app.places.builds.get(), builds + 1);
     release.send(()).unwrap();
     tick_until(&mut app, |a| all_text(a).matches("4.0G").count() == 2);
+}
+
+/// Drives named `dead…` never answer (until the sender is dropped); the
+/// count is of those asked.
+fn dead_drives(dead: usize) -> (TempDir, App, Arc<AtomicUsize>, std::sync::mpsc::Sender<()>) {
+    let (t, mut app) = fixture();
+    let root = t.path().to_path_buf();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    app.drive_source = source(
+        move || {
+            let mut drives: Vec<Drive> = (0..dead)
+                .map(|i| drive("d", &root.join(format!("dead{i:02}"))))
+                .collect();
+            drives.push(drive("live '산'", &root.join("live")));
+            drives
+        },
+        move |root| {
+            if root.ends_with("live") {
+                return space();
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.lock().unwrap().recv();
+            Info::default()
+        },
+    );
+    (t, app, asked, release)
+}
+
+#[test]
+fn six_drives_stuck_for_long_do_not_blank_the_seventh() {
+    let (_t, mut app, asked, release) = dead_drives(6);
+    app.drive_slow_after = Duration::from_secs(600);
+    open(&mut app);
+    tick_until(&mut app, |a| {
+        asked.load(Ordering::SeqCst) == 6 && a.places.list.is_none()
+    });
+    app.tick();
+    assert!(!all_text(&app).contains("4.0G"), "still young");
+    // they grow old, with the list open and no answer
+    app.drive_slow_after = Duration::ZERO;
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
+    drop(release);
+}
+
+#[test]
+fn old_stuck_drives_still_have_a_hard_limit_of_threads() {
+    let (_t, mut app, asked, release) = dead_drives(20);
+    app.drive_slow_after = Duration::ZERO;
+    open(&mut app);
+    tick_until(&mut app, |_| asked.load(Ordering::SeqCst) >= 12);
+    for _ in 0..20 {
+        app.tick();
+    }
+    assert_eq!(app.places.asking.len(), 12);
+    // they answer: the rest are asked
+    drop(release);
+    tick_until(&mut app, |a| all_text(a).contains("4.0G"));
 }

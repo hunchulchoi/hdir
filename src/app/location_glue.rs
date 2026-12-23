@@ -15,8 +15,11 @@ use crate::start_files::Part;
 /// those given up that still hang included. Past that none is started, and what was read
 /// last is shown.
 const MAX_READS: usize = 2;
-/// Threads asking drives at once: hung drives never pile up more than this.
+/// Questions to drives that may be young (under `drive_slow_after`) at once.
 const MAX_DRIVE_WORKERS: usize = 6;
+/// Threads asking drives alive at once, the old ones that still hang
+/// included: hung drives never pile up more than this.
+const MAX_DRIVE_THREADS: usize = 12;
 
 /// A thread counted while it lives.
 pub(super) struct Worker(Arc<AtomicUsize>);
@@ -43,7 +46,7 @@ pub(super) struct Places {
     /// The one read of the mount table under way.
     pub(super) list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
-    hosts: Option<(Receiver<Part>, Instant)>,
+    pub(super) hosts: Option<(Receiver<Part>, Instant)>,
     /// The threads alive: reading the mount list, the ssh config, a drive.
     list_reads: Arc<AtomicUsize>,
     host_reads: Arc<AtomicUsize>,
@@ -54,7 +57,7 @@ pub(super) struct Places {
     info_rx: Receiver<(PathBuf, u64, Info)>,
     /// Drives asked that have not answered: the question's number and since
     /// when. A drive is not asked again while it stays in the mount list.
-    asking: HashMap<PathBuf, (u64, Instant)>,
+    pub(super) asking: HashMap<PathBuf, (u64, Instant)>,
     /// The answers of this opening of the list.
     info: HashMap<PathBuf, Info>,
     /// Volume names asked for (Windows): kept, a volume keeps its name.
@@ -327,15 +330,20 @@ impl App {
     }
 
     /// Ask every drive shown for its space, each on a thread of its own: one
-    /// that hangs holds up no other. Those over the cap are asked as others
-    /// answer.
+    /// that hangs holds up no other. Those over a cap are asked as others
+    /// answer or grow old.
     fn ask_drives(&mut self) {
         for drive in &self.drives {
             let root = &drive.root;
             if self.places.asking.contains_key(root) || self.places.info.contains_key(root) {
                 continue;
             }
-            let Some(done) = Worker::start(&self.places.drive_asks, MAX_DRIVE_WORKERS) else {
+            let slow = self.drive_slow_after;
+            let asking = self.places.asking.values();
+            if asking.filter(|(_, at)| at.elapsed() < slow).count() >= MAX_DRIVE_WORKERS {
+                return;
+            }
+            let Some(done) = Worker::start(&self.places.drive_asks, MAX_DRIVE_THREADS) else {
                 return;
             };
             self.places.asked += 1;
@@ -390,9 +398,7 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let mut freed = false;
         while let Ok((root, number, info)) = self.places.info_rx.try_recv() {
-            freed = true;
             #[cfg(test)]
             {
                 self.places.received += 1;
@@ -410,8 +416,8 @@ impl App {
             };
             self.places.info.insert(root, info);
         }
-        // a thread is free for a drive that was over the cap
-        if freed && open && self.places.list.is_none() {
+        // a drive over a cap: a thread is free, or those asked grew old
+        if open && self.places.list.is_none() {
             self.ask_drives();
         }
         // a row also changes with no answer: by the clock, or when asked
