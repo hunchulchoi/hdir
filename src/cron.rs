@@ -207,32 +207,100 @@ impl EditError {
 /// How a status line names a job: never by its command (secrets).
 pub fn job_label(e: &Entry) -> String {
     match &e.comment {
-        Some(c) => c.chars().filter(|c| !c.is_control()).take(40).collect(),
-        None => e.schedule.clone(),
+        Some(c) if !is_commented_out(c) => c.chars().filter(|c| !c.is_control()).take(40).collect(),
+        _ => e.schedule.clone(),
     }
 }
 
+/// A comment that is a job or a setting switched off by hand (or a mark of
+/// hdir's under another `#`): it may hold a password, so it names nothing.
+fn is_commented_out(comment: &str) -> bool {
+    let mut text = comment;
+    loop {
+        let bare = text.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+        let bare = bare.strip_prefix("hdir-off#").unwrap_or(bare);
+        if bare.len() == text.len() {
+            break;
+        }
+        text = bare;
+    }
+    split_job(text.as_bytes(), false).is_some()
+        || env_setting(text.as_bytes()).is_some()
+        || looks_like_a_job(text)
+}
+
+/// By shape, for the schedules hdir cannot read but cron runs (`1~5`, `5-1`,
+/// `-5`): `@word`, or a first word of digits and `*/,-~` with five more.
+fn looks_like_a_job(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next().is_some_and(|first| {
+        first.starts_with('@')
+            || (first
+                .chars()
+                .all(|c| c.is_ascii_digit() || "*/,-~".contains(c))
+                && words.nth(4).is_some())
+    })
+}
+
 /// A command as cron will run it: what goes to the shell, and what it gets
-/// on stdin (`%` is a newline, `\%` a percent sign).
+/// on stdin, character by character as cron's `do_command` reads it. A
+/// backslash takes the next character with it: `\%` is a percent sign, any
+/// other pair stays as it is (so after `\\` a `%` is not escaped). The first
+/// bare `%` ends the command; in the rest each bare `%` is a newline.
 pub fn percent_split(command: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     let mut shell = Vec::new();
-    let mut stdin: Option<Vec<u8>> = None;
+    let mut escaped = false;
     let mut i = 0;
     while i < command.len() {
-        let mut c = command[i];
-        let escaped = c == b'\\' && command.get(i + 1) == Some(&b'%');
-        if escaped {
-            c = b'%';
-            i += 1;
-        }
-        match &mut stdin {
-            None if c == b'%' && !escaped => stdin = Some(Vec::new()),
-            None => shell.push(c),
-            Some(s) => s.push(if c == b'%' && !escaped { b'\n' } else { c }),
-        }
+        let c = command[i];
         i += 1;
+        if escaped {
+            if c == b'%' {
+                shell.pop();
+            }
+            escaped = false;
+        } else if c == b'\\' {
+            escaped = true;
+        } else if c == b'%' {
+            return (shell, Some(cron_stdin(&command[i..])));
+        }
+        shell.push(c);
     }
-    (shell, stdin)
+    (shell, None)
+}
+
+fn cron_stdin(rest: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut escaped = false;
+    for &c in rest {
+        let mut c = c;
+        if escaped {
+            if c != b'%' {
+                out.push(b'\\');
+            }
+        } else if c == b'%' {
+            c = b'\n';
+        }
+        escaped = c == b'\\';
+        if !escaped {
+            out.push(c);
+        }
+    }
+    if escaped {
+        out.push(b'\\');
+    }
+    out
+}
+
+/// Make a `\r\n` ending `\n`, whatever number of CRs it has.
+fn end_in_lf(line: &mut Vec<u8>) {
+    if line.ends_with(b"\n") {
+        line.pop();
+        while line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        line.push(b'\n');
+    }
 }
 
 /// A line without its `\n` or `\r\n`.
@@ -306,21 +374,12 @@ impl Crontab {
         self.lines.concat()
     }
 
-    /// The ending new lines get: the file's.
-    fn eol(&self) -> &'static [u8] {
-        if self.lines.iter().any(|l| l.ends_with(b"\r\n")) {
-            b"\r\n"
-        } else {
-            b"\n"
-        }
-    }
-
     /// [`to_bytes`](Self::to_bytes) with a last newline: `crontab` takes a
     /// file without one, but a line added after it later must not join it.
     pub fn install_bytes(&self) -> Vec<u8> {
         let mut out = self.to_bytes();
         if out.last().is_some_and(|c| *c != b'\n') {
-            out.extend_from_slice(self.eol());
+            out.push(b'\n');
         }
         out
     }
@@ -382,17 +441,16 @@ impl Crontab {
         let command = &draft.command[blanks(&draft.command)..];
         let job = [schedule.as_bytes(), b" ", command].concat();
         reads_back(&job, Kind::Job, command)?;
-        let eol = self.eol();
         if let Some(last) = self.lines.last_mut()
             && !last.ends_with(b"\n")
         {
-            last.extend_from_slice(eol);
+            last.push(b'\n');
         }
         if !draft.comment.trim().is_empty() {
             let text = format!("# {}", draft.comment.trim());
-            self.lines.push([text.as_bytes(), eol].concat());
+            self.lines.push([text.as_bytes(), b"\n"].concat());
         }
-        self.lines.push([&job[..], eol].concat());
+        self.lines.push([&job[..], b"\n"].concat());
         Ok(self.lines.len() - 1)
     }
 
@@ -423,7 +481,8 @@ impl Crontab {
             &draft.command[blanks(&draft.command)..]
         };
         let old = &self.lines[line];
-        let end = &old[without_ending(old).len()..];
+        // a CR would reach the shell with the command (Linux cron)
+        let end: &[u8] = if old.ends_with(b"\n") { b"\n" } else { b"" };
         let new = [
             &old[..mark],
             p.indent,
@@ -447,6 +506,7 @@ impl Crontab {
         } else {
             self.lines[line].drain(..mark);
         }
+        end_in_lf(&mut self.lines[line]);
         Ok(())
     }
 
@@ -458,6 +518,16 @@ impl Crontab {
 }
 
 impl Crontab {
+    /// The `CRON_TZ` in force after the last line: a job added gets it.
+    pub fn cron_tz_at_end(&self) -> Option<String> {
+        (0..self.len())
+            .filter_map(|i| self.body(i))
+            .filter(|b| kind(b) == Kind::Env)
+            .filter_map(env_setting)
+            .rfind(|(name, _)| name == "CRON_TZ")
+            .and_then(|(_, value)| (!value.is_empty()).then_some(value))
+    }
+
     /// The lines hdir cannot read (cron may still run them), for read-only
     /// rows.
     pub fn unreadable(&self) -> Vec<(usize, &[u8])> {
@@ -717,7 +787,11 @@ junk line\n";
                 others_unchanged(&before, &c, e.line);
                 assert_eq!(c.entries().len(), before.entries().len());
                 c.toggle(e.line).unwrap();
-                assert_eq!(c.to_bytes(), before.to_bytes());
+                // the toggled line alone may lose a CR: an edited line ends
+                // in LF
+                let mut want = before.clone();
+                end_in_lf(&mut want.lines[e.line]);
+                assert_eq!(c.to_bytes(), want.to_bytes());
                 toggled += 1;
             }
         }
@@ -776,9 +850,9 @@ junk line\n";
         let before = tab(b"  1 * * * *\t\told cmd\r\nnext\r\n");
         let mut c = before.clone();
         c.replace(0, &draft("1 * * * *", "new cmd")).unwrap();
-        assert_eq!(c.to_bytes(), b"  1 * * * *\t\tnew cmd\r\nnext\r\n");
+        assert_eq!(c.to_bytes(), b"  1 * * * *\t\tnew cmd\nnext\r\n");
         c.replace(0, &draft(" 2  * * * * ", "new cmd")).unwrap();
-        assert_eq!(c.to_bytes(), b"  2 * * * *\t\tnew cmd\r\nnext\r\n");
+        assert_eq!(c.to_bytes(), b"  2 * * * *\t\tnew cmd\nnext\r\n");
     }
 
     #[test]
@@ -789,7 +863,7 @@ junk line\n";
     }
 
     #[test]
-    fn add_appends_and_uses_the_files_ending() {
+    fn new_lines_end_with_lf_and_others_keep_their_bytes() {
         let mut d = draft(" 0  9 * * 1-5 ", "say '안녕 하세요' \"x y\" 100\\%");
         d.comment = "아침 인사".into();
         let want = "# 아침 인사\n0 9 * * 1-5 say '안녕 하세요' \"x y\" 100\\%\n";
@@ -799,7 +873,7 @@ junk line\n";
         // an unterminated last line is ended first
         let mut c = tab(b"A=1\r\nB=2");
         c.add(&draft("@daily", "x")).unwrap();
-        assert_eq!(c.to_bytes(), b"A=1\r\nB=2\r\n@daily x\r\n");
+        assert_eq!(c.to_bytes(), b"A=1\r\nB=2\n@daily x\n");
     }
 
     #[test]
@@ -857,7 +931,7 @@ junk line\n";
     #[test]
     fn install_bytes_end_with_a_newline() {
         assert_eq!(tab(b"A=1").install_bytes(), b"A=1\n");
-        assert_eq!(tab(b"A=1\r\nB=2").install_bytes(), b"A=1\r\nB=2\r\n");
+        assert_eq!(tab(b"A=1\r\nB=2").install_bytes(), b"A=1\r\nB=2\n");
         assert_eq!(tab(b"A=1\n").install_bytes(), b"A=1\n");
         assert_eq!(tab(b"").install_bytes(), b"");
     }
@@ -870,7 +944,15 @@ junk line\n";
             (b"mail joe".to_vec(), Some(b"Hi,\n\nbye".to_vec()))
         );
         assert_eq!(percent_split(br"date +\%F"), (b"date +%F".to_vec(), None));
-        assert_eq!(percent_split(br"a\b\\%x\%y"), (br"a\b\%x%y".to_vec(), None));
+        // cron's `do_command`: a backslash takes the next character with it
+        assert_eq!(
+            percent_split(br"a\b\\%x\%y"),
+            (br"a\b\\".to_vec(), Some(b"x%y".to_vec()))
+        );
+        assert_eq!(
+            percent_split(br"c%p\\%q\z\"),
+            (b"c".to_vec(), Some(br"p\%q\z\".to_vec()))
+        );
     }
 
     #[test]
@@ -906,5 +988,49 @@ junk line\n";
         assert_eq!(e[1].comment.as_deref(), Some("real"));
         assert!(is_column_header("m h dom mon dow user\tcommand"));
         assert!(!is_column_header("m h command"));
+    }
+
+    #[test]
+    fn toggling_a_crlf_line_leaves_no_cr_behind() {
+        let mut c = tab(b"1 * * * * a\r\n2 * * * * b\r\n");
+        c.toggle(0).unwrap();
+        assert_eq!(c.to_bytes(), b"#hdir-off# 1 * * * * a\n2 * * * * b\r\n");
+    }
+
+    #[test]
+    fn a_commented_out_line_never_names_the_job_below_it() {
+        for (above, secret) in [
+            ("# 0 1 * * * mysqldump -pSECRET", "* * * * mysql"),
+            ("#0 1 * * * mysqldump -pSECRET", "mysql"),
+            ("## @daily curl -H SECRET", "SECRET"),
+            ("# # 0 1 * * * x SECRET", "SECRET"),
+            ("# #hdir-off# 0 1 * * * x SECRET", "SECRET"),
+            ("# MYSQL_PWD=SECRET", "SECRET"),
+            // schedules hdir cannot read but cron runs
+            ("# 1~5 * * * * mysql -pSECRET", "SECRET"),
+            ("#5-1 * * * * x SECRET", "SECRET"),
+            ("# -5 9 * * mon x SECRET", "SECRET"),
+            ("#hdir-off# 1~5 * * * * x SECRET", "SECRET"),
+            ("# @nightly x SECRET", "SECRET"),
+            ("# */5 9-17 1,15 jan,feb mon-fri x SECRET", "SECRET"),
+            ("#   export_me = 'SECRET'", "SECRET"),
+        ] {
+            let text = format!("{above}\n5 * * * * new\n");
+            let e = tab(text.as_bytes()).entries();
+            let label = job_label(&e[0]);
+            assert_eq!(label, "5 * * * *", "{above}");
+            assert!(!label.contains(secret));
+        }
+        // words about a job are still its name
+        let e = tab("# backup at 3: 모든 DB\n5 * * * * a\n".as_bytes()).entries();
+        assert_eq!(job_label(&e[0]), "backup at 3: 모든 DB");
+    }
+
+    #[test]
+    fn the_cron_tz_a_new_line_would_get() {
+        assert_eq!(tab(b"1 * * * * a\n").cron_tz_at_end(), None);
+        let c = tab(b"CRON_TZ=Asia/Seoul\n1 * * * * a\n");
+        assert_eq!(c.cron_tz_at_end().as_deref(), Some("Asia/Seoul"));
+        assert_eq!(tab(b"CRON_TZ=UTC\nCRON_TZ=\n").cron_tz_at_end(), None);
     }
 }

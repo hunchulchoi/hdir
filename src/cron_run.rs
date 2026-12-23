@@ -206,7 +206,8 @@ impl Runner for LocalRunner {
                 .collect(),
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    out.notes.push(format!("cron.d: {e}"));
+                    out.notes
+                        .push(crate::tr!("cron.d를 읽지 못함: {e}", "cron.d: {e}"));
                 }
                 Vec::new()
             }
@@ -298,7 +299,7 @@ pub fn parse_remote_system(out: &[u8]) -> System {
 pub const REMOTE_SCRIPT: &[u8] = b"LC_ALL=C; export LC_ALL; date +%z; printf '\\0'; \
 [ -f /etc/debian_version ] && echo debian; printf '\\0'; \
 for f in /etc/crontab /etc/cron.d/*; do [ -f \"$f\" ] || continue; \
-printf '%s\\0' \"$f\"; head -c 1048576 \"$f\"; printf '\\0'; done; exit 0";
+printf '%s\\0' \"$f\"; head -c 1048576 \"$f\" | tr -d '\\000'; printf '\\0'; done; exit 0";
 
 /// A server's cron, read-only in this version.
 pub struct RemoteRunner {
@@ -391,6 +392,8 @@ pub fn read(r: &dyn Runner, cancel: &AtomicBool) -> Read {
 pub enum WriteError {
     /// Nothing was written.
     Refused(WriteRefusal),
+    /// Nothing was written: the writing thread did not start.
+    NotStarted(String),
     /// Nothing was written: no backup could be made.
     Backup(String),
     /// The install failed; the crontab read back is as before.
@@ -403,6 +406,10 @@ impl WriteError {
     pub fn message(&self) -> String {
         match self {
             WriteError::Refused(r) => r.message(),
+            WriteError::NotStarted(why) => crate::tr!(
+                "쓰기를 시작하지 못해 쓰지 않음: {why}",
+                "The write could not start, nothing was written: {why}"
+            ),
             WriteError::Backup(why) => crate::tr!(
                 "백업을 만들지 못해 쓰지 않음: {why}",
                 "No backup could be made, nothing was written: {why}"
@@ -449,7 +456,7 @@ fn back_up(dir: &Path, bytes: &[u8], now: i64) -> Result<PathBuf, String> {
                 f.write_all(bytes)
                     .and_then(|()| f.sync_all())
                     .map_err(|e| e.to_string())?;
-                prune(dir);
+                prune(dir, &path);
                 return Ok(path);
             }
             Err(e) => last = e.to_string(),
@@ -458,24 +465,35 @@ fn back_up(dir: &Path, bytes: &[u8], now: i64) -> Result<PathBuf, String> {
     Err(last)
 }
 
-/// The names sort by their time.
-fn prune(dir: &Path) {
+/// Drop all but the newest [`KEEP_BACKUPS`], by modification time (then by
+/// name). The one just made stays, whatever a clock says.
+fn prune(dir: &Path, made: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut names: Vec<OsString> = entries
+    let mut others: Vec<(std::time::SystemTime, OsString)> = entries
         .flatten()
-        .map(|e| e.file_name())
-        .filter(|n| n.to_str().is_some_and(|n| n.starts_with(BACKUP_PREFIX)))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(BACKUP_PREFIX))
+                && e.path() != made
+        })
+        .map(|e| {
+            let at = e.metadata().and_then(|m| m.modified());
+            (at.unwrap_or(std::time::UNIX_EPOCH), e.file_name())
+        })
         .collect();
-    names.sort();
-    let extra = names.len().saturating_sub(KEEP_BACKUPS);
-    for name in names.into_iter().take(extra) {
+    others.sort();
+    let extra = others.len().saturating_sub(KEEP_BACKUPS - 1);
+    for (_, name) in others.into_iter().take(extra) {
         let _ = std::fs::remove_file(dir.join(name));
     }
 }
 
-/// Re-read, refuse if changed, back up, install, re-read and verify.
+/// Re-read, refuse if changed, back up, re-read again (so that the time in
+/// which another program's change is lost is as short as it can be here),
+/// install, re-read and verify.
 pub fn write(
     r: &dyn Runner,
     backups: Option<&Path>,
@@ -488,6 +506,9 @@ pub fn write(
     // one write at a time, whichever pane asked
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(why) = r.unsupported().or_else(|| r.read_only()) {
+        return Err(WriteError::Refused(WriteRefusal::NotAllowed(why)));
+    }
     check_install(new, allow_empty).map_err(WriteError::Refused)?;
     let current = read(r, cancel);
     check_unchanged(loaded, &current).map_err(WriteError::Refused)?;
@@ -500,6 +521,8 @@ pub fn write(
         }
         _ => None,
     };
+    // against what the backup holds: the backup's fsync takes time
+    check_unchanged(&current, &read(r, cancel)).map_err(WriteError::Refused)?;
     let out = r.install(new, cancel);
     let after = read(r, cancel);
     match verify(new, &after) {
@@ -545,6 +568,8 @@ pub mod fake {
         pub warn: String,
         /// The install keeps something else than it was given.
         pub mangle: bool,
+        /// The next install installs and then does not end.
+        pub hang: bool,
         pub calls: Vec<String>,
         pub read_only: Option<String>,
         pub unsupported: Option<String>,
@@ -602,6 +627,13 @@ pub mod fake {
                 t.extend_from_slice(b"# mangled\n");
             }
             s.tab = Some(t);
+            if std::mem::take(&mut s.hang) {
+                return CmdOutput {
+                    code: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                };
+            }
             out(0, b"", &s.warn)
         }
         fn system(&self, _c: &AtomicBool) -> System {
@@ -687,7 +719,7 @@ mod tests {
         let backups = dir.path().join("백업 'a b'");
         let f = Fake::with("1 * * * * a\n");
         let done = put(&f, &backups, "1 * * * * a\n", "2 * * * * a\n", false).unwrap();
-        assert_eq!(f.calls(), ["list", "install", "list"]);
+        assert_eq!(f.calls(), ["list", "list", "install", "list"]);
         assert_eq!(f.tab().unwrap(), "2 * * * * a\n");
         let b = done.backup.unwrap();
         assert_eq!(std::fs::read(&b).unwrap(), b"1 * * * * a\n");
@@ -902,5 +934,142 @@ esac
         };
         let m = with_lang(Lang::En, || r.unsupported()).unwrap();
         assert!(m.contains("not supported on Windows"), "{m}");
+    }
+
+    #[test]
+    fn a_change_made_during_the_backup_is_seen_before_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fake::with("x\n");
+        f.state.lock().unwrap().lists = vec![out(0, b"x\n", ""), out(0, b"other\n", "")];
+        let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+        assert_eq!(e, WriteError::Refused(WriteRefusal::Changed));
+        assert!(!f.calls().contains(&"install".to_string()));
+    }
+
+    #[test]
+    fn write_itself_refuses_a_place_it_may_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        for unsupported in [false, true] {
+            let f = Fake::with("x\n");
+            {
+                let mut s = f.state.lock().unwrap();
+                let why = Some("안 됨".to_string());
+                if unsupported {
+                    s.unsupported = why;
+                } else {
+                    s.read_only = why;
+                }
+            }
+            let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+            assert_eq!(e.message(), "안 됨");
+            assert!(f.calls().is_empty() && files(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_install_that_timed_out_is_judged_by_what_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // it was installed
+        let f = Fake::with("x\n");
+        f.state.lock().unwrap().hang = true;
+        put(&f, dir.path(), "x\n", "y\n", false).unwrap();
+        assert_eq!(f.tab().unwrap(), "y\n");
+        // it was not
+        f.state.lock().unwrap().refuse = Some(CmdOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        let e = with_lang(Lang::En, || put(&f, dir.path(), "y\n", "z\n", false)).unwrap_err();
+        let m = with_lang(Lang::En, || e.message());
+        assert!(
+            matches!(e, WriteError::Install(_)) && m.contains("timed out"),
+            "{e:?} {m}"
+        );
+    }
+
+    #[test]
+    fn the_backup_just_made_is_never_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        for i in 0..KEEP_BACKUPS {
+            // later by name and by time than the one to come
+            let p = dir
+                .path()
+                .join(format!("crontab-20990101-0000{i:02}Z-local-00"));
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(later).unwrap();
+        }
+        let made = back_up(dir.path(), b"keep", 0).unwrap();
+        assert!(made.exists(), "{made:?}");
+        assert_eq!(files(dir.path()).len(), KEEP_BACKUPS);
+    }
+
+    #[test]
+    fn the_oldest_by_time_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        for i in 0..KEEP_BACKUPS {
+            let p = dir
+                .path()
+                .join(format!("crontab-20200101-0000{i:02}Z-local-00"));
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(now - Duration::from_secs(100)).unwrap();
+        }
+        // the last by name, the oldest by time
+        let old = dir.path().join("crontab-20990101-000000Z-local-00");
+        let f = std::fs::File::create(&old).unwrap();
+        f.set_modified(now - Duration::from_secs(9000)).unwrap();
+        back_up(dir.path(), b"x", 1_700_000_000).unwrap();
+        assert!(!old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nul_in_a_servers_file_does_not_break_the_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(etc.join("cron.d")).unwrap();
+        std::fs::write(etc.join("crontab"), b"# a\0b\n1 * * * * root first\n").unwrap();
+        std::fs::write(etc.join("cron.d/x"), b"2 * * * * root second\n").unwrap();
+        let prefix = format!("{}/", etc.display());
+        let script = String::from_utf8(REMOTE_SCRIPT.to_vec())
+            .unwrap()
+            .replace("/etc/", &prefix);
+        let o = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        // the names back to what a server prints
+        let text = String::from_utf8(
+            o.stdout
+                .iter()
+                .map(|&c| if c == 0 { 1 } else { c })
+                .collect(),
+        )
+        .unwrap()
+        .replace(&prefix, "/etc/");
+        let out: Vec<u8> = text.bytes().map(|c| if c == 1 { 0 } else { c }).collect();
+        let jobs = parse_remote_system(&out).jobs;
+        let got: Vec<&[u8]> = jobs.iter().map(|j| &j.command[..]).collect();
+        assert_eq!(got, [&b"first"[..], b"second"]);
+    }
+
+    #[test]
+    fn an_unreadable_cron_d_is_said_in_the_users_language() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        std::fs::write(dir.path().join("etc/cron.d"), b"not a folder").unwrap();
+        let r = LocalRunner {
+            crontab: "false".into(),
+            root: dir.path().into(),
+            systemctl: None,
+            windows: false,
+        };
+        let notes = with_lang(Lang::Ko, || r.system(&NO).notes);
+        assert!(
+            notes.iter().any(|n| n.starts_with("cron.d를 읽지 못함")),
+            "{notes:?}"
+        );
     }
 }

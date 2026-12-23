@@ -433,3 +433,40 @@ fn a_result_from_a_closed_pane_leaves_a_new_form_alone() {
     assert!(app.cron_form.is_some());
     assert_eq!(app.status.as_deref(), Some("예약 작업 끔: 백업"));
 }
+
+// ---- quitting while a write runs, and the failure box
+
+#[test]
+fn quitting_during_a_write_asks_first() {
+    for closed in [false, true] {
+        let (_f, _t, _b, mut app) = open(JOB);
+        app.settings.confirm_quit = false;
+        // the result is not taken: the write is still under way to the app
+        press(&mut app, KeyCode::Char('t'));
+        if closed {
+            app.panel_action(Action::Cron);
+        }
+        app.request_quit();
+        assert!(app.running, "closed={closed}");
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("crontab에 쓰는 중"), "{shown}");
+        assert!(!shown.contains("secretCMD") || !closed, "{shown}");
+    }
+}
+
+#[test]
+fn the_failure_box_shows_over_the_full_screen_pane() {
+    let (_f, _t, _b, mut app) = open("1 * * * * a\n");
+    screen(&mut app, 70, 24);
+    assert!(app.cron_full());
+    app.run_cron_write(Change {
+        base: Read::Content(b"1 * * * * a\n".to_vec()),
+        new: Vec::new(),
+        allow_empty: false,
+        verb: Verb::Delete,
+        label: "1 * * * *".into(),
+    });
+    wait_for(&mut app, "refused", |a| a.status.is_some());
+    let shown = screen(&mut app, 70, 24);
+    assert!(shown.contains("예약 작업 저장 실패"), "{shown}");
+}

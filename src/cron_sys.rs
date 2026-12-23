@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 
-use crate::cron::{Crontab, Kind, is_column_header, kind, split_job};
+use crate::cron::{Crontab, Kind, env_setting, is_column_header, kind, split_job};
 use crate::docker::clip;
 use crate::services::MISSING_CODE;
 use crate::session::CmdOutput;
@@ -119,6 +119,8 @@ pub enum WriteRefusal {
     Unreadable(ReadError),
     /// The new content is empty and nobody asked for that.
     Empty,
+    /// This place cannot be written, and why.
+    NotAllowed(String),
 }
 
 impl WriteRefusal {
@@ -129,6 +131,7 @@ impl WriteRefusal {
                 "The crontab changed meanwhile: reload first"
             ),
             WriteRefusal::Unreadable(e) => e.message(),
+            WriteRefusal::NotAllowed(why) => why.clone(),
             WriteRefusal::Empty => crate::tr!(
                 "빈 내용은 crontab을 모두 지우므로 설치하지 않음",
                 "Not installed: empty content would empty the whole crontab"
@@ -244,7 +247,7 @@ pub fn backup_name(unix: i64, host: Option<&str>, seq: u32) -> String {
         })
         .take(40)
         .collect();
-    format!("crontab-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z-{host}-{seq}")
+    format!("crontab-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z-{host}-{seq:02}")
 }
 
 fn utc_parts(unix: i64) -> (i64, u32, u32, i64, i64, i64) {
@@ -283,6 +286,8 @@ pub struct SystemJob {
     pub user: String,
     pub command: Vec<u8>,
     pub comment: Option<String>,
+    /// The `CRON_TZ` above it in its file.
+    pub cron_tz: Option<String>,
 }
 
 impl std::fmt::Debug for SystemJob {
@@ -299,6 +304,7 @@ pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
     let tab = Crontab::parse(bytes);
     let mut out = Vec::new();
     let mut comment = None;
+    let mut cron_tz = None;
     for body in (0..tab.len()).filter_map(|i| tab.body(i)) {
         if let Some(p) = split_job(body, true) {
             out.push(SystemJob {
@@ -307,7 +313,14 @@ pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
                 user: p.user.unwrap_or_default().to_string(),
                 command: p.command.to_vec(),
                 comment: comment.take(),
+                cron_tz: cron_tz.clone(),
             });
+        }
+        if kind(body) == Kind::Env
+            && let Some((name, value)) = env_setting(body)
+            && name == "CRON_TZ"
+        {
+            cron_tz = (!value.is_empty()).then_some(value);
         }
         comment = match kind(body) {
             Kind::Comment => {
@@ -612,11 +625,11 @@ See crontab(1) for more information\n";
     fn backup_names_are_plain_file_names() {
         assert_eq!(
             backup_name(1_700_000_000, None, 0),
-            "crontab-20231114-221320Z-local-0"
+            "crontab-20231114-221320Z-local-00"
         );
         assert_eq!(
             backup_name(0, Some("../a b/한'"), 2),
-            "crontab-19700101-000000Z-.._a_b_한_-2"
+            "crontab-19700101-000000Z-.._a_b_한_-02"
         );
     }
 
@@ -764,5 +777,15 @@ See crontab(1) for more information\n";
         assert_eq!(check_install(b"# c\n", false), Ok(()));
         let m = with_lang(Lang::En, || WriteRefusal::Empty.message());
         assert!(m.contains("empty"), "{m}");
+    }
+
+    #[test]
+    fn a_system_file_keeps_its_cron_tz() {
+        let j = parse_system_crontab(
+            "/etc/cron.d/a",
+            b"1 * * * * root a\nCRON_TZ=Asia/Seoul\n2 * * * * root b\nCRON_TZ=\n3 * * * * root c\n",
+        );
+        let got: Vec<Option<&str>> = j.iter().map(|j| j.cron_tz.as_deref()).collect();
+        assert_eq!(got, [None, Some("Asia/Seoul"), None]);
     }
 }

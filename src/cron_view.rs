@@ -28,6 +28,15 @@ use crate::ui::fit_width;
 /// The wall clock of an instant, where the pane's times are shown.
 pub type ZoneFn = fn(i64) -> Option<LocalTime>;
 
+pub type SpawnFn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("hdir-cron-write".into())
+        .spawn(work)
+        .map(drop)
+}
+
 fn system_now() -> i64 {
     crate::clock::unix_secs(std::time::SystemTime::now())
 }
@@ -96,14 +105,20 @@ impl Done {
 }
 
 /// The question before a delete.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeleteAsk {
     pub message: Vec<String>,
     pub change: Change,
 }
 
+/// The message shows the command: not for a log.
+impl std::fmt::Debug for DeleteAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeleteAsk({:?})", self.change)
+    }
+}
+
 /// What a key asks of the app.
-#[derive(Debug)]
 pub enum Outcome {
     None,
     Close,
@@ -114,8 +129,24 @@ pub enum Outcome {
     Write(Box<Change>),
 }
 
+/// The kind, and only what is known to hold no command.
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::None => f.write_str("None"),
+            Outcome::Close => f.write_str("Close"),
+            Outcome::Unfocus => f.write_str("Unfocus"),
+            // hdir's own words
+            Outcome::Notice(m) => write!(f, "Notice({m:?})"),
+            Outcome::Form(form) => write!(f, "Form({form:?})"),
+            Outcome::AskDelete(ask) => write!(f, "AskDelete({ask:?})"),
+            Outcome::Write(change) => write!(f, "Write({change:?})"),
+        }
+    }
+}
+
 /// A line of the list.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Row {
     Head(String),
     Note(String),
@@ -124,6 +155,19 @@ pub enum Row {
     Unreadable(String),
     System(SystemJob),
     Timer(Timer, bool),
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Row::Head(h) => write!(f, "Head({h:?})"),
+            Row::Note(n) => write!(f, "Note({n:?})"),
+            Row::Job(e) => write!(f, "Job({e:?})"),
+            Row::Unreadable(line) => write!(f, "Unreadable({} bytes)", line.len()),
+            Row::System(j) => write!(f, "System({j:?})"),
+            Row::Timer(t, user) => write!(f, "Timer({t:?}, {user})"),
+        }
+    }
 }
 
 impl Row {
@@ -161,6 +205,8 @@ pub struct CronPane {
     top: usize,
     page: usize,
     pub now: fn() -> i64,
+    /// How the writing thread is started.
+    pub spawn: SpawnFn,
     pub zone: ZoneFn,
     pub full: bool,
     pub focused: bool,
@@ -179,6 +225,7 @@ impl CronPane {
             top: 0,
             page: 10,
             now: system_now,
+            spawn: spawn_thread,
             zone: crate::clock::local,
             full: false,
             focused: false,
@@ -267,7 +314,8 @@ impl CronPane {
         }
         let (tx, rx) = mpsc::channel();
         let (runner, backups, now) = (Arc::clone(&self.runner), self.backups.clone(), (self.now)());
-        std::thread::spawn(move || {
+        let (verb, label, failed) = (change.verb, change.label.clone(), tx.clone());
+        let started = (self.spawn)(Box::new(move || {
             let result = write(
                 &*runner,
                 backups.as_deref(),
@@ -282,7 +330,14 @@ impl CronPane {
                 label: change.label,
                 result,
             });
-        });
+        }));
+        if let Err(e) = started {
+            let _ = failed.send(Done {
+                verb,
+                label,
+                result: Err(WriteError::NotStarted(e.to_string())),
+            });
+        }
         self.write_rx = Some(rx);
         true
     }
@@ -654,7 +709,9 @@ impl CronPane {
             Row::System(j) => columns(
                 &j.user,
                 &words(&j.schedule),
-                &self.next(&j.schedule),
+                &j.cron_tz
+                    .as_ref()
+                    .map_or_else(|| self.next(&j.schedule), |_| "CRON_TZ".into()),
                 &String::from_utf8_lossy(&j.command),
                 width,
             ),
@@ -690,10 +747,20 @@ impl CronPane {
                 ]
             }
             Some(Row::Unreadable(line)) => [unreadable_note().into(), line.clone()],
-            Some(Row::System(j)) => [
-                format!("{} · {}", j.source, j.user),
-                format!("{} · {}", j.schedule, String::from_utf8_lossy(&j.command)),
-            ],
+            Some(Row::System(j)) => {
+                let zone = j
+                    .cron_tz
+                    .as_ref()
+                    .map_or_else(String::new, |z| format!(" · CRON_TZ={z}"));
+                [
+                    format!("{} · {}", j.source, j.user),
+                    format!(
+                        "{}{zone} · {}",
+                        j.schedule,
+                        String::from_utf8_lossy(&j.command)
+                    ),
+                ]
+            }
             Some(Row::Timer(timer, _)) => [timer.unit.clone(), timer.activates.clone()],
             _ => [String::new(), String::new()],
         }
@@ -860,6 +927,8 @@ pub struct CronForm {
     base: Read,
     /// The job edited; `None`: a new one.
     line: Option<usize>,
+    /// The `CRON_TZ` the job is under.
+    cron_tz: Option<String>,
     /// The command as it was, byte for byte.
     original: Vec<u8>,
     values: [String; 3],
@@ -883,6 +952,7 @@ impl CronForm {
         CronForm {
             base,
             line,
+            cron_tz: None,
             original,
             values,
             cursors,
@@ -893,17 +963,22 @@ impl CronForm {
     }
 
     pub fn add(base: Read) -> Self {
-        Self::new(base, None, Vec::new(), Default::default())
+        let cron_tz = parse(&base).cron_tz_at_end();
+        let mut form = Self::new(base, None, Vec::new(), Default::default());
+        form.cron_tz = cron_tz;
+        form
     }
 
     pub fn edit(base: Read, e: &Entry) -> Self {
         let command = String::from_utf8_lossy(&e.command).into_owned();
-        Self::new(
+        let mut form = Self::new(
             base,
             Some(e.line),
             e.command.clone(),
             [e.schedule.clone(), command, String::new()],
-        )
+        );
+        form.cron_tz = e.cron_tz.clone();
+        form
     }
 
     pub fn editing(&self) -> bool {
@@ -991,7 +1066,13 @@ impl CronForm {
 }
 
 /// What stands under the schedule as it is typed.
-pub fn preview(schedule: &str, now: i64, zone: ZoneFn, dst: Dst) -> Vec<String> {
+pub fn preview(
+    schedule: &str,
+    cron_tz: Option<&str>,
+    now: i64,
+    zone: ZoneFn,
+    dst: Dst,
+) -> Vec<String> {
     if schedule.trim().is_empty() {
         return vec![t("예: 30 9 * * 1-5 · @daily", "e.g. 30 9 * * 1-5 · @daily").into()];
     }
@@ -1000,7 +1081,10 @@ pub fn preview(schedule: &str, now: i64, zone: ZoneFn, dst: Dst) -> Vec<String> 
         Err(e) => return vec![e.message()],
     };
     let mut lines = vec![schedule.describe()];
-    if schedule != Schedule::Reboot {
+    if let Some(zone_name) = cron_tz {
+        // the runs would be worked out in the wrong zone: none are shown
+        lines.push(format!("CRON_TZ={zone_name}"));
+    } else if schedule != Schedule::Reboot {
         let runs: Vec<String> = schedule
             .next_runs(now, 3, &zone, dst)
             .into_iter()
@@ -1059,7 +1143,14 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
     let mut lines = vec![field(SCHEDULE)];
     // where the field typed into is, to keep it in view
     let mut at = 0;
-    for p in preview(&form.values[SCHEDULE], (pane.now)(), pane.zone, dst) {
+    let cron_tz = form.cron_tz.as_deref();
+    for p in preview(
+        &form.values[SCHEDULE],
+        cron_tz,
+        (pane.now)(),
+        pane.zone,
+        dst,
+    ) {
         lines.extend(note(&p));
     }
     for i in 1..form.fields() {
@@ -1565,5 +1656,88 @@ mod tests {
         let why = form.change().unwrap_err();
         assert!(why.contains("범위를 벗어남"), "{why}");
         assert_eq!(form.value(0), "99 * * * *");
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_is_a_failed_write_not_a_panic() {
+        let f = Fake::with("1 * * * * a\n");
+        let mut p = open(&f, None);
+        p.spawn = |_| Err(std::io::Error::other("no more threads"));
+        let Outcome::Write(change) = ch(&mut p, 't') else {
+            panic!("a write");
+        };
+        let done = finish(&mut p, *change);
+        assert!(done.text().contains("no more threads"), "{}", done.text());
+        assert!(!f.calls().contains(&"install".to_string()));
+    }
+
+    #[test]
+    fn debug_shows_no_command_and_no_raw_line() {
+        let f = Fake::with("1 * * * * mysql -pSECRET\n1~5 * * * * curl SECRET\n");
+        let mut p = open(&f, None);
+        assert!(
+            !format!("{:?}", p.rows()).contains("SECRET"),
+            "{:?}",
+            p.rows()
+        );
+        for c in ['d', 't', 'e'] {
+            let out = ch(&mut p, c);
+            let shown = format!("{out:?}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+            if let Outcome::AskDelete(ask) = &out {
+                assert!(!format!("{ask:?}").contains("SECRET"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_with_its_own_time_zone_gets_no_next_runs_in_the_form() {
+        let f = Fake::with("CRON_TZ=Asia/Seoul\n30 9 * * * a\n");
+        let mut p = open(&f, None);
+        for key in ['e', 'a'] {
+            let mut form = form_of(ch(&mut p, key));
+            if key == 'a' {
+                typed(&mut form, "30 9 * * *");
+            }
+            let shown = form_drawn(&form, &p, 90, 20);
+            assert!(
+                shown.contains("CRON_TZ=Asia/Seoul") && !shown.contains("12-24"),
+                "{key}: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_system_job_with_a_time_zone_shows_it_instead_of_a_time() {
+        let f = Fake::with("");
+        f.state.lock().unwrap().system = System {
+            jobs: parse_system_crontab(
+                "/etc/cron.d/a",
+                b"CRON_TZ=Asia/Seoul\n17 * * * * root run\n",
+            ),
+            ..System::default()
+        };
+        let mut p = open(&f, None);
+        let shown = drawn(&mut p, 110, 16);
+        assert!(
+            shown.contains("CRON_TZ") && !shown.contains("12:17"),
+            "{shown}"
+        );
+        assert!(shown.contains("Asia/Seoul"), "{shown}");
+    }
+
+    #[test]
+    fn a_job_added_below_a_commented_out_one_is_named_by_its_schedule() {
+        let f = Fake::with("# 0 1 * * * mysqldump -pSECRET\n");
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = open(&f, Some(dir.path().into()));
+        let mut form = form_of(ch(&mut p, 'a'));
+        typed(&mut form, "@daily");
+        tab_key(&mut form);
+        typed(&mut form, "run");
+        let change = form.change().unwrap();
+        assert_eq!(change.label, "@daily");
+        let done = finish(&mut p, change);
+        assert!(!done.text().contains("SECRET"), "{}", done.text());
     }
 }

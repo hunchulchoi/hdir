@@ -359,9 +359,9 @@ pub enum PendingAction {
         pid: u32,
         name: String,
     },
-    /// An action on a unit listed by the Services pane.
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
+    /// An action on a unit listed by the Services pane.
     ServiceOp {
         op: crate::services::Op,
         scope: crate::services::Scope,
@@ -6959,6 +6959,7 @@ impl App {
             || self.perm.is_some()
             || self.server_ui.saving()
             || self.has_uploads()
+            || self.cron_writing()
     }
 
     /// "Quit hdir?"; red and naming what is still running when quitting
@@ -6984,6 +6985,15 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.cron_writing() {
+            lines.push(
+                crate::i18n::t(
+                    "예약 작업을 crontab에 쓰는 중입니다. 끝내면 저장되지 않았거나 결과를 확인하지 못할 수 있습니다.",
+                    "A scheduled job is being written to the crontab. Quitting may leave it unsaved or unconfirmed.",
+                )
+                .into(),
+            );
+        }
         if self.server_ui.saving() {
             lines.push(
                 crate::i18n::t("ssh 설정을 저장하는 중", "The ssh config is being saved").into(),

@@ -55,6 +55,11 @@ impl App {
         self.cron_form = None;
     }
 
+    /// A write whose end the app has not been told yet, the pane open or not.
+    pub(super) fn cron_writing(&self) -> bool {
+        self.cron.as_ref().is_some_and(CronPane::busy) || !self.cron_orphans.is_empty()
+    }
+
     /// The pane in the other panel's place (on the active panel's host), or
     /// close it.
     pub(super) fn toggle_cron(&mut self) {
