@@ -34,7 +34,7 @@
 - 한 창에 목록 네 개가 있고 한 번에 하나만 보인다. 목록마다 커서와 스크롤을 따로 기억한다.
 - **변경**: 충돌, stage됨, 바뀜, 추적 안 함 순이다. 빈 묶음은 숨긴다. stage한 뒤 또 바꾼 파일은 두 묶음에 모두 나온다. 이름 바꾸기는 v1에서 삭제와 추가 두 줄로 보인다(§3).
 - **기록**: 짧은 해시, 날짜, 작성자, 제목. Enter를 누르면 그 커밋의 파일 목록이 되고, 거기서 Enter는 그 파일의 diff다. Esc는 한 단계 위로 간다.
-- **브랜치**: 로컬 다음에 원격. 지금 브랜치에 `*`, 다른 worktree에서 쓰는 브랜치에 `+`를 붙인다.
+- **브랜치**: 로컬 다음에 원격. 지금 브랜치에 `*`, 다른 worktree에서 쓰는 브랜치에 `+`를 붙인다(`%(if)%(worktreepath)…`로 유무만 받는다. 경로에는 줄바꿈이 들 수 있다).
 - **stash**: 번호, 날짜, 메시지. Enter는 파일 목록이다(추적 안 하던 파일 포함).
 - **diff**: 파일 비교 화면(`compare_view.rs`)을 그대로 쓴다. 나란히/한 줄로 보기, 다음 변경으로 가기, 색이 이미 있다. Esc로 창에 돌아온다.
 - 제목은 저장소 폴더 이름, 브랜치(또는 `HEAD 분리됨 1a2b3c4`, `첫 커밋 전`), 앞섬과 뒤처짐이다. 병합·rebase 중이면 제목에 밝힌다.
@@ -62,7 +62,7 @@
 
 | 글자 | F | 동작 | 단계 |
 |---|---|---|---|
-| `g` `h` `b` `s`, ← → | | 변경, 기록, 브랜치, stash 목록으로 | 1 |
+| `g` `h` `b` `s` | | 변경, 기록, 브랜치, stash 목록으로 | 1 |
 | Enter | | 열기: diff, 커밋의 파일, 브랜치의 기록 | 1 |
 | `o` | | 패널에서 그 파일로 가기 | 1 |
 | `e` | F4 | 편집기로 열기 (변경 목록) | 1 |
@@ -79,6 +79,7 @@
 | `m` | | 원격: fetch, pull, push 중에서 고르는 상자 | 3 |
 
 - `a e t d r f x`의 뜻은 cron 창과 같다(추가, 편집, 바꾸기, 지우기, 다시 읽기, 전체 화면, 닫기). 서비스·Docker 창에서 `s`는 중지이지만 여기서는 목록을 바꿀 뿐이라 잘못 눌러도 해가 없다.
+- ← →는 쓰지 않는다. 기본 키 설정에서 패널 포커스를 옮기는 키다. 창에서는 지금처럼 아무 일도 하지 않는다.
 - 전환을 Enter에 두지 않는다. Enter는 어디서나 "보기"이고 작업 폴더를 바꾸지 않는다.
 - push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다.
 - 다른 창과 달리 글자를 바로 쳐서 거르지 않는다. 글자가 모두 명령이기 때문이다(cron 창과 같음).
@@ -90,17 +91,19 @@
 
 | 무엇 | 명령 | 시간 | 출력 |
 |---|---|---|---|
-| 상태 | `status --porcelain=v2 -z --branch --no-renames --untracked-files=normal --ignore-submodules=all` | 15초 | 8 MiB |
+| 상태 | `status --porcelain=v2 -z --branch --no-renames --untracked-files=normal --ignore-submodules=dirty` | 15초 | 8 MiB |
 | diff의 내용 | `cat-file blob <oid>` | 10초 | 8 MiB (`diff::MAX_BYTES`) |
 | 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%an%x00%at%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
 | 커밋의 파일 | `diff-tree -r -z --root --raw --no-abbrev --no-renames --no-commit-id <oid>`, 병합이면 `<부모1> <oid>` | 10초 | 8 MiB |
 | 브랜치 | `for-each-ref --format=…%00… refs/heads refs/remotes` | 10초 | 8 MiB |
-| stash | `stash list -z --format=%gd%x00%H%x00%ct%x00%gs` | 10초 | 1 MiB |
+| stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%ct%x00%gs` | 10초 | 1 MiB |
 
 - 상태는 저장소 전체를 본다(지금의 배지는 패널 폴더 아래만).
+- 하위 저장소는 배지처럼 `=all`로 숨기면 안 된다. **stage된 하위 저장소 변경까지 사라져**(측정) 목록에 없는 것을 커밋하게 된다. `=dirty`는 해시가 바뀐 것만 보이고, 하위 저장소에 심은 필터를 실행하지 않았다(측정. `=none`은 실행했다).
 - **diff는 git에게 시키지 않는다.** 상태(v2)와 `diff-tree --raw`가 양쪽 내용의 해시를 준다. hdir가 `cat-file`로 내용을 받고 `diff::diff_strings`로 비교한다. 작업 폴더 쪽은 hdir가 `cloud::open_here`로 직접 읽는다.
   - 얻는 것: 외부 diff, textconv, 색, 사용자의 `diff.*` 설정이 끼어들 자리가 없다. 경로를 인자로 넘기지 않는다. 화면을 새로 만들지 않는다.
   - 잃는 것: `core.autocrlf`를 쓰면 "줄 끝이 다름" 표시가 나올 수 있다. 필터를 거치는 파일(git-lfs)은 저장소 쪽이 포인터라 전체가 다르게 보인다. 이때는 포인터임을 알아보고 "git-lfs 파일"이라고 적는다.
+  - 부분 복제 저장소에서 내용이 아직 없으면 `cat-file`이 실패한다(측정). "이 컴퓨터에 없는 내용"이라고 보이고 받아 오지 않는다.
 - 특별한 항목: 하위 저장소(모드 160000)는 해시만, 심볼릭 링크(120000)는 가리키는 경로를 비교한다. 내용이 같고 모드만 다르면 "권한만 바뀜"이다. 충돌은 우리 쪽(2단계)과 작업 폴더를 비교한다. 추적 안 하는 파일은 빈 내용과 비교한다.
 - 병합 커밋: `diff-tree`는 병합에 아무것도 내지 않는다(측정). 첫 부모와 비교하고 화면에 그렇게 적는다.
 - stash의 추적 안 하던 파일은 셋째 부모에 있다(측정). `ls-tree -r -z <stash>^3`을 더한다.
@@ -125,21 +128,31 @@
 1. **허용 목록**: 저장소 자신의 설정(local, worktree, include)에 아는 무해한 키만 있어야 한다(`config_is_inert`).
 2. **끄기**: 공통 인자와 환경.
    - `-c core.fsmonitor=false -c protocol.allow=never --no-optional-locks`, 모든 필터 끄기(`neutralize_args`), `GIT_NO_LAZY_FETCH=1`, `GIT_DIR` 등 지우기: 지금 그대로.
-   - 창에서 더하는 것: `-c core.hooksPath=/dev/null`, `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
+   - 창에서 더하는 것: `-c core.hooksPath=/dev/null`, `--no-pager`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=`(빈 값), `LC_ALL=C`(오류 문구가 언어에 따라 바뀐다. "dubious ownership"처럼 문구로만 알 수 있는 것이 있다).
 
 확인한 것(측정):
 
-- `log`는 사용자 설정이 `log.showSignature=true`면 `gpg.program`을 실행한다. `--no-show-signature`로 꺼진다. 형식에 `%G?`를 쓰면 플래그와 관계없이 실행되므로 쓰지 않는다.
+- `log`와 **`stash list`**는 `log.showSignature=true`면 `gpg.program`을 실행한다. 둘 다 `--no-show-signature`로 꺼진다. 형식에 `%G?`를 쓰면 플래그와 관계없이 실행되므로 쓰지 않는다.
 - `show`는 textconv를, `diff`는 외부 diff와 clean 필터를 실행한다. `--no-ext-diff --no-textconv`를 줘도 `diff`의 clean 필터는 돈다. 창은 둘 다 쓰지 않는다.
 - 색은 `color.ui=always`면 파이프에도 나온다. `log`에 `--no-color`를 준다. 페이저는 출력이 터미널이 아니면 켜지지 않지만 `--no-pager`를 함께 준다.
-- 저장소 설정에 fsmonitor, 외부 diff, textconv, 필터, 서명 프로그램, 페이저, ssh 명령, 훅 폴더, promisor를 모두 심고 허용 목록 없이 §3의 `status`, `log`, `cat-file`, `diff-tree`, `for-each-ref`, `stash list`를 실행했다. Linux와 macOS 모두 아무 프로그램도 실행되지 않았다. 같은 저장소에서 그냥 `git status`는 필터, fsmonitor, 훅을 실행했다.
+- `-c protocol.allow=never`만으로는 부족하다. 사용자 설정에 `protocol.file.allow=always`가 있으면 그쪽이 이겨, 없는 내용을 찾느라 저장소가 정한 `uploadpack`이 실행됐다. `GIT_NO_LAZY_FETCH=1`이나 `GIT_ALLOW_PROTOCOL=`(빈 값) 중 하나면 막혔다. 앞의 변수를 모르는 옛 git이 있으므로 둘 다 준다.
+- 허용 목록 없이, 저장소 설정에 미끼 프로그램을 심고 창의 명령을 실행했다(Linux, macOS). 미끼마다 보통 명령이 정말 실행하는지 먼저 봤다.
+
+  | 미끼 | 보통 명령 | 창의 명령 |
+  |---|---|---|
+  | fsmonitor, clean 필터 | `status`가 실행 | `status`: 실행 안 함 |
+  | 서명 프로그램 (서명된 커밋) | `log`, `stash list`가 실행 | `log`, `stash list`: 실행 안 함 |
+  | promisor의 `uploadpack` (없는 내용) | `cat-file`이 실행 | `cat-file`, `diff-tree`, `status`: 실행 안 함 |
+  | 외부 diff, textconv | `diff`가 실행 | `diff`를 쓰지 않음 |
+
+  페이저, `core.sshCommand`, 훅 폴더도 심었고 아무것도 실행되지 않았지만, 이 셋은 보통 명령이 실행하는지 따로 보지 않았다.
 
 ### 허용 목록에 걸리는 저장소
 
 드문 일이 아니다. **hdir 자신의 저장소도 이 PC에서는 `branch.*.base`와 `push.autosetupremote` 때문에 걸린다.** 코드로 보면 배지도 나오지 않는다. husky(`core.hooksPath`), git-lfs, GitHub CLI, VS Code를 쓰는 저장소도 그렇다. 두 가지를 제안한다.
 
 1. **목록 넓히기**: `branch.*.{base,description,pushremote,vscode-merge-base,gh-merge-base}`, `push.autosetupremote`, `remote.*.gh-resolved`, `fetch.prune`, `commit.gpgsign`, `core.hookspath`(훅 폴더를 끄는 인자와 함께). 값이 프로그램 이름이 아니거나 보기에서 쓰이지 않는 키만이다. 배지도 함께 좋아진다. 키마다 테스트를 둔다.
-2. **믿고 열기**: 그래도 걸리면 키 이름을 보이고 묻는다. 믿으면 허용 목록만 건너뛰고 "끄기"는 그대로 한다. 위 측정이 그 경우다. 허용 목록은 우리가 모르는 키에 대비한 겹이므로 저절로 건너뛰지 않는다.
+2. **믿고 열기**: 그래도 걸리면 키 이름을 보이고 묻는다. 믿으면 허용 목록만 건너뛰고 "끄기"는 그대로 한다. 위 표가 그 경우다. 허용 목록은 우리가 모르는 키에 대비한 겹이므로 저절로 건너뛰지 않는다.
    - 믿은 저장소는 상태 폴더의 파일에 경로와 그때 걸린 키 이름으로 적는다. 새 키가 걸리면 다시 묻는다. 배지는 이 기록을 쓰지 않는다.
 
 ## 5. 단계 2: 바꾸기
@@ -165,7 +178,7 @@
 
 - 제안: 사용자가 시작한 동작은 훅과 필터를 git이 하는 대로 실행한다. `--no-verify`는 쓰지 않는다.
 - 이유: 훅은 팀의 규칙(검사, 메시지 형식)이고 필터는 내용의 일부다. 끄면 셸에서와 다른 커밋이 생긴다.
-- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. §4의 "믿기"와 같은 기록을 쓴다. 훅이 새로 생기면 다시 묻는다. 아무것도 없으면 묻지 않는다.
+- 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. §4의 "믿기"와 같은 기록을 쓴다. 훅이 새로 생기면 다시 묻는다. 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. 아무것도 없으면 묻지 않는다.
 - 커밋 폼은 실행될 훅의 이름을 항상 보인다.
 
 ### 실행
@@ -245,10 +258,10 @@
 
 ## 7. 클라우드에서 내려받지 않은 파일
 
-#258과 #260(이 글을 쓸 때 merge 전)의 규칙을 그대로 쓴다.
+#258과 #260의 규칙을 그대로 쓴다. 단계 1은 #260이 들어간 main에서 시작한다(`cloud::open_here`).
 
-- 창을 열 때 `gitcloud::check_repository`를 먼저 부른다. 저장소의 파일(색인, 묶음 파일 등)이 내려받지 않은 상태면 git을 부르지 않고 이유를 보인다. 기록과 stash는 `refs`와 `logs`도 읽으므로 확인할 곳에 더한다.
-- 상태는 `ls-files`로 얻은 파일을 `tracked_away`로 묻고, 내려받지 않은 것은 빼고 부른다. 창에 "N개는 내려받지 않아 제외"를 보인다. 한도(2만 개, 0.5초)를 넘으면 상태 목록만 이유로 바꾸고 기록과 브랜치는 보인다.
+- 창을 열 때 `gitcloud::check_repository`를 먼저 부른다. 저장소의 파일(색인, 묶음 파일 등)이 내려받지 않은 상태면 git을 부르지 않고 이유를 보인다. 기록과 stash는 `refs`와 `logs`도 읽으므로 확인할 곳에 더한다. 하위 저장소의 `HEAD`도 상태가 읽으므로 더한다.
+- 상태는 저장소의 맨 위 폴더에서 `ls-files`로 얻은 파일을 `tracked_away`로 묻고, 내려받지 않은 것은 빼고 부른다. 창에 "N개는 내려받지 않아 제외"를 보인다. 한도(2만 개, 0.5초)를 넘으면 상태 목록만 이유로 바꾸고 기록과 브랜치는 보인다.
 - diff는 작업 폴더의 파일을 `cloud::open_here`로 연다. 내려받지 않은 파일이면 "내려받지 않음"이다.
 - macOS의 보기 명령에는 `no_downloads::in_child`가 걸린다. 쓰기와 원격 명령에는 걸지 않는다. 사용자가 시킨 일이 실패하게 된다.
 - 커밋, 전환, stash는 색인을 새로 맞추느라 내려받지 않은 다른 파일도 읽을 수 있다. 제외한 파일이 있으면 실행 전에 "N개를 내려받을 수 있음"을 알리고 묻는다.
@@ -299,7 +312,7 @@
 
 - `tempfile`의 임시 저장소에서만 한다. `GIT_CONFIG_GLOBAL`은 임시 파일, `GIT_CONFIG_SYSTEM`은 빈 파일, `HOME`도 임시 폴더로 한다. 단계 3의 원격은 같은 임시 폴더의 `--bare` 저장소다. 네트워크는 쓰지 않는다.
 - 읽는 함수는 바이트로 시험한다: 공백, 한글, 따옴표, 줄바꿈, UTF-8이 아닌 이름, `-`로 시작하는 이름, 잘린 출력, 충돌, 첫 커밋 전, HEAD 분리.
-- **미끼 시험**: §4의 측정을 테스트로 옮긴다. 프로그램을 실행할 수 있는 설정에 미끼를 심고 모든 보기 명령을 실행해 아무 흔적도 없어야 한다. 그냥 `git status`로는 흔적이 남는지 먼저 확인한다(시험이 빈 껍데기가 아님을 보임).
+- **미끼 시험**: §4의 측정을 테스트로 옮긴다. 프로그램을 실행할 수 있는 설정에 미끼를 심고 모든 보기 명령을 실행해 아무 흔적도 없어야 한다. 미끼마다 보통 명령으로는 흔적이 남는지 먼저 확인한다(시험이 빈 껍데기가 아님을 보임).
 - **필터 시험**: 창에서 stage한 파일의 저장소 내용이 필터를 거친 것이어야 한다.
 - 화면은 `TestBackend`로 40, 60, 80, 120칸. 창과 키는 가짜 실행기로 한다.
 - worktree, 하위 저장소, 잠긴 저장소, 훅의 실패와 오래 걸리는 훅의 취소는 진짜 git으로 한다. git이 없으면 건너뛴다고 알린다.
