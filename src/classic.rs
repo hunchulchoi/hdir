@@ -500,7 +500,9 @@ pub fn row_cols_marked(
                 out.push_str(&format!("{t:>w$}"));
             }
             Column::Perm => out.push_str(&fit_tilde(&perm_text(e), w)),
-            Column::Owner => out.push_str(&fit_tilde(e.extra.owner.as_deref().unwrap_or(""), w)),
+            Column::Owner => {
+                out.push_str(&fit_tilde(e.extra.owner_name().as_deref().unwrap_or(""), w))
+            }
             Column::Link => out.push_str(&fit_tail(e.extra.link.as_deref().unwrap_or(""), w)),
         }
     }

@@ -2,11 +2,9 @@
 //! computer hdir runs on (in front of the Classic F-key bar), and the owner
 //! of the entry under the cursor (in the bottom bar).
 
+use crate::owner::{OwnerName, OwnerNames};
 use crate::panel::Entry;
 use crate::ui::{fit_width, fkey_bodies};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use unicode_width::UnicodeWidthStr;
 
 /// Widest the computer name and an owner name are drawn.
@@ -125,8 +123,8 @@ pub fn cell(host: &Host, width: usize, keys: &[(String, String)]) -> Option<Stri
 }
 
 /// An owner name as the bottom bar shows it.
-pub fn owner_label(owner: &str) -> Option<String> {
-    label(owner, OWNER_MAX)
+pub fn owner_label(owner: OwnerName) -> Option<String> {
+    label(&owner.get()?, OWNER_MAX)
 }
 
 /// The cells of the bottom bar: the entry's, its owner, and today's (date,
@@ -156,71 +154,33 @@ pub(crate) fn info_cells(
     entry
 }
 
-/// Finds the name of a user; may block.
-type Lookup = Arc<dyn Fn(u32) -> Arc<str> + Send + Sync>;
-
-/// A user and the name found.
-type Answer = (u32, Arc<str>);
-
-/// The owner names the bottom bar shows, asked for one at a time as the
-/// cursor meets a new user, on a thread of their own: a slow directory
-/// service holds up neither the screen nor a listing.
+/// The owner names on the screen: they come some time after a listing, and
+/// the bottom bar has its own asked for as the cursor meets a new user.
 #[derive(Default)]
 pub struct Owners {
-    worker: Option<(Sender<u32>, Receiver<Answer>)>,
-    /// `None`: asked, no answer yet.
-    names: HashMap<u32, Option<Arc<str>>>,
+    /// Ask for the entry under the cursor.
+    follow: bool,
+    /// The names of the loader, and how many answers were drawn.
+    names: Option<OwnerNames>,
+    drawn: u64,
 }
 
 impl Owners {
-    fn start(lookup: Lookup) -> Owners {
-        let (ask, asked) = channel::<u32>();
-        let (tx, answers) = channel();
-        // (ends with the program, or once `ask` is dropped)
-        let work = move || {
-            for uid in asked {
-                if tx.send((uid, lookup(uid))).is_err() {
-                    return;
-                }
-            }
-        };
-        let started = std::thread::Builder::new()
-            .name("hdir-owner".into())
-            .spawn(work);
-        Owners {
-            worker: started.is_ok().then_some((ask, answers)),
-            names: HashMap::new(),
-        }
-    }
-
     /// The owner of `entry`, if known by now.
-    pub fn of<'a>(&'a self, entry: &'a Entry) -> Option<&'a str> {
-        let known = |uid| self.names.get(&uid)?.as_deref();
-        entry
-            .extra
-            .owner
-            .as_deref()
-            .or_else(|| entry.extra.uid.and_then(known))
+    pub fn of(&self, entry: &Entry) -> Option<OwnerName> {
+        let own = entry.extra.owner.clone().filter(|o| o.get().is_some());
+        own.or_else(|| self.names.as_ref()?.known(entry.extra.uid?))
     }
 
-    /// Ask for `uid` if nobody did, and take the answers in; `true` when one
-    /// came.
-    fn tick(&mut self, uid: Option<u32>) -> bool {
-        let Some((ask, answers)) = &self.worker else {
-            return false;
-        };
-        if let Some(uid) = uid
-            && !self.names.contains_key(&uid)
-        {
-            self.names.insert(uid, None);
-            let _ = ask.send(uid);
+    /// Ask for `uid`, the user under the cursor; `true` when an answer came
+    /// since the last time.
+    fn tick(&mut self, names: &OwnerNames, uid: Option<u32>) -> bool {
+        if let Some(uid) = uid.filter(|_| self.follow) {
+            names.ask(uid);
         }
-        let mut came = false;
-        for (uid, name) in answers.try_iter() {
-            self.names.insert(uid, Some(name));
-            came = true;
-        }
-        came
+        let answers = names.answers();
+        self.names = Some(names.clone());
+        std::mem::replace(&mut self.drawn, answers) != answers
     }
 }
 
@@ -229,7 +189,7 @@ impl crate::app::App {
     /// owner of the entry under the cursor.
     pub fn enable_host_info(&mut self) {
         self.set_host(Host::this());
-        self.owners = Owners::start(Arc::new(crate::panel::owner_for));
+        self.owners.follow = true;
     }
 
     /// Replace the computer named in front of the F-key bar.
@@ -240,7 +200,7 @@ impl crate::app::App {
     pub(crate) fn tick_owner(&mut self) -> bool {
         let current = self.panels[self.active].current();
         let uid = current.and_then(|e| e.extra.uid.filter(|_| e.extra.owner.is_none()));
-        self.owners.tick(uid)
+        self.owners.tick(self.loader.owners(), uid)
     }
 }
 

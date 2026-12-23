@@ -42,9 +42,9 @@ pub struct Extra {
     pub link: Option<Box<str>>,
     /// Owner user id (from the `lstat`); unix local listings only.
     pub uid: Option<u32>,
-    /// Owner name (the number when it has none), filled by the loader worker
-    /// only while some column set shows `owner`.
-    pub owner: Option<std::sync::Arc<str>>,
+    /// Owner name (the number when it has none), only while some column set
+    /// shows `owner`. It may come after the listing.
+    pub owner: Option<crate::owner::OwnerName>,
     /// No permission bits are known (an archive entry without a mode), as
     /// opposed to a real mode 000.
     pub no_mode: bool,
@@ -53,6 +53,13 @@ pub struct Extra {
     pub no_size: bool,
     /// Windows file attribute bits of a local listing; 0 elsewhere.
     pub attrs: u32,
+}
+
+impl Extra {
+    /// The owner name, if it is known by now.
+    pub fn owner_name(&self) -> Option<std::sync::Arc<str>> {
+        self.owner.as_ref()?.get()
+    }
 }
 
 /// What a panel's list is ordered by. Folders stay above files and `..` on
@@ -1348,26 +1355,27 @@ fn owner_cached(
     cache: &std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<str>>>,
     uid: u32,
     lookup: &dyn Fn(u32) -> Lookup,
-) -> std::sync::Arc<str> {
+) -> crate::owner::Found {
     use std::sync::Arc;
-    if let Some(n) = cache.lock().ok().and_then(|c| c.get(&uid).cloned()) {
-        return n;
+    if let Some(name) = cache.lock().ok().and_then(|c| c.get(&uid).cloned()) {
+        return crate::owner::Found { name, sure: true };
     }
-    let (name, keep): (Arc<str>, bool) = match lookup(uid) {
+    let (name, sure): (Arc<str>, bool) = match lookup(uid) {
         Lookup::Found(n) => (n.into(), true),
         Lookup::NotFound => (uid.to_string().into(), true),
         Lookup::Failed => (uid.to_string().into(), false),
     };
-    if keep && let Ok(mut c) = cache.lock() {
+    if sure && let Ok(mut c) = cache.lock() {
         c.insert(uid, Arc::clone(&name));
     }
-    name
+    crate::owner::Found { name, sure }
 }
 
 /// The user name of `uid` (the number when it has none), looked up once per
-/// process. Blocking: only loader workers call this, never the UI thread.
+/// process. Blocking: never on the UI thread, and a listing does not wait for
+/// it either ([`crate::owner::OwnerNames`]).
 #[cfg(unix)]
-pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
+pub fn owner_lookup(uid: u32) -> crate::owner::Found {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<u32, Arc<str>>>> = OnceLock::new();
@@ -1375,8 +1383,16 @@ pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
 }
 
 #[cfg(not(unix))]
+pub fn owner_lookup(uid: u32) -> crate::owner::Found {
+    crate::owner::Found {
+        name: uid.to_string().into(),
+        sure: true,
+    }
+}
+
+/// The name [`owner_lookup`] finds.
 pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
-    uid.to_string().into()
+    owner_lookup(uid).name
 }
 
 /// A non-zero `getpwuid_r` result: some systems and NSS backends report an
@@ -1708,17 +1724,18 @@ mod tests {
             }
         };
         let f = look(|| Lookup::Found("bob".into()));
-        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
-        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
+        assert_eq!(&*owner_cached(&cache, 1, &f).name, "bob");
+        assert_eq!(&*owner_cached(&cache, 1, &f).name, "bob");
         assert_eq!(n.get(), 1, "found is cached");
         let f = look(|| Lookup::NotFound);
-        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
-        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
+        assert_eq!(&*owner_cached(&cache, 2, &f).name, "2");
+        assert_eq!(&*owner_cached(&cache, 2, &f).name, "2");
         assert_eq!(n.get(), 1, "not found is cached");
         let f = look(|| Lookup::Failed);
-        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
-        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
+        assert_eq!(&*owner_cached(&cache, 3, &f).name, "3");
+        assert_eq!(&*owner_cached(&cache, 3, &f).name, "3");
         assert_eq!(n.get(), 2, "an error is retried next time");
+        assert!(!owner_cached(&cache, 3, &f).sure);
     }
 
     #[cfg(unix)]
