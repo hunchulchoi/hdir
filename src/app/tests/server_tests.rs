@@ -520,8 +520,10 @@ fn a_save_does_not_wait_on_the_ui_thread() {
         .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     h.app.tick();
     assert!(h.app.server_ui.form.as_ref().is_some_and(|f| f.saving));
+    // the keys are taken, and the form stays for the answer
     press(&mut h.app, KeyCode::Esc);
-    assert!(h.app.server_ui.form.is_none() && h.app.menu.is_some());
+    press(&mut h.app, KeyCode::Left);
+    assert!(h.app.server_ui.form.as_ref().is_some_and(|f| f.saving));
     assert!(started.elapsed() < Duration::from_secs(20));
     release.send(()).unwrap();
     until(&mut h.app, |a| !a.server_ui.busy());
@@ -595,11 +597,7 @@ fn quitting_waits_for_an_included_file_to_be_put_back() {
     keys(&mut h.app, "new");
     h.app
         .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-    let start = Instant::now();
-    while fs::read_to_string(&more).unwrap() == "Host web\n" {
-        assert!(start.elapsed() < Duration::from_secs(30), "not written");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    replaced(&more, "Host web\n");
     // ssh rejects the new one, then reads the old one
     let later = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -706,6 +704,22 @@ fn root_is_told_why_a_linked_config_is_left_alone() {
     assert_eq!(fs::read_to_string(&real).unwrap(), TWO);
 }
 
+/// Wait until a save has put something else than `old` in `path`, and give
+/// what it put there. While it is being replaced, Windows says the file is
+/// missing or in use: not yet.
+#[track_caller]
+fn replaced(path: &Path, old: &str) -> String {
+    let start = Instant::now();
+    loop {
+        match fs::read_to_string(path) {
+            Ok(text) if text != old => return text,
+            _ => {}
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "not written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// An included file written, and `ssh -G` not yet done.
 fn writing(h: &mut Home) -> (std::sync::mpsc::Sender<Ran>, PathBuf) {
     let more = h.ssh.with_file_name("more");
@@ -718,11 +732,7 @@ fn writing(h: &mut Home) -> (std::sync::mpsc::Sender<Ran>, PathBuf) {
     keys(&mut h.app, "new");
     h.app
         .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-    let start = Instant::now();
-    while fs::read_to_string(&more).unwrap() == "Host web\n" {
-        assert!(start.elapsed() < Duration::from_secs(30), "not written");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    replaced(&more, "Host web\n");
     (answer, more)
 }
 
@@ -744,12 +754,17 @@ fn quitting_gives_a_running_save_ten_seconds() {
 fn an_edit_during_a_save_that_hangs_is_refused_as_such() {
     let mut h = home("Include more\n");
     let (answer, more) = writing(&mut h);
+    press(&mut h.app, KeyCode::Esc);
+    assert!(h.app.server_ui.form.is_some(), "a save under way keeps it");
+    // one that hangs does not keep the user in the form
     h.app.server_ui.limit = Duration::ZERO;
     for _ in 0..5 {
         h.app.tick();
     }
-    let written = fs::read_to_string(&more).unwrap();
+    // (the replace is over: the new content could be read)
+    let written = replaced(&more, "Host web\n");
     press(&mut h.app, KeyCode::Esc);
+    assert!(h.app.server_ui.form.is_none());
     press(&mut h.app, KeyCode::Delete);
     let status = h.app.status.clone().unwrap_or_default();
     assert!(status.contains("이전 저장"), "{status}");
@@ -766,4 +781,19 @@ fn quitting_past_a_write_says_to_check_the_config() {
     let said = String::from_utf8(err).unwrap();
     assert!(said.contains("확인하세요"), "{said}");
     drop(answer);
+}
+
+#[test]
+fn a_save_that_was_stuck_starts_the_next_one_afresh() {
+    let mut h = home("Include more\n");
+    let (answer, _) = writing(&mut h);
+    h.app.server_ui.limit = Duration::ZERO;
+    until(&mut h.app, |a| {
+        a.server_ui.form.as_ref().is_some_and(|f| f.stuck)
+    });
+    answer.send(Ran::Failed("bad".into())).unwrap();
+    answer.send(Ran::Said(String::new())).unwrap();
+    until(&mut h.app, |a| !a.server_ui.busy());
+    let form = h.app.server_ui.form.as_ref().expect("the form stays");
+    assert!(!form.saving && !form.stuck, "{form:?}");
 }

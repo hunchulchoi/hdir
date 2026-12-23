@@ -104,14 +104,102 @@ fn real_of(path: &Path, euid: u32) -> Result<PathBuf, String> {
     }
 }
 
-fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::metadata(path) {
-        // (a pipe would be waited for)
-        Ok(m) if !m.is_file() => Err(io::Error::other("not a file")),
-        Ok(_) => fs::read(path).map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+/// The content of the file, `None` when there is none. On Windows a file
+/// being replaced (`ReplaceFileW`, ours or an editor's) is for a moment
+/// missing or in use: it is read again, and never taken for no file.
+pub(crate) fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // (elsewhere a rename leaves no gap)
+    if !cfg!(windows) {
+        return match contents_once(path, &mut false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        };
     }
+    steadily(
+        &mut |seen| contents_once(path, seen),
+        &|| replacing(path),
+        &|| std::thread::sleep(Duration::from_millis(30)),
+    )
+}
+
+/// `seen` is set when the file was found to be there.
+fn contents_once(path: &Path, seen: &mut bool) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    *seen = true;
+    // (a pipe would be waited for)
+    if !meta.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    fs::read(path)
+}
+
+/// Read a file that another program may be replacing just now: `None` when
+/// there is no file, `ResourceBusy` when it stayed out of reach.
+fn steadily<T>(
+    read: &mut dyn FnMut(&mut bool) -> io::Result<T>,
+    replacing: &dyn Fn() -> bool,
+    pause: &dyn Fn(),
+) -> io::Result<Option<T>> {
+    // Windows codes
+    const NOT_FOUND: i32 = 2;
+    const DENIED: i32 = 5;
+    const IN_USE: i32 = 32;
+    const TRIES: u32 = 5;
+    let mut seen = false;
+    let mut tries = 0;
+    loop {
+        let why = match read(&mut seen) {
+            Ok(got) => return Ok(Some(got)),
+            Err(why) => why,
+        };
+        match why.raw_os_error() {
+            // (in use or not to be opened: it is there)
+            Some(DENIED | IN_USE) => seen = true,
+            Some(NOT_FOUND) if seen || replacing() => {}
+            _ if why.kind() == io::ErrorKind::NotFound || why.raw_os_error() == Some(NOT_FOUND) => {
+                return Ok(None);
+            }
+            _ => return Err(why),
+        }
+        tries += 1;
+        if tries == TRIES {
+            let what = crate::i18n::t(
+                "파일을 바꾸는 중: 다시 시도하세요",
+                "the file is being replaced; try again",
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{what} ({why})"),
+            ));
+        }
+        pause();
+    }
+}
+
+/// What the name of the file that a replace of `target` moves aside starts
+/// with; six letters or digits follow.
+fn aside_prefix(target: &std::ffi::OsStr) -> OsString {
+    let mut prefix = OsString::from(".hdir-old-");
+    prefix.push(target);
+    prefix.push("-");
+    prefix
+}
+
+/// Whether a replace of `path` is under way: its old file is moved aside
+/// (`ReplaceFileW` has `path` missing only while that one is there). New
+/// content waiting to go in is no sign: it may be our own.
+pub(crate) fn replacing(path: &Path) -> bool {
+    let (Some(Ok(entries)), Some(name)) = (path.parent().map(fs::read_dir), path.file_name())
+    else {
+        return false;
+    };
+    let prefix = aside_prefix(name);
+    let prefix = prefix.as_encoded_bytes();
+    entries.flatten().any(|entry| {
+        let entry = entry.file_name();
+        let tail = entry.as_encoded_bytes().strip_prefix(prefix);
+        tail.is_some_and(|t| t.len() == 6 && t.iter().all(u8::is_ascii_alphanumeric))
+    })
 }
 
 /// Whether the job may still write: it is given up once it takes too long,
@@ -286,7 +374,7 @@ fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
     // a free name; the file made to find it is removed at once
     let old = tempfile::Builder::new()
-        .prefix(".hdir-old-")
+        .prefix(&aside_prefix(target.file_name().unwrap_or_default()))
         .tempfile_in(dir)?
         .into_temp_path()
         .to_path_buf();
@@ -379,17 +467,18 @@ fn replace_after(
     let at = |e| failed(real, e);
     make_folder(real).map_err(at)?;
     let old = fs::metadata(real).ok();
+    // the backups are got ready here and named only once the save is sure to
+    // happen: a refused or given up one leaves them as they were
+    let mut copies = Vec::new();
     if let Some(bytes) = &snap.bytes {
-        let save = |to: &Path| {
-            wanted()?;
-            let saved = prepared(to, bytes, None).and_then(|t| put(t, to));
-            saved.map_err(|e| failed(to, e))
-        };
         // the first one is never written again
-        if fs::symlink_metadata(backup).is_err() {
-            save(backup)?;
+        let first = fs::symlink_metadata(backup).is_err();
+        let first = first.then(|| backup.to_path_buf());
+        for to in first.into_iter().chain([rolling(backup)]) {
+            wanted()?;
+            let copy = prepared(&to, bytes, None).map_err(|e| failed(&to, e))?;
+            copies.push((copy, to));
         }
-        save(&rolling(backup))?;
     }
     let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
     meanwhile();
@@ -398,6 +487,9 @@ fn replace_after(
     // from here on the job cannot be given up
     if !gate.begin_write() {
         return Err(gave_up());
+    }
+    for (copy, to) in copies {
+        put(copy, &to).map_err(|e| failed(&to, e))?;
     }
     put(tmp, real).map_err(at)
 }
@@ -468,7 +560,8 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn visit(&mut self, path: &Path, conditional: bool) {
-        if fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        let replaced = cfg!(windows) && replacing(path);
+        if !replaced && fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return;
         }
         let real = match real_of(path, self.euid) {
@@ -483,7 +576,12 @@ impl Walk<'_> {
         let bytes = match contents(&real) {
             Ok(Some(b)) => b,
             Ok(None) => return,
-            Err(_) => return self.unsafe_to_run = true,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::ResourceBusy {
+                    self.refused.get_or_insert_with(|| failed(path, e));
+                }
+                return self.unsafe_to_run = true;
+            }
         };
         let text = String::from_utf8_lossy(&bytes);
         self.unsafe_to_run |= ssh_edit::has_match_exec(&text);
@@ -542,8 +640,8 @@ impl Walk<'_> {
             return self.unsafe_to_run = true;
         };
         for file in crate::servers::expand_glob(&pattern) {
+            // (a loop runs no command: ssh is left to say what it thinks)
             if self.stack.contains(&file) {
-                self.unsafe_to_run = true;
                 continue;
             }
             self.stack.push(file.clone());
@@ -1427,7 +1525,7 @@ mod tests {
         assert!(replace_after(&snap, &bak, b"new", &gate, &late).is_err());
         assert_eq!(text(&root), "old");
         let left = names(root.parent().unwrap());
-        assert_eq!(left, ["config", "config.bak", "config.bak.1"]);
+        assert_eq!(left, ["config"], "a job given up writes no backup");
     }
     /// hdir as root (a fake one: the files are ours, so their links are not
     /// root's) writes nothing for any change, and says why.
@@ -1598,5 +1696,136 @@ mod tests {
             let argv = check_argv(Path::new(given), "web");
             assert_eq!(argv[3], OsString::from(told), "{given}");
         }
+    }
+    /// What [`steadily`] makes of these answers, and how often it asked.
+    /// `Err(code)` is what the system says; the last answer stays.
+    fn steady(
+        answers: &[Result<&str, i32>],
+        replacing: bool,
+    ) -> (io::Result<Option<String>>, usize) {
+        let mut asked = 0;
+        let got = steadily(
+            &mut |_| {
+                let answer = answers[asked.min(answers.len() - 1)];
+                asked += 1;
+                answer
+                    .map(String::from)
+                    .map_err(io::Error::from_raw_os_error)
+            },
+            &|| replacing,
+            &|| {},
+        );
+        (got, asked)
+    }
+
+    // ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+    const GONE: i32 = 2;
+    const DENIED: i32 = 5;
+    const IN_USE: i32 = 32;
+
+    #[test]
+    fn a_file_being_replaced_is_read_again() {
+        for answers in [
+            &[Err(GONE), Ok("x")][..],
+            &[Err(IN_USE), Err(GONE), Ok("x")],
+            &[Err(DENIED), Ok("x")],
+        ] {
+            let (got, _) = steady(answers, true);
+            assert_eq!(got.unwrap().as_deref(), Some("x"), "{answers:?}");
+        }
+        // in use: it is there, whatever the folder shows
+        let (got, _) = steady(&[Err(IN_USE), Err(GONE), Ok("x")], false);
+        assert_eq!(got.unwrap().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_file_that_stays_away_in_a_replace_is_not_called_empty() {
+        for (answers, replacing) in [
+            (&[Err(IN_USE)][..], false),
+            (&[Err(DENIED)], false),
+            (&[Err(GONE)], true),
+            (&[Err(IN_USE), Err(GONE)], false),
+        ] {
+            let (got, asked) = steady(answers, replacing);
+            let why = got.unwrap_err();
+            assert_eq!(why.kind(), io::ErrorKind::ResourceBusy, "{answers:?}");
+            assert!(why.to_string().contains("다시"), "{why}");
+            assert_eq!(asked, 5);
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_missing() {
+        let (got, asked) = steady(&[Err(GONE)], false);
+        assert_eq!((got.unwrap(), asked), (None, 1));
+        // ERROR_PATH_NOT_FOUND, and anything else is said at once
+        let (got, asked) = steady(&[Err(123456)], true);
+        assert!(got.is_err() && asked == 1);
+    }
+
+    #[test]
+    fn a_replace_is_seen_by_the_file_it_moves_aside() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("config");
+        for name in [
+            "config.hdir-bak",
+            ".hdir-check-abc123",
+            // new content waiting to go in: the target is still there
+            ".hdir-abc123",
+            // of another file, and not a name hdir makes
+            ".hdir-old-more-abc123",
+            ".hdir-old-config-x-abc123",
+            ".hdir-old-config-abc12",
+        ] {
+            aged(t.path(), name, 0);
+        }
+        assert!(!replacing(&config));
+        // as `put` names it; it keeps the time of the old file
+        let mut name = aside_prefix(config.file_name().unwrap());
+        name.push("Ab12Cd");
+        assert_eq!(name, ".hdir-old-config-Ab12Cd");
+        aged(t.path(), name.to_str().unwrap(), 60 * 60);
+        assert!(replacing(&config));
+    }
+
+    /// A first add on Windows: the config is missing and the new content is
+    /// waiting beside it. That is our own save, not a replace.
+    #[test]
+    fn our_own_new_content_is_not_taken_for_a_replace() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("config");
+        let _new = prepared(&config, b"x", None).unwrap();
+        let got = steadily(
+            &mut |seen| contents_once(&config, seen),
+            &|| replacing(&config),
+            &|| {},
+        );
+        assert_eq!(got.unwrap(), None);
+    }
+    #[test]
+    fn a_refused_save_leaves_the_backups_as_they_were() {
+        let (_t, root) = home();
+        fs::write(&root, "old").unwrap();
+        let bak = root.with_file_name("config.bak");
+        fs::write(rolling(&bak), "earlier").unwrap();
+        // changed at the last moment
+        let theirs = || fs::write(&root, "theirs").unwrap();
+        let snap = read(&root).unwrap();
+        let gate = Gate::default();
+        assert!(replace_after(&snap, &bak, b"new", &gate, &theirs).is_err());
+        assert_eq!(text(&rolling(&bak)), "earlier");
+        assert_eq!(names(root.parent().unwrap()), ["config", "config.bak.1"]);
+    }
+
+    /// It runs no command: ssh is asked, and says what it thinks of it.
+    #[test]
+    fn a_config_that_includes_itself_is_still_checked() {
+        let (_t, root) = home();
+        fs::write(&root, "Include config\nHost a\n").unwrap();
+        let (run, asked) = says(Ran::Failed("Too many recursive includes".into()));
+        let why = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap_err();
+        assert!(!asked.lock().unwrap().is_empty());
+        assert!(why.contains("이미") && why.contains("recursive"), "{why}");
+        assert_eq!(text(&root), "Include config\nHost a\n");
     }
 }

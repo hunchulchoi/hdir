@@ -227,7 +227,21 @@ fn load_into(
         warnings.push(format!("include cycle skipped: {}", path.display()));
         return;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // on Windows a file being replaced is for a moment missing: read again
+    let bytes = if cfg!(windows) {
+        crate::ssh_store::contents(path)
+    } else {
+        std::fs::read(path).map(Some)
+    };
+    let text = match bytes {
+        Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+            warnings.push(format!("{}: {e}", path.display()));
+            return;
+        }
+        _ => None,
+    };
+    let Some(text) = text else {
         if path.exists() {
             warnings.push(format!("cannot read {}", path.display()));
         }
@@ -256,7 +270,8 @@ fn load_into(
     stack.push(canon);
     for inc in includes {
         for file in expand_glob(&inc) {
-            if file.is_file() {
+            let replaced = cfg!(windows) && crate::ssh_store::replacing(&file);
+            if file.is_file() || replaced {
                 load_into(&file, base_dir, depth + 1, stack, hosts, warnings);
             }
         }

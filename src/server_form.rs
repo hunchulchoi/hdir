@@ -44,6 +44,8 @@ pub struct ServerForm {
     pub error: Option<String>,
     /// A save is under way.
     pub saving: bool,
+    /// The save takes too long to be waited for: Esc works again.
+    pub stuck: bool,
 }
 
 const LABELS: usize = 5;
@@ -71,6 +73,7 @@ impl ServerForm {
             field: 0,
             error: None,
             saving: false,
+            stuck: false,
         }
     }
 
@@ -114,7 +117,9 @@ impl ServerForm {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Event {
-        if key.code == KeyCode::Esc {
+        // (while saving nothing is taken: what was typed stays for a
+        // refusal. A save that hangs can be left.)
+        if key.code == KeyCode::Esc && (!self.saving || self.stuck) {
             return Event::Cancel;
         }
         if self.saving {
@@ -173,7 +178,15 @@ pub fn render(frame: &mut Frame, form: &ServerForm, theme: &Theme) {
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let width = frame.area().width.min(WIDTH);
     let note = if form.saving {
-        Some(crate::i18n::t("저장 중…", "Saving…").to_string())
+        Some(if form.stuck {
+            crate::i18n::t(
+                "저장이 끝나지 않음 · Esc 닫기",
+                "The save has not finished · Esc close",
+            )
+            .to_string()
+        } else {
+            crate::i18n::t("저장 중…", "Saving…").to_string()
+        })
     } else {
         form.error.as_deref().map(crate::search_view::clean)
     };
@@ -289,12 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn while_saving_only_esc_does_anything() {
+    fn while_saving_no_key_does_anything() {
         let mut f = ServerForm::new(Target::Add, Fields::default());
         typed(&mut f, "web");
         f.saving = true;
         typed(&mut f, "x");
         assert_eq!(press(&mut f, KeyCode::Enter), Event::None);
+        // (what was typed would be lost)
+        assert_eq!(press(&mut f, KeyCode::Esc), Event::None);
         f.saving = false;
         assert_eq!(f.value(0), "web");
     }

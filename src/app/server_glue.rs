@@ -355,6 +355,7 @@ impl App {
         self.status = Some(why.to_string());
         if let Some(form) = self.server_ui.form.as_mut() {
             form.saving = false;
+            form.stuck = false;
             form.error = Some(why.to_string());
         }
     }
@@ -497,6 +498,7 @@ impl App {
                     && let Some(form) = self.server_ui.form.as_mut()
                 {
                     form.saving = true;
+                    form.stuck = false;
                 }
             }
         }
@@ -556,8 +558,14 @@ impl App {
             Err(TryRecvError::Empty) => {
                 let late = self.server_ui.since.elapsed() >= self.server_ui.limit;
                 // (one that is writing is waited for)
-                if !late || !self.server_ui.gate.cancel() {
+                if !late {
                     return false;
+                }
+                if !self.server_ui.gate.cancel() {
+                    // writing: the form may be left, the job stays
+                    let form = self.server_ui.form.as_mut();
+                    let form = form.filter(|f| f.saving && !f.stuck);
+                    return form.map(|f| f.stuck = true).is_some();
                 }
                 self.server_ui.job = None;
                 self.server_job_failed(crate::i18n::t(
@@ -721,6 +729,7 @@ impl App {
         if let Some(form) = self.server_ui.form.as_mut().filter(|f| f.saving) {
             if !ok {
                 form.saving = false;
+                form.stuck = false;
                 form.error = Some(status);
                 return;
             }
