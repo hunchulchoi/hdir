@@ -75,6 +75,7 @@ pub mod nerdfont;
 mod orphan;
 pub mod palette;
 pub mod panel;
+pub mod panels_layout;
 pub mod pattern;
 pub mod permdel;
 pub mod perms;
