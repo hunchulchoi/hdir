@@ -566,13 +566,19 @@ pub fn take_report(report: &Path) -> Option<String> {
     )
 }
 
+/// Leave a note in the cache folder `dir`.
+#[cfg(all(test, unix))]
+pub fn note_failure_in(dir: &Path) {
+    write_note(&dir.join("last-place-error"), "x").unwrap();
+}
+
 /// A new file each time: a link with that name is replaced, not followed.
 fn write_note(note: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let (Some(dir), Some(name)) = (note.parent(), note.file_name()) else {
         return Err("no name".into());
     };
-    crate::config::make_dir(dir)?;
+    crate::config::make_cache_dir(dir)?;
     let note = crate::config::real_dir(dir)?.join(name);
     let err = |e: std::io::Error| e.to_string();
     match std::fs::remove_file(&note) {
