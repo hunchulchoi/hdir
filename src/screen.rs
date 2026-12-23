@@ -644,6 +644,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Services => t("서비스", "Services"),
         Context::Favorites => t("즐겨찾기", "Favorites"),
         Context::Aliases => t("별칭", "Aliases"),
+        Context::Locations => t("드라이브·서버", "Drives & servers"),
     }
 }
 
@@ -690,7 +691,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
 /// The list of drives and servers (HDIR-306), for the help pages.
 pub fn location_help_lines() -> Vec<String> {
     let mut out = vec![format!("[{}]", t("드라이브·서버", "Drives & servers"))];
-    let rows: [(&str, &str); 2] = [
+    let rows: [(&str, &str); 6] = [
         (
             "\\ g d",
             t(
@@ -703,6 +704,34 @@ pub fn location_help_lines() -> Vec<String> {
             t(
                 "목록에서 글자를 치면 거르기",
                 "in that list: type to narrow",
+            ),
+        ),
+        (
+            "Tab",
+            t(
+                "추가·편집·삭제·에디터로 열기 (행에 따라)",
+                "add, edit, delete, open in editor (by row)",
+            ),
+        ),
+        (
+            "Delete",
+            t(
+                "ssh Host 삭제 (묻고, 기본은 취소)",
+                "delete an ssh Host (asks; Cancel first)",
+            ),
+        ),
+        (
+            "F4",
+            t(
+                "그 서버를 적은 파일의 줄을 에디터로",
+                "editor at the server's line in its file",
+            ),
+        ),
+        (
+            "\\ a e d o",
+            t(
+                "거르기 전이면 리더 메뉴로 같은 동작",
+                "before typing: the same from the leader menu",
             ),
         ),
     ];

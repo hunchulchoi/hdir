@@ -315,6 +315,9 @@ pub enum Context {
     Services,
     Favorites,
     Aliases,
+    /// The drives and servers list: only its leader menu (its keys are the
+    /// menu context's).
+    Locations,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -592,6 +595,8 @@ const MDIR_MENU: &[(Action, &[&str])] = &[
     (A::AddPairLabeled, &["P"]),
     // the aliases list: leave it and type the alias into the command line
     (A::CommandLine, &[":"]),
+    // the servers of the drives and servers list: their file in the editor
+    (A::Edit, &["F4"]),
     (A::Cancel, &["Esc", "F9"]),
 ];
 
@@ -902,6 +907,7 @@ pub struct KeysConfig {
     pub leader_services: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,
     pub leader_aliases: Option<toml::Value>,
+    pub leader_locations: Option<toml::Value>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).

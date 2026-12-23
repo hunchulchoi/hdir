@@ -11,15 +11,26 @@ use crate::drives::{Drive, Info};
 use crate::locations::{self, Row};
 use crate::start_files::Part;
 
-/// Threads reading for the list at once, those given up that still hang
-/// included: hung drives and files never pile up more than this.
-const MAX_WORKERS: usize = 8;
-/// Of them, at most this many ask drives: hung drives must not stop the
-/// mount list and the ssh config from being read.
-const MAX_DRIVE_WORKERS: usize = MAX_WORKERS - 2;
+/// Reads of the mount list, and of the ssh config, alive at once, those given
+/// up that still hang included. Past that none is started, and what was read
+/// last is shown.
+const MAX_READS: usize = 2;
+/// Threads asking drives at once: hung drives never pile up more than this.
+const MAX_DRIVE_WORKERS: usize = 6;
 
-/// One of the [`MAX_WORKERS`], free again when dropped.
-struct Worker(Arc<AtomicUsize>);
+/// A thread counted while it lives.
+pub(super) struct Worker(Arc<AtomicUsize>);
+
+impl Worker {
+    /// `None`: `count` is at `limit` already.
+    pub(super) fn start(count: &Arc<AtomicUsize>, limit: usize) -> Option<Worker> {
+        if count.load(Ordering::SeqCst) >= limit {
+            return None;
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(Worker(Arc::clone(count)))
+    }
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -33,8 +44,10 @@ pub(super) struct Places {
     list: Option<(Receiver<Option<Vec<Drive>>>, Instant)>,
     /// The one read of the ssh config under way.
     hosts: Option<(Receiver<Part>, Instant)>,
-    /// How many workers are alive.
-    workers: Arc<AtomicUsize>,
+    /// The threads alive: reading the mount list, the ssh config, a drive.
+    list_reads: Arc<AtomicUsize>,
+    host_reads: Arc<AtomicUsize>,
+    drive_asks: Arc<AtomicUsize>,
     /// The number of the latest question to a drive.
     asked: u64,
     info_tx: Sender<(PathBuf, u64, Info)>,
@@ -54,7 +67,9 @@ impl Default for Places {
         Places {
             list: None,
             hosts: None,
-            workers: Default::default(),
+            list_reads: Default::default(),
+            host_reads: Default::default(),
+            drive_asks: Default::default(),
             asked: 0,
             info_tx,
             info_rx,
@@ -79,13 +94,11 @@ fn same(a: &Row, b: &Row) -> bool {
 }
 
 impl Places {
-    /// A thread more, unless `limit` are alive.
-    fn worker(&self, limit: usize) -> Option<Worker> {
-        if self.workers.load(Ordering::SeqCst) >= limit {
-            return None;
-        }
-        self.workers.fetch_add(1, Ordering::SeqCst);
-        Some(Worker(Arc::clone(&self.workers)))
+    /// The reads of the mount list and of the ssh config that are alive.
+    #[cfg(all(test, unix))]
+    pub(super) fn live_reads(&self) -> (usize, usize) {
+        let count = |c: &Arc<AtomicUsize>| c.load(Ordering::SeqCst);
+        (count(&self.list_reads), count(&self.host_reads))
     }
 
     /// A drive that left the mount list is another one when it comes back:
@@ -109,7 +122,26 @@ impl App {
         self.menu = Some(self.location_menu(idx, String::new(), None));
     }
 
-    fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
+    /// The list with the cursor on the server `name`.
+    pub(super) fn location_menu_on(
+        &self,
+        panel: usize,
+        query: String,
+        name: Option<&str>,
+    ) -> OpenMenu {
+        let mut open = self.location_menu(panel, query, None);
+        if let MenuKind::Location { rows, .. } = &open.kind
+            && let Some(at) = rows.iter().position(|r| {
+                matches!(r, Row::Host { server, .. } | Row::Server { server, .. }
+                    if Some(server.name.as_str()) == name)
+            })
+        {
+            open.menu.cursor = at;
+        }
+        open
+    }
+
+    pub(super) fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
         let mut drives = self.drives.clone();
         for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
             if let Some(name) = self.places.names.get(&d.root) {
@@ -155,7 +187,10 @@ impl App {
             .and_then(|on| rows.iter().position(|r| same(r, on)))
             .unwrap_or(0);
         let rules = rows.iter().map(|r| *r == Row::Rule).collect();
-        let hint = crate::i18n::t("글자를 치면 거르기", "Type to narrow");
+        let hint = crate::i18n::t(
+            "글자를 치면 거르기 · Tab: 동작",
+            "Type to narrow · Tab: actions",
+        );
         let labels = locations::labels(&rows, &self.ssh_hosts);
         OpenMenu {
             menu: Menu::new(&title, labels, cursor)
@@ -168,7 +203,7 @@ impl App {
 
     /// Show the open list as things are now, narrowed by `query` (`None`: as
     /// before). `true` when it changed.
-    fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
+    pub(super) fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
         let Some(OpenMenu {
             menu,
             kind:
@@ -234,7 +269,7 @@ impl App {
         if self.places.list.as_ref().is_some_and(fresh) {
             return;
         }
-        let Some(done) = self.places.worker(MAX_WORKERS) else {
+        let Some(done) = Worker::start(&self.places.list_reads, MAX_READS) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -250,6 +285,17 @@ impl App {
         }
     }
 
+    /// Forget a read of the ssh config under way.
+    pub(super) fn drop_hosts_read(&mut self) {
+        self.places.hosts = None;
+    }
+
+    /// Read the ssh config again, whatever read is under way.
+    pub(super) fn read_hosts_anew(&mut self) {
+        self.drop_hosts_read();
+        self.read_hosts_again();
+    }
+
     /// As [`App::read_drive_list`], for the ssh config.
     fn read_hosts_again(&mut self) {
         let slow = self.drive_slow_after;
@@ -257,10 +303,8 @@ impl App {
         if self.ssh_config_path.is_none() || self.places.hosts.as_ref().is_some_and(fresh) {
             return;
         }
-        if let Some(rx) = self
-            .places
-            .worker(MAX_WORKERS)
-            .and_then(|w| self.reread_hosts(w))
+        if let Some(rx) =
+            Worker::start(&self.places.host_reads, MAX_READS).and_then(|w| self.reread_hosts(w))
         {
             self.places.hosts = Some((rx, Instant::now()));
         }
@@ -275,7 +319,7 @@ impl App {
             if self.places.asking.contains_key(root) || self.places.info.contains_key(root) {
                 continue;
             }
-            let Some(done) = self.places.worker(MAX_DRIVE_WORKERS) else {
+            let Some(done) = Worker::start(&self.places.drive_asks, MAX_DRIVE_WORKERS) else {
                 return;
             };
             self.places.asked += 1;
@@ -324,7 +368,7 @@ impl App {
                 Ok(Part::Hosts(hosts, warnings)) => {
                     self.places.hosts = None;
                     came = true;
-                    self.take_hosts(hosts, warnings);
+                    self.take_newer_hosts(hosts, warnings);
                 }
                 Ok(_) | Err(TryRecvError::Disconnected) => self.places.hosts = None,
                 Err(TryRecvError::Empty) => {}
@@ -339,9 +383,11 @@ impl App {
             }
             came = true;
             self.places.asking.remove(&root);
-            if let Some(name) = &info.name {
-                self.places.names.insert(root.clone(), name.clone());
-            }
+            match &info.name {
+                Some(name) => self.places.names.insert(root.clone(), name.clone()),
+                // the card is gone, and its name with it
+                None => self.places.names.remove(&root),
+            };
             self.places.info.insert(root, info);
         }
         // a thread is free for a drive that was over the cap
