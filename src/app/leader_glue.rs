@@ -24,6 +24,7 @@ impl App {
             || self.palette.is_some()
             || self.job_list.is_some()
             || self.splash.is_some()
+            || self.server_ui.form.is_some()
         {
             return None;
         }
@@ -53,7 +54,11 @@ impl App {
             return None;
         }
         if let Some(open) = &self.menu {
-            return matches!(open.kind, MenuKind::Favorites).then_some(Context::Favorites);
+            return match &open.kind {
+                MenuKind::Favorites => Some(Context::Favorites),
+                MenuKind::Location { query, .. } if query.is_empty() => Some(Context::Locations),
+                _ => None,
+            };
         }
         if self.follow_takes_keys() || self.du_takes_keys() || self.monitor_takes_keys() {
             return None;
@@ -166,6 +171,8 @@ impl App {
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
             (Context::Favorites, Cmd::Action(a)) => self.menu_action(a),
             (Context::Aliases, Cmd::Action(a)) => self.alias_action(a),
+            (Context::Locations, Cmd::Action(Action::Cancel)) => self.menu = None,
+            (Context::Locations, Cmd::Action(a)) => self.server_list_action(a),
             (Context::Panel, Cmd::Sort(key)) => self.sort_by(key),
             (Context::Panel, Cmd::SortReverse) => {
                 let now = self.active_panel().sort;

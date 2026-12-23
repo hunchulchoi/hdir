@@ -152,6 +152,9 @@ impl App {
         if self.job_list.is_some() {
             return true;
         }
+        if self.server_ui.form.is_some() {
+            return false;
+        }
         if let Some(v) = &self.alias_view {
             return v.form.is_none();
         }

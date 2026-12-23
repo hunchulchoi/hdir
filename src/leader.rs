@@ -73,10 +73,11 @@ pub struct Leader {
     pub services: Group,
     pub favorites: Group,
     pub aliases: Group,
+    pub locations: Group,
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 9] = [
+pub const MENUS: [(Context, &str); 10] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -86,6 +87,7 @@ pub const MENUS: [(Context, &str); 9] = [
     (Context::Services, "keys.leader_services"),
     (Context::Favorites, "keys.leader_favorites"),
     (Context::Aliases, "keys.leader_aliases"),
+    (Context::Locations, "keys.leader_locations"),
 ];
 
 /// A key as the menu sees it.
@@ -232,6 +234,13 @@ impl Cmd {
                             | A::AddLabeled
                             | A::AddPair
                             | A::AddPairLabeled
+                    )
+            }
+            (Context::Locations, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Cancel | A::AddLabeled | A::Rename | A::Delete | A::Edit
                     )
             }
             (Context::Aliases, Cmd::Action(a)) => {
@@ -807,6 +816,20 @@ fn aliases_menu() -> Group {
     ])
 }
 
+fn locations_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('4', A::Edit, "에디터", "Editor"),
+        f('8', A::Delete, "삭제", "Delete"),
+        f('9', A::Cancel, "닫기", "Close"),
+        named('a', A::AddLabeled, "추가", "Add"),
+        named('e', A::Rename, "편집", "Edit"),
+        named('d', A::Delete, "삭제", "Delete"),
+        named('o', A::Edit, "에디터로 열기", "Open in editor"),
+        named('x', A::Cancel, "닫기", "Close"),
+    ])
+}
+
 impl Leader {
     /// The built-in menu of a context; `None` for a context without one.
     pub fn default_menu(ctx: Context) -> Option<Group> {
@@ -820,6 +843,7 @@ impl Leader {
             Context::Services => Some(services_menu()),
             Context::Favorites => Some(favorites_menu()),
             Context::Aliases => Some(aliases_menu()),
+            Context::Locations => Some(locations_menu()),
             _ => None,
         }
     }
@@ -837,6 +861,7 @@ impl Leader {
             Context::Services => Some(&self.services),
             Context::Favorites => Some(&self.favorites),
             Context::Aliases => Some(&self.aliases),
+            Context::Locations => Some(&self.locations),
             _ => None,
         }
     }
@@ -851,6 +876,7 @@ impl Leader {
             Context::Services => &mut self.services,
             Context::Favorites => &mut self.favorites,
             Context::Aliases => &mut self.aliases,
+            Context::Locations => &mut self.locations,
             _ => &mut self.panel,
         }
     }
@@ -878,6 +904,7 @@ impl Default for Leader {
             services: services_menu(),
             favorites: favorites_menu(),
             aliases: aliases_menu(),
+            locations: locations_menu(),
         }
     }
 }
@@ -1109,6 +1136,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_services.as_ref(),
         cfg.leader_favorites.as_ref(),
         cfg.leader_aliases.as_ref(),
+        cfg.leader_locations.as_ref(),
     ];
     for ((ctx, name), value) in MENUS.into_iter().zip(tables) {
         let Some(value) = value else { continue };
@@ -1245,6 +1273,7 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
         (Context::Services, t("서비스", "Services")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
         (Context::Aliases, t("별칭", "Aliases")),
+        (Context::Locations, t("드라이브·서버", "Drives & servers")),
     ];
     let mut out = Vec::new();
     for (ctx, name) in views {
@@ -2095,7 +2124,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 15] = [
+    const SCREENS: [(Context, Context); 16] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -2105,6 +2134,7 @@ mod tests {
         (Context::Services, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
+        (Context::Locations, Context::Menu),
         // no menu: every function needs a plain key
         (Context::Tree, Context::Tree),
         (Context::Compare, Context::Compare),
@@ -2146,6 +2176,7 @@ mod tests {
                 (A::Delete, "favorites only: in their menu"),
                 (A::ItemUp, "favorites only: in their menu"),
                 (A::ItemDown, "favorites only: in their menu"),
+                (A::Edit, "the drives and servers list only: in its menu"),
             ],
             _ => &[],
         }

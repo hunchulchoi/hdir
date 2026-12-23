@@ -1,0 +1,746 @@
+//! The ssh config on disk (HDIR-307): find a host in it and its included
+//! files, change one of them safely, and ask `ssh -G` whether it still reads.
+//! Everything here blocks; call it on a worker.
+//!
+//! A write backs the file up (`config.bak`; an included file gets
+//! `.<name>.bak`, which no `Include *` picks up), then replaces it with a
+//! temporary file of the same folder. A file that changed since it was read
+//! is left alone.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::ssh_edit::{self, Block, Fields};
+
+/// What running the check gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ran {
+    Said(String),
+    Failed(String),
+    /// There is no ssh here.
+    Missing,
+}
+
+/// Runs an argv; tests inject fakes.
+pub type Runner = Arc<dyn Fn(&[OsString]) -> Ran + Send + Sync>;
+
+/// A file as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// As named.
+    pub path: PathBuf,
+    /// Where the links of `path` lead: the file that is written.
+    pub real: PathBuf,
+    /// `None`: there is no such file.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Where ssh reads a host first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+    pub file: PathBuf,
+    pub block: Block,
+    /// The file is included for some hosts only.
+    pub conditional: bool,
+    /// The file as it was read.
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Add(Fields),
+    Edit {
+        name: String,
+        new: Fields,
+        file: PathBuf,
+        /// The file as the form read it.
+        seen: Vec<u8>,
+    },
+    Delete {
+        name: String,
+        file: PathBuf,
+        seen: Vec<u8>,
+    },
+}
+
+/// OpenSSH's own limit is 16; hdir's list reads 8.
+const MAX_DEPTH: usize = 8;
+
+fn changed() -> String {
+    crate::i18n::t(
+        "다른 프로그램이 그사이 파일을 바꿔서 쓰지 않음",
+        "Not written: another program changed the file meanwhile",
+    )
+    .into()
+}
+
+fn failed(path: &Path, e: impl std::fmt::Display) -> String {
+    let p = path.display();
+    crate::tr!("{p}: {e}", "{p}: {e}")
+}
+
+/// Where the links of `path` lead, whether or not a file is there.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink()) {
+            return Ok(at);
+        }
+        let to = fs::read_link(&at)?;
+        at = match at.parent() {
+            Some(dir) => dir.join(to),
+            None => to,
+        };
+    }
+    Err(io::Error::other("too many links"))
+}
+
+fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::metadata(path) {
+        // (a pipe would be waited for)
+        Ok(m) if !m.is_file() => Err(io::Error::other("not a file")),
+        Ok(_) => fs::read(path).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn read(path: &Path) -> Result<Snapshot, String> {
+    let at = |e| failed(path, e);
+    let real = follow(path).map_err(at)?;
+    Ok(Snapshot {
+        path: path.to_path_buf(),
+        bytes: contents(&real).map_err(at)?,
+        real,
+    })
+}
+
+/// The folder of the file, private if it is made here.
+fn make_folder(path: &Path) -> io::Result<()> {
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    made.create(dir)
+}
+
+/// A temporary file beside `target` holding `bytes`, on the disk. It takes
+/// the mode and owner of `like`, else is for its owner only.
+fn prepared(
+    target: &Path,
+    bytes: &[u8],
+    like: Option<&fs::Metadata>,
+) -> io::Result<tempfile::NamedTempFile> {
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".hdir-")
+        .tempfile_in(dir.unwrap_or(Path::new(".")))?;
+    tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let file = tmp.as_file();
+        let mut mode = 0o600;
+        if let Some(old) = like {
+            let new = file.metadata()?;
+            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                // fails rather than change the owner
+                fchown(file, Some(old.uid()), Some(old.gid()))?;
+            }
+            mode = old.permissions().mode() & 0o7777;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = like;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+/// Move the temporary file onto `target`.
+#[cfg(not(windows))]
+fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    tmp.persist(target).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Some(dir) = target.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Windows: `ReplaceFileW` keeps the access list of the file that was there
+/// (OpenSSH refuses a config others may write).
+#[cfg(windows)]
+fn put(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    if !target.exists() {
+        return tmp.persist(target).map(drop).map_err(|e| e.error);
+    }
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    // (closed, or it cannot be moved)
+    let tmp = tmp.into_temp_path();
+    let (to, from) = (wide(target), wide(&tmp));
+    // SAFETY: both are NUL terminated and outlive the call; the rest is unused
+    let done = unsafe {
+        ReplaceFileW(
+            to.as_ptr(),
+            from.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Write `new` over the file of `snap`, unless it changed since. What it
+/// held goes to `backup` first.
+pub fn replace(snap: &Snapshot, backup: &Path, new: &[u8]) -> Result<(), String> {
+    let real = &snap.real;
+    let same = || -> Result<(), String> {
+        let now = read(&snap.path)?;
+        if now.real != *real || now.bytes != snap.bytes {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    same()?;
+    let at = |e| failed(real, e);
+    make_folder(real).map_err(at)?;
+    let old = fs::metadata(real).ok();
+    if let Some(bytes) = &snap.bytes {
+        let saved = prepared(backup, bytes, None).and_then(|t| put(t, backup));
+        saved.map_err(|e| failed(backup, e))?;
+    }
+    let tmp = prepared(real, new, old.as_ref()).map_err(at)?;
+    // (as late as can be)
+    same()?;
+    put(tmp, real).map_err(at)
+}
+
+/// Take back what [`replace`] wrote.
+fn undo(snap: &Snapshot, written: &[u8]) -> Result<(), String> {
+    let at = |e| failed(&snap.real, e);
+    if contents(&snap.real).map_err(at)?.as_deref() != Some(written) {
+        return Err(changed());
+    }
+    match &snap.bytes {
+        None => fs::remove_file(&snap.real).map_err(at),
+        Some(old) => {
+            let now = fs::metadata(&snap.real).ok();
+            let tmp = prepared(&snap.real, old, now.as_ref()).map_err(at)?;
+            put(tmp, &snap.real).map_err(at)
+        }
+    }
+}
+
+/// `config.bak` beside the config; an included file's is hidden, so that no
+/// `Include *` reads it.
+fn backup_path(file: &Path, root: &Path) -> PathBuf {
+    let mut name = OsString::new();
+    if file != root {
+        name.push(".");
+    }
+    name.push(file.file_name().unwrap_or_default());
+    name.push(".bak");
+    file.with_file_name(name)
+}
+
+/// The walk through the config and what it includes.
+struct Walk<'a> {
+    name: &'a str,
+    ssh_dir: &'a Path,
+    found: Option<Located>,
+    /// Reading the config may run a command, or not all of it is known.
+    unsafe_to_run: bool,
+    stack: Vec<PathBuf>,
+}
+
+impl Walk<'_> {
+    fn visit(&mut self, path: &Path, conditional: bool) {
+        let bytes = match contents(path) {
+            Ok(Some(b)) => b,
+            Ok(None) => return,
+            Err(_) => return self.unsafe_to_run = true,
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        self.unsafe_to_run |= ssh_edit::has_match_exec(&text);
+        let mut mine = ssh_edit::find(&text, self.name);
+        let clean = std::str::from_utf8(&bytes).is_ok();
+        if let Some(block) = &mut mine
+            && !clean
+        {
+            block.refuse.get_or_insert(ssh_edit::Refuse::Unclear);
+        }
+        let take = |walk: &mut Self, block| {
+            walk.found.get_or_insert_with(|| Located {
+                file: path.to_path_buf(),
+                block,
+                conditional,
+                bytes: bytes.clone(),
+            });
+        };
+        for inc in ssh_edit::includes(&text) {
+            // ssh reads in order: the block above this line comes first
+            if mine.as_ref().is_some_and(|b| b.line < inc.line)
+                && let Some(block) = mine.take()
+            {
+                take(self, block);
+            }
+            self.include(&inc.target, conditional || inc.inside);
+        }
+        if let Some(block) = mine {
+            take(self, block);
+        }
+    }
+
+    fn include(&mut self, target: &str, conditional: bool) {
+        let home = self.ssh_dir.parent();
+        let pattern = if target.contains(['$', '%']) {
+            None
+        } else if let Some(rest) = target.strip_prefix("~/") {
+            home.map(|h| h.join(rest))
+        } else if target.starts_with('~') {
+            None
+        } else {
+            Some(self.ssh_dir.join(target))
+        };
+        let Some(pattern) = pattern.filter(|_| self.stack.len() < MAX_DEPTH) else {
+            return self.unsafe_to_run = true;
+        };
+        for file in crate::servers::expand_glob(&pattern) {
+            if self.stack.contains(&file) {
+                self.unsafe_to_run = true;
+                continue;
+            }
+            self.stack.push(file.clone());
+            self.visit(&file, conditional);
+            self.stack.pop();
+        }
+    }
+}
+
+/// Where ssh reads `name` first, and whether running `ssh -G` on this config
+/// is not safe (`Match exec`, or a part that cannot be followed).
+pub fn locate(root: &Path, name: &str) -> (Option<Located>, bool) {
+    let mut walk = Walk {
+        name,
+        ssh_dir: root.parent().unwrap_or(Path::new(".")),
+        found: None,
+        unsafe_to_run: false,
+        stack: vec![root.to_path_buf()],
+    };
+    walk.visit(root, false);
+    (walk.found, walk.unsafe_to_run)
+}
+
+pub fn check_argv(config: &Path, name: &str) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = ["ssh", "-G", "-F"].map(Into::into).into();
+    argv.push(config.into());
+    argv.extend(["--".into(), name.into()]);
+    argv
+}
+
+/// The settings `ssh -G` (`said`) reads differently from `new`: another line
+/// of the config comes first.
+pub fn overridden(said: &str, new: &Fields) -> Vec<&'static str> {
+    let got = |key: &str| {
+        said.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+    };
+    let address = Some(new.address.as_str()).filter(|a| !a.contains('%'));
+    let mut out = Vec::new();
+    if let (Some(want), Some(got)) = (address.filter(|a| !a.is_empty()), got("hostname"))
+        && !want.eq_ignore_ascii_case(got)
+    {
+        out.push("HostName");
+    }
+    for (key, label, want) in [("user", "User", &new.user), ("port", "Port", &new.port)] {
+        if !want.is_empty() && got(key).is_some_and(|g| g != want) {
+            out.push(label);
+        }
+    }
+    out
+}
+
+pub fn system_runner() -> Runner {
+    Arc::new(|argv| {
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]).stdin(std::process::Stdio::null());
+        match cmd.output() {
+            Ok(o) if o.status.success() => Ran::Said(String::from_utf8_lossy(&o.stdout).into()),
+            Ok(o) => Ran::Failed(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(_) => Ran::Missing,
+        }
+    })
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(bytes).map_err(|_| ssh_edit::Refuse::Unclear.text().to_string())
+}
+
+pub fn conditional_text() -> &'static str {
+    crate::i18n::t(
+        "Match·Host 블록 안에서 Include된 파일",
+        "the file is included inside a Match or Host block",
+    )
+}
+
+/// The snapshot of the file the form read `name` from, if nothing of it has
+/// changed, and whether `ssh -G` must not run.
+fn as_seen(root: &Path, name: &str, file: &Path, seen: &[u8]) -> Result<(Snapshot, bool), String> {
+    let (found, unsafe_to_run) = locate(root, name);
+    let found = found.ok_or_else(changed)?;
+    if found.conditional {
+        return Err(conditional_text().into());
+    }
+    let snap = read(file)?;
+    if found.file != file || snap.bytes.as_deref() != Some(seen) {
+        return Err(changed());
+    }
+    Ok((snap, unsafe_to_run))
+}
+
+/// Make the change and check it. `Ok` with what there is to tell.
+pub fn apply(root: &Path, run: &Runner, op: &Op) -> Result<Option<String>, String> {
+    let (snap, unsafe_to_run, text, checked) = match op {
+        Op::Add(new) => {
+            let (found, unsafe_to_run) = locate(root, &new.name);
+            if found.is_some() {
+                return Err(ssh_edit::exists(&new.name));
+            }
+            let snap = read(root)?;
+            let old = utf8(snap.bytes.as_deref().unwrap_or_default())?;
+            let text = ssh_edit::add(old, new)?;
+            (snap, unsafe_to_run, text, (new.name.as_str(), Some(new)))
+        }
+        Op::Edit {
+            name,
+            new,
+            file,
+            seen,
+        } => {
+            let (snap, unsafe_to_run) = as_seen(root, name, file, seen)?;
+            if new.name != *name && locate(root, &new.name).0.is_some() {
+                return Err(ssh_edit::exists(&new.name));
+            }
+            let text = ssh_edit::edit(utf8(seen)?, name, new)?;
+            (snap, unsafe_to_run, text, (new.name.as_str(), Some(new)))
+        }
+        Op::Delete { name, file, seen } => {
+            let (snap, unsafe_to_run) = as_seen(root, name, file, seen)?;
+            let text = ssh_edit::delete(utf8(seen)?, name)?;
+            (snap, unsafe_to_run, text, (name.as_str(), None))
+        }
+    };
+    if snap.bytes.as_deref() == Some(text.as_bytes()) {
+        return Ok(None);
+    }
+    replace(&snap, &backup_path(&snap.path, root), text.as_bytes())?;
+    let skipped = |why: &str| {
+        Some(crate::tr!(
+            "ssh -G 확인 건너뜀 ({why})",
+            "not checked with ssh -G ({why})"
+        ))
+    };
+    if unsafe_to_run {
+        return Ok(skipped(crate::i18n::t(
+            "Match exec 또는 따라갈 수 없는 Include",
+            "Match exec, or an Include hdir cannot follow",
+        )));
+    }
+    let (name, new) = checked;
+    match run(&check_argv(root, name)) {
+        Ran::Missing => Ok(skipped(crate::i18n::t("ssh 없음", "no ssh here"))),
+        Ran::Failed(why) => {
+            undo(&snap, text.as_bytes())?;
+            Err(crate::tr!(
+                "ssh가 읽지 못해 되돌림: {why}",
+                "Put back, ssh cannot read it: {why}"
+            ))
+        }
+        Ran::Said(said) => {
+            let keys = new.map(|n| overridden(&said, n)).unwrap_or_default();
+            Ok((!keys.is_empty()).then(|| {
+                let keys = keys.join(", ");
+                crate::tr!(
+                    "주의: 앞선 설정이 우선함: {keys}",
+                    "note: an earlier setting wins: {keys}"
+                )
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn home() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("집 'h'/.ssh/config");
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        (t, root)
+    }
+
+    fn fields(name: &str, address: &str) -> Fields {
+        Fields {
+            name: name.into(),
+            address: address.into(),
+            ..Fields::default()
+        }
+    }
+
+    fn says(answer: Ran) -> (Runner, Arc<Mutex<Vec<Vec<OsString>>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let run: Runner = Arc::new(move |argv| {
+            log.lock().unwrap().push(argv.to_vec());
+            answer.clone()
+        });
+        (run, asked)
+    }
+
+    fn fine() -> Runner {
+        says(Ran::Said(String::new())).0
+    }
+
+    fn text(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn chmod(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_replace_backs_up_and_leaves_nothing_else() {
+        let (_t, root) = home();
+        fs::write(&root, "old").unwrap();
+        #[cfg(unix)]
+        chmod(&root, 0o640);
+        let bak = root.with_file_name("config.bak");
+        fs::write(&bak, "older").unwrap();
+        replace(&read(&root).unwrap(), &bak, b"new").unwrap();
+        assert_eq!((text(&root), text(&bak)), ("new".into(), "old".into()));
+        #[cfg(unix)]
+        assert_eq!((mode(&root), mode(&bak)), (0o640, 0o600));
+        assert_eq!(names(root.parent().unwrap()), ["config", "config.bak"]);
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_read_is_left_alone() {
+        let (_t, root) = home();
+        fs::write(&root, "old").unwrap();
+        let snap = read(&root).unwrap();
+        fs::write(&root, "theirs").unwrap();
+        let bak = root.with_file_name("config.bak");
+        assert!(replace(&snap, &bak, b"new").is_err());
+        assert_eq!(text(&root), "theirs");
+        assert!(!bak.exists());
+        // made meanwhile
+        fs::remove_file(&root).unwrap();
+        let snap = read(&root).unwrap();
+        fs::write(&root, "theirs").unwrap();
+        assert!(replace(&snap, &bak, b"new").is_err());
+        assert_eq!(text(&root), "theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_a_link_and_its_file_is_written() {
+        let (t, root) = home();
+        let target = t.path().join("dotfiles/ssh config");
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let bak = root.with_file_name("config.bak");
+        replace(&read(&root).unwrap(), &bak, b"new").unwrap();
+        assert!(fs::symlink_metadata(&root).unwrap().is_symlink());
+        assert_eq!(text(&target), "new");
+        // a link to a file not made yet
+        fs::remove_file(&target).unwrap();
+        replace(&read(&root).unwrap(), &bak, b"made").unwrap();
+        assert!(fs::symlink_metadata(&root).unwrap().is_symlink());
+        assert_eq!(text(&target), "made");
+    }
+
+    #[test]
+    fn a_first_host_makes_the_folder_and_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join(".ssh/config");
+        let note = apply(&root, &fine(), &Op::Add(fields("web", "w.example"))).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(text(&root), "Host web\n    HostName w.example\n");
+        #[cfg(unix)]
+        assert_eq!((mode(&root), mode(root.parent().unwrap())), (0o600, 0o700));
+    }
+
+    #[test]
+    fn a_host_of_an_included_file_is_changed_in_that_file() {
+        let (_t, root) = home();
+        let dir = root.parent().unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(&root, "Include d/*\nHost web\n HostName second\n").unwrap();
+        let work = dir.join("d/work");
+        fs::write(&work, "Host web\r\n HostName first\r\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        assert_eq!(
+            (found.file.as_path(), found.block.line),
+            (work.as_path(), 1)
+        );
+        let op = Op::Edit {
+            name: "web".into(),
+            new: fields("web", "new"),
+            file: found.file,
+            seen: found.bytes,
+        };
+        apply(&root, &fine(), &op).unwrap();
+        assert_eq!(text(&work), "Host web\r\n HostName new\r\n");
+        assert_eq!(text(&root), "Include d/*\nHost web\n HostName second\n");
+        // no Include picks the backup up
+        assert_eq!(names(&dir.join("d")), [".work.bak", "work"]);
+        assert_eq!(crate::servers::load_ssh_config(&root).0.len(), 2);
+    }
+
+    #[test]
+    fn a_host_of_a_file_included_for_some_hosts_is_marked() {
+        let (_t, root) = home();
+        fs::write(&root, "Match host x\n Include more\n").unwrap();
+        fs::write(root.with_file_name("more"), "Host web\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        assert!(found.conditional);
+        let op = Op::Delete {
+            name: "web".into(),
+            file: found.file,
+            seen: found.bytes,
+        };
+        assert!(apply(&root, &fine(), &op).is_err());
+        assert_eq!(text(&root.with_file_name("more")), "Host web\n");
+    }
+
+    #[test]
+    fn a_form_made_from_an_older_file_writes_nothing() {
+        let (_t, root) = home();
+        fs::write(&root, "Host web\n").unwrap();
+        let found = locate(&root, "web").0.unwrap();
+        fs::write(&root, "Host web\n User theirs\n").unwrap();
+        for op in [
+            Op::Edit {
+                name: "web".into(),
+                new: fields("web", "a"),
+                file: found.file.clone(),
+                seen: found.bytes.clone(),
+            },
+            Op::Delete {
+                name: "web".into(),
+                file: found.file.clone(),
+                seen: found.bytes.clone(),
+            },
+        ] {
+            assert!(apply(&root, &fine(), &op).is_err());
+        }
+        assert_eq!(text(&root), "Host web\n User theirs\n");
+    }
+
+    #[test]
+    fn a_name_taken_in_an_included_file_is_refused() {
+        let (_t, root) = home();
+        fs::write(&root, "Include more\n").unwrap();
+        fs::write(root.with_file_name("more"), "Host web\n").unwrap();
+        assert!(apply(&root, &fine(), &Op::Add(fields("web", "a"))).is_err());
+        assert_eq!(text(&root), "Include more\n");
+    }
+
+    #[test]
+    fn what_ssh_rejects_is_put_back() {
+        let (_t, root) = home();
+        fs::write(&root, "Host a\n").unwrap();
+        let (run, asked) = says(Ran::Failed("line 3: bad".into()));
+        let why = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap_err();
+        assert!(why.contains("line 3: bad"), "{why}");
+        assert_eq!(text(&root), "Host a\n");
+        assert_eq!(asked.lock().unwrap()[0], check_argv(&root, "web"));
+        // a file it made is taken away again
+        fs::remove_file(&root).unwrap();
+        assert!(apply(&root, &run, &Op::Add(fields("web", "w"))).is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn without_ssh_or_with_match_exec_the_check_is_skipped_with_a_note() {
+        let (_t, root) = home();
+        let note = apply(&root, &says(Ran::Missing).0, &Op::Add(fields("a", "")));
+        assert!(note.unwrap().is_some());
+        for (main, more) in [
+            ("Match exec \"true\"\n", ""),
+            ("Include more\n", "Match exec x\n"),
+            // an include that cannot be followed may hide one
+            ("Include ${X}/c\n", ""),
+        ] {
+            fs::write(&root, main).unwrap();
+            fs::write(root.with_file_name("more"), more).unwrap();
+            let (run, asked) = says(Ran::Failed("no".into()));
+            assert!(
+                apply(&root, &run, &Op::Add(fields("b", "")))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(asked.lock().unwrap().is_empty(), "{main}");
+        }
+    }
+
+    #[test]
+    fn a_setting_that_another_line_overrides_is_told() {
+        let new = Fields {
+            user: "me".into(),
+            port: "22".into(),
+            ..fields("web", "Web.Example")
+        };
+        assert!(overridden("hostname web.example\nuser me\nport 22\n", &new).is_empty());
+        assert_eq!(
+            overridden("hostname other\nuser root\nport 22\n", &new),
+            ["HostName", "User"]
+        );
+        let (_t, root) = home();
+        let run = says(Ran::Said("hostname other\n".into())).0;
+        let note = apply(&root, &run, &Op::Add(fields("web", "w"))).unwrap();
+        assert!(note.unwrap().contains("HostName"));
+        assert!(root.exists(), "kept: ssh reads it");
+    }
+
+    #[test]
+    fn the_check_names_the_file_and_the_host() {
+        let got = check_argv(Path::new("/a b/'c'/config"), "web");
+        assert_eq!(got, ["ssh", "-G", "-F", "/a b/'c'/config", "--", "web"]);
+    }
+}

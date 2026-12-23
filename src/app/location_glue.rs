@@ -67,7 +67,26 @@ impl App {
         self.read_hosts_again();
     }
 
-    fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
+    /// The list with the cursor on the server `name`.
+    pub(super) fn location_menu_on(
+        &self,
+        panel: usize,
+        query: String,
+        name: Option<&str>,
+    ) -> OpenMenu {
+        let mut open = self.location_menu(panel, query, None);
+        if let MenuKind::Location { rows, .. } = &open.kind
+            && let Some(at) = rows.iter().position(|r| {
+                matches!(r, Row::Host { server, .. } | Row::Server { server, .. }
+                    if Some(server.name.as_str()) == name)
+            })
+        {
+            open.menu.cursor = at;
+        }
+        open
+    }
+
+    pub(super) fn location_menu(&self, panel: usize, query: String, on: Option<&Row>) -> OpenMenu {
         let mut drives = self.drives.clone();
         for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
             if let Some(name) = self.places.names.get(&d.root) {
@@ -113,7 +132,10 @@ impl App {
             .and_then(|on| rows.iter().position(|r| same(r, on)))
             .unwrap_or(0);
         let rules = rows.iter().map(|r| *r == Row::Rule).collect();
-        let hint = crate::i18n::t("글자를 치면 거르기", "Type to narrow");
+        let hint = crate::i18n::t(
+            "글자를 치면 거르기 · Tab: 동작",
+            "Type to narrow · Tab: actions",
+        );
         let labels = locations::labels(&rows, &self.ssh_hosts);
         OpenMenu {
             menu: Menu::new(&title, labels, cursor)
@@ -126,7 +148,7 @@ impl App {
 
     /// Show the open list as things are now, narrowed by `query` (`None`: as
     /// before). `true` when it changed.
-    fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
+    pub(super) fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
         let Some(OpenMenu {
             menu,
             kind:
@@ -197,6 +219,17 @@ impl App {
         if started.is_ok() {
             self.places.list = Some((rx, Instant::now()));
         }
+    }
+
+    /// Forget a read of the ssh config under way.
+    pub(super) fn drop_hosts_read(&mut self) {
+        self.places.hosts = None;
+    }
+
+    /// Read the ssh config again, whatever read is under way.
+    pub(super) fn read_hosts_anew(&mut self) {
+        self.drop_hosts_read();
+        self.read_hosts_again();
     }
 
     fn read_hosts_again(&mut self) {

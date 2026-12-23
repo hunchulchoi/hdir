@@ -327,6 +327,14 @@ pub enum PendingAction {
         cwd: PathBuf,
         names: Vec<OsString>,
     },
+    /// Delete this `Host` of the ssh config? (Cancel is the default.)
+    ServerDelete {
+        panel: usize,
+        name: String,
+        file: PathBuf,
+        /// The file as it was when the question was asked.
+        seen: Vec<u8>,
+    },
     /// The aliases popup asked: delete this alias? (Cancel is the default.)
     AliasDelete {
         name: String,
@@ -486,6 +494,13 @@ enum MenuKind {
         panel: usize,
         query: String,
         rows: Vec<crate::locations::Row>,
+    },
+    /// What can be done with a row of that list (Tab).
+    ServerActions {
+        panel: usize,
+        query: String,
+        row: Option<crate::locations::Row>,
+        acts: Vec<server_glue::Act>,
     },
 }
 
@@ -2085,6 +2100,8 @@ pub struct App {
     /// The drives as last read.
     pub drives: Vec<crate::drives::Drive>,
     places: location_glue::Places,
+    /// The server form and its worker (HDIR-307).
+    pub(crate) server_ui: server_glue::ServerUi,
     pub drive_source: crate::drives::Source,
     pub drive_slow_after: Duration,
     /// Per panel: the local directory to return to with `:local`.
@@ -2596,6 +2613,7 @@ impl App {
             drives: Vec::new(),
             places: Default::default(),
             drive_source: crate::drives::Source::none(),
+            server_ui: Default::default(),
             drive_slow_after: Duration::from_millis(1500),
             local_cwds: [None, None],
             connecting: [None, None],
@@ -4610,6 +4628,7 @@ impl App {
             || self.jump.is_some()
             || self.job_list.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.props.open.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
@@ -5993,7 +6012,7 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
-        if self.location_menu_typed(&key) {
+        if self.server_list_key(&key) || self.location_menu_typed(&key) {
             return;
         }
         let in_favorites = matches!(
@@ -6097,6 +6116,10 @@ impl App {
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
                 }
+                return;
+            }
+            MenuKind::ServerActions { .. } => {
+                self.server_actions_event(event);
                 return;
             }
             MenuKind::Location { panel, rows, .. } => {
@@ -6425,6 +6448,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
@@ -6474,6 +6498,10 @@ impl App {
         }
         if self.dialog.is_some() {
             self.handle_dialog_key(key);
+            return;
+        }
+        if self.server_ui.form.is_some() {
+            self.handle_server_form_key(key);
             return;
         }
         // drawn over everything but a dialog, so it takes keys before the rest
@@ -7829,6 +7857,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
@@ -9016,6 +9045,7 @@ impl App {
         else {
             return;
         };
+        self.server_ui.editing = false;
         let (visual, editor) = &self.editor_vars;
         match editor::editor_argv_at(visual.as_deref(), editor.as_deref(), path, line) {
             Ok(argv) => {
@@ -11055,6 +11085,10 @@ impl App {
         } else {
             return;
         };
+        if std::mem::take(&mut self.server_ui.editing) {
+            // (after the editor: the list is read as it was saved)
+            self.server_ui.reread = true;
+        }
         let runner = Arc::clone(&self.editor_runner);
         let argv = job.argv;
         let discard = remote.is_some().then(|| Arc::clone(&self.discard_input));
@@ -11083,7 +11117,12 @@ impl App {
                 .is_some_and(|s| s.name == ctx.session.name)
                 && ctx.remote.parent() == Some(p.cwd.as_path())
         });
-        self.reload_after_op(job.panel, focus.then_some(job.name));
+        // (a server's file is not an entry to stand on)
+        let server = self.server_ui.reread;
+        self.reload_after_op(job.panel, (focus && !server).then_some(job.name));
+        if std::mem::take(&mut self.server_ui.reread) {
+            self.read_hosts_anew();
+        }
         let edited = outcome.as_ref().is_ok_and(Result::is_ok);
         let mut status = match outcome {
             Ok(Ok(())) => crate::tr!("편집 완료: {name}", "Edited: {name}"),
@@ -12580,6 +12619,7 @@ impl App {
             || self.palette.is_some()
             || self.dir_jump.is_some()
             || self.alias_view.is_some()
+            || self.server_ui.form.is_some()
         {
             // the popup takes every key: the list opens after it is closed
             return Some(crate::tr!(
@@ -13060,6 +13100,7 @@ impl App {
             | self.tick_restore()
             | self.tick_start_files()
             | self.tick_locations()
+            | self.tick_servers()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.tick_pack()
@@ -14052,6 +14093,7 @@ impl App {
             self.job_list.is_some(),
             self.alias_view.is_some(),
             self.props.open.is_some(),
+            self.server_ui.form.is_some(),
         ]
         .iter()
         .rev()
@@ -15544,6 +15586,18 @@ impl App {
                 self.delete_alias(&name);
             }
             (PendingAction::AliasDelete { .. }, _) => {}
+            (
+                PendingAction::ServerDelete {
+                    panel,
+                    name,
+                    file,
+                    seen,
+                },
+                result,
+            ) => {
+                let delete = result == DialogResult::Chosen(0);
+                self.answer_server_delete(panel, name, file, seen, delete);
+            }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Skip,
@@ -16021,6 +16075,9 @@ impl App {
                 &self.theme,
             );
         }
+        if let Some(form) = &self.server_ui.form {
+            crate::server_form::render(frame, form, &self.theme);
+        }
         let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {
             let mut keys = crate::alias_view::Keys::of(&self.settings.keymap);
@@ -16433,6 +16490,7 @@ mod hint_glue;
 mod leader_glue;
 mod location_glue;
 mod monitor_glue;
+mod server_glue;
 mod services_glue;
 mod start_glue;
 mod sudoedit_glue;
@@ -49352,6 +49410,8 @@ mod tests {
     mod leader_views;
     #[path = "location_tests.rs"]
     mod location_list;
+    #[path = "server_tests.rs"]
+    mod server_list;
     #[path = "third_tests.rs"]
     mod third_column;
     #[path = "trash_select_tests.rs"]

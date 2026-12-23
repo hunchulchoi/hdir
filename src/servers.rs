@@ -180,7 +180,7 @@ pub fn parse_ssh_config(text: &str, base_dir: &Path) -> (Vec<SshHost>, Vec<PathB
 }
 
 /// Expand `*`/`?`/`[..]` in any path component against the filesystem.
-fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
+pub(crate) fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
     let mut frontier = vec![PathBuf::new()];
     for comp in pattern.components() {
         let name = comp.as_os_str().to_string_lossy().into_owned();
@@ -198,6 +198,8 @@ fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
             let mut names: Vec<_> = rd
                 .flatten()
                 .map(|e| e.file_name())
+                // (as glob(3): a hidden file only when the pattern says so)
+                .filter(|f| name.starts_with('.') || !f.to_string_lossy().starts_with('.'))
                 .filter(|f| glob_match_impl(&name, &f.to_string_lossy(), false))
                 .collect();
             names.sort();
@@ -788,5 +790,18 @@ mod tests {
         .unwrap();
         assert_eq!(w.servers[1].match_glob.as_deref(), Some("stg-*"));
         assert_eq!(w.servers[0].port, Some(22));
+    }
+
+    /// As OpenSSH's glob: a `*` does not take a hidden file, such as the
+    /// backup left beside an included one.
+    #[test]
+    fn an_include_pattern_leaves_hidden_files_out() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("d")).unwrap();
+        fs::write(t.path().join("d/.a.bak"), "Host old\n").unwrap();
+        fs::write(t.path().join("d/a"), "Host new\n").unwrap();
+        let main = t.path().join("config");
+        fs::write(&main, "Include d/*\n").unwrap();
+        assert_eq!(aliases(&load_ssh_config(&main).0), ["new"]);
     }
 }

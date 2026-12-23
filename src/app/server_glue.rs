@@ -1,0 +1,554 @@
+//! Adding, changing and deleting servers from the location list (HDIR-307).
+//! Every read and write of the ssh config and of `config.toml` is on a
+//! worker, and the file is read again right before anything is done with it.
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use super::*;
+use crate::locations::Row;
+use crate::server_form::{Event as FormEvent, ServerForm, Target};
+use crate::servers::SshHost;
+use crate::ssh_edit::Fields;
+use crate::ssh_store::{self, Located, Op, Ran, Runner};
+
+/// What can be done with a row, in the order of the action menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Act {
+    Add,
+    Edit,
+    Delete,
+    Open,
+}
+
+impl Act {
+    fn label(self) -> &'static str {
+        let t = crate::i18n::t;
+        match self {
+            Act::Add => t("추가", "Add"),
+            Act::Edit => t("편집", "Edit"),
+            Act::Delete => t("삭제", "Delete"),
+            Act::Open => t("에디터로 열기", "Open in editor"),
+        }
+    }
+}
+
+/// Why a host is being looked up.
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    Menu,
+    Edit,
+    Delete,
+    Open,
+}
+
+enum Done {
+    Host {
+        want: Want,
+        name: String,
+        found: Option<Box<Located>>,
+    },
+    /// A `[[servers]]` entry of `config.toml`.
+    Entry {
+        name: String,
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    Wrote {
+        /// The row to stand on in the list.
+        name: String,
+        panel: usize,
+        deleted: bool,
+        result: Result<Option<String>, String>,
+        hosts: (Vec<SshHost>, Vec<String>),
+    },
+}
+
+pub(crate) struct ServerUi {
+    pub(crate) form: Option<ServerForm>,
+    /// Runs `ssh -G`.
+    pub(crate) run: Runner,
+    /// The panel and what was typed, to go back to the list.
+    back: (usize, String),
+    /// The one job under way.
+    job: Option<Receiver<Done>>,
+    /// The editor queued is for a server: read the hosts again after it.
+    pub(super) editing: bool,
+    pub(super) reread: bool,
+}
+
+impl Default for ServerUi {
+    fn default() -> Self {
+        ServerUi {
+            form: None,
+            run: Arc::new(|_| Ran::Missing),
+            back: (0, String::new()),
+            job: None,
+            editing: false,
+            reread: false,
+        }
+    }
+}
+
+fn busy_text() -> &'static str {
+    crate::i18n::t("작업 진행 중", "Operation in progress")
+}
+
+fn entry_text() -> &'static str {
+    crate::i18n::t(
+        "config.toml의 서버는 에디터에서만 고침 (F4)",
+        "A server of config.toml is changed in the editor only (F4)",
+    )
+}
+
+fn no_config() -> &'static str {
+    crate::i18n::t(
+        "홈 폴더를 몰라 ssh 설정을 쓸 수 없음",
+        "No home folder: there is no ssh config to write",
+    )
+}
+
+fn row_name(row: &Row) -> Option<&str> {
+    match row {
+        Row::Host { server, .. } | Row::Server { server, .. } => Some(&server.name),
+        _ => None,
+    }
+}
+
+impl App {
+    /// The open location list: its panel, query and the row under the cursor.
+    fn location_under_cursor(&self) -> Option<(usize, String, Option<Row>)> {
+        let open = self.menu.as_ref()?;
+        let MenuKind::Location { panel, query, rows } = &open.kind else {
+            return None;
+        };
+        Some((*panel, query.clone(), rows.get(open.menu.cursor).cloned()))
+    }
+
+    /// The keys of the location list that are not text. `true` = used up.
+    pub(super) fn server_list_key(&mut self, key: &KeyEvent) -> bool {
+        let Some((_, query, row)) = self.location_under_cursor() else {
+            return false;
+        };
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            self.open_server_actions(row);
+            return true;
+        }
+        // (a backslash after other text narrows: a path of Windows has one)
+        if query.is_empty() && self.open_leader(key, Context::Locations) {
+            return true;
+        }
+        // a character is always text, whatever the user bound it to
+        let text = matches!(key.code, KeyCode::Char(_))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if text {
+            return false;
+        }
+        match self.settings.keymap.lookup(Context::Menu, key) {
+            Some(a @ (Action::Delete | Action::Edit)) => {
+                self.server_list_action(a);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What the keys and the leader menu of the list run.
+    pub(super) fn server_list_action(&mut self, action: Action) {
+        let Some((_, _, row)) = self.location_under_cursor() else {
+            return;
+        };
+        let act = match action {
+            Action::AddLabeled => Act::Add,
+            Action::Rename => Act::Edit,
+            Action::Delete => Act::Delete,
+            Action::Edit => Act::Open,
+            _ => return,
+        };
+        self.server_act(act, row);
+    }
+
+    fn server_act(&mut self, act: Act, row: Option<Row>) {
+        match (act, row) {
+            (Act::Add, _) => self.open_server_form(Target::Add, Fields::default()),
+            (Act::Open, Some(Row::Server { server, .. })) => self.look_for_entry(server.name),
+            (_, Some(Row::Server { .. })) => self.status = Some(entry_text().into()),
+            (act, Some(Row::Host { server, .. })) => {
+                let want = match act {
+                    Act::Edit => Want::Edit,
+                    Act::Delete => Want::Delete,
+                    _ => Want::Open,
+                };
+                self.look_for_host(want, server.name);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab: what can be done with `row`. A host is read first.
+    fn open_server_actions(&mut self, row: Option<Row>) {
+        match &row {
+            Some(Row::Host { server, .. }) => {
+                self.look_for_host(Want::Menu, server.name.clone());
+            }
+            Some(Row::Server { .. }) => self.show_actions(vec![Act::Open, Act::Add], None),
+            _ => self.show_actions(vec![Act::Add], None),
+        }
+    }
+
+    fn show_actions(&mut self, acts: Vec<Act>, why: Option<String>) {
+        let Some((panel, query, row)) = self.location_under_cursor() else {
+            return;
+        };
+        let title = row.as_ref().and_then(row_name).map_or_else(
+            || crate::i18n::t("서버", "Servers").to_string(),
+            crate::search_view::clean,
+        );
+        let items = acts.iter().map(|a| a.label().to_string()).collect();
+        self.status = why;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(&title, items, 0),
+            kind: MenuKind::ServerActions {
+                panel,
+                query,
+                row,
+                acts,
+            },
+        });
+    }
+
+    /// An entry of the action menu was chosen, or it was closed.
+    pub(super) fn server_actions_event(&mut self, event: MenuEvent) {
+        let Some(MenuKind::ServerActions {
+            panel,
+            query,
+            row,
+            acts,
+        }) = self.menu.as_ref().map(|m| m.kind.clone())
+        else {
+            return;
+        };
+        let act = match event {
+            MenuEvent::Chosen(i) => acts.get(i).copied(),
+            MenuEvent::Cancelled => None,
+            _ => return,
+        };
+        self.status = None;
+        self.menu = Some(self.location_menu(panel, query, row.as_ref()));
+        if let Some(act) = act {
+            self.server_act(act, row);
+        }
+    }
+
+    fn spawn_server_job(&mut self, job: impl FnOnce() -> Done + Send + 'static) -> bool {
+        if self.server_ui.job.is_some() {
+            self.status = Some(busy_text().into());
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("hdir-servers".into());
+        let started = worker.spawn(move || {
+            let _ = tx.send(job());
+        });
+        match started {
+            Ok(_) => self.server_ui.job = Some(rx),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+        self.server_ui.job.is_some()
+    }
+
+    fn look_for_host(&mut self, want: Want, name: String) {
+        let Some(root) = self.ssh_config_path.clone() else {
+            self.status = Some(no_config().into());
+            return;
+        };
+        self.spawn_server_job(move || {
+            let found = ssh_store::locate(&root, &name).0.map(Box::new);
+            Done::Host { want, name, found }
+        });
+    }
+
+    /// The line of a `[[servers]]` entry as `config.toml` is now.
+    fn look_for_entry(&mut self, name: String) {
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        self.spawn_server_job(move || {
+            let (config, _) = config::load_config(Some(&dir));
+            let line = config
+                .servers
+                .iter()
+                .find(|c| c.host.is_some() && c.name.as_ref().or(c.host.as_ref()) == Some(&name))
+                .map(|c| c.line)
+                .filter(|&line| line > 0);
+            Done::Entry {
+                name,
+                file: config::config_file(&dir),
+                line,
+            }
+        });
+    }
+
+    fn open_server_form(&mut self, target: Target, fields: Fields) {
+        let Some((panel, query, _)) = self.location_under_cursor() else {
+            return;
+        };
+        if self.ssh_config_path.is_none() {
+            self.status = Some(no_config().into());
+            return;
+        }
+        self.menu = None;
+        self.status = None;
+        self.server_ui.back = (panel, query);
+        self.server_ui.form = Some(ServerForm::new(target, fields));
+    }
+
+    pub(super) fn handle_server_form_key(&mut self, key: KeyEvent) {
+        // a newline that was pasted does not save
+        let last = |f: &ServerForm| f.field == 4;
+        if self.burst
+            && key.code == KeyCode::Enter
+            && self.server_ui.form.as_ref().is_some_and(last)
+        {
+            return;
+        }
+        let Some(form) = self.server_ui.form.as_mut() else {
+            return;
+        };
+        match form.key(key) {
+            FormEvent::None => {}
+            FormEvent::Cancel => {
+                let name = match &form.target {
+                    Target::Edit { name, .. } => Some(name.clone()),
+                    Target::Add => None,
+                };
+                self.server_ui.form = None;
+                let (panel, query) = self.server_ui.back.clone();
+                self.menu = Some(self.location_menu_on(panel, query, name.as_deref()));
+            }
+            FormEvent::Save(new) => {
+                let row = new.name.clone();
+                let op = match form.target.clone() {
+                    Target::Add => Op::Add(new),
+                    Target::Edit { name, file, seen } => Op::Edit {
+                        name,
+                        new,
+                        file,
+                        seen,
+                    },
+                };
+                let panel = self.server_ui.back.0;
+                if self.write_servers(op, row, panel)
+                    && let Some(form) = self.server_ui.form.as_mut()
+                {
+                    form.saving = true;
+                }
+            }
+        }
+    }
+
+    fn write_servers(&mut self, op: Op, name: String, panel: usize) -> bool {
+        let Some(root) = self.ssh_config_path.clone() else {
+            return false;
+        };
+        let run = Arc::clone(&self.server_ui.run);
+        let lang = crate::i18n::lang();
+        let deleted = matches!(op, Op::Delete { .. });
+        self.spawn_server_job(move || {
+            crate::i18n::with_lang(lang, || Done::Wrote {
+                name,
+                panel,
+                deleted,
+                result: ssh_store::apply(&root, &run, &op),
+                hosts: crate::servers::load_ssh_config(&root),
+            })
+        })
+    }
+
+    /// The answer to the delete question.
+    pub(super) fn answer_server_delete(
+        &mut self,
+        panel: usize,
+        name: String,
+        file: PathBuf,
+        seen: Vec<u8>,
+        delete: bool,
+    ) {
+        if delete {
+            let op = Op::Delete {
+                name: name.clone(),
+                file,
+                seen,
+            };
+            self.write_servers(op, name.clone(), panel);
+        }
+        let query = self.server_ui.back.1.clone();
+        self.menu = Some(self.location_menu_on(panel, query, Some(&name)));
+    }
+
+    /// Take in what the worker did; `true` when the screen changed.
+    pub(super) fn tick_servers(&mut self) -> bool {
+        let Some(rx) = &self.server_ui.job else {
+            return false;
+        };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.server_ui.job = None;
+                self.server_ui.form = None;
+                return true;
+            }
+        };
+        self.server_ui.job = None;
+        match done {
+            Done::Host { want, name, found } => self.host_found(want, &name, found),
+            Done::Entry { name, file, line } => {
+                if self.answer_is_wanted(&name) {
+                    self.open_server_file(&file, line);
+                }
+            }
+            Done::Wrote {
+                name,
+                panel,
+                deleted,
+                result,
+                hosts,
+            } => self.servers_written(name, panel, deleted, result, hosts),
+        }
+        true
+    }
+
+    /// The list is still open on the row `name`: an answer that comes after
+    /// the user moved on is dropped.
+    fn answer_is_wanted(&self, name: &str) -> bool {
+        self.location_under_cursor()
+            .is_some_and(|(_, _, row)| row.as_ref().and_then(row_name) == Some(name))
+    }
+
+    fn host_found(&mut self, want: Want, name: &str, found: Option<Box<Located>>) {
+        if !self.answer_is_wanted(name) {
+            return;
+        }
+        let Some(found) = found else {
+            self.status = Some(crate::tr!(
+                "Host {name}이(가) 이제 없음",
+                "Host {name} is not there any more"
+            ));
+            self.read_hosts_anew();
+            return;
+        };
+        let refused = if found.conditional {
+            Some(ssh_store::conditional_text())
+        } else {
+            found.block.refuse.map(|r| r.text())
+        };
+        let refused = refused.map(|why| {
+            crate::tr!(
+                "에디터에서만 고칠 수 있음: {why}",
+                "Change it in the editor only: {why}"
+            )
+        });
+        match (want, refused) {
+            (Want::Menu, None) => {
+                self.show_actions(vec![Act::Add, Act::Edit, Act::Delete, Act::Open], None)
+            }
+            (Want::Menu, why) => self.show_actions(vec![Act::Open], why),
+            (Want::Open, _) => self.open_server_file(&found.file, Some(found.block.line)),
+            (_, Some(why)) => self.status = Some(why),
+            (Want::Edit, None) => {
+                let target = Target::Edit {
+                    name: name.to_string(),
+                    file: found.file,
+                    seen: found.bytes,
+                };
+                self.open_server_form(target, found.block.fields);
+            }
+            (Want::Delete, None) => self.ask_server_delete(name, found.file, found.bytes),
+        }
+    }
+
+    fn ask_server_delete(&mut self, name: &str, file: PathBuf, seen: Vec<u8>) {
+        let Some((panel, query, _)) = self.location_under_cursor() else {
+            return;
+        };
+        self.menu = None;
+        self.status = None;
+        self.server_ui.back = (panel, query);
+        let shown = crate::search_view::clean(name);
+        let message = vec![
+            crate::tr!("Host {shown}을(를) 삭제할까요?", "Delete Host {shown}?"),
+            crate::search_view::clean(&ui::tilde_path(&file)),
+        ];
+        let dialog = Dialog::danger_choice(
+            crate::i18n::t("서버 삭제", "Delete server"),
+            message,
+            crate::i18n::t("삭제", "Delete"),
+            crate::i18n::t("취소", "Cancel"),
+        )
+        .cut_lines(vec![1]);
+        self.dialog = Some((
+            dialog,
+            PendingAction::ServerDelete {
+                panel,
+                name: name.to_string(),
+                file,
+                seen,
+            },
+        ));
+    }
+
+    fn open_server_file(&mut self, file: &Path, line: Option<usize>) {
+        self.menu = None;
+        self.queue_edit_at(file, line);
+        self.server_ui.editing = self.pending_edit.is_some();
+    }
+
+    fn servers_written(
+        &mut self,
+        name: String,
+        panel: usize,
+        deleted: bool,
+        result: Result<Option<String>, String>,
+        (hosts, warnings): (Vec<SshHost>, Vec<String>),
+    ) {
+        // (a read that began before the write must not come after it)
+        self.drop_hosts_read();
+        self.take_hosts(hosts, warnings);
+        let ok = result.is_ok();
+        let status = match result {
+            Ok(note) => {
+                let shown = crate::search_view::clean(&name);
+                let mut done = if deleted {
+                    crate::tr!("삭제함: {shown}", "Deleted: {shown}")
+                } else {
+                    crate::tr!("저장함: {shown}", "Saved: {shown}")
+                };
+                if let Some(note) = note {
+                    done = format!("{done} · {note}");
+                }
+                done
+            }
+            Err(why) => why,
+        };
+        self.status = Some(status.clone());
+        if let Some(form) = self.server_ui.form.as_mut().filter(|f| f.saving) {
+            if !ok {
+                form.saving = false;
+                form.error = Some(status);
+                return;
+            }
+            self.server_ui.form = None;
+        } else if self.location_under_cursor().is_some() {
+            self.refresh_location_menu(None);
+            return;
+        }
+        if self.calm() {
+            let query = self.server_ui.back.1.clone();
+            // (the new row may not match what had been typed)
+            let query = if ok { String::new() } else { query };
+            self.menu = Some(self.location_menu_on(panel, query, Some(&name)));
+        }
+    }
+}
