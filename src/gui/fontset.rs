@@ -3,17 +3,22 @@
 //! own units, with the baseline of the main font.
 
 use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use anyhow::anyhow;
 use unicode_width::UnicodeWidthChar;
 
+use super::font::{Face, Find, FontChoice, Load, Os, choose_fonts, pick_face};
 use super::glyphs::{Glyph, GlyphSource};
 use super::grid::{CellSize, cell_width_px};
 use super::mask::Mask;
 
 /// A glyph bitmap is at most this many font heights on a side.
 const MAX_SIDE: u32 = 8;
+
+/// Faces of a collection that are looked at.
+const MAX_FACES: u32 = 256;
 
 /// A font file read on first use (once; a failure is remembered too).
 struct Lazy {
@@ -25,6 +30,113 @@ struct Lazy {
 /// characters never need a fallback font.
 fn draws(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && ch.width().is_some_and(|w| w > 0)
+}
+
+/// Parse a font file; of a collection, the face [`pick_face`] names; of a
+/// variable font, the regular weight.
+fn parse_font(data: Vec<u8>) -> Option<FontVec> {
+    unpanicked(|| {
+        let index = face_index(&data);
+        let mut font = FontVec::try_from_vec_and_index(data, index).ok()?;
+        // a variable font's default instance need not be the regular one; a
+        // static font has no such axis and stays as it is
+        font.set_variation(b"wght", 400.0);
+        Some(font)
+    })
+}
+
+/// A corrupt file must not take the window down: the font parser asserts on
+/// some of them (debug builds).
+fn unpanicked<T>(parse: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
+        .ok()
+        .flatten()
+}
+
+/// Whether `font` can size the cells: it has an `m` with a width and a shape.
+fn draws_text(font: &FontVec) -> bool {
+    let m = font.glyph_id('m');
+    m.0 != 0
+        && font.height_unscaled() > 0.0
+        && font.h_advance_unscaled(m) > 0.0
+        && font.outline(m).is_some()
+}
+
+/// A font from the bytes of a file, the way `how` says; the reason when it
+/// cannot draw text.
+pub fn load_font(data: Vec<u8>, how: Load) -> Result<FontVec, String> {
+    match how {
+        Load::AsIs => unpanicked(|| FontVec::try_from_vec_and_index(data, 0).ok()),
+        Load::Searched => parse_font(data),
+    }
+    .filter(|font| unpanicked(|| Some(draws_text(font))) == Some(true))
+    .ok_or_else(|| "not a font".to_string())
+}
+
+/// The bytes of a font file. A directory, a pipe or a device is not read.
+pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    // asked first: reading a pipe would wait for a writer
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a file"));
+    }
+    std::fs::read(path)
+}
+
+/// [`choose_fonts`] over real font data: each file is read by `read`, once,
+/// and the parsed font is what comes back.
+pub fn load_choice(
+    os: Os,
+    dirs: &[PathBuf],
+    custom: Option<&Path>,
+    find: Find,
+    read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+    warn: &mut dyn FnMut(String),
+) -> Option<FontChoice<FontVec>> {
+    let mut load = |path: &Path, how| {
+        read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| load_font(data, how))
+    };
+    choose_fonts(os, dirs, custom, find, &mut load, warn)
+}
+
+/// 0 for a plain font file.
+fn face_index(data: &[u8]) -> u32 {
+    let Some(count) = ttf_parser::fonts_in_collection(data) else {
+        return 0;
+    };
+    // the count comes from the file: not to be trusted
+    let faces: Vec<Face> = (0..count.min(MAX_FACES))
+        .map(|i| describe(data, i))
+        .collect();
+    pick_face(&faces)
+}
+
+fn describe(data: &[u8], index: u32) -> Face {
+    let Ok(face) = ttf_parser::Face::parse(data, index) else {
+        // never preferred over a face that can be read
+        return Face {
+            family: String::new(),
+            weight: u16::MAX,
+            italic: true,
+        };
+    };
+    let family: Vec<String> = face
+        .names()
+        .into_iter()
+        .filter(|n| {
+            matches!(
+                n.name_id,
+                ttf_parser::name_id::FAMILY | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+            )
+        })
+        .filter_map(|n| n.to_string())
+        .collect();
+    Face {
+        family: family.join(" "),
+        weight: face.weight().to_number(),
+        italic: face.is_italic() || face.is_oblique(),
+    }
 }
 
 /// Pixels from the top of a cell `px` high to the baseline of `main`.
@@ -44,16 +156,18 @@ pub struct FontSet {
 }
 
 impl FontSet {
-    /// Parse the font files (a collection's first face). Files that are not
+    /// Parse the font files (a collection's regular face). Files that are not
     /// fonts are skipped; it is an error when no regular font is left.
     pub fn new(regular: Vec<Vec<u8>>, bold: Vec<Vec<u8>>, px: u32) -> anyhow::Result<Self> {
         let parse = |files: Vec<Vec<u8>>| -> Vec<FontVec> {
-            files
-                .into_iter()
-                .filter_map(|data| FontVec::try_from_vec_and_index(data, 0).ok())
-                .collect()
+            files.into_iter().filter_map(parse_font).collect()
         };
-        let (regular, bold) = (parse(regular), parse(bold));
+        Self::from_fonts(parse(regular), parse(bold), px)
+    }
+
+    /// A set of fonts already loaded (see [`load_choice`]); it is an error
+    /// when there is no regular one.
+    pub fn from_fonts(regular: Vec<FontVec>, bold: Vec<FontVec>, px: u32) -> anyhow::Result<Self> {
         let main = regular
             .first()
             .ok_or_else(|| anyhow!("the main font cannot be parsed"))?;
@@ -84,9 +198,10 @@ impl FontSet {
     }
 
     /// Name a font to read when a character is missing from all the others
-    /// (Malgun Gothic is 13 MB and most text never needs it). `load` runs at
-    /// most once, on the window thread, in the middle of a paint: a one-time
-    /// stall of a few milliseconds is better than 13 MB resident all the time.
+    /// (Malgun Gothic is 13 MB, Apple SD Gothic Neo 55 MB, and not all text
+    /// needs one). `load` runs at most once, on the window thread, in the
+    /// middle of a paint: a one-time stall (under 100 ms for the larger file
+    /// on a Mac mini) rather than holding it for text that never asks.
     /// A failed load is remembered. It is not dropped again afterwards: that
     /// would mean re-reading it whenever text needs it.
     pub fn with_fallback(mut self, load: Box<dyn Fn() -> Option<Vec<u8>>>) -> Self {
@@ -105,9 +220,7 @@ impl FontSet {
             return None;
         }
         let font = if draws(ch) {
-            lazy.font.get_or_init(|| {
-                (lazy.load)().and_then(|d| FontVec::try_from_vec_and_index(d, 0).ok())
-            })
+            lazy.font.get_or_init(|| (lazy.load)().and_then(parse_font))
         } else {
             // zero width: use the font if something else already loaded it, but
             // never read 13 MB for a mark
@@ -213,6 +326,13 @@ mod tests {
     /// The same font with the square glyph for each of `chars` (ascending,
     /// all below U+AC00) and the Hangul rectangle for U+AC00.
     fn tiny_font_with(chars: &[char]) -> Vec<u8> {
+        tiny_font_named(chars, '가', None)
+    }
+
+    /// The same font with the Hangul rectangle for `hangul` and, if given, a
+    /// family name.
+    fn tiny_font_named(chars: &[char], hangul: char, family: Option<&str>) -> Vec<u8> {
+        let hangul = hangul as i32;
         fn be16(v: &mut Vec<u8>, x: i32) {
             v.extend_from_slice(&(x as i16).to_be_bytes());
         }
@@ -274,9 +394,9 @@ mod tests {
         // cmap format 4: 'm' -> 1, U+AC00 -> 2
         // one segment per character, then Hangul, then the end marker
         let mut starts: Vec<i32> = chars.iter().map(|&c| c as i32).collect();
-        starts.extend([0xAC00, 0xFFFF]);
+        starts.extend([hangul, 0xFFFF]);
         let mut deltas: Vec<i32> = chars.iter().map(|&c| 1 - c as i32).collect();
-        deltas.extend([2 - 0xAC00, 1]);
+        deltas.extend([2 - hangul, 1]);
         let segs = starts.len() as i32;
         let entry = segs.ilog2() as i32;
         let search = 2 * (1 << entry);
@@ -312,7 +432,7 @@ mod tests {
         be32(&mut cmap, 12);
         cmap.extend_from_slice(&sub);
 
-        let mut tables = [
+        let mut tables = vec![
             (*b"cmap", cmap),
             (*b"glyf", glyf),
             (*b"head", head),
@@ -321,9 +441,20 @@ mod tests {
             (*b"loca", loca),
             (*b"maxp", maxp),
         ];
+        if let Some(family) = family {
+            let text: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut name = Vec::new();
+            // one record: Windows, Unicode BMP, English, family
+            for v in [0, 1, 18, 3, 1, 0x409, 1, text.len() as i32, 0] {
+                be16(&mut name, v);
+            }
+            name.extend_from_slice(&text);
+            tables.push((*b"name", name));
+        }
         tables.sort_by_key(|t| t.0);
         let mut out = Vec::new();
         be32(&mut out, 0x0001_0000);
+        // search hints: nothing reads them
         for v in [tables.len() as i32, 64, 2, 48] {
             be16(&mut out, v);
         }
@@ -340,6 +471,247 @@ mod tests {
             out.resize(out.len().div_ceil(4) * 4, 0);
         }
         out
+    }
+
+    /// `tiny_font` as a variable font: its `wght` axis runs from 100 (the
+    /// default) to 900, where the square is 800 units wider.
+    fn tiny_variable_font() -> Vec<u8> {
+        let be = |values: &[i32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|&v| (v as u16).to_be_bytes())
+                .collect()
+        };
+        let mut fvar = be(&[1, 0, 16, 2, 1, 20, 0, 8]);
+        fvar.extend_from_slice(b"wght");
+        // min, default, max as 16.16; flags, name
+        fvar.extend(be(&[100, 0, 100, 0, 900, 0, 0, 256]));
+        // version, one axis, no shared tuples, 3 glyphs, short offsets
+        let mut gvar = be(&[1, 0, 1, 0, 0, 28, 3, 0, 0, 28]);
+        // only glyph 1 varies: 30 bytes
+        gvar.extend(be(&[0, 0, 15, 15]));
+        // one tuple at the axis maximum, with its own (all) points
+        gvar.extend(be(&[1, 10, 19, 0xA000, 0x4000]));
+        gvar.push(0);
+        // 4 points and 4 phantom points: x deltas as words, y deltas zero
+        gvar.push(0x47);
+        gvar.extend(be(&[0, 800, 800, 0, 0, 0, 0, 0]));
+        gvar.extend([0x87, 0]);
+        with_tables(tiny_font(), &[(*b"fvar", fvar), (*b"gvar", gvar)])
+    }
+
+    /// `font` with more tables.
+    fn with_tables(font: Vec<u8>, more: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let word = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap()) as usize;
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..count)
+            .map(|i| {
+                let at = 12 + 16 * i;
+                let (offset, len) = (word(at + 8), word(at + 12));
+                let tag = font[at..at + 4].try_into().unwrap();
+                (tag, font[offset..offset + len].to_vec())
+            })
+            .collect();
+        tables.extend_from_slice(more);
+        tables.sort_by_key(|t| t.0);
+        let mut out = font[..4].to_vec();
+        for v in [tables.len() as u16, 0, 0, 0] {
+            out.extend(v.to_be_bytes());
+        }
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            for v in [0, offset as u32, data.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            offset += data.len().div_ceil(4) * 4;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(4) * 4, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn a_variable_font_is_drawn_at_the_regular_weight() {
+        let width = |s: &FontSet| s.glyph('m', false, 1.0).unwrap().bitmap.w;
+        // wght 400 is 3/8 of the way: 500 + 300 units at 20 / 1000
+        let s = FontSet::new(vec![tiny_variable_font()], vec![], 20).unwrap();
+        assert_eq!(width(&s), 16);
+        assert_eq!(width(&set(20)), 10, "a static font is untouched");
+    }
+
+    /// A font collection of the given fonts.
+    fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+        let mut at = 12 + 4 * fonts.len();
+        let mut offsets = Vec::new();
+        let mut body = Vec::new();
+        for font in fonts {
+            let mut font = font.clone();
+            // table offsets count from the start of the file
+            let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+            for t in 0..tables {
+                let o = 12 + 16 * t + 8;
+                let old = u32::from_be_bytes(font[o..o + 4].try_into().unwrap());
+                font[o..o + 4].copy_from_slice(&(old + at as u32).to_be_bytes());
+            }
+            offsets.extend_from_slice(&(at as u32).to_be_bytes());
+            at += font.len();
+            body.extend(font);
+        }
+        let mut out = b"ttcf".to_vec();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+        out.extend(offsets);
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn the_korean_face_of_a_collection_is_loaded() {
+        let ttc = collection(&[
+            tiny_font_named(&['m'], '가', Some("Test CJK JP")),
+            tiny_font_named(&['m', 'x'], '가', Some("Test CJK KR")),
+        ]);
+        let s = FontSet::new(vec![ttc.clone()], vec![], 20).unwrap();
+        assert!(s.has('x'), "the main font");
+        let s = FontSet::new(vec![tiny_font()], vec![], 20)
+            .unwrap()
+            .with_fallback(Box::new(move || Some(ttc.clone())));
+        assert!(s.has('x'), "the fallback");
+    }
+
+    #[test]
+    fn the_users_file_is_loaded_as_it_is() {
+        let ttc = collection(&[
+            tiny_font_named(&['m'], '가', Some("Test CJK JP")),
+            tiny_font_named(&['m', 'x'], '가', Some("Test CJK KR")),
+        ]);
+        let set = |data: Vec<u8>, how| {
+            let font = load_font(data, how).expect("a font");
+            FontSet::from_fonts(vec![font], vec![], 20).unwrap()
+        };
+        let width = |s: &FontSet| s.glyph('m', false, 1.0).unwrap().bitmap.w;
+        // face 0 of a collection, the default instance of a variable font
+        assert!(!set(ttc.clone(), Load::AsIs).has('x'));
+        assert_eq!(width(&set(tiny_variable_font(), Load::AsIs)), 10);
+        // a searched font is picked
+        assert!(set(ttc.clone(), Load::Searched).has('x'));
+        assert_eq!(width(&set(tiny_variable_font(), Load::Searched)), 16);
+        // and so is the lazy fallback
+        let s = set(tiny_font(), Load::AsIs).with_fallback(Box::new(move || Some(ttc.clone())));
+        assert!(s.has('x'));
+    }
+
+    #[test]
+    fn a_font_that_cannot_draw_text_is_refused() {
+        let mut truncated = tiny_font();
+        truncated.truncate(truncated.len() / 2);
+        for how in [Load::AsIs, Load::Searched] {
+            assert!(load_font(tiny_font(), how).is_ok());
+            for bad in [b"not a font".to_vec(), Vec::new(), truncated.clone()] {
+                assert!(load_font(bad, how).is_err());
+            }
+            // it parses, but there is no `m` to size the cells by
+            assert!(load_font(tiny_font_for('x'), how).is_err());
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_read_as_a_font() {
+        let tmp = tempfile::tempdir().unwrap();
+        let why = read_file(tmp.path()).unwrap_err().to_string();
+        assert!(why.contains("not a file"), "{why}");
+    }
+
+    /// Choose among the files of `dir` as on a Mac, counting the reads.
+    fn choose_in(
+        dir: &Path,
+        custom: Option<&Path>,
+    ) -> (Option<FontChoice<FontVec>>, Vec<PathBuf>, Vec<String>) {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let mut warnings = Vec::new();
+        let choice = load_choice(
+            Os::Mac,
+            &[dir.to_path_buf()],
+            custom,
+            &|d, n| Some(d.join(n)).filter(|p| p.is_file()),
+            &|path| {
+                reads.borrow_mut().push(path.to_path_buf());
+                read_file(path)
+            },
+            &mut |w| warnings.push(w),
+        );
+        (choice, reads.into_inner(), warnings)
+    }
+
+    #[test]
+    fn a_corrupt_d2coding_gives_way_to_menlo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d2 = tmp.path().join("D2Coding-Ver1.3.2-20180524-all.ttc");
+        let menlo = tmp.path().join("Menlo.ttc");
+        std::fs::write(&d2, b"ttcf garbage").unwrap();
+        std::fs::write(&menlo, collection(&[tiny_font()])).unwrap();
+        let (choice, reads, warnings) = choose_in(tmp.path(), None);
+        let choice = choice.expect("Menlo");
+        let set = FontSet::from_fonts(choice.regular, choice.bold, 20).unwrap();
+        assert!(set.has('m'));
+        // each once, and the bytes that were checked are the ones used
+        assert_eq!(reads, vec![d2.clone(), menlo]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&d2.display().to_string()),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_users_file_that_is_no_font_gives_way_to_the_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp.path().join("내 글꼴.ttf");
+        std::fs::write(&mine, b"hello").unwrap();
+        std::fs::write(tmp.path().join("Menlo.ttc"), tiny_font()).unwrap();
+        let (choice, reads, warnings) = choose_in(tmp.path(), Some(&mine));
+        assert_eq!(choice.expect("Menlo").regular.len(), 1);
+        assert_eq!(reads.len(), 2);
+        assert!(warnings[0].contains("내 글꼴.ttf"), "{warnings:?}");
+        assert!(warnings[0].contains("not a font"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_corrupt_lazy_fallback_leaves_boxes() {
+        let s = set(20).with_fallback(Box::new(|| Some(b"ttcf garbage".to_vec())));
+        assert!(!s.has('x'));
+        assert!(s.glyph('x', false, 1.0).is_none());
+        assert!(s.has('m'));
+    }
+
+    #[test]
+    fn d2coding_on_a_mac_reads_the_hangul_font_only_for_a_missing_glyph() {
+        let have = [
+            Path::new("f").join("D2Coding.ttf"),
+            Path::new("f").join("AppleSDGothicNeo.ttc"),
+        ];
+        let exists = |p: &Path| have.iter().any(|h| h == p);
+        let find = |d: &Path, n: &str| Some(d.join(n)).filter(|p| exists(p));
+        let dirs = [PathBuf::from("f")];
+        let choice =
+            choose_fonts(Os::Mac, &dirs, None, &find, &mut |_, _| Ok(()), &mut |_| {}).unwrap();
+        assert!(choice.lazy.is_some(), "attached");
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = loads.clone();
+        // a main font with Hangul
+        let s = FontSet::new(vec![tiny_font_named(&['m'], '한', None)], vec![], 20)
+            .unwrap()
+            .with_fallback(Box::new(move || {
+                counter.set(counter.get() + 1);
+                Some(tiny_font_for('x'))
+            }));
+        assert!(s.has('m') && s.has('한'));
+        assert_eq!(loads.get(), 0);
+        assert!(s.has('x'), "what D2Coding lacks");
+        assert_eq!(loads.get(), 1);
     }
 
     fn set(px: u32) -> FontSet {
@@ -529,9 +901,9 @@ mod tests {
     #[test]
     fn installed_fonts_give_sane_cells() {
         let env = |k: &str| std::env::var(k).ok();
-        let (local, system) = super::super::font::font_dirs(&env);
+        use super::super::font::font_dirs;
         let mut checked = 0;
-        for dir in [local, system].into_iter().flatten() {
+        for dir in font_dirs(Os::Windows, &env, None) {
             for name in ["D2KodingLigatureNerdFontMono-Regular.ttf", "consola.ttf"] {
                 let Ok(data) = std::fs::read(dir.join(name)) else {
                     continue;

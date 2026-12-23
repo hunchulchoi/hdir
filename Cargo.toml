@@ -35,6 +35,8 @@ winit = { version = "0.30.13", optional = true }
 # backends are not behind features.
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 ab_glyph = { version = "0.2", optional = true }
+# the version ab_glyph uses: the face names of a font collection (see gui/fontset.rs)
+ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network", "user"] }
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
@@ -43,7 +45,7 @@ notify = "8.2.2"
 
 [features]
 # Native window front end (`hdir-gui`). Off by default so the TUI build stays small.
-gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph", "dep:ttf-parser", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [[bin]]
 name = "hdir-gui"
