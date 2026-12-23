@@ -2082,7 +2082,7 @@ pub struct App {
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
     /// Writes whose pane was closed before they ended: still to be told.
-    cron_orphans: Vec<Receiver<crate::cron_view::Done>>,
+    cron_orphans: Vec<crate::cron_view::PendingWrite>,
     /// How this computer's systemd is reached; tests put a fake here (a test
     /// build starts with one that has none). `None`: the real CLI.
     pub services_local: Option<Arc<dyn crate::services_run::Transport>>,

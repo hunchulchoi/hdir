@@ -170,7 +170,7 @@ fn a_job_is_typed_with_a_backslash_percent_and_saved() {
         fake.tab().unwrap(),
         "A=1\n# 날짜\n@daily date +\\%F \\ ㅇ\n"
     );
-    assert_eq!(app.status.as_deref(), Some("예약 작업 추가함: 날짜"));
+    assert_eq!(app.status.as_deref(), Some("예약 작업 추가함: @daily"));
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn close_over_a_write(app: &mut App, close: Action) -> String {
 fn a_write_that_ends_after_the_pane_is_closed_is_still_told() {
     let (fake, _t, _b, mut app) = open(JOB);
     let status = close_over_a_write(&mut app, Action::Cron);
-    assert_eq!(status, "예약 작업 끔: 백업");
+    assert_eq!(status, "예약 작업 끔: 1 * * * *");
     assert!(fake.tab().unwrap().contains("#hdir-off#"));
 }
 
@@ -398,7 +398,7 @@ fn its_warning_is_told_when_another_pane_took_the_place() {
     fake.state.lock().unwrap().warn = "Warning: Step size 90".into();
     let status = close_over_a_write(&mut app, Action::Services);
     assert!(
-        status.contains("백업") && status.contains("Warning: Step size 90"),
+        status.contains("1 * * * *") && status.contains("Warning: Step size 90"),
         "{status}"
     );
 }
@@ -409,7 +409,7 @@ fn its_failure_is_told_with_the_jobs_name() {
     fake.state.lock().unwrap().tab = Some(b"9 * * * * other\n".to_vec());
     let status = close_over_a_write(&mut app, Action::Cron);
     assert!(
-        status.contains("백업") && status.contains("바뀜"),
+        status.contains("1 * * * *") && status.contains("바뀜"),
         "{status}"
     );
     assert!(screen(&mut app, 120, 24).contains("예약 작업 저장 실패"));
@@ -431,7 +431,7 @@ fn a_result_from_a_closed_pane_leaves_a_new_form_alone() {
     assert!(app.cron_form.is_some());
     wait_for(&mut app, "the result", |a| a.status.is_some());
     assert!(app.cron_form.is_some());
-    assert_eq!(app.status.as_deref(), Some("예약 작업 끔: 백업"));
+    assert_eq!(app.status.as_deref(), Some("예약 작업 끔: 1 * * * *"));
 }
 
 // ---- quitting while a write runs, and the failure box

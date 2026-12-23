@@ -623,33 +623,39 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 | `a` | 추가 |
 | `e`, Enter | 편집 |
 | `t`, Space | 켜기/끄기 (끄면 `#hdir-off# `를 앞에 붙임) |
-| `d` | 삭제 (먼저 묻고, 기본은 취소. 위의 주석 줄은 남음) |
+| `d` | 삭제 (먼저 묻고, 기본은 취소. 바로 위의 이름 주석 한 줄도 함께 삭제) |
 | `r` | 새로고침 |
 | `f` | 전체 화면 |
 | `x`, Esc | 닫기 |
 
 - 같은 동작이 창 안에서 `\` 메뉴에도 있습니다(`[keys.leader_cron]`).
-- 일정을 입력하는 동안 뜻과 다음 실행 3번을 보여 주고, 틀리면 이유를 보여 줍니다. 명령의 `%`는 표준 입력이 되므로 글자로 쓰려면 `\%`입니다.
-- 고친 줄만 바뀌고 나머지는 바이트 그대로입니다. 쓰기 직전에 다시 읽어 그사이 바뀌었으면 쓰지 않고, 이전 내용을 이 컴퓨터의 캐시 폴더 `hdir/cron-backup/`에 본인만 읽을 수 있게(0600) 남긴 뒤 `crontab -`로 설치하고 다시 읽어 확인합니다. 백업은 20개까지 남습니다.
+- 일정을 입력하는 동안 뜻과 다음 실행 3번을 보여 주고, 틀리면 이유를 보여 줍니다. 명령의 `%`는 표준 입력이 되므로 글자로 쓰려면 `\%`입니다. 새로 입력한 명령에 `\` 없는 `%`가 있으면 저장하기 전에 한 번 묻습니다(기본은 취소).
+- 고친 줄만 바뀌고 나머지는 바이트 그대로입니다. 쓰기 직전에 다시 읽어 그사이 바뀌었으면 쓰지 않고, 이전 내용을 이 컴퓨터의 캐시 폴더 `hdir/cron-backup/`에 본인만 읽을 수 있게(0600) 남긴 뒤 `crontab -`로 설치하고 다시 읽어 확인합니다. 백업은 20개까지 남으며, **지운 작업의 명령(비밀번호가 들어 있으면 그것까지)도 백업에 남습니다.**
+- hdir끼리는 한 번에 하나씩 씁니다. `crontab -e` 같은 다른 프로그램과는 잠금이 없어, 마지막 확인과 설치 사이에 바뀐 내용은 덮어쓰이며 백업에도 없습니다.
+- 줄 끝이 CR(또는 글자 `\r`)인 줄이나 NUL 바이트가 있는 crontab은 읽기 전용입니다. Debian 12·Ubuntu 24.04의 `crontab -l`은 CR을 `\r` 두 글자로 내놓아, 다시 쓰면 내용이 바뀝니다. `crontab -e`로 고치세요.
+- 상태 줄과 실패 상자는 작업을 일정으로만 부릅니다(주석이나 명령은 쓰지 않음). 창 제목에는 누구의 crontab인지 사용자 이름이 나오며 root는 눈에 띄게 표시합니다.
 - 쓰는 중에 종료하려 하면 `confirm_quit`이 꺼져 있어도 묻습니다.
 - 빈 내용은 설치하지 않습니다. 마지막 작업을 직접 삭제할 때만 crontab이 비게 됩니다.
 - hdir가 읽을 수 없는 줄(예: `1~5`, `5-1`)은 읽기 전용으로 보여 줍니다.
 - 서버(ssh) 패널에서는 그 서버의 crontab을 읽기만 합니다. 다음 실행은 서버 시각으로 보여 줍니다. 편집은 다음 버전에서 됩니다.
-- macOS에서 "Operation not permitted"가 나오면 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근에서 터미널을 허용합니다.
+- macOS에서 "Operation not permitted"가 나오면 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근에서 터미널(또는 hdir.app)을 허용합니다.
 
 ### Scheduled jobs (crontab) pane
 
 Scheduled jobs pane (leader `\ x e`, command palette `Scheduled jobs`, bind `cron` under `[keys.bind]`; no default key): your crontab in the other panel's place, with on/off, the schedule in words, the next run and the command, and below them the comment above the entry and the schedule as written. `/etc/crontab`, `/etc/cron.d` and systemd timers (Linux) follow, read-only. macOS and Linux; on Windows the pane only says it is not supported.
 
-Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` before the line), `d` delete (asks, Cancel by default; the comment above stays), `r` reload, `f` full screen, `x` or Esc close. The same actions are in the `\` menu of the pane (`[keys.leader_cron]`).
+Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` before the line), `d` delete (asks, Cancel by default; the one comment line naming the job goes with it), `r` reload, `f` full screen, `x` or Esc close. The same actions are in the `\` menu of the pane (`[keys.leader_cron]`).
 
-- While a schedule is typed, its meaning and the next 3 runs are shown, or why it cannot be read. A `%` in a command starts its standard input; write `\%` for a percent sign.
-- Only the edited line changes, byte for byte. Right before writing, the crontab is read again and nothing is written if it changed; the old content is kept in `hdir/cron-backup/` in this computer's cache folder (0600, the last 20), installed with `crontab -`, then read back and checked.
+- While a schedule is typed, its meaning and the next 3 runs are shown, or why it cannot be read. A `%` in a command starts its standard input; write `\%` for a percent sign. A newly typed command with a bare `%` is asked about once before it is saved (Cancel by default).
+- Only the edited line changes, byte for byte. Right before writing, the crontab is read again and nothing is written if it changed; the old content is kept in `hdir/cron-backup/` in this computer's cache folder (0600, the last 20), installed with `crontab -`, then read back and checked. The backups keep the commands of deleted jobs too, **passwords in them included.**
+- Two hdir take turns writing. There is no lock against `crontab -e` or other programs: what they change between the last check and the install is overwritten, and is not in the backup either.
+- A crontab with a line ending in CR (or the two characters `\r`) or with a NUL byte is read-only: Debian 12 and Ubuntu 24.04 print a CR as `\r`, so writing it back would change it. Fix it with `crontab -e`.
+- Status lines and the failure box name a job by its schedule only, never by comment or command. The pane title says whose crontab it is, and marks root.
 - Quitting while a write is under way asks first, even with `confirm_quit = false`.
 - Empty content is never installed, except when you delete the last job.
 - Lines hdir cannot read (such as `1~5` or `5-1`) are shown read-only.
 - On a server (ssh) panel the server's crontab is read-only, with next runs in the server's time. Editing comes in the next version.
-- On macOS, if you see "Operation not permitted", allow the terminal under System Settings > Privacy & Security > Full Disk Access.
+- On macOS, if you see "Operation not permitted", allow the terminal (or hdir.app) under System Settings > Privacy & Security > Full Disk Access.
 
 ### 체크섬
 

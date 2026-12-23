@@ -13,7 +13,7 @@ use crate::cron_schedule::{Dst, parse_offset};
 use crate::cron_sys::{
     Family, Read, SystemJob, Timer, WriteRefusal, backup_name, check_install, check_unchanged,
     classify_read, cron_d_name, install_error, install_stdin_args, install_warning, list_args,
-    parse_system_crontab, parse_timers, timers_args, verify,
+    parse_system_crontab, parse_timers, timers_args, unwritable, verify,
 };
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
@@ -32,6 +32,14 @@ pub struct System {
     /// A server's offset from UTC, seconds; `None` for this computer.
     pub offset: Option<i64>,
     pub dst: Dst,
+    /// Whose crontab this is.
+    pub user: Option<User>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub name: String,
+    pub root: bool,
 }
 
 impl Default for System {
@@ -42,6 +50,7 @@ impl Default for System {
             notes: Vec::new(),
             offset: None,
             dst: Dst::CatchUp,
+            user: None,
         }
     }
 }
@@ -51,7 +60,7 @@ pub trait Runner: Send + Sync {
     /// `crontab -l`.
     fn list(&self, cancel: &AtomicBool) -> CmdOutput;
     /// `crontab -` with `content` on stdin.
-    fn install(&self, content: &[u8], cancel: &AtomicBool) -> CmdOutput;
+    fn install(&self, content: &[u8], cancel: &AtomicBool) -> Result<CmdOutput, String>;
     fn system(&self, cancel: &AtomicBool) -> System;
     /// The server this is about (`None`: this computer).
     fn host(&self) -> Option<String> {
@@ -79,8 +88,8 @@ impl Runner for Unavailable {
             stderr: b"hdir: crontab not found".to_vec(),
         }
     }
-    fn install(&self, _content: &[u8], c: &AtomicBool) -> CmdOutput {
-        self.list(c)
+    fn install(&self, _content: &[u8], c: &AtomicBool) -> Result<CmdOutput, String> {
+        Ok(self.list(c))
     }
     fn system(&self, _c: &AtomicBool) -> System {
         System::default()
@@ -164,23 +173,16 @@ impl Runner for LocalRunner {
         run_capped(&argv, READ_TIMEOUT, cancel, OUTPUT_CAP)
     }
 
-    fn install(&self, content: &[u8], cancel: &AtomicBool) -> CmdOutput {
-        let stdin = tempfile::tempfile().and_then(|mut f| {
-            f.write_all(content)?;
-            f.rewind()?;
-            Ok(f)
-        });
-        match stdin {
-            Ok(f) => {
-                let argv = Self::argv(&self.crontab, &install_stdin_args());
-                run_through_files(&argv, Some(f), INSTALL_TIMEOUT, Some(cancel), false).0
-            }
-            Err(e) => CmdOutput {
-                code: None,
-                stdout: Vec::new(),
-                stderr: e.to_string().into_bytes(),
-            },
-        }
+    fn install(&self, content: &[u8], cancel: &AtomicBool) -> Result<CmdOutput, String> {
+        let stdin = tempfile::tempfile()
+            .and_then(|mut f| {
+                f.write_all(content)?;
+                f.rewind()?;
+                Ok(f)
+            })
+            .map_err(|e| e.to_string())?;
+        let argv = Self::argv(&self.crontab, &install_stdin_args());
+        Ok(run_through_files(&argv, Some(stdin), INSTALL_TIMEOUT, Some(cancel), false).0)
     }
 
     fn system(&self, cancel: &AtomicBool) -> System {
@@ -196,6 +198,7 @@ impl Runner for LocalRunner {
             } else {
                 Dst::Clock
             },
+            user: effective_user(),
             ..System::default()
         };
         let mut names: Vec<OsString> = match std::fs::read_dir(etc.join("cron.d")) {
@@ -248,6 +251,21 @@ impl Runner for LocalRunner {
     }
 }
 
+#[cfg(unix)]
+fn effective_user() -> Option<User> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    Some(User {
+        name: crate::panel::owner_for(uid).to_string(),
+        root: uid == 0,
+    })
+}
+
+#[cfg(not(unix))]
+fn effective_user() -> Option<User> {
+    None
+}
+
 /// The most system files read.
 const MAX_FILES: usize = 200;
 
@@ -267,9 +285,18 @@ fn add_timers(out: &mut System, o: &CmdOutput, user: bool) {
     });
 }
 
-/// What the server prints for [`REMOTE_SCRIPT`]: its offset, its family and
-/// each system file, all NUL-ended.
+/// What the server prints for [`REMOTE_SCRIPT`]: its offset, its family,
+/// the user (number and name) and each system file, all NUL-ended.
 pub fn parse_remote_system(out: &[u8]) -> System {
+    // past the cap the script stopped: keep what is whole
+    let cut = out.len() > REMOTE_CAP;
+    let out = if cut {
+        let kept = &out[..REMOTE_CAP];
+        let end = kept.iter().rposition(|c| *c == 0).map_or(0, |i| i + 1);
+        &kept[..end]
+    } else {
+        out
+    };
     let mut parts = out.split(|c| *c == 0);
     let offset = parts
         .next()
@@ -278,8 +305,19 @@ pub fn parse_remote_system(out: &[u8]) -> System {
         Some(p) if p.starts_with(b"debian") => Family::Debian,
         _ => Family::Cronie,
     };
+    let user = parts.next().and_then(|p| {
+        let text = String::from_utf8_lossy(p);
+        let mut lines = text.lines();
+        let uid = lines.next()?;
+        let name = lines.next().filter(|n| !n.is_empty())?;
+        Some(User {
+            name: name.to_string(),
+            root: uid == "0",
+        })
+    });
     let mut system = System {
         offset,
+        user,
         ..System::default()
     };
     while let (Some(name), Some(text)) = (parts.next(), parts.next()) {
@@ -292,14 +330,22 @@ pub fn parse_remote_system(out: &[u8]) -> System {
             system.jobs.extend(parse_system_crontab(&name, text));
         }
     }
+    if cut {
+        system.notes.push(crate::tr!(
+            "서버의 시스템 파일이 너무 커서 잘림: 일부만 보임",
+            "The server's system files are too large and were cut: only some are shown"
+        ));
+    }
     system
 }
 
-/// Reads only: `date +%z`, the family and the system files.
-pub const REMOTE_SCRIPT: &[u8] = b"LC_ALL=C; export LC_ALL; date +%z; printf '\\0'; \
-[ -f /etc/debian_version ] && echo debian; printf '\\0'; \
+/// Reads only: `date +%z`, the family, the user and the system files, no more
+/// than [`REMOTE_CAP`] (and one byte, which says there was more).
+pub const REMOTE_SCRIPT: &[u8] = b"LC_ALL=C; export LC_ALL; { date +%z; printf '\\0'; \
+[ -f /etc/debian_version ] && echo debian; printf '\\0'; id -u; id -un; printf '\\0'; \
 for f in /etc/crontab /etc/cron.d/*; do [ -f \"$f\" ] || continue; \
-printf '%s\\0' \"$f\"; head -c 1048576 \"$f\" | tr -d '\\000'; printf '\\0'; done; exit 0";
+printf '%s\\0' \"$f\"; head -c 1048576 \"$f\" | tr -d '\\000'; printf '\\0'; done; \
+} | head -c 4194305; exit 0";
 
 /// A server's cron, read-only in this version.
 pub struct RemoteRunner {
@@ -332,12 +378,8 @@ impl Runner for RemoteRunner {
         out
     }
 
-    fn install(&self, _content: &[u8], _cancel: &AtomicBool) -> CmdOutput {
-        CmdOutput {
-            code: None,
-            stdout: Vec::new(),
-            stderr: self.read_only().unwrap_or_default().into_bytes(),
-        }
+    fn install(&self, _content: &[u8], _cancel: &AtomicBool) -> Result<CmdOutput, String> {
+        Err(self.read_only().unwrap_or_default())
     }
 
     fn system(&self, cancel: &AtomicBool) -> System {
@@ -392,7 +434,7 @@ pub fn read(r: &dyn Runner, cancel: &AtomicBool) -> Read {
 pub enum WriteError {
     /// Nothing was written.
     Refused(WriteRefusal),
-    /// Nothing was written: the writing thread did not start.
+    /// Nothing was written: the writing thread or `crontab` did not start.
     NotStarted(String),
     /// Nothing was written: no backup could be made.
     Backup(String),
@@ -441,8 +483,48 @@ pub struct Written {
 pub const KEEP_BACKUPS: usize = 20;
 const BACKUP_PREFIX: &str = "crontab-";
 
-/// Keep `bytes` in a new 0600 file of `dir`, and drop the oldest ones.
+/// The lock file of the writes of this user.
+/// One for each user: under `sudo` the folder may be the user's, and a file
+/// of root's there would stop the user's own writes. Their crontabs are not
+/// the same one anyway.
+fn lock_path(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let name = format!(".lock-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let name = ".lock".to_string();
+    dir.join(name)
+}
+
+/// Held for a whole write, so that two hdir take turns. It is let go when the
+/// file is closed. `crontab -e` knows nothing of it.
+fn lock(dir: &Path) -> Result<std::fs::File, String> {
+    crate::config::make_cache_dir(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(lock_path(dir)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// The most that is read of a server's system files.
+pub const REMOTE_CAP: usize = 4 << 20;
+
+type Fill = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
+
+/// Keep `bytes` in a new 0600 file of `dir`, read it back, and drop the
+/// oldest ones. What could not be kept whole is removed.
 fn back_up(dir: &Path, bytes: &[u8], now: i64) -> Result<PathBuf, String> {
+    back_up_with(dir, bytes, now, |f, b| f.write_all(b))
+}
+
+fn back_up_with(dir: &Path, bytes: &[u8], now: i64, fill: Fill) -> Result<PathBuf, String> {
     crate::config::make_cache_dir(dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -453,9 +535,22 @@ fn back_up(dir: &Path, bytes: &[u8], now: i64) -> Result<PathBuf, String> {
         let path = dir.join(backup_name(now, None, seq));
         match options.open(&path) {
             Ok(mut f) => {
-                f.write_all(bytes)
+                let kept = fill(&mut f, bytes)
                     .and_then(|()| f.sync_all())
-                    .map_err(|e| e.to_string())?;
+                    .and_then(|()| std::fs::read(&path))
+                    .map_err(|e| e.to_string())
+                    .and_then(|back| {
+                        (back == bytes).then_some(()).ok_or_else(|| {
+                            crate::tr!(
+                                "다시 읽은 백업이 다름",
+                                "the backup does not read back the same"
+                            )
+                        })
+                    });
+                if let Err(why) = kept {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(why);
+                }
                 prune(dir, &path);
                 return Ok(path);
             }
@@ -510,8 +605,20 @@ pub fn write(
         return Err(WriteError::Refused(WriteRefusal::NotAllowed(why)));
     }
     check_install(new, allow_empty).map_err(WriteError::Refused)?;
+    let writable = |bytes: &[u8]| match unwritable(bytes) {
+        Some(u) => Err(WriteError::Refused(WriteRefusal::Unwritable(u))),
+        None => Ok(()),
+    };
+    writable(new)?;
+    let _lock = match backups {
+        Some(dir) => Some(lock(dir).map_err(WriteError::Backup)?),
+        None => None,
+    };
     let current = read(r, cancel);
     check_unchanged(loaded, &current).map_err(WriteError::Refused)?;
+    if let Read::Content(old) = &current {
+        writable(old)?;
+    }
     let backup = match &current {
         Read::Content(old) if !old.is_empty() => {
             let dir = backups.ok_or_else(|| {
@@ -523,7 +630,7 @@ pub fn write(
     };
     // against what the backup holds: the backup's fsync takes time
     check_unchanged(&current, &read(r, cancel)).map_err(WriteError::Refused)?;
-    let out = r.install(new, cancel);
+    let out = r.install(new, cancel).map_err(WriteError::NotStarted)?;
     let after = read(r, cancel);
     match verify(new, &after) {
         // installed, whatever the command's end said (a timeout)
@@ -570,6 +677,8 @@ pub mod fake {
         pub mangle: bool,
         /// The next install installs and then does not end.
         pub hang: bool,
+        /// The next install cannot be started.
+        pub no_stdin: Option<String>,
         pub calls: Vec<String>,
         pub read_only: Option<String>,
         pub unsupported: Option<String>,
@@ -616,11 +725,14 @@ pub mod fake {
                 None => out(1, b"", "no crontab for tester\n"),
             }
         }
-        fn install(&self, content: &[u8], _c: &AtomicBool) -> CmdOutput {
+        fn install(&self, content: &[u8], _c: &AtomicBool) -> Result<CmdOutput, String> {
             let mut s = self.state.lock().unwrap();
             s.calls.push("install".into());
+            if let Some(why) = s.no_stdin.take() {
+                return Err(why);
+            }
             if let Some(o) = s.refuse.take() {
-                return o;
+                return Ok(o);
             }
             let mut t = content.to_vec();
             if s.mangle {
@@ -628,13 +740,13 @@ pub mod fake {
             }
             s.tab = Some(t);
             if std::mem::take(&mut s.hang) {
-                return CmdOutput {
+                return Ok(CmdOutput {
                     code: None,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
-                };
+                });
             }
-            out(0, b"", &s.warn)
+            Ok(out(0, b"", &s.warn))
         }
         fn system(&self, _c: &AtomicBool) -> System {
             self.state.lock().unwrap().system.clone()
@@ -707,7 +819,13 @@ mod tests {
 
     fn files(dir: &Path) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    // the lock file is no backup
+                    .filter(|p| !p.to_string_lossy().contains(".lock"))
+                    .collect()
+            })
             .unwrap_or_default();
         v.sort();
         v
@@ -910,14 +1028,19 @@ esac
 
     #[test]
     fn a_servers_answer_is_its_offset_family_and_files() {
-        let out = b"+0900\n\0debian\n\0/etc/crontab\x001 * * * * root a\n\0\
+        let out = b"+0900\n\0debian\n\x000\nroot\n\0/etc/crontab\x001 * * * * root a\n\0\
 /etc/cron.d/x.dpkg-old\x002 * * * * root b\n\0/etc/cron.d/ok\x003 * * * * root c\n\0";
         let s = parse_remote_system(out);
         assert_eq!(s.offset, Some(32_400));
+        let root = User {
+            name: "root".into(),
+            root: true,
+        };
+        assert_eq!(s.user, Some(root));
         let got: Vec<&[u8]> = s.jobs.iter().map(|j| &j.command[..]).collect();
         assert_eq!(got, [&b"a"[..], b"c"]);
         // cronie reads the dotted name too
-        let out = b"+0000\n\0\0/etc/cron.d/x.dpkg-old\x002 * * * * root b\n\0";
+        let out = b"+0000\n\0\x001000\nchoi\n\0/etc/cron.d/x.dpkg-old\x002 * * * * root b\n\0";
         assert_eq!(parse_remote_system(out).jobs.len(), 1);
         assert!(parse_remote_system(b"").jobs.is_empty());
         // the script holds no NUL, which would run nothing
@@ -1070,6 +1193,133 @@ esac
         assert!(
             notes.iter().any(|n| n.starts_with("cron.d를 읽지 못함")),
             "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_crontab_that_would_not_read_back_as_stored_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        for old in ["1 * * * * a\r\n", "1 * * * * a\\r\n", "1 * * * * a\0\n"] {
+            let f = Fake::with(old);
+            let e = put(&f, dir.path(), old, "2 * * * * a\n", false).unwrap_err();
+            assert!(
+                matches!(e, WriteError::Refused(WriteRefusal::Unwritable(_))),
+                "{e:?}"
+            );
+            assert!(!f.calls().contains(&"install".to_string()));
+        }
+        // nor made so
+        let f = Fake::with("x\n");
+        let e = put(&f, dir.path(), "x\n", "1 * * * * a\\r\n", false).unwrap_err();
+        assert!(matches!(e, WriteError::Refused(_)), "{e:?}");
+        assert!(!f.calls().contains(&"install".to_string()));
+    }
+
+    #[test]
+    fn a_backup_that_does_not_read_back_or_was_cut_short_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong: Fill = |f, _| f.write_all(b"other");
+        let half: Fill = |f, b| {
+            f.write_all(&b[..2])?;
+            Err(std::io::Error::other("disk full"))
+        };
+        for fill in [wrong, half] {
+            back_up_with(dir.path(), b"abcdef", 0, fill).unwrap_err();
+            assert!(files(dir.path()).is_empty(), "{:?}", files(dir.path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_waits_for_another_process_holding_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::File::create(lock_path(dir.path())).unwrap();
+        held.lock().unwrap();
+        let f = Fake::with("x\n");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (g, path) = (f.clone(), dir.path().to_path_buf());
+        let worker = std::thread::spawn(move || {
+            tx.send(put(&g, &path, "x\n", "y\n", false)).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(f.calls().is_empty(), "not even read");
+        held.unlock().unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_per_user_and_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = lock_path(dir.path());
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(name.file_name().unwrap(), format!(".lock-{uid}").as_str());
+        let target = dir.path().join("target");
+        std::os::unix::fs::symlink(&target, &name).unwrap();
+        let f = Fake::with("x\n");
+        let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+        assert!(matches!(e, WriteError::Backup(_)), "{e:?}");
+        assert!(!target.exists() && f.calls().is_empty());
+    }
+
+    #[test]
+    fn an_install_that_cannot_start_is_not_called_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fake::with("x\n");
+        f.state.lock().unwrap().no_stdin = Some("No space left on device".into());
+        let e = put(&f, dir.path(), "x\n", "y\n", false).unwrap_err();
+        let m = with_lang(Lang::En, || e.message());
+        assert!(
+            matches!(e, WriteError::NotStarted(_)) && m.contains("No space left"),
+            "{e:?} {m}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_computers_crontab_is_the_effective_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = LocalRunner {
+            crontab: "false".into(),
+            root: dir.path().into(),
+            systemctl: None,
+            windows: false,
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let user = r.system(&NO).user.unwrap();
+        assert_eq!(user.name, &*crate::panel::owner_for(uid));
+        assert_eq!(user.root, uid == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_servers_files_are_read_up_to_a_total_and_the_cut_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(etc.join("cron.d")).unwrap();
+        let big = format!("1 * * * * root a\n#{}\n", "x".repeat(1_000_000));
+        for i in 0..6 {
+            std::fs::write(etc.join(format!("cron.d/f{i}")), &big).unwrap();
+        }
+        let prefix = format!("{}/", etc.display());
+        let script = String::from_utf8(REMOTE_SCRIPT.to_vec())
+            .unwrap()
+            .replace("/etc/", &prefix);
+        let o = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(o.stdout.len() <= REMOTE_CAP + 1, "{}", o.stdout.len());
+        let s = parse_remote_system(&o.stdout);
+        assert!(s.notes.iter().any(|n| n.contains("잘림")), "{:?}", s.notes);
+        // a whole answer says nothing
+        assert!(
+            parse_remote_system(b"+0000\n\0\x000\nroot\n\0")
+                .notes
+                .is_empty()
         );
     }
 }

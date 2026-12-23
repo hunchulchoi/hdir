@@ -204,12 +204,10 @@ impl EditError {
     }
 }
 
-/// How a status line names a job: never by its command (secrets).
+/// How a status line or a failure names a job: by its schedule only. A
+/// command may hold a password, and so may a comment (a URL, a note).
 pub fn job_label(e: &Entry) -> String {
-    match &e.comment {
-        Some(c) if !is_commented_out(c) => c.chars().filter(|c| !c.is_control()).take(40).collect(),
-        _ => e.schedule.clone(),
-    }
+    e.schedule.clone()
 }
 
 /// A comment that is a job or a setting switched off by hand (or a mark of
@@ -300,17 +298,6 @@ fn cron_stdin(rest: &[u8]) -> Vec<u8> {
         out.push(b'\\');
     }
     out
-}
-
-/// Make a `\r\n` ending `\n`, whatever number of CRs it has.
-fn end_in_lf(line: &mut Vec<u8>) {
-    if line.ends_with(b"\n") {
-        line.pop();
-        while line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        line.push(b'\n');
-    }
 }
 
 /// A line without its `\n` or `\r\n`.
@@ -491,8 +478,7 @@ impl Crontab {
             &draft.command[blanks(&draft.command)..]
         };
         let old = &self.lines[line];
-        // a CR would reach the shell with the command (Linux cron)
-        let end: &[u8] = if old.ends_with(b"\n") { b"\n" } else { b"" };
+        let end = &old[without_ending(old).len()..];
         let new = [
             &old[..mark],
             p.indent,
@@ -516,18 +502,35 @@ impl Crontab {
         } else {
             self.lines[line].drain(..mark);
         }
-        end_in_lf(&mut self.lines[line]);
         Ok(())
     }
 
     pub fn delete(&mut self, line: usize) -> Result<(), EditError> {
         self.job(line)?;
+        let name = self.name_comment(line);
         self.lines.remove(line);
+        // left behind, it would name the next job
+        if let Some((above, _)) = name {
+            self.lines.remove(above);
+        }
         Ok(())
     }
 }
 
 impl Crontab {
+    /// The comment line that names job `line`: its line and words.
+    /// Not a job or a setting commented out, and not a column header.
+    pub fn name_comment(&self, line: usize) -> Option<(usize, String)> {
+        let above = line.checked_sub(1)?;
+        let body = self.body(above)?;
+        if kind(body) != Kind::Comment {
+            return None;
+        }
+        comment_text(body)
+            .filter(|c| !is_column_header(c) && !is_commented_out(c))
+            .map(|c| (above, c))
+    }
+
     /// The `CRON_TZ` in force after the last line: a job added gets it.
     pub fn cron_tz_at_end(&self) -> Option<String> {
         (0..self.len())
@@ -797,11 +800,7 @@ junk line\n";
                 others_unchanged(&before, &c, e.line);
                 assert_eq!(c.entries().len(), before.entries().len());
                 c.toggle(e.line).unwrap();
-                // the toggled line alone may lose a CR: an edited line ends
-                // in LF
-                let mut want = before.clone();
-                end_in_lf(&mut want.lines[e.line]);
-                assert_eq!(c.to_bytes(), want.to_bytes());
+                assert_eq!(c.to_bytes(), before.to_bytes());
                 toggled += 1;
             }
         }
@@ -860,9 +859,9 @@ junk line\n";
         let before = tab(b"  1 * * * *\t\told cmd\r\nnext\r\n");
         let mut c = before.clone();
         c.replace(0, &draft("1 * * * *", "new cmd")).unwrap();
-        assert_eq!(c.to_bytes(), b"  1 * * * *\t\tnew cmd\nnext\r\n");
+        assert_eq!(c.to_bytes(), b"  1 * * * *\t\tnew cmd\r\nnext\r\n");
         c.replace(0, &draft(" 2  * * * * ", "new cmd")).unwrap();
-        assert_eq!(c.to_bytes(), b"  2 * * * *\t\tnew cmd\nnext\r\n");
+        assert_eq!(c.to_bytes(), b"  2 * * * *\t\tnew cmd\r\nnext\r\n");
     }
 
     #[test]
@@ -932,10 +931,11 @@ junk line\n";
     #[test]
     fn delete_removes_one_line() {
         let mut c = tab(b"# c\n1 * * * * a\n2 * * * * b");
+        // with the comment that names it
         c.delete(1).unwrap();
-        assert_eq!(c.to_bytes(), b"# c\n2 * * * * b");
-        c.delete(1).unwrap();
-        assert_eq!(c.to_bytes(), b"# c\n");
+        assert_eq!(c.to_bytes(), b"2 * * * * b");
+        c.delete(0).unwrap();
+        assert_eq!(c.to_bytes(), b"");
     }
 
     #[test]
@@ -960,7 +960,7 @@ junk line\n";
     fn a_job_is_never_named_by_its_command() {
         let c = tab(b"# db dump\n0 1 * * * mysqldump -pSECRET\n\n0 2 * * * curl -H tokenSECRET\n");
         let e = c.entries();
-        assert_eq!(job_label(&e[0]), "db dump");
+        assert_eq!(job_label(&e[0]), "0 1 * * *");
         assert_eq!(job_label(&e[1]), "0 2 * * *");
         assert!(!format!("{e:?}{c:?}").contains("SECRET"));
     }
@@ -992,13 +992,6 @@ junk line\n";
     }
 
     #[test]
-    fn toggling_a_crlf_line_leaves_no_cr_behind() {
-        let mut c = tab(b"1 * * * * a\r\n2 * * * * b\r\n");
-        c.toggle(0).unwrap();
-        assert_eq!(c.to_bytes(), b"#hdir-off# 1 * * * * a\n2 * * * * b\r\n");
-    }
-
-    #[test]
     fn a_commented_out_line_never_names_the_job_below_it() {
         for (above, secret) in [
             ("# 0 1 * * * mysqldump -pSECRET", "* * * * mysql"),
@@ -1024,7 +1017,7 @@ junk line\n";
         }
         // words about a job are still its name
         let e = tab("# backup at 3: 모든 DB\n5 * * * * a\n".as_bytes()).entries();
-        assert_eq!(job_label(&e[0]), "backup at 3: 모든 DB");
+        assert_eq!(job_label(&e[0]), "5 * * * *");
     }
 
     #[test]
@@ -1088,5 +1081,37 @@ junk line\n";
         c.toggle(1).unwrap();
         c.delete(0).unwrap();
         assert_eq!(c.install_bytes(), b"2 * * * * a\\\\\\%b\n");
+    }
+
+    #[test]
+    fn a_comment_never_names_a_job() {
+        let e = tab(b"# https://u:SECRET@host/hook\n1 * * * * a\n").entries();
+        assert_eq!(job_label(&e[0]), "1 * * * *");
+        assert!(e[0].comment.is_some(), "the list still shows it");
+    }
+
+    #[test]
+    fn only_the_comment_that_names_a_job_goes_with_it() {
+        for (above, goes) in [
+            ("# backup", true),
+            ("# 0 1 * * * old job", false),
+            ("# A=1", false),
+            ("# m h  dom mon dow   command", false),
+            ("#hdir-off# 1 * * * * off", false),
+            ("B=2", false),
+            ("", false),
+        ] {
+            let text = format!("# keep\n\n{above}\n5 * * * * x\n9 * * * * y\n");
+            let mut c = tab(text.as_bytes());
+            let found = c.name_comment(3);
+            assert_eq!(found.is_some(), goes, "{above}");
+            c.delete(3).unwrap();
+            let kept = if goes {
+                "# keep\n\n9 * * * * y\n".to_string()
+            } else {
+                format!("# keep\n\n{above}\n9 * * * * y\n")
+            };
+            assert_eq!(c.to_bytes(), kept.as_bytes(), "{above}");
+        }
     }
 }

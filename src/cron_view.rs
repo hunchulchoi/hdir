@@ -19,7 +19,7 @@ use crate::compare_view::sanitize;
 use crate::cron::{Crontab, Draft, Entry, job_label, percent_raw_split, percent_split};
 use crate::cron_run::{Runner, Snapshot, WriteError, Written, load, write};
 use crate::cron_schedule::{Dst, Schedule, fixed_local, offset_label};
-use crate::cron_sys::{Read, SystemJob, Timer};
+use crate::cron_sys::{Read, SystemJob, Timer, unwritable};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -145,6 +145,31 @@ impl std::fmt::Debug for Outcome {
     }
 }
 
+/// A write under way, with what to say if it never answers.
+pub struct PendingWrite {
+    rx: Receiver<Done>,
+    verb: Verb,
+    label: String,
+}
+
+impl PendingWrite {
+    /// How it ended, once. A thread that is gone without a word is a failure.
+    pub fn poll(&self) -> Option<Done> {
+        match self.rx.try_recv() {
+            Ok(done) => Some(done),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Done {
+                verb: self.verb,
+                label: self.label.clone(),
+                result: Err(WriteError::Unverified(
+                    crate::tr!("쓰기가 중단됨", "the write was interrupted"),
+                    None,
+                )),
+            }),
+        }
+    }
+}
+
 /// A line of the list.
 #[derive(Clone)]
 pub enum Row {
@@ -198,7 +223,7 @@ pub struct CronPane {
     runner: Arc<dyn Runner>,
     backups: Option<PathBuf>,
     load_rx: Option<Receiver<Snapshot>>,
-    write_rx: Option<Receiver<Done>>,
+    writing: Option<PendingWrite>,
     snapshot: Option<Snapshot>,
     rows: Vec<Row>,
     cursor: usize,
@@ -218,7 +243,7 @@ impl CronPane {
             runner,
             backups,
             load_rx: None,
-            write_rx: None,
+            writing: None,
             snapshot: None,
             rows: Vec::new(),
             cursor: 0,
@@ -243,7 +268,7 @@ impl CronPane {
     }
 
     pub fn busy(&self) -> bool {
-        self.write_rx.is_some()
+        self.writing.is_some()
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -295,26 +320,27 @@ impl CronPane {
 
     /// How the write ended, if it did; the list is read again then.
     pub fn take_done(&mut self) -> Option<Done> {
-        let done = self.write_rx.as_ref()?.try_recv().ok()?;
-        self.write_rx = None;
+        let done = self.writing.as_ref()?.poll()?;
+        self.writing = None;
         self.reload();
         Some(done)
     }
 
     /// The write still under way, for whoever closes the pane to wait for.
-    pub fn take_write(&mut self) -> Option<Receiver<Done>> {
-        self.write_rx.take()
+    pub fn take_write(&mut self) -> Option<PendingWrite> {
+        self.writing.take()
     }
 
     /// Write `change` on a worker; false while an earlier one has not ended.
     /// Closing the pane does not stop it.
     pub fn start_write(&mut self, change: Change) -> bool {
-        if self.write_rx.is_some() {
+        if self.writing.is_some() {
             return false;
         }
         let (tx, rx) = mpsc::channel();
         let (runner, backups, now) = (Arc::clone(&self.runner), self.backups.clone(), (self.now)());
         let (verb, label, failed) = (change.verb, change.label.clone(), tx.clone());
+        let pending = (verb, label.clone());
         let started = (self.spawn)(Box::new(move || {
             let result = write(
                 &*runner,
@@ -338,7 +364,8 @@ impl CronPane {
                 result: Err(WriteError::NotStarted(e.to_string())),
             });
         }
-        self.write_rx = Some(rx);
+        let (verb, label) = pending;
+        self.writing = Some(PendingWrite { rx, verb, label });
         true
     }
 
@@ -351,6 +378,9 @@ impl CronPane {
                     Read::Content(b) => b,
                     _ => b"",
                 };
+                if let Some(why) = unwritable(bytes) {
+                    rows.push(Row::Note(why.message()));
+                }
                 let tab = Crontab::parse(bytes);
                 let mut user: Vec<(usize, Row)> = tab
                     .entries()
@@ -440,7 +470,7 @@ impl CronPane {
         {
             return notice(why);
         }
-        if self.write_rx.is_some() {
+        if self.writing.is_some() {
             return notice(busy().into());
         }
         match &self.snapshot {
@@ -449,6 +479,12 @@ impl CronPane {
                 read: Read::Failed(e),
                 ..
             }) => notice(e.message()),
+            Some(Snapshot {
+                read: Read::Content(b),
+                ..
+            }) if unwritable(b).is_some() => {
+                notice(unwritable(b).map_or_else(String::new, |u| u.message()))
+            }
             Some(s) => Ok(s.read.clone()),
             None => notice(t("읽는 중…", "Loading…").into()),
         }
@@ -509,12 +545,18 @@ impl CronPane {
         // only a delete may empty the crontab, and only of its last job
         let allow_empty = tab.entries().is_empty() && new.iter().all(u8::is_ascii_whitespace);
         let label = job_label(&e);
+        let name = parse(&base).name_comment(e.line);
         let mut message = vec![
-            sanitize(&label),
             sanitize(&e.schedule),
             sanitize(&String::from_utf8_lossy(&e.command)),
         ];
-        if e.comment.is_some() {
+        if let Some((_, text)) = name {
+            let text = sanitize(&text);
+            message.push(crate::tr!(
+                "이 주석 줄도 함께 삭제: # {text}",
+                "This comment line goes with it: # {text}"
+            ));
+        } else if e.comment.is_some() {
             message.push(t("위의 주석 줄은 남음", "The comment line above it stays").into());
         }
         if allow_empty {
@@ -766,6 +808,13 @@ impl CronPane {
         }
     }
 
+    /// The user whose crontab this is, with whether it is root.
+    fn user(&self) -> Option<(String, bool)> {
+        let user = self.snapshot.as_ref()?.system.user.as_ref()?;
+        Some((sanitize(&user.name), user.root))
+    }
+
+    /// The title after the pane's name and the user.
     fn title(&self) -> String {
         let host = self
             .host()
@@ -775,7 +824,7 @@ impl CronPane {
             .iter()
             .filter(|r| matches!(r, Row::Job(_)))
             .count();
-        let mut title = format!(" {} · {host} · {jobs}", t("예약 작업", "Scheduled jobs"));
+        let mut title = format!(" · {host} · {jobs}");
         let remote = self.clock().0;
         if let Some(Some(offset)) = remote {
             let label = offset_label(offset);
@@ -784,7 +833,7 @@ impl CronPane {
         if self.runner.read_only().is_some() {
             title += t(" · 읽기 전용", " · read-only");
         }
-        if self.write_rx.is_some() {
+        if self.writing.is_some() {
             title += t(" · 쓰는 중", " · writing");
         } else if self.load_rx.is_some() {
             title += t(" · 읽는 중", " · loading");
@@ -840,11 +889,29 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
     if focused {
         border = border.add_modifier(Modifier::BOLD);
     }
-    let title = fit_width(&pane.title(), usize::from(area.width).saturating_sub(2));
+    // the user comes early, where a narrow window does not cut it
+    let room = usize::from(area.width).saturating_sub(2);
+    let name = format!(" {}", t("예약 작업", "Scheduled jobs"));
+    let mut used = name.width();
+    let mut title = vec![Span::styled(name, border)];
+    if let Some((user, root)) = pane.user() {
+        let style = if root {
+            Style::default()
+                .fg(theme.danger_fg)
+                .bg(theme.danger_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            border
+        };
+        used += 3 + user.width();
+        title.extend([Span::styled(" · ", border), Span::styled(user, style)]);
+    }
+    let rest = fit_width(&pane.title(), room.saturating_sub(used));
+    title.push(Span::styled(rest.trim_end().to_string(), border));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
-        .title(title.trim_end().to_string())
+        .title(Line::from(title))
         .style(base);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -938,6 +1005,9 @@ pub struct CronForm {
     pub error: Option<String>,
     /// A save is under way.
     pub saving: bool,
+    /// The question about a bare `%` is open; whether "save anyway" is the
+    /// button chosen.
+    asking: Option<bool>,
 }
 
 impl std::fmt::Debug for CronForm {
@@ -959,6 +1029,7 @@ impl CronForm {
             field: SCHEDULE,
             error: None,
             saving: false,
+            asking: None,
         }
     }
 
@@ -995,10 +1066,41 @@ impl CronForm {
 
     /// Whether Enter would save from here.
     pub fn on_last_field(&self) -> bool {
-        self.field + 1 == self.fields()
+        self.asking.is_some() || self.field + 1 == self.fields()
+    }
+
+    /// The command typed (not one left as it was) has a `%` that starts its
+    /// standard input: `date +%F` is the usual slip.
+    fn new_bare_percent(&self) -> bool {
+        let changed =
+            self.line.is_none() || self.values[COMMAND] != String::from_utf8_lossy(&self.original);
+        changed
+            && !self.command_locked()
+            && percent_raw_split(self.values[COMMAND].as_bytes())
+                .1
+                .is_some()
     }
 
     pub fn key(&mut self, key: KeyEvent) -> FormEvent {
+        if let Some(anyway) = self.asking {
+            match key.code {
+                KeyCode::Esc => self.asking = None,
+                KeyCode::Enter => {
+                    self.asking = None;
+                    if anyway {
+                        return FormEvent::Save;
+                    }
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Up
+                | KeyCode::Down => self.asking = Some(!anyway),
+                _ => {}
+            }
+            return FormEvent::None;
+        }
         if key.code == KeyCode::Esc {
             return FormEvent::Cancel;
         }
@@ -1010,6 +1112,7 @@ impl CronForm {
             KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % n,
             KeyCode::BackTab | KeyCode::Up => self.field = (self.field + n - 1) % n,
             KeyCode::Enter if !self.on_last_field() => self.field += 1,
+            KeyCode::Enter if self.new_bare_percent() => self.asking = Some(false),
             KeyCode::Enter => return FormEvent::Save,
             _ => {
                 let i = self.field;
@@ -1207,7 +1310,27 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
         }
     }
     lines.push(Line::default());
-    if form.saving {
+    if let Some(anyway) = form.asking {
+        lines.extend(note(t(
+            "%부터는 표준 입력이 됩니다 (글자 %는 \\%). 저장할까요?",
+            "From the % on it is standard input (write \\% for a %). Save?",
+        )));
+        let button = |text: &str, chosen: bool| {
+            let style = if chosen {
+                base.add_modifier(Modifier::REVERSED)
+            } else {
+                base
+            };
+            Span::styled(format!("[ {text} ]"), style)
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(label_w + 2)),
+            button(t("취소", "Cancel"), !anyway),
+            Span::raw("  "),
+            button(t("그대로 저장", "Save anyway"), anyway),
+        ]));
+        at = lines.len() - 1;
+    } else if form.saving {
         lines.extend(note(t("저장 중…", "Saving…")));
     } else if let Some(e) = &form.error {
         lines.extend(note(e));
@@ -1520,7 +1643,7 @@ mod tests {
         };
         assert!(!format!("{change:?}").contains("SECRET"));
         let done = finish(&mut p, *change);
-        assert_eq!(done.text(), "예약 작업 끔: db");
+        assert_eq!(done.text(), "예약 작업 끔: 1 * * * *");
         assert_eq!(
             f.tab().unwrap(),
             "# db\n#hdir-off# 1 * * * * mysqldump -pSECRET\n"
@@ -1558,13 +1681,13 @@ mod tests {
         };
         let text = ask.message.join("\n");
         assert!(
-            text.contains("keep me") && text.contains("주석 줄은 남음"),
+            text.contains("# keep me") && text.contains("함께 삭제"),
             "{text}"
         );
         assert!(!text.contains("비게"), "{text}");
         assert!(!ask.change.allow_empty);
         finish(&mut p, ask.change);
-        assert_eq!(f.tab().unwrap(), "# keep me\n2 * * * * b\n");
+        assert_eq!(f.tab().unwrap(), "2 * * * * b\n");
     }
 
     #[test]
@@ -1660,7 +1783,7 @@ mod tests {
             FormEvent::Save
         );
         let change = form.change().unwrap();
-        assert_eq!(change.label, "날짜");
+        assert_eq!(change.label, "@daily");
         finish(&mut p, change);
         assert_eq!(f.tab().unwrap(), "A=1\n# 날짜\n@daily date +\\%F '한글'\n");
     }
@@ -1917,6 +2040,115 @@ mod tests {
             panic!("a question");
         };
         finish(&mut p, ask.change);
-        assert_eq!(bytes(&f), b"# n\n");
+        // the comment that named it went with it
+        assert_eq!(bytes(&f), b"");
+    }
+
+    #[test]
+    fn a_crontab_with_cr_or_nul_is_shown_and_left_alone() {
+        for (text, word) in [
+            ("1 * * * * a\r\n2 * * * * b\r\n", "Windows"),
+            ("1 * * * * a\\r\n", "Windows"),
+            ("1 * * * * a\0\n", "NUL"),
+        ] {
+            let f = Fake::with(text);
+            let mut p = open(&f, None);
+            let shown = drawn(&mut p, 120, 16);
+            assert!(
+                shown.contains(word) && shown.contains("crontab -e"),
+                "{shown}"
+            );
+            assert!(matches!(p.selected(), Some(Row::Job(_))), "still listed");
+            for c in ['a', 'e', 't', 'd'] {
+                let out = ch(&mut p, c);
+                assert!(
+                    matches!(&out, Outcome::Notice(m) if m.contains(word)),
+                    "{c}: {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_says_whose_crontab_and_marks_root() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        for (name, root) in [("choi", false), ("root", true)] {
+            let f = Fake::with("");
+            f.state.lock().unwrap().system.user = Some(crate::cron_run::User {
+                name: name.into(),
+                root,
+            });
+            let mut p = open(&f, None);
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 8)).unwrap();
+            t.draw(|fr| render(fr, fr.area(), &mut p, &theme, ""))
+                .unwrap();
+            let top = text_of(&t).lines().next().unwrap().to_string();
+            assert!(top.contains(name), "{top}");
+            let buf = t.backend().buffer();
+            let warned = (0..60).any(|x| buf[(x, 0)].bg == theme.danger_bg);
+            assert_eq!(warned, root, "{top}");
+        }
+    }
+
+    #[test]
+    fn a_write_thread_that_ends_without_a_word_is_a_failure_and_a_reload() {
+        let f = Fake::with("1 * * * * a\n");
+        let mut p = open(&f, None);
+        p.spawn = |work| {
+            drop(work);
+            Ok(())
+        };
+        let Outcome::Write(change) = ch(&mut p, 't') else {
+            panic!("a write");
+        };
+        let before = f.calls().len();
+        let done = finish(&mut p, *change);
+        assert!(done.result.is_err(), "{done:?}");
+        assert!(done.text().contains("중단"), "{}", done.text());
+        assert!(!p.busy() && f.calls().len() > before);
+    }
+
+    #[test]
+    fn an_unescaped_percent_is_asked_about_and_cancel_is_the_default() {
+        let f = Fake::with("");
+        let p = open(&f, None);
+        let mut form = CronForm::add(Read::Empty);
+        typed(&mut form, "@daily");
+        tab_key(&mut form);
+        typed(&mut form, "date +%F");
+        tab_key(&mut form);
+        let key = |form: &mut CronForm, c| form.key(KeyEvent::new(c, KeyModifiers::NONE));
+        assert_eq!(key(&mut form, KeyCode::Enter), FormEvent::None);
+        let shown = form_drawn(&form, &p, 90, 24);
+        assert!(
+            shown.contains("그대로 저장") && shown.contains("취소"),
+            "{shown}"
+        );
+        // a bare Enter cancels, and the text is as it was
+        assert_eq!(key(&mut form, KeyCode::Enter), FormEvent::None);
+        assert!(!form_drawn(&form, &p, 90, 24).contains("그대로 저장"));
+        assert_eq!(form.value(1), "date +%F");
+        // Esc answers the question, not the form
+        key(&mut form, KeyCode::Enter);
+        assert_eq!(key(&mut form, KeyCode::Esc), FormEvent::None);
+        key(&mut form, KeyCode::Enter);
+        key(&mut form, KeyCode::Right);
+        assert_eq!(key(&mut form, KeyCode::Enter), FormEvent::Save);
+    }
+
+    #[test]
+    fn no_question_for_an_escaped_percent_or_an_untouched_command() {
+        let f = Fake::with("1 * * * * mail x%hi\n");
+        let mut p = open(&f, None);
+        let mut form = form_of(ch(&mut p, 'e'));
+        tab_key(&mut form);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(form.key(enter), FormEvent::Save);
+        let mut form = CronForm::add(Read::Empty);
+        typed(&mut form, "@daily");
+        tab_key(&mut form);
+        typed(&mut form, r"date +\%F");
+        tab_key(&mut form);
+        assert_eq!(form.key(enter), FormEvent::Save);
     }
 }

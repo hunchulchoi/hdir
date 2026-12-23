@@ -235,12 +235,12 @@ impl App {
     /// this write's.
     fn tick_cron_orphans(&mut self) -> bool {
         let mut ended = Vec::new();
-        self.cron_orphans.retain(|rx| match rx.try_recv() {
-            Ok(done) => {
+        self.cron_orphans.retain(|write| match write.poll() {
+            Some(done) => {
                 ended.push(done);
                 false
             }
-            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+            None => true,
         });
         let changed = !ended.is_empty();
         for done in ended {

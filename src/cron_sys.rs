@@ -32,8 +32,8 @@ impl ReadError {
                 "This user may not use crontab (cron.allow / cron.deny): {why}"
             ),
             ReadError::Privacy => crate::tr!(
-                "crontab이 허용되지 않음(Operation not permitted). macOS라면 개인정보 보호 설정의 전체 디스크 접근에서 터미널을 허용",
-                "crontab: Operation not permitted. On macOS this is Privacy: allow the terminal under Full Disk Access"
+                "crontab이 허용되지 않음(Operation not permitted). macOS라면 개인정보 보호 설정의 전체 디스크 접근에서 터미널(또는 hdir.app)을 허용",
+                "crontab: Operation not permitted. On macOS this is Privacy: allow the terminal (or hdir.app) under Full Disk Access"
             ),
             ReadError::Cut => crate::tr!(
                 "crontab이 너무 커서 다 읽지 못함",
@@ -121,6 +121,7 @@ pub enum WriteRefusal {
     Empty,
     /// This place cannot be written, and why.
     NotAllowed(String),
+    Unwritable(Unwritable),
 }
 
 impl WriteRefusal {
@@ -132,6 +133,7 @@ impl WriteRefusal {
             ),
             WriteRefusal::Unreadable(e) => e.message(),
             WriteRefusal::NotAllowed(why) => why.clone(),
+            WriteRefusal::Unwritable(u) => u.message(),
             WriteRefusal::Empty => crate::tr!(
                 "빈 내용은 crontab을 모두 지우므로 설치하지 않음",
                 "Not installed: empty content would empty the whole crontab"
@@ -391,6 +393,44 @@ pub fn install_warning(out: &CmdOutput) -> Option<String> {
         .map(|l| clip(l, 200))
 }
 
+/// Why a crontab cannot be written back as it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritable {
+    Cr,
+    Nul,
+}
+
+impl Unwritable {
+    pub fn message(self) -> String {
+        match self {
+            Unwritable::Cr => crate::tr!(
+                "읽기 전용: Windows 줄 끝(CR)이 있음. crontab -e로 고칠 것",
+                "Read-only: it has Windows line endings (CR); fix it with crontab -e"
+            ),
+            Unwritable::Nul => crate::tr!(
+                "읽기 전용: NUL 바이트가 있음. crontab -e로 고칠 것",
+                "Read-only: it holds a NUL byte; fix it with crontab -e"
+            ),
+        }
+    }
+}
+
+///
+/// Debian 12 and Ubuntu 24.04 print a stored CR as the two characters `\r`,
+/// so writing back what `crontab -l` said would change every such line while
+/// reading back the same: a line ending in either is not touched. One in the
+/// middle of a line is ordinary (`tr -d '\r'`). cron does not run what
+/// follows a NUL (Ubuntu), or refuses the file (cronie).
+pub fn unwritable(content: &[u8]) -> Option<Unwritable> {
+    if content.contains(&0) {
+        return Some(Unwritable::Nul);
+    }
+    content
+        .split(|c| *c == b'\n')
+        .any(|l| l.ends_with(b"\r") || l.ends_with(b"\\r"))
+        .then_some(Unwritable::Cr)
+}
+
 /// Whether `content` may be installed. `crontab -` with nothing empties the
 /// crontab, so that needs `allow_empty`: the last job was just deleted.
 pub fn check_install(content: &[u8], allow_empty: bool) -> Result<(), WriteRefusal> {
@@ -405,6 +445,7 @@ pub fn check_install(content: &[u8], allow_empty: bool) -> Result<(), WriteRefus
 mod tests {
     use super::*;
     use crate::i18n::{Lang, with_lang};
+    #[cfg(unix)]
     use crate::services::{Mode, remote_script};
 
     const CAP: usize = 1000;
@@ -787,5 +828,41 @@ See crontab(1) for more information\n";
         );
         let got: Vec<Option<&str>> = j.iter().map(|j| j.cron_tz.as_deref()).collect();
         assert_eq!(got, [None, Some("Asia/Seoul"), None]);
+    }
+
+    #[test]
+    fn what_cannot_be_written_back_as_read() {
+        use Unwritable::*;
+        for (text, want) in [
+            (&b"1 * * * * a\r\n"[..], Some(Cr)),
+            (b"A=1\n1 * * * * a\r", Some(Cr)),
+            // as Debian 12 and Ubuntu 24.04 print a CR
+            (b"1 * * * * a\\r\n", Some(Cr)),
+            (b"# c\\r\nA=1\n", Some(Cr)),
+            (b"1 * * * * printf 'a\\r' | tr -d '\\r'\n", None),
+            (b"1 * * * * grep '\\bx\\b'\n", None),
+            (b"1 * * * * a\0b\n", Some(Nul)),
+            (b"1 * * * * a\n\xff\n", None),
+            (b"", None),
+        ] {
+            assert_eq!(
+                unwritable(text),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        for u in [Cr, Nul] {
+            assert!(with_lang(Lang::En, || u.message()).contains("crontab -e"));
+            assert!(with_lang(Lang::Ko, || u.message()).contains("crontab -e"));
+        }
+    }
+
+    #[test]
+    fn the_privacy_hint_names_the_app_too() {
+        for lang in [Lang::Ko, Lang::En] {
+            let m = with_lang(lang, || ReadError::Privacy.message());
+            assert!(m.contains("hdir.app"), "{m}");
+        }
     }
 }
