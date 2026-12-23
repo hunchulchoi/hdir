@@ -21,6 +21,8 @@ pub(super) struct Start {
     /// The settings or the last place were not there at the start: this run
     /// neither goes to that place nor saves another over it.
     no_place: bool,
+    /// There was no last place then: see [`crate::restore::save_unless_back`].
+    place_absent: Option<std::time::SystemTime>,
     /// Changed by the user meanwhile.
     favorites_changed: bool,
     aliases_changed: bool,
@@ -46,6 +48,14 @@ fn not_answering() -> &'static str {
     crate::i18n::t(
         "설정 폴더가 응답하지 않음",
         "The config folder does not answer",
+    )
+}
+
+/// After [`not_answering`], when nothing reads any more.
+fn never_saved() -> &'static str {
+    crate::i18n::t(
+        ": 읽지 못한 파일에는 저장하지 않음",
+        ": nothing is saved to the files not read",
     )
 }
 
@@ -136,15 +146,18 @@ impl App {
         self.config_dir = config_dir;
         self.truecolor = theme::supports_truecolor(colorterm);
         let until = Instant::now() + wait;
+        let began = std::time::SystemTime::now();
         let mut files = Files::default();
         files.collect(&reads.config, until);
         files.collect(&reads.home, until);
+        let place = files.place.as_ref();
         self.start = Start {
             settings: files.settings.is_none(),
             favorites: files.favorites.is_none(),
             aliases: files.aliases.is_none(),
             visits: files.visits.is_none(),
-            no_place: files.settings.is_none() || files.place.is_none(),
+            no_place: files.settings.is_none() || place.is_none_or(|p| p.unread),
+            place_absent: place.filter(|p| p.absent).map(|_| began),
             ..Start::default()
         };
         // (the parts come in order: without the last one, some are missing)
@@ -197,7 +210,7 @@ impl App {
         if let Some(visits) = files.visits.take() {
             self.visits = visits;
         }
-        self.begin_restore(files.place.take().flatten());
+        self.begin_restore(files.place.take().and_then(|p| p.saved));
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
@@ -248,6 +261,7 @@ impl App {
     /// `true` when something came.
     fn take_late_files(&mut self) -> bool {
         let mut parts = Vec::new();
+        let reading = self.start.config.is_some();
         for source in [&mut self.start.config, &mut self.start.home] {
             while let Some(rx) = source {
                 match rx.try_recv() {
@@ -259,9 +273,14 @@ impl App {
                 }
             }
         }
-        let came = !parts.is_empty();
+        let mut came = !parts.is_empty();
         for part in parts {
             self.take_late(part);
+        }
+        if reading && self.start.config.is_none() && self.config_hangs() {
+            self.drop_notes();
+            self.add_status(&format!("{}{}", not_answering(), never_saved()));
+            came = true;
         }
         came
     }
@@ -274,18 +293,12 @@ impl App {
                 // zoxide run
                 self.settings.dir_jump = s.dir_jump;
                 self.start_history();
-                // (what else it says stays)
-                self.status = self.status.take().and_then(|s| {
-                    let other: Vec<&str> = s
-                        .split(" · ")
-                        .filter(|p| !p.contains(not_answering()))
-                        .collect();
-                    (!other.is_empty()).then(|| other.join(" · "))
-                });
+                self.drop_notes();
                 self.add_status(crate::i18n::t(
                     "설정 폴더를 읽음: 설정은 다음에 시작할 때 적용됨 (지금 적용: 메뉴의 설정 다시 읽기)",
                     "Config folder read: the settings apply at the next start (now: Reload config in the menu)",
                 ));
+                self.late_warnings(s.warnings);
             }
             // too late to go there
             Part::Place(_) => {}
@@ -372,6 +385,17 @@ impl App {
         self.settings.warnings.extend(warnings);
     }
 
+    /// Take the notes of the start off the status; what else it says stays.
+    fn drop_notes(&mut self) {
+        self.status = self.status.take().and_then(|s| {
+            let other: Vec<&str> = s
+                .split(" · ")
+                .filter(|p| !p.contains(not_answering()))
+                .collect();
+            (!other.is_empty()).then(|| other.join(" · "))
+        });
+    }
+
     fn add_status(&mut self, more: &str) {
         self.status = Some(match self.status.take() {
             Some(s) => format!("{s} · {more}"),
@@ -404,6 +428,11 @@ impl App {
         self.start.no_place
     }
 
+    /// When this run found no last place.
+    pub fn place_absent(&self) -> Option<std::time::SystemTime> {
+        self.start.place_absent
+    }
+
     /// The favorites changed: `true` when their file was not read yet, and
     /// they are saved once it is.
     pub(super) fn favorites_wait(&mut self) -> bool {
@@ -426,7 +455,10 @@ impl App {
     }
 
     fn saved_later(&mut self) {
-        let later = crate::i18n::t(": 읽은 뒤에 저장", ": saved once it is read");
+        let later = match self.start.config {
+            Some(_) => crate::i18n::t(": 읽은 뒤에 저장", ": saved once it is read"),
+            None => never_saved(),
+        };
         let note = format!("{}{later}", not_answering());
         if !self.status.as_deref().is_some_and(|s| s.contains(&note)) {
             self.add_status(&note);

@@ -310,12 +310,13 @@ fn aliases(q: &mut Quit) {
 /// The place both panels were at (`restore`): only after a normal end, and
 /// a failure never stops the exit.
 fn place(q: &mut Quit) {
+    let absent = q.app.place_absent();
     if q.result.is_ok()
         && let Some((dir, saved)) = q.app.place_to_save()
         && let Err(e) = crate::restore::save_reported(
             q.app.restore.report.as_deref(),
             crate::restore::SAVE_WAIT,
-            move || crate::restore::save(&dir, &saved),
+            move || crate::restore::save_unless_back(&dir, &saved, absent),
         )
     {
         say!(

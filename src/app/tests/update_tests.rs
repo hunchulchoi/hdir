@@ -534,3 +534,22 @@ fn the_window_from_homebrew_shows_its_own_formula_and_runs_nothing() {
         assert!(t.shell.log.lock().unwrap().is_empty());
     });
 }
+
+/// Windows locks both programs of the folder while one of them runs.
+#[test]
+fn a_winget_install_is_told_to_close_both_programs() {
+    with_lang(Lang::Ko, || {
+        let exe = "/x/WinGet/Packages/hunchulchoi.hdir_s/hdir.exe";
+        let list = r#"[{"type":"dir","name":"99.0.0"}]"#;
+        let mut t = setup_with(exe, Fake::answering(list), "", |e| e.windows = true);
+        settle(&mut t.app);
+        ask(&mut t.app);
+        let text = dialog_text(&t.app);
+        for want in [
+            "hdir와 hdir-gui를 모두 닫은 뒤 실행하세요:",
+            "winget upgrade --id hunchulchoi.hdir",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    });
+}

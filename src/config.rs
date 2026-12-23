@@ -150,6 +150,12 @@ pub fn config_file(dir: &Path) -> PathBuf {
     dir.join("config.toml")
 }
 
+/// Whether `e`, from opening `path`, says that there is no such file. A link
+/// to a file that is gone is there: its drive may come back.
+pub fn no_file(path: &Path, e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err()
+}
+
 /// Read `<dir>/config.toml`. Missing file or no dir: defaults, no warning.
 /// Unreadable or invalid: defaults plus a warning.
 pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
@@ -159,7 +165,7 @@ pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
     let path = config_file(dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if no_file(&path, &e) => {
             return (Config::default(), Vec::new());
         }
         Err(e) => {
@@ -694,6 +700,22 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
     (out, warnings)
 }
 
+#[cfg(test)]
+#[test]
+fn a_config_that_cannot_be_read_asks_no_server() {
+    let t = tempfile::tempdir().unwrap();
+    let check = || load_settings(Some(t.path())).update.check;
+    assert!(check(), "no file");
+    std::fs::write(config_file(t.path()), "splash = true\n").unwrap();
+    assert!(check());
+    // it may say so further down
+    std::fs::write(config_file(t.path()), "a = \n[update]\ncheck = false\n").unwrap();
+    assert!(!check());
+    std::fs::remove_file(config_file(t.path())).unwrap();
+    std::fs::create_dir(config_file(t.path())).unwrap();
+    assert!(!check());
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -794,6 +816,8 @@ fn resolve_hangul_notice(value: Option<&toml::Value>) -> Result<bool, String> {
 
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     let (config, mut warnings) = load_config(dir);
+    // (nothing but a file that cannot be read warns there)
+    let broken = !warnings.is_empty();
     let lang = match config.lang.as_deref().map(i18n::parse_setting) {
         Some(Ok(l)) => l,
         Some(Err(e)) => {
@@ -898,7 +922,9 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (services, w) = crate::services::resolve_services(config.services.as_ref());
     warnings.extend(w);
-    let (update, w) = resolve_update(config.update.as_ref());
+    let (mut update, w) = resolve_update(config.update.as_ref());
+    // (it may be turned off in there)
+    update.check &= !broken;
     warnings.extend(w);
     Settings {
         config,
@@ -1012,7 +1038,7 @@ pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
     }
     match std::fs::canonicalize(path) {
         Ok(p) => Ok(p),
-        // Dangling link: create the file it points to.
+        // Dangling link: the file it points to can be created.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let target = std::fs::read_link(path).map_err(|e| {
                 crate::tr!(
@@ -1021,7 +1047,17 @@ pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
                     path.display()
                 )
             })?;
-            Ok(path.parent().map_or(target.clone(), |p| p.join(&target)))
+            let real = path.parent().map_or(target.clone(), |p| p.join(&target));
+            // (without its folder the drive is gone: the file may come back)
+            if real.parent().is_some_and(Path::is_dir) {
+                return Ok(real);
+            }
+            Err(crate::tr!(
+                "{}: 링크가 가리키는 폴더가 없음: {}",
+                "{}: the folder its link leads to is missing: {}",
+                path.display(),
+                real.display()
+            ))
         }
         Err(e) => Err(crate::tr!(
             "{} 경로 확인 실패: {e}",
@@ -1790,6 +1826,21 @@ cmd = "x {}"
             assert!(fs::read_to_string(&f).unwrap().contains("dark"));
         }
         assert!(leftovers(tmp.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_theme_makes_no_file_where_a_drive_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, drive) = (tmp.path().join("cfg"), tmp.path().join("drive"));
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(drive.join("config.toml"), config_file(&dir)).unwrap();
+        save_theme(&dir, Mode::Dev, "dark").unwrap_err();
+        assert!(!drive.exists());
+        // only the file is missing
+        fs::create_dir(&drive).unwrap();
+        save_theme(&dir, Mode::Dev, "dark").unwrap();
+        assert!(drive.join("config.toml").is_file());
     }
 
     #[cfg(unix)]

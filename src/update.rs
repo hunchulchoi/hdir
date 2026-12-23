@@ -21,6 +21,11 @@ pub const FORMULA_URL: &str =
 /// The formula that installs only `hdir-gui`, with its own version.
 pub const GUI_FORMULA_URL: &str =
     "https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir-gui.rb";
+/// The versions of the package in winget: a new one is let in some days after
+/// the release.
+pub const WINGET_URL: &str =
+    "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir";
+const WINGET_ID: &str = "hunchulchoi.hdir";
 /// Where to get hdir when there is no command for it.
 pub const RELEASES_URL: &str = "https://github.com/hunchulchoi/hdir/releases";
 const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
@@ -80,6 +85,7 @@ pub enum Source {
     Site,
     Formula,
     GuiFormula,
+    Winget,
 }
 
 impl Source {
@@ -88,6 +94,7 @@ impl Source {
             Source::Site => SITE_URL,
             Source::Formula => FORMULA_URL,
             Source::GuiFormula => GUI_FORMULA_URL,
+            Source::Winget => WINGET_URL,
         }
     }
 
@@ -96,6 +103,16 @@ impl Source {
             Source::Site => "site",
             Source::Formula => "formula",
             Source::GuiFormula => "gui-formula",
+            Source::Winget => "winget",
+        }
+    }
+
+    /// The most to read of the answer.
+    fn limit(self) -> usize {
+        match self {
+            // near 1 KB for each version, and at most 1000 of them
+            Source::Winget => 1024 * 1024,
+            _ => LIMIT,
         }
     }
 
@@ -105,6 +122,13 @@ impl Source {
             Source::Site => {
                 let line = text.strip_suffix('\n').unwrap_or(text);
                 Version::parse(line.strip_suffix('\r').unwrap_or(line))
+            }
+            Source::Winget => {
+                let list: serde_json::Value = serde_json::from_str(text).ok()?;
+                let folders = list.as_array()?.iter().filter(|e| e["type"] == "dir");
+                folders
+                    .filter_map(|e| Version::parse(e["name"].as_str()?))
+                    .max()
             }
             Source::Formula | Source::GuiFormula => text.lines().find_map(|l| {
                 let url = l.trim().strip_prefix("url \"")?.strip_suffix('"')?;
@@ -117,8 +141,8 @@ impl Source {
 
 /// The request: https only (also after a redirect), bounded in time and size,
 /// no user config (`-q` must come first) and nothing about this computer.
-pub fn curl_argv(url: &str) -> Vec<OsString> {
-    let size = LIMIT.to_string();
+pub fn curl_argv(source: Source) -> Vec<OsString> {
+    let size = source.limit().to_string();
     [
         "curl",
         "-q",
@@ -140,7 +164,7 @@ pub fn curl_argv(url: &str) -> Vec<OsString> {
         "--user-agent",
         "hdir",
         "--",
-        url,
+        source.url(),
     ]
     .map(OsString::from)
     .to_vec()
@@ -161,6 +185,7 @@ pub enum Installed {
     },
     /// The running program is cargo's `hdir-gui`.
     CargoGui,
+    Winget,
     /// A build in a `target` folder.
     Dev,
     Other,
@@ -181,6 +206,13 @@ pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Install
     });
     if let Some(gui) = formula {
         return Some(Installed::Brew { gui });
+    }
+    // `WinGet\Packages\hunchulchoi.hdir_<source>`, or in another folder of the
+    // winget settings; `resolved` has followed the link in `WinGet\Links`
+    let folder = exe.parent().and_then(Path::file_name);
+    let folder = folder.map(|f| f.to_string_lossy().to_lowercase());
+    if folder.is_some_and(|f| f.starts_with(&format!("{WINGET_ID}_"))) {
+        return Some(Installed::Winget);
     }
     let built = |p: &std::ffi::OsStr| p == "debug" || p == "release";
     // `target/debug`, `target/<triple>/release`
@@ -292,6 +324,12 @@ pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan
             } else {
                 Plan::Run(vec![c])
             }
+        }
+        // Windows does not let the running exe be replaced
+        Installed::Winget => {
+            let mut c = argv(&["winget", "upgrade", "--id", WINGET_ID]);
+            c.extend(argv(&["--exact", "--source", "winget"]));
+            Plan::AfterQuit(vec![c])
         }
         Installed::Dev | Installed::Other => Plan::Page,
     }
@@ -573,6 +611,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
     let source = match by_path {
         Some(Installed::Brew { gui: false }) => Source::Formula,
         Some(Installed::Brew { gui: true }) => Source::GuiFormula,
+        Some(Installed::Winget) => Source::Winget,
         _ => Source::Site,
     };
     let state = env.state.as_deref().map(|p| kept_path(p, source));
@@ -584,7 +623,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         _ => {
             let answer = env
                 .system
-                .output(&curl_argv(source.url()), LIMIT)
+                .output(&curl_argv(source), source.limit())
                 .and_then(|body| source.parse(&body));
             // a failure is not kept: the next start asks again
             if let (Some(path), Some(_)) = (state.as_deref(), answer) {
