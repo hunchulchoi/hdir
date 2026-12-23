@@ -121,6 +121,11 @@ impl Trouble {
                 "git does not open it: the folder belongs to another user (git's safe.directory)",
             )
             .into(),
+            Trouble::Settings(refused) if refused.keys.is_empty() => t(
+                "저장소의 설정이 너무 많아 다 확인할 수 없으므로 열지 않습니다",
+                "Not opened: the repository has too many settings to look at them all",
+            )
+            .into(),
             Trouble::Settings(refused) => crate::tr!(
                 "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
                 "Not opened: the repository's settings have keys hdir does not know: {}",
@@ -222,10 +227,9 @@ fn shown_keys(settings: &[gitstat::Setting]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for s in settings {
         let mut key = String::from_utf8_lossy(&s.key).into_owned();
-        if let Some(from) = key.find("://").map(|at| at + 3)
-            && let Some(at) = key[from..].rfind('@')
-        {
-            key.replace_range(from..from + at, "…");
+        if let Some(at) = key.rfind('@') {
+            let from = login_at(&key[..at]);
+            key.replace_range(from..at, "…");
         }
         let key = shown(&key);
         if !keys.contains(&key) {
@@ -233,6 +237,17 @@ fn shown_keys(settings: &[gitstat::Setting]) -> Vec<String> {
         }
     }
     keys
+}
+
+/// Where the login starts in `head`, a key up to its last `@`: behind the
+/// scheme of the address, or behind the section when it has none.
+fn login_at(head: &str) -> usize {
+    let part = head.find('.').map_or(0, |dot| dot + 1);
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    match head[part..].find("://") {
+        Some(n) if head[part..part + n].chars().all(plain) => part + n + 3,
+        _ => part,
+    }
 }
 
 /// What git is in the middle of.
@@ -558,8 +573,49 @@ impl Reader {
     }
 }
 
+/// Repositories to test with, read by the real git without the user's
+/// settings.
+#[cfg(test)]
+pub(crate) mod testrepo {
+    use super::*;
+    use crate::gitstat::testgit::{alone, git, git_available};
+
+    pub fn reader() -> Reader {
+        let run = run_with(alone());
+        // time for a busy computer
+        let patient: Run = Arc::new(move |args, limits, stop| {
+            let time = limits.time * 4;
+            run(args, Limits { time, ..limits }, stop)
+        });
+        Reader::new(patient, None)
+    }
+
+    pub fn write(dir: &Path, name: &str, text: &str) {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A folder for a repository, `None` without a git to test with.
+    pub fn repo() -> Option<tempfile::TempDir> {
+        if !git_available() {
+            eprintln!("no git: not tested");
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        Some(tmp)
+    }
+
+    pub fn commit_all(dir: &Path, message: &str) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testrepo::{commit_all, repo, write};
     use super::*;
     use crate::git::{Section, Side};
     use crate::gitstat::testgit::{alone, git, git_available};
@@ -591,35 +647,9 @@ mod tests {
     }
 
     fn reader() -> Wary {
-        let run = run_with(alone());
-        // time for a busy computer
-        let patient: Run = Arc::new(move |args, limits, stop| {
-            let time = limits.time * 4;
-            run(args, Limits { time, ..limits }, stop)
-        });
-        Wary::new(patient, None)
-    }
-
-    fn write(dir: &Path, name: &str, text: &str) {
-        let path = dir.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    /// A folder for a repository, `None` without a git to test with.
-    fn repo() -> Option<tempfile::TempDir> {
-        if !git_available() {
-            eprintln!("no git: not tested");
-            return None;
+        Wary {
+            reader: super::testrepo::reader(),
         }
-        let tmp = tempfile::tempdir().unwrap();
-        git(tmp.path(), &["init", "-q", "-b", "main"]);
-        Some(tmp)
-    }
-
-    fn commit_all(dir: &Path, message: &str) {
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", message]);
     }
 
     fn bytes(s: &str) -> Content {
@@ -1075,6 +1105,40 @@ mod tests {
         // a submodule names its own folder that way
         git(&d, &["config", "core.worktree", ".."]);
         assert!(r.reader.open(&d, &|_| true, NEVER).is_ok());
+    }
+
+    #[test]
+    fn no_login_is_in_the_names_shown() {
+        let name = |key: &str| {
+            let setting = gitstat::Setting {
+                scope: b"local".to_vec(),
+                key: key.into(),
+                value: None,
+            };
+            shown_keys(&[setting]).remove(0)
+        };
+        for (key, want) in [
+            ("http.https://me:pw@h/.proxy", "http.https://…@h/.proxy"),
+            ("http.me:pw@host.extraheader", "http.…@host.extraheader"),
+            ("credential.user:pw@host.helper", "credential.…@host.helper"),
+            ("http.me:a://b@host.proxy", "http.…@host.proxy"),
+            ("http.https://me:a://b@h.proxy", "http.https://…@h.proxy"),
+            ("http.https://me:a@b@h.proxy", "http.https://…@h.proxy"),
+            ("core.sshcommand", "core.sshcommand"),
+            ("http.https://h/.proxy", "http.https://h/.proxy"),
+        ] {
+            assert_eq!(name(key), want);
+        }
+    }
+
+    #[test]
+    fn settings_that_are_cut_say_so() {
+        let none = Refused {
+            keys: Vec::new(),
+            ask: None,
+        };
+        let text = Trouble::Settings(none).text();
+        assert!(!text.ends_with(": ") && text.contains("많"), "{text}");
     }
 
     /// The commands run at the top: what git finds there has to be what the
