@@ -30,6 +30,7 @@ impl App {
                 changed |= p.marks.apply(res);
             }
         }
+        fetcher.keep(self.panels.len());
         let rows = self.page_height.max(1);
         for (idx, p) in self.panels.iter_mut().enumerate() {
             // a folder on this computer, listed: not a remote, archive or

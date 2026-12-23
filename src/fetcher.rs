@@ -212,6 +212,12 @@ impl<T: Send + 'static> Fetcher<T> {
         }
     }
 
+    /// Only the panels before `count` are there.
+    pub fn keep(&self, count: usize) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown.retain(|key, _| *key < count);
+    }
+
     /// Ask for `names` of panel `key`'s folder; never blocks.
     pub fn submit(&mut self, key: usize, dir: PathBuf, generation: u64, names: Vec<OsString>) {
         let tx = self.tx.get_or_insert_with(|| {
@@ -472,5 +478,17 @@ mod tests {
         assert_eq!(gens, vec![1, 3]);
         // generation 3's two batches were joined into one run of 3 names
         assert_eq!(*seen.lock().unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn a_panel_that_is_gone_shows_nothing() {
+        let f: Fetcher<u8> = Fetcher::new(Arc::new(|_, _, _| Fetched::inactive()));
+        for key in 0..3 {
+            f.look(key, Some(Path::new("/a")));
+        }
+        f.keep(2);
+        let mut keys: Vec<usize> = f.shown.lock().unwrap().keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [0, 1]);
     }
 }

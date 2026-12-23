@@ -17,7 +17,7 @@ use crate::cloud::{AwayPath, Os, Rules};
 pub const MAX_ASKED: usize = 20_000;
 pub const MAX_TIME: Duration = Duration::from_millis(500);
 /// The most files left out of a status one by one, and the most UTF-16 units
-/// of their arguments together (Windows takes 32,767 for a whole command).
+/// of all arguments together (Windows takes 32,767 for a whole command).
 pub const MAX_LEFT_OUT: usize = 100;
 pub const MAX_LEFT_OUT_UNITS: usize = 16_000;
 
@@ -43,7 +43,7 @@ pub enum Look {
 }
 
 /// The entries (see [`key`]) of a folder that are not [`Look::There`].
-pub type Listed = Arc<dyn Fn(&Path) -> HashMap<String, Look> + Send + Sync>;
+pub type Listed = Arc<dyn Fn(&Path) -> std::io::Result<HashMap<String, Look>> + Send + Sync>;
 
 /// A name as Windows compares it.
 pub fn key(name: &OsStr) -> String {
@@ -51,25 +51,25 @@ pub fn key(name: &OsStr) -> String {
 }
 
 #[cfg(windows)]
-fn listed_away(dir: &Path) -> HashMap<String, Look> {
+fn listed_away(dir: &Path) -> std::io::Result<HashMap<String, Look>> {
     use std::os::windows::fs::MetadataExt;
-    let look = |e: std::fs::DirEntry| {
+    let mut out = HashMap::new();
+    for e in std::fs::read_dir(crate::platform::exact(dir))? {
         // (what the listing gave: the entry is not opened)
-        let md = e.metadata().ok()?;
+        let e = e?;
+        let md = e.metadata()?;
         let look = if md.is_symlink() {
             Look::Link
         } else if !crate::cloud::recall_attributes(md.file_attributes()) {
-            return None;
+            continue;
         } else if md.is_dir() {
             Look::AwayFolder
         } else {
             Look::AwayFile
         };
-        Some((key(&e.file_name()), look))
-    };
-    let entries = std::fs::read_dir(crate::platform::exact(dir));
-    let entries = entries.into_iter().flatten().flatten();
-    entries.filter_map(look).collect()
+        out.insert(key(&e.file_name()), look);
+    }
+    Ok(out)
 }
 
 impl Ask {
@@ -91,6 +91,8 @@ impl Ask {
 pub enum Halt {
     NotDownloaded,
     TooMany,
+    /// Something could not be looked at.
+    Unknown,
     /// Nobody looks at the folder any more.
     Stopped,
 }
@@ -145,7 +147,9 @@ impl Budget<'_> {
 const RULES: [&str; 2] = [".gitignore", ".gitattributes"];
 
 /// The first line of a small file of git's own; never waits (a pipe).
+/// `None` when it is not a file, not text, or longer than a path can be.
 fn first_line(path: &Path) -> Option<String> {
+    const MOST: usize = 4096;
     let mut open = std::fs::File::options();
     open.read(true);
     #[cfg(unix)]
@@ -155,14 +159,45 @@ fn first_line(path: &Path) -> Option<String> {
         return None;
     }
     let mut text = Vec::new();
-    file.take(4096).read_to_end(&mut text).ok()?;
+    file.take(MOST as u64 + 1).read_to_end(&mut text).ok()?;
+    match text.iter().position(|b| *b == b'\n') {
+        Some(end) => text.truncate(end),
+        None if text.len() > MOST => return None,
+        None => {}
+    }
     let text = String::from_utf8(text).ok()?;
-    Some(text.lines().next()?.to_string())
+    Some(text.trim_end_matches('\r').to_string())
 }
 
-/// The folder that a file of git in `from` names, asked about with each one
-/// on the way to it.
-fn named_folder(from: &Path, to: &str, ask: &Ask, b: &mut Budget) -> Result<PathBuf, Halt> {
+/// [`first_line`]; `None` when there is no such file. One that cannot be
+/// read may still be read by git: an error.
+fn line_if_there(path: &Path) -> Result<Option<String>, Halt> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if nothing_there(&e) => Ok(None),
+        _ => first_line(path).map(Some).ok_or(Halt::Unknown),
+    }
+}
+
+/// Is it an error that also leaves git nothing to read?
+fn nothing_there(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory)
+}
+
+/// The names in a folder of git's own (none when it is not there).
+fn names_in(dir: &Path) -> Result<Vec<OsString>, Halt> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if nothing_there(&e) => return Ok(Vec::new()),
+        entries => entries.map_err(|_| Halt::Unknown)?,
+    };
+    entries
+        .map(|e| e.map(|e| e.file_name()).map_err(|_| Halt::Unknown))
+        .collect()
+}
+
+/// The folder that a file of git in `from` names; `None` when it is on
+/// another computer, which may not answer (nothing ends that wait).
+fn named(from: &Path, to: &str) -> Option<PathBuf> {
     let mut at = PathBuf::new();
     for part in from.join(to).components() {
         match part {
@@ -173,15 +208,52 @@ fn named_folder(from: &Path, to: &str, ask: &Ask, b: &mut Budget) -> Result<Path
             part => at.push(part),
         }
     }
-    // another computer may not answer, and nothing ends that wait
-    if share(&at).is_some_and(|s| share(from) != Some(s)) {
-        return Err(Halt::NotDownloaded);
-    }
+    let elsewhere = share(&at).is_some_and(|s| share(from) != Some(s));
+    (!elsewhere).then_some(at)
+}
+
+/// [`named`], asked about with each folder on the way to it.
+fn named_folder(from: &Path, to: &str, ask: &Ask, b: &mut Budget) -> Result<PathBuf, Halt> {
+    let at = named(from, to).ok_or(Halt::NotDownloaded)?;
     let mut way: Vec<&Path> = at.ancestors().collect();
     while let Some(folder) = way.pop() {
         b.need(ask, folder)?;
     }
     Ok(at)
+}
+
+/// Is `dir`, or the repository that a `.git` file in or above it leads to,
+/// in a cloud folder? For an ordinary repository outside of them this looks
+/// for `.git` and no more.
+pub fn in_cloud(dir: &Path, ask: &Ask) -> Result<bool, Halt> {
+    if (ask.synced)(dir) {
+        return Ok(true);
+    }
+    let real = crate::cloud::resolved(dir);
+    for d in real.ancestors() {
+        let dot = d.join(".git");
+        let Ok(md) = std::fs::symlink_metadata(&dot) else {
+            continue;
+        };
+        if dot.is_dir() {
+            if std::fs::symlink_metadata(dot.join("HEAD")).is_ok() {
+                return Ok(md.is_symlink() && (ask.synced)(&dot));
+            }
+            continue;
+        }
+        let line = line_if_there(&dot)?.unwrap_or_default();
+        let own = line.strip_prefix("gitdir: ").and_then(|to| named(d, to));
+        let Some(own) = own else {
+            return Ok(false);
+        };
+        if (ask.synced)(&own) {
+            return Ok(true);
+        }
+        let common = line_if_there(&own.join("commondir"))?;
+        let common = common.and_then(|to| named(&own, &to));
+        return Ok(common.is_some_and(|c| (ask.synced)(&c)));
+    }
+    Ok(false)
 }
 
 /// Where a Windows path is when it is not on a drive: a share of another
@@ -210,7 +282,7 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
         }
         if !dot.is_dir() {
             // a linked work tree or a submodule: a file names the folder
-            let line = first_line(&dot).unwrap_or_default();
+            let line = line_if_there(&dot)?.unwrap_or_default();
             let Some(to) = line.strip_prefix("gitdir: ") else {
                 return Ok(());
             };
@@ -230,17 +302,14 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
     for name in ["HEAD", "config.worktree", "index", "commondir"] {
         b.need(ask, &own.join(name))?;
     }
+    b.need_way(ask, &own, Path::new("info/sparse-checkout"))?;
     // a split index has its other part beside it
-    for entry in std::fs::read_dir(&own).into_iter().flatten().flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("sharedindex.")
-        {
-            b.need(ask, &entry.path())?;
+    for name in names_in(&own)? {
+        if name.to_string_lossy().starts_with("sharedindex.") {
+            b.need(ask, &own.join(name))?;
         }
     }
-    let common = match first_line(&own.join("commondir")) {
+    let common = match line_if_there(&own.join("commondir"))? {
         Some(to) => named_folder(&own, &to, ask, b)?,
         None => own.clone(),
     };
@@ -258,15 +327,12 @@ pub fn check_repository(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Hal
     ] {
         b.need(ask, &common.join(name))?;
     }
-    for pack in std::fs::read_dir(common.join("objects/pack"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        b.need(ask, &pack.path())?;
+    let packs = common.join("objects/pack");
+    for name in names_in(&packs)? {
+        b.need(ask, &packs.join(name))?;
     }
     // the branch, and the usual place of its upstream (ahead and behind)
-    let head = first_line(&own.join("HEAD")).unwrap_or_default();
+    let head = line_if_there(&own.join("HEAD"))?.unwrap_or_default();
     let branch = head.strip_prefix("ref: refs/heads/").map(Path::new);
     let inside = |p: &&Path| p.components().all(|c| matches!(c, Component::Normal(_)));
     let branch = branch.filter(inside).unwrap_or(Path::new(""));
@@ -309,7 +375,10 @@ impl Tracked<'_> {
         };
         b.one_more()?;
         if !self.lists.contains_key(folder) {
-            let list = listed(&self.dir.join(folder));
+            let list = match listed(&self.dir.join(folder)) {
+                Err(e) if nothing_there(&e) => HashMap::new(),
+                list => list.map_err(|_| Halt::Unknown)?,
+            };
             self.lists.insert(folder.to_path_buf(), list);
         }
         let list = &self.lists[folder];
@@ -321,9 +390,11 @@ impl Tracked<'_> {
 /// The tracked files below `dir` that are not downloaded, of those that
 /// `git ls-files -z` listed. Too many for a command line, a folder (git
 /// lists one that is left out all the same) or a file of rules: an error.
+/// `taken`: the [`arg_units`] of the command's other arguments.
 pub fn tracked_away(
     dir: &Path,
     listed: &[u8],
+    taken: usize,
     ask: &Ask,
     b: &mut Budget,
 ) -> Result<Vec<OsString>, Halt> {
@@ -339,7 +410,7 @@ pub fn tracked_away(
     // each folder on the way, and whether git goes into it
     let mut folders: HashMap<PathBuf, bool> = HashMap::new();
     let mut away: Vec<OsString> = Vec::new();
-    let mut units = 0;
+    let mut units = taken;
     let mut last: &[u8] = b"";
     'names: for name in names() {
         // a conflict is listed once for each side
@@ -374,9 +445,7 @@ pub fn tracked_away(
             Look::AwayFolder => return Err(Halt::NotDownloaded),
             Look::AwayFile => {}
         }
-        // with room for the magic, the quotes, and a backslash for each
-        // character that needs one
-        units += 2 * text.to_string_lossy().encode_utf16().count() + 24;
+        units += arg_units(&left_out_arg(&text));
         let rules = rel
             .file_name()
             .is_some_and(|n| RULES.iter().any(|r| n == *r));
@@ -386,6 +455,12 @@ pub fn tracked_away(
         away.push(text);
     }
     Ok(away)
+}
+
+/// The most UTF-16 units an argument takes on a Windows command line: with
+/// quotes, a space, and a backslash for each character that needs one.
+pub fn arg_units(arg: &OsStr) -> usize {
+    2 * arg.to_string_lossy().encode_utf16().count() + 3
 }
 
 /// `path`, taken as it is, left out of a git command run in its folder.
@@ -407,6 +482,7 @@ pub fn halt_note(why: Halt) -> Option<String> {
             crate::i18n::t("git: 내려받지 않은 파일", "git: files not downloaded")
         }
         Halt::TooMany => crate::i18n::t("git: 확인할 파일이 많음", "git: too many files to check"),
+        Halt::Unknown => crate::i18n::t("git: 확인할 수 없음", "git: files could not be checked"),
         Halt::Stopped => return None,
     };
     Some(text.into())

@@ -440,6 +440,9 @@ pub fn run_capture_env(
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         // these change what the paths of a command mean
         .env_remove("GIT_LITERAL_PATHSPECS")
         .env_remove("GIT_GLOB_PATHSPECS")
@@ -695,13 +698,17 @@ impl Git {
         if files.is_none() {
             // before the first question: that reads `.git` as well
             files = match &self.cloud {
-                Some(ask) if (ask.synced)(dir) => {
-                    // git goes by the real folder, a panel by a link to it
-                    let real = crate::cloud::resolved(dir);
-                    let halt = gitcloud::check_repository(&real, ask, &mut budget).err();
-                    halt.map(Files::Halt)
-                }
-                _ => Some(Files::Plain),
+                Some(ask) => match gitcloud::in_cloud(dir, ask) {
+                    Ok(true) => {
+                        // git goes by the real folder, a panel by a link to it
+                        let real = crate::cloud::resolved(dir);
+                        let halt = gitcloud::check_repository(&real, ask, &mut budget).err();
+                        halt.map(Files::Halt)
+                    }
+                    Ok(false) => Some(Files::Plain),
+                    Err(why) => Some(Files::Halt(why)),
+                },
+                None => Some(Files::Plain),
             };
             if let Some(f) = &files {
                 Self::remember(&mut st, dir, now, f);
@@ -748,7 +755,9 @@ impl Git {
                 let files = if list.truncated {
                     Files::Halt(Halt::TooMany)
                 } else {
-                    gitcloud::tracked_away(dir, &list.out, ask, &mut budget)
+                    let args = status_args(dir, &filters, &[]);
+                    let taken = args.iter().map(|a| gitcloud::arg_units(a)).sum();
+                    gitcloud::tracked_away(dir, &list.out, taken, ask, &mut budget)
                         .map_or_else(Files::Halt, Files::Away)
                 };
                 Self::remember(&mut st, dir, now, &files);
@@ -2512,7 +2521,7 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
                 ("c", Look::AwayFile),
                 ("gone", Look::Link),
             ];
-            looks.map(|(n, l)| (n.to_string(), l)).into()
+            Ok(looks.map(|(n, l)| (n.to_string(), l)).into())
         }));
         let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(ask));
         let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir));
@@ -2529,13 +2538,230 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         let mut ask = c.git.cloud.clone().unwrap();
         ask.listed = Some(Arc::new(move |d| {
             l.lock().unwrap().push(d.to_path_buf());
-            [("sub".to_string(), Look::AwayFolder)].into()
+            Ok([("sub".to_string(), Look::AwayFolder)].into())
         }));
         let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(ask));
         let got = crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir));
         assert_eq!(got.note.as_deref(), Some(AWAY));
         let lists = lists.lock().unwrap();
         assert!(!lists.iter().any(|p| p.starts_with(c.dir.join("sub"))));
+    }
+
+    /// `c`'s repository asked about by another [`Ask`].
+    fn ask_with(c: &Cloudy, change: impl FnOnce(&mut Ask)) -> Fetched<Badge> {
+        let mut ask = c.git.cloud.clone().unwrap();
+        change(&mut ask);
+        let git = Git::new(c.git.runner.clone(), c.git.clock.clone()).with_cloud(Some(ask));
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || git.fetch(&c.dir))
+    }
+
+    const UNKNOWN: &str = "git: 확인할 수 없음";
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_not_taken_as_there() {
+        use std::io::ErrorKind;
+        for (kind, note) in [
+            (ErrorKind::PermissionDenied, Some(UNKNOWN)),
+            (ErrorKind::Other, Some(UNKNOWN)),
+            // deleted, or a file by now: git finds nothing to read there
+            (ErrorKind::NotFound, None),
+            (ErrorKind::NotADirectory, None),
+        ] {
+            let c = cloudy(true, &["a.txt", "sub/b"]);
+            let got = ask_with(&c, |ask| {
+                ask.listed = Some(Arc::new(move |d| {
+                    if d.ends_with("sub") {
+                        return Err(kind.into());
+                    }
+                    Ok(HashMap::new())
+                }));
+            });
+            assert_eq!(got.note.as_deref(), note, "{kind:?}");
+            assert_eq!(c.f.count("status"), usize::from(note.is_none()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_git_that_cannot_be_listed_stops_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = cloudy(true, &["a.txt"]);
+        let packs = c.dir.join(".git/objects/pack");
+        let mode = |m| std::fs::set_permissions(&packs, std::fs::Permissions::from_mode(m));
+        mode(0).unwrap();
+        if std::fs::read_dir(&packs).is_err() {
+            c.assert_skipped(UNKNOWN);
+        }
+        mode(0o755).unwrap();
+    }
+
+    #[test]
+    fn a_git_file_that_cannot_be_read_stops_it() {
+        let long = format!("gitdir: {}\n", "x/".repeat(3000));
+        let files: [(&str, &[u8]); 4] = [
+            (".git", b"gitdir: \xff\xfe\n"),
+            (".git", long.as_bytes()),
+            (".git/HEAD", b"\xff\n"),
+            (".git/commondir", b"\xff\n"),
+        ];
+        for (name, text) in files {
+            let c = cloudy(true, &["a.txt"]);
+            if name == ".git" {
+                std::fs::remove_dir_all(c.dir.join(name)).unwrap();
+            }
+            std::fs::write(c.dir.join(name), text).unwrap();
+            c.assert_skipped(UNKNOWN);
+        }
+        // read, and nothing that names a folder: git says what it is
+        let c = cloudy(true, &["a.txt"]);
+        std::fs::remove_dir_all(c.dir.join(".git")).unwrap();
+        std::fs::write(c.dir.join(".git"), "hello").unwrap();
+        assert!(has_a(&c.fetch()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_file_that_is_a_pipe_stops_it() {
+        use std::os::unix::ffi::OsStrExt;
+        for synced in [true, false] {
+            let c = cloudy(synced, &["a.txt"]);
+            let dot = c.dir.join(".git");
+            std::fs::remove_dir_all(&dot).unwrap();
+            let path = std::ffi::CString::new(dot.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path` is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            c.assert_skipped(UNKNOWN);
+        }
+    }
+
+    /// A work tree outside of cloud folders, and its repository in one.
+    #[test]
+    fn a_work_tree_that_leads_into_a_cloud_folder_is_asked_about() {
+        // where git's own folder of the work tree is, and what it shares
+        for (own, common, cloud) in [
+            ("cloud/main/.git/worktrees/w", "../..", true),
+            ("near/w", "../../cloud/main/.git", true),
+            ("near/main/.git/worktrees/w", "../..", false),
+        ] {
+            let c = cloudy(true, &["a.txt"]);
+            let tmp = c.dir.parent().unwrap().to_path_buf();
+            let main = tmp.join(if cloud { "cloud/main" } else { "near/main" });
+            std::fs::create_dir_all(&main).unwrap();
+            std::fs::rename(c.dir.join(".git"), main.join(".git")).unwrap();
+            let own = tmp.join(own);
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(own.join("commondir"), format!("{common}\n")).unwrap();
+            let line = format!("gitdir: {}\n", own.display());
+            std::fs::write(c.dir.join(".git"), line).unwrap();
+            let got = ask_with(&c, |ask| {
+                let root = tmp.join("cloud");
+                ask.synced = Arc::new(move |p| p.starts_with(&root));
+                ask.away = Arc::new(|p| p.ends_with("objects/pack/p.pack"));
+            });
+            assert_eq!(got.note.as_deref(), cloud.then_some(AWAY), "{own:?}");
+            let calls: &[&str] = if cloud { &[] } else { &PLAIN_CALLS };
+            assert_eq!(c.calls(), calls);
+        }
+    }
+
+    #[test]
+    fn a_repository_outside_of_cloud_folders_is_asked_about_once() {
+        let c = cloudy(true, &["a.txt"]);
+        let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let a = asked.clone();
+        let got = ask_with(&c, |ask| {
+            ask.synced = Arc::new(move |p| {
+                a.lock().unwrap().push(p.to_path_buf());
+                false
+            });
+        });
+        assert!(has_a(&got) && got.note.is_none());
+        assert_eq!(*asked.lock().unwrap(), [c.dir.clone()]);
+        assert!(c.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_list_of_a_sparse_checkout_is_asked_about() {
+        let c = cloudy(true, &["a.txt"]);
+        c.set_away(&[".git/info/sparse-checkout"]);
+        c.assert_skipped(AWAY);
+    }
+
+    #[test]
+    fn the_room_on_the_command_line_is_shared_with_the_other_arguments() {
+        // (each filter is switched off by four arguments)
+        let filters: String = (0..60)
+            .map(|i| format!("global\tfilter.{}{i}.clean\n", "f".repeat(100)))
+            .collect();
+        let c = cloudy(true, &["a.txt", "b"]);
+        *c.f.filters.lock().unwrap() = ran(0, filters.as_bytes());
+        assert!(has_a(&c.fetch()), "nothing to leave out");
+        c.f.calls.lock().unwrap().clear();
+        c.f.advance(VERDICT_TTL + Duration::from_secs(1));
+        c.set_away(&["b"]);
+        c.assert_skipped(AWAY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_places_and_paths_of_the_users_environment_do_not_reach_git() {
+        let names = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ];
+        let envs: Vec<_> = names.map(|n| (os(n), os("hdir-test"))).into();
+        let r = run_capture_env(OsStr::new("env"), &[], TIMEOUT * 10, 1 << 20, &envs).unwrap();
+        let out = String::from_utf8_lossy(&r.out).into_owned();
+        assert!(out.contains("GIT_OPTIONAL_LOCKS=0"));
+        assert!(!out.contains("hdir-test"), "{out}");
+    }
+
+    /// Whatever git reads goes through a filter that writes its name down.
+    #[test]
+    fn the_real_git_reads_no_content_of_what_is_left_out() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::cloud::resolved(tmp.path()).join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let names = ["here", "[a]", "sub/b"];
+        for n in names {
+            std::fs::write(repo.join(n), "1\n").unwrap();
+        }
+        std::fs::write(repo.join(".gitattributes"), "* filter=spy\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "x"]);
+        let spy = "echo %f >> .git/read; cat";
+        git(&repo, &["config", "filter.spy.clean", spy]);
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        let read = |left_out: &[OsString]| {
+            // the same content at another time: only reading it tells
+            for n in names {
+                let f = std::fs::File::options().write(true).open(repo.join(n));
+                f.unwrap().set_modified(old).unwrap();
+            }
+            let _ = std::fs::remove_file(repo.join(".git/read"));
+            let r = system_runner()(&status_args(&repo, &[], left_out)).unwrap();
+            assert_eq!(r.code, Some(0));
+            let text = std::fs::read_to_string(repo.join(".git/read")).unwrap_or_default();
+            let mut all: Vec<String> = text.lines().map(String::from).collect();
+            all.sort();
+            all.retain(|n| n != ".gitattributes");
+            all
+        };
+        assert_eq!(read(&[]), ["[a]", "here", "sub/b"], "the spy sees them");
+        assert_eq!(read(&["[a]", "sub/b"].map(os)), ["here"]);
     }
 
     /// The attributes of the real file system, with the mark a cloud client

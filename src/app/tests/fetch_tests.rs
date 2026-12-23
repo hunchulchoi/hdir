@@ -315,3 +315,26 @@ fn leaving_the_folder_or_showing_something_else_stops_the_work_for_it() {
         tick_until(&mut app, |_| *stopped.lock().unwrap());
     }
 }
+
+/// An answer of git covers the folder: moving through it asks no more.
+#[test]
+fn scrolling_after_a_complete_answer_asks_nothing() {
+    let (_t, mut app, a) = many();
+    app.page_height = 5;
+    let (p, calls) = recording(|_, _| Fetched {
+        note: Some("git: x".into()),
+        active: true,
+        ..Fetched::inactive()
+    });
+    app.set_badge_provider(Some(p));
+    tick_until(&mut app, |a| a.panels[0].marks.active());
+    tick_some(&mut app);
+    let before = names_for(&calls, &a).len();
+    for at in (0..55).step_by(5) {
+        app.panels[0].cursor = at;
+        app.panels[0].scroll = at;
+        app.tick();
+    }
+    tick_some(&mut app);
+    assert_eq!(names_for(&calls, &a).len(), before);
+}
