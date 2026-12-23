@@ -244,7 +244,7 @@ fn the_name_stands_out_from_the_keys_and_reads_in_every_theme() {
 /// The real program, with a config of its own and a made-up computer name.
 fn app_screen(config: &str) -> (tempfile::TempDir, tempfile::TempDir, crate::app::App) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("한글 'q' \"d\".txt"), b"x").unwrap();
+    std::fs::write(dir.path().join("한글 'q' d.txt"), b"x").unwrap();
     let cfg = tempfile::tempdir().unwrap();
     std::fs::write(cfg.path().join("config.toml"), config).unwrap();
     let mut app = crate::app::App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
