@@ -303,6 +303,7 @@ pub fn check_refs(dir: &Path, ask: &Ask, b: &mut Budget) -> Result<(), Halt> {
         return Ok(());
     };
     b.need_way(ask, &common, Path::new("logs/refs/stash"))?;
+    b.need(ask, &common.join("HEAD"))?;
     let trees = common.join("worktrees");
     b.need(ask, &trees)?;
     for name in names_in(&trees)? {

@@ -896,6 +896,19 @@ mod tests {
         let (r, _) = cloudy(&[], TRACKED);
         let repo = r.open(tmp.path(), NEVER).unwrap();
         assert!(r.log(&repo, &tip, 0, NEVER).is_ok());
+        // from a linked work tree: what the main one has checked out
+        let own = tmp.path().join(".git/worktrees/w");
+        write(&own, "commondir", "../..\n");
+        let linked = tempfile::tempdir().unwrap();
+        write(
+            linked.path(),
+            ".git",
+            &format!("gitdir: {}\n", own.display()),
+        );
+        let (r, _) = cloudy(&[".git/HEAD"], TRACKED);
+        let repo = r.open(linked.path(), NEVER).unwrap();
+        let got = r.branches(&repo, NEVER).unwrap_err();
+        assert_eq!(got, Trouble::Cloud(Halt::NotDownloaded));
     }
 
     #[test]
