@@ -116,7 +116,6 @@ fn the_action_the_leader_menu_and_the_palette_open_the_pane_and_close_it() {
     press(&mut app, KeyCode::Char('x'));
     press(&mut app, KeyCode::Char('u'));
     let p = app.services.as_ref().expect("opened");
-    assert!(p.focused);
     assert_eq!(p.scope(), Scope::System);
     assert!(app.monitor.is_none() && app.du.is_none() && app.follow.is_none());
     // the same action closes it
@@ -138,13 +137,11 @@ fn the_action_the_leader_menu_and_the_palette_open_the_pane_and_close_it() {
 #[test]
 fn it_shares_the_place_with_the_other_panes_both_ways() {
     let (_f, _t, mut app) = env();
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.services.is_none());
     app.panel_action(Action::Services);
     assert!(app.services.is_some() && app.monitor.is_none());
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('b'), ALT);
+    app.panel_action(Action::DiskUsage);
     assert!(app.du.is_some() && app.services.is_none());
     app.panel_action(Action::Services);
     assert!(app.services.is_some() && app.du.is_none());
@@ -547,7 +544,6 @@ fn enter_opens_the_journal_in_the_follow_pane_and_it_follows() {
     assert!(app.follow.is_none());
     let s = screen(&mut app, 200, 20);
     assert!(s.contains("OpenBSD Secure Shell server"), "{s}");
-    assert!(app.services.as_ref().unwrap().focused);
     child.wait_killed();
 }
 
@@ -831,7 +827,7 @@ impl Launcher for Sudo {
 fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
     let (_fake, _t, mut app) = env();
     screen(&mut app, 79, 20);
-    assert!(app.services_full());
+    assert!(app.tool_full());
     screen(&mut app, 80, 20);
-    assert!(!app.services_full());
+    assert!(!app.tool_full());
 }

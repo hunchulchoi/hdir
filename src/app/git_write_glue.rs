@@ -177,7 +177,8 @@ impl App {
             pane.writing = says;
             changed = true;
         }
-        if self.git_write.asks.is_some() && self.windows_but_git() == 0 && self.leader.is_none() {
+        if self.git_write.asks.is_some() && self.windows_in_the_way() == 0 && self.leader.is_none()
+        {
             let (job, end) = self.git_write.asks.take().expect("it is there");
             let order = job.order;
             match end {

@@ -4,19 +4,9 @@ use super::*;
 use crate::fail_box::Failure;
 
 /// The bits of [`App::windows_in_the_way`] for screens that only show a list:
-/// the follow view, disk usage, monitor, Docker, services, tree, search
-/// results, both compares, cleanup, the job list, the aliases, the scheduled
-/// jobs pane (bit 28; its form is not a list) and the Git pane.
-const LISTS: u32 = 0b11111
-    | 1 << 10
-    | 1 << 14
-    | 1 << 18
-    | 1 << 19
-    | 1 << 20
-    | 1 << 23
-    | 1 << 24
-    | 1 << 28
-    | 1 << GIT_WINDOW;
+/// the follow view, tree, search results, both compares, cleanup, the job
+/// list and the aliases.
+const LISTS: u32 = 1 | 1 << 6 | 1 << 10 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19 | 1 << 20;
 
 /// Lines of one box printed at exit.
 pub(super) const EXIT_ITEMS: usize = 20;

@@ -65,8 +65,6 @@ pub struct MonitorPane {
     page: usize,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
-    /// Keys go to the pane.
-    pub focused: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
     /// The last sample was an error and the data on screen is the one
@@ -135,7 +133,6 @@ impl MonitorPane {
             top: 0,
             page: 10,
             full: false,
-            focused: false,
             host: None,
             stale_error: None,
             _guard: None,
@@ -283,6 +280,10 @@ impl MonitorPane {
                     self.step_tab(-1);
                     return Outcome::None;
                 }
+                KeyCode::Char('f') => {
+                    self.full = !self.full;
+                    return Outcome::None;
+                }
                 _ => {}
             }
         }
@@ -304,9 +305,11 @@ impl MonitorPane {
         match action {
             Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Monitor) => return Some(Outcome::Close),
-            Some(Action::Cancel) if self.full => self.full = false,
+            // the processes' kept filter goes before the window
+            Some(Action::Cancel) if self.tab == Tab::Processes && !self.filter.is_empty() => {
+                self.set_filter(String::new());
+            }
             Some(Action::Cancel) => return Some(Outcome::Close),
-            Some(Action::SwitchPanel) => return Some(Outcome::Unfocus),
             _ => return None,
         }
         Some(Outcome::None)
@@ -490,47 +493,30 @@ fn lookup(key: &KeyEvent, km: &Keymap) -> Option<Action> {
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together, then with the least
 /// useful items left out.
-pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
-    let key = |a: Action| {
-        km.keys_for(Context::Panel, a)
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_default()
-    };
-    // `!` and `+` are the plain keys for F8 and F3
-    let with = |k: String, plain: &str| {
-        if k.is_empty() {
-            plain.to_string()
-        } else {
-            format!("{k}/{plain}")
-        }
-    };
-    let view = (with(key(Action::View), "+"), t("전체", "full"));
-    let panel = (key(Action::SwitchPanel), t("패널", "panel"));
+pub fn hint(width: usize, tab: Tab) -> String {
+    let view = ("f".to_string(), t("전체", "full"));
     let close = ("Esc".to_string(), t("닫기", "close"));
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
     // most important first
     let items: Vec<(String, &str)> = match tab {
-        Tab::Overview => vec![close, tabs, view, panel],
+        Tab::Overview => vec![close, tabs, view],
         Tab::Processes => vec![
             close,
             tabs,
+            view,
             ("F8/!".into(), t("종료", "end")),
             ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("< > =".into(), t("정렬", "sort")),
-            view,
-            panel,
         ],
         Tab::Ports => vec![
             close,
             tabs,
+            view,
             ("F8/!".into(), t("종료", "end")),
             ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("r".into(), t("새로고침", "refresh")),
-            view,
-            panel,
         ],
     };
     // screen order: the keys of the tab first, how to leave last
@@ -541,7 +527,6 @@ pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
             "[ ]" => 1,
             _ => 0,
         });
-        // the panel's and the full screen's keys stay behind the leaving ones
         shown
             .iter()
             .map(|(k, what)| format!("{k}{glue}{what}"))
@@ -842,16 +827,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let border = if focused {
-        theme.border_active
-    } else {
-        theme.border
-    };
-    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
-    if focused {
-        border_style = border_style.add_modifier(Modifier::BOLD);
-    }
+    let border_style = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     let title = title_text(pane, usize::from(area.width).saturating_sub(2));
     let block = Block::default()
         .borders(Borders::ALL)
@@ -869,7 +848,6 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
     let mut lines: Vec<Line> = match pane.tab {
         Tab::Ports => {
             pane.ports.full = pane.full;
-            pane.ports.focused = pane.focused;
             ports_view::render_inner(frame, inner, &mut pane.ports, theme, hint);
             return;
         }
@@ -1132,8 +1110,7 @@ mod tests {
             Arc::clone(&spy) as Arc<dyn Runner>,
             Platform::Linux,
         );
-        let mut pane = MonitorPane::with_parts(Worker::detached(rx), ports, tab);
-        pane.focused = true;
+        let pane = MonitorPane::with_parts(Worker::detached(rx), ports, tab);
         Rig {
             pane,
             tx,
@@ -1168,7 +1145,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            let hint = hint(&km(), usize::from(w), pane.tab());
+            let hint = hint(usize::from(w), pane.tab());
             render(f, area, pane, &th(), &hint);
         })
         .unwrap();
@@ -1883,21 +1860,20 @@ mod tests {
             r.feed(snap(true));
             assert_eq!(r.key(KeyCode::Esc), Outcome::Close, "{tab:?}");
             assert_eq!(r.pane.key(alt_m, &km()), Outcome::Close, "{tab:?}");
-            assert_eq!(r.key(KeyCode::Tab), Outcome::Unfocus, "{tab:?}");
+            assert_eq!(r.key(KeyCode::Tab), Outcome::None, "{tab:?}");
         }
     }
 
     #[test]
-    fn the_view_key_toggles_full_screen_and_esc_leaves_it_before_closing() {
+    fn the_size_keys_toggle_full_screen_and_esc_never_does() {
         for tab in Tab::ALL {
             let mut r = rig(tab);
             r.feed(snap(true));
             assert!(!r.pane.full);
-            r.key(KeyCode::F(3));
+            r.key(KeyCode::Char('f'));
             assert!(r.pane.full, "{tab:?}");
-            assert_eq!(r.key(KeyCode::Esc), Outcome::None, "{tab:?}");
-            assert!(!r.pane.full);
-            r.key(KeyCode::F(3));
+            assert_eq!(r.key(KeyCode::Esc), Outcome::Close, "{tab:?}");
+            assert!(r.pane.full, "{tab:?}");
             r.key(KeyCode::F(3));
             assert!(!r.pane.full);
         }
@@ -1907,19 +1883,19 @@ mod tests {
     fn the_hint_names_the_keys_of_the_tab_and_fits_its_width() {
         for tab in Tab::ALL {
             for w in [10, 30, 60, 120] {
-                let h = hint(&km(), w, tab);
+                let h = hint(w, tab);
                 assert!(h.width() <= w, "{tab:?} {w}: {h}");
             }
         }
-        let p = hint(&km(), 200, Tab::Processes);
+        let p = hint(200, Tab::Processes);
         assert!(
             p.contains("F8") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
         assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
-        let o = hint(&km(), 200, Tab::Overview);
+        let o = hint(200, Tab::Overview);
         assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
-        assert!(hint(&km(), 200, Tab::Ports).contains("[ ]"));
+        assert!(hint(200, Tab::Ports).contains("[ ]"));
     }
 
     struct Fake(Arc<AtomicUsize>);

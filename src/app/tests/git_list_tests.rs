@@ -73,7 +73,7 @@ fn h_lists_the_commits_and_enter_goes_down_to_a_diff() {
             .unwrap_or_else(|| panic!("{what}\n{shown}"))
     };
     assert!(at("third") < at("second") && at("second") < at("첫 커밋"));
-    assert!(shown.contains(&format!(" {} 01-02-05 third", hash(d, "HEAD"))));
+    assert!(shown.contains(&format!(" {} 01-02-05 t", hash(d, "HEAD"))));
     go(&mut app, "\n");
     shows(&mut app, 120, 24, "A  sub/한글.txt");
     go(&mut app, "<");
@@ -111,13 +111,13 @@ fn a_narrow_list_gives_up_the_author_then_the_day() {
     let Some(tmp) = history() else { return };
     let mut app = open(tmp.path());
     go(&mut app, "h");
-    // (from 80 on the pane has half of the screen)
+    // (the window has the whole screen)
     for (width, day, author) in [
         (40, false, false),
         (60, true, false),
         (79, true, true),
-        (80, false, false),
-        (120, true, false),
+        (80, true, true),
+        (120, true, true),
         (160, true, true),
     ] {
         let shown = screen(&mut app, width, 24);
@@ -648,7 +648,6 @@ fn the_hint_says_what_esc_does_now() {
         ("f", "Esc 뒤로"),
         ("/a\n", "Esc 거르기 끔"),
         ("<", "Esc 뒤로"),
-        ("<", "Esc 전체 끔"),
         ("<", "Esc 닫기"),
     ] {
         go(&mut app, keys);

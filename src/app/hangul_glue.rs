@@ -208,6 +208,7 @@ impl App {
         let cursor = latin
             .is_some_and(|l| is_cursor_action(self.settings.keymap.lookup(Context::Panel, &l)));
         let refresh = latin.is_some_and(|l| l.code == KeyCode::Char('r'));
+        let size = latin.is_some_and(|l| l.code == KeyCode::Char('f'));
         let leader = matches!(
             latin.map(|l| l.code),
             Some(KeyCode::Char(c)) if self.settings.leader.is_leader(c)
@@ -216,17 +217,17 @@ impl App {
             return self.monitor.as_ref().is_some_and(|m| match m.tab() {
                 _ if m.typing_now() => false,
                 crate::monitor_view::Tab::Overview => true,
-                crate::monitor_view::Tab::Processes => cursor,
-                crate::monitor_view::Tab::Ports => refresh || cursor,
+                crate::monitor_view::Tab::Processes => cursor || size,
+                crate::monitor_view::Tab::Ports => refresh || cursor || size,
             });
         }
         if self.docker_takes_keys() {
             let typing = self.docker.as_ref().is_some_and(DockerPane::typing);
-            return !typing && (refresh || leader || cursor);
+            return !typing && (refresh || size || leader || cursor);
         }
         if self.services_takes_keys() {
             let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
-            return !typing && (refresh || leader || cursor);
+            return !typing && (refresh || size || leader || cursor);
         }
         !self.git_typing()
     }

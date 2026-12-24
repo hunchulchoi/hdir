@@ -78,8 +78,6 @@ const SORT_EVERY: Duration = Duration::from_millis(100);
 pub enum Outcome {
     None,
     Close,
-    /// Focus goes back to the file panel (and full screen ends).
-    Unfocus,
     /// The active panel goes to this entry.
     Jump(PathBuf),
     /// Delete this entry (the app asks first).
@@ -152,8 +150,6 @@ pub struct DuPane {
     make_scan: Option<Box<dyn FnMut(PathBuf) -> Scan>>,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
-    /// Keys go to the pane.
-    pub focused: bool,
 }
 
 impl DuPane {
@@ -240,7 +236,6 @@ impl DuPane {
             last_sort: Instant::now(),
             sort_every: SORT_EVERY,
             full: false,
-            focused: false,
         }
     }
 
@@ -366,6 +361,10 @@ impl DuPane {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // Esc is "cancel a job" in the panel's table: here it closes
+        if plain && key.code == KeyCode::Char('f') {
+            self.full = !self.full;
+            return Outcome::None;
+        }
         let action = if plain && key.code == KeyCode::Esc {
             Some(Action::Cancel)
         } else {
@@ -390,9 +389,12 @@ impl DuPane {
             Some(Action::Edit) => return self.jump(),
             Some(Action::Parent) => self.parent(),
             Some(Action::View) => self.full = !self.full,
-            Some(Action::Cancel) if self.full => self.full = false,
+            // a folder gone into is left first (not while its count is
+            // refused: the window must not be stuck)
+            Some(Action::Cancel) if self.root != self.start && self.queued.is_none() => {
+                self.parent();
+            }
             Some(Action::Cancel | Action::Quit | Action::DiskUsage) => return Outcome::Close,
-            Some(Action::SwitchPanel) => return Outcome::Unfocus,
             Some(Action::Delete) => {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
@@ -582,8 +584,7 @@ pub fn hint(km: &Keymap, width: usize) -> String {
     let key = |a: Action| match (a, key(a)) {
         (Action::Delete, k) if k.is_empty() => "!".to_string(),
         (Action::Delete, k) => format!("{k}/!"),
-        (Action::View, k) if k.is_empty() => "+".to_string(),
-        (Action::View, k) => format!("{k}/+"),
+        (Action::View, _) => "f".to_string(),
         (_, k) => k,
     };
     let items = [
@@ -592,7 +593,6 @@ pub fn hint(km: &Keymap, width: usize) -> String {
         (Action::Edit, t("이동", "go")),
         (Action::Delete, t("삭제", "del")),
         (Action::View, t("전체", "full")),
-        (Action::SwitchPanel, t("패널", "panel")),
         (Action::Cancel, t("닫기", "close")),
     ]
     .map(|(a, what)| (key(a), what));
@@ -606,7 +606,7 @@ pub fn hint(km: &Keymap, width: usize) -> String {
     }
     // too narrow: how to leave matters more than how to look around
     let mut short = String::new();
-    for drop in [&[][..], &[4], &[4, 5], &[2, 4, 5], &[0, 1, 2, 4, 5]] {
+    for drop in [&[][..], &[2], &[1, 2], &[0, 1, 2], &[0, 1, 2, 3]] {
         short = items
             .iter()
             .enumerate()
@@ -789,16 +789,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let border = if focused {
-        theme.border_active
-    } else {
-        theme.border
-    };
-    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
-    if focused {
-        border_style = border_style.add_modifier(Modifier::BOLD);
-    }
+    let border_style = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     let title = fit_width(
         &title_text(pane, usize::from(area.width).saturating_sub(2)),
         usize::from(area.width).saturating_sub(2),
@@ -1399,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_q_and_the_open_key_close_tab_leaves_and_f8_deletes_the_selection() {
+    fn escape_q_and_the_open_key_close_tab_does_nothing_and_f8_deletes_the_selection() {
         let (mut p, tx) = fed("/x");
         listed(&mut p, &tx);
         assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
@@ -1408,20 +1402,17 @@ mod tests {
             p.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), &km()),
             Outcome::Close
         );
-        assert_eq!(press(&mut p, KeyCode::Tab), Outcome::Unfocus);
+        assert_eq!(press(&mut p, KeyCode::Tab), Outcome::None);
         assert_eq!(
             press(&mut p, KeyCode::F(8)),
             Outcome::Delete(PathBuf::from("/x/dir"))
         );
-        p.full = true;
-        assert_eq!(
-            press(&mut p, KeyCode::Esc),
-            Outcome::None,
-            "leaves full screen"
-        );
-        assert!(!p.full);
+        press(&mut p, KeyCode::Char('f'));
+        assert!(p.full);
+        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
+        assert!(p.full, "Esc never changes the size");
         press(&mut p, KeyCode::F(3));
-        assert!(p.full, "F3 toggles full screen");
+        assert!(!p.full, "F3 is the same toggle");
         assert_eq!(press(&mut p, KeyCode::Char('z')), Outcome::None);
     }
 

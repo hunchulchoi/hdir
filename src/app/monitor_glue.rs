@@ -5,23 +5,11 @@
 
 use super::*;
 use crate::ports_view::{self, Outcome, Reply};
+use crate::toolwin::Kind;
 
 impl App {
-    /// Full screen: asked for, or the window is too narrow for two halves.
-    pub(super) fn monitor_full(&self) -> bool {
-        self.monitor
-            .as_ref()
-            .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
-    }
-
-    /// The pane has the keys: full screen, or the focus is on it.
-    pub(super) fn monitor_takes_keys(&self) -> bool {
-        self.monitor.is_some()
-            && (self.monitor_full() || self.monitor.as_ref().is_some_and(|p| p.focused))
-    }
-
-    /// Alt+M: the monitor in the other panel's place (on the tab it had
-    /// last), or close it.
+    /// Alt+M: the monitor over the panels (on the tab it had last), or close
+    /// it.
     pub(super) fn toggle_monitor(&mut self) {
         if self.monitor.take().is_some() {
             return;
@@ -40,31 +28,8 @@ impl App {
             }
             _ => MonitorPane::open(self.monitor_tab),
         };
-        pane.focused = true;
+        pane.full = self.tool_sizes.full(Kind::Monitor);
         self.monitor = Some(pane);
-    }
-
-    /// While the focus is on the file panel and the pane is beside it: Tab,
-    /// and the arrow towards the pane, move the focus to the pane.
-    pub(super) fn monitor_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if self.monitor.as_ref().is_none_or(|p| p.focused) {
-            return false;
-        }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
-        if towards && let Some(p) = self.monitor.as_mut() {
-            p.focused = true;
-        }
-        towards
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {
@@ -75,10 +40,6 @@ impl App {
         self.monitor_tab = pane.tab();
         match out {
             Outcome::Close => self.monitor = None,
-            Outcome::Unfocus => {
-                pane.focused = false;
-                pane.full = false;
-            }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Kill { pid, name, port } => {
                 self.ask_kill(pid, &name, port);
@@ -155,13 +116,7 @@ impl App {
                 Reply::Cwd {
                     panel,
                     result: Ok(dir),
-                } => {
-                    if let Some(p) = self.monitor.as_mut() {
-                        p.focused = false;
-                        p.full = false;
-                    }
-                    self.go_to_process_dir(panel, dir);
-                }
+                } => self.go_to_process_dir(panel, dir),
                 Reply::Cwd {
                     result: Err(why), ..
                 } => {
@@ -188,7 +143,8 @@ impl App {
         changed
     }
 
-    /// Panel `idx` (the one that asked) goes to `dir`. A panel on a server,
+    /// Panel `idx` (the one that asked) goes to `dir`, and the window that
+    /// covers it closes. A panel on a server,
     /// in an archive or in the trash view is left as it is: moving it would
     /// take it off its place.
     fn go_to_process_dir(&mut self, idx: usize, dir: PathBuf) {
@@ -214,6 +170,7 @@ impl App {
             self.status = Some(why.into());
             return;
         }
+        self.monitor = None;
         self.go_local_dir_focus(idx, dir, None);
         self.report_missing = Some(idx);
     }

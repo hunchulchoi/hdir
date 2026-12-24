@@ -122,7 +122,6 @@ impl std::fmt::Debug for DeleteAsk {
 pub enum Outcome {
     None,
     Close,
-    Unfocus,
     Notice(String),
     Form(Box<CronForm>),
     AskDelete(Box<DeleteAsk>),
@@ -135,7 +134,6 @@ impl std::fmt::Debug for Outcome {
         match self {
             Outcome::None => f.write_str("None"),
             Outcome::Close => f.write_str("Close"),
-            Outcome::Unfocus => f.write_str("Unfocus"),
             // hdir's own words
             Outcome::Notice(m) => write!(f, "Notice({m:?})"),
             Outcome::Form(form) => write!(f, "Form({form:?})"),
@@ -242,7 +240,6 @@ pub struct CronPane {
     pub spawn: SpawnFn,
     pub zone: ZoneFn,
     pub full: bool,
-    pub focused: bool,
 }
 
 impl CronPane {
@@ -261,7 +258,6 @@ impl CronPane {
             spawn: spawn_thread,
             zone: crate::clock::local,
             full: false,
-            focused: false,
         };
         pane.reload();
         pane
@@ -616,14 +612,7 @@ impl CronPane {
             }
             KeyCode::Char('f') => self.act(Action::View),
             KeyCode::Char('x') => Outcome::Close,
-            KeyCode::Esc => {
-                if self.full {
-                    self.full = false;
-                    Outcome::None
-                } else {
-                    Outcome::Close
-                }
-            }
+            KeyCode::Esc => Outcome::Close,
             _ => return None,
         };
         Some(out)
@@ -641,9 +630,7 @@ impl CronPane {
             Action::Enter => return self.edit(),
             Action::View => self.full = !self.full,
             Action::Quit | Action::Cron => return Outcome::Close,
-            Action::Cancel if self.full => self.full = false,
             Action::Cancel => return Outcome::Close,
-            Action::SwitchPanel => return Outcome::Unfocus,
             _ => {}
         }
         Outcome::None
@@ -894,15 +881,15 @@ impl CronPane {
 pub fn hint(width: usize, menu: Option<char>) -> String {
     let mut items: Vec<String> = vec![
         format!("Esc {}", t("닫기", "close")),
+        format!("f {}", t("전체", "full")),
         format!("a {}", t("추가", "add")),
         format!("e {}", t("편집", "edit")),
         format!("t {}", t("켬/끔", "on/off")),
         format!("d {}", t("삭제", "delete")),
         format!("r {}", t("새로고침", "reload")),
-        format!("f {}", t("전체", "full")),
     ];
     if let Some(c) = menu {
-        items.insert(1, format!("{c} {}", t("메뉴", "menu")));
+        items.insert(2, format!("{c} {}", t("메뉴", "menu")));
     }
     for n in (1..=items.len()).rev() {
         // leaving comes last on the screen
@@ -926,17 +913,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let mut border = Style::default()
-        .fg(if focused {
-            theme.border_active
-        } else {
-            theme.border
-        })
-        .bg(theme.preview_bg);
-    if focused {
-        border = border.add_modifier(Modifier::BOLD);
-    }
+    let border = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     // the user comes early, where a narrow window does not cut it
     let room = usize::from(area.width).saturating_sub(2);
     let name = format!(" {}", t("예약 작업", "Scheduled jobs"));
@@ -1709,11 +1689,10 @@ mod tests {
         let mut p = open(&f, None);
         ch(&mut p, 'f');
         assert!(p.full);
-        assert!(matches!(press(&mut p, KeyCode::Esc), Outcome::None));
-        assert!(!p.full);
         assert!(matches!(press(&mut p, KeyCode::Esc), Outcome::Close));
+        assert!(p.full, "Esc never changes the size");
         assert!(matches!(ch(&mut p, 'x'), Outcome::Close));
-        assert!(matches!(press(&mut p, KeyCode::Tab), Outcome::Unfocus));
+        assert!(matches!(press(&mut p, KeyCode::Tab), Outcome::None));
     }
 
     #[test]

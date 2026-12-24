@@ -63,17 +63,15 @@ fn snap() -> Snapshot {
 }
 
 fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> MonitorPane {
-    let mut p = MonitorPane::with_parts(
+    MonitorPane::with_parts(
         Worker::detached(std::sync::mpsc::channel().1),
         ports_pane(snap, spy, platform),
         Tab::Ports,
-    );
-    p.focused = true;
-    p
+    )
 }
 
 fn ports_pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> PortsPane {
-    let mut p = PortsPane::with_source(
+    PortsPane::with_source(
         Box::new(move || {
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(snap.clone()).unwrap();
@@ -81,9 +79,7 @@ fn ports_pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) 
         }),
         Arc::clone(spy) as Arc<dyn Runner>,
         platform,
-    );
-    p.focused = true;
-    p
+    )
 }
 
 /// The processes tab over `procs`, as the app has it: the keys are the pane's.
@@ -91,12 +87,11 @@ fn procs_env(procs: Vec<ProcSnap>) -> (TempDir, App, Arc<Spy>, std::sync::mpsc::
     let (t, mut app, _f) = fixture_trash();
     let spy = Arc::new(Spy::default());
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut p = MonitorPane::with_parts(
+    let p = MonitorPane::with_parts(
         Worker::detached(rx),
         ports_pane(snap(), &spy, crate::ports::Platform::Mac),
         Tab::Processes,
     );
-    p.focused = true;
     app.monitor = Some(p);
     tx.send(Sample {
         measured: true,
@@ -173,20 +168,13 @@ fn wait_status(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
 fn alt_m_opens_and_closes_the_pane_and_it_has_the_keys() {
     let (_t, mut app, _f) = fixture_trash();
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    let p = app.monitor.as_ref().expect("opened");
-    assert!(p.focused);
+    assert!(app.monitor.is_some(), "opened");
     assert!(app.du.is_none() && app.follow.is_none());
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     assert!(app.monitor.is_none(), "the key again closes it");
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     press(&mut app, KeyCode::Esc);
     assert!(app.monitor.is_none() && app.running, "Esc closes it");
-    // Alt+M from the file panel closes it too
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
-    press(&mut app, KeyCode::Tab);
-    assert!(!app.monitor.as_ref().unwrap().focused);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.monitor.is_none());
 }
 
 #[test]
@@ -194,18 +182,13 @@ fn it_excludes_the_disk_usage_and_follow_panes_both_ways() {
     let (_t, mut app, _f) = fixture_trash();
     press_mods(&mut app, KeyCode::Char('b'), ALT);
     assert!(app.du.is_some());
-    // the du pane has the keys: the panel's key needs the focus there first
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    // the window takes all keys: the other one comes from the palette or a
+    // leader menu
+    app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.du.is_none());
-    // the pane has the keys: close it, then the du key from the panel
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('b'), ALT);
+    app.panel_action(Action::DiskUsage);
     assert!(app.du.is_some() && app.monitor.is_none());
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.du.is_none());
-    // a follow pane goes when the ports open, and the ports when one opens
+    // a follow pane goes when the ports open
     let (tx, rx) = std::sync::mpsc::channel();
     drop(tx);
     press(&mut app, KeyCode::Esc);
@@ -218,34 +201,31 @@ fn it_excludes_the_disk_usage_and_follow_panes_both_ways() {
 }
 
 #[test]
-fn the_rows_show_in_the_other_panels_place_beside_the_file_panel() {
+fn the_rows_show_in_a_window_over_the_panels() {
     let (_t, mut app, _spy) = env_with(snap());
-    let right = cols(&mut app, 100, 20, 50, 100);
-    let left = cols(&mut app, 100, 20, 0, 50);
+    let all = cols(&mut app, 100, 20, 0, 100);
+    assert!(!app.tool_full(), "a modal");
+    assert!(all.contains(&format!("[{}]", Tab::Ports.label())), "{all}");
     assert!(
-        right.contains(&format!("[{}]", Tab::Ports.label())),
-        "{right}"
+        all.contains("sshd") && all.contains("8080") && all.contains("Node"),
+        "{all}"
     );
-    assert!(
-        right.contains("sshd") && right.contains("8080") && right.contains("Node"),
-        "{right}"
-    );
-    assert!(right.contains("tcp"), "{right}");
-    assert!(left.contains("adir") && left.contains("SubDir"), "{left}");
+    assert!(all.contains("tcp"), "{all}");
 }
 
 #[test]
-fn full_screen_comes_with_the_view_key_and_a_narrow_window() {
+fn full_screen_comes_with_f_and_a_narrow_window() {
     let (_t, mut app, _spy) = env_with(snap());
-    press(&mut app, KeyCode::F(3));
-    assert!(app.monitor.as_ref().unwrap().full);
+    cols(&mut app, 100, 20, 0, 100);
+    press(&mut app, KeyCode::Char('f'));
+    assert!(app.tool_full());
     let all = cols(&mut app, 100, 20, 0, 100);
     assert!(all.contains("sshd") && !all.contains("SubDir"), "{all}");
-    press(&mut app, KeyCode::Esc);
-    assert!(!app.monitor.as_ref().unwrap().full && app.monitor.is_some());
-    // too narrow for two halves
+    press(&mut app, KeyCode::Char('f'));
+    assert!(!app.tool_full());
+    // too narrow for a smaller one
     let narrow = cols(&mut app, 50, 20, 0, 50);
-    assert!(narrow.contains("sshd"), "{narrow}");
+    assert!(narrow.contains("sshd") && app.tool_full(), "{narrow}");
 }
 
 #[test]
@@ -347,11 +327,7 @@ fn enter_moves_the_file_panel_to_the_working_folder_of_the_process() {
     wait_status(&mut app, "no move", |a| {
         crate::platform::same_dir(&a.panels[a.active].cwd, &dir)
     });
-    assert!(
-        !app.monitor.as_ref().unwrap().focused,
-        "the keys are the panel's again"
-    );
-    assert!(app.monitor.is_some(), "the pane stays");
+    assert!(app.monitor.is_none(), "the window closes on the way");
 }
 
 #[test]
@@ -448,7 +424,6 @@ fn a_remote_or_trash_panel_is_not_switched_to_a_local_folder() {
     app.tick();
     app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
     let here = app.panels[0].cwd.clone();
-    app.monitor.as_mut().unwrap().focused = true;
     press(&mut app, KeyCode::Enter);
     wait_status(&mut app, "no message", |a| a.status.is_some());
     assert!(app.trash_views[0].is_some(), "the trash view stays");
@@ -483,22 +458,21 @@ fn a_new_pane_opens_on_the_overview_and_on_the_tab_it_had_last() {
 }
 
 #[test]
-fn the_overview_is_drawn_in_the_other_panels_place_with_the_tab_in_the_title() {
+fn the_overview_is_drawn_in_a_window_with_the_tab_in_the_title() {
     let (_t, mut app, _f) = fixture_trash();
     let (tx, rx) = std::sync::mpsc::channel();
     let spy = Arc::new(Spy::default());
-    let mut p = MonitorPane::with_parts(
+    let p = MonitorPane::with_parts(
         Worker::detached(rx),
         ports_pane(snap(), &spy, crate::ports::Platform::Linux),
         Tab::Overview,
     );
-    p.focused = true;
     app.monitor = Some(p);
     // nothing sampled yet: it says so
-    let right = cols(&mut app, 100, 24, 50, 100);
+    let all = cols(&mut app, 100, 24, 0, 100);
     assert!(
-        right.contains(crate::i18n::t("측정 중…", "measuring…")),
-        "{right}"
+        all.contains(crate::i18n::t("측정 중…", "measuring…")),
+        "{all}"
     );
     tx.send(Sample {
         measured: true,
@@ -511,17 +485,12 @@ fn the_overview_is_drawn_in_the_other_panels_place_with_the_tab_in_the_title() {
     })
     .unwrap();
     app.tick();
-    let right = cols(&mut app, 100, 24, 50, 100);
-    let left = cols(&mut app, 100, 24, 0, 50);
+    let all = cols(&mut app, 100, 24, 0, 100);
     assert!(
-        right.contains("[개요]") || right.contains("[Overview]"),
-        "{right}"
+        all.contains("[개요]") || all.contains("[Overview]"),
+        "{all}"
     );
-    assert!(
-        right.contains("42.5%") && right.contains("gamma"),
-        "{right}"
-    );
-    assert!(left.contains("adir") && left.contains("SubDir"), "{left}");
+    assert!(all.contains("42.5%") && all.contains("gamma"), "{all}");
 }
 
 #[test]
@@ -606,7 +575,7 @@ fn enter_in_the_process_list_moves_the_panel_that_asked() {
         crate::platform::same_dir(&a.panels[0].cwd, &dir)
     });
     assert!(crate::platform::same_dir(&app.panels[1].cwd, &other_before));
-    assert!(app.monitor.is_some(), "the pane stays");
+    assert!(app.monitor.is_none(), "the window closes on the way");
 }
 
 #[test]
@@ -635,12 +604,11 @@ fn closing_the_monitor_ends_its_sampling_thread() {
         true,
     );
     let spy = Arc::new(Spy::default());
-    let mut p = MonitorPane::with_parts(
+    let p = MonitorPane::with_parts(
         worker,
         ports_pane(snap(), &spy, crate::ports::Platform::Linux),
         Tab::Overview,
     );
-    p.focused = true;
     app.monitor = Some(p);
     wait_status(&mut app, "no thread", |_| live.load(Ordering::SeqCst) == 1);
     press(&mut app, KeyCode::Esc);
@@ -736,7 +704,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         let s = app.monitor.as_ref().unwrap().snapshot().unwrap();
         assert_eq!(s.mem_total, 8000000 * 1024, "the server's, not this Mac's");
         assert_eq!(s.procs.len(), 3);
-        let screen = cols(&mut app, 100, 30, 50, 100);
+        let screen = cols(&mut app, 100, 30, 0, 100);
         assert!(screen.contains("@prod"), "{screen}");
         assert!(screen.contains("Load 0.50"), "{screen}");
         let sent = cmd.remote_cmds();
@@ -850,18 +818,17 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             _ => ok(SAMPLE),
         });
         let (_t, mut app) = remote_app(&cmd);
-        let mut pane = MonitorPane::open_remote_every(
+        let pane = MonitorPane::open_remote_every(
             session(Arc::clone(&cmd)),
             Tab::Overview,
             Duration::from_millis(30),
         );
-        pane.focused = true;
         app.monitor = Some(pane);
         wait_status(&mut app, "no error", |a| {
             a.monitor.as_ref().unwrap().stale_error().is_some()
         });
         assert!(has_data(&app), "the data stays");
-        let screen = cols(&mut app, 100, 30, 50, 100);
+        let screen = cols(&mut app, 100, 30, 0, 100);
         assert!(screen.contains("Load 0.50"), "{screen}");
         // it recovers on the next tick
         wait_status(&mut app, "no recovery", |a| {

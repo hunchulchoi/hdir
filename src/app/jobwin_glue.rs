@@ -59,7 +59,7 @@ pub(super) struct State {
     ticked: Option<Instant>,
     /// Until then the status line says why Esc did nothing.
     hint_until: Option<Instant>,
-    /// A due window a tool window's focus holds back.
+    /// A due window the focus on a log follow holds back.
     held: Option<JobId>,
     /// A cancel key pressed in the window, while it is still down: its
     /// repeats are nobody's, also once the window is gone.
@@ -330,8 +330,9 @@ impl App {
     }
 
     /// Open the window of a job that has taken long enough, when nothing else
-    /// is in the way and no key is coming. A tool window with the focus keeps
-    /// the screen: the status line says how to look instead.
+    /// is in the way and no key is coming. It opens over a tool window too.
+    /// A log follow beside the panel with the focus keeps the screen: the
+    /// status line says how to look instead.
     fn open_due_window(&mut self, now: Instant, after: Duration, live: &[JobId]) -> bool {
         let blocked = self.jobwin.open.is_some()
             || !self.settings.job_window
@@ -350,7 +351,7 @@ impl App {
                         && (!w.dismissed || (w.log.failed > 0 && !w.reopened))
                 })
         });
-        let held = due.filter(|_| self.tool_takes_keys());
+        let held = due.filter(|_| self.follow_takes_keys());
         let changed = std::mem::replace(&mut self.jobwin.held, held) != held;
         let quiet = self
             .last_input

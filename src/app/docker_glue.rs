@@ -8,6 +8,7 @@ use crate::docker::{self, Op};
 use crate::docker_run::{LocalTransport, RemoteTransport, Transport};
 use crate::docker_view::{self, Outcome, Reply};
 use crate::i18n::t;
+use crate::toolwin::Kind;
 
 /// What a new app uses for this computer's docker: the real CLI, except in
 /// a test build, where nothing may start the real one.
@@ -35,29 +36,8 @@ pub(super) fn host_suffix(host: Option<String>) -> String {
 }
 
 impl App {
-    /// The pane is on screen: it hides while a log follow (the logs of one
-    /// of its containers) has its place.
-    fn docker_visible(&self) -> bool {
-        self.docker.is_some() && self.follow.is_none()
-    }
-
-    /// Full screen: asked for, or the window is too narrow for two halves.
-    pub(super) fn docker_full(&self) -> bool {
-        self.docker_visible()
-            && self
-                .docker
-                .as_ref()
-                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
-    }
-
-    /// The pane has the keys: full screen, or the focus is on it.
-    pub(super) fn docker_takes_keys(&self) -> bool {
-        self.docker_visible()
-            && (self.docker_full() || self.docker.as_ref().is_some_and(|p| p.focused))
-    }
-
-    /// The pane in the other panel's place (on the active panel's host), or
-    /// close it (and the logs that hide it).
+    /// The window over the panels (on the active panel's host), or close it
+    /// (and the logs that hide it).
     pub(super) fn toggle_docker(&mut self) {
         if self.docker.take().is_some() {
             self.follow = None;
@@ -89,31 +69,8 @@ impl App {
         self.close_cron();
         self.git = None;
         let mut pane = DockerPane::open(transport);
-        pane.focused = true;
+        pane.full = self.tool_sizes.full(Kind::Docker);
         self.docker = Some(pane);
-    }
-
-    /// While the focus is on the file panel and the pane is beside it: Tab,
-    /// and the arrow towards the pane, move the focus to the pane.
-    pub(super) fn docker_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.docker_visible() || self.docker.as_ref().is_none_or(|p| p.focused) {
-            return false;
-        }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
-        if towards && let Some(p) = self.docker.as_mut() {
-            p.focused = true;
-        }
-        towards
     }
 
     pub(super) fn handle_docker_key(&mut self, key: KeyEvent) {
@@ -151,12 +108,6 @@ impl App {
     fn docker_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::Close => self.docker = None,
-            Outcome::Unfocus => {
-                if let Some(pane) = self.docker.as_mut() {
-                    pane.focused = false;
-                    pane.full = false;
-                }
-            }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { id, name } => self.open_docker_logs(&id, &name),
             Outcome::Exec { id, name } => self.open_docker_shell(&id, &name),
@@ -321,26 +272,6 @@ impl App {
                 self.status = Some(e.message(transport.asked_program().as_deref()));
             }
         }
-    }
-
-    /// Where the pane is drawn this frame: full screen, the half beside the
-    /// panel, or nowhere (a log follow has the place); and its key hint.
-    pub(super) fn docker_layout(
-        &self,
-        area: ratatui::layout::Rect,
-        notice: &Option<String>,
-    ) -> (bool, Option<ratatui::layout::Rect>, String) {
-        let full = self.docker_full();
-        let rect = (self.docker_visible() && !full && !(self.no_side() && self.follow_makes_way()))
-            .then(|| ui::follow_area(self.mode, area, self.active));
-        let width = rect.unwrap_or(area).width.saturating_sub(3);
-        let menu = self.settings.leader.keys.first().copied();
-        let hint = docker_view::hint(&self.settings.keymap, width.into(), menu);
-        let hint = match (notice, full) {
-            (Some(n), true) => format!("{n} · {hint}"),
-            _ => hint,
-        };
-        (full, rect, hint)
     }
 }
 

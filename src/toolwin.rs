@@ -1,0 +1,91 @@
+//! The six tool windows over both panels: which there are, the size each
+//! opens in and where the smaller one goes.
+
+use ratatui::layout::Rect;
+
+/// Narrower than this a tool window is always the whole screen.
+pub const MODAL_MIN_WIDTH: u16 = 80;
+/// Past this a row's first and last column are too far apart to read across.
+pub const MODAL_MAX_WIDTH: u16 = 160;
+/// A list longer than this is scrolled anyway: on a tall screen the panels
+/// keep showing around the window.
+pub const MODAL_MAX_HEIGHT: u16 = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Git,
+    Cron,
+    Docker,
+    Services,
+    Monitor,
+    DiskUsage,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::Git,
+        Kind::Cron,
+        Kind::Docker,
+        Kind::Services,
+        Kind::Monitor,
+        Kind::DiskUsage,
+    ];
+
+    /// The size a window opens in until `f` was pressed in it.
+    pub fn default_full(self) -> bool {
+        matches!(self, Kind::Git | Kind::Cron | Kind::Docker)
+    }
+}
+
+/// The size each window was left in: kept while the program runs, not saved.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes([bool; Kind::ALL.len()]);
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Sizes(Kind::ALL.map(Kind::default_full))
+    }
+}
+
+impl Sizes {
+    /// Is the window of `kind` to cover the screen?
+    pub fn full(&self, kind: Kind) -> bool {
+        self.0[kind as usize]
+    }
+
+    pub fn set(&mut self, kind: Kind, full: bool) {
+        self.0[kind as usize] = full;
+    }
+}
+
+/// The smaller size: 90% of the screen, centred, within the caps.
+pub fn modal_rect(area: Rect) -> Rect {
+    let ninety = |n: u16, cap: u16| ((u32::from(n) * 9 / 10) as u16).min(cap);
+    crate::dialog::centered(
+        area,
+        ninety(area.width, MODAL_MAX_WIDTH),
+        ninety(area.height, MODAL_MAX_HEIGHT),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolwin_git_cron_and_docker_open_full_the_others_as_a_modal() {
+        for kind in Kind::ALL {
+            let full = matches!(kind, Kind::Git | Kind::Cron | Kind::Docker);
+            assert_eq!(kind.default_full(), full, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn toolwin_modal_is_ninety_percent_centred_and_capped() {
+        let at = |w, h| modal_rect(Rect::new(0, 0, w, h));
+        assert_eq!(at(120, 40), Rect::new(6, 2, 108, 36));
+        assert_eq!(at(80, 24), Rect::new(4, 1, 72, 21));
+        assert_eq!(at(300, 100), Rect::new(70, 26, 160, 48));
+        assert_eq!(at(u16::MAX, u16::MAX).width, 160);
+    }
+}

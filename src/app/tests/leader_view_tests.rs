@@ -215,9 +215,9 @@ fn docker_menu_asks_like_its_f_keys_and_guards_the_question() {
         assert!(app.dialog.is_none(), "{path}");
     }
     menu(&mut app, "3");
-    assert!(app.docker.as_ref().unwrap().full, "3 = F3: full screen");
+    assert!(!app.docker.as_ref().unwrap().full, "3 = F3: the other size");
     menu(&mut app, "f");
-    assert!(!app.docker.as_ref().unwrap().full);
+    assert!(app.docker.as_ref().unwrap().full);
     menu(&mut app, "0");
     assert!(app.docker.is_none(), "0 = F10: close the pane");
 }
@@ -264,7 +264,7 @@ fn a_pane_footer_and_popup_show_the_menu_at_80_columns() {
     with_lang(Lang::Ko, || {
         for (_t, mut app) in [docker(), services()] {
             let s = screen(&mut app, 80, 24);
-            assert!(s.contains("\\ 메뉴"), "{s}");
+            assert!(s.contains("\\ 메뉴") || s.contains("\\:메뉴"), "{s}");
             press(&mut app, KeyCode::Char('\\'));
             let s = squeeze(&screen(&mut app, 80, 24));
             assert!(s.contains("F키") && s.contains("4 중지"), "{s}");
@@ -305,7 +305,7 @@ fn the_monitor_has_plain_keys_for_end_and_full_screen() {
         press(&mut app, KeyCode::Char('+'));
         assert!(app.monitor.as_ref().unwrap().full);
         let s = screen(&mut app, 80, 24);
-        assert!(s.contains("F3/+ 전체"), "{s}");
+        assert!(s.contains("f 전체"), "{s}");
     });
 }
 

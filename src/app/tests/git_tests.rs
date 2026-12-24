@@ -136,7 +136,7 @@ fn the_leader_x_g_opens_it_and_other_panes_take_its_place() {
     assert!(app.git.is_none());
     for other in [Action::Services, Action::Cron, Action::Docker] {
         app.panel_action(Action::Git);
-        assert!(app.git.is_some() && app.other_panel_hidden(), "{other:?}");
+        assert!(app.git.is_some(), "{other:?}");
         app.panel_action(other);
         assert!(app.git.is_none(), "{other:?}");
     }
@@ -165,6 +165,8 @@ fn a_server_panel_only_gets_a_word() {
 fn the_changes_show_at_every_width() {
     let Some(tmp) = changed() else { return };
     let mut app = open(&tmp.path().join("src"));
+    // the smaller size, where there is room for it
+    press(&mut app, KeyCode::Char('f'));
     for width in [40, 60, 79, 80, 120] {
         let shown = screen(&mut app, width, 24);
         for want in [
@@ -179,7 +181,7 @@ fn the_changes_show_at_every_width() {
         ] {
             assert!(shown.contains(want), "{width}: {want}\n{shown}");
         }
-        assert_eq!(app.git_full(), width < 80, "{width}");
+        assert_eq!(app.tool_full(), width < 80, "{width}");
     }
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("main") && shown.contains("Enter 차이 보기"));
@@ -283,20 +285,17 @@ fn o_goes_to_the_file_in_the_panel() {
         });
         // the panel can be seen and has the keys
         screen(&mut app, width, 24);
-        assert!(!app.git_takes_keys(), "{width}");
-        assert_eq!(app.git.is_some(), width == 120, "{width}");
+        // the window covered it
+        assert!(app.git.is_none(), "{width}");
     }
 }
 
 #[test]
-fn tab_moves_between_the_panel_and_the_pane() {
+fn tab_does_not_leave_the_window() {
     let Some(tmp) = changed() else { return };
     let mut app = open(tmp.path());
-    assert!(app.git_takes_keys());
     press(&mut app, KeyCode::Tab);
-    assert!(!app.git_takes_keys());
-    press(&mut app, KeyCode::Tab);
-    assert!(app.git_takes_keys());
+    assert!(app.git_takes_keys() && app.active == 0);
 }
 
 #[test]
@@ -342,13 +341,11 @@ fn the_slash_filters_what_was_read() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("?  한글 이름.txt"), "{shown}");
     assert!(!shown.contains("gone.txt · ") && !shown.contains("D  gone.txt"));
-    // Esc: first the filter, then the full screen, then the pane
+    // Esc: first the filter, then the window; the size stays
     press(&mut app, KeyCode::Char('f'));
-    assert!(app.git_full());
+    assert!(!app.tool_full());
     press(&mut app, KeyCode::Esc);
-    assert!(app.git_full() && screen(&mut app, 120, 24).contains("D  gone.txt"));
-    press(&mut app, KeyCode::Esc);
-    assert!(!app.git_full() && app.git.is_some());
+    assert!(!app.tool_full() && screen(&mut app, 120, 24).contains("D  gone.txt"));
     press(&mut app, KeyCode::Esc);
     assert!(app.git.is_none());
 }
@@ -376,9 +373,9 @@ fn every_function_is_in_the_menu_too() {
     let Some(tmp) = changed() else { return };
     let mut app = open(tmp.path());
     type_str(&mut app, "\\f");
-    assert!(app.git_full());
+    assert!(!app.tool_full());
     type_str(&mut app, "\\3");
-    assert!(!app.git_full());
+    assert!(app.tool_full());
     type_str(&mut app, "\\/");
     assert!(app.git_typing());
     press(&mut app, KeyCode::Esc);
@@ -568,17 +565,6 @@ fn a_very_low_window_keeps_the_reason_and_a_file() {
             assert!(shown.contains(want), "{height}: {want}\n{shown}");
         }
     }
-}
-
-#[test]
-fn tab_on_a_screen_of_one_panel_says_how_to_get_there() {
-    let Some(tmp) = changed() else { return };
-    let mut app = open(tmp.path());
-    screen(&mut app, 60, 20);
-    press(&mut app, KeyCode::Tab);
-    assert!(app.git_takes_keys());
-    let shown = screen(&mut app, 60, 20);
-    assert!(shown.contains("한 패널 화면"), "{shown}");
 }
 
 /// Full screen covers the status bar, so what it says is in the pane; the
@@ -1018,7 +1004,7 @@ fn after_a_failed_read_o_and_e_say_why_like_enter() {
         loaded(&mut app);
         let said = app.status.clone().unwrap_or_default();
         assert!(said.contains("git 오류"), "{key}: {said}");
-        assert!(!app.has_pending_edit() && app.git.as_ref().unwrap().focused);
+        assert!(!app.has_pending_edit());
     }
     assert_eq!(app.panels[0].cwd, cwd);
 }
@@ -1073,7 +1059,7 @@ fn e_works_in_full_screen_and_on_a_narrow_one() {
     app.editor_vars = (None, Some("vim".into()));
     stand_on(&mut app, "한글 이름.txt · 추적 안 함");
     screen(&mut app, 60, 20);
-    assert!(app.git_full());
+    assert!(app.tool_full());
     press_e(&mut app);
     assert!(app.has_pending_edit(), "narrow");
     app.pending_edit = None;

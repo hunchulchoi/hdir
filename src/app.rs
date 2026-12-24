@@ -957,26 +957,13 @@ enum Ticket {
     Run(u64),
 }
 
-/// The bit of the Git pane in full screen, the one after all others.
-const GIT_WINDOW: u32 = 29;
 /// The viewer's bit of `App::windows_in_the_way`.
-const VIEWER_WINDOW: u32 = 1 << 5;
+const VIEWER_WINDOW: u32 = 1 << 1;
 
 /// The name of the full screen view in the way, when nothing else is (see
 /// `App::windows_in_the_way`).
 fn view_name(windows: u32) -> Option<&'static str> {
-    const VIEWS: u32 = 5;
-    if windows >> VIEWS != 0 {
-        return None;
-    }
-    Some(match windows.trailing_zeros() {
-        0 => crate::i18n::t("로그", "log"),
-        1 => crate::i18n::t("디스크 사용량", "disk usage"),
-        2 => crate::i18n::t("모니터", "monitor"),
-        3 => "docker",
-        4 => crate::i18n::t("서비스", "services"),
-        _ => return None,
-    })
+    (windows == 1).then(|| crate::i18n::t("로그", "log"))
 }
 
 /// An upload of an edited remote file running on a worker.
@@ -2206,25 +2193,25 @@ pub struct App {
     /// The log follow pane (`tail -f`): the other panel's half, or the whole
     /// screen. Read-only, so quitting never asks because of it.
     pub follow: Option<FollowPane>,
-    /// The disk usage pane: in the same place as the follow pane, so only
-    /// one of the two is open.
+    /// The disk usage window. It and the follow pane are never open
+    /// together.
     pub du: Option<DuPane>,
-    /// The system monitor pane (Alt+M), in the other panel's place.
+    /// The system monitor window (Alt+M).
     pub monitor: Option<MonitorPane>,
     /// The tab it had last (a new pane opens on it).
     pub monitor_tab: monitor_view::Tab,
-    /// The Docker containers pane, in the other panel's place. It is out of
-    /// sight while a log follow (the logs of one of its containers) has the
-    /// place.
+    /// The size each tool window was left in.
+    tool_sizes: crate::toolwin::Sizes,
+    /// The Docker containers window. It is out of sight while a log follow
+    /// (the logs of one of its containers) is open.
     pub docker: Option<DockerPane>,
     /// How this computer's docker is reached; tests put a fake here (a test
     /// build starts with one that has no docker). `None`: the real CLI.
     pub docker_local: Option<Arc<dyn crate::docker_run::Transport>>,
-    /// The systemd services pane (units, journal, start / stop / restart),
-    /// in the other panel's place like the Docker pane.
+    /// The systemd services window (units, journal, start / stop /
+    /// restart).
     pub services: Option<ServicesPane>,
-    /// The scheduled jobs pane, in the other panel's place like the services
-    /// pane, and its add or edit form over the screen.
+    /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
     /// Writes whose pane was closed before they ended: still to be told.
@@ -2797,6 +2784,7 @@ impl App {
             du: None,
             monitor: None,
             monitor_tab: monitor_view::Tab::default(),
+            tool_sizes: Default::default(),
             docker: None,
             docker_local: docker_glue::default_local(),
             services: None,
@@ -4968,12 +4956,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_takes_keys()
-            || self.du_takes_keys()
-            || self.monitor_takes_keys()
-            || self.docker_takes_keys()
-            || self.services_takes_keys()
-            || self.cron_takes_keys()
-            || self.git_takes_keys()
+            || self.tool_window().is_some()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
@@ -6748,6 +6731,7 @@ impl App {
             && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
         self.handle_user_key(key);
+        self.keep_tool_size();
         if cancelled {
             self.say_cd_cancelled();
         }
@@ -6821,12 +6805,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_full()
-            || self.du_full()
-            || self.monitor_full()
-            || self.docker_full()
-            || self.services_full()
-            || self.cron_full()
-            || self.git_full()
+            || self.tool_window().is_some()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
@@ -6991,46 +6970,9 @@ impl App {
         if self.follow_focus_key(&key) {
             return;
         }
-        if self.du_takes_keys() {
-            self.handle_du_key(key);
-            return;
-        }
-        if self.du_focus_key(&key) {
-            return;
-        }
-        if self.monitor_takes_keys() {
-            self.handle_monitor_key(key);
-            return;
-        }
-        if self.monitor_focus_key(&key) {
-            return;
-        }
-        if self.docker_takes_keys() {
-            self.handle_docker_key(key);
-            return;
-        }
-        if self.docker_focus_key(&key) {
-            return;
-        }
-        if self.services_takes_keys() {
-            self.handle_services_key(key);
-            return;
-        }
-        if self.services_focus_key(&key) {
-            return;
-        }
-        if self.cron_takes_keys() {
-            self.handle_cron_key(key);
-            return;
-        }
-        if self.git_takes_keys() {
-            self.handle_git_key(key);
-            return;
-        }
-        if self.git_focus_key(&key) {
-            return;
-        }
-        if self.cron_focus_key(&key) {
+        // a tool window takes all keys until it is closed
+        if let Some(kind) = self.tool_window() {
+            self.handle_tool_key(kind, key);
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -8345,12 +8287,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_full()
-            || self.du_full()
-            || self.monitor_full()
-            || self.docker_full()
-            || self.services_full()
-            || self.cron_full()
-            || self.git_full()
+            || self.tool_window().is_some()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
@@ -9791,21 +9728,8 @@ impl App {
 
     /// The view that stands in the other panel's place, if one is open.
     fn other_view(&self) -> Option<OtherView> {
-        // in the order the screen gives the place away
         if self.follow.is_some() {
             Some(OtherView::Follow)
-        } else if self.du.is_some() {
-            Some(OtherView::DiskUsage)
-        } else if self.monitor.is_some() {
-            Some(OtherView::Monitor)
-        } else if self.docker.is_some() {
-            Some(OtherView::Docker)
-        } else if self.services.is_some() {
-            Some(OtherView::Services)
-        } else if self.cron.is_some() {
-            Some(OtherView::Cron)
-        } else if self.git.is_some() {
-            Some(OtherView::Git)
         } else {
             self.quick_live().then_some(OtherView::QuickView)
         }
@@ -9850,18 +9774,13 @@ impl App {
             && self.mode == Mode::Classic
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
-            && self.du.is_none()
-            && self.monitor.is_none()
-            && self.docker.is_none()
-            && self.services.is_none()
-            && self.cron.is_none()
-            && self.git.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
     /// worth computing. Otherwise nothing is read.
     fn preview_enabled(&self) -> bool {
-        self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted()
+        !self.tool_full()
+            && (self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted())
     }
 
     /// A preview is wanted and has not arrived yet.
@@ -11497,18 +11416,9 @@ impl App {
     }
 
     /// Width the info column would have, whatever covers the screen: none in
-    /// Dev mode or while a side pane (log follow, disk usage, monitor) takes
-    /// a panel's half.
+    /// Dev mode or while a log follow takes a panel's half.
     fn third_wanted_width(&self) -> u16 {
-        if self.mode != Mode::Classic
-            || self.follow.is_some()
-            || self.du.is_some()
-            || self.monitor.is_some()
-            || self.docker.is_some()
-            || self.services.is_some()
-            || self.cron.is_some()
-            || self.git.is_some()
-        {
+        if self.mode != Mode::Classic || self.follow.is_some() {
             return 0;
         }
         let (setting, min) = self.third_setting();
@@ -11526,6 +11436,7 @@ impl App {
             || self.dircmp.is_some()
             || self.cleanup.is_some()
             || self.rename.is_some()
+            || self.tool_full()
     }
 
     /// Width of the info column on screen now (0: not shown).
@@ -11781,20 +11692,8 @@ impl App {
         }
     }
 
-    /// Full screen: asked for, or the window is too narrow for two halves.
-    fn du_full(&self) -> bool {
-        self.du
-            .as_ref()
-            .is_some_and(|d| d.full || (self.no_side() && !self.follow_makes_way()))
-    }
-
-    /// The pane has the keys: full screen, or the focus is on it.
-    fn du_takes_keys(&self) -> bool {
-        self.du.is_some() && (self.du_full() || self.du.as_ref().is_some_and(|d| d.focused))
-    }
-
-    /// Alt+B: measure the active panel's folder in the other panel's place,
-    /// or close the pane.
+    /// Alt+B: measure the active panel's folder in a window over the panels,
+    /// or close it.
     fn toggle_du(&mut self) {
         if self.du.take().is_some() {
             return;
@@ -11829,31 +11728,8 @@ impl App {
             Some(session) => DuPane::open_remote(session, cwd),
             None => DuPane::open(cwd, self.props.count_threads.clone()),
         };
-        pane.focused = true;
+        pane.full = self.tool_sizes.full(crate::toolwin::Kind::DiskUsage);
         self.du = Some(pane);
-    }
-
-    /// While the focus is on the file panel and the pane is beside it: Tab,
-    /// and the arrow towards the pane, move the focus to the pane.
-    fn du_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if self.du.as_ref().is_none_or(|d| d.focused) {
-            return false;
-        }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
-        if towards && let Some(d) = self.du.as_mut() {
-            d.focused = true;
-        }
-        towards
     }
 
     /// A job or an undo changed the disk: the open pane counts again.
@@ -11902,14 +11778,11 @@ impl App {
         let asks = matches!(out, du_view::Outcome::Delete(_));
         match out {
             du_view::Outcome::Close => self.du = None,
-            du_view::Outcome::Unfocus => {
-                pane.focused = false;
-                pane.full = false;
-            }
             du_view::Outcome::Jump(path) => {
-                pane.focused = false;
-                pane.full = false;
-                match pane.session().cloned() {
+                let session = pane.session().cloned();
+                // it covers the panel it goes to
+                self.du = None;
+                match session {
                     // the panel is local: `go_to_found` would take it off the server
                     Some(session) => self.go_remote_found(&session, &path),
                     None => self.go_to_found(&path),
@@ -15293,20 +15166,11 @@ impl App {
     }
 
     /// The windows that have the screen or the keyboard, a bit for each. The
-    /// lowest bits are the full screen views, in the order of [`view_name`].
+    /// lowest bit is the full screen log follow (see [`view_name`]). The
+    /// tool windows are not among them: a question opens over those.
     fn windows_in_the_way(&self) -> u32 {
-        self.windows_but_git() | u32::from(self.git_full()) << GIT_WINDOW
-    }
-
-    /// [`Self::windows_in_the_way`] without the Git pane in full screen: what
-    /// is in the way of the pane itself.
-    fn windows_but_git(&self) -> u32 {
         [
             self.follow_full(),
-            self.du_full(),
-            self.monitor_full(),
-            self.docker_full(),
-            self.services_full(),
             self.viewer.is_some(),
             self.dialog.is_some(),
             self.under_quit.is_some(),
@@ -15330,7 +15194,6 @@ impl App {
             self.props.open.is_some(),
             self.server_ui.form.is_some(),
             self.cron_form.is_some(),
-            self.cron_full(),
         ]
         .iter()
         .rev()
@@ -15342,7 +15205,7 @@ impl App {
             }
     }
 
-    /// A filter is being typed in a pane beside the panel.
+    /// A filter is being typed in a tool window.
     fn pane_typing(&self) -> bool {
         self.git_typing()
             || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
@@ -15398,17 +15261,6 @@ impl App {
         }
     }
 
-    /// A tool window beside the panel has the focus.
-    fn tool_takes_keys(&self) -> bool {
-        self.follow_takes_keys()
-            || self.du_takes_keys()
-            || self.monitor_takes_keys()
-            || self.docker_takes_keys()
-            || self.services_takes_keys()
-            || self.cron_takes_keys()
-            || self.git_takes_keys()
-    }
-
     /// May a question nobody asked for open now: one waits, nothing at all
     /// is on top of the panels, and no key has come for [`App::ask_idle`].
     fn paused_for_a_question(&self) -> bool {
@@ -15422,8 +15274,8 @@ impl App {
             && self.hangul_notice.is_none()
             && self.splash.is_none()
             && self.fail_box.is_empty()
-            // a tool window with the focus keeps its keys
-            && !self.tool_takes_keys()
+            // a log follow with the focus keeps its keys
+            && !self.follow_takes_keys()
             && self
                 .last_input
                 .is_none_or(|at| (self.mono)().saturating_duration_since(at) >= wait)
@@ -16141,9 +15993,10 @@ impl App {
                     let now = (self.mono)();
                     self.ask_put_aside = self.ask_ignore_until.is_none_or(|u| now >= u);
                     self.question_back_to_waiting();
-                    if self.jobwin.is_open() {
+                    if self.jobwin.is_open() || self.tool_window().is_some() {
                         // never on into the window under it, where Del
-                        // cancels; nor do the repeats of a key held down
+                        // cancels or removes; nor do the repeats of a key
+                        // held down
                         self.ask_held = Some(HeldAnswer {
                             code: key.code,
                             last: now,
@@ -17228,37 +17081,8 @@ impl App {
             (Some(n), true) => format!("{n} · {follow_hint}"),
             _ => follow_hint,
         };
-        let du_full = self.du_full();
-        let du_rect =
-            (self.du.is_some() && !du_full && !(self.no_side() && self.follow_makes_way()))
-                .then(|| ui::follow_area(self.mode, frame.area(), self.active));
-        let du_width = du_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let du_hint = du_view::hint(&self.settings.keymap, du_width.into());
-        let du_hint = match (&notice, du_full) {
-            (Some(n), true) => format!("{n} · {du_hint}"),
-            _ => du_hint,
-        };
-        let monitor_full = self.monitor_full();
-        let monitor_rect = (self.monitor.is_some()
-            && !monitor_full
-            && !(self.no_side() && self.follow_makes_way()))
-        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
-        let monitor_width = monitor_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let monitor_tab = self
-            .monitor
-            .as_ref()
-            .map_or(self.monitor_tab, MonitorPane::tab);
-        let monitor_hint =
-            monitor_view::hint(&self.settings.keymap, monitor_width.into(), monitor_tab);
-        let monitor_hint = match (&notice, monitor_full) {
-            (Some(n), true) => format!("{n} · {monitor_hint}"),
-            _ => monitor_hint,
-        };
-        let (docker_full, docker_rect, docker_hint) = self.docker_layout(frame.area(), &notice);
-        let (services_full, services_rect, services_hint) =
-            self.services_layout(frame.area(), &notice);
-        let (cron_full, cron_rect, cron_hint) = self.cron_layout(frame.area(), &notice);
-        let (git_full, git_rect, git_hint) = self.git_layout(frame.area(), &notice);
+        let window = self.tool_window();
+        let window_full = self.tool_full();
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -17400,68 +17224,21 @@ impl App {
             crate::rename_view::render(frame, form, &self.theme);
         } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
-        } else if let (true, Some(pane)) = (du_full, self.du.as_mut()) {
-            du_view::render(frame, frame.area(), pane, &self.theme, &du_hint);
-        } else if let (true, Some(pane)) = (monitor_full, self.monitor.as_mut()) {
-            monitor_view::render(frame, frame.area(), pane, &self.theme, &monitor_hint);
-        } else if let (true, Some(pane)) = (docker_full, self.docker.as_mut()) {
-            crate::docker_view::render(frame, frame.area(), pane, &self.theme, &docker_hint);
-        } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
-            crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
-        } else if let (true, Some(pane)) = (cron_full, self.cron.as_mut()) {
-            crate::cron_view::render(frame, frame.area(), pane, &self.theme, &cron_hint);
-        } else if let (true, Some(pane)) = (git_full, self.git.as_mut()) {
-            crate::git_view::render(frame, frame.area(), pane, &self.theme, &git_hint);
+        } else if let Some(kind) = window.filter(|_| window_full) {
+            self.draw_tool_window(frame, kind, &notice);
         } else {
             let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
             ui::draw_hosted(frame, &view, host, &self.owners);
-            if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
-                monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
-                let label = crate::i18n::t("시스템 모니터", "System monitor");
-                ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
-            }
-            if let (Some(rect), Some(pane)) = (docker_rect, self.docker.as_mut()) {
-                crate::docker_view::render(frame, rect, pane, &self.theme, &docker_hint);
-                let host = pane.host().unwrap_or_default();
-                ui::draw_side_path(frame, self.mode, self.active, "Docker", &host, &self.theme);
-            }
-            if let (Some(rect), Some(pane)) = (services_rect, self.services.as_mut()) {
-                crate::services_view::render(frame, rect, pane, &self.theme, &services_hint);
-                let host = pane.host().unwrap_or_default();
-                ui::draw_side_path(
-                    frame,
-                    self.mode,
-                    self.active,
-                    "Services",
-                    &host,
-                    &self.theme,
-                );
-            }
-            if let (Some(rect), Some(pane)) = (git_rect, self.git.as_mut()) {
-                crate::git_view::render(frame, rect, pane, &self.theme, &git_hint);
-                ui::draw_side_path(frame, self.mode, self.active, "Git", "", &self.theme);
-            }
-            if let (Some(rect), Some(pane)) = (cron_rect, self.cron.as_mut()) {
-                crate::cron_view::render(frame, rect, pane, &self.theme, &cron_hint);
-                let host = pane.host().unwrap_or_default();
-                let label = crate::i18n::t("예약 작업", "Scheduled jobs");
-                ui::draw_side_path(frame, self.mode, self.active, label, &host, &self.theme);
-            }
-            if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
-                du_view::render(frame, rect, pane, &self.theme, &du_hint);
-                let label = crate::i18n::t("디스크 사용량", "Disk usage");
-                // the folder's own name: the label must not be cut off
-                let name = pane.root.file_name().map_or_else(String::new, |n| {
-                    crate::compare_view::sanitize(&n.to_string_lossy())
-                });
-                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
-            }
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
                 follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
                     crate::compare_view::sanitize(&n.to_string_lossy())
                 });
                 ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
+            }
+            // over both panels
+            if let Some(kind) = window.filter(|_| !window_full) {
+                self.draw_tool_window(frame, kind, &notice);
             }
         }
         if let Some(open) = &self.menu {
@@ -17908,6 +17685,7 @@ mod server_glue;
 mod services_glue;
 mod start_glue;
 mod sudoedit_glue;
+mod toolwin_glue;
 mod update_glue;
 
 #[cfg(test)]
@@ -51315,6 +51093,9 @@ mod tests {
     #[path = "ask_tests.rs"]
     mod ask_modal;
 
+    #[path = "toolwin_tests.rs"]
+    mod toolwin_tests;
+
     #[path = "jobwin_tests.rs"]
     mod job_window;
 
@@ -51445,8 +51226,7 @@ mod tests {
             fs::create_dir(t.path().join("OneDrive")).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let root = app.panels[0].cwd.clone();
-            let mut pane = DuPane::with_scan(root, crate::du::Scan::detached(rx));
-            pane.focused = true;
+            let pane = DuPane::with_scan(root, crate::du::Scan::detached(rx));
             tx.send(crate::du::Msg::Listed(vec![crate::du::Row {
                 name: "OneDrive".into(),
                 kind: crate::du::Kind::Dir,
@@ -51532,30 +51312,28 @@ mod tests {
         }
 
         #[test]
-        fn alt_b_opens_the_pane_in_the_other_panels_place_and_it_has_the_keys() {
+        fn alt_b_opens_the_window_over_the_panels_and_it_has_the_keys() {
             let (_t, mut app, _f) = env();
+            cols(&mut app, 100, 20, 0, 100);
             open(&mut app);
-            let pane = app.du.as_ref().expect("opened");
-            assert_eq!(pane.root, app.panels[0].cwd);
-            assert!(pane.focused, "the pane has the keys");
+            assert_eq!(app.du.as_ref().unwrap().root, app.panels[0].cwd);
+            assert!(!app.tool_full(), "a modal");
             settle_du(&mut app);
-            let right = cols(&mut app, 100, 20, 50, 100);
-            let left = cols(&mut app, 100, 20, 0, 50);
+            let all = cols(&mut app, 100, 20, 0, 100);
             assert!(
-                right.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
-                "{right}"
+                all.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
+                "{all}"
             );
             assert!(
-                right.contains("adir/") && right.contains("it's 한글.bin"),
-                "{right}"
+                all.contains("adir/") && all.contains("it's 한글.bin"),
+                "{all}"
             );
-            assert!(left.contains("UpDir") && left.contains("bdir"), "{left}");
             // the biggest folder is first, with its share (the cursor kept
             // the name it had when the rows came: go to the top first)
             press(&mut app, KeyCode::Home);
             assert_eq!(selected(&app), "adir");
-            assert!(right.contains('%') && right.contains('█'), "{right}");
-            // the keys go to the pane: Down moves in it, not in the panel
+            assert!(all.contains('%') && all.contains('█'), "{all}");
+            // the keys go to the window: Down moves in it, not in the panel
             let before = app.panels[0].cursor;
             press(&mut app, KeyCode::Down);
             assert_eq!(app.panels[0].cursor, before);
@@ -51563,7 +51341,7 @@ mod tests {
         }
 
         #[test]
-        fn esc_q_and_the_key_close_it_and_tab_gives_the_panel_the_keys_back() {
+        fn esc_q_and_the_key_close_it() {
             for close in [KeyCode::Esc, KeyCode::Char('q')] {
                 let (_t, mut app, _f) = env();
                 open(&mut app);
@@ -51574,21 +51352,6 @@ mod tests {
             open(&mut app);
             open(&mut app);
             assert!(app.du.is_none(), "the key again closes it");
-            open(&mut app);
-            press(&mut app, KeyCode::Tab);
-            assert!(!app.du.as_ref().unwrap().focused);
-            let before = app.panels[0].cursor;
-            press(&mut app, KeyCode::Down);
-            assert_ne!(app.panels[0].cursor, before, "the panel has the keys");
-            open(&mut app);
-            assert!(app.du.is_none(), "the key closes it from the panel too");
-            open(&mut app);
-            press(&mut app, KeyCode::Tab);
-            press(&mut app, KeyCode::Tab);
-            assert!(
-                app.du.as_ref().unwrap().focused,
-                "Tab goes back to the pane"
-            );
         }
 
         #[test]
@@ -51602,9 +51365,8 @@ mod tests {
                 app.du.is_some() && app.follow.is_none(),
                 "the pane replaced it"
             );
-            press(&mut app, KeyCode::Tab);
             cursor_to(&mut app, "f.txt");
-            press_mods(&mut app, KeyCode::Char('v'), ALT);
+            app.panel_action(Action::FollowLog);
             assert!(app.follow.is_some() && app.du.is_none(), "and back");
         }
 
@@ -51635,7 +51397,7 @@ mod tests {
             }
             assert_eq!(app.panels[0].cwd, root.join("adir"));
             assert_eq!(name_at(&app, 0), "inner.txt");
-            assert!(!app.du.as_ref().unwrap().focused, "the panel has the keys");
+            assert!(app.du.is_none(), "it closes on the way");
             drop(t);
         }
 
@@ -51690,8 +51452,7 @@ mod tests {
             wait_idle(&mut app);
             settle_du(&mut app);
             assert!(!has_row(&app, "it's 한글.bin"));
-            press(&mut app, KeyCode::Tab);
-            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            app.panel_action(Action::Undo);
             wait_idle(&mut app);
             settle_du(&mut app);
             assert!(
@@ -51748,47 +51509,32 @@ mod tests {
         }
 
         #[test]
-        fn the_focus_key_follows_the_trash_views_table_when_the_panel_shows_it() {
-            let (_t, mut app) = configured(
-                "[keys.trash]\nswitch_panel = [\"Ctrl+G\"]\n",
-                Some("truecolor"),
-            );
-            open(&mut app);
-            press(&mut app, KeyCode::Tab);
-            assert!(!app.du.as_ref().unwrap().focused);
-            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
-            press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
-            assert!(app.du.as_ref().unwrap().focused, "the trash table's key");
-        }
-
-        #[test]
-        fn a_narrow_window_shows_it_full_and_f3_toggles_full_screen() {
+        fn a_narrow_window_shows_it_full_and_f_toggles_full_screen() {
             let (_t, mut app, _f) = env();
+            cols(&mut app, 100, 20, 0, 100);
             open(&mut app);
             settle_du(&mut app);
-            press(&mut app, KeyCode::F(3));
-            assert!(app.du.as_ref().unwrap().full);
+            press(&mut app, KeyCode::Char('f'));
+            assert!(app.tool_full());
             let all = cols(&mut app, 100, 20, 0, 100);
             assert!(!all.contains("UpDir"), "the panels are covered: {all}");
             assert!(all.contains("adir/"), "{all}");
-            press(&mut app, KeyCode::Esc);
-            assert!(!app.du.as_ref().unwrap().full && app.du.is_some());
+            press(&mut app, KeyCode::Char('f'));
+            assert!(!app.tool_full());
+            cols(&mut app, 60, 20, 0, 60);
+            assert!(app.tool_full(), "narrow");
         }
 
         #[test]
-        fn the_covered_halfs_path_row_names_the_folder() {
+        fn the_title_names_the_folder() {
             let (_t, mut app, _f) = env();
             open(&mut app);
             settle_du(&mut app);
-            let right = cols(&mut app, 100, 20, 50, 100)
-                .lines()
-                .nth(1)
-                .unwrap()
-                .to_string();
-            assert!(
-                right.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
-                "{right}"
-            );
+            let name = app.panels[0].cwd.file_name().unwrap().to_str().unwrap();
+            let name = name.to_string();
+            let all = cols(&mut app, 100, 20, 0, 100);
+            let title = all.lines().nth(1).unwrap();
+            assert!(title.contains(&name), "{all}");
         }
 
         /// A remote panel on a fake server: `/srv/it's`, with a folder, a
@@ -51831,7 +51577,8 @@ mod tests {
             open(&mut app);
             assert!(app.du.as_ref().unwrap().session().is_some());
             wait_rows(&mut app);
-            let right = cols(&mut app, 160, 20, 80, 160);
+            app.du.as_mut().unwrap().full = true;
+            let right = cols(&mut app, 160, 20, 0, 160);
             assert!(right.contains("prod:/srv/it's"), "{right}");
             assert!(
                 right.contains("sub dir/") && right.contains("한글 it's.txt"),
@@ -51847,7 +51594,7 @@ mod tests {
             settle_du(&mut app);
             press(&mut app, KeyCode::Home);
             assert_eq!(selected(&app), "sub dir", "the biggest first");
-            let right = cols(&mut app, 100, 20, 50, 100);
+            let right = cols(&mut app, 100, 20, 0, 100);
             assert!(!right.contains('~'), "{right}");
             assert_eq!(
                 cmd.remote_cmds()[0].as_bytes(),
@@ -51885,7 +51632,7 @@ mod tests {
             assert_eq!(req.dir, PathBuf::from("/srv/it's"));
             assert_eq!(req.focus, Some(OsString::from("sub dir")));
             assert!(app.panels[0].location.is_remote(), "still the server");
-            assert!(!app.du.as_ref().unwrap().focused);
+            assert!(app.du.is_none());
         }
 
         #[test]
