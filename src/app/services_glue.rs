@@ -76,6 +76,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.close_cron();
+        self.git = None;
         let mut pane = ServicesPane::open(transport, self.settings.services.scope);
         pane.focused = true;
         self.services = Some(pane);

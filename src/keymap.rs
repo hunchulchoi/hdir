@@ -159,6 +159,10 @@ pub enum Action {
     /// The scheduled jobs pane (crontab) in the other panel's place (again:
     /// close it). No default key: the leader menu `\ x e` or the palette.
     Cron,
+    /// The Git pane (the changed files of the folder's repository) in the
+    /// other panel's place (again: close it). No default key: the leader menu
+    /// `\ x g` or the palette.
+    Git,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).
@@ -320,6 +324,8 @@ pub enum Context {
     Services,
     /// The scheduled jobs pane.
     Cron,
+    /// The Git pane.
+    Git,
     Favorites,
     Aliases,
     /// The drives and servers list: only its leader menu (its keys are the
@@ -913,6 +919,7 @@ pub struct KeysConfig {
     pub leader_docker: Option<toml::Value>,
     pub leader_services: Option<toml::Value>,
     pub leader_cron: Option<toml::Value>,
+    pub leader_git: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,
     pub leader_aliases: Option<toml::Value>,
     pub leader_locations: Option<toml::Value>,

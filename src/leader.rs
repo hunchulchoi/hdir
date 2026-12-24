@@ -72,13 +72,14 @@ pub struct Leader {
     pub docker: Group,
     pub services: Group,
     pub cron: Group,
+    pub git: Group,
     pub favorites: Group,
     pub aliases: Group,
     pub locations: Group,
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 11] = [
+pub const MENUS: [(Context, &str); 12] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -87,6 +88,7 @@ pub const MENUS: [(Context, &str); 11] = [
     (Context::Docker, "keys.leader_docker"),
     (Context::Services, "keys.leader_services"),
     (Context::Cron, "keys.leader_cron"),
+    (Context::Git, "keys.leader_git"),
     (Context::Favorites, "keys.leader_favorites"),
     (Context::Aliases, "keys.leader_aliases"),
     (Context::Locations, "keys.leader_locations"),
@@ -219,6 +221,22 @@ impl Cmd {
                     || matches!(
                         a,
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
+                    )
+            }
+            (Context::Git, Cmd::Key(n)) => *n == 5,
+            (Context::Git, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Git
+                            | A::Enter
+                            | A::Edit
+                            | A::ShowFolder
+                            | A::Filter
+                            | A::View
+                            | A::Quit
+                            | A::Cancel
+                            | A::SwitchPanel
                     )
             }
             (Context::Docker | Context::Services, Cmd::Action(a)) => {
@@ -441,6 +459,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Docker => ("Docker", "Docker"),
         A::Services => ("서비스", "Services"),
         A::Cron => ("예약 작업", "Scheduled jobs"),
+        A::Git => ("Git", "Git"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
@@ -642,6 +661,7 @@ fn panel_menu() -> Group {
                 act('k', A::Docker),
                 act('u', A::Services),
                 act('e', A::Cron),
+                act('g', A::Git),
                 act('l', A::FollowLog),
                 act('c', A::CompareFiles),
                 act('r', A::CompareDirs),
@@ -808,6 +828,22 @@ fn services_menu() -> Group {
     ])
 }
 
+fn git_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('3', A::View, "전체 화면", "Full screen"),
+        f('4', A::Edit, "편집", "Edit"),
+        fk(5, "새로고침", "Reload"),
+        f('0', A::Quit, "닫기", "Close"),
+        named('o', A::ShowFolder, "패널에서 보기", "Show in panel"),
+        named('e', A::Edit, "편집", "Edit"),
+        named('/', A::Filter, "거르기", "Filter"),
+        kk('r', 5, "새로고침", "Reload"),
+        named('f', A::View, "전체 화면", "Full screen"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
 fn cron_menu() -> Group {
     use Action as A;
     root(vec![
@@ -882,6 +918,7 @@ impl Leader {
             Context::Docker => Some(docker_menu()),
             Context::Services => Some(services_menu()),
             Context::Cron => Some(cron_menu()),
+            Context::Git => Some(git_menu()),
             Context::Favorites => Some(favorites_menu()),
             Context::Aliases => Some(aliases_menu()),
             Context::Locations => Some(locations_menu()),
@@ -901,6 +938,7 @@ impl Leader {
             Context::Docker => Some(&self.docker),
             Context::Services => Some(&self.services),
             Context::Cron => Some(&self.cron),
+            Context::Git => Some(&self.git),
             Context::Favorites => Some(&self.favorites),
             Context::Aliases => Some(&self.aliases),
             Context::Locations => Some(&self.locations),
@@ -917,6 +955,7 @@ impl Leader {
             Context::Docker => &mut self.docker,
             Context::Services => &mut self.services,
             Context::Cron => &mut self.cron,
+            Context::Git => &mut self.git,
             Context::Favorites => &mut self.favorites,
             Context::Aliases => &mut self.aliases,
             Context::Locations => &mut self.locations,
@@ -946,6 +985,7 @@ impl Default for Leader {
             docker: docker_menu(),
             services: services_menu(),
             cron: cron_menu(),
+            git: git_menu(),
             favorites: favorites_menu(),
             aliases: aliases_menu(),
             locations: locations_menu(),
@@ -1184,6 +1224,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_docker.as_ref(),
         cfg.leader_services.as_ref(),
         cfg.leader_cron.as_ref(),
+        cfg.leader_git.as_ref(),
         cfg.leader_favorites.as_ref(),
         cfg.leader_aliases.as_ref(),
         cfg.leader_locations.as_ref(),
@@ -1326,6 +1367,7 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
         (Context::Docker, "Docker"),
         (Context::Services, t("서비스", "Services")),
         (Context::Cron, t("예약 작업", "Scheduled jobs")),
+        (Context::Git, "Git"),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
         (Context::Aliases, t("별칭", "Aliases")),
         (Context::Locations, t("드라이브·서버", "Drives & servers")),
@@ -2299,7 +2341,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 17] = [
+    const SCREENS: [(Context, Context); 18] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -2308,6 +2350,7 @@ mod tests {
         (Context::Docker, Context::Panel),
         (Context::Services, Context::Panel),
         (Context::Cron, Context::Panel),
+        (Context::Git, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
         (Context::Locations, Context::Menu),
@@ -2428,6 +2471,7 @@ mod tests {
             screen!("docker_view.rs", Context::Docker, &[], &[]),
             screen!("services_view.rs", Context::Services, &[], &[]),
             screen!("cron_view.rs", Context::Cron, &[], &[]),
+            screen!("git_view.rs", Context::Git, &[], &[]),
             screen!(
                 "cleanup_view.rs",
                 Context::Cleanup,

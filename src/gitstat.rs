@@ -583,8 +583,6 @@ pub fn run_until(
     if stopped() {
         return Err(RunError::Stopped);
     }
-    /// How long a pipe is waited for after the process itself is gone.
-    const GRACE: Duration = Duration::from_secs(1);
     let mut cmd = Command::new(program);
     cmd.args(args)
         .envs(envs.iter().map(|(k, v)| (k, v)))
@@ -654,13 +652,14 @@ pub fn run_until(
             let room = ERR_CAP.saturating_sub(err.len());
             err.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
+        let mut idle = false;
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(chunk) => {
                 let room = cap.saturating_sub(out.len());
                 truncated = chunk.len() > room;
                 out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => idle = true,
             Err(RecvTimeoutError::Disconnected) => eof = true,
         }
         let now = Instant::now();
@@ -675,7 +674,7 @@ pub fn run_until(
         }
         match exited {
             Some(_) if eof => break,
-            Some(at) if now >= (at + GRACE).min(end) => {
+            Some(at) if gave_up(now, at, end, idle) => {
                 // a stray child still holds the pipe: end it
                 crate::preview_hook::kill_pids(&[pid]);
                 return Err(RunError::NoEnd);
@@ -706,6 +705,18 @@ pub fn run_until(
         truncated,
         err,
     })
+}
+
+/// How long a pipe is waited for after the process itself is gone.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// Is the end of the output waited for no more, of a process gone since
+/// `exited`? `end`: when all the time given is over. What has arrived is
+/// read first (`idle`: nothing came just now), but a child that goes on
+/// writing does not hold the answer for ever.
+fn gave_up(now: Instant, exited: Instant, end: Instant, idle: bool) -> bool {
+    let over = (exited + GRACE).min(end);
+    now >= over && (idle || now >= over + GRACE)
 }
 
 /// End the process (and its group) and wait for it a little: a process stuck
@@ -2602,6 +2613,21 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         assert!(refused_settings(b"").is_empty());
         // what is not understood is not known
         assert_eq!(refused_settings(b"local\0core.bare\nx\0odd\0").len(), 1);
+    }
+
+    #[test]
+    fn what_has_arrived_is_read_before_the_answer_is_given_up() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // git ended at 900 of 1000: at the limit there is still something
+        assert!(!gave_up(at(1000), at(900), at(1000), false));
+        assert!(gave_up(at(1000), at(900), at(1000), true));
+        // with time left, a second after its end
+        assert!(!gave_up(at(1000), at(100), at(9000), true));
+        assert!(gave_up(at(1100), at(100), at(9000), true));
+        // a stray child that goes on writing does not hold it for ever
+        assert!(!gave_up(at(1999), at(900), at(1000), false));
+        assert!(gave_up(at(2000), at(900), at(1000), false));
     }
 
     /// (what the tests above call a late answer)

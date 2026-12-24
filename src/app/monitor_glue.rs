@@ -32,6 +32,7 @@ impl App {
         self.docker = None;
         self.services = None;
         self.close_cron();
+        self.git = None;
         // a panel on a server: the monitor of that server, not of this computer
         let mut pane = match &self.panels[self.active].location {
             Location::Remote(session) => {

@@ -252,6 +252,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | Docker 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `e` 셸, `d` 삭제, `f` 전체 화면, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `f` 전체 화면, `l` 로그, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `3` 전체 화면, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
+| Git 창 | `3` 전체 화면, `4` 편집, `5` 새로고침, `0` 닫기 | `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -290,15 +291,15 @@ a = "undo"
 [keys.leader_trash]       # 휴지통 보기 메뉴, 같은 문법
 [keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
 [keys.leader_search]      # 파일 찾기 결과. 그 밖에 leader_cleanup, leader_docker,
-                          # leader_services, leader_cron, leader_favorites, leader_aliases,
-                          # leader_locations
+                          # leader_services, leader_cron, leader_git, leader_favorites,
+                          # leader_aliases, leader_locations
 [keys.leader_docker]
 z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적음
 ```
 
 정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. 메뉴를 여는 키는 `leader_key`로만 정합니다. TOML에서는 같은 이름의 값과 표를 함께 쓸 수 없으므로 `leader = ","`처럼 `leader`에 값을 쓰면 안 됩니다(쓰면 경고가 나오고 무시됩니다. `[keys.leader]` 표와 함께 쓰면 TOML 오류가 되어 설정 전체가 읽히지 않습니다). 다음은 경고입니다: 리더 키가 맨 위 메뉴의 키와 같을 때(그 그룹에 닿을 수 없음), 리더 키를 `[keys.bind]`·`[keys.trash]`·`[keys.viewer]`가 이미 묶었을 때(그 묶음이 이겨 메뉴가 열리지 않음), 패널 밖의 메뉴에 그 화면이 쓰지 못하는 동작(정렬 등)을 넣었을 때.
 
-Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker, services and scheduled jobs panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `Q` quit without changing the shell's folder; `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Left, Esc and Backspace go back a level; at the top level Esc and Backspace close it, and `\` closes it from any level; the other arrows (and Left at the top) do nothing; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker and services panes: while the filter is being typed; press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `4` stop, `5` restart, `6` shell, `8` remove (`u s r e d`, `l` logs); services `2 4 5`, `6` system/user; favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) and `+` (F3) in the disk usage and monitor panes, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_cron`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
+Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker, services, scheduled jobs and Git panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `Q` quit without changing the shell's folder; `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Left, Esc and Backspace go back a level; at the top level Esc and Backspace close it, and `\` closes it from any level; the other arrows (and Left at the top) do nothing; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker and services panes: while the filter is being typed; press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `4` stop, `5` restart, `6` shell, `8` remove (`u s r e d`, `l` logs); services `2 4 5`, `6` system/user; Git `3` full screen, `4` edit, `5` reload, `0` close (`o` show in panel, `/` filter); favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) and `+` (F3) in the disk usage and monitor panes, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_cron`, `leader_git`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
 
@@ -657,6 +658,40 @@ Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` be
 - On a server (ssh) panel the crontab of the user you logged in as is edited the same way (system jobs are only read, sudo is never used), with next runs in the server's time. The new text is sent to a 0600 temp file on the server and installed with `crontab <file>` only when all of it arrived and the crontab did not change meanwhile; the backup stays on this computer. When the connection drops or time runs out, hdir says it could not confirm the result: the server may still install it, so read again with `r` in a moment. The same account opened under another name (an alias and an IP, `host` and `host:22`) does not share the lock: two writes at once may overwrite one another.
 - On macOS, if you see "Operation not permitted", allow the terminal (or hdir.app) under System Settings > Privacy & Security > Full Disk Access.
 
+### Git 창
+
+Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로 키를 정할 수 있고 기본 키는 없음): 활성 패널 폴더가 속한 저장소의 바뀐 파일을 반대편 패널 자리에 보여 줍니다. 충돌, stage됨, 바뀜, 추적 안 함으로 묶고, 제목에 저장소, 브랜치, 원격보다 앞서거나(↑) 뒤처진(↓) 커밋 수, 병합·rebase 중인지를 적습니다. 지금은 **보기만** 합니다. stage, 커밋, 기록, 브랜치 목록은 아직 없습니다. 창이 80칸보다 좁거나 패널 한 개 모드이면 전체 화면으로 열립니다.
+
+| 키 | 동작 |
+|---|---|
+| Enter | 이 파일의 diff (Esc로 돌아옴) |
+| `o` | 패널에서 그 파일로 가기 |
+| `e` | 편집기로 열기 |
+| `/` | 경로로 거르기 (Enter 확정, Esc 지움) |
+| `r` | 새로고침 |
+| `f` | 전체 화면 |
+| `x`, Esc | 닫기 (Esc는 거르기, 전체 화면, 창 순서로 닫음) |
+| Tab | 패널로 포커스 |
+
+- 같은 동작이 창 안에서 `\` 메뉴에도 있습니다(`[keys.leader_git]`). diff는 Enter입니다.
+- stage한 뒤 또 바꾼 파일은 두 묶음에 모두 나옵니다. stage됨의 diff는 HEAD와 stage를, 바뀜의 diff는 stage와 작업 폴더를 비교합니다. 충돌은 우리 쪽과 작업 폴더를 비교합니다.
+- 창은 연 저장소에 머뭅니다. 패널에서 다른 저장소로 옮겨도 바뀌지 않으니 닫았다가 다시 여세요. 열 때, `r`, 편집기나 셸에서 돌아온 뒤에 다시 읽고 저절로 읽지는 않습니다.
+- 보기만으로 저장소가 정한 프로그램(필터, 훅, 서명, 외부 diff)이 실행되지 않게 합니다. 저장소 설정에 hdir가 모르는 키가 있으면 키 이름을 보이고 열지 묻습니다(기본은 취소, 값은 보이지 않음). 믿고 연 저장소는 설정 폴더의 `git-trust.toml`에 남고, 그 설정이 바뀌면 다시 묻습니다.
+- 8 MiB가 넘는 파일과 git-lfs 파일은 비교하지 않고 이유를 보여 줍니다. 내려받지 않은 클라우드 파일은 내려받지 않고 빼고 보여 줍니다.
+- 이 컴퓨터의 저장소만 됩니다. 서버·압축 패널에서는 안내만 나옵니다. `git`이 PATH에 있어야 합니다.
+
+### Git pane
+
+Git pane (leader `\ x g`, command palette `Git`, bind `git` under `[keys.bind]`; no default key): the changed files of the repository of the active panel's folder, in the other panel's place, grouped as conflicts, staged, changed and untracked. The title has the repository, the branch, how many commits it is ahead (↑) and behind (↓), and whether a merge or rebase is under way. For now it is **read only**: no staging, commits, history or branch list yet. Below 80 columns, or with one panel, it takes the whole screen.
+
+Keys: Enter the diff of the file (Esc comes back), `o` go to the file in the panel, `e` edit, `/` filter by path, `r` reload, `f` full screen, `x` or Esc close (Esc first clears the filter, then leaves the full screen), Tab back to the panel. The same actions are in the `\` menu of the pane (`[keys.leader_git]`); the diff is Enter.
+
+- A file changed again after staging is listed twice. Under Staged the diff is HEAD against the staged content, under Changed the staged content against the file, for a conflict our side against the file.
+- The pane stays with the repository it was opened on: close and open it again for another one. It reads when opened, on `r`, and after an editor or shell gives the terminal back, never by itself.
+- Looking never runs a program the repository chose (filters, hooks, signatures, external diffs). When its settings have keys hdir does not know, it names them (never their values) and asks whether to open it, Cancel by default. A yes is kept in `git-trust.toml` in the settings folder and asked again when those settings change.
+- Files over 8 MiB and git-lfs files are not compared; the reason is shown. Cloud files that are not downloaded are left out, not downloaded.
+- Only repositories on this computer; a server or archive panel gets a message. `git` has to be on the PATH.
+
 ### 체크섬
 
 리더 키의 체크섬·체크섬 비교와 속성 보기는 읽기 전후의 파일 ID, 크기, 수정 시각, 변경 시각(Unix), 읽은 양, 그리고 경로가 같은 파일을 가리키는지를 확인해, 어긋나면 SHA-256/MD5 대신 이유를 보여 줍니다(읽는 중의 chmod나 새 하드 링크도 변경으로 봅니다). 모든 변경을 잡지는 못합니다. 파일 시스템의 시각 해상도 안에서 같은 크기로 다시 쓴 경우, 속성을 캐시하는 네트워크 드라이브, Windows에서 수정 시각을 되돌려 놓은 같은 크기의 재작성은 놓칠 수 있습니다.
@@ -673,12 +708,12 @@ For a folder the properties window (Alt+I) also shows the total size of the file
 
 - `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
 - 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
-- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스, 예약 작업은 한 패널일 때 전체 화면이 됩니다.
-- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기, 디스크 사용량, 시스템 모니터, Docker, 서비스, 예약 작업, Git 창은 한 패널일 때 전체 화면이 됩니다.
+- 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업·Git 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
 
 ### One panel (narrow terminals)
 
-Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker, services and scheduled jobs take the whole screen. When the other panel is not visible (one panel, or quick view or a side view such as scheduled jobs in its place), an alias with `{other}` shows the expanded command and asks first.
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow, disk usage, monitor, Docker, services, scheduled jobs and Git take the whole screen. When the other panel is not visible (one panel, or quick view or a side view such as scheduled jobs in its place), an alias with `{other}` shows the expanded command and asks first.
 
 ### 내려받지 않은 클라우드 파일
 

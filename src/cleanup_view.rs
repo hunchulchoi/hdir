@@ -515,7 +515,7 @@ fn kind_label(kind: Kind) -> &'static str {
 }
 
 /// `s` cut into lines of at most `width` cells, at spaces where it can be.
-fn wrap(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
     let width = width.max(2);
     let mut lines = Vec::new();
     let mut line = String::new();
