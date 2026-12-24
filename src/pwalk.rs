@@ -16,7 +16,7 @@
 
 use ignore::{WalkBuilder, WalkState};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The most threads one walk uses.
@@ -69,13 +69,21 @@ pub struct Rules {
     /// to). `None`: not asked.
     pub link_away: Option<crate::cloud::LinkAway>,
     /// Asked of git's ignore files before a walk with them reads any.
-    pub ignore_away: Option<crate::cloud::AwayPath>,
+    pub ignore_away: Option<GitAway>,
     pub cancel: Arc<AtomicBool>,
     /// Threads wanted (at most [`MAX_THREADS`]).
     pub threads: usize,
     /// Plain files are queued and handed to [`Visit::file`] too (a folder
     /// search wants none: a folder of a million files stays a single entry).
     pub files: bool,
+}
+
+/// How a walk with git's rules deals with ignore files that are not here.
+#[derive(Clone)]
+pub struct GitAway {
+    pub away: crate::cloud::AwayPath,
+    /// Entries looked at, at most, without the rules.
+    pub cap: usize,
 }
 
 /// A folder the walk came to (or a link to one), below the start folder.
@@ -151,6 +159,9 @@ pub trait Visit: Send + Sync {
     fn before_blocking(&self) -> bool {
         true
     }
+    /// Git's rules were asked for and could not be read somewhere: that was
+    /// walked without them, and with `cut` not all of it.
+    fn unruled(&self, _cut: bool) {}
     /// A folder was read (the start folder too).
     fn entered(&self, _path: &Path) {}
     /// A queued entry (see [`Visit::leaf`]; only with [`Rules::files`]).
@@ -176,6 +187,11 @@ struct Walk {
     /// Folders taken out of the walk with the ignore rules, to be walked
     /// without them.
     bare: Mutex<Vec<PathBuf>>,
+    /// Entries looked at, at most, without the rules that were asked for.
+    cap: Option<usize>,
+    unruled: AtomicUsize,
+    /// The cap was reached.
+    cut: AtomicBool,
 }
 
 impl Walk {
@@ -211,27 +227,41 @@ pub fn walk(root: &Path, rules: &Rules, visit: &Arc<dyn Visit>) -> bool {
 /// walk. A folder below with one is walked on its own afterwards, with all
 /// it holds, and without any of the rules: more is shown, never less.
 pub fn walk_with(root: &Path, rules: &Rules, visit: &Arc<dyn Visit>, git_ignore: bool) -> bool {
+    // rules that were asked for and may not be read: what is walked without
+    // them is capped
+    let cap = rules
+        .ignore_away
+        .as_ref()
+        .filter(|_| git_ignore)
+        .map(|git| git.cap);
     // the walker reads the ignore files of every folder above too
     let git_ignore = git_ignore
         && rules.ignore_away.as_ref().is_none_or(|away| {
             !crate::cloud::resolved(root)
                 .ancestors()
-                .any(|dir| ignore_files_away(dir, &**away))
+                .any(|dir| ignore_files_away(dir, &*away.away))
         });
     let shared = Arc::new(Walk {
         rules: rules.clone(),
         visit: Arc::clone(visit),
         quit: AtomicBool::new(false),
         bare: Mutex::default(),
+        cap,
+        unruled: AtomicUsize::new(0),
+        cut: AtomicBool::new(false),
     });
     run_walker(&shared, root, git_ignore);
     // (no more are found in these: they are walked without the rules)
     let bare = std::mem::take(&mut *shared.bare.lock().unwrap_or_else(|e| e.into_inner()));
+    let apart = !bare.is_empty();
     for dir in bare {
-        if shared.over() {
+        if shared.over() || shared.cut.load(Relaxed) {
             break;
         }
         run_walker(&shared, &dir, false);
+    }
+    if cap.is_some() && (apart || !git_ignore) {
+        visit.unruled(shared.cut.load(Relaxed));
     }
     !shared.quit.load(Relaxed)
 }
@@ -306,6 +336,7 @@ fn run_walker(shared: &Arc<Walk>, root: &Path, git_ignore: bool) {
     builder.build_parallel().run(|| {
         let shared = Arc::clone(shared);
         Box::new(move |item| match entry(&shared, item) {
+            _ if !git_ignore && shared.cut.load(Relaxed) => WalkState::Quit,
             Flow::Continue => WalkState::Continue,
             Flow::Skip => WalkState::Skip,
             Flow::Quit => {
@@ -334,6 +365,13 @@ fn accept(w: &Walk, item: &ignore::DirEntry, git_ignore: bool) -> bool {
     let Some(ty) = item.file_type() else {
         return false;
     };
+    if !git_ignore
+        && let Some(cap) = w.cap
+        && w.unruled.fetch_add(1, Relaxed) >= cap
+    {
+        w.cut.store(true, Relaxed);
+        return false;
+    }
     let link = ty.is_symlink();
     let name = item.file_name().to_string_lossy();
     let path = item.path();
@@ -444,7 +482,7 @@ fn accept(w: &Walk, item: &ignore::DirEntry, git_ignore: bool) -> bool {
         && rules
             .ignore_away
             .as_ref()
-            .is_some_and(|away| ignore_files_away(path, &**away));
+            .is_some_and(|git| ignore_files_away(path, &*git.away));
     if apart {
         w.bare
             .lock()
@@ -493,7 +531,7 @@ fn entry(w: &Walk, item: Result<ignore::DirEntry, ignore::Error>) -> Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     type Device = DeviceFn;
     type Hook = Box<dyn Fn(&Folder) -> Flow + Send + Sync>;
@@ -592,6 +630,10 @@ mod tests {
         fn before_blocking(&self) -> bool {
             self.log("blocking".into());
             true
+        }
+
+        fn unruled(&self, cut: bool) {
+            self.log(format!("unruled:{cut}"));
         }
 
         fn not_downloaded(&self, path: &Path) {
@@ -1357,7 +1399,10 @@ mod tests {
     /// The rules of a walk that is told `away` of ignore files ending so.
     fn ignore_rules(root: &Path, away: &'static str) -> Rules {
         Rules {
-            ignore_away: Some(Arc::new(move |p| p.ends_with(away))),
+            ignore_away: Some(GitAway {
+                away: Arc::new(move |p| p.ends_with(away)),
+                cap: 1000,
+            }),
             ..files_rules(root)
         }
     }
@@ -1413,5 +1458,58 @@ mod tests {
             true
         ));
         assert!(seen(&rec).contains(&"a.log".to_string()));
+    }
+
+    fn capped_rules(root: &Path, away: &'static str, cap: usize) -> Rules {
+        let mut r = ignore_rules(root, away);
+        r.ignore_away.as_mut().unwrap().cap = cap;
+        r
+    }
+
+    #[test]
+    fn a_walk_that_cannot_read_the_rules_is_capped_and_says_so() {
+        let t = repo();
+        let root = t.path();
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(
+            root,
+            &capped_rules(root, ".gitignore", 1000),
+            &rec,
+            true
+        ));
+        assert_eq!(rec.of("unruled:"), ["false"]);
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(
+            root,
+            &capped_rules(root, ".gitignore", 3),
+            &rec,
+            true
+        ));
+        assert_eq!(rec.of("unruled:"), ["true"]);
+        assert!(seen(&rec).len() <= 3, "{:?}", seen(&rec));
+        // with the rules read, or not asked for, nothing is told
+        for (away, git) in [("nothing", true), (".gitignore", false)] {
+            let rec = Arc::new(Rec::default());
+            assert!(go_git(root, &capped_rules(root, away, 3), &rec, git));
+            assert!(rec.of("unruled:").is_empty(), "{away} {git}");
+        }
+    }
+
+    #[test]
+    fn the_cap_is_only_on_what_is_walked_without_the_rules() {
+        let t = repo();
+        let root = t.path();
+        let rec = Arc::new(Rec::default());
+        let rules = capped_rules(root, "src/.gitignore", 1);
+        assert!(go_git(root, &rules, &rec, true));
+        assert_eq!(rec.of("unruled:"), ["true"]);
+        let all = seen(&rec);
+        for n in ["a.rs", "k.txt", "src/"] {
+            assert!(all.contains(&n.to_string()), "{n} in {all:?}");
+        }
+        let below = ["b.rs", "b.log", "gen/", ".gitignore"];
+        let found = all.iter().filter(|n| below.contains(&n.as_str())).count();
+        // the root has one `.gitignore` of its own
+        assert!(found <= 2, "{all:?}");
     }
 }

@@ -416,7 +416,8 @@ fn listed_attributes(path: &Path) -> Option<u32> {
 }
 
 /// `path` as the listing of its parent gives it; `None` when there is no such
-/// entry to ask for (a drive's root).
+/// entry to ask for (a drive's root). A listing that fails for another reason
+/// gives an entry marked as not downloaded: looking at it could download it.
 #[cfg(windows)]
 fn listed_entry(path: &Path) -> Option<ListedEntry> {
     use std::os::windows::ffi::OsStrExt;
@@ -429,6 +430,15 @@ fn listed_entry(path: &Path) -> Option<ListedEntry> {
         .encode_wide()
         .chain([0])
         .collect();
+    // a root, or a trailing separator, names no entry of a listing
+    let separated = wide
+        .iter()
+        .rev()
+        .nth(1)
+        .is_some_and(|&c| c == 92 || c == 47);
+    if path.file_name().is_none() || separated {
+        return None;
+    }
     // SAFETY: plain data, for which all zero bytes are a value.
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     // SAFETY: `wide` is NUL-terminated, `data` is what this info level fills
@@ -444,7 +454,13 @@ fn listed_entry(path: &Path) -> Option<ListedEntry> {
         )
     };
     if found == INVALID_HANDLE_VALUE {
-        return None;
+        let error = std::io::Error::last_os_error().raw_os_error();
+        return error
+            .is_none_or(|e| unlisted_means_away(e as u32))
+            .then(|| ListedEntry {
+                attributes: 0x4_0000,
+                ..ListedEntry::default()
+            });
     }
     // SAFETY: a handle `FindFirstFileExW` gave, closed once.
     unsafe { FindClose(found) };
@@ -479,6 +495,13 @@ pub fn marked_on_disk(attributes: u32, ask: impl FnOnce() -> Option<u64>) -> u64
     ask().unwrap_or(0)
 }
 
+/// Whether a listing that failed with this Windows error leaves it unknown
+/// that the entry is here: any but "no such file" and "no such path".
+#[cfg(any(windows, test))]
+pub fn unlisted_means_away(error: u32) -> bool {
+    !matches!(error, 2 | 3)
+}
+
 /// Asked of a link before it is followed: the marked entry it leads to.
 pub type LinkAway = Arc<dyn Fn(&Path) -> Option<ListedEntry> + Send + Sync>;
 
@@ -489,12 +512,13 @@ fn on_link_way<T>(path: &Path, ask: impl Fn(&Path) -> Option<T>) -> Option<T> {
     let mut at = path.to_path_buf();
     // as many as Linux follows; a loop ends here
     for _ in 0..40 {
-        let to = std::fs::read_link(&at).ok()?;
+        // a name ending in a dot or a space is another entry without `\\?\`
+        let to = std::fs::read_link(crate::platform::exact(&at)).ok()?;
         at = match at.parent() {
             Some(dir) => dir.join(to),
             None => to,
         };
-        if let Some(found) = ask(&at) {
+        if let Some(found) = ask(&crate::platform::exact(&at)) {
             return Some(found);
         }
     }
@@ -1179,6 +1203,17 @@ mod tests {
             };
             assert!(path_marked(Os::Windows, &t.path().join(link), &attrs));
             assert_eq!(followed.get(), 0, "{link}: the target was looked at");
+        }
+    }
+
+    #[test]
+    fn only_a_missing_entry_is_told_unmarked_when_the_listing_fails() {
+        // FILE_NOT_FOUND, PATH_NOT_FOUND
+        assert!(!unlisted_means_away(2));
+        assert!(!unlisted_means_away(3));
+        // ACCESS_DENIED, a sharing violation, a cloud provider that is off
+        for e in [5, 32, 362, 1117] {
+            assert!(unlisted_means_away(e), "{e}");
         }
     }
 }

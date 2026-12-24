@@ -43,6 +43,8 @@ use crate::search_view::Slot;
 /// the scorers' scratch), so this is about 45 MB. With the ignore rules on
 /// the same folder has 43,587 paths and 8 MB.
 pub const MAX_CANDIDATES: usize = 500_000;
+/// Entries walked at most where git's rules could not be read.
+const MAX_UNRULED: usize = 100_000;
 /// Path text kept at most (a folder of very long names stops here before it
 /// reaches the count).
 pub const MAX_PATH_BYTES: usize = 96 * 1024 * 1024;
@@ -150,13 +152,29 @@ pub struct Hit {
     pub score: u32,
 }
 
+/// What became of git's ignore rules when they were asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Unread {
+    /// They were read.
+    #[default]
+    No,
+    /// Somewhere they could not be: all of it was walked without them.
+    All,
+    /// The same, and that walk was cut short.
+    Cut,
+}
+
 /// How the walk stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Walk {
     #[default]
     Reading,
     /// Over. `capped`: more paths exist than were kept.
-    Done { capped: bool, skipped: usize },
+    Done {
+        capped: bool,
+        skipped: usize,
+        unread: Unread,
+    },
     /// The walker died (a panic).
     Failed,
 }
@@ -380,6 +398,8 @@ struct Collector {
     pending: Mutex<Batch>,
     /// Do not enter a version control folder.
     vcs_skip: bool,
+    /// What [`Visit::unruled`] told.
+    unread: Mutex<Unread>,
 }
 
 impl Collector {
@@ -474,6 +494,10 @@ impl Visit for Collector {
         self.flush() && !self.over()
     }
 
+    fn unruled(&self, cut: bool) {
+        *locked(&self.unread) = if cut { Unread::Cut } else { Unread::All };
+    }
+
     fn failed(&self) {
         self.skipped.fetch_add(1, Ordering::Relaxed);
     }
@@ -500,6 +524,7 @@ fn run_walk(
         tx: tx.clone(),
         pending: Mutex::default(),
         vcs_skip: git_ignore,
+        unread: Mutex::default(),
     });
     let rules = Rules {
         hidden,
@@ -510,7 +535,10 @@ fn run_walk(
         keep: root.to_path_buf(),
         away: cfg.env.folder.clone(),
         link_away: crate::cloud::link_rule(crate::cloud::here()),
-        ignore_away: git_ignore.then(|| Arc::clone(&cfg.env.away)),
+        ignore_away: git_ignore.then(|| pwalk::GitAway {
+            away: Arc::clone(&cfg.env.away),
+            cap: MAX_UNRULED,
+        }),
         cancel: Arc::clone(cancel),
         threads: cfg.env.threads,
         files: true,
@@ -521,6 +549,7 @@ fn run_walk(
     Walk::Done {
         capped: collector.capped.load(Ordering::SeqCst),
         skipped: collector.skipped.load(Ordering::Relaxed),
+        unread: *locked(&collector.unread),
     }
 }
 
@@ -1230,7 +1259,8 @@ mod tests {
             s.walk,
             Walk::Done {
                 capped: true,
-                skipped: 0
+                skipped: 0,
+                unread: Unread::No,
             }
         );
         // as many as the cap and no more: not capped
@@ -1242,7 +1272,8 @@ mod tests {
             s.walk,
             Walk::Done {
                 capped: false,
-                skipped: 0
+                skipped: 0,
+                unread: Unread::No,
             }
         );
         // the text has a cap too
@@ -1533,6 +1564,17 @@ mod tests {
         c.env.away = Arc::new(|p| p.ends_with(".gitignore"));
         let s = ask(t.path(), "log", false, true, c);
         assert_eq!(texts(&s), ["a.log"]);
+        assert!(
+            matches!(
+                s.walk,
+                Walk::Done {
+                    unread: Unread::All,
+                    ..
+                }
+            ),
+            "{:?}",
+            s.walk
+        );
         // the control: here the rules hide it
         assert!(texts(&ask(t.path(), "log", false, true, cfg())).is_empty());
     }

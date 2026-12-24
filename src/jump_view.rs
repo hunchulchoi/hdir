@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::jump::{Config, Handle, Hit, Snapshot, Walk};
+use crate::jump::{Config, Handle, Hit, Snapshot, Unread, Walk};
 use crate::search_view::Slots;
 
 /// What a key asks of the app.
@@ -37,6 +37,7 @@ pub enum State {
     Done {
         capped: bool,
         skipped: usize,
+        unread: Unread,
     },
     /// The walker or the engine died, or could not start.
     Failed,
@@ -222,7 +223,15 @@ impl JumpView {
             Walk::Failed => State::Failed,
             _ if self.waiting => State::Waiting,
             Walk::Reading => State::Reading,
-            Walk::Done { capped, skipped } => State::Done { capped, skipped },
+            Walk::Done {
+                capped,
+                skipped,
+                unread,
+            } => State::Done {
+                capped,
+                skipped,
+                unread,
+            },
         }
     }
 
@@ -423,16 +432,36 @@ impl JumpView {
             State::Done { .. } if self.blank => crate::tr!("{t}개", "{t} paths"),
             State::Done { .. } => crate::tr!("{m}/{t}", "{m}/{t}"),
         };
-        if let State::Done { capped, skipped } = self.state() {
+        if let State::Done {
+            capped,
+            skipped,
+            unread,
+        } = self.state()
+        {
             if capped {
                 // the paths kept, whichever limit (count or text) stopped it
                 out.push_str(&crate::tr!(" · 처음 {}개만", " · first {} only", t));
             }
-            if skipped > 0 {
+            // no room for both: what was said of the rules matters more
+            if skipped > 0 && !(self.git_ignore && unread != Unread::No) {
                 out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
             }
         }
-        out.push_str(if self.git_ignore {
+        let unread = match self.state() {
+            State::Done { unread, .. } => unread,
+            _ => Unread::No,
+        };
+        out.push_str(if self.git_ignore && unread == Unread::All {
+            crate::i18n::t(
+                " · .gitignore 못 읽어 전부 검색 (Tab)",
+                " · .gitignore unread: all searched (Tab)",
+            )
+        } else if self.git_ignore && unread == Unread::Cut {
+            crate::i18n::t(
+                " · .gitignore 못 읽어 일부 검색 (Tab)",
+                " · .gitignore unread: part searched (Tab)",
+            )
+        } else if self.git_ignore {
             crate::i18n::t(" · .gitignore 적용 (Tab)", " · .gitignore on (Tab)")
         } else {
             crate::i18n::t(" · .gitignore 해제 (Tab)", " · .gitignore off (Tab)")
@@ -1017,6 +1046,7 @@ mod tests {
     const DONE: Walk = Walk::Done {
         capped: false,
         skipped: 0,
+        unread: Unread::No,
     };
 
     #[test]
@@ -1247,6 +1277,17 @@ mod tests {
                         Walk::Done {
                             capped: true,
                             skipped: 9_999_999,
+                            unread: Unread::No,
+                        },
+                        Walk::Done {
+                            capped: true,
+                            skipped: 9_999_999,
+                            unread: Unread::All,
+                        },
+                        Walk::Done {
+                            capped: true,
+                            skipped: 9_999_999,
+                            unread: Unread::Cut,
                         },
                         Walk::Reading,
                         Walk::Failed,
@@ -1267,6 +1308,7 @@ mod tests {
                 v.walk = Walk::Done {
                     capped: true,
                     skipped: 9_999_999,
+                    unread: Unread::No,
                 };
                 let rows = drawn(&mut v, 80, 6, None);
                 assert!(!rows[2].contains('…'), "{}", rows[2]);
@@ -1372,6 +1414,7 @@ mod tests {
             v.walk = Walk::Done {
                 capped: true,
                 skipped: 2,
+                unread: Unread::No,
             };
             v.git_ignore = false;
             assert_eq!(
@@ -1391,6 +1434,7 @@ mod tests {
             v.walk = Walk::Done {
                 capped: true,
                 skipped: 0,
+                unread: Unread::No,
             };
             assert!(v.status().contains("처음 3456개만"), "{}", v.status());
         });
@@ -1446,6 +1490,7 @@ mod tests {
         v.walk = Walk::Done {
             capped: false,
             skipped: 0,
+            unread: Unread::No,
         };
         v.move_by(1);
         v
@@ -1521,6 +1566,7 @@ mod tests {
                 walk: Walk::Done {
                     capped: false,
                     skipped: 0,
+                    unread: Unread::No,
                 },
                 ..snap(v.rev(), &[])
             });
@@ -1557,6 +1603,36 @@ mod tests {
         for (w, h) in [(1, 1), (5, 2), (10, 3), (20, 4), (3, 12)] {
             let mut v = screen_view();
             drawn(&mut v, w, h, None);
+        }
+    }
+
+    #[test]
+    fn the_status_says_that_the_ignore_rules_could_not_be_read() {
+        for (lang, all, cut) in [
+            (
+                Lang::En,
+                ".gitignore unread: all",
+                ".gitignore unread: part",
+            ),
+            (
+                Lang::Ko,
+                ".gitignore 못 읽어 전부",
+                ".gitignore 못 읽어 일부",
+            ),
+        ] {
+            with_lang(lang, || {
+                let mut v = JumpView::fed(PathBuf::from("/r"), Config::system());
+                v.git_ignore = true;
+                for (unread, want) in [(Unread::All, all), (Unread::Cut, cut)] {
+                    v.walk = Walk::Done {
+                        capped: false,
+                        skipped: 0,
+                        unread,
+                    };
+                    let s = v.status();
+                    assert!(s.contains(want), "{s}");
+                }
+            });
         }
     }
 }

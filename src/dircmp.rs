@@ -136,7 +136,7 @@ pub struct Blocked {
     pub why: Why,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
     OnlyLeft,
     OnlyRight,

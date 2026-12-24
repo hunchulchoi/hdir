@@ -242,6 +242,8 @@ struct Access<'a> {
     ///
     /// [`listed_away`]: crate::cloud::listed_away
     listed: Listed<'a>,
+    /// Asking a marked entry's id opens it (Windows).
+    id_opens: bool,
     open: &'a dyn Fn(&Path) -> io::Result<Option<fs::File>>,
     /// [`list_archive`].
     index: &'a Lister<'a>,
@@ -259,6 +261,7 @@ impl Access<'static> {
         Access {
             cloud: &|_, md| is_not_downloaded(md),
             listed: &crate::cloud::listed_away,
+            id_opens: cfg!(windows),
             open: &crate::platform::open_source,
             index: &list_archive,
             compare: &holds,
@@ -454,8 +457,9 @@ fn list(root: &Path, cancel: &AtomicBool, access: &Access) -> io::Result<Vec<Ent
             md.modified().ok()
         };
         out.push(Entry {
-            // asking for the id opens it
-            id: (!cloud).then(|| (access.id)(&e.path())).flatten(),
+            id: (!(cloud && access.id_opens))
+                .then(|| (access.id)(&e.path()))
+                .flatten(),
             linked: has_other_names(&md),
             cloud,
             path: e.path(),
@@ -869,9 +873,14 @@ struct Duplicates {
 impl Duplicates {
     /// A file that is no longer what was listed is not offered, and holds
     /// back the files of its size then and of its size now.
-    fn hold_changed(&mut self, files: &[&Entry], sizes: &BTreeMap<u64, Vec<&Entry>>) {
-        // what is in the cloud was never read: nothing to hold back
-        for &e in files.iter().filter(|e| !e.cloud) {
+    fn hold_changed(
+        &mut self,
+        files: &[&Entry],
+        sizes: &BTreeMap<u64, Vec<&Entry>>,
+        id_opens: bool,
+    ) {
+        // what may not be looked at was never read: nothing to hold back
+        for &e in files.iter().filter(|e| !(e.cloud && id_opens)) {
             let now = fs::symlink_metadata(&e.path).ok();
             if now.as_ref().is_some_and(|md| {
                 md.is_file() && md.len() == e.len && md.modified().ok() == e.modified
@@ -1016,7 +1025,7 @@ fn duplicates(
             );
         }
     }
-    out.hold_changed(files, &sizes);
+    out.hold_changed(files, &sizes, access.id_opens);
     Some(out)
 }
 
@@ -1080,32 +1089,57 @@ fn change_time(path: &Path) -> Option<ChangeTime> {
     crate::platform::change_time(&fs::symlink_metadata(path).ok()?)
 }
 
-/// The metadata of `path` as the listing of its folder tells it, which opens
-/// nothing.
-fn listed_md(path: &Path) -> io::Result<fs::Metadata> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::ErrorKind::NotFound.into());
-    };
-    for e in fs::read_dir(dir)? {
-        let e = e?;
-        if e.file_name() == name {
-            return e.metadata();
+/// [`unchanged`] for what was in the cloud at the scan. Where asking an id
+/// opens the entry, only the listing of a still marked one is compared, and
+/// one downloaded since is not taken for the same. Elsewhere nothing opens it:
+/// its id is compared too. A folder is not read for its time.
+fn cloud_unchanged(
+    path: &Path,
+    seen: &Stamp,
+    gone: Stale,
+    changed: Stale,
+    access: &Access,
+) -> Result<(), Stale> {
+    let failed = |e: io::Error| {
+        if e.kind() == io::ErrorKind::NotFound {
+            gone
+        } else {
+            changed
         }
+    };
+    let now = if access.id_opens {
+        let Some(e) = (access.listed)(path) else {
+            // not marked any more, so a look opens nothing
+            return Err(fs::symlink_metadata(path).map_or_else(failed, |_| changed));
+        };
+        Stamp {
+            id: None,
+            is_dir: e.dir,
+            len: e.size,
+            modified: e.modified,
+            cloud: true,
+        }
+    } else {
+        let md = fs::symlink_metadata(path).map_err(failed)?;
+        let id = (access.id)(path);
+        if !(md.is_file() || md.is_dir()) || id.is_none() {
+            return Err(changed);
+        }
+        Stamp {
+            id,
+            is_dir: md.is_dir(),
+            len: md.len(),
+            modified: md.modified().ok(),
+            cloud: true,
+        }
+    };
+    // an unfinished folder's time was not looked for
+    let modified = seen.modified.and(now.modified);
+    if (Stamp { modified, ..now }) == *seen {
+        Ok(())
+    } else {
+        Err(changed)
     }
-    Err(io::ErrorKind::NotFound.into())
-}
-
-/// The state of an entry that was in the cloud at the scan and still is: told
-/// by its folder's listing, without an id, as [`list`] took it.
-fn cloud_stamp(path: &Path, access: &Access) -> Option<Stamp> {
-    let md = listed_md(path).ok()?;
-    ((md.is_file() || md.is_dir()) && (access.cloud)(path, &md)).then(|| Stamp {
-        id: None,
-        is_dir: md.is_dir(),
-        len: md.len(),
-        modified: md.modified().ok(),
-        cloud: true,
-    })
 }
 
 fn unchanged(
@@ -1115,30 +1149,15 @@ fn unchanged(
     changed: Stale,
     access: &Access,
 ) -> Result<(), Stale> {
-    // still in the cloud: asked of the listing, not of the entry
-    if seen.cloud
-        && let Some(now) = cloud_stamp(path, access)
-    {
-        // an unfinished folder's time was not looked for
-        let modified = seen.modified.and(now.modified);
-        return if (Stamp { modified, ..now }) == *seen {
-            Ok(())
-        } else {
-            Err(changed)
-        };
+    if seen.cloud {
+        return cloud_unchanged(path, seen, gone, changed, access);
     }
     // gone to the cloud since: a look at it could download it
     if (access.listed)(path).is_some() {
         return Err(changed);
     }
-    // downloaded since the scan: there was no id to compare with
-    let as_seen = |now: Stamp| Stamp {
-        id: now.id.filter(|_| !seen.cloud),
-        cloud: seen.cloud,
-        ..now
-    };
     match stamp_of(path, seen.is_dir) {
-        Ok(now) if as_seen(now) == *seen => Ok(()),
+        Ok(now) if now == *seen => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
         _ => Err(changed),
     }
@@ -1199,7 +1218,9 @@ impl Rechecker {
             // never without the copy to compare with
             Reason::Duplicate { .. } => Err(Stale::KeptChanged),
             Reason::Extracted { folder } => {
-                if listed_md(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
+                if (access.listed)(&c.path).is_some()
+                    || fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md))
+                {
                     return Err(Stale::CloudOnly);
                 }
                 match unpacked_beside(&c.path, cancel, access, &mut Budget::of(access)) {
@@ -2103,6 +2124,7 @@ mod tests {
         let asked = std::cell::RefCell::new(std::collections::HashMap::new());
         let opened = std::cell::RefCell::new(Vec::new());
         let access = Access {
+            id_opens: false,
             cloud: &|p, _| {
                 let mut asked = asked.borrow_mut();
                 let n = asked.entry(name(p)).or_insert(0);
@@ -2169,8 +2191,16 @@ mod tests {
         assert_eq!(marked(&r), all.map(|n| (n.to_string(), true)));
         assert_eq!(r.cloud_only, 3);
         for c in r.groups.iter().flat_map(|g| &g.items) {
-            assert_eq!(check(c), Ok(()));
+            assert_eq!(recheck_unix(c), Ok(()));
         }
+    }
+
+    fn recheck_unix(c: &Candidate) -> Result<(), Stale> {
+        let access = Access {
+            id_opens: false,
+            ..Access::real()
+        };
+        recheck_with(c, &AtomicBool::new(false), &access)
     }
 
     #[test]
@@ -2971,7 +3001,7 @@ mod tests {
     fn a_marked_folder_or_file_is_listed_without_being_opened() {
         for dir in [false, true] {
             let t = tempfile::tempdir().unwrap();
-            let away = t.path().join("한 글 it's");
+            let away = t.path().join("한 글 it's.part");
             if dir {
                 fs::create_dir(&away).unwrap();
             } else {
@@ -2979,9 +3009,19 @@ mod tests {
                 fs::write(t.path().join("same size"), "y").unwrap();
             }
             let access = Access {
-                cloud: &|p, _| p.ends_with("한 글 it's"),
+                id_opens: true,
+                listed: &|p| {
+                    let md = fs::symlink_metadata(p).ok()?;
+                    p.ends_with("한 글 it's.part").then(|| ListedEntry {
+                        dir: md.is_dir(),
+                        size: md.len(),
+                        modified: md.modified().ok(),
+                        ..Default::default()
+                    })
+                },
+                cloud: &|p, _| p.ends_with("한 글 it's.part"),
                 id: &|p| {
-                    assert!(!p.ends_with("한 글 it's"), "opened {p:?}");
+                    assert!(!p.ends_with("한 글 it's.part"), "opened {p:?}");
                     file_id(p, false).ok()
                 },
                 ..Access::real()
@@ -2997,8 +3037,8 @@ mod tests {
                 .groups
                 .iter()
                 .flat_map(|g| &g.items)
-                .find(|c| c.path.ends_with("한 글 it's"));
-            // a folder is offered only as an unfinished download
+                .find(|c| c.path.ends_with("한 글 it's.part"));
+            // a folder's time is not looked for, so it counts as new
             let Some(c) = found else {
                 assert!(dir);
                 continue;
@@ -3095,5 +3135,71 @@ mod tests {
             let found = folder_beside(&t.path().join(archive), &Access::real());
             assert!(found.is_some(), "{archive}");
         }
+    }
+
+    /// An old installer the scan took for cloud-only.
+    fn cloud_installer(t: &Path, access: &Access) -> Candidate {
+        let later = SystemTime::now() + Duration::from_secs(200 * DAY);
+        let cancel = AtomicBool::new(false);
+        let options = Options::default();
+        let r = scan_with(t, later, &options, &cancel, &mut |_| {}, access)
+            .unwrap()
+            .unwrap();
+        r.groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .next()
+            .unwrap()
+            .clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_file_swapped_for_one_of_the_same_size_and_time_is_not_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("한 글 it's.dmg");
+        fs::write(&p, "one").unwrap();
+        let time = fs::metadata(&p).unwrap().modified().unwrap();
+        let access = Access {
+            cloud: &|_, _| true,
+            id_opens: false,
+            ..Access::real()
+        };
+        let c = cloud_installer(t.path(), &access);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(recheck_with(&c, &cancel, &access), Ok(()), "control");
+        // made beside it and moved over it, as `cp -p` then `mv` would
+        let other = t.path().join("other");
+        fs::write(&other, "two").unwrap();
+        set_time(&other, time);
+        fs::rename(&other, &p).unwrap();
+        assert_eq!(recheck_with(&c, &cancel, &access), Err(Stale::Changed));
+        // downloaded since, and still the other file
+        assert_eq!(
+            recheck_with(&c, &cancel, &Access::real()),
+            Err(Stale::Changed)
+        );
+    }
+
+    #[test]
+    fn where_an_id_opens_the_file_one_downloaded_since_is_listed_anew() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a.dmg"), "one").unwrap();
+        let scan = Access {
+            cloud: &|_, _| true,
+            id_opens: true,
+            ..Access::real()
+        };
+        let c = cloud_installer(t.path(), &scan);
+        let now = Access {
+            cloud: &|_, _| false,
+            id_opens: true,
+            id: &|p| panic!("asked the id of {p:?}"),
+            ..Access::real()
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(recheck_with(&c, &cancel, &now), Err(Stale::Changed));
+        fs::remove_file(t.path().join("a.dmg")).unwrap();
+        assert_eq!(recheck_with(&c, &cancel, &now), Err(Stale::Gone));
     }
 }
