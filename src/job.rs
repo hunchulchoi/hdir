@@ -552,6 +552,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             total.partial += r.partial;
             total.removed_dirs.extend(r.removed_dirs);
             total.warnings.extend(r.warnings);
+            total.not_on_disk |= r.not_on_disk;
             total.done_sources.extend(r.done_sources);
             for line in r.unfinished {
                 note_left(&mut total.unfinished, line);
@@ -971,6 +972,14 @@ pub fn writing_to_disk() -> &'static str {
     crate::i18n::t("디스크에 쓰는 중", "Writing to the disk")
 }
 
+/// What is said of a job whose flush did not happen.
+pub fn not_on_disk_note() -> &'static str {
+    crate::i18n::t(
+        "복사한 파일이 디스크에 없을 수 있음",
+        "What was copied may not be on the disk",
+    )
+}
+
 /// The box lists these: bounded.
 fn note_left(left: &mut Vec<String>, line: String) {
     if left.len() < 100 {
@@ -1024,9 +1033,13 @@ mod tests {
         fn before_replace(&self, _: &std::fs::File, _: &Path) -> std::io::Result<()> {
             Ok(())
         }
-        fn settle(&self, set: &crate::durable::Unflushed, _: &AtomicBool) -> std::io::Result<()> {
+        fn settle(
+            &self,
+            set: &crate::durable::Unflushed,
+            _: &AtomicBool,
+        ) -> std::io::Result<Vec<PathBuf>> {
             self.0.lock().unwrap().push(set.files.len());
-            Ok(())
+            Ok(Vec::new())
         }
     }
 

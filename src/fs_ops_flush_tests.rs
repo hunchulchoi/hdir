@@ -20,6 +20,13 @@ struct Recorder {
     fail: bool,
     /// Set this and wait to be told to stop: a flush that takes long.
     hang: Option<Arc<AtomicBool>>,
+    /// What another program does while the flush runs: after the copies,
+    /// before any delete.
+    meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Reported by the flush as not flushed.
+    missed: Vec<PathBuf>,
+    /// See [`Disk::within`]; 0: as many as the real one.
+    within: usize,
 }
 
 impl Recorder {
@@ -45,7 +52,9 @@ impl Disk for Recorder {
         }
         Ok(())
     }
-    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
+    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
+        let folders: Vec<String> = set.dirs.iter().map(|p| name(p)).collect();
+        self.say(format!("folders {}", folders.join(",")));
         let mut files: Vec<String> = set.files.iter().map(|p| name(p)).collect();
         files.sort();
         self.say(format!("settle {}", files.join(",")));
@@ -58,7 +67,16 @@ impl Disk for Recorder {
         if self.fail {
             return Err(io::Error::other("disk gone"));
         }
-        Ok(())
+        if let Some(f) = &self.meanwhile {
+            f();
+        }
+        Ok(self.missed.clone())
+    }
+    fn within(&self) -> usize {
+        match self.within {
+            0 => usize::MAX,
+            n => n,
+        }
     }
     fn batch(&self) -> (usize, u64) {
         match self.batch {
@@ -129,7 +147,7 @@ fn cross_move(rec: &Arc<Recorder>, sources: &[PathBuf], dst: &Path, ctl: &mut Ct
     let log = Arc::clone(&rec.log);
     let remove = move |p: &Path| {
         log.lock().unwrap().push(format!("remove {}", name(p)));
-        remove_source(p)
+        remove_entry(p)
     };
     with_disk(rec.clone(), || {
         move_items_with_remove(sources, dst, ctl, &exdev, &remove)
@@ -139,7 +157,8 @@ fn cross_move(rec: &Arc<Recorder>, sources: &[PathBuf], dst: &Path, ctl: &mut Ct
 /// The log without the "flushing" and "written" lines.
 fn order(rec: &Recorder) -> Vec<String> {
     let mut lines = rec.lines();
-    lines.retain(|l| !l.starts_with("flushing") && !l.starts_with("written"));
+    let noise = ["flushing", "written", "folders"];
+    lines.retain(|l| !noise.iter().any(|n| l.starts_with(n)));
     lines
 }
 
@@ -178,8 +197,10 @@ fn a_new_copy_does_not_wait_for_a_flush_of_its_own() {
     let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
     let r = with_disk(rec.clone(), || copy_items(&sources, &dst, &mut ctl));
     assert_eq!(r.outcome, OpOutcome::Done);
+    let mut lines = rec.lines();
+    lines.retain(|l| !l.starts_with("folders"));
     assert_eq!(
-        rec.lines()[3..],
+        lines[3..],
         [
             "flushing true",
             "settle a b,it's 'q',한글",
@@ -377,7 +398,7 @@ fn an_undo_across_disks_flushes_before_it_deletes() {
         let log = Arc::clone(&rec.log);
         let remove = move |p: &Path| {
             log.lock().unwrap().push("remove".into());
-            remove_source(p)
+            remove_entry(p)
         };
         let to = dst.join(format!("b{fail}"));
         fs::write(&sources[0], "new").unwrap();
@@ -422,4 +443,286 @@ fn a_source_changed_after_its_copy_is_not_deleted() {
     assert!(sources[0].exists(), "{r:?}");
     assert!(!sources[1].exists());
     assert_eq!((r.copied, r.partial), (1, 1));
+}
+
+/// Every entry under `root`, links not followed.
+fn tree(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            let shown: Vec<String> = p
+                .strip_prefix(root)
+                .unwrap()
+                .iter()
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect();
+            out.push(shown.join("/"));
+            if fs::symlink_metadata(&p).unwrap().is_dir() {
+                todo.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A folder `src/d` moved "across disks" while `meanwhile` happens to it.
+fn move_folder(
+    meanwhile: impl Fn(&Path, &Path) + Send + Sync + 'static,
+) -> (tempfile::TempDir, PathBuf, PathBuf, OpReport) {
+    let (t, _, dst) = setup(&["d/a b", "d/sub/한글", "d/sub/it's 'q'"]);
+    let src = t.path().join("src/d");
+    let (from, to) = (src.clone(), dst.join("d"));
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || meanwhile(&from, &to))),
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    (t, src, dst, r)
+}
+
+fn partly(r: &OpReport) {
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+    assert!(r.moved.is_empty() && r.done_sources.is_empty(), "{r:?}");
+}
+
+#[test]
+fn a_folder_moved_whole_leaves_nothing_behind() {
+    let (t, _, dst) = setup(&["d/sub/deep/f", "d/g"]);
+    let src = t.path().join("src/d");
+    fs::create_dir(src.join("empty")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("g", src.join("link")).unwrap();
+    // a read-only file is deleted all the same (git's objects are such)
+    let mut p = fs::metadata(src.join("g")).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(src.join("g"), p).unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert!(!src.exists(), "{:?}", tree(&src));
+    assert_eq!((r.copied, r.partial), (1, 0));
+}
+
+#[test]
+fn what_came_into_the_folder_during_the_move_stays() {
+    let (_t, src, dst, r) = move_folder(|src, _| {
+        fs::write(src.join("new"), "1").unwrap();
+        fs::write(src.join("sub/newer"), "2").unwrap();
+    });
+    assert_eq!(tree(&src), ["new", "sub", "sub/newer"]);
+    assert!(dst.join("d/sub/한글").exists());
+    partly(&r);
+    let said = r.warnings.join("\n");
+    assert!(said.contains('2') && said.contains("new"), "{said}");
+}
+
+#[test]
+fn a_file_changed_after_its_copy_stays() {
+    let (_t, src, dst, r) = move_folder(|src, _| {
+        fs::write(src.join("sub/한글"), "rewritten, longer").unwrap();
+    });
+    assert_eq!(tree(&src), ["sub", "sub/한글"]);
+    assert_eq!(fs::read_to_string(dst.join("d/sub/한글")).unwrap(), "new");
+    partly(&r);
+    assert!(r.warnings.join("").contains("한글"), "{:?}", r.warnings);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_replaced_by_a_link_is_not_deleted_through() {
+    let (t, src, _, r) = move_folder(|src, _| {
+        let away = src.parent().unwrap().parent().unwrap().join("away");
+        fs::rename(src.join("sub"), &away).unwrap();
+        std::os::unix::fs::symlink(&away, src.join("sub")).unwrap();
+    });
+    assert_eq!(tree(&t.path().join("away")), ["it's 'q'", "한글"]);
+    assert_eq!(tree(&src), ["sub"]);
+    partly(&r);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_source_stays_unless_its_copy_is_what_was_written() {
+    let changes: [fn(&Path); 4] = [
+        |copy| fs::write(copy, "shorter?no, longer").unwrap(),
+        |copy| fs::remove_file(copy).unwrap(),
+        |copy| {
+            fs::remove_file(copy).unwrap();
+            std::os::unix::fs::symlink("elsewhere", copy).unwrap();
+        },
+        |copy| {
+            fs::remove_file(copy).unwrap();
+            fs::create_dir(copy).unwrap();
+        },
+    ];
+    for change in changes {
+        let (_t, src, _, r) = move_folder(move |_, to| change(&to.join("a b")));
+        assert_eq!(tree(&src), ["a b"], "{r:?}");
+        partly(&r);
+    }
+}
+
+#[test]
+fn a_file_the_flush_could_not_reach_keeps_its_source() {
+    let (_t, sources, dst) = setup(&["a", "b"]);
+    let rec = Arc::new(Recorder {
+        missed: vec![dst.join("a")],
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, &sources, &dst, &mut ctl);
+    assert!(sources[0].exists() && !sources[1].exists(), "{r:?}");
+    assert_eq!((r.copied, r.partial), (1, 1));
+    assert!(r.not_on_disk, "{r:?}");
+}
+
+#[test]
+fn an_undo_across_disks_leaves_what_it_did_not_copy() {
+    let (t, _, dst) = setup(&["d/a", "d/sub/b"]);
+    let src = t.path().join("src/d");
+    let from = src.clone();
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || {
+            fs::write(from.join("sub/new"), "1").unwrap();
+        })),
+        ..Recorder::default()
+    });
+    let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+    let r = with_disk(rec, || {
+        move_path_with(
+            &src,
+            &dst.join("d"),
+            &exdev,
+            &rename_noreplace,
+            &remove_entry,
+        )
+    });
+    assert_eq!(tree(&src), ["sub", "sub/new"]);
+    assert_eq!(fs::read_to_string(dst.join("d/sub/b")).unwrap(), "new");
+    let e = r.unwrap_err();
+    let left = e.get_ref().and_then(|x| x.downcast_ref::<CleanupFailed>());
+    assert!(left.is_some_and(|c| c.to_string().contains("new")), "{e}");
+}
+
+#[test]
+fn a_file_that_appears_under_an_approved_overwrite_is_flushed_over() {
+    let taken = || Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    let mut over = 0;
+    let (replaced, done) = replace_approved(false, taken, || {
+        over += 1;
+        Ok(())
+    });
+    assert_eq!((replaced, done.is_ok(), over), (true, true, 1));
+    let (replaced, done) = replace_approved(false, || Ok(()), || panic!("nothing there"));
+    assert_eq!((replaced, done.is_ok()), (false, true));
+    let (replaced, done) = replace_approved(true, || panic!("something there"), || Ok(()));
+    assert_eq!((replaced, done.is_ok()), (true, true));
+}
+
+#[test]
+fn a_move_cut_short_inside_a_folder_still_flushes_what_it_wrote() {
+    let (t, _, dst) = setup(&["d/a", "d/b"]);
+    let src = t.path().join("src/d");
+    let rec = Arc::new(Recorder::default());
+    struct First(AtomicBool);
+    impl OpControl for First {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn on_file_done(&mut self, _: &Path) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Cancel
+        }
+    }
+    let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+    let mut ctl = First(AtomicBool::new(false));
+    let r = with_disk(rec.clone(), || {
+        move_items_with(std::slice::from_ref(&src), &dst, &mut ctl, &exdev)
+    });
+    assert_eq!(r.outcome, OpOutcome::Cancelled);
+    assert_eq!(order(&rec).len(), 1, "{:?}", rec.lines());
+    assert!(src.join("a").exists() && src.join("b").exists());
+}
+
+#[test]
+fn a_huge_folder_is_flushed_on_the_way_and_deleted_at_its_end() {
+    let (t, _, dst) = setup(&["d/1", "d/2", "d/3", "d/4", "d/5"]);
+    let src = t.path().join("src/d");
+    let rec = Arc::new(Recorder {
+        within: 2,
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    let lines = order(&rec);
+    let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
+    assert_eq!(settles, 3, "{lines:?}");
+    let first_delete = lines.iter().position(|l| l.starts_with("remove")).unwrap();
+    assert!(
+        lines[first_delete..]
+            .iter()
+            .all(|l| l.starts_with("remove")),
+        "{lines:?}"
+    );
+    assert!(!src.exists());
+}
+
+#[test]
+fn the_folder_entries_are_flushed_before_the_delete() {
+    let (t, _, dst) = setup(&["d/sub/f"]);
+    let src = t.path().join("src/d");
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    let lines = rec.lines();
+    let at = |start: &str| lines.iter().position(|l| l.starts_with(start)).unwrap();
+    let folders = &lines[at("folders")];
+    for folder in ["dst", "d", "sub"] {
+        assert!(
+            folders["folders ".len()..].split(',').any(|f| f == folder),
+            "{folder}: {folders}"
+        );
+    }
+    assert!(at("folders") < at("remove"), "{lines:?}");
+}
+
+#[test]
+fn a_flush_that_fails_is_said_in_the_report_and_the_job_window() {
+    let (_t, sources, dst) = setup(&["a"]);
+    let rec = Arc::new(Recorder {
+        fail: true,
+        ..Recorder::default()
+    });
+    #[derive(Default)]
+    struct Marks(Vec<(Mark, PathBuf)>);
+    impl OpControl for Marks {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn on_line(&mut self, mark: Mark, path: &Path) {
+            self.0.push((mark, path.to_path_buf()));
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Cancel
+        }
+    }
+    let mut ctl = Marks::default();
+    let r = with_disk(rec, || copy_items(&sources, &dst, &mut ctl));
+    assert!(r.not_on_disk, "{r:?}");
+    assert_eq!(ctl.0, [(Mark::Unsure, dst.clone())]);
 }

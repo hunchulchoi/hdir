@@ -31,6 +31,8 @@ use std::time::Duration;
 const BATCH_FILES: usize = 256;
 /// ... or this many bytes of copies.
 const BATCH_BYTES: u64 = 256 << 20;
+/// The list of files waiting for a flush never grows past this.
+const WITHIN_FILES: usize = 10_000;
 
 /// What was written and is not yet known to be on the disk.
 #[derive(Debug, Default)]
@@ -98,7 +100,13 @@ pub trait Disk: Send + Sync {
     fn before_replace(&self, file: &File, dest: &Path) -> io::Result<()>;
     /// Everything in `set` is permanent when this returns. Gives up between
     /// two calls once `stop` is set.
-    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<()>;
+    /// Returns the files of `set` it could not flush: gone, links now, or
+    /// shut to this user. A move keeps their sources.
+    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>>;
+    /// Files written before they are flushed even within one folder.
+    fn within(&self) -> usize {
+        WITHIN_FILES
+    }
     /// `(files, bytes)` a move copies before it flushes and deletes.
     fn batch(&self) -> (usize, u64) {
         (BATCH_FILES, BATCH_BYTES)
@@ -184,22 +192,22 @@ impl Disk for Real {
         }
     }
 
-    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
+    fn settle(&self, set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
         #[cfg(unix)]
         return settle_unix(set, stop);
         // Windows: every file was flushed when it was written
         #[cfg(not(unix))]
         {
             let _ = (set, stop);
-            Ok(())
+            Ok(Vec::new())
         }
     }
 }
 
 /// `path` opened to be flushed; `None`: gone, a link now, or one that may not
-/// be opened, which `shut` notes.
+/// be opened.
 #[cfg(unix)]
-fn open_to_flush(path: &Path, shut: &mut bool) -> io::Result<Option<File>> {
+fn open_to_flush(path: &Path) -> io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     let opened = std::fs::OpenOptions::new()
         .read(true)
@@ -211,18 +219,30 @@ fn open_to_flush(path: &Path, shut: &mut bool) -> io::Result<Option<File>> {
         // under a file now: a folder copy that was rolled back
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            *shut = true;
-            Ok(None)
-        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
         Err(e) => Err(e),
     }
 }
 
+/// Flushed as it was written ([`Real::written`]), being shut to its owner.
 #[cfg(unix)]
-fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
+fn flushed_when_written(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    cfg!(target_os = "linux")
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o400 == 0)
+}
+
+/// Linux reopens the files: an error of the write that nobody has seen yet
+/// is reported to the new descriptor too (`errseq_sample` gives 0 for an
+/// unseen error), unless the inode has dropped out of the cache.
+///
+/// Returns the files it could not flush.
+#[cfg(unix)]
+fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
     let stopped = || stop.load(Ordering::Relaxed);
+    let mut missed = Vec::new();
     // devices flushed whole, so their files need no call of their own
     #[allow(unused_mut)]
     let mut whole: Vec<u64> = Vec::new();
@@ -235,17 +255,19 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
     let skip = |p: &Path| {
         !whole.is_empty() && std::fs::symlink_metadata(p).is_ok_and(|m| whole.contains(&m.dev()))
     };
-    let mut shut = false;
     // macOS flushed each file as it was written
     if cfg!(not(target_os = "macos")) {
         for p in &set.files {
             if stopped() {
-                return Ok(());
+                return Ok(missed);
             }
-            if !skip(p)
-                && let Some(f) = open_to_flush(p, &mut shut)?
-            {
-                full_flush(&f)?;
+            if skip(p) {
+                continue;
+            }
+            match open_to_flush(p)? {
+                Some(f) => full_flush(&f)?,
+                None if flushed_when_written(p) => {}
+                None => missed.push(p.clone()),
             }
         }
     }
@@ -253,12 +275,13 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
     let mut others: Vec<(u64, File)> = Vec::new();
     for p in &set.dirs {
         if stopped() {
-            return Ok(());
+            return Ok(missed);
         }
         if skip(p) {
             continue;
         }
-        let Some(f) = open_to_flush(p, &mut shut)? else {
+        // one that may not be read is left: folders were never flushed before
+        let Some(f) = open_to_flush(p)? else {
             continue;
         };
         hand_over(&f)?;
@@ -269,31 +292,16 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<()> {
             }
         }
     }
-    // a copy read through another's group bits, say, is shut to its new
-    // owner: then all of its file system (macOS: the drive flush covers it)
-    #[cfg(target_os = "linux")]
-    if shut {
-        for (_, f) in &set.anchors {
-            use std::os::fd::AsRawFd;
-            // SAFETY: an open descriptor.
-            if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            full_flush(f)?;
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = shut;
     // the drive's cache: once per device, after everything was handed over
     if cfg!(target_os = "macos") {
         for (_, f) in set.anchors.iter().chain(&others) {
             if stopped() {
-                return Ok(());
+                return Ok(missed);
             }
             full_flush(f)?;
         }
     }
-    Ok(())
+    Ok(missed)
 }
 
 /// Flush the whole file system of `f` with one `syncfs`, where that is known
@@ -340,13 +348,13 @@ fn syncfs_will_do(fs_type: u64, release: &str) -> bool {
 }
 
 /// [`Disk::settle`] on its own thread, so a cancel is heard while it runs.
-/// `false`: given up because of a cancel asked for during the flush (one
+/// `None`: given up because of a cancel asked for during the flush (one
 /// asked for before it does not stop it).
 pub fn settle(
     disk: Arc<dyn Disk>,
     set: Unflushed,
     cancelled: &dyn Fn() -> bool,
-) -> io::Result<bool> {
+) -> io::Result<Option<Vec<PathBuf>>> {
     let before = cancelled();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
@@ -358,11 +366,11 @@ pub fn settle(
         })?;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(done) => return done.map(|()| true),
+            Ok(done) => return done.map(Some),
             Err(RecvTimeoutError::Timeout) => {
                 if !before && cancelled() {
                     stop.store(true, Ordering::Relaxed);
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -454,7 +462,11 @@ mod tests {
         let mut set = Unflushed::default();
         set.folder(&file.join("sub"));
         set.file(&file.join("f"), None, 1);
-        Real.settle(&set, &AtomicBool::new(false)).unwrap();
+        set.file(&t.path().join("gone"), None, 1);
+        let missed = Real.settle(&set, &AtomicBool::new(false)).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(missed, [file.join("f"), t.path().join("gone")]);
+        }
     }
 
     /// Read through another user's group bits, a copy may be shut to its
@@ -477,6 +489,11 @@ mod tests {
         mode(&dir, 0o600);
         let done = Real.settle(&set, &AtomicBool::new(false));
         mode(&dir, 0o700);
-        done.unwrap();
+        // the file mode 040 was flushed as it was written; the other one
+        // cannot be looked at (macOS flushed every file as it was written)
+        let missed = done.unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(missed, [dir.join("in")]);
+        }
     }
 }

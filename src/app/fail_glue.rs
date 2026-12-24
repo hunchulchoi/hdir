@@ -330,11 +330,15 @@ pub(super) fn job_failure(
         && report.unfinished.is_empty()
         && report.partial == 0
         && report.changed == 0
+        && !report.not_on_disk
     {
         return None;
     }
     let mut details: Vec<String> = why.into_iter().filter(|w| !w.is_empty()).cloned().collect();
     details.extend(report.warnings.iter().cloned());
+    if report.not_on_disk {
+        details.push(crate::job::not_on_disk_note().to_string());
+    }
     let title = if why.is_some() || report.copied == 0 {
         crate::tr!("{label} 실패", "{label} failed")
     } else {

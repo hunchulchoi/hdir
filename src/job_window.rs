@@ -24,6 +24,8 @@ pub enum Mark {
     Done,
     Skipped,
     Failed,
+    /// A folder whose new files may not be on the disk.
+    Unsure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,9 @@ impl Sink {
         self.off.store(true, Ordering::Relaxed);
     }
 }
+
+/// The longest time left that is shown: 99 hours.
+const MAX_LEFT: f64 = 99.0 * 3600.0;
 
 /// The pace of a job so far: what a byte costs and what a file costs, learned
 /// from how long the stretches between drawings took. By bytes alone the time
@@ -151,7 +156,8 @@ impl Pace {
         };
         let part = |left: u64, done: f64| if done > 0.0 { left as f64 / done } else { 0.0 };
         let secs = t * (a * part(left.0, bytes) + b * part(left.1, files));
-        Some(secs.ceil().max(1.0) as u64)
+        // past all reason: nothing is said
+        (secs.is_finite() && secs <= MAX_LEFT).then(|| secs.ceil().max(1.0) as u64)
     }
 }
 
@@ -422,6 +428,10 @@ fn log_line(line: &Line, done: &str, width: usize, base: Style, theme: &Theme) -
             crate::i18n::t("건너뜀", "skipped").to_string(),
             base.fg(theme.hidden),
         ),
+        Mark::Unsure => (
+            crate::i18n::t("디스크에 없을 수 있음", "may not be on disk").to_string(),
+            base.fg(theme.error),
+        ),
         Mark::Failed => (
             crate::i18n::t("실패", "failed").to_string(),
             base.fg(theme.error),
@@ -643,6 +653,14 @@ mod tests {
         // empty files: by the files alone
         about(p.left(secs(10), (0, 100), (0, 300)), 30);
         about(p.left(secs(10), (1000, 0), (3000, 0)), 30);
+    }
+
+    #[test]
+    fn a_time_past_all_reason_is_not_shown() {
+        let p = Pace::default();
+        assert_eq!(p.left(secs(10), (1, 1), (u64::MAX, 0)), None);
+        assert_eq!(p.left(secs(3600), (0, 1), (0, 100)), None);
+        assert_eq!(p.left(secs(3600), (0, 1), (0, 99)), Some(356_400));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::durable::{self, Disk, Unflushed};
 use crate::job_window::Mark;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -77,6 +78,8 @@ pub struct OpReport {
     pub warnings: Vec<String>,
     /// Top-level sources that were fully copied / moved (not skipped, not partial).
     pub done_sources: Vec<PathBuf>,
+    /// A flush failed or was given up: what was copied may not be on the disk.
+    pub not_on_disk: bool,
     /// Rows a folder compare skipped because they changed after it ran.
     pub changed: usize,
     /// Items left undone that no warning names, one line each.
@@ -98,6 +101,7 @@ impl OpReport {
             done_sources: vec![],
             changed: 0,
             unfinished: vec![],
+            not_on_disk: false,
         }
     }
 }
@@ -131,7 +135,13 @@ struct Acc {
     /// Sources of a move to another disk, copied, to delete after a flush.
     pending: Vec<Pending>,
     /// Top items with a source that stayed after its copy.
-    left: std::collections::HashSet<PathBuf>,
+    left: HashSet<PathBuf>,
+    /// The entries copied, while a move copies.
+    manifest: Option<Vec<Copied>>,
+    /// Copies a flush could not reach.
+    missed: HashSet<PathBuf>,
+    /// See [`OpReport::not_on_disk`].
+    not_on_disk: bool,
 }
 
 struct DiskRef(Arc<dyn Disk>);
@@ -146,13 +156,183 @@ struct Pending {
     src: PathBuf,
     dest: PathBuf,
     top: PathBuf,
-    /// A file's size and time before its copy.
-    seen: Option<(u64, Option<SystemTime>)>,
+    /// What was copied, a folder after what is in it: only that is deleted.
+    copied: Vec<Copied>,
 }
 
-fn file_stamp(p: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let m = fs::symlink_metadata(p).ok()?;
-    (!m.is_dir()).then(|| (m.len(), m.modified().ok()))
+/// One entry a move copied.
+struct Copied {
+    src: PathBuf,
+    dest: PathBuf,
+    was: Was,
+}
+
+/// What the source was when it was copied.
+#[derive(PartialEq, Eq)]
+enum Was {
+    File(Stamp),
+    Link(Stamp),
+    Dir(FileId),
+}
+
+/// Which file it is (unix).
+type FileId = Option<(u64, u64)>;
+
+/// No change time: deleting one of two hard links changes the other's.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    id: FileId,
+}
+
+fn file_id(m: &fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    Stamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        id: file_id(m),
+    }
+}
+
+/// Every folder from `root` down to the one holding `path` is a real folder,
+/// not a link that took its place.
+fn folders_real(root: &Path, path: &Path) -> bool {
+    let mut p = path;
+    while p != root {
+        let Some(up) = p.parent() else {
+            return false;
+        };
+        if !is_real_dir(up) {
+            return false;
+        }
+        p = up;
+    }
+    true
+}
+
+/// What stayed of a source after [`delete_copied`].
+struct Stayed {
+    /// Entries (folders only when empty), and the first of their names.
+    count: usize,
+    names: Vec<String>,
+    /// A delete failed (not: was refused because the entry is new or changed).
+    failed: bool,
+}
+
+impl Stayed {
+    fn said(&self) -> String {
+        let more = if self.count > self.names.len() {
+            ", …"
+        } else {
+            ""
+        };
+        crate::tr!(
+            "{}개: {}{more}",
+            "{} item(s): {}{more}",
+            self.count,
+            self.names.join(", ")
+        )
+    }
+}
+
+fn count_left(path: &Path, root: &Path, left: &mut Stayed) {
+    if is_real_dir(path)
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        let mut entries = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+        if !entries.is_empty() {
+            entries.sort();
+            for e in entries {
+                count_left(&e, root, left);
+            }
+            return;
+        }
+    }
+    left.count += 1;
+    if left.names.len() < 3 {
+        let base = root.parent().unwrap_or(root);
+        let shown = path.strip_prefix(base).unwrap_or(path);
+        left.names.push(crate::platform::shown(shown));
+    }
+}
+
+/// Delete the source `src` of a move, entry by entry: only what was copied,
+/// is still what it was, and has its copy at `dest` as it was written.
+/// Folders go by `remove_dir`, which refuses one that is not empty, so what
+/// came in or changed meanwhile stays. `Ok`: nothing of `src` stayed.
+fn delete_copied(
+    src: &Path,
+    dest: &Path,
+    copied: &[Copied],
+    missed: &HashSet<PathBuf>,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), Stayed> {
+    let (mut kept, mut failed) = (false, false);
+    for c in copied {
+        // never through a link that took the place of a folder
+        if !folders_real(src, &c.src) {
+            kept = true;
+            continue;
+        }
+        let now = match fs::symlink_metadata(&c.src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                kept = true;
+                continue;
+            }
+        };
+        let kind = now.file_type();
+        let same = match &c.was {
+            Was::File(s) => kind.is_file() && stamp(&now) == *s,
+            Was::Link(s) => kind.is_symlink() && stamp(&now) == *s,
+            Was::Dir(id) => kind.is_dir() && file_id(&now) == *id,
+        };
+        let copy_there = || {
+            folders_real(dest, &c.dest)
+                && !missed.contains(&c.dest)
+                && fs::symlink_metadata(&c.dest).is_ok_and(|m| match &c.was {
+                    Was::File(s) => m.file_type().is_file() && m.len() == s.len,
+                    Was::Link(_) => m.file_type().is_symlink(),
+                    Was::Dir(_) => m.is_dir(),
+                })
+        };
+        if !same || !copy_there() {
+            kept = true;
+            continue;
+        }
+        match remove(&c.src) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => kept = true,
+            Err(_) => failed = true,
+        }
+    }
+    if !kept && !failed {
+        return Ok(());
+    }
+    let mut left = Stayed {
+        count: 0,
+        names: Vec::new(),
+        failed,
+    };
+    if exists(src) {
+        count_left(src, src, &mut left);
+    }
+    Err(left)
 }
 
 impl Acc {
@@ -161,6 +341,17 @@ impl Acc {
         !self.pending.is_empty()
             && (self.unflushed.files.len().max(self.pending.len()) >= files
                 || self.unflushed.bytes >= bytes)
+    }
+
+    /// Note what was copied, when a move will delete it.
+    fn copied(&mut self, src: &Path, dest: &Path, was: impl FnOnce() -> Was) {
+        if let Some(list) = &mut self.manifest {
+            list.push(Copied {
+                src: src.to_path_buf(),
+                dest: dest.to_path_buf(),
+                was: was(),
+            });
+        }
     }
 
     /// The source of `p` stays, `why`; its copy stays too.
@@ -178,58 +369,86 @@ fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
         return Ok(true);
     }
     let set = std::mem::take(&mut acc.unflushed);
+    let folder = set.dirs.first().cloned();
     ctl.on_flushing(true);
     let done = durable::settle(Arc::clone(&acc.disk.0), set, &|| ctl.is_cancelled());
     ctl.on_flushing(false);
-    let done = done.map_err(|e| {
-        io::Error::new(
+    let done = match done {
+        Ok(Some(missed)) => {
+            note_missed(acc, missed);
+            return Ok(true);
+        }
+        Ok(None) => Ok(false),
+        Err(e) => Err(io::Error::new(
             e.kind(),
             crate::tr!(
                 "디스크에 쓰지 못함: {e}",
                 "Could not write to the disk: {e}"
             ),
-        )
-    });
-    if !matches!(done, Ok(true)) {
-        let why = crate::i18n::t(
-            "복사본이 디스크에 다 써졌는지 몰라 원본을 지우지 않음",
-            "source kept, the copy may not be on the disk yet",
-        );
-        for p in std::mem::take(&mut acc.pending) {
-            ctl.on_line(Mark::Failed, &p.src);
-            acc.keep_source(p, why);
-        }
+        )),
+    };
+    acc.not_on_disk = true;
+    if let Some(folder) = folder {
+        ctl.on_line(Mark::Unsure, &folder);
+    }
+    let why = crate::i18n::t(
+        "복사본이 디스크에 다 써졌는지 몰라 원본을 지우지 않음",
+        "source kept, the copy may not be on the disk yet",
+    );
+    for p in std::mem::take(&mut acc.pending) {
+        ctl.on_line(Mark::Failed, &p.src);
+        acc.keep_source(p, why);
     }
     done
 }
 
+/// What a flush could not reach. Gone (rolled back) is nothing to tell; a
+/// file that is there, or cannot even be looked at, may not be on the disk.
+fn note_missed(acc: &mut Acc, missed: Vec<PathBuf>) {
+    let there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    });
+    let count = there.count();
+    if count > 0 {
+        acc.not_on_disk = true;
+        acc.warnings.push(crate::tr!(
+            "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함",
+            "{count} copies could not be opened to be written to the disk"
+        ));
+    }
+    acc.missed.extend(missed);
+}
+
 /// Flush, then delete the sources that were waiting for it.
 fn settle_moves(ctl: &mut dyn OpControl, r: &Renamer, acc: &mut Acc) -> io::Result<bool> {
-    if acc.pending.is_empty() {
-        return Ok(true);
-    }
+    // also with nothing to delete: a partial folder, a cancel
     if !flush(ctl, acc)? {
         return Ok(false);
     }
     for p in std::mem::take(&mut acc.pending) {
-        if !exists(&p.dest) || (p.seen.is_some() && file_stamp(&p.src) != p.seen) {
-            let why = crate::i18n::t(
-                "복사한 뒤에 바뀌어 원본을 지우지 않음",
-                "source kept, it or its copy changed after it was copied",
-            );
-            ctl.on_line(Mark::Failed, &p.src);
-            acc.keep_source(p, why);
-        } else if (r.remove)(&p.src).is_err() {
-            // Source cleanup has started: the destination copy may be the
-            // only complete one, so it is kept and the leftovers stay.
-            // No undo pair is recorded: the source is no longer whole.
-            acc.warnings.push(format!(
-                "원본 일부 정리 실패: {}",
-                crate::platform::shown(&p.src)
-            ));
-            acc.left.insert(p.top);
-        } else {
-            acc.moved(&p.src, &p.dest);
+        match delete_copied(&p.src, &p.dest, &p.copied, &acc.missed, r.remove) {
+            Ok(()) => acc.moved(&p.src, &p.dest),
+            // Source cleanup has started: the destination copy may be the only
+            // complete one, so it is kept and the leftovers stay. No undo
+            // pair is recorded: the source is no longer whole.
+            Err(left) => {
+                ctl.on_line(Mark::Failed, &p.src);
+                let src = crate::platform::shown(&p.src);
+                let what = left.said();
+                acc.warnings.push(if left.failed {
+                    crate::tr!(
+                        "원본 일부 정리 실패: {src} (남음 {what})",
+                        "Could not clean up all of {src} (left {what})"
+                    )
+                } else {
+                    crate::tr!(
+                        "{src}: 복사 뒤에 생기거나 바뀌어 원본에 남김, {what}",
+                        "{src}: new or changed since the copy, left in the source, {what}"
+                    )
+                });
+                acc.left.insert(p.top);
+            }
         }
     }
     Ok(true)
@@ -285,6 +504,7 @@ impl Acc {
             done_sources: self.done_sources,
             unfinished: self.unfinished,
             changed: 0,
+            not_on_disk: self.not_on_disk,
         }
     }
 }
@@ -537,6 +757,7 @@ fn copy_file_in(
         return skip_changed(src, ctl, acc);
     };
     let meta = &input.metadata()?;
+    let mut written = 0u64;
     if !meta.is_file() {
         return skip_changed(src, ctl, acc);
     }
@@ -555,6 +776,7 @@ fn copy_file_in(
                 break;
             }
             out.write_all(&buf[..n])?;
+            written += n as u64;
             ctl.on_progress(n as u64, src);
         }
         // Before the mode: a read-only copy could not take them afterwards.
@@ -582,7 +804,18 @@ fn copy_file_in(
             let step = place(&tmp, dest, approved, held.as_ref(), ctl, acc)?;
             if step == Step::Done {
                 acc.unflushed.file(dest, held.as_ref(), meta.len());
+                // a file that grew or shrank under the copy no longer matches
+                acc.copied(src, dest, || {
+                    Was::File(Stamp {
+                        len: written,
+                        ..stamp(meta)
+                    })
+                });
                 ctl.on_file_done(dest);
+                // one huge folder: the list does not grow without end
+                if acc.unflushed.files.len() >= acc.disk.0.within() && !flush(ctl, acc)? {
+                    return Ok(Step::Cancelled);
+                }
             } else if step == Step::Skipped {
                 ctl.on_line(Mark::Skipped, src);
             }
@@ -655,6 +888,25 @@ fn skip_changed(src: &Path, ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Resul
     Ok(Step::Skipped)
 }
 
+/// The rename of an approved overwrite. `over` flushes and replaces; where
+/// nothing is `there`, `noreplace` is tried first, so what appeared meanwhile
+/// is not replaced without the flush. The flag: something was replaced.
+fn replace_approved(
+    there: bool,
+    noreplace: impl FnOnce() -> io::Result<()>,
+    over: impl FnOnce() -> io::Result<()>,
+) -> (bool, io::Result<()>) {
+    if !there {
+        match noreplace() {
+            Ok(()) => return (false, Ok(())),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return (true, over()),
+            // no such rename here: as before, after the flush
+            Err(_) => {}
+        }
+    }
+    (there, over())
+}
+
 /// Move the finished `tmp` to `dest`. Without `approved`, an existing `dest` is
 /// never replaced silently: the user is asked (again). `tmp` is always consumed.
 /// `data`: the file written, flushed before it replaces anything.
@@ -675,10 +927,12 @@ fn place(
         }
         rename_replace(tmp, dest)
     };
-    let res = if approved && replaced {
-        over()
-    } else if approved {
+    let res = if approved && data.is_none() {
         rename_replace(tmp, dest)
+    } else if approved {
+        let (did, res) = replace_approved(replaced, || rename_noreplace(tmp, dest), over);
+        replaced = did;
+        res
     } else {
         match rename_noreplace(tmp, dest) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match ctl.on_conflict(dest) {
@@ -740,6 +994,7 @@ fn copy_symlink_with(
     create: &dyn Fn(&Path, &Path, &Path) -> io::Result<()>,
 ) -> io::Result<Step> {
     let tmp = temp_sibling(dest);
+    let seen = fs::symlink_metadata(src).ok().map(|m| stamp(&m));
     if let Err(e) = create(&read(src)?, &tmp, src) {
         if is_symlink_privilege_error(&e) {
             acc.skipped += 1;
@@ -756,6 +1011,9 @@ fn copy_symlink_with(
     let step = place(&tmp, dest, approved, None, ctl, acc)?;
     if step == Step::Done {
         acc.unflushed.entry(dest);
+        if let Some(seen) = seen {
+            acc.copied(src, dest, || Was::Link(seen));
+        }
         ctl.on_file_done(dest);
     } else if step == Step::Skipped {
         ctl.on_line(Mark::Skipped, src);
@@ -888,6 +1146,13 @@ fn copy_dir(
         Ok(Step::Done)
     };
     let mut res = run();
+    if matches!(res, Ok(Step::Done)) {
+        // again: a flush on the way came before its times and mode
+        if created {
+            acc.unflushed.dirs.insert(dest.to_path_buf());
+        }
+        acc.copied(src, dest, || Was::Dir(file_id(meta)));
+    }
     note_meta(dest, &meta_copy, acc);
     if let Some(b) = backup {
         if matches!(res, Ok(Step::Done)) && acc.skipped != skipped_before {
@@ -1090,6 +1355,8 @@ impl CopyRun {
                 _ => report.outcome = OpOutcome::Failed(e.to_string()),
             },
         }
+        report.not_on_disk |= acc.not_on_disk;
+        report.warnings.append(&mut acc.warnings);
     }
 }
 
@@ -1133,9 +1400,35 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path, ctl: &mut dyn OpControl)
     let r = Renamer {
         replace: &rename_replace,
         noreplace: &rename_noreplace,
-        remove: &remove_source,
+        remove: &remove_entry,
     };
     move_items_impl(sources, dest_dir, ctl, &r)
+}
+
+/// Delete one entry of a moved source; a folder only when it is empty.
+fn remove_entry(p: &Path) -> io::Result<()> {
+    let remove = || {
+        if is_real_dir(p) {
+            fs::remove_dir(p)
+        } else {
+            remove_link(p)
+        }
+    };
+    let done = remove();
+    // Windows refuses a read-only one (as `remove_dir_all` did not)
+    #[cfg(windows)]
+    if done
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        && let Ok(m) = fs::symlink_metadata(p)
+        && !m.file_type().is_symlink()
+    {
+        let mut perms = m.permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(p, perms)?;
+        return remove();
+    }
+    done
 }
 
 fn remove_source(src: &Path) -> io::Result<()> {
@@ -1153,7 +1446,7 @@ type RenameFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 struct Renamer<'a> {
     replace: RenameFn<'a>,
     noreplace: RenameFn<'a>,
-    /// Deletes a source after a cross-device copy.
+    /// Deletes one entry of a source after a cross-device copy.
     remove: &'a dyn Fn(&Path) -> io::Result<()>,
 }
 
@@ -1168,7 +1461,7 @@ fn move_items_with(
     let r = Renamer {
         replace: rename_fn,
         noreplace: rename_fn,
-        remove: &remove_source,
+        remove: &remove_entry,
     };
     move_items_impl(sources, dest_dir, ctl, &r)
 }
@@ -1422,8 +1715,10 @@ fn relocate(
         Ok(()) => {}
         Err(e) if is_cross_device(&e) => {
             let (skipped_before, lossy_before) = (acc.skipped, acc.lossy);
-            let seen = file_stamp(src);
-            match copy_entry(src, dest, ctl, false, replaced, acc)? {
+            acc.manifest = Some(Vec::new());
+            let step = copy_entry(src, dest, ctl, false, replaced, acc);
+            let copied = acc.manifest.take().unwrap_or_default();
+            match step? {
                 Step::Cancelled => return Ok(Step::Cancelled),
                 Step::Skipped | Step::Partial | Step::SourceLeft => return Ok(Step::Skipped),
                 Step::Done => {
@@ -1446,7 +1741,7 @@ fn relocate(
                         src: src.to_path_buf(),
                         dest: dest.to_path_buf(),
                         top: acc.top.clone().unwrap_or_else(|| src.to_path_buf()),
-                        seen,
+                        copied,
                     });
                     return Ok(Step::Done);
                 }
@@ -1470,7 +1765,7 @@ pub fn move_path_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
         dest,
         &rename_noreplace,
         &rename_noreplace,
-        &remove_source,
+        &remove_entry,
     )
 }
 
@@ -1504,7 +1799,10 @@ fn move_path_with(
             // Copy into a private temp sibling and finalize with a no-replace
             // rename, so a `dest` that appeared meanwhile is never touched.
             let tmp = temp_sibling(dest);
-            let mut acc = Acc::default();
+            let mut acc = Acc {
+                manifest: Some(Vec::new()),
+                ..Acc::default()
+            };
             let res = copy_entry(src, &tmp, &mut Quiet, false, false, &mut acc);
             match res {
                 // a copy without all its attributes or ACLs never replaces
@@ -1519,10 +1817,19 @@ fn move_path_with(
                     // the new name too, before the source goes
                     acc.unflushed.entry(dest);
                     flush(&mut Quiet, &mut acc)?;
-                    remove_fn(src).map_err(|_| {
+                    let mut copied = acc.manifest.take().unwrap_or_default();
+                    for c in &mut copied {
+                        // under its final name now
+                        c.dest = match c.dest.strip_prefix(&tmp) {
+                            Ok(rest) if !rest.as_os_str().is_empty() => dest.join(rest),
+                            _ => dest.to_path_buf(),
+                        };
+                    }
+                    let missed = missed_as(&acc.missed, &tmp, dest);
+                    delete_copied(src, dest, &copied, &missed, remove_fn).map_err(|left| {
                         // The copy at `dest` is complete; deleting it would risk the
                         // only full copy. Keep both.
-                        io::Error::other(CleanupFailed(src.to_path_buf()))
+                        io::Error::other(CleanupFailed(src.to_path_buf(), left.said()))
                     })
                 }
                 other => {
@@ -1541,14 +1848,30 @@ fn move_path_with(
     }
 }
 
+/// `missed`, noted under `tmp`, as named under `dest`.
+fn missed_as(missed: &HashSet<PathBuf>, tmp: &Path, dest: &Path) -> HashSet<PathBuf> {
+    missed
+        .iter()
+        .map(|p| match p.strip_prefix(tmp) {
+            Ok(rest) if !rest.as_os_str().is_empty() => dest.join(rest),
+            _ => dest.to_path_buf(),
+        })
+        .collect()
+}
+
 /// The data was restored/copied to the new place but the old place could not be
 /// fully removed; both copies are kept.
 #[derive(Debug)]
-pub struct CleanupFailed(pub PathBuf);
+pub struct CleanupFailed(pub PathBuf, pub String);
 
 impl std::fmt::Display for CleanupFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "copied, but could not clean up {}", self.0.display())
+        let Self(path, left) = self;
+        write!(
+            f,
+            "copied, but could not clean up {} ({left})",
+            path.display()
+        )
     }
 }
 
@@ -2599,7 +2922,7 @@ mod tests {
         // a name cannot write over the screen
         assert!(why(&full, "x\u{1b}[2J\ny", 2).starts_with("x?[2J?y: "));
         // this one says the path itself
-        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x")));
+        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x"), String::new()));
         assert_eq!(why(&left, "x", 2), left.to_string());
     }
 
