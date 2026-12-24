@@ -404,8 +404,16 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     // each has its own rows: none of them pushes another out
     let room = inside.saturating_sub(2);
     let mut notes: Vec<String> = Vec::new();
+    let alone = match form.signs && !form.editor {
+        true => t(
+            "암호를 물을 터미널이 없음: agent나 암호 창을 쓰거나 터미널에서 커밋하세요",
+            "No terminal to ask for a passphrase: use an agent or a pin window, or commit in a terminal",
+        ),
+        false => "",
+    };
     for (text, most) in [
         (form.error.as_deref().unwrap_or_default(), 3),
+        (alone, 3),
         (&author, 1),
         (&info, 2),
     ] {
@@ -862,6 +870,21 @@ mod tests {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
         }
+        f.error = None;
+        assert!(!drawn(&mut f, 80, 24).contains("agent"));
+        // the window: who signs there cannot be asked
+        f.editor = false;
+        for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
+            let shown = drawn(&mut f, w, h);
+            for want in ["agent", "커밋하세요", "서명: 켬", "본문의 글", "[ 취소 ]"] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            for want in ["passphrase", "agent", "Signed", "[ Cancel ]"] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
+        }
+        f.editor = true;
         f.hooks = vec!["pre-commit".into(); 9];
         let shown = drawn(&mut f, 40, 14);
         let hooks = shown.lines().rfind(|line| line.contains("pre-commit"));

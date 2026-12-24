@@ -577,7 +577,7 @@ impl App {
         }
         // what the form does not have is not thrown away: it may also be in
         // a file that an editor which was killed has beside it
-        let same = std::fs::read(&file).is_ok_and(|saved| saved == given.as_bytes());
+        let same = is_still(&file, given.as_bytes());
         let alone = std::fs::read_dir(dir.path()).is_ok_and(|all| all.count() == 1);
         let kept = (!whole && !(same && alone)).then(|| {
             let why = open.form.error.clone().unwrap_or_default();
@@ -848,13 +848,31 @@ fn text_file(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
     made().map_err(|e: std::io::Error| crate::tr!("임시 파일: {e}", "temporary file: {e}"))
 }
 
+/// Open what an editor left: a file, and no link to one.
+fn open_text(file: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let plain = match crate::platform::open_source(file)? {
+        Some(f) if f.metadata()?.is_file() => Some(f),
+        _ => None,
+    };
+    plain.ok_or_else(|| std::io::Error::other(t("보통 파일이 아님", "not a plain file")))
+}
+
+/// Is `file` a file, no link, with just `text` in it?
+fn is_still(file: &std::path::Path, text: &[u8]) -> bool {
+    use std::io::Read as _;
+    let mut saved = Vec::new();
+    let read = open_text(file).and_then(|f| f.take(text.len() as u64 + 1).read_to_end(&mut saved));
+    read.is_ok() && saved == text
+}
+
 /// What an editor left in `file`, and whether the end of it is gone.
 fn read_text(file: &std::path::Path) -> Result<(Draft, bool), String> {
     use std::io::Read as _;
     // (more than that is cut either way)
     let most = 4 * crate::git_forms::MOST as u64;
     let mut text = Vec::new();
-    let read = std::fs::File::open(file).and_then(|f| f.take(most).read_to_end(&mut text));
+    // (a link would name a file that the text was never in)
+    let read = open_text(file).and_then(|f| f.take(most).read_to_end(&mut text));
     read.map_err(|e| {
         crate::tr!(
             "편집한 글을 읽지 못함: {e}",

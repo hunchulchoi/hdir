@@ -722,7 +722,11 @@ fn suspend_with<O: TermOps, T, R>(
     f: impl FnOnce() -> R,
     make: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(R, T)> {
-    restore_with(ops)?;
+    if let Err(e) = restore_with(ops) {
+        // `f` does not run: hdir goes on where it was
+        let _ = reenter_with(ops, || Ok(()));
+        return Err(e);
+    }
     let result = f();
     // a Ctrl+C that reached hdir as well was the child's
     let _ = ops.forget_interrupt();
@@ -776,8 +780,10 @@ pub fn suspend<T>(
     if crate::ttyguard::gone() {
         return Err(io::Error::other("the terminal is gone"));
     }
-    let (result, fresh) = suspend_with(&mut CrosstermOps, f, || {
-        Terminal::new(CrosstermBackend::new(io::stdout()))
+    let new = || Terminal::new(CrosstermBackend::new(io::stdout()));
+    let (result, fresh) = suspend_with(&mut CrosstermOps, f, new).inspect_err(|_| {
+        // (the screen was cleared, and all of it is to be drawn again)
+        let _ = reenter(terminal, new);
     })?;
     reenter(terminal, || Ok::<_, io::Error>(fresh))?;
     Ok(result)
@@ -1195,6 +1201,28 @@ mod tests {
                 "clear_all",
                 "make",
                 "forget_interrupt"
+            ]
+        );
+    }
+
+    /// The program is not started, and hdir has its screen and keys again.
+    #[test]
+    fn a_screen_that_cannot_be_left_is_entered_again() {
+        let (mut ops, log) = Fake::new(Some("leave_screen"));
+        let ran = std::cell::Cell::new(false);
+        let left = suspend_with(&mut ops, || ran.set(true), || Ok(()));
+        assert_eq!(left.unwrap_err().to_string(), "leave_screen");
+        assert!(!ran.get());
+        assert_eq!(
+            *log.borrow(),
+            [
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "clear_all"
             ]
         );
     }

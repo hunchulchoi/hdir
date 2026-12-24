@@ -1205,6 +1205,40 @@ fn an_editor_that_failed_or_saved_no_text_changes_nothing() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A link in the place of the text is not followed: it could name any file.
+#[cfg(unix)]
+#[test]
+fn a_link_that_an_editor_left_is_not_read() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    // (the same text as was given: not even then)
+    for text in ["secret", "t\n"] {
+        let other = tmp.path().join("other");
+        std::fs::write(&other, text).unwrap();
+        form(&mut app);
+        if text == "secret" {
+            typed(&mut app, "t");
+        }
+        let end = match text {
+            "secret" => Ok(()),
+            _ => Err("code 1".to_string()),
+        };
+        let swaps = move |argv: &[OsString]| {
+            let file = argv.last().unwrap();
+            std::fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink(&other, file).unwrap();
+            end.clone()
+        };
+        in_the_editor(&mut app, Arc::new(swaps));
+        assert_eq!(text_of(&app), ("t".into(), String::new()));
+        let folder = kept_folder(&mut app).unwrap();
+        assert!(folder.join("COMMIT_EDITMSG").is_symlink());
+        std::fs::remove_dir_all(folder).unwrap();
+        press(&mut app, KeyCode::Esc);
+    }
+}
+
 /// The folder that the box names, which is closed.
 fn kept_folder(app: &mut App) -> Option<PathBuf> {
     let (boxes, _) = app.fail_box.take();

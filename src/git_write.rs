@@ -70,7 +70,13 @@ pub fn judge(
     }
     let all = gitstat::settings(&settings.out);
     let mut commands = commands(&all, &repo.top);
-    let settings = gitstat::refused_settings(&settings.out);
+    let mut settings = gitstat::refused_settings(&settings.out);
+    // a known one, but to sign its file is opened
+    settings.extend(
+        all.iter()
+            .filter(|s| key_on_a_server(s, &repo.top))
+            .cloned(),
+    );
     let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
     let set = all
         .iter()
@@ -219,6 +225,14 @@ fn on_another_server(path: &Path, top: &Path) -> bool {
     prefix(path).is_some_and(|p| {
         !matches!(p.kind(), Disk(_) | VerbatimDisk(_)) && prefix(top).map(name) != Some(name(p))
     })
+}
+
+/// Is this a key to sign with that the repository has on another server?
+fn key_on_a_server(set: &Setting, top: &Path) -> bool {
+    let value = String::from_utf8_lossy(set.value.as_deref().unwrap_or_default());
+    set.key.eq_ignore_ascii_case(b"user.signingkey")
+        && !matches!(&set.scope[..], b"global" | b"system")
+        && on_another_server(Path::new(&*value), top)
 }
 
 /// Did the user name the hooks folder `at`, with `set`, for every

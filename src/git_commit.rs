@@ -603,6 +603,20 @@ mod tests {
         git(d, &["config", "commit.gpgsign", "true"]);
         let mut o = order(d, "t", "");
         assert_eq!(carry(d, &o, false), End::Sign);
+        // what names no program is not asked about
+        git(d, &["config", "gpg.format", "ssh"]);
+        git(d, &["config", "user.signingKey", "~/.ssh/id.pub"]);
+        assert_eq!(carry(d, &o, false), End::Sign);
+        #[cfg(windows)]
+        {
+            git(
+                d,
+                &["config", "user.signingKey", "//server.invalid/x/id.pub"],
+            );
+            assert!(matches!(carry(d, &o, false), End::AskRun(_)));
+        }
+        git(d, &["config", "--unset", "user.signingKey"]);
+        git(d, &["config", "--unset", "gpg.format"]);
         for key in [
             "gpg.program",
             "gpg.openpgp.program",
