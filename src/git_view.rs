@@ -1132,8 +1132,7 @@ impl GitPane {
                 self.here_mut().set_filter(filter);
             }
             code => {
-                self.typing &= !crate::toolwin::ends_typing(code);
-                return None;
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
             }
         }
         Some(Outcome::None)

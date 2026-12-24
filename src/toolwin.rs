@@ -69,9 +69,19 @@ pub fn modal_rect(area: Rect) -> Rect {
     )
 }
 
-/// A key that moves or acts and is no text of a filter: it ends the typing
-/// (what was typed stays applied) and does its own job.
-pub fn ends_typing(code: KeyCode) -> bool {
+/// A key that is no text while a filter is typed ends the typing (what was
+/// typed stays applied). `true`: the press is used up by that. A function key
+/// never acts in the same press; the others go on to do their job.
+pub fn end_typing(typing: &mut bool, code: KeyCode) -> bool {
+    if !*typing || !ends_typing(code) {
+        return false;
+    }
+    *typing = false;
+    matches!(code, KeyCode::F(_))
+}
+
+/// The keys that move or act.
+fn ends_typing(code: KeyCode) -> bool {
     matches!(
         code,
         KeyCode::Up

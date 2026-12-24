@@ -11971,7 +11971,10 @@ impl App {
         let out = pane.key(key, &self.settings.keymap);
         let asks = matches!(out, du_view::Outcome::Delete(_));
         match out {
-            du_view::Outcome::Close => self.du = None,
+            du_view::Outcome::Close => {
+                self.du = None;
+                self.window_jump = None;
+            }
             du_view::Outcome::Jump(path) => {
                 let session = pane.session().cloned();
                 let idx = self.active;

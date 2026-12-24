@@ -1259,3 +1259,56 @@ fn toolwin_a_question_and_the_job_window_open_over_the_git_diff() {
         assert!(e.app.compare.is_some(), "the diff stays under it");
     });
 }
+
+#[test]
+fn toolwin_an_f_key_that_ends_the_typing_does_nothing_else() {
+    with_lang(Lang::Ko, || {
+        // Git: F2 stages the file under the cursor
+        let mut e = filtering(Kind::Git, MonitorTab::Processes, "a");
+        e.app.git_writer = Some(Arc::new(crate::git_do::Writer::alone(Duration::from_secs(
+            3600,
+        ))));
+        let dir = e.src.path().to_path_buf();
+        let staged = || {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["diff", "--cached", "--name-only"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        press(&mut e.app, KeyCode::F(2));
+        assert!(!e.app.pane_typing());
+        for _ in 0..50 {
+            e.app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(staged(), "", "the press that ended the typing staged");
+        press(&mut e.app, KeyCode::F(2));
+        tick_until(&mut e.app, "staged", |_| staged().contains("a.txt"));
+
+        // Docker: F8 asks about removing the container under the cursor
+        let mut e = filtering(Kind::Docker, MonitorTab::Processes, "w");
+        press(&mut e.app, KeyCode::F(8));
+        assert!(!e.app.pane_typing());
+        assert!(
+            e.app.dialog.is_none(),
+            "the press that ended the typing acted"
+        );
+        press(&mut e.app, KeyCode::F(8));
+        assert!(e.app.dialog.is_some());
+    });
+}
+
+#[test]
+fn toolwin_disk_usage_closed_by_hand_forgets_the_jump() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::DiskUsage, 120, 40);
+        press(&mut e.app, KeyCode::Char('o'));
+        assert!(e.app.window_jump.is_some(), "the panel is reading");
+        press(&mut e.app, KeyCode::Esc);
+        assert_eq!(e.app.tool_window(), None);
+        assert!(e.app.window_jump.is_none());
+    });
+}

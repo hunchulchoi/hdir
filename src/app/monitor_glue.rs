@@ -40,7 +40,10 @@ impl App {
         let out = pane.key(key, &self.settings.keymap);
         self.monitor_tab = pane.tab();
         match out {
-            Outcome::Close => self.monitor = None,
+            Outcome::Close => {
+                self.monitor = None;
+                self.window_jump = None;
+            }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Kill { pid, name, port } => {
                 self.ask_kill(pid, &name, port);
@@ -171,11 +174,13 @@ impl App {
             self.status = Some(why.into());
             return;
         }
+        let loading = |app: &App| app.panels[idx].loading.as_ref().map(|r| r.id);
+        let before = loading(self);
         self.go_local_dir_focus(idx, dir, None);
-        self.window_jump = self.panels[idx]
-            .loading
-            .as_ref()
-            .map(|r| (crate::toolwin::Kind::Monitor, r.id));
+        // nothing started: an earlier read is not this move's
+        self.window_jump = loading(self)
+            .filter(|id| Some(*id) != before)
+            .map(|id| (crate::toolwin::Kind::Monitor, id));
         self.report_missing = Some(idx);
     }
 }

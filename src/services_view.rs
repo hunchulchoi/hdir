@@ -431,8 +431,7 @@ impl ServicesPane {
             }
             KeyCode::Char(c) if plain && !c.is_control() => self.push_filter(c),
             code => {
-                self.typing &= !crate::toolwin::ends_typing(code);
-                return None;
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
             }
         }
         Some(Outcome::None)

@@ -328,7 +328,9 @@ impl MonitorPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        self.typing &= !crate::toolwin::ends_typing(key.code);
+        if crate::toolwin::end_typing(&mut self.typing, key.code) {
+            return Outcome::None;
+        }
         if self.typing {
             match key.code {
                 KeyCode::Esc => {

@@ -680,6 +680,21 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         })
     }
 
+    #[test]
+    fn an_earlier_read_does_not_close_the_monitor_after_a_refused_move() {
+        let cmd = server(0);
+        let (t, mut app) = remote_app(&cmd);
+        let spy = Arc::new(Spy::default());
+        app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+        app.reload_panel(0, None);
+        // refused: the panel is on a server by now
+        app.panels[0].location = Location::Remote(session(Arc::clone(&cmd)));
+        app.go_to_process_dir(0, t.path().to_path_buf());
+        assert!(app.status.is_some() && app.window_jump.is_none());
+        wait_status(&mut app, "still reading", |a| a.panels[0].loading.is_none());
+        assert!(app.monitor.is_some());
+    }
+
     fn remote_app(cmd: &Arc<FakeCmd>) -> (TempDir, App) {
         let (t, mut app, _f) = fixture_trash();
         app.panels[0].location = Location::Remote(session(Arc::clone(cmd)));
@@ -862,4 +877,16 @@ fn a_folder_that_cannot_be_entered_keeps_the_monitor_open_with_the_reason() {
     });
     assert_eq!(app.panels[0].cwd, here);
     assert!(app.monitor.is_some(), "a refused move keeps the window");
+}
+
+#[test]
+fn a_monitor_closed_by_hand_forgets_the_jump() {
+    let (t, mut app, spy) = env_with(snap());
+    fs::create_dir(t.path().join("there")).unwrap();
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.go_to_process_dir(0, t.path().join("there"));
+    assert!(app.window_jump.is_some(), "the panel is reading");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_none());
+    assert!(app.window_jump.is_none());
 }
