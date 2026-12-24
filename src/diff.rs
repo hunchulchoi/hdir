@@ -391,11 +391,8 @@ fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
 /// Open `p` once and check the opened handle: a regular file, not a cloud
 /// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
 pub(crate) fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
-    open_regular_with(
-        p,
-        &crate::cloud::path_not_downloaded,
-        &crate::cloud::is_not_downloaded,
-    )
+    let asks = crate::cloud::Asks::UNBIDDEN;
+    open_regular_with(p, asks.path, asks.opened)
 }
 
 /// [`open_regular`] with what tells that a file is not downloaded.

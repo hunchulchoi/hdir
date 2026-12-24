@@ -650,6 +650,12 @@ pub fn compare_with(
                 (None, None) => continue,
             }
         };
+        // against something that is no folder it is a mismatch all the same;
+        // why the folder is closed is still worth saying
+        let away = |blocked: &HashMap<String, Why>| blocked.get(key) == Some(&Why::NotDownloaded);
+        if state == State::TypeMismatch && (away(&bl) || away(&br)) {
+            row_why = Some(Why::NotDownloaded);
+        }
         let parent_key = key.rfind(SEP).map_or("", |p| &key[..p]);
         let parent_of =
             |own: Option<&Entry>, dirs: &HashMap<&str, &Path>, other: Option<&Entry>| match own {
@@ -1739,5 +1745,21 @@ mod tests {
         let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
         assert!(states(&rows).contains(&("d/a".into(), State::Same)));
         assert!(states(&rows).contains(&("d\u{3}".into(), State::OnlyRight)));
+    }
+
+    #[test]
+    fn a_file_against_a_folder_that_is_not_downloaded_says_why() {
+        let l = [file("x", 1, 0)];
+        let r = [dir("x")];
+        let away = [blocked("x", Why::NotDownloaded)];
+        for rows in [
+            cmp_blocked(&l, &r, &[], &away),
+            cmp_blocked(&r, &l, &away, &[]),
+        ] {
+            assert_eq!(rows[0].state, State::TypeMismatch);
+            assert_eq!(rows[0].why, Some(Why::NotDownloaded));
+        }
+        let rows = cmp_blocked(&l, &r, &[], &[blocked("x", Why::Hidden)]);
+        assert_eq!(rows[0].why, None);
     }
 }

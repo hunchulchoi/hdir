@@ -509,6 +509,8 @@ fn run_walk(
         alias: Arc::clone(&cfg.env.alias),
         keep: root.to_path_buf(),
         away: cfg.env.folder.clone(),
+        link_away: crate::cloud::link_rule(crate::cloud::here()),
+        ignore_away: git_ignore.then(|| Arc::clone(&cfg.env.away)),
         cancel: Arc::clone(cancel),
         threads: cfg.env.threads,
         files: true,
@@ -1519,5 +1521,19 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_gitignore_that_is_not_downloaded_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join(".git")).unwrap();
+        fs::write(t.path().join(".gitignore"), "*.log\n").unwrap();
+        touch(t.path(), "a.log");
+        let mut c = cfg();
+        c.env.away = Arc::new(|p| p.ends_with(".gitignore"));
+        let s = ask(t.path(), "log", false, true, c);
+        assert_eq!(texts(&s), ["a.log"]);
+        // the control: here the rules hide it
+        assert!(texts(&ask(t.path(), "log", false, true, cfg())).is_empty());
     }
 }

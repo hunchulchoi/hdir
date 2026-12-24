@@ -237,6 +237,7 @@ pub struct Rules {
     home: Option<std::path::PathBuf>,
     marks: ReadMarks,
     away: AwayEntry,
+    away_path: AwayPath,
 }
 
 impl Rules {
@@ -253,6 +254,7 @@ impl Rules {
             home: home.map(|h| resolved(&h)),
             marks,
             away,
+            away_path: Arc::new(|_| false),
         }
     }
 
@@ -265,6 +267,7 @@ impl Rules {
             Arc::new(read_marks),
             Arc::new(|_, md| is_not_downloaded(md)),
         )
+        .with_away_path(Arc::new(path_not_downloaded))
     }
 
     /// Rules that leave nothing out.
@@ -320,6 +323,15 @@ impl Rules {
     pub fn synced(&self, path: &Path) -> bool {
         path.ancestors()
             .any(|a| (self.marks)(a).provider || self.is_cloud(a))
+    }
+
+    /// These rules, asking `away` of a path before anything else looks at it.
+    pub fn with_away_path(self, away_path: AwayPath) -> Rules {
+        Rules { away_path, ..self }
+    }
+
+    pub fn away_by_path(&self, path: &Path) -> bool {
+        (self.away_path)(path)
     }
 
     pub fn not_downloaded(&self, path: &Path, md: &Metadata) -> bool {
@@ -457,6 +469,44 @@ pub struct Attrs<'a> {
     pub listed: &'a dyn Fn(&Path) -> Option<u32>,
 }
 
+/// The bytes a marked file takes here; `ask` opens it.
+#[cfg(any(windows, test))]
+pub fn marked_on_disk(attributes: u32, ask: impl FnOnce() -> Option<u64>) -> u64 {
+    // `RECALL_ON_OPEN`: asking opens it, and nothing of it is here
+    if attributes & 0x4_0000 != 0 {
+        return 0;
+    }
+    ask().unwrap_or(0)
+}
+
+/// Asked of a link before it is followed: the marked entry it leads to.
+pub type LinkAway = Arc<dyn Fn(&Path) -> Option<ListedEntry> + Send + Sync>;
+
+/// What `ask` says of the first entry on the way of the link `path` that it
+/// says something of. Only the links are read: nothing they lead to is
+/// opened. A link among the folders of a target is not looked into.
+fn on_link_way<T>(path: &Path, ask: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    let mut at = path.to_path_buf();
+    // as many as Linux follows; a loop ends here
+    for _ in 0..40 {
+        let to = std::fs::read_link(&at).ok()?;
+        at = match at.parent() {
+            Some(dir) => dir.join(to),
+            None => to,
+        };
+        if let Some(found) = ask(&at) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What a walk asks of a link before following it: only Windows has a mark
+/// that following would trip over.
+pub fn link_rule(os: Os) -> Option<LinkAway> {
+    (os == Os::Windows).then(|| Arc::new(|p: &Path| on_link_way(p, listed_away)) as LinkAway)
+}
+
 /// [`path_not_downloaded`] with the system and what it says given.
 pub fn path_marked(os: Os, path: &Path, attrs: &Attrs) -> bool {
     if os == Os::Linux {
@@ -474,12 +524,12 @@ pub fn path_marked(os: Os, path: &Path, attrs: &Attrs) -> bool {
     if !md.is_symlink() {
         return marked(os, (attrs.own)(&md));
     }
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    // the listing above told of the link, not of what it leads to
-    marked(os, (attrs.own)(&md))
-        || (os == Os::Windows && std::fs::canonicalize(path).is_ok_and(|to| listed(&to)))
+    // the listing above told of the link, not of what it leads to: asked of
+    // that before it is followed, which opens it
+    if on_link_way(path, |to| listed(to).then_some(())).is_some() {
+        return true;
+    }
+    std::fs::metadata(path).is_ok_and(|md| marked(os, (attrs.own)(&md)))
 }
 
 /// Asked of a path before its content is read unbidden; tests give their own.
@@ -1094,5 +1144,41 @@ mod tests {
         assert_eq!((got.dir, got.size), (false, 7));
         assert_eq!(got.modified, md.modified().ok());
         assert_eq!(got.created, md.created().ok());
+    }
+
+    #[test]
+    fn a_file_recalled_on_open_is_not_opened_for_its_size() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(9)
+        };
+        assert_eq!(marked_on_disk(0x4_0000, ask), 0);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(marked_on_disk(0x40_0000, ask), 9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_windows_a_link_is_not_followed_to_a_marked_entry() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("한 글 it's");
+        std::fs::create_dir(&target).unwrap();
+        symlink("한 글 it's", t.path().join("near")).unwrap();
+        symlink(t.path().join("near"), t.path().join("far")).unwrap();
+        for link in ["near", "far"] {
+            let followed = std::cell::Cell::new(0);
+            let own = |_: &Metadata| {
+                followed.set(followed.get() + 1);
+                0
+            };
+            let attrs = Attrs {
+                own: &own,
+                listed: &|p| (p == target).then_some(0x4_0000),
+            };
+            assert!(path_marked(Os::Windows, &t.path().join(link), &attrs));
+            assert_eq!(followed.get(), 0, "{link}: the target was looked at");
+        }
     }
 }

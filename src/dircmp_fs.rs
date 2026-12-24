@@ -217,6 +217,34 @@ pub fn list_tree_with(
     Some(out)
 }
 
+/// Is there a folder that is not downloaded in `dir` or below? Such a folder
+/// is not listed, and what is on another device is not entered.
+fn holds_away(dir: &Path, root_dev: Option<u64>, cancel: &AtomicBool, world: &World) -> bool {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if root_dev.is_some() && (world.device)(&dir) != root_dev {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let path = crate::platform::join_exact(&dir, &e.file_name());
+            if e.metadata().is_ok_and(|m| (world.away)(&path, &m)) {
+                return true;
+            }
+            todo.push(path);
+        }
+    }
+    false
+}
+
 /// Whether two regular files hold the same bytes; `None` when that cannot be
 /// told (unreadable, not a regular file, cancelled, an offline placeholder).
 pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
@@ -241,8 +269,8 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
 pub struct Outcome {
     pub rows: Vec<Row>,
     pub skipped: usize,
-    /// Pairs not compared by content and folders not looked into: not
-    /// downloaded.
+    /// Pairs not compared by content, folders not looked into and hidden ones
+    /// that keep a shown folder from being copied: not downloaded.
     pub not_downloaded: usize,
     /// Nothing could be compared: a root that cannot be read, or roots that
     /// are one folder.
@@ -282,6 +310,7 @@ pub fn run_with(
     progress: &Progress,
     world: &World,
 ) -> Option<Outcome> {
+    let device = world.device;
     // resolved here, on the worker (it may touch a slow mount); a root that
     // cannot be resolved is refused rather than compared by its raw spelling
     let mut resolved = Vec::new();
@@ -357,7 +386,54 @@ pub fn run_with(
             .map(Path::to_path_buf)
             .collect()
     };
-    let (around_l, around_r) = (around(&l), around(&r));
+    let (mut around_l, mut around_r) = (around(&l), around(&r));
+    // A one-sided folder is copied with its hidden folders, which were not
+    // listed: look in those for what is not downloaded.
+    let mut deep = 0;
+    for row in &rows {
+        let (list, root, own, around) = match row.state {
+            State::OnlyLeft => (&l, left, &row.left, &mut around_l),
+            State::OnlyRight => (&r, right, &row.right, &mut around_r),
+            _ => continue,
+        };
+        let Some(own) = own.as_ref().filter(|e| e.kind == Kind::Dir) else {
+            continue;
+        };
+        if around.contains(&own.rel) {
+            continue;
+        }
+        let holds = list
+            .blocked
+            .iter()
+            .filter(|b| b.why == Why::Hidden && b.rel.starts_with(&own.rel))
+            .any(|b| {
+                let dir = crate::platform::exact(&root.join(&b.rel));
+                holds_away(&dir, device(root), cancel, world)
+            });
+        if holds {
+            around.insert(own.rel.clone());
+            deep += 1;
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    // hidden folders that are not downloaded and hold a shown row back
+    let mut hidden_back = deep;
+    for row in &rows {
+        let (list, own) = match row.state {
+            State::OnlyLeft => (&l, &row.left),
+            State::OnlyRight => (&r, &row.right),
+            _ => continue,
+        };
+        if let Some(own) = own {
+            hidden_back += list
+                .away_hidden
+                .iter()
+                .filter(|p| p.starts_with(&own.rel))
+                .count();
+        }
+    }
     for row in &mut rows {
         // on one side only, and not known what is in it: copying it would
         // download it
@@ -384,7 +460,7 @@ pub fn run_with(
     Some(Outcome {
         rows,
         skipped: l.skipped + r.skipped,
-        not_downloaded: unread.len() + l.away.len() + r.away.len(),
+        not_downloaded: unread.len() + l.away.len() + r.away.len() + hidden_back,
         error: None,
     })
 }
@@ -889,7 +965,7 @@ mod tests {
                 (Path::new("plain"), State::OnlyLeft, None),
             ]
         );
-        assert_eq!(out.not_downloaded, 0, "nothing that is shown");
+        assert_eq!(out.not_downloaded, 1, "it holds back a shown row");
     }
 
     #[test]
@@ -1103,5 +1179,43 @@ mod tests {
         assert_eq!(state("foo/x"), Some(State::Same));
         assert_eq!(state("a.txt."), Some(State::Differs));
         assert_eq!(state("foo./x"), Some(State::Differs));
+    }
+
+    #[test]
+    fn a_folder_not_downloaded_deep_in_a_hidden_one_keeps_its_folder_uncopied() {
+        let (l, r) = pair();
+        put(l.path(), "outer/sub/.x/y/far/a", "A", 9_000_000);
+        put(r.path(), "other/.z/far/a", "A", 9_000_000);
+        let listed = std::cell::RefCell::new(Vec::new());
+        let out = run_with(
+            l.path(),
+            r.path(),
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &World {
+                device: &|p| {
+                    listed.borrow_mut().push(p.to_path_buf());
+                    Some(1)
+                },
+                away: &|p, _| p.ends_with("far"),
+            },
+        )
+        .unwrap();
+        let got: Vec<_> = out.rows.iter().map(|r| (r.rel(), r.state, r.why)).collect();
+        let why = Some(Why::NotDownloaded);
+        assert_eq!(
+            got,
+            [
+                (Path::new("other"), State::Unknown, why),
+                (Path::new("outer"), State::Unknown, why),
+            ]
+        );
+        // what holds a shown row back is counted
+        assert_eq!(out.not_downloaded, 2);
+        // the folder that is away is not gone into
+        let listed = listed.borrow();
+        assert!(!listed.iter().any(|p| p.ends_with("far")), "{listed:?}");
     }
 }

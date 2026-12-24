@@ -171,7 +171,22 @@ pub struct Hit {
 /// link (its target may be remote or offline) and never opening the file.
 /// A folder has no size here (the list says `[ SubDir ]`). `(None, None)`
 /// when it cannot be read: the hit is still a hit.
-fn stat_of(path: &Path, is_dir: bool) -> (Option<u64>, Option<std::time::SystemTime>) {
+fn stat_of(path: &Path, is_dir: bool) -> Stat {
+    stat_with(path, is_dir, &crate::cloud::listed_away)
+}
+
+type Stat = (Option<u64>, Option<std::time::SystemTime>);
+
+/// [`stat_of`] with what the listing tells of a marked entry given.
+fn stat_with(
+    path: &Path,
+    is_dir: bool,
+    listed: &dyn Fn(&Path) -> Option<crate::cloud::ListedEntry>,
+) -> Stat {
+    // a marked entry: the look below could download it
+    if let Some(e) = listed(path) {
+        return ((!is_dir).then_some(e.size), e.modified);
+    }
     match std::fs::symlink_metadata(path) {
         Ok(m) => ((!is_dir).then_some(m.len()), m.modified().ok()),
         Err(_) => (None, None),
@@ -623,6 +638,8 @@ pub fn run_with(
         alias: Arc::clone(&env.alias),
         keep: root.to_path_buf(),
         away: env.folder.clone(),
+        link_away: crate::cloud::link_rule(crate::cloud::here()),
+        ignore_away: None,
         cancel: Arc::clone(cancel),
         threads: env.threads,
         files: true,
@@ -1708,5 +1725,22 @@ mod tests {
         assert_ne!(link.size, Some(5000), "the target is not followed");
         let broken = hit_named(&hits, "broken.dat");
         assert!(broken.size.is_some() && broken.modified.is_some());
+    }
+
+    #[test]
+    fn a_hit_that_is_not_downloaded_is_told_by_its_listing() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(5);
+        let listed = |_: &Path| {
+            Some(crate::cloud::ListedEntry {
+                size: 42,
+                modified: Some(at),
+                ..Default::default()
+            })
+        };
+        // nothing is there: a look at the path itself would tell nothing
+        let gone = Path::new("/nowhere/한 글 it's");
+        assert_eq!(stat_with(gone, false, &listed), (Some(42), Some(at)));
+        assert_eq!(stat_with(gone, true, &listed), (None, Some(at)));
+        assert_eq!(stat_with(gone, false, &|_| None), (None, None));
     }
 }
