@@ -157,7 +157,11 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             "This branch follows one of another name, {there}, so there is no push here. Use a terminal"
         ));
     }
-    let follow = of_branch.is_none() || merge.is_none();
+    // (another remote that the user set for it stays)
+    let follow = match &of_branch {
+        None => true,
+        Some(set) => *set == name && merge.is_none(),
+    };
     Ok(Target::Remote { name, follow })
 }
 
@@ -542,9 +546,9 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
     };
     // (ssh would take such a host for an option)
     let server = |from: &str| {
-        let host = &from[..from.find(['/', '\\', ':']).unwrap_or(from.len())];
+        let host = &from[..from.find(['/', ':']).unwrap_or(from.len())];
         // (the login may have a `:` in it)
-        let whole = &from[..from.find(['/', '\\']).unwrap_or(from.len())];
+        let whole = &from[..from.find('/').unwrap_or(from.len())];
         let last = whole.rsplit_once('@').map_or(host, |(_, host)| host);
         match [host, last]
             .iter()
@@ -584,6 +588,10 @@ pub fn without_login(address: &str) -> Option<String> {
     let Some((scheme, rest)) = address.split_once("://") else {
         return Some(address.into());
     };
+    // (a folder: nobody logs in)
+    if scheme.eq_ignore_ascii_case("file") {
+        return Some(address.into());
+    }
     let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     // a password with one of these in it is cut in two by that
     if path.contains('@') {
@@ -618,6 +626,7 @@ mod tests {
             "host:x",
             "https://user:-secret@h/x",
             "host:C:/x",
+            r"foo\bar:x",
         ] {
             assert_eq!(kind_on(server, true), Ok(Kind::Server), "{server}");
         }
@@ -672,6 +681,7 @@ mod tests {
             ("https://a@[::1]:80/b", "https://…@[::1]:80/b"),
             ("git@h:x", "git@h:x"),
             ("../r.git", "../r.git"),
+            ("file:///me@work/r.git", "file:///me@work/r.git"),
         ] {
             assert_eq!(without_login(address).as_deref(), Some(shown), "{address}");
         }
@@ -714,6 +724,10 @@ mod tests {
         assert_eq!(target(&all, "main", None), to("two", false));
         let none = [set("remote.one.url", "u"), set("branch.main.remote", "one")];
         assert_eq!(target(&none, "main", None), to("one", true));
+        let mut other = none.to_vec();
+        other.push(set("remote.two.url", "u"));
+        other.push(set("remote.pushdefault", "two"));
+        assert_eq!(target(&other, "main", None), to("two", false));
         all.push(set("branch.main.pushremote", "one"));
         assert_eq!(target(&all, "main", None), to("one", false));
     }
@@ -773,6 +787,8 @@ mod tests {
         assert_eq!(told, [Ok(true), Err("[rejected] (fetch first)".into())]);
         assert!(reason("[rejected] (fetch first)").contains("먼저 받아"));
         assert!(answers("Done\n", &plan).is_empty());
+        let same = format!("=\t{name}\t[up to date]\n");
+        assert_eq!(answers(&same, &plan), [Ok(false)]);
     }
 
     #[test]
@@ -1056,14 +1072,53 @@ mod tests {
 
     #[test]
     fn a_login_that_is_a_word_of_the_branch_does_not_hide_the_answer() {
-        let mut plan = some_plan(&["https://alice@h/x"]);
-        plan.branch = "alice/fix".into();
-        let name = format!("{}:refs/heads/alice/fix", "a".repeat(40));
-        let said = format!("To https://h/x\n!\t{name}\t[rejected] (alice)\nDone\n");
-        let told = answers(&said, &plan);
-        assert_eq!(told, [Err("[rejected] (alice)".into())]);
-        let why = without("[rejected] (alice)".into(), &secrets(&plan));
-        assert_eq!(why, "[rejected] (…)");
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["checkout", "-q", "-b", "alice/fix"]);
+        // (in the place of ssh: the bare repository, whatever the address)
+        let ssh = format!("f() {{ git-receive-pack '{}'; }}; f", at(&bare[0]));
+        git(d, &["config", "core.sshCommand", &ssh]);
+        git(d, &["config", "ssh.variant", "simple"]);
+        git(d, &["config", "remote.r0.url", "ssh://x:alice@h/x"]);
+        let done = pushed(d, Place::NoTerminal);
+        assert_eq!((done.done, done.sent, &done.ill), (1, true, &None));
+        assert_eq!(there(&bare[0]), ["refs/heads/alice/fix one"]);
+    }
+
+    /// A hook of the other side that writes where git does is taken for git.
+    #[test]
+    fn no_word_of_a_hook_of_the_other_side_is_recorded() {
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        let script = "cat > /dev/null; echo 'fatal: GEHEIM' >&2; exit 1";
+        hook(bare[0].path(), "reference-transaction", script);
+        let end = go(d, planned(d), Place::NoTerminal);
+        let End::Failed { said, record, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert!(said.iter().any(|l| l.contains("GEHEIM")), "{said:?}");
+        assert!(!record.contains("GEHEIM"), "{record}");
+    }
+
+    #[test]
+    fn an_address_that_git_itself_refuses_is_not_repeated() {
+        let Some((tmp, _bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        git(
+            d,
+            &["config", "remote.r0.url", "https://token99:geheim@h/x"],
+        );
+        git(d, &["config", "transfer.credentialsInUrl", "die"]);
+        let End::Refused(why) = carry(d, Push::default(), true) else {
+            panic!("not refused");
+        };
+        assert!(!why.contains("token99") && !why.contains("geheim"), "{why}");
     }
 
     #[test]
@@ -1163,6 +1218,7 @@ mod tests {
         };
         let odd = [
             "foo::x",
+            r"a\@-h:/x",
             "ext::sh -c x",
             "x://h/y",
             "ssh://-x/y",

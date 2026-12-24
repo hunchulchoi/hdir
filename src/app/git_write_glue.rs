@@ -1414,6 +1414,11 @@ impl App {
                     None => text,
                 }
             }
+            Some(End::Stopped { .. }) if job.order.verb == Verb::Push => t(
+                "멈춤: push가 됐는지 알 수 없음. 원격을 확인하세요",
+                "Stopped: it is not known whether it was pushed. Look at the remote",
+            )
+            .into(),
             Some(End::Pushed(done)) => {
                 let title = t("push한 뒤", "After the push");
                 match self.quit_ill(title, pushed(&done), done.ill) {
