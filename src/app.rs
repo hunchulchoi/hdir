@@ -50936,6 +50936,13 @@ mod tests {
             press_mods(app, KeyCode::Char('b'), ALT);
         }
 
+        /// The count was started. It may be over in the very tick that started
+        /// it, so `running` alone does not tell.
+        fn du_started(app: &App) -> bool {
+            let pane = app.du.as_ref().expect("opened");
+            pane.running() || !pane.rows().is_empty()
+        }
+
         fn settle_du(app: &mut App) {
             let start = Instant::now();
             while app.du.as_ref().is_some_and(DuPane::running) {
@@ -51043,10 +51050,13 @@ mod tests {
             }
             assert_eq!(app.props.counting_workers(), crate::du_view::MAX_LIVE);
             open(&mut app);
-            assert!(!app.du.as_ref().expect("opened").running());
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(release);
             let start = Instant::now();
-            while !app.du.as_ref().unwrap().running() {
+            while !du_started(&app) {
                 assert!(start.elapsed() < Duration::from_secs(20), "still waiting");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -51064,10 +51074,13 @@ mod tests {
                 app.props.count_threads.add(Arc::downgrade(token));
             }
             open(&mut app);
-            assert!(!app.du.as_ref().expect("opened").running());
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(held);
             app.tick();
-            assert!(app.du.as_ref().unwrap().running());
+            assert!(du_started(&app));
             settle_du(&mut app);
         }
 
