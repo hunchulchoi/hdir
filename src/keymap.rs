@@ -155,6 +155,10 @@ pub enum Action {
     /// a server panel it is that server's systemd. No default key: the leader
     /// menu `\ x u` or the palette.
     Services,
+    /// The installed packages (brew, apt, dnf) in a tool window (again:
+    /// close it). On a server panel they are that server's. No default key:
+    /// the leader menu `\ x a` or the palette.
+    Packages,
     /// The scheduled jobs pane (crontab) in a tool window (again: close it). No default key: the leader menu `\ x e` or the palette.
     Cron,
     /// The window of the failure log (again: close it). No default key: the
@@ -326,6 +330,7 @@ pub enum Context {
     Cleanup,
     Docker,
     Services,
+    Packages,
     /// The scheduled jobs pane.
     Cron,
     /// The Git pane.
@@ -923,6 +928,7 @@ pub struct KeysConfig {
     pub leader_cleanup: Option<toml::Value>,
     pub leader_docker: Option<toml::Value>,
     pub leader_services: Option<toml::Value>,
+    pub leader_packages: Option<toml::Value>,
     pub leader_cron: Option<toml::Value>,
     pub leader_git: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,

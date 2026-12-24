@@ -1,4 +1,4 @@
-//! The seven tool windows in the app: the one that is open, its size, its keys
+//! The eight tool windows in the app: the one that is open, its size, its keys
 //! and how it is drawn. A tool window lies over both panels and takes all
 //! keys until it is closed.
 
@@ -20,6 +20,8 @@ impl App {
             Some(Kind::Docker)
         } else if self.services.is_some() {
             Some(Kind::Services)
+        } else if self.packages.is_some() {
+            Some(Kind::Packages)
         } else if self.cron.is_some() {
             Some(Kind::Cron)
         } else if self.git.is_some() {
@@ -64,6 +66,10 @@ impl App {
         self.tool_window() == Some(Kind::Services)
     }
 
+    pub(super) fn packages_takes_keys(&self) -> bool {
+        self.tool_window() == Some(Kind::Packages)
+    }
+
     pub(super) fn cron_takes_keys(&self) -> bool {
         self.tool_window() == Some(Kind::Cron)
     }
@@ -79,6 +85,7 @@ impl App {
             Kind::Monitor => self.monitor.as_mut().map(|p| &mut p.full),
             Kind::Docker => self.docker.as_mut().map(|p| &mut p.full),
             Kind::Services => self.services.as_mut().map(|p| &mut p.full),
+            Kind::Packages => self.packages.as_mut().map(|p| &mut p.full),
             Kind::Cron => self.cron.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
@@ -93,6 +100,7 @@ impl App {
             Some(Kind::Monitor) => self.monitor.as_ref().is_some_and(|p| p.full),
             Some(Kind::Docker) => self.docker.as_ref().is_some_and(|p| p.full),
             Some(Kind::Services) => self.services.as_ref().is_some_and(|p| p.full),
+            Some(Kind::Packages) => self.packages.as_ref().is_some_and(|p| p.full),
             Some(Kind::Cron) => self.cron.as_ref().is_some_and(|p| p.full),
             Some(Kind::Git) => self.git.as_ref().is_some_and(|p| p.full),
             Some(Kind::FailureLog) => self.faillog.as_ref().is_some_and(|p| p.full),
@@ -323,6 +331,7 @@ impl App {
             Kind::Monitor => self.handle_monitor_key(key),
             Kind::Docker => self.handle_docker_key(key),
             Kind::Services => self.handle_services_key(key),
+            Kind::Packages => self.handle_packages_key(key),
             Kind::Cron => self.handle_cron_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
@@ -346,6 +355,12 @@ impl App {
             }
             Kind::Docker => crate::docker_view::hint(width, menu),
             Kind::Services => crate::services_view::hint(width, menu),
+            Kind::Packages => {
+                let p = self.packages.as_ref();
+                let inside = p.is_some_and(PackagesPane::details);
+                let several = p.is_some_and(PackagesPane::several);
+                crate::packages_view::hint(width, menu, inside, several)
+            }
             Kind::Cron => crate::cron_view::hint(width, menu),
             Kind::Git => self
                 .git
@@ -424,6 +439,11 @@ impl App {
                         Some(log) => follow_view::render(frame, area, log, theme, &hint),
                         None => crate::services_view::render(frame, area, p, theme, &hint),
                     }
+                }
+            }
+            Kind::Packages => {
+                if let Some(p) = self.packages.as_mut() {
+                    crate::packages_view::render(frame, area, p, theme, &hint);
                 }
             }
             Kind::Cron => {

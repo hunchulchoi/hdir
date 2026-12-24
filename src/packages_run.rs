@@ -705,6 +705,128 @@ pub fn fetch(
     })
 }
 
+/// A package manager for tests: brew and apt answers, no process started.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    pub struct Fake {
+        pub managers: Mutex<Result<Vec<Manager>, PackagesError>>,
+        /// `brew info --json=v2 --installed`.
+        pub installed: Mutex<CmdOutput>,
+        /// `brew outdated --json=v2`.
+        pub outdated: Mutex<CmdOutput>,
+        /// `dpkg-query`.
+        pub apt: Mutex<String>,
+        /// The list commands of brew wait while this is set.
+        pub hold: AtomicBool,
+        /// How often a waiting command was stopped by its reader.
+        pub stopped: AtomicUsize,
+        pub asked: Mutex<Vec<String>>,
+        pub host: Option<String>,
+    }
+
+    pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
+        CmdOutput {
+            code: Some(code),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    /// brew's list of `(name, installed)` formulae.
+    pub fn formulae(list: &[(&str, &str)]) -> String {
+        let all: Vec<_> = list
+            .iter()
+            .map(|(n, v)| {
+                serde_json::json!({"name": n, "full_name": n, "linked_keg": v,
+                    "desc": format!("the {n} package")})
+            })
+            .collect();
+        serde_json::json!({"formulae": all, "casks": []}).to_string()
+    }
+
+    /// The `(name, newer)` answer of `brew outdated`.
+    pub fn newer(list: &[(&str, &str)]) -> String {
+        let all: Vec<_> = list
+            .iter()
+            .map(|(n, v)| serde_json::json!({"name": n, "current_version": v}))
+            .collect();
+        serde_json::json!({"formulae": all, "casks": []}).to_string()
+    }
+
+    impl Fake {
+        pub fn brew(installed: &[(&str, &str)], outdated: &[(&str, &str)]) -> Arc<Fake> {
+            Arc::new(Fake {
+                managers: Mutex::new(Ok(vec![Manager::Brew])),
+                installed: Mutex::new(out(0, &formulae(installed), "")),
+                outdated: Mutex::new(out(0, &newer(outdated), "")),
+                apt: Mutex::default(),
+                hold: AtomicBool::new(false),
+                stopped: AtomicUsize::new(0),
+                asked: Mutex::default(),
+                host: None,
+            })
+        }
+
+        pub fn asked(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    fn copy(o: &CmdOutput) -> CmdOutput {
+        CmdOutput {
+            code: o.code,
+            stdout: o.stdout.clone(),
+            stderr: o.stderr.clone(),
+        }
+    }
+
+    impl Runner for Fake {
+        fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
+            let line = argv.join(" ");
+            if argv[0] == "sh" {
+                return out(0, "100\n200\n", "");
+            }
+            if line == "brew --repository" {
+                return out(0, "/x\n", "");
+            }
+            self.asked.lock().unwrap().push(line.clone());
+            if argv[0] == "dpkg-query" {
+                return out(0, &self.apt.lock().unwrap(), "");
+            }
+            if argv[0] == "apt" {
+                return out(0, "", "");
+            }
+            if argv[0] != "brew" {
+                return out(1, "", "E: no");
+            }
+            while self.hold.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    self.stopped.fetch_add(1, Ordering::SeqCst);
+                    return out(1, "", "Error: stopped");
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if argv[1] == "info" {
+                copy(&self.installed.lock().unwrap())
+            } else {
+                copy(&self.outdated.lock().unwrap())
+            }
+        }
+
+        fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
+            self.managers.lock().unwrap().clone()
+        }
+
+        fn host(&self) -> Option<String> {
+            self.host.clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

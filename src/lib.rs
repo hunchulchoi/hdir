@@ -108,6 +108,7 @@ pub mod packages;
 pub mod packages_change;
 pub mod packages_run;
 pub mod packages_search;
+pub mod packages_view;
 pub mod palette;
 pub mod panel;
 pub mod panels_layout;

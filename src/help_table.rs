@@ -944,11 +944,12 @@ mod tests {
         }
     }
 
-    const VIEWS: [Context; 9] = [
+    const VIEWS: [Context; 10] = [
         Context::Search,
         Context::Cleanup,
         Context::Docker,
         Context::Services,
+        Context::Packages,
         Context::Cron,
         Context::Git,
         Context::Favorites,

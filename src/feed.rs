@@ -253,8 +253,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
-        Monitor | SystemMonitor | Docker | Services | Cron | Git | FailureLog | GoToPath
-        | CleanDownloads | Update => None,
+        Monitor | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog
+        | GoToPath | CleanDownloads | Update => None,
         // only the trash view has it
         EmptyTrash | SelectOlder => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -293,8 +293,8 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
         | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | PanelCount
-        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | Cron | Git
-        | FailureLog | GoToPath | FollowPause | FollowFilter | FollowFull | CycleColumns
+        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | Packages | Cron
+        | Git | FailureLog | GoToPath | FollowPause | FollowFilter | FollowFull | CycleColumns
         | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear
         | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
         | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde
