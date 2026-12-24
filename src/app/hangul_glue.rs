@@ -146,6 +146,13 @@ impl App {
         if let Some((dlg, _)) = &self.dialog {
             return !matches!(dlg, Dialog::Input { .. });
         }
+        // the job window reads its own letters as typed
+        if self.jobwin.is_open()
+            && let KeyCode::Char(c) = key.code
+            && super::jobwin_glue::window_letter(c).is_some()
+        {
+            return false;
+        }
         if self.palette.is_some() {
             return false;
         }

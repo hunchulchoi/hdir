@@ -3,6 +3,7 @@
 //! into a panel as a read-only [`Vfs`]. The decisions (paths, tree, plan)
 //! are in [`crate::archive`].
 
+use crate::job_window::Mark;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
@@ -854,6 +855,7 @@ impl<'a> Extractor<'a> {
 
     /// One entry is left out: counted, said, and its top-level item marked.
     fn skip(&mut self, rel: &Path, why: String) {
+        self.ctl.on_line(Mark::Skipped, rel);
         self.skipped += 1;
         self.warnings.push(why);
         if let Some(first) = rel.components().next() {
@@ -957,6 +959,7 @@ impl<'a> Extractor<'a> {
             Ok(_) => match self.ctl.on_conflict(&target) {
                 ConflictAction::Overwrite => replaces = true,
                 ConflictAction::Skip => {
+                    self.ctl.on_line(Mark::Skipped, &target);
                     self.skipped += 1;
                     self.mark_bad(&item.rel);
                     return Ok(());
@@ -1186,7 +1189,8 @@ pub fn extract(
         ));
     }
     let mut x = Extractor::new(dest, path, ctl, limits, plan);
-    for why in &plan.refused {
+    for (rel, why) in &plan.refused {
+        x.ctl.on_line(Mark::Skipped, rel);
         x.skipped += 1;
         x.warnings.push(why.clone());
     }
@@ -1632,6 +1636,8 @@ pub fn create_archive(
                         return Ok(None);
                     }
                     entries += 1;
+                    // an empty file reads nothing, and is still in the archive
+                    on_progress(&item.name, written);
                 }
             }
             zw.finish().map_err(|e| e.to_string())?;
@@ -1913,9 +1919,13 @@ mod tests {
         cancel: bool,
         bytes: u64,
         files: Vec<PathBuf>,
+        lines: Vec<(Mark, PathBuf)>,
     }
 
     impl OpControl for Ctl {
+        fn on_line(&mut self, mark: Mark, path: &Path) {
+            self.lines.push((mark, path.to_path_buf()));
+        }
         fn on_progress(&mut self, d: u64, _: &Path) {
             self.bytes += d;
         }
@@ -1960,6 +1970,81 @@ mod tests {
             Item::File("docs/sub/한글.txt", b"hangul"),
             Item::File("docs/sub/deep/x.bin", &[1, 2, 3]),
         ]
+    }
+
+    /// Merges into the folder already there and skips every file in the way.
+    struct Merging(Ctl);
+
+    impl OpControl for Merging {
+        fn on_progress(&mut self, d: u64, p: &Path) {
+            self.0.on_progress(d, p);
+        }
+        fn on_line(&mut self, mark: Mark, path: &Path) {
+            self.0.on_line(mark, path);
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn on_conflict(&mut self, d: &Path) -> ConflictAction {
+            if d.ends_with("docs") {
+                ConflictAction::Overwrite
+            } else {
+                ConflictAction::Skip
+            }
+        }
+    }
+
+    #[test]
+    fn lines_of_an_extraction_name_what_was_skipped() {
+        for (kind, name) in KINDS {
+            let t = tempfile::tempdir().unwrap();
+            let arc = t.path().join(name);
+            make(kind, &arc, &sample());
+            let dest = t.path().join("out");
+            // one file is there already, one has a folder in its place
+            fs::create_dir_all(dest.join("docs/it's a.txt")).unwrap();
+            fs::write(dest.join("top 파일.txt"), "OLD").unwrap();
+            let idx = read_index(&arc, kind, false, 1000).unwrap();
+            let names = ["docs".to_string(), "top 파일.txt".to_string()];
+            let mut plan = plan_extract(&idx, &[], &names, false);
+            plan.refused.push(("not taken".into(), "not taken".into()));
+            let mut ctl = Merging(Ctl::default());
+            extract(&arc, kind, &plan, &dest, &mut ctl, &Limits::default());
+            let lines = ctl.0.lines;
+            assert_eq!(lines.len(), 3, "{kind:?} {lines:?}");
+            assert!(
+                lines.iter().all(|l| l.0 == Mark::Skipped),
+                "{kind:?} {lines:?}"
+            );
+            for end in ["not taken", "top 파일.txt", "it's a.txt"] {
+                assert!(
+                    lines.iter().any(|l| l.1.ends_with(end)),
+                    "{kind:?} {end}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_entry_is_a_line_with_its_path_and_keeps_its_reason() {
+        for (kind, name) in KINDS {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join(name);
+            make(kind, &p, &[Item::File("a:b 한글.txt", b"x")]);
+            let dest = t.path().join("out");
+            std::fs::create_dir(&dest).unwrap();
+            let idx = read_index(&p, kind, false, 1000).unwrap();
+            let names = ["a:b 한글.txt".to_string()];
+            let plan = plan_extract(&idx, &[], &names, true);
+            let mut ctl = Merging(Ctl::default());
+            let report = extract(&p, kind, &plan, &dest, &mut ctl, &Limits::default());
+            assert_eq!(
+                ctl.0.lines,
+                [(Mark::Skipped, PathBuf::from("a:b 한글.txt"))],
+                "{kind:?}"
+            );
+            assert!(report.warnings[0].contains("Windows"), "{report:?}");
+        }
     }
 
     #[test]

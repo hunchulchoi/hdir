@@ -137,6 +137,15 @@ impl CleanupDelete {
     pub(super) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    /// Its job in the line.
+    pub(super) fn id(&self) -> JobId {
+        self.id
+    }
+
+    pub(super) fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// "moved, left alone and why, failed". `undo`: Ctrl+Z puts the items back;
@@ -348,7 +357,7 @@ impl App {
             .without_source_folder();
         let Some(id) = self.enqueue(plan) else {
             let moved = t("옮긴 항목 없음", "nothing was moved");
-            self.status = Some(format!("{} · {moved}", line_full()));
+            self.status = Some(format!("{} · {moved}", self.line_full()));
             return;
         };
         self.cleanup_delete = Some(CleanupDelete {

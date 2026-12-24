@@ -89,6 +89,9 @@ pub struct Config {
     /// `true` (default) or `false`: ask before quitting. Read leniently by
     /// [`resolve_confirm_quit`], so a wrong type never costs the rest.
     pub confirm_quit: Option<toml::Value>,
+    /// `true` (default) or `false`: the window of a long job opens by
+    /// itself. Read like `confirm_quit`.
+    pub job_window: Option<toml::Value>,
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
@@ -764,6 +767,8 @@ pub struct Settings {
     pub terminal: Option<String>,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
+    /// The `job_window` setting: a long job opens its window (default on).
+    pub job_window: bool,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
     /// The `splash` setting: show the start screen at startup (default on).
@@ -799,6 +804,18 @@ impl Settings {
             Mode::Classic => &self.classic,
             Mode::Dev => &self.dev,
         }
+    }
+}
+
+/// The `job_window` value, read like `confirm_quit`.
+fn resolve_job_window(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: job_window는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: job_window must be true or false, using the default (true)"
+        )),
     }
 }
 
@@ -911,6 +928,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let job_window = match resolve_job_window(config.job_window.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -997,6 +1021,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         ide,
         terminal,
         confirm_quit,
+        job_window,
         failure_log,
         splash,
         hangul_notice,
@@ -1749,6 +1774,30 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn job_window_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).job_window);
+        assert!(load_settings(None).job_window);
+        write_cfg(tmp.path(), "job_window = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.job_window && s.warnings.is_empty(), "{:?}", s.warnings);
+        for bad in ["\"off\"", "0", "[]"] {
+            write_cfg(
+                tmp.path(),
+                &format!("job_window = {bad}\nicons = \"nerd\"\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.job_window, "{bad}: stays on");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("job_window")),
+                "{bad}: {:?}",
+                s.warnings
+            );
+            assert_eq!(s.config.icons.as_deref(), Some("nerd"), "{bad}");
+        }
     }
 
     #[test]
