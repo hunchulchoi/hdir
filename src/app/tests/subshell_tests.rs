@@ -3,6 +3,7 @@
 
 use std::sync::Mutex;
 
+#[cfg(unix)]
 use super::ssh_panels::{connect_prod, env as ssh_env, out, script};
 use super::*;
 use crate::launcher::{Launcher, TargetOs};
@@ -170,6 +171,7 @@ fn a_question_that_waits_is_shown_instead() {
     assert!(calls(&fake).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_server_panel_gets_the_servers_login_shell() {
     let (_t, mut app, _ssh) = ssh_env();
@@ -188,6 +190,7 @@ fn a_server_panel_gets_the_servers_login_shell() {
     assert_eq!(app.status, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_gone_from_the_server_is_told() {
     let (_t, mut app, _ssh) = ssh_env();
@@ -200,6 +203,7 @@ fn a_folder_gone_from_the_server_is_told() {
     assert!(status.contains("/srv/data"), "{status}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dead_session_is_told_before_and_after() {
     let (_t, mut app, _ssh) = ssh_env();
@@ -224,6 +228,7 @@ fn the_window_front_end_opens_a_new_terminal_instead() {
     drop(t);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_window_front_end_cannot_on_a_server_yet() {
     let (_t, mut app, _ssh) = ssh_env();
