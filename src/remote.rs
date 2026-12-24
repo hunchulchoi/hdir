@@ -1161,6 +1161,7 @@ pub fn scp_argv(
     dst_dir: &Endpoint,
     mode: ScpMode,
 ) -> Result<Vec<OsString>, String> {
+    let alone;
     let mut v = vec![os("scp")];
     let (ctrl, port, a, b) = match (src, dst_dir) {
         (Endpoint::Local(_), Endpoint::Local(_)) => {
@@ -1183,10 +1184,16 @@ pub fn scp_argv(
                 return Err("remote to remote with different ports is unsupported".into());
             }
             v.push(os("-3"));
-            // Only share ControlPath when both ends use the same master.
-            let ctrl = (ts.control_path == td.control_path).then_some(*ts);
+            // Only share ControlPath when both ends use the same master;
+            // else say that none is, or the ssh config could turn it on.
+            let ctrl = if ts.control_path == td.control_path {
+                *ts
+            } else {
+                alone = ts.without_sharing();
+                &alone
+            };
             (
-                ctrl,
+                Some(ctrl),
                 ts.port,
                 remote_arg(ts, s, mode, true)?,
                 remote_arg(td, d, mode, false)?,
@@ -1876,6 +1883,30 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             assert!(at.is_some_and(|i| argv[i - 1] == "-o"), "{argv:?}");
             assert!(!argv.iter().any(|a| a == "-fN"), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_copy_between_servers_shares_only_when_both_ends_use_one_master() {
+        let shared = t(None);
+        let alone = shared.without_sharing();
+        let path = |a: &SshTarget, b: &SshTarget| {
+            let argv = scp_argv(
+                &Endpoint::Remote(a, b"/s"),
+                &Endpoint::Remote(b, b"/d"),
+                ScpMode::Sftp,
+            )
+            .unwrap();
+            let paths: Vec<String> = argv
+                .iter()
+                .filter_map(|x| x.to_str()?.strip_prefix("ControlPath="))
+                .map(str::to_string)
+                .collect();
+            paths
+        };
+        assert_eq!(path(&shared, &alone), ["none"]);
+        assert_eq!(path(&alone, &shared), ["none"]);
+        assert_eq!(path(&alone, &alone), ["none"]);
+        assert_eq!(path(&shared, &shared), ["/c/cm-1"]);
     }
 
     #[test]
@@ -2954,13 +2985,16 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
             ScpMode::Legacy,
         )
         .unwrap();
-        // distinct masters: no ControlPath (it would be applied to the wrong host)
+        // distinct masters: none is used (a path would be applied to the wrong
+        // host, and without one the ssh config could turn sharing on)
         assert_eq!(
             rr,
             v(&[
                 "scp",
                 "-3",
                 "-rp",
+                "-o",
+                "ControlPath=none",
                 "-o",
                 "BatchMode=yes",
                 "-o",

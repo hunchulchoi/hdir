@@ -1290,7 +1290,10 @@ fn without_sharing(
             if e == cancelled_msg() {
                 e
             } else {
-                format!("{e}\n{why}")
+                crate::tr!(
+                    "{e}\n{why}. 그 파일을 지우고 다시 연결하세요",
+                    "{e}\n{why}. Remove that file and connect again"
+                )
             }
         })?;
     }
@@ -1429,6 +1432,17 @@ pub fn start_master_at(
         match crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)? {
             crate::ssh_socket::Start::Ran(out) => out,
             crate::ssh_socket::Start::Unshared { why, logged_in } => {
+                // ahead of the password prompt: it will not be enough
+                if !logged_in && alone {
+                    let _ = writeln!(
+                        say,
+                        "{}",
+                        crate::tr!(
+                            "연결 공유 없이 접속합니다. 비밀번호만으로는 안 되고 키 인증(ssh-agent)이 필요합니다: {why}",
+                            "Connecting without sharing: a password is not enough, key auth (ssh-agent) is needed: {why}"
+                        )
+                    );
+                }
                 return without_sharing(why, logged_in || !alone, || {
                     start_master_at(cmd, &t.without_sharing(), None, alone, say)
                 });
@@ -2653,7 +2667,69 @@ mod tests {
             }
         });
         let e = start_master_without_a_terminal(&*f, &t, &AtomicBool::new(false)).unwrap_err();
-        assert!(e.contains("cm-0a"), "{e}");
+        let last = in_one_line(&e);
+        assert!(last.contains("cm-0a"), "{e}");
+        assert!(last.contains("지우") || last.contains("Remove"), "{e}");
+    }
+
+    /// The password is asked for after it was said what it will not do.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_without_sharing_is_announced_before_the_prompt() {
+        use std::sync::Mutex;
+        struct Said(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Said {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Prompt(Arc<Mutex<Vec<u8>>>, Mutex<Vec<String>>);
+        impl Cmd for Prompt {
+            fn run(&self, a: &[OsString]) -> CmdOutput {
+                let line = format!("controlpath {}\n", self.1.lock().unwrap()[0]);
+                match strs(a)[1].as_str() {
+                    "-G" => out(0, &line),
+                    _ => out(255, ""),
+                }
+            }
+            fn run_interactive(&self, _: &[OsString]) -> CmdOutput {
+                let so_far = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+                self.1.lock().unwrap().push(so_far);
+                out(0, "")
+            }
+        }
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let t = SshTarget {
+            control_path: dir.path().join("cm-%C"),
+            ..target()
+        };
+        let sock = dir.path().join("cm-0a");
+        std::fs::write(&sock, "x").unwrap();
+        for alone in [true, false] {
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let cmd = Prompt(said.clone(), Mutex::new(vec![sock.display().to_string()]));
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                start_master_at(&cmd, &t, None, alone, &mut Said(said.clone()))
+            })
+            .unwrap();
+            let prompts = cmd.1.lock().unwrap()[1..].to_vec();
+            if alone {
+                let [before] = prompts.as_slice() else {
+                    panic!("{prompts:?}");
+                };
+                assert!(before.contains("without sharing"), "{before}");
+                assert!(before.contains("key auth"), "{before}");
+                assert!(before.contains("cm-0a"), "{before}");
+            } else {
+                assert!(prompts.is_empty(), "{prompts:?}");
+                let said = String::from_utf8(said.lock().unwrap().clone()).unwrap();
+                assert!(!said.contains("without sharing"), "{said}");
+            }
+        }
     }
 
     #[test]

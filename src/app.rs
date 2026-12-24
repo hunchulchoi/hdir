@@ -490,19 +490,31 @@ impl ConnectJob {
     }
 }
 
+/// Why the socket of `job` is not to be used, asking ssh for its name.
+fn blocked_socket(cmd: &dyn Cmd, job: &mut ConnectJob) -> Option<String> {
+    #[cfg(unix)]
+    if remote::uses_master(&job.target) {
+        let socket = crate::ssh_socket::socket_of(cmd, &job.target);
+        let why = crate::ssh_socket::blocked(socket.as_deref());
+        job.socket = Some(socket);
+        return why;
+    }
+    let _ = (cmd, job);
+    None
+}
+
 /// Whether another hdir was starting the master of `job`, and has made it
 /// (the login on the terminal would have to wait for it otherwise).
 fn another_made_master(cmd: &dyn Cmd, job: &mut ConnectJob) -> bool {
     #[cfg(unix)]
     if remote::uses_master(&job.target) {
-        let (up, socket) = crate::ssh_socket::another_made_one(
+        return crate::ssh_socket::another_made_one(
             cmd,
             &job.target,
+            job.socket.as_ref().and_then(Option::as_deref),
             crate::ssh_socket::LOCK_WAIT,
             &job.cancel,
         );
-        job.socket = Some(socket);
-        return up;
     }
     let _ = (cmd, job);
     false
@@ -8510,9 +8522,27 @@ impl App {
                     });
                     return;
                 }
-                if !session::master_alive(&*cmd, &job.target) {
+                // what sits where hdir's socket is to be is not asked: it
+                // may answer, and is no master of hdir's
+                let blocked = blocked_socket(&*cmd, &mut job);
+                if let Some(why) = &blocked
+                    && matches!(job.kind, ConnectKind::Reconnect(_))
+                {
+                    // said before any login
+                    let result = job
+                        .take_sharing(session::Sharing::Without(why.clone()))
+                        .map(|()| ConnectDone::Revived);
+                    let _ = tx.send(ConnectMsg::Done {
+                        idx,
+                        attempt,
+                        result,
+                        note: None,
+                    });
+                    return;
+                }
+                if blocked.is_some() || !session::master_alive(&*cmd, &job.target) {
                     if !batch {
-                        if !another_made_master(&*cmd, &mut job) {
+                        if blocked.is_some() || !another_made_master(&*cmd, &mut job) {
                             let _ = tx.send(ConnectMsg::NeedAuth(job));
                             return;
                         }
@@ -8549,8 +8579,8 @@ impl App {
             let result = result.map_err(|e| {
                 if let Some(why) = &job.unshared {
                     crate::tr!(
-                        "{e} · 연결 공유를 쓸 수 없어 키 인증(ssh-agent)이 필요함: {why}",
-                        "{e} · key auth (ssh-agent) is required without connection sharing: {why}"
+                        "{e} · 연결 공유를 쓸 수 없어 키 인증(ssh-agent)이 필요함: {why}. 그 파일을 지우고 다시 연결하세요",
+                        "{e} · key auth (ssh-agent) is required without connection sharing: {why}. To share again, remove that file and reconnect"
                     )
                 } else if !job.target.control_path.as_os_str().is_empty() {
                     e
@@ -34896,6 +34926,7 @@ mod tests {
             assert!(!app.panels[1].location.is_remote());
             let said = app.status.clone().unwrap_or_default();
             assert!(said.contains("cm-0a"), "{said}");
+            assert!(said.contains("지우") || said.contains("remove"), "{said}");
             assert!(
                 !said.contains("ssh on this OS") && !said.contains("이 OS"),
                 "{said}"
@@ -34936,12 +34967,48 @@ mod tests {
             std::fs::write(&sock, "x").unwrap();
             press(&mut app, KeyCode::Enter);
             wait_remote(&mut app);
-            run_master_ok(&mut app);
-            wait_remote(&mut app);
+            // said at once: no password is asked for in vain
+            assert!(!app.has_pending_master(), "{:?}", app.status);
             let said = app.status.clone().unwrap_or_default();
             assert!(said.contains("cm-0a"), "{said}");
             assert!(said.contains("다시") || said.contains("again"), "{said}");
             assert!(f.interactive.lock().unwrap().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_reconnect_without_a_terminal_does_not_log_in_to_a_blocked_socket() {
+            let (_t, mut app, f) = env();
+            let (_d, sock) = blocked_socket(&mut app, &f);
+            std::fs::remove_file(&sock).unwrap();
+            app.log_in_without_a_terminal();
+            connect_prod(&mut app);
+            f.down.store(true, Ordering::SeqCst);
+            app.reload_panel(1, None);
+            wait_remote(&mut app);
+            f.down.store(false, Ordering::SeqCst);
+            f.master_up.store(false, Ordering::SeqCst);
+            std::fs::write(&sock, "x").unwrap();
+            f.calls.lock().unwrap().clear();
+            press(&mut app, KeyCode::Enter);
+            wait_remote(&mut app);
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains("다시") || said.contains("again"), "{said}");
+            let calls = f.calls.lock().unwrap();
+            assert!(calls.is_empty(), "{calls:?}");
+        }
+
+        /// Something that answers there is not a master of hdir's.
+        #[cfg(unix)]
+        #[test]
+        fn a_blocked_socket_that_answers_is_not_shared() {
+            let (_t, mut app, f) = env();
+            let (_d, _sock) = blocked_socket(&mut app, &f);
+            connect_prod(&mut app);
+            assert!(app.has_pending_master(), "{:?}", app.status);
+            run_master_ok(&mut app);
+            wait_remote(&mut app);
+            assert_connected_alone(&app, &f);
         }
 
         #[test]

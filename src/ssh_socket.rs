@@ -163,6 +163,31 @@ fn probe(path: &Path) -> Probe {
 const REFUSALS: usize = 3;
 const APART: Duration = Duration::from_millis(300);
 
+/// Whether `m` is something else than a socket of user `uid`: not to be
+/// removed, and no master of hdir's even if it answers.
+fn foreign(m: &std::fs::Metadata, uid: u32) -> bool {
+    !m.file_type().is_socket() || m.uid() != uid
+}
+
+/// Why the socket at `path` is not to be used at all. Nothing there, or what
+/// cannot be looked at, is no reason.
+pub fn blocked(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| foreign(&m, uid))
+        .then(|| taken(path))
+}
+
+fn taken(path: &Path) -> String {
+    crate::tr!(
+        "연결 소켓 자리에 다른 것이 있음: {}",
+        "something else is at the connection socket: {}",
+        path.display()
+    )
+}
+
 /// Remove the socket at `path` if it is of user `uid` and refuses
 /// connections. Anything else stays: a live socket, a file, a symlink.
 pub fn clear_stale(path: &Path, uid: u32) -> io::Result<Found> {
@@ -188,7 +213,7 @@ pub fn clear_stale_with(
     let Some(seen) = look()? else {
         return Ok(Found::Nothing);
     };
-    if !seen.file_type().is_socket() || seen.uid() != uid {
+    if foreign(&seen, uid) {
         return Ok(Found::Taken);
     }
     for n in 0..REFUSALS {
@@ -275,7 +300,7 @@ pub fn lock_socket(path: &Path, wait: Duration, cancel: &AtomicBool) -> Result<S
 }
 
 /// The socket of `t` as ssh will name it (`%C` expanded), if it is ours.
-fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
+pub fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
     let out = cmd.run(&config_argv(t));
     parse_control_path(&out.stdout).filter(|p| out.code == Some(0) && is_ours(p, &t.control_path))
 }
@@ -283,15 +308,16 @@ fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
 /// Start a master with `login` on the argv `argv` (`ssh ...`), with what ssh
 /// logged added to the stderr of the result.
 ///
-/// Under the lock of the socket: a master that answers is enough; a socket
-/// that refuses is removed; where something that is no socket of ours sits,
-/// nothing is started and the connection is to do without sharing. A start
-/// after which no master answers is an error.
+/// Under the lock of the socket: where something that is no socket of ours
+/// sits, nothing is asked or started and the connection is to do without
+/// sharing. Else a master that answers is enough, and a socket that refuses is
+/// removed. A start after which the check says no master is there is an error;
+/// a check that runs out of time says nothing: no error and no kill for it.
 /// Without the lock (another holds it for long, or the file system has none),
 /// or with a socket that could not be told dead or not be removed, nothing is
-/// removed and ssh logs in all the same; if it then says it shares nothing and
-/// no master answers, the connection is to do without sharing. An ssh that
-/// says it shares nothing is killed in every case.
+/// removed and ssh logs in all the same. An ssh that says it shares nothing is
+/// killed in every case, and unless a master answered, the connection is then
+/// to do without sharing.
 pub fn guarded_start(
     cmd: &dyn Cmd,
     t: &SshTarget,
@@ -309,6 +335,13 @@ pub fn guarded_start(
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled_msg().to_string());
     }
+    // ahead of the check: what answers through it is not to be taken up
+    if let Some(why) = blocked(socket.as_deref()) {
+        return Ok(Start::Unshared {
+            why,
+            logged_in: false,
+        });
+    }
     if cmd.run_within(&check_argv(t), terms.check).code == Some(0) {
         return Ok(Start::Ran(CmdOutput {
             code: Some(0),
@@ -321,13 +354,10 @@ pub fn guarded_start(
         match clear_stale(path, uid) {
             Ok(Found::Nothing | Found::Removed) => {}
             Ok(Found::Live) | Err(_) => held = false,
+            // (put there since the look above)
             Ok(Found::Taken) => {
                 return Ok(Start::Unshared {
-                    why: crate::tr!(
-                        "연결 소켓 자리에 다른 것이 있음: {}",
-                        "something else is at the connection socket: {}",
-                        path.display()
-                    ),
+                    why: taken(path),
                     logged_in: false,
                 });
             }
@@ -351,8 +381,10 @@ pub fn guarded_start(
     }
     let refused = multiplexing_refused(&out.stderr);
     // (another's master may serve beside an ssh that was refused)
-    let alive = cmd.run_within(&check_argv(t), terms.check).code == Some(0);
-    let failed = held && !alive;
+    // only a clear no: a check that ran out of time (no code) says nothing,
+    // and a busy computer must not cost a healthy master
+    let check = cmd.run_within(&check_argv(t), terms.check).code;
+    let failed = held && check.is_some_and(|c| c != 0);
     if (refused || failed)
         && let Some(kill) = log.as_deref().and_then(|l| stray_kill_argv(uid, l))
     {
@@ -366,7 +398,8 @@ pub fn guarded_start(
         ));
     }
     // (without the lock: nobody can tell whose doing it is, so no error)
-    if refused && !alive {
+    // (another's master counts only when it was heard from)
+    if refused && check != Some(0) {
         return Ok(Start::Unshared {
             why: crate::tr!(
                 "ssh가 연결 소켓을 쓰지 못함: {}",
@@ -380,19 +413,20 @@ pub fn guarded_start(
 }
 
 /// For a worker, ahead of a login on the terminal (which must not wait): when
-/// another is starting the master of `t`, wait for it. Whether there is one
-/// now, and the socket of `t` as far as `ssh -G` names it.
+/// another is starting the master of `t`, at `socket`, wait for it. Whether
+/// there is one now.
 pub fn another_made_one(
     cmd: &dyn Cmd,
     t: &SshTarget,
+    socket: Option<&Path>,
     wait: Duration,
     cancel: &AtomicBool,
-) -> (bool, Option<PathBuf>) {
-    let Some(path) = socket_of(cmd, t) else {
-        return (false, None);
+) -> bool {
+    let Some(path) = socket else {
+        return false;
     };
-    let waited = lock_socket(&path, wait, cancel).is_ok_and(|l| l.waited);
-    (waited && master_alive(cmd, t), Some(path))
+    let waited = lock_socket(path, wait, cancel).is_ok_and(|l| l.waited);
+    waited && master_alive(cmd, t)
 }
 
 #[cfg(test)]
@@ -899,6 +933,58 @@ mod tests {
         assert_eq!(pkills(&f).len(), 1);
     }
 
+    /// ssh whose master answers no check after the login in time.
+    fn slow_check(sock: PathBuf) -> Arc<FakeCmd> {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        FakeCmd::new(move |a| {
+            if a.iter().any(|x| x == "-G") {
+                ok(&format!("controlpath {}\n", sock.display()))
+            } else if a.iter().any(|x| x == "-O") {
+                match asked.fetch_add(1, Ordering::SeqCst) {
+                    0 => code(255),
+                    _ => CmdOutput::default(),
+                }
+            } else {
+                ok("")
+            }
+        })
+    }
+
+    #[test]
+    fn a_check_that_runs_out_of_time_neither_kills_nor_fails() {
+        let d = dir();
+        let f = slow_check(d.path().join("cm-a"));
+        let out = start(&f, &target(d.path()), |_| ok(""));
+        assert_eq!(out.map(|o| o.code), Ok(Some(0)));
+        assert!(pkills(&f).is_empty(), "{:?}", pkills(&f));
+    }
+
+    /// The ssh that said it shares nothing is still the one to go, and with
+    /// no master heard from, nothing is shared.
+    #[test]
+    fn a_refused_ssh_with_no_answer_in_time_is_killed_and_nothing_is_shared() {
+        let d = dir();
+        let f = slow_check(d.path().join("cm-a"));
+        let (why, logged_in) = unshared(&f, &target(d.path()), |_| {
+            fail(
+                0,
+                "ControlSocket x already exists, disabling multiplexing\n",
+            )
+        });
+        assert!(why.contains("cm-a") && logged_in, "{why}");
+        assert_eq!(pkills(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_symlink_to_a_live_master_is_not_taken_up() {
+        let d = dir();
+        let (real, p) = (d.path().join("real"), d.path().join("cm-a"));
+        let _up = UnixListener::bind(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &p).unwrap();
+        let (why, logged_in) = unshared(&ssh(p), &target(d.path()), |_| panic!("no start"));
+        assert!(why.contains("cm-a") && !logged_in, "{why}");
+    }
+
     #[test]
     fn a_socket_that_listens_but_does_not_answer_does_not_stop_the_login() {
         let d = dir();
@@ -967,9 +1053,11 @@ mod tests {
         let _held = lock_socket(&p, Duration::ZERO, &go).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (f, c) = (ssh(p.clone()), cancel.clone());
+        let sock = p.clone();
         let begun = Instant::now();
-        let waiter =
-            std::thread::spawn(move || another_made_one(&*f, &t, Duration::from_secs(60), &c).0);
+        let waiter = std::thread::spawn(move || {
+            another_made_one(&*f, &t, Some(&sock), Duration::from_secs(60), &c)
+        });
         until_waited_for(&p);
         assert!(!waiter.is_finished());
         cancel.store(true, Ordering::Relaxed);
@@ -1068,21 +1156,24 @@ mod tests {
         let f = ssh(p.clone());
         let go = AtomicBool::new(false);
         // nobody to wait for
-        assert_eq!(
-            another_made_one(&*f, &t, Duration::from_secs(20), &go),
-            (false, Some(p.clone()))
-        );
+        assert!(!another_made_one(
+            &*f,
+            &t,
+            Some(&p),
+            Duration::from_secs(20),
+            &go
+        ));
         let held = take(&p);
-        let (f2, t2) = (f.clone(), t.clone());
+        let (f2, t2, p2) = (f.clone(), t.clone(), p.clone());
         let waiter = std::thread::spawn(move || {
             let go = AtomicBool::new(false);
-            another_made_one(&*f2, &t2, Duration::from_secs(20), &go)
+            another_made_one(&*f2, &t2, Some(&p2), Duration::from_secs(20), &go)
         });
         until_waited_for(&p);
         assert!(!waiter.is_finished());
         let _up = UnixListener::bind(&p).unwrap();
         drop(held);
-        assert!(waiter.join().unwrap().0);
+        assert!(waiter.join().unwrap());
     }
 
     /// The real `pkill`: it takes the marked process and no other. Where
