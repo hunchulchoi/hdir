@@ -36,9 +36,9 @@ pub(super) struct Writing {
     /// A commit that is signed, to be made once the terminal is free, and the
     /// top of its repository.
     pub(super) sign: Option<(Order, PathBuf)>,
-    /// What came of it when hdir has to end right after it, and whether all
-    /// is well: the screen never shows it.
-    last: Option<(String, bool)>,
+    /// What came of it when hdir has to end right after it, which the screen
+    /// never shows (`None`: a box says it), and whether all is well.
+    last: Option<(Option<String>, bool)>,
     /// The folder of the file that an editor has the text of the form in, or
     /// is to get; it goes with this.
     pub(super) editing: Option<tempfile::TempDir>,
@@ -214,7 +214,7 @@ impl App {
             if matches!(self.dialog, Some((_, PendingAction::GitStop))) {
                 self.dialog = None;
             }
-            self.git_write_ended(job.order, job.top, end);
+            let _ = self.git_write_ended(job.order, job.top, end);
         }
         let says = self.git_write.job.as_ref().map(|job| {
             let took = now.saturating_duration_since(job.since);
@@ -332,10 +332,11 @@ impl App {
         match (outcome, end) {
             (_, Some(end)) => {
                 let well = matches!(&end, End::Committed(made) if made.clean);
-                self.git_write_ended(order, top, end);
+                let told = self.git_write_ended(order, top, end);
                 if interrupted() {
-                    let status = self.status.clone();
-                    self.git_write.last = status.map(|status| (status, well));
+                    // (a question that nobody answers now: not made)
+                    let told = told.unwrap_or_else(|| Some(not_made().into()));
+                    self.git_write.last = Some((told, well));
                 }
             }
             (Err(e), None) => {
@@ -346,13 +347,15 @@ impl App {
         }
     }
 
-    fn git_write_ended(&mut self, order: Order, top: PathBuf, end: End) {
+    /// `None`: there is something to ask first. Else what came of it, or
+    /// `Some(None)` where a box says that.
+    fn git_write_ended(&mut self, order: Order, top: PathBuf, end: End) -> Option<Option<String>> {
         if matches!(
             end,
             End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) | End::Sign
         ) {
             self.git_write.asks = Some((order, top, end));
-            return;
+            return None;
         }
         let order = &order;
         if let Some(pane) = self.git.as_mut()
@@ -371,7 +374,7 @@ impl App {
             | End::AskFolders(_)
             | End::AskDownload(_)
             | End::Form(_)
-            | End::Sign => return,
+            | End::Sign => return None,
             End::Committed(made) => {
                 if made.clean || made.ours {
                     self.git_write.drafts.remove(&top);
@@ -452,6 +455,7 @@ impl App {
                 lock.map(|lock| vec![left_behind(&lock)]),
             ),
         };
+        let boxed = said.is_some();
         if let Some(said) = said {
             let failure = crate::fail_box::Failure::new(title, &status, said);
             match kept {
@@ -462,10 +466,12 @@ impl App {
             }
         }
         let mut status = crate::compare_view::sanitize(&status);
+        let told = (!boxed).then(|| status.clone());
         if self.git_write.drafts.contains_key(&top) && order.commit.is_some() {
             status += t(" · 쓴 글은 c에 남아 있음", " · c has the text you typed");
         }
         self.status = Some(status);
+        Some(told)
     }
 
     fn open_commit_form(&mut self, top: PathBuf, ready: Ready) {
@@ -526,7 +532,9 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         let runner = Arc::clone(&self.editor_runner);
+        let held = crate::term::ChildInterrupts::hold();
         let outcome = suspend(&mut || runner(argv));
+        drop(held);
         let now = self.mono_ms();
         let Some(open) = self.git_write.form.as_mut() else {
             return;
@@ -567,19 +575,23 @@ impl App {
         if let Some(note) = note {
             open.form.error = Some(note.into());
         }
-        // what the form does not have is not thrown away
-        if !whole && std::fs::read(&file).is_ok_and(|saved| saved != given.as_bytes()) {
-            let _ = dir.keep();
-            let why = open.form.error.take().unwrap_or_default();
-            let file = file.display();
-            open.form.error = Some(crate::tr!(
-                "{why}. 편집한 글: {file}",
-                "{why}. What was edited: {file}"
-            ));
-        }
+        // what the form does not have is not thrown away: it may also be in
+        // a file that an editor which was killed has beside it
+        let same = std::fs::read(&file).is_ok_and(|saved| saved == given.as_bytes());
+        let alone = std::fs::read_dir(dir.path()).is_ok_and(|all| all.count() == 1);
+        let kept = (!whole && !(same && alone)).then(|| {
+            let why = open.form.error.clone().unwrap_or_default();
+            let folder = crate::compare_view::sanitize(&dir.keep().display().to_string());
+            let title = t("편집한 글을 남겨 둠", "What was edited is kept");
+            // (a box has room for the path, and stays)
+            crate::fail_box::Failure::new(title, why, vec![folder])
+        });
         let (top, draft) = (open.top.clone(), open.form.draft());
         self.git_write.drafts.insert(top, draft);
         self.status = None;
+        if let Some(kept) = kept {
+            self.tell_failure(kept);
+        }
     }
 
     pub(super) fn handle_commit_form_key(&mut self, key: KeyEvent) {
@@ -745,12 +757,17 @@ impl App {
     pub(super) fn quit_git_write(&mut self, end: Instant, err: &mut dyn std::io::Write) -> bool {
         let Some(job) = self.git_write.job.take() else {
             let last = self.git_write.last.take();
-            // (it was to be made in the terminal next)
-            let never = (self.git_write.sign.take()).map(|_| (not_made().to_string(), false));
+            // it was to be made in the terminal next, or after a question
+            let asks = self.git_write.asks.take();
+            let waits = self.git_write.sign.take().is_some()
+                || asks.is_some_and(|(order, ..)| order.commit.is_some());
+            let never = waits.then(|| (Some(not_made().to_string()), false));
             let Some((text, well)) = last.or(never) else {
                 return true;
             };
-            let _ = writeln!(err, "hdir: {text}");
+            if let Some(text) = text {
+                let _ = writeln!(err, "hdir: {text}");
+            }
             return well;
         };
         job.stop();

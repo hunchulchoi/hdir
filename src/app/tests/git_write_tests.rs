@@ -1186,15 +1186,30 @@ fn an_editor_that_failed_or_saved_no_text_changes_nothing() {
         let error = error.unwrap();
         assert!(error.contains(told), "{error}");
         // what was written and not taken is still there
-        let kept = error
-            .split_once("편집한 글: ")
-            .map(|(_, file)| PathBuf::from(file));
+        let kept = kept_folder(&mut app);
         assert_eq!(kept.is_some(), bytes != b"t\n", "{error}");
-        if let Some(file) = kept {
+        if let Some(folder) = kept {
+            let file = folder.join("COMMIT_EDITMSG");
             assert_eq!(std::fs::read(&file).unwrap(), bytes);
-            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::remove_dir_all(folder).unwrap();
         }
     }
+    // killed: only the file beside it has the text
+    let killed = |argv: &[OsString]| {
+        std::fs::write(Path::new(argv.last().unwrap()).with_extension("swp"), "x").unwrap();
+        Err("killed".into())
+    };
+    in_the_editor(&mut app, Arc::new(killed));
+    let folder = kept_folder(&mut app).unwrap();
+    assert!(folder.join("COMMIT_EDITMSG.swp").exists());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// The folder that the box names, which is closed.
+fn kept_folder(app: &mut App) -> Option<PathBuf> {
+    let (boxes, _) = app.fail_box.take();
+    let kept = boxes.iter().find(|f| f.title.contains("남겨"))?;
+    Some(PathBuf::from(&kept.details[0]))
 }
 
 /// The window has no terminal to give.
@@ -1355,6 +1370,8 @@ fn an_interrupt_before_git_has_the_terminal_makes_no_commit() {
     assert!(!app.quit_git_write(Instant::now(), &mut err));
     let err = String::from_utf8(err).unwrap();
     assert!(err.contains("커밋"), "{err}");
+    // (hdir ends: nothing has it any more)
+    assert!(!err.contains("남아 있음"), "{err}");
 }
 
 /// Nothing else is staged between the last question and the terminal, and
