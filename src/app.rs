@@ -36,6 +36,7 @@ use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
 use crate::git_view::GitPane;
+use crate::help_table;
 use crate::monitor_view::{self, MonitorPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
@@ -2995,18 +2996,20 @@ impl App {
     }
 
     /// The help box: a searchable modal over the current screen.
-    fn open_help_box(&mut self, title: &str, lines: Vec<String>) {
+    fn open_help_box(&mut self, title: &str, sections: Vec<help_table::Section>) {
         self.status = None;
         self.invalidate_probe();
-        self.screen = Some(TextScreen::help(title, lines, String::new()));
+        self.screen = Some(TextScreen::table(title, sections, String::new(), true));
     }
 
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
-        let mut lines = screen::help_lines(&self.settings.keymap);
-        self.add_leader_help(&mut lines, Context::Panel);
-        lines.extend(crate::leader::help_other_views(&self.settings.leader));
-        self.open_help_box(crate::i18n::t("도움말", "Help"), lines);
+        let mut leader = Vec::new();
+        self.add_leader_help(&mut leader, Context::Panel);
+        leader.extend(crate::leader::help_other_views(&self.settings.leader));
+        let mut sections = screen::help_sections(&self.settings.keymap);
+        sections.extend(help_table::parse(&leader));
+        self.open_help_box(crate::i18n::t("도움말", "Help"), sections);
     }
 
     /// Config file location plus the current bindings.
@@ -3021,9 +3024,13 @@ impl App {
             .preset
             .clone()
             .unwrap_or_else(|| "mdir".to_string());
-        let lines =
-            screen::key_settings_lines(path.as_deref(), exists, &preset, &self.settings.keymap);
-        self.open_screen(crate::i18n::t("키 설정", "Key settings"), lines);
+        let sections =
+            screen::key_settings_sections(path.as_deref(), exists, &preset, &self.settings.keymap);
+        self.status = None;
+        self.invalidate_probe();
+        let title = crate::i18n::t("키 설정", "Key settings");
+        let page = TextScreen::table(title, sections, self.close_hint(), false);
+        self.screen = Some(page);
     }
 
     pub fn open_warnings(&mut self) {
@@ -12742,11 +12749,10 @@ impl App {
 
     /// F1 inside the viewer: help for the viewer keys only.
     fn open_viewer_help(&mut self) {
-        let mut lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
-        self.add_leader_help(&mut lines, Context::Viewer);
-        lines.push(String::new());
-        lines.extend(screen::log_filter_help_lines());
-        self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
+        let mut leader = Vec::new();
+        self.add_leader_help(&mut leader, Context::Viewer);
+        let sections = screen::viewer_help_sections(&self.settings.keymap, &leader);
+        self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections);
     }
 
     fn handle_viewer_key(&mut self, key: KeyEvent) {
@@ -17876,7 +17882,7 @@ mod tests {
             rows[1]
         );
         assert!(rows[3].contains("도움말"), "{}", rows[3]);
-        assert!(rows[4].contains("[패널]"), "{}", rows[4]);
+        assert!(rows[4].contains("─ 패널 ─"), "{}", rows[4]);
     }
 
     #[test]
@@ -17940,8 +17946,13 @@ mod tests {
         press(&mut app, KeyCode::Down);
         assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
         press(&mut app, KeyCode::End);
-        let s = app.screen.as_ref().unwrap();
-        assert_eq!(s.scroll, s.shown().len() - 9);
+        // by drawn lines: the box's bottom border says "last/total"
+        let end = app.screen.as_ref().unwrap().scroll;
+        let at = format!(" {0}/{0} ", end + 9);
+        let text = draw_text(&mut app, 80, 12);
+        assert!(end > 0 && text.contains(&at), "{at}: {text}");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen.as_ref().unwrap().scroll, end);
         press(&mut app, KeyCode::Home);
         assert_eq!(app.screen.as_ref().unwrap().scroll, 0);
     }
