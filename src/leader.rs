@@ -1918,6 +1918,23 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_of_the_git_pane_can_be_put_in_its_menu_only() {
+        for c in ['g', 'h', 'b', 's'] {
+            let name = Cmd::Letter(c).name();
+            assert_eq!(Cmd::from_name(&name), Some(Cmd::Letter(c)));
+        }
+        for bad in ["key_", "key_hh", "key"] {
+            assert_eq!(Cmd::from_name(bad), None, "{bad}");
+        }
+        let (l, w) = build(&cfg("[keys.leader_git]\ny = \"key_h\"\nz = \"key_q\"\n\
+             [keys.leader]\ny = \"key_h\"\n[keys.leader_viewer]\nz = \"key_h\"\n"));
+        assert_eq!(cmd_at(&l, Context::Git, "y"), Some(Cmd::Letter('h')));
+        assert_eq!(cmd_at(&l, Context::Git, "z"), None);
+        assert_eq!(l.viewer.get('z'), None);
+        assert_eq!(w.len(), 3, "{w:?}");
+    }
+
+    #[test]
     fn every_default_entry_fits_its_menu() {
         for (ctx, _) in MENUS {
             let g = Leader::default_menu(ctx).unwrap();

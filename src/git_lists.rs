@@ -77,12 +77,13 @@ pub enum Tone {
     Dim,
 }
 
-/// Read the list `what`. Blocking.
+/// Read the list `what`, of a history `count` commits. Blocking.
 pub fn read(
     reader: &Reader,
     repo: &Repo,
     what: &What,
     head: &Head,
+    count: usize,
     stop: &dyn Fn() -> bool,
 ) -> Result<Data, Trouble> {
     Ok(match what {
@@ -92,7 +93,7 @@ pub fn read(
         }
         What::Log { tip: Some(tip), .. } => Data::Log {
             tip: Some(tip.clone()),
-            list: reader.log(repo, tip, 0, stop)?,
+            list: reader.log(repo, tip, 0, count, stop)?,
         },
         What::Log { tip: None, .. } => {
             let tip = match head {
@@ -106,7 +107,7 @@ pub fn read(
                 }
             };
             let list = match &tip {
-                Some(tip) => reader.log(repo, tip, 0, stop)?,
+                Some(tip) => reader.log(repo, tip, 0, count, stop)?,
                 // (git fails to list no commits)
                 None => Listed {
                     items: Vec::new(),

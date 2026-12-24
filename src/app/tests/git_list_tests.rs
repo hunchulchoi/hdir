@@ -74,6 +74,9 @@ fn h_lists_the_commits_and_enter_goes_down_to_a_diff() {
     };
     assert!(at("third") < at("second") && at("second") < at("첫 커밋"));
     assert!(shown.contains(&format!(" {} 01-02-05 third", hash(d, "HEAD"))));
+    go(&mut app, "\n");
+    assert!(screen(&mut app, 120, 24).contains("A  sub/한글.txt"));
+    go(&mut app, "<");
     // down into `second`
     go(&mut app, "v\n");
     let (new, old) = (hash(d, "HEAD~1"), hash(d, "HEAD~2"));
@@ -231,16 +234,27 @@ fn the_history_is_read_on_as_the_cursor_goes_down() {
     for i in ["0003", "0002"] {
         assert_eq!(shown.matches(&format!("no {i}")).count(), 1, "{shown}");
     }
-    // `r` finds it, and starts over
+    // `r` finds it, reads as much as there was, and stays on the commit
     go(&mut app, "r");
-    assert_eq!(rows(&app), 200);
+    assert_eq!(rows(&app), 451);
+    assert!(screen(&mut app, 120, 24).contains(" · t · no 0001"));
     press(&mut app, KeyCode::Home);
     assert!(screen(&mut app, 120, 24).contains("meanwhile"));
-    // nothing new: what was read stays
-    press(&mut app, KeyCode::End);
-    loaded(&mut app);
-    go(&mut app, "r");
-    assert_eq!(rows(&app), 400);
+}
+
+/// Only going down reads on, and before the last line is reached.
+#[test]
+fn going_down_near_the_end_reads_on_and_going_up_does_not() {
+    let Some(tmp) = repo() else { return };
+    many(tmp.path(), 450);
+    let mut app = open(tmp.path());
+    let reads = |app: &App| app.git.as_ref().unwrap().loading();
+    go(&mut app, "h/no 030\n");
+    assert_eq!(app.git.as_ref().unwrap().rows_for_test(), 10);
+    press(&mut app, KeyCode::Up);
+    assert!(!reads(&app));
+    press(&mut app, KeyCode::Down);
+    assert!(reads(&app));
 }
 
 /// A filter that matches nothing reads one more part for each key, not all
@@ -251,9 +265,9 @@ fn a_filter_reads_no_more_than_a_key_asks_for() {
     many(tmp.path(), 450);
     let mut app = open(tmp.path());
     go(&mut app, "h/no 0010\n");
-    assert!(screen(&mut app, 120, 24).contains("맞는 것 없음"));
+    assert!(screen(&mut app, 120, 24).contains("읽은 200개에는 없음 · ↓"));
     go(&mut app, "v");
-    assert!(screen(&mut app, 120, 24).contains("맞는 것 없음"));
+    assert!(screen(&mut app, 120, 24).contains("읽은 400개에는 없음 · ↓"));
     go(&mut app, "v");
     assert!(screen(&mut app, 120, 24).contains(" no 0010"));
     // the filter is of this list alone
@@ -296,6 +310,9 @@ fn b_lists_the_branches_and_enter_shows_the_history_of_one() {
     ] {
         assert!(shown.contains(want), "{want}\n{shown}");
     }
+    // the day is the one of the history
+    let old = shown.lines().find(|l| l.contains("   old ")).unwrap();
+    assert!(old.contains("01-02-03"), "{old}");
     stand_on(&mut app, "other · 다른 작업 폴더에서 씀");
     stand_on(&mut app, "old · ");
     go(&mut app, "\n");
@@ -360,7 +377,15 @@ fn text_of_the_repository_does_not_reach_the_terminal_as_it_is() {
         go(&mut app, list);
         for width in [60, 160] {
             let shown = screen(&mut app, width, 24);
+            // (the screen drops what it cannot show: what stands for it is
+            // what tells that the pane took it out)
             assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{list:?}");
+            let want = if app.git.as_ref().is_some_and(|p| p.rows_for_test() == 2) {
+                "x?y"
+            } else {
+                "e?[31mvil?txt"
+            };
+            assert!(shown.contains(want), "{list:?} {width}\n{shown}");
         }
     }
 }
@@ -378,6 +403,12 @@ fn a_list_that_fails_leaves_the_others() {
     go(&mut app, "h");
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("third") && !shown.contains("git 오류"));
+    // git itself wants the index for the files of a commit
+    go(&mut app, "\n");
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("기록 › ") && shown.contains("git 오류"));
+    go(&mut app, "<");
+    assert!(!screen(&mut app, 120, 24).contains("git 오류"));
     go(&mut app, "b");
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("* main") && !shown.contains("git 오류"));
@@ -453,5 +484,186 @@ fn the_names_of_the_lists_at_every_width() {
         for want in ["[g 변경", "h 기록", "b 브랜치", "s stash"] {
             assert!(line.contains(want), "{width}: {want}\n{shown}");
         }
+    }
+}
+
+fn tab_of_changes(app: &mut App) -> String {
+    let shown = screen(app, 120, 24);
+    let line = shown.lines().find(|l| l.contains("g 변경")).unwrap();
+    line.split("h 기록").next().unwrap().to_string()
+}
+
+/// `r` pressed while something is read is not forgotten, whatever list is
+/// chosen before that read ends.
+#[test]
+fn a_reload_outlives_a_change_of_list() {
+    let Some(tmp) = history() else { return };
+    let d = tmp.path();
+    for (n, keys) in ["hrg", "hrb", "hrsg"].into_iter().enumerate() {
+        let mut app = open(d);
+        write(d, &format!("new{n}"), "1\n");
+        // (`press` alone does not take what the worker sent)
+        type_str(&mut app, keys);
+        loaded(&mut app);
+        let line = tab_of_changes(&mut app);
+        assert!(line.contains(&format!("변경 {}", n + 1)), "{keys}: {line}");
+    }
+    // the read that `r` itself started goes on too
+    let mut app = open(d);
+    go(&mut app, "h");
+    write(d, "last", "1\n");
+    type_str(&mut app, "rg");
+    loaded(&mut app);
+    assert!(tab_of_changes(&mut app).contains("변경 4"));
+}
+
+#[test]
+fn a_key_near_the_end_does_not_stop_a_reload() {
+    let Some(tmp) = repo() else { return };
+    let d = tmp.path();
+    many(d, 450);
+    let mut app = open(d);
+    go(&mut app, "h");
+    write(d, "new", "1\n");
+    type_str(&mut app, "r");
+    press(&mut app, KeyCode::End);
+    loaded(&mut app);
+    assert!(tab_of_changes(&mut app).contains("변경 1"));
+}
+
+/// The status that failed says nothing of the commit checked out now.
+#[test]
+fn a_failed_status_does_not_keep_the_history_old() {
+    for read_before in [true, false] {
+        let Some(tmp) = history() else { return };
+        let d = tmp.path();
+        let mut app = open(d);
+        if read_before {
+            go(&mut app, "hg");
+        }
+        git(d, &["commit", "-q", "--allow-empty", "-m", "brand new"]);
+        std::fs::write(d.join(".git/index"), "no index").unwrap();
+        go(&mut app, "r");
+        assert!(screen(&mut app, 120, 24).contains("git 오류"));
+        go(&mut app, "h");
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("brand new"), "{read_before}\n{shown}");
+        // and again after another failure
+        go(&mut app, "rgrh");
+        assert!(screen(&mut app, 120, 24).contains("brand new"));
+    }
+}
+
+/// The repository did not open once: what is shown from before then is read
+/// again before it looks like new.
+#[test]
+fn after_a_failed_opening_every_list_is_read_again() {
+    let Some(tmp) = history() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    go(&mut app, "bg");
+    let (own, aside) = (d.join(".git"), d.join("aside"));
+    std::fs::rename(&own, &aside).unwrap();
+    go(&mut app, "r");
+    assert!(screen(&mut app, 120, 24).contains("없"));
+    std::fs::rename(&aside, &own).unwrap();
+    write(d, "new", "1\n");
+    git(d, &["branch", "later"]);
+    go(&mut app, "h");
+    assert!(screen(&mut app, 120, 24).contains("third"));
+    assert!(tab_of_changes(&mut app).contains("변경 1"));
+    go(&mut app, "b");
+    assert!(screen(&mut app, 120, 24).contains("later"));
+}
+
+#[test]
+fn a_list_is_read_again_only_when_it_may_have_changed() {
+    let Some(tmp) = history() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    let reads = |app: &App| app.git.as_ref().unwrap().loading();
+    go(&mut app, "hbgr");
+    // the same commit is checked out: the history is the same
+    press(&mut app, KeyCode::Char('h'));
+    assert!(!reads(&app));
+    press(&mut app, KeyCode::Char('b'));
+    assert!(reads(&app));
+    loaded(&mut app);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "brand new"]);
+    go(&mut app, "grh");
+    assert!(screen(&mut app, 120, 24).contains("brand new"));
+}
+
+#[test]
+fn r_shows_what_a_shallow_clone_was_given_later() {
+    let Some(tmp) = history() else { return };
+    let other = tempfile::tempdir().unwrap();
+    let slashes = tmp.path().to_str().unwrap().replace('\\', "/");
+    let from = format!("file:///{}", slashes.trim_start_matches('/'));
+    let copy = other.path().join("copy");
+    let to = copy.to_str().unwrap();
+    git(other.path(), &["clone", "-q", "--depth=1", &from, to]);
+    let mut app = open(&copy);
+    go(&mut app, "h");
+    assert!(!screen(&mut app, 120, 24).contains("second"));
+    git(&copy, &["fetch", "-q", "--unshallow"]);
+    go(&mut app, "r");
+    assert!(screen(&mut app, 120, 24).contains("second"));
+}
+
+#[test]
+fn the_hint_says_what_esc_does_now() {
+    let Some(tmp) = history() else { return };
+    let mut app = open(tmp.path());
+    for (keys, want) in [
+        ("h", "Esc 닫기"),
+        ("\n", "Esc 뒤로"),
+        ("f", "Esc 뒤로"),
+        ("/a\n", "Esc 거르기 끔"),
+        ("<", "Esc 뒤로"),
+        ("<", "Esc 전체 끔"),
+        ("<", "Esc 닫기"),
+    ] {
+        go(&mut app, keys);
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains(want), "{keys:?} {want}\n{shown}");
+    }
+}
+
+/// Of a long way the middle gives way: the commit says where one is.
+#[test]
+fn a_long_branch_name_leaves_the_commit_in_view() {
+    let Some(tmp) = history() else { return };
+    let d = tmp.path();
+    git(
+        d,
+        &["branch", "feature/a-long-name-of-a-branch-that-goes-on"],
+    );
+    let mut app = open(d);
+    go(&mut app, "b\n\n");
+    let shown = screen(&mut app, 40, 24);
+    assert!(shown.contains("브랜치 › fea"), "{shown}");
+    assert!(shown.contains(&format!("› {}", hash(d, "HEAD"))), "{shown}");
+}
+
+/// The file of an old commit need not be there any more, nor its folder.
+#[test]
+fn o_on_a_file_that_is_gone_says_so() {
+    let Some(tmp) = history() else { return };
+    let d = tmp.path();
+    for gone in ["sub/한글.txt", "sub"] {
+        let gone = d.join(gone);
+        if gone.is_dir() {
+            std::fs::remove_dir(&gone).unwrap();
+        } else {
+            std::fs::remove_file(&gone).unwrap();
+        }
+        let mut app = open(d);
+        go(&mut app, "h\n");
+        press(&mut app, KeyCode::Char('o'));
+        wait_for(&mut app, "a word about it", |a| a.status.is_some());
+        let said = app.status.clone().unwrap();
+        println!("SAID {said}");
+        assert!(said.contains("sub") || said.contains("한글.txt"), "{said}");
     }
 }

@@ -225,15 +225,15 @@ const PLAIN_LOG: [&str; 6] = [
     "--encoding=UTF-8",
 ];
 
-/// [`LOG_PAGE`] commits from `tip` back, after the first `skip`. (`%aN` and
+/// `count` commits from `tip` back, after the first `skip`. (`%aN` and
 /// `%G?` are not used: the first applies a mailmap whatever is said, the
 /// second runs the signature program.)
-pub fn log_args(top: &Path, tip: &Oid, skip: usize) -> Vec<OsString> {
+pub fn log_args(top: &Path, tip: &Oid, skip: usize, count: usize) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
     a.extend(words(["log", "-z"]));
     a.extend(words(PLAIN_LOG));
     a.push("--format=%H%x00%P%x00%an%x00%at%x00%s".into());
-    a.push(format!("--max-count={LOG_PAGE}").into());
+    a.push(format!("--max-count={count}").into());
     a.push(format!("--skip={skip}").into());
     a.extend(words([tip.as_str(), "--"]));
     a
@@ -288,8 +288,9 @@ pub fn tree_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     a
 }
 
+/// (The day is the one that the history shows for the same commit.)
 pub fn branches_args(top: &Path) -> Vec<OsString> {
-    for_each_ref(top, "%(committerdate:unix)%00%(contents:subject)")
+    for_each_ref(top, "%(authordate:unix)%00%(contents:subject)")
 }
 
 /// [`branches_args`] without what the commits say (the time is 0 and the
@@ -521,10 +522,22 @@ pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
                 author: text(author),
                 // (left out, the page would look like the last one)
                 time: number(time).unwrap_or(0),
-                subject: text(subject),
+                subject: one_line(subject),
             })
         })
         .collect()
+}
+
+/// What is said of a commit, one line of it: git makes one of the whole
+/// first paragraph, and that can be megabytes.
+fn one_line(bytes: &[u8]) -> String {
+    const MOST: usize = 2000;
+    if bytes.len() <= MOST {
+        return text(bytes);
+    }
+    // (not in the middle of a character)
+    let end = (MOST - 3..=MOST).rev().find(|&i| bytes[i] & 0xC0 != 0x80);
+    format!("{}…", text(&bytes[..end.unwrap_or(MOST)]))
 }
 
 /// The answer to [`changes_args`]: `:mode mode oid oid letter`, then the path.
@@ -622,7 +635,7 @@ pub fn parse_branches(out: &[u8], cut: bool) -> Vec<Branch> {
                 in_worktree: tree == b"+",
                 upstream: (!upstream.is_empty()).then(|| text(bare(upstream).unwrap_or(upstream))),
                 time: number(time).unwrap_or(0),
-                subject: text(subject),
+                subject: one_line(subject),
             })
         })
         .collect()
@@ -653,7 +666,7 @@ pub fn parse_stashes(out: &[u8], cut: bool) -> Vec<Stash> {
                 // the second is the index
                 untracked: parents.nth(1),
                 time: number(time).unwrap_or(0),
-                message: text(message),
+                message: one_line(message),
             })
         })
         .collect()
@@ -667,6 +680,18 @@ mod tests {
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn a_subject_without_end_is_cut_between_characters() {
+        assert_eq!(one_line("한글".as_bytes()), "한글");
+        assert_eq!(one_line(&[b'a'; 2000]).len(), 2000);
+        for lead in ["", "a", "ab"] {
+            let long = format!("{lead}{}", "한".repeat(100_000));
+            let cut = one_line(long.as_bytes());
+            assert!(cut.len() < 2010 && cut.len() > 1990, "{}", cut.len());
+            assert!(cut.ends_with("한…"), "{lead}");
+        }
+    }
 
     fn oid(s: &str) -> Oid {
         Oid::parse(s.as_bytes()).unwrap()
@@ -697,7 +722,7 @@ mod tests {
             status_args(top, &filters, &[OsString::from("a b")]),
             tracked_args(top, &filters),
             blob_args(top, &o),
-            log_args(top, &o, 400),
+            log_args(top, &o, 400, LOG_PAGE),
             changes_args(top, Some(&oid(B)), &o),
             commit_args(top, &o),
             tree_args(top, &o),
@@ -779,14 +804,14 @@ mod tests {
     #[test]
     fn the_history_runs_no_signature_program_and_starts_at_a_hash() {
         for args in [
-            log_args(Path::new("/r"), &oid(A), 400),
+            log_args(Path::new("/r"), &oid(A), 400, LOG_PAGE),
             stashes_args(Path::new("/r")),
         ] {
             let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
             assert!(a.contains(&"--no-show-signature"), "{a:?}");
             assert!(!a.iter().any(|a| a.contains("%G") || a.contains("%aN")));
         }
-        let args = log_args(Path::new("/r"), &oid(A), 400);
+        let args = log_args(Path::new("/r"), &oid(A), 400, LOG_PAGE);
         let a: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert!(a.ends_with(&["--max-count=200", "--skip=400", A, "--"]));
     }

@@ -458,18 +458,19 @@ impl Reader {
         })
     }
 
-    /// [`git::LOG_PAGE`] commits from `tip` back, after the first `skip`.
+    /// `count` commits from `tip` back, after the first `skip`.
     pub fn log(
         &self,
         repo: &Repo,
         tip: &Oid,
         skip: usize,
+        count: usize,
         stop: Stop,
     ) -> Result<Listed<Commit>, Trouble> {
         self.there(repo, stop, gitcloud::check_repository)?;
-        let done = self.ok(&git::log_args(&repo.top, tip, skip), PLAIN, stop)?;
+        let done = self.ok(&git::log_args(&repo.top, tip, skip, count), PLAIN, stop)?;
         let items = git::parse_log(&done.out, done.truncated);
-        let more = done.truncated || items.len() >= git::LOG_PAGE;
+        let more = done.truncated || items.len() >= count;
         Ok(Listed { items, more })
     }
 
@@ -748,10 +749,13 @@ mod tests {
         assert!(matches!(changed.change.new, Side::File { .. }));
         // the history, a page at a time, from a commit that stays the same
         let tip = st.head.unwrap();
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         let subjects: Vec<_> = log.items.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!((subjects, log.more), (vec!["second", "첫 커밋"], false));
-        assert_eq!(r.log(&repo, &tip, 1, NEVER).unwrap().items, log.items[1..]);
+        assert_eq!(
+            r.log(&repo, &tip, 1, git::LOG_PAGE, NEVER).unwrap().items,
+            log.items[1..]
+        );
         let files = r
             .commit_files(&repo, &log.items[0], NEVER)
             .unwrap()
@@ -851,7 +855,7 @@ mod tests {
         let r = reader();
         let repo = r.open(d, NEVER).unwrap();
         let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let before = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let before = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         let files = |c| r.commit_files(&repo, c, NEVER).unwrap().unwrap().items;
         let last = files(&before.items[0]);
         let Side::Blob { oid, .. } = &last[0].new else {
@@ -865,13 +869,13 @@ mod tests {
         git(d, &["replace", oid.as_str(), other.as_str()]);
         git(d, &["replace", before.items[1].oid.as_str(), old]);
         assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("3\n"));
-        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+        assert_eq!(r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap(), before);
         assert_eq!(files(&before.items[0]), last);
         // the older way to say that a commit has other parents
         git(d, &["replace", "-d", before.items[1].oid.as_str()]);
         let graft = format!("{} {old}\n", tip.as_str());
         write(d, ".git/info/grafts", &graft);
-        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+        assert_eq!(r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap(), before);
     }
 
     #[test]
@@ -891,7 +895,7 @@ mod tests {
         for (at, known) in [(&copy, false), (&d.to_path_buf(), true)] {
             let repo = r.open(at, NEVER).unwrap();
             let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-            let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+            let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap().items;
             assert_eq!(log.len(), if known { 2 } else { 1 });
             let oldest = log.last().unwrap();
             assert!(oldest.parents.is_empty());
@@ -920,7 +924,7 @@ mod tests {
             panic!("{:?}", st.items)
         };
         assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("1\n"));
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r.commit_files(&repo, &log[0], NEVER).unwrap().unwrap();
         assert_eq!(files.items.len(), 1);
         assert_eq!(r.branches(&repo, NEVER).unwrap().items[0].oid, tip);
@@ -1022,7 +1026,7 @@ mod tests {
         git(d, &["add", ".gitmodules"]);
         git(d, &["commit", "-q", "-m", "later lib"]);
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &head, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r
             .commit_files(&repo, &log[0], NEVER)
             .unwrap()
@@ -1371,7 +1375,10 @@ mod tests {
             let ran = calls.lock().unwrap().len() - before;
             assert_eq!(ran, usize::from(!branches) + usize::from(!stashes));
             // the history starts at a hash
-            assert!(r.log(&repo, &tip, 0, NEVER).is_ok(), "{file:?}");
+            assert!(
+                r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).is_ok(),
+                "{file:?}"
+            );
         }
         // from a linked work tree: what the main one has checked out
         let own = tmp.path().join(".git/worktrees/w");
@@ -1545,7 +1552,7 @@ mod tests {
         assert_eq!(taken(traps), ["gpg"], "the control");
         plain(d, &["stash", "list"]);
         assert_eq!(taken(traps), ["gpg"], "the control");
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         r.stashes(&repo, NEVER).unwrap();
         r.branches(&repo, NEVER).unwrap();
         r.commit_files(&repo, &log.items[0], NEVER).unwrap();
@@ -1627,7 +1634,7 @@ mod tests {
         };
         let r = reader();
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &head, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r
             .commit_files(&repo, &log[0], NEVER)
             .unwrap()

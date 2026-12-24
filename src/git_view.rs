@@ -99,8 +99,8 @@ struct Task {
 
 /// How much of a list to read.
 enum Want {
-    /// All of it. The history has it already when it starts at this commit.
-    Whole(Option<Oid>),
+    /// All of it; of a history this many commits.
+    Whole(usize),
     /// What comes after this many commits, from there back.
     After(Oid, usize),
 }
@@ -108,8 +108,6 @@ enum Want {
 enum Got {
     Whole(Data),
     After(Listed<Commit>),
-    /// It is as it was.
-    Same,
 }
 
 struct Answer {
@@ -146,7 +144,7 @@ fn work(opener: &Opener, task: Task, stop: &AtomicBool) -> Answer {
     let reader = &opener.reader;
     let status = task
         .status
-        .then(|| git_lists::read(reader, &repo, &What::Changes, &Head::Unknown, &stop));
+        .then(|| git_lists::read(reader, &repo, &What::Changes, &Head::Unknown, 0, &stop));
     let head = match &status {
         Some(Ok(Data::Changes { status, .. })) => Head::of(status),
         Some(_) => Head::Unknown,
@@ -154,9 +152,12 @@ fn work(opener: &Opener, task: Task, stop: &AtomicBool) -> Answer {
     };
     let page = task.page.map(|(id, what, want)| {
         let got = match want {
-            Want::Whole(Some(have)) if head == Head::At(have.clone()) => Ok(Got::Same),
-            Want::Whole(_) => git_lists::read(reader, &repo, &what, &head, &stop).map(Got::Whole),
-            Want::After(tip, skip) => reader.log(&repo, &tip, skip, &stop).map(Got::After),
+            Want::Whole(count) => {
+                git_lists::read(reader, &repo, &what, &head, count, &stop).map(Got::Whole)
+            }
+            Want::After(tip, skip) => reader
+                .log(&repo, &tip, skip, git::LOG_PAGE, &stop)
+                .map(Got::After),
         };
         (id, got)
     });
@@ -188,7 +189,7 @@ enum Row {
     Head(&'static str, usize),
     /// An index into the items of the list.
     Item(usize),
-    Note(&'static str),
+    Note(String),
 }
 
 /// A list with its own cursor and filter.
@@ -262,9 +263,17 @@ impl Page {
         }
         if found.is_empty() {
             self.rows.push(Row::Note(if needle.is_empty() {
-                data.empty()
+                data.empty().into()
+            } else if let Data::Log { list, .. } = data
+                && list.more
+            {
+                crate::tr!(
+                    "읽은 {}개에는 없음 · ↓ 이어서 읽기",
+                    "Not in the {} read · ↓ reads on",
+                    list.items.len()
+                )
             } else {
-                t("맞는 것 없음", "Nothing matches")
+                t("맞는 것 없음", "Nothing matches").into()
             }));
         }
         let at = |want: &dyn Fn(Key) -> bool| {
@@ -331,8 +340,9 @@ const TABS: [char; 4] = ['g', 'h', 'b', 's'];
 pub struct GitPane {
     opener: Opener,
     job: Option<Job>,
-    /// Read again when the job is done.
-    again: bool,
+    /// The status is to be read again, and what else is on screen: that was
+    /// asked for during a read, or the repository did not open.
+    owed: bool,
     repo: Option<Repo>,
     doing: Option<Doing>,
     /// Why the repository did not open the last time: what is shown is from
@@ -372,7 +382,7 @@ impl GitPane {
                 yes: None,
             },
             job: None,
-            again: false,
+            owed: false,
             repo: None,
             doing: None,
             trouble: None,
@@ -420,6 +430,15 @@ impl GitPane {
         }
     }
 
+    /// The commit checked out, as far as it is known now.
+    fn checked_out(&self) -> Head {
+        match self.status() {
+            // (a status that failed since then says nothing of now)
+            Some(status) if self.tabs[0][0].trouble.is_none() => Head::of(status),
+            _ => Head::Unknown,
+        }
+    }
+
     /// Why the list on screen is not there, or old.
     fn why(&self) -> Option<&Trouble> {
         self.trouble.as_ref().or(self.here().trouble.as_ref())
@@ -429,7 +448,7 @@ impl GitPane {
     /// follows that one, which may have looked before the change.
     pub fn reload(&mut self) {
         if self.job.is_some() {
-            self.again = true;
+            self.owed = true;
         } else {
             self.read(true, None);
         }
@@ -444,17 +463,23 @@ impl GitPane {
 
     /// Read the list on screen, and the status when asked to.
     fn read(&mut self, status: bool, yes: Option<(PathBuf, Seal)>) {
-        self.again = false;
         let page = self.here();
         let changes = page.what == What::Changes;
-        let kept = page.what.is_fixed() && page.data.is_some() && page.trouble.is_none();
-        let have = page.tip();
+        // the files of a commit stay what they are
+        let kept = matches!(page.data, Some(Data::Files(Some(_)))) && page.trouble.is_none();
+        // as much as there was, so that the cursor finds its commit again
+        let held = match &page.data {
+            Some(Data::Log { list, .. }) => list.items.len(),
+            _ => 0,
+        };
+        let count = held.div_ceil(git::LOG_PAGE).max(1) * git::LOG_PAGE;
         let task = Task {
             yes,
             status: status || changes,
-            page: (!changes && !kept).then(|| (page.id, page.what.clone(), Want::Whole(have))),
-            head: self.status().map_or(Head::Unknown, Head::of),
+            page: (!changes && !kept).then(|| (page.id, page.what.clone(), Want::Whole(count))),
+            head: self.checked_out(),
         };
+        self.owed &= !task.status;
         self.start(task);
     }
 
@@ -490,15 +515,15 @@ impl GitPane {
         {
             self.job = None;
         }
+        // what failed is tried again, and says so until there is an answer
         let page = self.here_mut();
-        if page.data.is_none() {
-            page.trouble = None;
-        }
+        page.stale |= page.trouble.is_some();
         // (a repository that asks first is not opened by going around in it)
-        if self.trouble.is_some() && !self.asks() && self.here().data.is_none() {
-            self.trouble = None;
+        if self.job.is_none() && self.owed && !self.asks() {
+            self.read(true, None);
+        } else {
+            self.catch_up();
         }
-        self.catch_up();
     }
 
     /// Read what is on screen, when it was not or has to be again.
@@ -507,7 +532,7 @@ impl GitPane {
             return;
         }
         let page = self.here();
-        if page.trouble.is_none() && (page.data.is_none() || page.stale) {
+        if page.stale || page.data.is_none() && page.trouble.is_none() {
             self.read(false, None);
         }
     }
@@ -527,6 +552,7 @@ impl GitPane {
         };
         self.job = None;
         self.why_top = 0;
+        let again = std::mem::take(&mut self.owed);
         if answer.unsaved.is_some() {
             self.unsaved = answer.unsaved;
         }
@@ -539,14 +565,21 @@ impl GitPane {
                 self.doing = doing;
             }
             // the lists from before stay, dimmed
-            Err(why) => self.trouble = Some(why),
+            Err(why) => {
+                self.trouble = Some(why);
+                self.owed = true;
+            }
         }
         if let Some(status) = answer.status {
             match status {
                 Ok(data) => self.tabs[0][0].put(data),
-                Err(why) => self.tabs[0][0].trouble = Some(why),
+                Err(why) => {
+                    let page = &mut self.tabs[0][0];
+                    page.trouble = Some(why);
+                    page.stale = false;
+                }
             }
-            let head = self.status().map_or(Head::Unknown, Head::of);
+            let head = self.checked_out();
             for page in self.tabs.iter_mut().skip(1).flatten() {
                 let same = page.tip().is_some_and(|tip| head == Head::At(tip));
                 page.stale = !same && !page.what.is_fixed();
@@ -558,7 +591,6 @@ impl GitPane {
             page.stale = false;
             match got {
                 Ok(Got::Whole(data)) => page.put(data),
-                Ok(Got::Same) => {}
                 Ok(Got::After(next)) => {
                     let here = page.key();
                     if let Some(Data::Log { list, .. }) = &mut page.data {
@@ -570,7 +602,7 @@ impl GitPane {
                 Err(why) => page.trouble = Some(why),
             }
         }
-        if self.again {
+        if again {
             self.read(true, None);
         } else {
             self.catch_up();
@@ -937,11 +969,16 @@ impl GitPane {
     /// was entered, the way to it.
     fn tab_line(&self, width: usize) -> String {
         if self.entered() {
-            let way: Vec<String> = self.tabs[self.tab]
+            let mut way: Vec<String> = self.tabs[self.tab]
                 .iter()
-                .map(|page| page.what.crumb())
+                .map(|page| sanitize(&page.what.crumb()))
                 .collect();
-            return sanitize(&format!(" {}", way.join(" › ")));
+            if let [first, of, last] = &mut way[..] {
+                // the hash at least, and a bit of what it says
+                let taken = first.width() + last.width().min(12) + 7;
+                *of = crate::dialog::middle(of, width.saturating_sub(taken).max(8));
+            }
+            return format!(" {}", way.join(" › "));
         }
         let line = |letters: bool, counts: bool| {
             let tab = |(i, letter): (usize, char)| {
@@ -1073,10 +1110,15 @@ impl GitPane {
         items.swap_remove(0)
     }
 
-    /// What Esc does, the part of the hint that always stays.
+    /// What Esc does ([`Self::back`]), the part of the hint that always
+    /// stays.
     pub fn way_out(&self) -> String {
-        let to = if self.entered() {
+        let to = if !self.here().filter.is_empty() {
+            t("거르기 끔", "clear filter")
+        } else if self.entered() {
             t("뒤로", "back")
+        } else if self.full {
+            t("전체 끔", "leave full")
         } else {
             t("닫기", "close")
         };
