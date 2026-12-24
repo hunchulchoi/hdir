@@ -1108,9 +1108,10 @@ fn cloud_unchanged(
         }
     };
     let now = if access.id_opens {
+        // not confirmed by the listing (downloaded since, gone, or the
+        // listing failed): not looked at, and not deleted
         let Some(e) = (access.listed)(path) else {
-            // not marked any more, so a look opens nothing
-            return Err(fs::symlink_metadata(path).map_or_else(failed, |_| changed));
+            return Err(changed);
         };
         Stamp {
             id: None,
@@ -3038,14 +3039,14 @@ mod tests {
                 .iter()
                 .flat_map(|g| &g.items)
                 .find(|c| c.path.ends_with("한 글 it's.part"));
-            // a folder's time is not looked for, so it counts as new
-            let Some(c) = found else {
-                assert!(dir);
-                continue;
-            };
-            assert!(c.cloud_only, "{dir}");
-            // and it can still be deleted
-            assert_eq!(recheck_with(c, &cancel, &access), Ok(()), "{dir}");
+            // a folder's time is not looked for, so it counts as new: it is
+            // never offered
+            assert_eq!(found.is_some(), !dir);
+            if let Some(c) = found {
+                assert!(c.cloud_only);
+                // and it can still be deleted
+                assert_eq!(recheck_with(c, &cancel, &access), Ok(()));
+            }
         }
     }
 
@@ -3199,7 +3200,8 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         assert_eq!(recheck_with(&c, &cancel, &now), Err(Stale::Changed));
+        // the listing tells nothing of it: not looked at, not deleted
         fs::remove_file(t.path().join("a.dmg")).unwrap();
-        assert_eq!(recheck_with(&c, &cancel, &now), Err(Stale::Gone));
+        assert_eq!(recheck_with(&c, &cancel, &now), Err(Stale::Changed));
     }
 }

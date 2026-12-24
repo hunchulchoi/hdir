@@ -458,8 +458,8 @@ impl JumpView {
             )
         } else if self.git_ignore && unread == Unread::Cut {
             crate::i18n::t(
-                " · .gitignore 못 읽어 일부 검색 (Tab)",
-                " · .gitignore unread: part searched (Tab)",
+                " · .gitignore 못 읽어 일부 (Tab 해제는 더 느림)",
+                " · .gitignore unread: part (Tab off: slower)",
             )
         } else if self.git_ignore {
             crate::i18n::t(" · .gitignore 적용 (Tab)", " · .gitignore on (Tab)")
@@ -1631,6 +1631,9 @@ mod tests {
                     };
                     let s = v.status();
                     assert!(s.contains(want), "{s}");
+                    // a walk cut short: turning the rules off takes longer
+                    let slower = s.contains("slower") || s.contains("더 느림");
+                    assert_eq!(slower, unread == Unread::Cut, "{s}");
                 }
             });
         }

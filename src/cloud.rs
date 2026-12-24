@@ -415,55 +415,49 @@ fn listed_attributes(path: &Path) -> Option<u32> {
     listed_entry(path).map(|e| e.attributes)
 }
 
-/// `path` as the listing of its parent gives it; `None` when there is no such
-/// entry to ask for (a drive's root). A listing that fails for another reason
-/// gives an entry marked as not downloaded: looking at it could download it.
+/// `path` as the listing of its parent gives it; `None` when the listing does
+/// not tell of it (a drive's root, no such entry, no access).
 #[cfg(windows)]
 fn listed_entry(path: &Path) -> Option<ListedEntry> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+        FindClose, FindExInfoBasic, FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW,
+        WIN32_FIND_DATAW,
     };
     let wide: Vec<u16> = crate::platform::long_path(path)
         .as_os_str()
         .encode_wide()
         .chain([0])
         .collect();
-    // a root, or a trailing separator, names no entry of a listing
-    let separated = wide
-        .iter()
-        .rev()
-        .nth(1)
-        .is_some_and(|&c| c == 92 || c == 47);
-    if path.file_name().is_none() || separated {
-        return None;
-    }
-    // SAFETY: plain data, for which all zero bytes are a value.
-    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-    // SAFETY: `wide` is NUL-terminated, `data` is what this info level fills
-    // and lives over the call, and no search filter is given.
-    let found = unsafe {
-        FindFirstFileExW(
-            wide.as_ptr(),
-            FindExInfoBasic,
-            std::ptr::from_mut(&mut data).cast(),
-            FindExSearchNameMatch,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if found == INVALID_HANDLE_VALUE {
-        let error = std::io::Error::last_os_error().raw_os_error();
-        return error
-            .is_none_or(|e| unlisted_means_away(e as u32))
-            .then(|| ListedEntry {
-                attributes: 0x4_0000,
-                ..ListedEntry::default()
-            });
-    }
-    // SAFETY: a handle `FindFirstFileExW` gave, closed once.
-    unsafe { FindClose(found) };
+    let data = ask_listing(|standard| {
+        let level = if standard {
+            FindExInfoStandard
+        } else {
+            FindExInfoBasic
+        };
+        // SAFETY: plain data, for which all zero bytes are a value.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated, `data` is what both info levels
+        // fill and lives over the call, and no search filter is given.
+        let found = unsafe {
+            FindFirstFileExW(
+                wide.as_ptr(),
+                level,
+                std::ptr::from_mut(&mut data).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if found == INVALID_HANDLE_VALUE {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            return Err(error.map_or(0, |e| e as u32));
+        }
+        // SAFETY: a handle `FindFirstFileExW` gave, closed once.
+        unsafe { FindClose(found) };
+        Ok(data)
+    })?;
     let time = |t: windows_sys::Win32::Foundation::FILETIME| {
         windows_time(t.dwHighDateTime, t.dwLowDateTime)
     };
@@ -495,11 +489,17 @@ pub fn marked_on_disk(attributes: u32, ask: impl FnOnce() -> Option<u64>) -> u64
     ask().unwrap_or(0)
 }
 
-/// Whether a listing that failed with this Windows error leaves it unknown
-/// that the entry is here: any but "no such file" and "no such path".
+/// What a listing gives; `find` is told whether to ask the standard way, and
+/// fails with a Windows error.
 #[cfg(any(windows, test))]
-pub fn unlisted_means_away(error: u32) -> bool {
-    !matches!(error, 2 | 3)
+fn ask_listing<T>(find: impl Fn(bool) -> Result<T, u32>) -> Option<T> {
+    match find(false) {
+        Ok(found) => Some(found),
+        // NOT_SUPPORTED, INVALID_PARAMETER, INVALID_LEVEL: some drives do
+        // not know the short way of asking
+        Err(50 | 87 | 124) => find(true).ok(),
+        Err(_) => None,
+    }
 }
 
 /// Asked of a link before it is followed: the marked entry it leads to.
@@ -1207,13 +1207,31 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_entry_is_told_unmarked_when_the_listing_fails() {
-        // FILE_NOT_FOUND, PATH_NOT_FOUND
-        assert!(!unlisted_means_away(2));
-        assert!(!unlisted_means_away(3));
-        // ACCESS_DENIED, a sharing violation, a cloud provider that is off
-        for e in [5, 32, 362, 1117] {
-            assert!(unlisted_means_away(e), "{e}");
+    fn a_listing_is_asked_again_only_where_the_way_of_asking_is_unknown() {
+        // (the first error, the second, whether it is asked twice)
+        for (first, second, twice) in [
+            // FILE_NOT_FOUND, PATH_NOT_FOUND, ACCESS_DENIED, BAD_NETPATH
+            (2, 0, false),
+            (3, 0, false),
+            (5, 0, false),
+            (53, 0, false),
+            // NOT_SUPPORTED, INVALID_PARAMETER, INVALID_LEVEL
+            (50, 2, true),
+            (87, 5, true),
+            (124, 87, true),
+        ] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let got: Option<()> = ask_listing(|standard| {
+                asked.borrow_mut().push(standard);
+                Err(if standard { second } else { first })
+            });
+            // never an entry that was not found
+            assert_eq!(got, None, "{first}");
+            let want: &[bool] = if twice { &[false, true] } else { &[false] };
+            assert_eq!(*asked.borrow(), want, "{first}");
         }
+        assert_eq!(ask_listing(|_| Ok(1)), Some(1));
+        let second = |standard| if standard { Ok(2) } else { Err(87) };
+        assert_eq!(ask_listing(second), Some(2));
     }
 }

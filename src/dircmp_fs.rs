@@ -69,8 +69,8 @@ pub type DeviceFn<'a> = &'a dyn Fn(&Path) -> Option<u64>;
 pub struct World<'a> {
     pub device: DeviceFn<'a>,
     pub away: AwayFn<'a>,
-    /// Entries looked at, per row, in the hidden folders of a folder only one
-    /// side has. `None`: they are not looked into (nothing marks an entry).
+    /// Entries looked at, in the whole compare, in the hidden folders of the
+    /// folders only one side has. `None`: they are not looked into (nothing marks an entry).
     pub scout: Option<usize>,
 }
 
@@ -242,6 +242,9 @@ fn scout(
     world: &World,
     left: &mut usize,
 ) -> Scout {
+    if *left == 0 {
+        return Scout::Unknown;
+    }
     let mut todo = vec![dir.to_path_buf()];
     let mut all = true;
     while let Some(dir) = todo.pop() {
@@ -421,6 +424,8 @@ pub fn run_with(
     // listed: look in those for what is not downloaded.
     let mut unsure = HashSet::new();
     if let Some(cap) = world.scout {
+        // one budget for the whole compare
+        let mut budget = cap;
         for row in &rows {
             let (list, root, own, around) = match row.state {
                 State::OnlyLeft => (&l, left, &row.left, &mut around_l),
@@ -433,7 +438,6 @@ pub fn run_with(
             if around.contains(&own.rel) {
                 continue;
             }
-            let mut budget = cap;
             let hidden = list
                 .blocked
                 .iter()
@@ -473,7 +477,7 @@ pub fn run_with(
         } else if unsure.contains(&(row.state, own.rel.clone())) {
             unseen += 1;
             row.state = State::Unknown;
-            row.why = Some(Why::Unreadable);
+            row.why = Some(Why::HiddenUnchecked);
             row.plan = dircmp::default_plan(State::Unknown);
         }
     }
@@ -1295,7 +1299,7 @@ mod tests {
         }
         let out = scouted(l.path(), r.path(), Some(3), &|_| false);
         assert_eq!(out.rows[0].state, State::Unknown);
-        assert_eq!(out.rows[0].why, Some(Why::Unreadable));
+        assert_eq!(out.rows[0].why, Some(Why::HiddenUnchecked));
         assert_eq!((out.skipped, out.not_downloaded), (1, 0));
         let out = scouted(l.path(), r.path(), Some(100), &|_| false);
         assert_eq!(out.rows[0].state, State::OnlyLeft, "control");
@@ -1314,7 +1318,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         if !root {
             assert_eq!(out.rows[0].state, State::Unknown);
-            assert_eq!(out.rows[0].why, Some(Why::Unreadable));
+            assert_eq!(out.rows[0].why, Some(Why::HiddenUnchecked));
         }
     }
 
@@ -1324,6 +1328,28 @@ mod tests {
         put(l.path(), "outer/.x/far/a", "A", 9_000_000);
         let out = scouted(l.path(), r.path(), None, &|p| p.ends_with("far"));
         assert_eq!(out.rows[0].state, State::OnlyLeft);
+    }
+
+    #[test]
+    fn the_hidden_folders_of_all_rows_share_one_budget() {
+        let (l, r) = pair();
+        for d in ["a", "b"] {
+            for n in 0..3 {
+                put(l.path(), &format!("{d}/.x/{n}"), "A", 9_000_000);
+            }
+        }
+        put(l.path(), "c/plain", "A", 9_000_000);
+        let out = scouted(l.path(), r.path(), Some(4), &|_| false);
+        let got: Vec<_> = out.rows.iter().map(|r| (r.rel(), r.state, r.why)).collect();
+        assert_eq!(
+            got,
+            [
+                (Path::new("a"), State::OnlyLeft, None),
+                (Path::new("b"), State::Unknown, Some(Why::HiddenUnchecked)),
+                // nothing to look through: not held back
+                (Path::new("c"), State::OnlyLeft, None),
+            ]
+        );
     }
 
     #[test]

@@ -127,6 +127,8 @@ pub enum Why {
     Hidden,
     /// A file whose bytes are only in the cloud: not compared by content.
     NotDownloaded,
+    /// Its hidden folders could not all be looked through before a copy.
+    HiddenUnchecked,
 }
 
 /// A folder the walk left unlooked, below its root.
