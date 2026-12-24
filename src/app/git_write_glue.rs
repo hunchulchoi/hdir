@@ -5,7 +5,7 @@
 use super::docker_glue::no_docker_by_env;
 use super::git_glue::push_names;
 use super::*;
-use crate::git_commit::{Commit, Made, Ready, Seen};
+use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_trust::{self, Kind, Seal};
@@ -26,12 +26,18 @@ const SOON: Duration = Duration::from_millis(300);
 pub(super) struct Writing {
     pub(super) job: Option<Job>,
     /// It ended, and there is something to ask once nothing else is open.
-    asks: Option<(Job, End)>,
+    asks: Option<(Order, PathBuf, End)>,
     /// The commit form, over the pane.
     pub(super) form: Option<Open>,
     /// What was typed for a commit that is not made yet, by the top of the
     /// repository. Kept while hdir runs, never written to the disk.
     drafts: HashMap<PathBuf, Draft>,
+    /// A commit that is signed, to be made once the terminal is free, and the
+    /// top of its repository.
+    pub(super) sign: Option<(Order, PathBuf)>,
+    /// The folder of the file that an editor has the text of the form in, or
+    /// is to get; it goes with this.
+    pub(super) editing: Option<tempfile::TempDir>,
     /// What was said yes to since hdir started: the file may not take it.
     yes: HashSet<Seal>,
 }
@@ -107,14 +113,20 @@ fn failed_title(verb: Verb) -> &'static str {
 
 impl App {
     /// Have `order` done by a worker, for the repository of the pane.
-    pub(super) fn start_git_write(&mut self, order: Order) {
+    pub(super) fn start_git_write(&mut self, mut order: Order) {
+        // (asked again in the terminal: hdir has it back since)
+        if let Some(commit) = order.commit.as_mut()
+            && commit.place == Place::Terminal
+        {
+            commit.place = Place::Worker;
+        }
         let Some(pane) = self.git.as_mut() else {
             return;
         };
         let Some(top) = pane.top().cloned() else {
             return;
         };
-        if self.git_write.job.is_some() {
+        if self.git_write.running() {
             self.status = Some(
                 t(
                     "앞의 git이 아직 끝나지 않음",
@@ -127,7 +139,18 @@ impl App {
         self.status = None;
         self.git_write.asks = None;
         pane.writing = Some(String::new());
-        let open = pane.opens();
+        let Some(work) = self.git_work(&order) else {
+            return;
+        };
+        self.git_write.job = Some(Job::start(order, top, (self.mono)(), work));
+    }
+
+    /// What does `order` in the repository of the pane, on whatever thread.
+    fn git_work(
+        &mut self,
+        order: &Order,
+    ) -> Option<impl Fn(&Order, &crate::git_do::Progress) -> End + Send + 'static + use<>> {
+        let open = self.git.as_ref()?.opens();
         let reader = self
             .git_reader
             .get_or_insert_with(|| Arc::new(crate::git_run::Reader::system()));
@@ -139,7 +162,7 @@ impl App {
             .yes
             .extend(order.run.iter().map(|r| r.1.clone()));
         let (yes, folder) = (self.git_write.yes.clone(), self.config_dir.clone());
-        let work = move |order: &Order, progress: &crate::git_do::Progress| {
+        Some(move |order: &Order, progress: &crate::git_do::Progress| {
             // (not kept: it is asked again the next time hdir runs)
             if let (Some(folder), Some((own, seal))) = (&folder, &order.run) {
                 let _ = git_trust::remember(folder, Kind::Write, own, seal);
@@ -149,8 +172,7 @@ impl App {
                 yes.contains(seal) || folder.as_ref().is_some_and(kept)
             };
             writer.carry_out(&reader, &open, order, &allowed, progress)
-        };
-        self.git_write.job = Some(Job::start(order, top, (self.mono)(), work));
+        })
     }
 
     pub(super) fn stop_git_write(&mut self) {
@@ -188,7 +210,7 @@ impl App {
             if matches!(self.dialog, Some((_, PendingAction::GitStop))) {
                 self.dialog = None;
             }
-            self.git_write_ended(job, end);
+            self.git_write_ended(job.order, job.top, end);
         }
         let says = self.git_write.job.as_ref().map(|job| {
             let took = now.saturating_duration_since(job.since);
@@ -216,8 +238,8 @@ impl App {
         }
         // the form takes every key: it waits until the pane has them again
         let elsewhere = match &self.git_write.asks {
-            Some((job, End::Form(_))) => {
-                !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(&job.top)
+            Some((_, top, End::Form(_) | End::Sign)) => {
+                !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top)
             }
             _ => false,
         };
@@ -226,11 +248,10 @@ impl App {
             && self.windows_but_git() == 0
             && self.leader.is_none()
         {
-            let (job, end) = self.git_write.asks.take().expect("it is there");
-            let order = job.order;
+            let (mut order, top, end) = self.git_write.asks.take().expect("it is there");
             match end {
                 // (closed, or open on another one now)
-                _ if self.git.as_ref().and_then(GitPane::top) != Some(&job.top) => {
+                _ if self.git.as_ref().and_then(GitPane::top) != Some(&top) => {
                     self.status = Some(
                         t(
                             "Git 창이 바뀌어 바꾸지 않음",
@@ -242,7 +263,13 @@ impl App {
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
-                End::Form(ready) => self.open_commit_form(job.top, *ready),
+                End::Form(ready) => self.open_commit_form(top, *ready),
+                End::Sign => {
+                    if let Some(commit) = order.commit.as_mut() {
+                        commit.place = Place::Terminal;
+                    }
+                    self.git_write.sign = Some((order, top));
+                }
                 _ => {}
             }
             let asked_by = self.git.as_ref().and_then(|p| p.asked_by);
@@ -252,17 +279,64 @@ impl App {
         changed
     }
 
-    fn git_write_ended(&mut self, job: Job, end: End) {
+    pub(super) fn signs_waiting(&self) -> bool {
+        self.git_write.sign.is_some()
+    }
+
+    /// Make the commit that is signed with the terminal: all is looked at
+    /// again there, nobody can type anything else meanwhile.
+    pub(super) fn run_signed(
+        &mut self,
+        order: Order,
+        top: PathBuf,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let here = self.git.as_ref().and_then(GitPane::top) == Some(&top);
+        let Some(work) = self.git_work(&order).filter(|_| here) else {
+            let gone = t(
+                "Git 창이 바뀌어 커밋하지 않음",
+                "Not committed: the Git pane is no longer there",
+            );
+            self.status = Some(gone.into());
+            return;
+        };
+        let launcher = Arc::clone(&self.launcher);
+        let mut end = None;
+        let outcome = suspend(&mut || {
+            let came = work(&order, &crate::git_do::Progress::default());
+            // what was said there goes with the screen: let it be read
+            let well = match &came {
+                End::Committed(made) => made.clean,
+                End::Failed { .. } | End::Stopped { .. } => false,
+                _ => true,
+            };
+            if !well {
+                launcher.wait_key();
+            }
+            end = Some(came);
+            Ok(())
+        });
+        match (outcome, end) {
+            (_, Some(end)) => self.git_write_ended(order, top, end),
+            (Err(e), None) => {
+                let why = crate::tr!("터미널 전환 실패: {e}", "Terminal not switched: {e}");
+                self.status = Some(why);
+            }
+            (Ok(_), None) => {}
+        }
+    }
+
+    fn git_write_ended(&mut self, order: Order, top: PathBuf, end: End) {
         if matches!(
             end,
-            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_)
+            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) | End::Sign
         ) {
-            self.git_write.asks = Some((job, end));
+            self.git_write.asks = Some((order, top, end));
             return;
         }
-        let order = &job.order;
+        let order = &order;
         if let Some(pane) = self.git.as_mut()
-            && pane.top() == Some(&job.top)
+            && pane.top() == Some(&top)
         {
             if matches!(end, End::Done(_)) {
                 pane.go_on(order);
@@ -273,10 +347,14 @@ impl App {
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
         let (status, said) = match end {
-            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) => return,
+            End::AskRun(_)
+            | End::AskFolders(_)
+            | End::AskDownload(_)
+            | End::Form(_)
+            | End::Sign => return,
             End::Committed(made) => {
                 if made.clean || made.ours {
-                    self.git_write.drafts.remove(&job.top);
+                    self.git_write.drafts.remove(&top);
                 }
                 let lock = made.lock.as_ref().map(|lock| vec![left_behind(lock)]);
                 title = match made.clean || made.ours {
@@ -364,14 +442,14 @@ impl App {
             }
         }
         let mut status = crate::compare_view::sanitize(&status);
-        if self.git_write.drafts.contains_key(&job.top) && order.commit.is_some() {
+        if self.git_write.drafts.contains_key(&top) && order.commit.is_some() {
             status += t(" · 쓴 글은 c에 남아 있음", " · c has the text you typed");
         }
         self.status = Some(status);
     }
 
     fn open_commit_form(&mut self, top: PathBuf, ready: Ready) {
-        let Ready { seen, hooks } = ready;
+        let Ready { seen, hooks, signs } = ready;
         let draft = self.git_write.drafts.get(&top).cloned();
         let branch = match (&seen.branch, &seen.head) {
             (Some(branch), _) => branch.clone(),
@@ -388,8 +466,85 @@ impl App {
             self.mono_ms(),
         );
         form.author = seen.author.clone();
+        // (the window has no terminal to give)
+        form.editor = !self.batch_login;
+        form.signs = signs;
         self.status = None;
         self.git_write.form = Some(Open { form, seen, top });
+    }
+
+    /// Have the text of the form opened in `$EDITOR`.
+    fn edit_commit_text(&mut self) {
+        let Some(open) = self.git_write.form.as_mut() else {
+            return;
+        };
+        let (visual, editor) = &self.editor_vars;
+        let queued = text_file(&open.form.draft().message()).and_then(|(dir, file)| {
+            let argv = editor::editor_argv(visual.as_deref(), editor.as_deref(), &file)?;
+            Ok((dir, argv))
+        });
+        match queued {
+            Err(why) => open.form.error = Some(why),
+            Ok((dir, argv)) => {
+                self.git_write.editing = Some(dir);
+                self.pending_edit = Some(EditJob {
+                    argv,
+                    panel: self.active,
+                    name: TEXT_FILE.into(),
+                    listed: false,
+                });
+            }
+        }
+    }
+
+    /// Run the editor on the file in `dir`, and take what it saved. (Nothing
+    /// of a panel changed: none is read again.)
+    pub(super) fn run_commit_editor(
+        &mut self,
+        dir: tempfile::TempDir,
+        argv: &[OsString],
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let runner = Arc::clone(&self.editor_runner);
+        let outcome = suspend(&mut || runner(argv));
+        let now = self.mono_ms();
+        let Some(open) = self.git_write.form.as_mut() else {
+            return;
+        };
+        let before = Draft::parse(&open.form.draft().message()).0;
+        let mut note = None;
+        let text = match outcome {
+            Err(e) => Err(crate::tr!(
+                "터미널 복귀 실패: {e}",
+                "Terminal restore failed: {e}"
+            )),
+            // (as with git: an editor that fails takes the text back)
+            Ok(Err(why)) => Err(crate::tr!(
+                "{why}. 글은 그대로 둠",
+                "{why}. The text is as it was"
+            )),
+            Ok(Ok(())) => read_text(&dir.path().join(TEXT_FILE)).map(|(draft, cut)| {
+                if cut {
+                    note = Some(t(
+                        "64 KiB가 넘어 뒤를 잘랐음",
+                        "More than 64 KiB: the end was cut",
+                    ));
+                } else if draft == before {
+                    note = Some(t(
+                        "편집기에서 바뀐 것이 없음. 편집기가 바로 돌아왔으면 기다리는 옵션을 주세요 (code --wait)",
+                        "Nothing changed in the editor. If it came back at once, give it the option to wait (code --wait)",
+                    ));
+                }
+                draft
+            }),
+        };
+        open.form.edited(text, now);
+        if let Some(note) = note {
+            open.form.error = Some(note.into());
+        }
+        let (top, draft) = (open.top.clone(), open.form.draft());
+        self.git_write.drafts.insert(top, draft);
+        self.status = None;
     }
 
     pub(super) fn handle_commit_form_key(&mut self, key: KeyEvent) {
@@ -416,8 +571,10 @@ impl App {
             return;
         }
         let event = open.form.key(key, now);
-        if event == FormEvent::None {
-            return;
+        match event {
+            FormEvent::None => return,
+            FormEvent::Editor => return self.edit_commit_text(),
+            _ => {}
         }
         let Some(Open { form, seen, top }) = self.git_write.form.take() else {
             return;
@@ -429,7 +586,11 @@ impl App {
             self.git_write.drafts.insert(top.clone(), draft.clone());
         }
         if event == FormEvent::Commit {
-            self.start_git_write(Order::commit(Some(Commit { seen, draft })));
+            let place = match self.batch_login {
+                true => Place::NoTerminal,
+                false => Place::Worker,
+            };
+            self.start_git_write(Order::commit(Some(Commit { seen, draft, place })));
         } else if self.git_write.drafts.contains_key(&top) {
             let kept = t(
                 "커밋하지 않음 · 쓴 글은 c에 남아 있음",
@@ -600,6 +761,59 @@ impl App {
         };
         let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(&lock));
         false
+    }
+}
+
+/// (git's own name for it: editors know how to colour that.)
+const TEXT_FILE: &str = "COMMIT_EDITMSG";
+
+/// `text` in a file that only the user may read, in a folder of its own: an
+/// editor puts others beside it.
+fn text_file(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
+    use std::io::Write as _;
+    let made = || {
+        let dir = tempfile::Builder::new().prefix("hdir-commit-").tempdir()?;
+        let path = dir.path().join(TEXT_FILE);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&path)?.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        Ok((dir, path))
+    };
+    made().map_err(|e: std::io::Error| crate::tr!("임시 파일: {e}", "temporary file: {e}"))
+}
+
+/// What an editor left in `file`, and whether the end of it is gone.
+fn read_text(file: &std::path::Path) -> Result<(Draft, bool), String> {
+    use std::io::Read as _;
+    // (more than that is cut either way)
+    let most = 4 * crate::git_forms::MOST as u64;
+    let mut text = Vec::new();
+    let read = std::fs::File::open(file).and_then(|f| f.take(most).read_to_end(&mut text));
+    read.map_err(|e| {
+        crate::tr!(
+            "편집한 글을 읽지 못함: {e}",
+            "What was edited could not be read: {e}"
+        )
+    })?;
+    let whole = (text.len() as u64) < most;
+    match std::str::from_utf8(&text) {
+        Ok(text) => Ok(Draft::parse(text)),
+        // (cut in the middle of a character)
+        Err(e) if !whole && e.error_len().is_none() => Ok(Draft::parse(&String::from_utf8_lossy(
+            &text[..e.valid_up_to()],
+        ))),
+        Err(_) => Err(t(
+            "편집한 글이 UTF-8이 아니어서 받지 않음",
+            "What was edited is not UTF-8 and was not taken",
+        )
+        .into()),
     }
 }
 

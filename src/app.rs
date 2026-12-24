@@ -6674,6 +6674,8 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
+        self.git_write.editing = None;
+        any |= self.git_write.sign.take().is_some();
         any |= self.waiting_edit.take().is_some();
         any |= self.waiting_run.take().is_some();
         any |= !self.osc_out.is_empty(); // meant for a terminal
@@ -9357,7 +9359,13 @@ impl App {
     }
 
     pub fn has_pending_monitor(&self) -> bool {
-        self.pending_monitor.is_some() && self.terminal_free()
+        (self.pending_monitor.is_some() || self.signs_waiting()) && self.terminal_free()
+    }
+
+    /// The next one of those is a commit that is signed: it comes from a
+    /// worker, and what was typed since is no password.
+    pub fn signs_in_terminal(&self) -> bool {
+        self.signs_waiting()
     }
 
     /// The system monitor key: queue btop (or htop, top) for the active
@@ -9437,6 +9445,9 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         self.fail_box.hide();
+        if let Some((order, top)) = self.git_write.sign.take() {
+            return self.run_signed(order, top, suspend);
+        }
         let Some(job) = self.pending_monitor.take() else {
             return;
         };
@@ -12098,6 +12109,9 @@ impl App {
     ) {
         self.fail_box.hide();
         let (job, remote) = if let Some(job) = self.pending_edit.take() {
+            if let Some(dir) = self.git_write.editing.take() {
+                return self.run_commit_editor(dir, &job.argv, suspend);
+            }
             (job, None)
         } else if let Some(w) = self.waiting_edit.take() {
             (w.job, Some(w.ctx))

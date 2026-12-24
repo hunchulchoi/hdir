@@ -190,7 +190,13 @@ fn run(
             dirty = true;
         }
         if app.has_pending_monitor() {
-            app.run_monitor(|f| term::suspend(terminal, f));
+            let late = app.signs_in_terminal();
+            app.run_monitor(|f| {
+                term::suspend(terminal, || {
+                    drop_queued(late);
+                    f()
+                })
+            });
             dirty = true;
         }
         if app.has_pending_master() {

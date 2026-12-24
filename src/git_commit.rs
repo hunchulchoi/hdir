@@ -31,12 +31,28 @@ pub struct Ready {
     pub seen: Seen,
     /// The hooks git runs for a commit, the user's own too.
     pub hooks: Vec<String>,
+    /// It gets a signature.
+    pub signs: bool,
+}
+
+/// Where git runs. A program that signs may ask for a password, and opens
+/// the terminal by itself for that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Place {
+    /// On a worker; with a signature [`End::Sign`] comes instead.
+    #[default]
+    Worker,
+    /// On a worker in any case: there is no terminal.
+    NoTerminal,
+    /// hdir's screen is down, and git has the terminal.
+    Terminal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     pub seen: Seen,
     pub draft: Draft,
+    pub place: Place,
 }
 
 /// There is a commit that was not there before, or there may be.
@@ -233,17 +249,8 @@ impl Writer {
         };
         seen.author = author(reader, repo, stop)?;
         let (hooks, signs) = git_write::for_a_commit(reader, repo, stop)?;
-        if signs {
-            return Ok(End::Refused(
-                t(
-                    "커밋에 서명하는 저장소(commit.gpgsign)입니다. 터미널에서 커밋하세요",
-                    "Commits are signed here (commit.gpgsign). Commit in a terminal",
-                )
-                .into(),
-            ));
-        }
         let Some(commit) = &order.commit else {
-            return Ok(End::Form(Box::new(Ready { seen, hooks })));
+            return Ok(End::Form(Box::new(Ready { seen, hooks, signs })));
         };
         let moved = commit.seen.moved(&seen);
         if !moved.is_empty() {
@@ -263,6 +270,9 @@ impl Writer {
         if let Some(end) = locked(&lock) {
             return Ok(end);
         }
+        if signs && commit.place == Place::Worker {
+            return Ok(End::Sign);
+        }
         // (only the user may read it, and `ps` does not show it)
         let file = tempfile::NamedTempFile::new().and_then(|mut file| {
             file.write_all(commit.draft.message().as_bytes())?;
@@ -270,7 +280,11 @@ impl Writer {
         });
         let file =
             file.map_err(|e| Trouble::Failed(crate::tr!("임시 파일: {e}", "temporary file: {e}")))?;
-        let ran = self.run(&args(&repo.top, &file), progress);
+        let args = args(&repo.top, &file);
+        let ran = match commit.place {
+            Place::Terminal => self.run_in_terminal(&args),
+            _ => self.run(&args, progress),
+        };
         drop(file);
         Ok(after(reader, repo, commit, ran?, &commands))
     }
@@ -281,7 +295,7 @@ impl Writer {
 fn after(
     reader: &Reader,
     repo: &Repo,
-    Commit { seen, draft }: &Commit,
+    Commit { seen, draft, .. }: &Commit,
     ran: Ran,
     commands: &Commands,
 ) -> End {
@@ -382,7 +396,8 @@ mod tests {
             body: body.into(),
         };
         let seen = ready(dir).seen;
-        Order::commit(Some(Commit { seen, draft }))
+        let place = Place::default();
+        Order::commit(Some(Commit { seen, draft, place }))
     }
 
     fn made(end: End) -> Made {
@@ -532,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_staged_a_merge_and_signing_are_refused() {
+    fn nothing_staged_and_a_merge_are_refused() {
         let Some(tmp) = staged() else { return };
         let d = tmp.path();
         let refused = |want: &str| {
@@ -542,14 +557,6 @@ mod tests {
             };
             assert!(why.contains(want), "{want}: {why}");
         };
-        for on in ["true", "yes", "1", "0x1"] {
-            git(d, &["config", "commit.gpgsign", on]);
-            refused("서명");
-        }
-        for off in ["", "0", "no", "false"] {
-            git(d, &["config", "commit.gpgsign", off]);
-            ready(d);
-        }
         for (file, want) in [
             ("MERGE_HEAD", "병합"),
             ("CHERRY_PICK_HEAD", "cherry-pick"),
@@ -565,6 +572,52 @@ mod tests {
         std::fs::remove_dir(d.join(".git/rebase-merge")).unwrap();
         git(d, &["reset", "-q"]);
         refused("stage된 파일이 없음");
+    }
+
+    #[test]
+    fn whether_it_is_signed_is_read_as_git_does() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        assert!(!ready(d).signs);
+        for (value, on) in [
+            ("true", true),
+            ("yes", true),
+            ("1", true),
+            ("0x1", true),
+            ("", false),
+            ("0", false),
+            ("no", false),
+            ("false", false),
+        ] {
+            git(d, &["config", "commit.gpgsign", value]);
+            assert_eq!(ready(d).signs, on, "{value:?}");
+        }
+    }
+
+    /// Nothing is signed on a worker where there is a terminal; what the
+    /// repository names for it is asked about before that.
+    #[test]
+    fn a_signature_waits_for_the_terminal_and_its_programs_for_a_yes() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        git(d, &["config", "commit.gpgsign", "true"]);
+        let mut o = order(d, "t", "");
+        assert_eq!(carry(d, &o, false), End::Sign);
+        for key in [
+            "gpg.program",
+            "gpg.openpgp.program",
+            "gpg.ssh.program",
+            "gpg.x509.program",
+            "gpg.ssh.defaultKeyCommand",
+        ] {
+            git(d, &["config", key, "false"]);
+            for place in [Place::Worker, Place::NoTerminal, Place::Terminal] {
+                o.commit.as_mut().unwrap().place = place;
+                assert!(matches!(carry(d, &o, false), End::AskRun(_)), "{key}");
+            }
+            git(d, &["config", "--unset", key]);
+        }
+        assert_eq!(ask(d, &["log", "--format=%s"]), "one");
     }
 
     #[test]

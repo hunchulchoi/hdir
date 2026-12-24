@@ -102,6 +102,8 @@ pub enum End {
     Done(usize),
     /// The form for a commit may open, with this.
     Form(Box<git_commit::Ready>),
+    /// The commit gets a signature, and may be made in the terminal.
+    Sign,
     Committed(Box<git_commit::Made>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
@@ -284,6 +286,27 @@ impl Writer {
     /// Run git until it ends, or is asked to stop: then it may tidy up (kill
     /// it and `index.lock` stays) for a while. There is no other limit, a
     /// hook may run tests.
+    /// Run git with the terminal, which hdir has left, and wait for it. What
+    /// it writes is seen there and not kept.
+    pub(crate) fn run_in_terminal(&self, args: &[OsString]) -> Result<Ran, RunError> {
+        let git = (self.program.and_then(|find| find())).ok_or(RunError::Missing)?;
+        let mut cmd = std::process::Command::new(git);
+        cmd.args(args).envs(self.envs.iter().map(|(k, v)| (k, v)));
+        for name in gitstat::LEAD_ELSEWHERE {
+            cmd.env_remove(name);
+        }
+        let ended = cmd.status().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => RunError::Missing,
+            _ => RunError::NotStarted(e.to_string()),
+        })?;
+        Ok(Ran {
+            code: ended.code(),
+            said: Vec::new(),
+            // (Ctrl-C there)
+            stopped: matches!(ended.code(), None | Some(130)),
+        })
+    }
+
     pub(crate) fn run(&self, args: &[OsString], progress: &Progress) -> Result<Ran, RunError> {
         use std::process::{Command, Stdio};
         let git = self
@@ -300,6 +323,8 @@ impl Writer {
         for name in gitstat::LEAD_ELSEWHERE {
             cmd.env_remove(name);
         }
+        // (gpg would ask there, over the screen)
+        cmd.env_remove("GPG_TTY");
         // a session of its own: no hook writes over the screen by way of
         // `/dev/tty`, and the terminal's signals do not reach it
         #[cfg(unix)]

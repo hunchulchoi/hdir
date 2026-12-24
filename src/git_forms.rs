@@ -132,10 +132,17 @@ pub enum Field {
     Title,
     Body,
     Commit,
+    Editor,
     Cancel,
 }
 
-const FIELDS: [Field; 4] = [Field::Title, Field::Body, Field::Commit, Field::Cancel];
+const FIELDS: [Field; 5] = [
+    Field::Title,
+    Field::Body,
+    Field::Commit,
+    Field::Editor,
+    Field::Cancel,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -143,6 +150,8 @@ pub enum Event {
     /// The form goes; what was typed is kept by the caller.
     Cancel,
     Commit,
+    /// The text is to be written in the user's editor; the form stays.
+    Editor,
 }
 
 /// What was typed, kept until it is committed.
@@ -169,6 +178,31 @@ impl Draft {
             format!("{title}\n\n{body}\n")
         }
     }
+
+    /// What an editor saved: the first line that says something is the
+    /// title. True: it was too long, and the end is gone.
+    pub fn parse(text: &str) -> (Draft, bool) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // (a tab does not show in the form)
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = text.replace('\t', "    ");
+        let mut text: String = (text.chars())
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        let cut = text.len() > MOST;
+        if cut {
+            let end = (0..=MOST).rev().find(|at| text.is_char_boundary(*at));
+            text.truncate(end.unwrap_or(0));
+        }
+        let mut lines = text.split_inclusive('\n');
+        let title = lines.by_ref().find(|line| !line.trim().is_empty());
+        let body: String = lines.collect();
+        let draft = Draft {
+            title: title.unwrap_or_default().trim().into(),
+            body: body.trim_start_matches('\n').trim_end().into(),
+        };
+        (draft, cut)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +218,10 @@ pub struct CommitForm {
     pub hooks: Vec<String>,
     /// `name <mail>`; `None`: git knows none.
     pub author: Option<String>,
+    /// It gets a signature.
+    pub signs: bool,
+    /// There is a terminal for the user's editor, and for signing.
+    pub editor: bool,
     /// Why it is not committed yet; stays until the text changes.
     pub error: Option<String>,
     /// When the last key came.
@@ -202,6 +240,8 @@ impl CommitForm {
             files,
             hooks,
             author: None,
+            signs: false,
+            editor: false,
             error: None,
             last_ms: now,
         }
@@ -220,7 +260,34 @@ impl CommitForm {
 
     fn step(&mut self, by: usize) {
         let at = FIELDS.iter().position(|f| *f == self.field);
-        self.field = FIELDS[(at.unwrap_or(0) + by) % FIELDS.len()];
+        let mut at = (at.unwrap_or(0) + by) % FIELDS.len();
+        if FIELDS[at] == Field::Editor && !self.editor {
+            at = (at + by) % FIELDS.len();
+        }
+        self.field = FIELDS[at];
+    }
+
+    /// The next button, or the one before; around at the ends.
+    fn next_button(&mut self, by: usize) {
+        self.step(by);
+        while matches!(self.field, Field::Title | Field::Body) {
+            self.step(by);
+        }
+    }
+
+    /// Take what the editor saved, or say why not.
+    pub fn edited(&mut self, text: Result<Draft, String>, now: u64) {
+        self.last_ms = now;
+        self.error = text.map(|draft| self.set(draft)).err();
+    }
+
+    fn set(&mut self, draft: Draft) {
+        self.cursor = draft.title.chars().count();
+        self.title = draft.title;
+        self.body = TextBox {
+            width: self.body.width,
+            ..TextBox::new(&draft.body)
+        };
     }
 
     /// Say why not, on the field it is about.
@@ -282,10 +349,11 @@ impl CommitForm {
             }
             (_, Field::Body) => self.body.key(&key),
             (KeyCode::Up, _) => self.field = Field::Body,
-            (KeyCode::Left | KeyCode::Right, Field::Commit) => self.field = Field::Cancel,
-            (KeyCode::Left | KeyCode::Right, Field::Cancel) => self.field = Field::Commit,
+            (KeyCode::Right, _) => self.next_button(1),
+            (KeyCode::Left, _) => self.next_button(FIELDS.len() - 1),
             (KeyCode::Enter, _) if !settled || key.kind == KeyEventKind::Repeat => {}
             (KeyCode::Enter, Field::Commit) => return self.commit(),
+            (KeyCode::Enter, Field::Editor) => return Event::Editor,
             (KeyCode::Enter, Field::Cancel) => return Event::Cancel,
             _ => {}
         }
@@ -317,6 +385,15 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         t("훅: 없음", "Hooks: none").to_string()
     } else {
         crate::tr!("훅: {}", "Hooks: {}", form.hooks.join(", "))
+    };
+    // (first: the names of the hooks can be long)
+    let info = match (form.signs, form.editor) {
+        (false, _) => info,
+        (true, true) => crate::tr!(
+            "서명: 터미널에서 · {info}",
+            "Signed in the terminal · {info}"
+        ),
+        (true, false) => crate::tr!("서명: 켬 · {info}", "Signed · {info}"),
     };
     let author = match &form.author {
         Some(author) => crate::tr!("작성자: {author}", "Author: {author}"),
@@ -424,12 +501,13 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         };
         Span::styled(format!("[ {text} ]"), style)
     };
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        button(Field::Commit, t("커밋", "Commit")),
-        Span::raw("  "),
-        button(Field::Cancel, t("취소", "Cancel")),
-    ]));
+    let gap = || Span::raw(if inside < 40 { " " } else { "  " });
+    let mut buttons = vec![gap(), button(Field::Commit, t("커밋", "Commit"))];
+    if form.editor {
+        buttons.extend([gap(), button(Field::Editor, t("편집기로", "Editor"))]);
+    }
+    buttons.extend([gap(), button(Field::Cancel, t("취소", "Cancel"))]);
+    lines.push(Line::from(buttons));
     // a screen too low for all keeps what the keys go to
     let shown = usize::from(area.height).saturating_sub(2).max(1);
     let on = match form.field {
@@ -538,6 +616,69 @@ mod tests {
             body: format!("c{odd}\n\td"),
         };
         assert_eq!(draft.message(), "ab\n\nc\n\td\n");
+    }
+
+    #[test]
+    fn the_editor_has_a_button_where_there_is_a_terminal() {
+        let mut f = form();
+        assert!(!drawn(&mut f, 80, 24).contains("편집기로"));
+        f.field = Field::Commit;
+        for want in [Field::Cancel, Field::Commit] {
+            press(&mut f, KeyCode::Right);
+            assert_eq!(f.field(), want);
+        }
+        f.editor = true;
+        for want in [Field::Editor, Field::Cancel, Field::Commit] {
+            press(&mut f, KeyCode::Right);
+            assert_eq!(f.field(), want);
+        }
+        for want in [Field::Cancel, Field::Editor] {
+            press(&mut f, KeyCode::Left);
+            assert_eq!(f.field(), want);
+        }
+        // not at once, as the others
+        assert_eq!(f.key(KeyCode::Enter.into(), f.last_ms + 1), Event::None);
+        assert_eq!(press(&mut f, KeyCode::Enter), Event::Editor);
+    }
+
+    #[test]
+    fn what_an_editor_saved_is_a_title_and_a_text() {
+        let draft = |title: &str, body: &str| Draft {
+            title: title.into(),
+            body: body.into(),
+        };
+        // there and back
+        for d in [
+            draft("제목", ""),
+            draft("a", "    code\n\n# not a comment"),
+            draft("# a", "b"),
+        ] {
+            assert_eq!(Draft::parse(&d.message()), (d, false));
+        }
+        for (text, want) in [
+            ("", draft("", "")),
+            ("\n \n t \nb\n\n", draft("t", "b")),
+            ("\u{feff}t\r\n\r\nb\r\nc\r\n", draft("t", "b\nc")),
+            ("t\n\n\tb\x1b[31m\0", draft("t", "    b[31m")),
+        ] {
+            assert_eq!(Draft::parse(text), (want, false), "{text:?}");
+        }
+        let (long, cut) = Draft::parse(&format!("t\n\n{}", "가".repeat(MOST)));
+        assert!(cut && long.body.len() <= MOST && long.body.ends_with('가'));
+    }
+
+    #[test]
+    fn what_the_editor_gives_is_in_the_form_and_an_error_changes_nothing() {
+        let mut f = form();
+        typed(&mut f, "old\ntext");
+        f.edited(Err("why".into()), 9000);
+        assert_eq!(f.error.as_deref(), Some("why"));
+        assert_eq!(f.draft().title, "old");
+        let new = Draft::parse("new\n\nlines").0;
+        f.edited(Ok(new.clone()), 9000);
+        assert_eq!((f.draft(), &f.error), (new, &None));
+        press(&mut f, KeyCode::Char('!'));
+        assert_eq!(f.draft().body, "lines!");
     }
 
     #[test]
@@ -664,6 +805,8 @@ mod tests {
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
         f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
         f.error = Some("까닭".repeat(60));
+        f.editor = true;
+        f.signs = true;
         typed(&mut f, "제목\n본문의 글");
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
             let shown = drawn(&mut f, w, h);
@@ -674,8 +817,10 @@ mod tests {
                 "본문의 글",
                 "작성자: 홍길동",
                 "까닭",
-                "pre-commit, commit-msg",
+                "서명: 터미널에서",
+                "pre-commit",
                 "[ 커밋 ]",
+                "[ 편집기로 ]",
                 "[ 취소 ]",
             ] {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");

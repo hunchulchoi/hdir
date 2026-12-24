@@ -980,7 +980,17 @@ fn quitting_without_an_answer_says_that_there_may_be_a_commit() {
         author: None,
     };
     let draft = Default::default();
-    for (commit, told) in [(Some(Commit { seen, draft }), true), (None, false)] {
+    for (commit, told) in [
+        (
+            Some(Commit {
+                seen,
+                draft,
+                place: Default::default(),
+            }),
+            true,
+        ),
+        (None, false),
+    ] {
         let (free, held) = std::sync::mpsc::channel::<()>();
         let work = move |_: &Order, _: &crate::git_do::Progress| {
             let _ = held.recv();
@@ -1048,7 +1058,11 @@ fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
         author: None,
     };
     let draft = Default::default();
-    let order = Order::commit(Some(Commit { seen, draft }));
+    let order = Order::commit(Some(Commit {
+        seen,
+        draft,
+        place: Default::default(),
+    }));
     let mut made = Made {
         hash: Some("abcdef0".into()),
         files: Some(5),
@@ -1082,4 +1096,230 @@ fn reading_for_the_form_holds_up_nobody_who_quits() {
     commit_now_after(&mut app);
     assert_eq!(app.blockers().len(), 1);
     assert_eq!(app.cut_short_lines().len(), 1);
+}
+
+/// The form with a title typed, and the button for the editor pressed.
+fn in_the_editor(app: &mut App, editor: crate::editor::EditorRunner) {
+    app.editor_vars = (None, Some("ed --wait".into()));
+    app.editor_runner = editor;
+    super::git_pane::later(app);
+    if app.git_write.form.as_ref().unwrap().form.field() != crate::git_forms::Field::Editor {
+        for _ in 0..3 {
+            press(app, KeyCode::Tab);
+        }
+        super::git_pane::later(app);
+    }
+    press(app, KeyCode::Enter);
+    assert!(app.has_pending_edit());
+    app.run_edit(|f| Ok(f()));
+    assert!(!app.has_pending_edit());
+}
+
+fn text_of(app: &App) -> (String, String) {
+    let draft = app.git_write.form.as_ref().unwrap().form.draft();
+    (draft.title, draft.body)
+}
+
+#[test]
+fn the_text_goes_to_the_editor_and_what_it_saved_comes_back() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "제목");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    in_the_editor(
+        &mut app,
+        Arc::new(move |argv| {
+            let file = PathBuf::from(argv.last().unwrap());
+            let text = std::fs::read_to_string(&file).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(&file), 0o600);
+                assert_eq!(mode(file.parent().unwrap()), 0o700);
+            }
+            std::fs::write(&file, "새 제목\r\n\r\n본문\r\n").unwrap();
+            // (as an editor leaves it)
+            std::fs::write(file.with_extension("swp"), "x").unwrap();
+            kept.lock().unwrap().push((argv.to_vec(), file, text));
+            Ok(())
+        }),
+    );
+    assert_eq!(text_of(&app), ("새 제목".into(), "본문".into()));
+    let (argv, file, text) = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(argv[..2], ["ed", "--wait"]);
+    assert_eq!(text, "제목\n");
+    assert!(!file.parent().unwrap().exists());
+    // Esc keeps it, and it is what is committed
+    press(&mut app, KeyCode::Esc);
+    commit_now(&mut app);
+    done(&mut app);
+    assert_eq!(subjects(tmp.path()), "새 제목mine\none\n");
+}
+
+#[test]
+fn an_editor_that_failed_or_saved_no_text_changes_nothing() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "t");
+    let saves = |bytes: &'static [u8], end: Result<(), String>| {
+        let run = move |argv: &[OsString]| {
+            std::fs::write(argv.last().unwrap(), bytes).unwrap();
+            end.clone()
+        };
+        Arc::new(run) as crate::editor::EditorRunner
+    };
+    for (bytes, end, told) in [
+        (&b"other"[..], Err("code 1".into()), "code 1"),
+        (&b"\xff\xfe"[..], Ok(()), "UTF-8"),
+        (&b"t\n"[..], Ok(()), "--wait"),
+    ] {
+        in_the_editor(&mut app, saves(bytes, end));
+        assert_eq!(text_of(&app), ("t".into(), String::new()), "{told}");
+        let error = app.git_write.form.as_ref().unwrap().form.error.clone();
+        assert!(error.unwrap().contains(told), "{told}");
+    }
+}
+
+/// The window has no terminal to give.
+#[test]
+fn without_a_terminal_there_is_no_button_for_the_editor() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    app.log_in_without_a_terminal();
+    form(&mut app);
+    assert!(!screen(&mut app, 80, 24).contains("편집기로"));
+}
+
+/// Sign with a script in the place of gpg, which the settings of the
+/// repository name.
+fn signs(dir: &Path, script: &str) {
+    write(
+        dir,
+        ".git/sign.sh",
+        &format!("#!/bin/sh\ncat > /dev/null\n{script}\n"),
+    );
+    may_run(&dir.join(".git/sign.sh"));
+    let program = dir.join(".git/sign.sh");
+    let program = program.to_str().unwrap().replace('\\', "/");
+    git(dir, &["config", "gpg.program", &program]);
+    git(dir, &["config", "commit.gpgsign", "true"]);
+}
+
+const SIGNS: &str = "printf '\\n[GNUPG:] SIG_CREATED x\\n' >&2; echo fake-signature";
+
+#[test]
+fn a_signed_commit_is_made_in_the_terminal_after_the_question() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    signs(tmp.path(), SIGNS);
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("서명: 터미널에서"));
+    commit_now_after(&mut app);
+    done(&mut app);
+    assert!(!app.has_pending_monitor(), "asked first");
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    assert!(app.signs_in_terminal());
+    assert_eq!(subjects(tmp.path()), "one\n");
+    app.run_monitor(|f| Ok(f()));
+    assert!(!app.has_pending_monitor());
+    assert!(says(&app).contains("커밋함: "), "{}", says(&app));
+    assert_eq!(subjects(tmp.path()), "mine\none\n");
+    form_is_empty_after(&mut app);
+}
+
+/// The text of a commit that was made is gone.
+fn form_is_empty_after(app: &mut App) {
+    done(app);
+    assert!(!says(app).contains("쓴 글"), "{}", says(app));
+}
+
+/// A hook that came since is asked about, and git gets the terminal again,
+/// not the screen of hdir.
+#[test]
+fn what_changed_before_the_terminal_is_asked_about_after_it() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    signs(tmp.path(), SIGNS);
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    let hook = ".git/hooks/pre-commit";
+    write(tmp.path(), hook, "#!/bin/sh\nexit 0\n");
+    may_run(&tmp.path().join(hook));
+    app.run_monitor(|f| Ok(f()));
+    done(&mut app);
+    assert_eq!(subjects(tmp.path()), "one\n");
+    yes(&mut app);
+    wait_for(&mut app, "the terminal again", |a| a.has_pending_monitor());
+    assert_eq!(subjects(tmp.path()), "one\n");
+    app.run_monitor(|f| Ok(f()));
+    assert_eq!(subjects(tmp.path()), "mine\none\n", "{}", says(&app));
+}
+
+struct NoKey(std::sync::atomic::AtomicUsize);
+impl crate::launcher::Launcher for NoKey {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        panic!("git is not run by this");
+    }
+    fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        panic!("nor this");
+    }
+    fn wait_key(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_signature_that_fails_keeps_the_text_and_waits_for_a_key() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    let conf = tempfile::tempdir().unwrap();
+    app.config_dir = Some(conf.path().to_path_buf());
+    let keys = Arc::new(NoKey(Default::default()));
+    app.launcher = keys.clone();
+    signs(tmp.path(), "echo 'TOKEN=abc' >&2; exit 2");
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    app.run_monitor(|f| Ok(f()));
+    assert_eq!(keys.0.load(Ordering::SeqCst), 1);
+    assert!(says(&app).contains("종료 코드 128"), "{}", says(&app));
+    assert!(says(&app).contains("쓴 글은 c에"), "{}", says(&app));
+    assert_eq!(subjects(tmp.path()), "one\n");
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(!kept.contains("TOKEN") && !kept.contains("mine"), "{kept}");
+}
+
+/// The window: a signer that asks nothing works, and none gets a terminal.
+#[test]
+fn without_a_terminal_it_is_signed_by_the_worker() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    app.log_in_without_a_terminal();
+    signs(
+        tmp.path(),
+        &format!("[ -z \"$GPG_TTY\" ] || exit 9; {SIGNS}"),
+    );
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    done(&mut app);
+    assert!(!app.has_pending_monitor());
+    assert_eq!(subjects(tmp.path()), "mine\none\n", "{}", says(&app));
 }
