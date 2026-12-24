@@ -2221,6 +2221,8 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
         },
         keep: crate::platform::walk_root(&env.home),
         away: env.away.clone(),
+        link_away: crate::cloud::link_rule(crate::cloud::here()),
+        ignore_away: None,
         cancel: Arc::clone(&env.cancel),
         threads: env.threads,
         files: false,

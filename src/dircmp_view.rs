@@ -292,6 +292,15 @@ impl DirCmpView {
                         )
                     });
                 }
+                if matches!(
+                    current.and_then(|r| r.why),
+                    Some(dircmp::Why::Hidden | dircmp::Why::HiddenUnchecked)
+                ) {
+                    out.push_str(crate::i18n::t(
+                        " · 커서: 숨김 폴더를 다 확인하지 못함",
+                        " · cursor: hidden folder not fully checked",
+                    ));
+                }
                 if skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
                 }
@@ -681,6 +690,26 @@ mod tests {
         assert!(!v.status().contains("not downloaded"), "{}", v.status());
         v.not_downloaded = 3;
         assert!(v.status().contains("3 not downloaded"), "{}", v.status());
+    }
+
+    #[test]
+    fn the_status_says_why_a_row_with_a_hidden_folder_is_unknown() {
+        use crate::i18n::{Lang, with_lang};
+        for (lang, want) in [
+            (Lang::En, "hidden folder not fully checked"),
+            (Lang::Ko, "숨김 폴더를 다 확인하지 못함"),
+        ] {
+            with_lang(lang, || {
+                for why in [dircmp::Why::HiddenUnchecked, dircmp::Why::Hidden] {
+                    let mut v = sample();
+                    assert!(!v.status().contains(want), "{}", v.status());
+                    for row in &mut v.rows {
+                        row.why = Some(why);
+                    }
+                    assert!(v.status().contains(want), "{}", v.status());
+                }
+            });
+        }
     }
 
     #[test]

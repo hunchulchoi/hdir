@@ -237,6 +237,7 @@ pub struct Rules {
     home: Option<std::path::PathBuf>,
     marks: ReadMarks,
     away: AwayEntry,
+    away_path: AwayPath,
 }
 
 impl Rules {
@@ -253,6 +254,7 @@ impl Rules {
             home: home.map(|h| resolved(&h)),
             marks,
             away,
+            away_path: Arc::new(|_| false),
         }
     }
 
@@ -265,6 +267,7 @@ impl Rules {
             Arc::new(read_marks),
             Arc::new(|_, md| is_not_downloaded(md)),
         )
+        .with_away_path(Arc::new(path_not_downloaded))
     }
 
     /// Rules that leave nothing out.
@@ -320,6 +323,15 @@ impl Rules {
     pub fn synced(&self, path: &Path) -> bool {
         path.ancestors()
             .any(|a| (self.marks)(a).provider || self.is_cloud(a))
+    }
+
+    /// These rules, asking `away` of a path before anything else looks at it.
+    pub fn with_away_path(self, away_path: AwayPath) -> Rules {
+        Rules { away_path, ..self }
+    }
+
+    pub fn away_by_path(&self, path: &Path) -> bool {
+        (self.away_path)(path)
     }
 
     pub fn not_downloaded(&self, path: &Path, md: &Metadata) -> bool {
@@ -403,39 +415,49 @@ fn listed_attributes(path: &Path) -> Option<u32> {
     listed_entry(path).map(|e| e.attributes)
 }
 
-/// `path` as the listing of its parent gives it; `None` when there is no such
-/// entry to ask for (a drive's root).
+/// `path` as the listing of its parent gives it; `None` when the listing does
+/// not tell of it (a drive's root, no such entry, no access).
 #[cfg(windows)]
 fn listed_entry(path: &Path) -> Option<ListedEntry> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+        FindClose, FindExInfoBasic, FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW,
+        WIN32_FIND_DATAW,
     };
     let wide: Vec<u16> = crate::platform::long_path(path)
         .as_os_str()
         .encode_wide()
         .chain([0])
         .collect();
-    // SAFETY: plain data, for which all zero bytes are a value.
-    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-    // SAFETY: `wide` is NUL-terminated, `data` is what this info level fills
-    // and lives over the call, and no search filter is given.
-    let found = unsafe {
-        FindFirstFileExW(
-            wide.as_ptr(),
-            FindExInfoBasic,
-            std::ptr::from_mut(&mut data).cast(),
-            FindExSearchNameMatch,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if found == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle `FindFirstFileExW` gave, closed once.
-    unsafe { FindClose(found) };
+    let data = ask_listing(|standard| {
+        let level = if standard {
+            FindExInfoStandard
+        } else {
+            FindExInfoBasic
+        };
+        // SAFETY: plain data, for which all zero bytes are a value.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated, `data` is what both info levels
+        // fill and lives over the call, and no search filter is given.
+        let found = unsafe {
+            FindFirstFileExW(
+                wide.as_ptr(),
+                level,
+                std::ptr::from_mut(&mut data).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if found == INVALID_HANDLE_VALUE {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            return Err(error.map_or(0, |e| e as u32));
+        }
+        // SAFETY: a handle `FindFirstFileExW` gave, closed once.
+        unsafe { FindClose(found) };
+        Ok(data)
+    })?;
     let time = |t: windows_sys::Win32::Foundation::FILETIME| {
         windows_time(t.dwHighDateTime, t.dwLowDateTime)
     };
@@ -457,6 +479,58 @@ pub struct Attrs<'a> {
     pub listed: &'a dyn Fn(&Path) -> Option<u32>,
 }
 
+/// The bytes a marked file takes here; `ask` opens it.
+#[cfg(any(windows, test))]
+pub fn marked_on_disk(attributes: u32, ask: impl FnOnce() -> Option<u64>) -> u64 {
+    // `RECALL_ON_OPEN`: asking opens it, and nothing of it is here
+    if attributes & 0x4_0000 != 0 {
+        return 0;
+    }
+    ask().unwrap_or(0)
+}
+
+/// What a listing gives; `find` is told whether to ask the standard way, and
+/// fails with a Windows error.
+#[cfg(any(windows, test))]
+fn ask_listing<T>(find: impl Fn(bool) -> Result<T, u32>) -> Option<T> {
+    match find(false) {
+        Ok(found) => Some(found),
+        // NOT_SUPPORTED, INVALID_PARAMETER, INVALID_LEVEL: some drives do
+        // not know the short way of asking
+        Err(50 | 87 | 124) => find(true).ok(),
+        Err(_) => None,
+    }
+}
+
+/// Asked of a link before it is followed: the marked entry it leads to.
+pub type LinkAway = Arc<dyn Fn(&Path) -> Option<ListedEntry> + Send + Sync>;
+
+/// What `ask` says of the first entry on the way of the link `path` that it
+/// says something of. Only the links are read: nothing they lead to is
+/// opened. A link among the folders of a target is not looked into.
+fn on_link_way<T>(path: &Path, ask: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    let mut at = path.to_path_buf();
+    // as many as Linux follows; a loop ends here
+    for _ in 0..40 {
+        // a name ending in a dot or a space is another entry without `\\?\`
+        let to = std::fs::read_link(crate::platform::exact(&at)).ok()?;
+        at = match at.parent() {
+            Some(dir) => dir.join(to),
+            None => to,
+        };
+        if let Some(found) = ask(&crate::platform::exact(&at)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What a walk asks of a link before following it: only Windows has a mark
+/// that following would trip over.
+pub fn link_rule(os: Os) -> Option<LinkAway> {
+    (os == Os::Windows).then(|| Arc::new(|p: &Path| on_link_way(p, listed_away)) as LinkAway)
+}
+
 /// [`path_not_downloaded`] with the system and what it says given.
 pub fn path_marked(os: Os, path: &Path, attrs: &Attrs) -> bool {
     if os == Os::Linux {
@@ -474,12 +548,12 @@ pub fn path_marked(os: Os, path: &Path, attrs: &Attrs) -> bool {
     if !md.is_symlink() {
         return marked(os, (attrs.own)(&md));
     }
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    // the listing above told of the link, not of what it leads to
-    marked(os, (attrs.own)(&md))
-        || (os == Os::Windows && std::fs::canonicalize(path).is_ok_and(|to| listed(&to)))
+    // the listing above told of the link, not of what it leads to: asked of
+    // that before it is followed, which opens it
+    if on_link_way(path, |to| listed(to).then_some(())).is_some() {
+        return true;
+    }
+    std::fs::metadata(path).is_ok_and(|md| marked(os, (attrs.own)(&md)))
 }
 
 /// Asked of a path before its content is read unbidden; tests give their own.
@@ -1094,5 +1168,70 @@ mod tests {
         assert_eq!((got.dir, got.size), (false, 7));
         assert_eq!(got.modified, md.modified().ok());
         assert_eq!(got.created, md.created().ok());
+    }
+
+    #[test]
+    fn a_file_recalled_on_open_is_not_opened_for_its_size() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(9)
+        };
+        assert_eq!(marked_on_disk(0x4_0000, ask), 0);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(marked_on_disk(0x40_0000, ask), 9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_windows_a_link_is_not_followed_to_a_marked_entry() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("한 글 it's");
+        std::fs::create_dir(&target).unwrap();
+        symlink("한 글 it's", t.path().join("near")).unwrap();
+        symlink(t.path().join("near"), t.path().join("far")).unwrap();
+        for link in ["near", "far"] {
+            let followed = std::cell::Cell::new(0);
+            let own = |_: &Metadata| {
+                followed.set(followed.get() + 1);
+                0
+            };
+            let attrs = Attrs {
+                own: &own,
+                listed: &|p| (p == target).then_some(0x4_0000),
+            };
+            assert!(path_marked(Os::Windows, &t.path().join(link), &attrs));
+            assert_eq!(followed.get(), 0, "{link}: the target was looked at");
+        }
+    }
+
+    #[test]
+    fn a_listing_is_asked_again_only_where_the_way_of_asking_is_unknown() {
+        // (the first error, the second, whether it is asked twice)
+        for (first, second, twice) in [
+            // FILE_NOT_FOUND, PATH_NOT_FOUND, ACCESS_DENIED, BAD_NETPATH
+            (2, 0, false),
+            (3, 0, false),
+            (5, 0, false),
+            (53, 0, false),
+            // NOT_SUPPORTED, INVALID_PARAMETER, INVALID_LEVEL
+            (50, 2, true),
+            (87, 5, true),
+            (124, 87, true),
+        ] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let got: Option<()> = ask_listing(|standard| {
+                asked.borrow_mut().push(standard);
+                Err(if standard { second } else { first })
+            });
+            // never an entry that was not found
+            assert_eq!(got, None, "{first}");
+            let want: &[bool] = if twice { &[false, true] } else { &[false] };
+            assert_eq!(*asked.borrow(), want, "{first}");
+        }
+        assert_eq!(ask_listing(|_| Ok(1)), Some(1));
+        let second = |standard| if standard { Ok(2) } else { Err(87) };
+        assert_eq!(ask_listing(second), Some(2));
     }
 }

@@ -69,13 +69,20 @@ pub type DeviceFn<'a> = &'a dyn Fn(&Path) -> Option<u64>;
 pub struct World<'a> {
     pub device: DeviceFn<'a>,
     pub away: AwayFn<'a>,
+    /// Entries looked at, in the whole compare, in the hidden folders of the
+    /// folders only one side has. `None`: they are not looked into (nothing marks an entry).
+    pub scout: Option<usize>,
 }
+
+/// [`World::scout`] on a computer with cloud marks.
+const HIDDEN_CAP: usize = 100_000;
 
 impl World<'static> {
     pub fn real() -> Self {
         World {
             device: &crate::search::device_of,
             away: &|_, md| crate::cloud::is_not_downloaded(md),
+            scout: (crate::cloud::here() != crate::cloud::Os::Linux).then_some(HIDDEN_CAP),
         }
     }
 }
@@ -99,7 +106,7 @@ pub fn list_tree_with(
     seen: &AtomicUsize,
     world: &World,
 ) -> Option<Listing> {
-    let World { device, away } = world;
+    let World { device, away, .. } = world;
     let mut out = Listing::default();
     let root_dev = device(root);
     // folders still to read: where they are, and their path below the root
@@ -217,6 +224,60 @@ pub fn list_tree_with(
     Some(out)
 }
 
+/// What a look through a folder for what is not downloaded found.
+enum Scout {
+    Clear,
+    Away,
+    /// Not all of it could be looked at.
+    Unknown,
+}
+
+/// Look through `dir` for a folder that is not downloaded, up to `left`
+/// entries. Such a folder is not listed, and what is on another device is not
+/// entered.
+fn scout(
+    dir: &Path,
+    root_dev: Option<u64>,
+    cancel: &AtomicBool,
+    world: &World,
+    left: &mut usize,
+) -> Scout {
+    if *left == 0 {
+        return Scout::Unknown;
+    }
+    let mut todo = vec![dir.to_path_buf()];
+    let mut all = true;
+    while let Some(dir) = todo.pop() {
+        if root_dev.is_some() && (world.device)(&dir) != root_dev {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            all = false;
+            continue;
+        };
+        for e in rd {
+            if cancel.load(Ordering::Relaxed) || *left == 0 {
+                return Scout::Unknown;
+            }
+            *left -= 1;
+            let Ok((e, ft)) = e.and_then(|e| e.file_type().map(|ft| (e, ft))) else {
+                all = false;
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let path = crate::platform::join_exact(&dir, &e.file_name());
+            match e.metadata() {
+                Ok(m) if (world.away)(&path, &m) => return Scout::Away,
+                Ok(_) => todo.push(path),
+                Err(_) => all = false,
+            }
+        }
+    }
+    if all { Scout::Clear } else { Scout::Unknown }
+}
+
 /// Whether two regular files hold the same bytes; `None` when that cannot be
 /// told (unreadable, not a regular file, cancelled, an offline placeholder).
 pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
@@ -241,8 +302,8 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
 pub struct Outcome {
     pub rows: Vec<Row>,
     pub skipped: usize,
-    /// Pairs not compared by content and folders not looked into: not
-    /// downloaded.
+    /// Pairs not compared by content, folders not looked into and hidden ones
+    /// that keep a shown folder from being copied: not downloaded.
     pub not_downloaded: usize,
     /// Nothing could be compared: a root that cannot be read, or roots that
     /// are one folder.
@@ -282,6 +343,7 @@ pub fn run_with(
     progress: &Progress,
     world: &World,
 ) -> Option<Outcome> {
+    let device = world.device;
     // resolved here, on the worker (it may touch a slow mount); a root that
     // cannot be resolved is refused rather than compared by its raw spelling
     let mut resolved = Vec::new();
@@ -357,7 +419,68 @@ pub fn run_with(
             .map(Path::to_path_buf)
             .collect()
     };
-    let (around_l, around_r) = (around(&l), around(&r));
+    let (mut around_l, mut around_r) = (around(&l), around(&r));
+    // A one-sided folder is copied with its hidden folders, which were not
+    // listed: look in those for what is not downloaded.
+    let mut unsure = HashSet::new();
+    if let Some(cap) = world.scout {
+        // one budget for the whole compare
+        let mut budget = cap;
+        for row in &rows {
+            let (list, root, own, around) = match row.state {
+                State::OnlyLeft => (&l, left, &row.left, &mut around_l),
+                State::OnlyRight => (&r, right, &row.right, &mut around_r),
+                _ => continue,
+            };
+            let Some(own) = own.as_ref().filter(|e| e.kind == Kind::Dir) else {
+                continue;
+            };
+            if around.contains(&own.rel) {
+                continue;
+            }
+            let hidden = list
+                .blocked
+                .iter()
+                .filter(|b| b.why == Why::Hidden && b.rel.starts_with(&own.rel));
+            for b in hidden {
+                let dir = crate::platform::exact(&root.join(&b.rel));
+                match scout(&dir, device(root), cancel, world, &mut budget) {
+                    Scout::Clear => {}
+                    Scout::Unknown => {
+                        unsure.insert((row.state, own.rel.clone()));
+                    }
+                    Scout::Away => {
+                        around.insert(own.rel.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    // rows held back by hidden folders alone, each counted once, and those
+    // that could not be looked through
+    let (mut hidden_back, mut unseen) = (0, 0);
+    for row in &mut rows {
+        let (list, own, around) = match row.state {
+            State::OnlyLeft => (&l, &row.left, &around_l),
+            State::OnlyRight => (&r, &row.right, &around_r),
+            _ => continue,
+        };
+        let Some(own) = own else {
+            continue;
+        };
+        if around.contains(&own.rel) {
+            hidden_back += usize::from(!list.away.iter().any(|p| p.starts_with(&own.rel)));
+        } else if unsure.contains(&(row.state, own.rel.clone())) {
+            unseen += 1;
+            row.state = State::Unknown;
+            row.why = Some(Why::HiddenUnchecked);
+            row.plan = dircmp::default_plan(State::Unknown);
+        }
+    }
     for row in &mut rows {
         // on one side only, and not known what is in it: copying it would
         // download it
@@ -383,8 +506,8 @@ pub fn run_with(
     }
     Some(Outcome {
         rows,
-        skipped: l.skipped + r.skipped,
-        not_downloaded: unread.len() + l.away.len() + r.away.len(),
+        skipped: l.skipped + r.skipped + unseen,
+        not_downloaded: unread.len() + l.away.len() + r.away.len() + hidden_back,
         error: None,
     })
 }
@@ -782,6 +905,7 @@ mod tests {
             &no(),
             &progress,
             &World {
+                scout: Some(HIDDEN_CAP),
                 device: &crate::search::device_of,
                 away: &away,
             },
@@ -821,6 +945,7 @@ mod tests {
         let away = ["both", "한 글 it's", "inner"];
         let asked = std::cell::RefCell::new(Vec::new());
         let world = World {
+            scout: Some(HIDDEN_CAP),
             device: &|p| {
                 asked.borrow_mut().push(p.to_path_buf());
                 Some(1)
@@ -875,6 +1000,7 @@ mod tests {
             &no(),
             &Progress::default(),
             &World {
+                scout: Some(HIDDEN_CAP),
                 device: &|_| Some(1),
                 away: &|p, _| p.ends_with("outer/.x"),
             },
@@ -889,7 +1015,7 @@ mod tests {
                 (Path::new("plain"), State::OnlyLeft, None),
             ]
         );
-        assert_eq!(out.not_downloaded, 0, "nothing that is shown");
+        assert_eq!(out.not_downloaded, 1, "it holds back a shown row");
     }
 
     #[test]
@@ -909,6 +1035,7 @@ mod tests {
             &no(),
             &Progress::default(),
             &World {
+                scout: Some(HIDDEN_CAP),
                 device: &crate::search::device_of,
                 away: &|p, _| p.starts_with(l.path()),
             },
@@ -938,6 +1065,7 @@ mod tests {
             &no(),
             &AtomicUsize::new(0),
             &World {
+                scout: Some(HIDDEN_CAP),
                 device: &dev,
                 away: &|_, _| false,
             },
@@ -953,6 +1081,7 @@ mod tests {
             &no(),
             &Progress::default(),
             &World {
+                scout: Some(HIDDEN_CAP),
                 device: &dev,
                 away: &|_, _| false,
             },
@@ -1103,5 +1232,140 @@ mod tests {
         assert_eq!(state("foo/x"), Some(State::Same));
         assert_eq!(state("a.txt."), Some(State::Differs));
         assert_eq!(state("foo./x"), Some(State::Differs));
+    }
+
+    #[test]
+    fn a_folder_not_downloaded_deep_in_a_hidden_one_keeps_its_folder_uncopied() {
+        let (l, r) = pair();
+        put(l.path(), "outer/sub/.x/y/far/a", "A", 9_000_000);
+        put(r.path(), "other/.z/far/a", "A", 9_000_000);
+        let listed = std::cell::RefCell::new(Vec::new());
+        let out = run_with(
+            l.path(),
+            r.path(),
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &World {
+                scout: Some(HIDDEN_CAP),
+                device: &|p| {
+                    listed.borrow_mut().push(p.to_path_buf());
+                    Some(1)
+                },
+                away: &|p, _| p.ends_with("far"),
+            },
+        )
+        .unwrap();
+        let got: Vec<_> = out.rows.iter().map(|r| (r.rel(), r.state, r.why)).collect();
+        let why = Some(Why::NotDownloaded);
+        assert_eq!(
+            got,
+            [
+                (Path::new("other"), State::Unknown, why),
+                (Path::new("outer"), State::Unknown, why),
+            ]
+        );
+        // what holds a shown row back is counted
+        assert_eq!(out.not_downloaded, 2);
+        // the folder that is away is not gone into
+        let listed = listed.borrow();
+        assert!(!listed.iter().any(|p| p.ends_with("far")), "{listed:?}");
+    }
+
+    /// `outer` on the left only, compared with `scout` for its hidden folders.
+    fn scouted(l: &Path, r: &Path, scout: Option<usize>, away: &dyn Fn(&Path) -> bool) -> Outcome {
+        run_with(
+            l,
+            r,
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &World {
+                device: &|_| Some(1),
+                away: &|p, _| away(p),
+                scout,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_hidden_folder_too_big_to_look_through_is_unknown() {
+        let (l, r) = pair();
+        for n in 0..9 {
+            put(l.path(), &format!("outer/.x/{n}"), "A", 9_000_000);
+        }
+        let out = scouted(l.path(), r.path(), Some(3), &|_| false);
+        assert_eq!(out.rows[0].state, State::Unknown);
+        assert_eq!(out.rows[0].why, Some(Why::HiddenUnchecked));
+        assert_eq!((out.skipped, out.not_downloaded), (1, 0));
+        let out = scouted(l.path(), r.path(), Some(100), &|_| false);
+        assert_eq!(out.rows[0].state, State::OnlyLeft, "control");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_folder_that_cannot_be_read_is_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let (l, r) = pair();
+        put(l.path(), "outer/.x/locked/a", "A", 9_000_000);
+        let locked = l.path().join("outer/.x/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let root = fs::read_dir(&locked).is_ok();
+        let out = scouted(l.path(), r.path(), Some(100), &|_| false);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        if !root {
+            assert_eq!(out.rows[0].state, State::Unknown);
+            assert_eq!(out.rows[0].why, Some(Why::HiddenUnchecked));
+        }
+    }
+
+    #[test]
+    fn hidden_folders_are_not_looked_into_where_nothing_marks_an_entry() {
+        let (l, r) = pair();
+        put(l.path(), "outer/.x/far/a", "A", 9_000_000);
+        let out = scouted(l.path(), r.path(), None, &|p| p.ends_with("far"));
+        assert_eq!(out.rows[0].state, State::OnlyLeft);
+    }
+
+    #[test]
+    fn the_hidden_folders_of_all_rows_share_one_budget() {
+        let (l, r) = pair();
+        for d in ["a", "b"] {
+            for n in 0..3 {
+                put(l.path(), &format!("{d}/.x/{n}"), "A", 9_000_000);
+            }
+        }
+        put(l.path(), "c/plain", "A", 9_000_000);
+        let out = scouted(l.path(), r.path(), Some(4), &|_| false);
+        let got: Vec<_> = out.rows.iter().map(|r| (r.rel(), r.state, r.why)).collect();
+        assert_eq!(
+            got,
+            [
+                (Path::new("a"), State::OnlyLeft, None),
+                (Path::new("b"), State::Unknown, Some(Why::HiddenUnchecked)),
+                // nothing to look through: not held back
+                (Path::new("c"), State::OnlyLeft, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_held_back_by_hidden_folders_is_counted_once() {
+        let (l, r) = pair();
+        put(l.path(), "outer/.x/a", "A", 9_000_000);
+        put(l.path(), "outer/.y/a", "A", 9_000_000);
+        let out = scouted(l.path(), r.path(), Some(100), &|p| {
+            p.ends_with("outer/.x") || p.ends_with("outer/.y")
+        });
+        assert_eq!(out.not_downloaded, 1);
+        // one that is counted already for a folder it shows is not counted again
+        put(l.path(), "outer/shown/a", "A", 9_000_000);
+        let out = scouted(l.path(), r.path(), Some(100), &|p| {
+            p.ends_with("outer/.x") || p.ends_with("shown")
+        });
+        assert_eq!(out.not_downloaded, 1);
     }
 }

@@ -113,7 +113,9 @@ fn file_size(path: &Path, md: &Metadata) -> u64 {
     {
         use std::os::windows::fs::MetadataExt;
         if crate::cloud::recall_attributes(md.file_attributes()) {
-            return crate::cloud::size_on_disk(path).unwrap_or(0);
+            return crate::cloud::marked_on_disk(md.file_attributes(), || {
+                crate::cloud::size_on_disk(path)
+            });
         }
     }
     let _ = path;
@@ -443,8 +445,12 @@ fn walk(
         cancelled: cancel.load(Relaxed),
         error,
     };
+    // listing it would start a download, even when it is the one asked for;
+    // on Windows any look at it may, so its path is asked about first
+    if watch.rules.away_by_path(root) {
+        return send(end(Some(not_counted())));
+    }
     let root_md = std::fs::symlink_metadata(root);
-    // listing it would start a download, even when it is the one asked for
     if std::fs::metadata(root).is_ok_and(|md| watch.rules.not_downloaded(root, &md)) {
         return send(end(Some(not_counted())));
     }
@@ -1815,5 +1821,17 @@ mod tests {
             "a junction below was entered"
         );
         assert!(by_name(&rows, "link").errors == 0 && by_name(&rows, "link").done);
+    }
+
+    #[test]
+    fn a_folder_marked_by_its_path_is_asked_about_before_anything_else() {
+        let (_t, r) = clouds();
+        let root = r.join("deep/away");
+        let marked = root.clone();
+        // the metadata says nothing: only the listing would tell
+        let rules = named(&[], &[]).with_away_path(Arc::new(move |p| p == marked));
+        let (rows, end) = count_ruled(&root, &rules, &["away"]);
+        assert!(rows.is_empty());
+        assert!(matches!(end, Msg::End { error: Some(_), .. }), "{end:?}");
     }
 }
