@@ -154,8 +154,8 @@ fn discarded(order: &Order, done: &Discarded) -> String {
     let mut text = match (done.trashed, done.unseen) {
         (0, _) => crate::tr!("버림: {}개", "Discarded: {}", done.items),
         (_, 0) => crate::tr!(
-            "버림: {}개 · 버린 내용은 휴지통에 있음",
-            "Discarded: {} · what was there is in the trash",
+            "버림: {}개 · 있던 내용은 휴지통으로 보냄",
+            "Discarded: {} · what was there went to the trash",
             done.items
         ),
         (_, n) => crate::tr!(
@@ -195,8 +195,8 @@ fn discarded(order: &Order, done: &Discarded) -> String {
 
 fn not_back() -> &'static str {
     t(
-        "되돌리지 못했거나 덜 쓴 파일(있던 내용은 휴지통에서 찾으세요). 목록에서 d로 다시 해 보세요:",
-        "Files that did not come back, or not whole (look in the trash for what they held). Try d again in the list:",
+        "되돌리지 못했거나 덜 쓴 파일(그 자리에 있던 파일은 휴지통에서 찾으세요). 목록에서 d로 다시 해 보세요:",
+        "Files that did not come back, or not whole (look in the trash for a file that was there). Try d again in the list:",
     )
 }
 
@@ -1301,7 +1301,7 @@ impl App {
             }
             Some(End::Discarded(done)) => {
                 let title = t("버린 뒤", "After discarding");
-                let well = done.kept.is_none() && done.missing.is_empty();
+                let well = done.kept.is_none() && done.missing.is_empty() && done.unseen == 0;
                 let text = discarded(&job.order, &done);
                 match self.quit_ill(title, text.clone(), done.ill) {
                     Some(text) => text,

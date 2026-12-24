@@ -142,11 +142,13 @@ impl Writer {
         end_of: impl Fn(Ran) -> End,
         progress: &Progress,
     ) -> (Vec<OsString>, Option<End>) {
-        // (no sense in trying each of thousands when all of them fail)
-        const MOST: usize = 64;
+        let gone = |path: &OsString| {
+            let at = git::on_disk(&repo.top, path);
+            at.is_some_and(|at| at.symlink_metadata().is_err())
+        };
         let mut left: Vec<Vec<OsString>> = chunks(&paths).into_iter().map(<[_]>::to_vec).collect();
         left.reverse();
-        let (mut ill, mut failed) = (None, 0);
+        let (mut ill, mut waits) = (None, 10);
         while let Some(paths) = left.pop() {
             let ran = match self.run(&args(repo, sparse, &paths), progress) {
                 Ok(ran) if ran.code == Some(0) && !ran.stopped => continue,
@@ -154,31 +156,30 @@ impl Writer {
                 Err(why) => return (Vec::new(), Some(End::Trouble(why.into()))),
             };
             if ran.stopped {
-                return (paths, Some(end_of(ran)));
+                // (it may have been done when the stop came)
+                let part = if ran.code == Some(0) {
+                    Vec::new()
+                } else {
+                    paths
+                };
+                return (part, Some(end_of(ran)));
             }
             let end = end_of(ran);
             if matches!(end, End::Locked(..)) {
-                return (Vec::new(), Some(end));
+                // an editor that looks at the repository has it for a moment
+                if waits == 0 || progress.stop.load(Ordering::SeqCst) {
+                    return (Vec::new(), Some(end));
+                }
+                waits -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                left.push(paths);
+                continue;
             }
             ill.get_or_insert(end);
-            failed += 1;
-            if failed == MOST {
-                break;
-            }
-            let gone = |path: &OsString| {
-                let at = git::on_disk(&repo.top, path);
-                at.is_some_and(|at| at.symlink_metadata().is_err())
-            };
-            let many = paths.len() > 1;
-            let rest: Vec<OsString> = paths.into_iter().filter(gone).collect();
-            if many && !rest.is_empty() {
-                let (one, two) = rest.split_at(rest.len().div_ceil(2));
-                left.extend(
-                    [two, one]
-                        .into_iter()
-                        .filter(|p| !p.is_empty())
-                        .map(<[_]>::to_vec),
-                );
+            // (one less each time: this ends)
+            let rest: Vec<OsString> = paths.into_iter().filter(gone).skip(1).collect();
+            if !rest.is_empty() {
+                left.push(rest);
             }
         }
         (Vec::new(), ill)
@@ -300,37 +301,40 @@ impl Writer {
         let mut kept: Option<(usize, String)> = None;
         let mut trashed = 0;
         let mut left = Vec::new();
-        let mut unseen = 0;
-        if !there.is_empty() {
-            let went = crate::trash::delete_tracked(&**trash, &there);
-            unseen = went.lost;
-            for (path, result) in went.results {
-                let still = path.symlink_metadata().is_ok();
-                let why = match result {
-                    Ok(()) if !still => {
-                        trashed += 1;
-                        continue;
-                    }
-                    Ok(()) => t(
+        let (mut part, mut ill) = (Vec::new(), None);
+        let went = crate::trash::delete_tracked_by(&**trash, || {
+            let mut went = match there.is_empty() {
+                true => Vec::new(),
+                false => trash.delete(&there),
+            };
+            for (path, result) in &mut went {
+                if result.is_ok() && path.symlink_metadata().is_ok() {
+                    *result = Err(t(
                         "휴지통으로 옮긴 뒤에도 그 자리에 있음",
                         "it is still there after the move to the trash",
                     )
-                    .into(),
-                    Err(why) => why,
-                };
-                kept.get_or_insert((0, why)).0 += 1;
-                left.push(path);
+                    .into());
+                }
+                match result {
+                    Ok(()) => trashed += 1,
+                    Err(why) => {
+                        kept.get_or_insert_with(|| (0, why.clone())).0 += 1;
+                        left.push(path.clone());
+                    }
+                }
             }
-        }
-        again.retain(|(_, at)| !left.contains(at));
-        // (a stop until now was too late: the files are to come back. From
-        // here on one ends a filter that hangs)
-        if !progress.kill.load(Ordering::SeqCst) {
-            progress.stop.store(false, Ordering::SeqCst);
-        }
-        let paths: Vec<OsString> = again.iter().map(|(path, _)| path.clone()).collect();
-        let end_of = |ran| not_done(&lock, ran, &commands);
-        let (part, ill) = self.put_back((repo, sparse), paths, end_of, progress);
+            again.retain(|(_, at)| !left.contains(at));
+            // (a stop until now was too late: the files are to come back.
+            // From here on one ends a filter that hangs)
+            if !progress.kill.load(Ordering::SeqCst) {
+                progress.stop.store(false, Ordering::SeqCst);
+            }
+            let paths: Vec<OsString> = again.iter().map(|(path, _)| path.clone()).collect();
+            let end_of = |ran| not_done(&lock, ran, &commands);
+            // (before the trash is read again, which takes long for a full one)
+            (part, ill) = self.put_back((repo, sparse), paths, end_of, progress);
+            went
+        });
         let missing = again
             .iter()
             .filter(|(path, at)| part.contains(path) || at.symlink_metadata().is_err());
@@ -338,8 +342,7 @@ impl Writer {
         Ok(End::Discarded(Box::new(Discarded {
             items: order.items.len() - left.len() - missing.len(),
             trashed,
-            // (what stayed after all is not looked for)
-            unseen: unseen.min(trashed),
+            unseen: went.lost,
             kept,
             missing,
             ill,
@@ -505,15 +508,23 @@ mod tests {
     fn the_files_after_a_bad_one_come_back() {
         let Some(tmp) = one() else { return };
         let d = tmp.path();
-        write(d, ".git/info/attributes", "a filter=f\n");
-        for name in ["a", "b", "d/x"] {
+        write(d, ".git/info/attributes", "a filter=f\nc? filter=f\n");
+        for name in ["c1", "c2", "z"] {
+            write(d, name, "1\n");
+        }
+        commit_all(d, "more");
+        for name in ["a", "b", "c1", "c2", "d/x", "z"] {
             write(d, name, "mine\n");
         }
         let order = order(d, &[]);
         git(d, &["config", "filter.f.smudge", "false"]);
         git(d, &["config", "filter.f.required", "true"]);
         let done = agree(d, &Arc::new(FakeTrash::new()), order);
-        assert_eq!((done.items, done.missing), (2, vec!["a".to_string()]));
+        assert_eq!(
+            (done.items, &done.missing[..]),
+            (3, &["a", "c1", "c2"].map(String::from)[..])
+        );
+        assert_eq!(read(d, "z"), "1");
         assert!(matches!(done.ill, Some(End::Failed { .. })));
         assert_eq!((read(d, "b"), read(d, "d/x")), ("1".into(), "1".into()));
     }
