@@ -901,7 +901,9 @@ mod tests {
         }));
         app.run_permanent_delete(vec![target], &[]);
         // told to stop only once it is held: it could stop before that
+        let start = Instant::now();
         while !entered.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(60), "never began");
             std::thread::sleep(Duration::from_millis(2));
         }
         app.terminate();
