@@ -1094,8 +1094,14 @@ mod tests {
         commit_all(d, "one");
         point("other");
         let seen = order(d, Verb::Stage, Section::Changed, &["l"]);
+        let of = || Stamp::of(d, OsStr::new("l")).unwrap();
+        let was = of();
         point("wrong");
         assert_eq!(run(d, &seen), End::Moved(vec!["l".into()]));
+        // also where the clock of the disk is too coarse to tell, and the
+        // other name is as long
+        let modified = was.modified;
+        assert_ne!(Stamp { modified, ..of() }, was);
         point("other");
         assert_eq!(stage(d, Section::Changed, &["l"]), End::Done(1));
     }
