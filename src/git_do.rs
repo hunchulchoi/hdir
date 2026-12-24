@@ -359,7 +359,7 @@ impl Writer {
                 // what a hook left running keeps the pipe, and is let go on
                 // (why it failed is worth a longer wait: on a busy computer
                 // the threads that read come late)
-                let failed = code != Some(0) && asked.is_none();
+                let failed = code != Some(0) && !progress.stop.load(Ordering::SeqCst);
                 let most = Duration::from_secs(if failed { 5 } else { 1 });
                 let since = *quiet.get_or_insert(now);
                 if eof || !failed && now >= since + Duration::from_millis(200) || now >= at + most {
@@ -556,10 +556,11 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
             at.is_some_and(|at| at.symlink_metadata().is_ok_and(|m| m.is_dir()))
         };
         // And a file in place of a folder takes the files of that out, as any
-        // of these does the file.
+        // of these does the file. (Not one that only leaves the index.)
+        let leaves = order.verb == Verb::Unstage && item.change.letter == 'A';
         let path = os_bytes(&item.change.path);
         let swapped = above.contains(&*path)
-            || folders(&path).any(|folder| others.contains(folder))
+            || !leaves && folders(&path).any(|folder| others.contains(folder))
             || !of(&item) && others.contains(&*path);
         if swapped || order.verb == Verb::Stage && !item.folder && on_disk() {
             return Some(crate::tr!(
@@ -1044,6 +1045,18 @@ mod tests {
             assert!(matches!(end, End::Refused(_)), "{one}: {end:?}");
             assert_eq!(short(d), ["A  a", "D  a/b", "D  a/c"]);
         }
+        // a new file in place of the folder's name only leaves
+        git(d, &["commit", "-q", "-m", "two"]);
+        std::fs::remove_file(d.join("a")).unwrap();
+        write(d, "a/new", "4\n");
+        write(d, "a/two", "5\n");
+        git(d, &["add", "-A"]);
+        assert_eq!(unstage(d, &["a/new"]), End::Done(1));
+        assert_eq!(short(d), ["?? a/new", "A  a/two", "D  a"]);
+        git(d, &["reset", "-q", "--hard", "HEAD~1"]);
+        let _ = std::fs::remove_dir_all(d.join("a"));
+        write(d, "a", "3\n");
+        git(d, &["add", "-A"]);
         // all of them together do nothing that was not asked for
         assert_eq!(unstage(d, &["a", "a/b", "a/c"]), End::Done(3));
         assert_eq!(short(d), [" D a/b", " D a/c", "?? a"]);
