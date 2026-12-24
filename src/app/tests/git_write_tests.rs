@@ -1799,3 +1799,57 @@ fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
     hit(&mut app, 'u');
     assert!(app.dialog.is_some());
 }
+
+#[test]
+fn d_asks_and_puts_the_change_in_the_trash() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(d, "new/k", "1\n");
+    write(d, ".git/info/exclude", ".env\n");
+    write(d, "new/.env", "1\n");
+    let mut app = open(d);
+    let trash = Arc::new(crate::trash::fake::FakeTrash::new());
+    app.trash = Arc::clone(&trash) as _;
+    // Hangul is told of, and does nothing
+    stand_on(&mut app, "a · 바뀜");
+    press(&mut app, KeyCode::Char('ㅇ'));
+    assert!(app.hangul_notice.is_some() && !app.git_write.running());
+    app.hangul_notice = None;
+    super::git_pane::later(&mut app);
+    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+        press(&mut app, key);
+        done(&mut app);
+        for w in [40, 80, 120] {
+            shows(&mut app, w, 24, "버릴까요");
+        }
+        super::git_pane::later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none(), "Cancel comes first");
+        assert_eq!(short(d).len(), 4);
+    }
+    hit(&mut app, 'd');
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("버림: 1개"), "{}", says(&app));
+    assert_eq!(short(d), [" M b", " M c", "?? new/"]);
+    assert_eq!(std::fs::read_to_string(d.join("a")).unwrap(), "1\n");
+    // a folder: what git ignores in it is named
+    stand_on(&mut app, "new/");
+    hit(&mut app, 'd');
+    let shown = screen(&mut app, 80, 24);
+    assert!(
+        shown.contains("무시하는 파일 1개") && shown.contains("new/.env"),
+        "{shown}"
+    );
+    yes(&mut app);
+    done(&mut app);
+    assert!(!d.join("new").exists());
+    assert_eq!(trash.trashed.lock().unwrap().len(), 2);
+    // what is staged is not
+    git(d, &["add", "b"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    stand_on(&mut app, "b · stage됨");
+    press(&mut app, KeyCode::Char('d'));
+    assert!(says(&app).contains("먼저 t"), "{}", says(&app));
+}

@@ -57,6 +57,7 @@ pub mod fuzzy;
 pub mod git;
 pub mod git_commit;
 pub mod git_diff;
+pub mod git_discard;
 pub mod git_do;
 pub mod git_forms;
 pub mod git_lists;

@@ -148,7 +148,7 @@ fn only_tracked(top: &Path, path: &[u8], tracked: &HashSet<Vec<u8>>) -> bool {
 }
 
 /// The file on the way to `path`, where there should be a folder.
-fn on_the_way(top: &Path, path: &[u8], fine: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+pub(crate) fn on_the_way(top: &Path, path: &[u8], fine: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
     let slashes = path.iter().enumerate().filter(|(_, b)| **b == b'/');
     let mut folders = slashes.map(|(i, _)| &path[..i]);
     let file = folders.find(|p| stands(top, p) == Some(false) && !fine(p));

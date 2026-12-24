@@ -179,6 +179,24 @@ pub fn judge(
     repo: &Repo,
     stop: Stop,
 ) -> Result<(Option<Consent>, Commands), Trouble> {
+    judge_it(reader, repo, true, stop)
+}
+
+/// The same for a git that runs with the hooks off.
+pub fn judge_without_hooks(
+    reader: &Reader,
+    repo: &Repo,
+    stop: Stop,
+) -> Result<(Option<Consent>, Commands), Trouble> {
+    judge_it(reader, repo, false, stop)
+}
+
+fn judge_it(
+    reader: &Reader,
+    repo: &Repo,
+    with_hooks: bool,
+    stop: Stop,
+) -> Result<(Option<Consent>, Commands), Trouble> {
     // (never the arguments of a read: they switch the hooks off)
     let settings = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
     if settings.truncated {
@@ -203,7 +221,7 @@ pub fn judge(
     let at = hooks_folder(&repo.top, &at.out, set)?;
     commands.hooks_at.clone_from(&at);
     commands.hooks_named = set.is_some_and(is_the_repositorys);
-    let hooks = if set.is_some_and(|set| is_the_users(set, &repo.top, &at)) {
+    let hooks = if !with_hooks || set.is_some_and(|set| is_the_users(set, &repo.top, &at)) {
         Vec::new()
     } else if on_another_server(&at, &repo.top) {
         return Err(unsure(t(

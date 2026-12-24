@@ -6,6 +6,7 @@ use super::docker_glue::no_docker_by_env;
 use super::git_glue::push_names;
 use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
+use crate::git_discard::{Discarded, Plan};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_stash::{Act, Stashed};
@@ -119,6 +120,7 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Commit => t("커밋하지 못함", "Not committed"),
         Verb::Switch => t("전환하지 못함", "Not switched"),
         Verb::Stash => t("stash를 쓰지 못함", "Stash failed"),
+        Verb::Discard => t("버리지 못함", "Not discarded"),
     }
 }
 
@@ -144,6 +146,39 @@ fn switched(done: &Switched) -> String {
         );
     }
     text
+}
+
+/// What was discarded, and what was not.
+fn discarded(done: &Discarded) -> String {
+    let mut text = match done.trashed {
+        0 => crate::tr!("버림: {}개", "Discarded: {}", done.items),
+        _ => crate::tr!(
+            "버림: {}개 · 버린 내용은 휴지통에 있음",
+            "Discarded: {} · what was there is in the trash",
+            done.items
+        ),
+    };
+    if let Some((files, _)) = &done.kept {
+        text += &crate::tr!(
+            " · {files}개는 휴지통에 넣지 못해 그대로 둠",
+            " · {files} could not go to the trash and stay"
+        );
+    }
+    if !done.missing.is_empty() {
+        text += &crate::tr!(
+            " · {}개는 되돌리지 못함",
+            " · {} did not come back",
+            done.missing.len()
+        );
+    }
+    text
+}
+
+fn not_back() -> &'static str {
+    t(
+        "되돌리지 못한 파일(내용은 휴지통에 있음). 목록에서 d로 다시 해 보세요:",
+        "Files that did not come back (what they held is in the trash). Try d again in the list:",
+    )
 }
 
 fn text_kept() -> &'static str {
@@ -269,7 +304,8 @@ impl App {
         let writer = self
             .git_writer
             .get_or_insert_with(|| Arc::new(Writer::system()));
-        let (reader, writer) = (Arc::clone(reader), Arc::clone(writer));
+        let writer = writer.with_trash(Arc::clone(&self.trash));
+        let reader = Arc::clone(reader);
         self.git_write
             .yes
             .extend(order.run.iter().map(|r| r.1.clone()));
@@ -351,6 +387,10 @@ impl App {
                 (_, Verb::Commit) => t("커밋하는 중", "committing"),
                 (_, Verb::Switch) => t("전환하는 중", "switching"),
                 (_, Verb::Stash) => t("stash하는 중", "stashing"),
+                (_, Verb::Discard) if job.order.discard.is_none() => {
+                    t("버릴 것을 보는 중", "looking at what would go")
+                }
+                (_, Verb::Discard) => t("버리는 중", "discarding"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -389,7 +429,7 @@ impl App {
                         .into(),
                     );
                 }
-                End::AskFolders(_) | End::AskDownload(_) | End::AskRun(_)
+                End::AskFolders(_) | End::AskDownload(_) | End::AskRun(_) | End::AskDiscard(_)
                     if self.git_write.late =>
                 {
                     let what = match order.verb {
@@ -398,6 +438,7 @@ impl App {
                         Verb::Commit => t("커밋하지 않음", "Not committed"),
                         Verb::Switch => t("전환하지 않음", "Not switched"),
                         Verb::Stash => t("stash하지 않음", "Stash not changed"),
+                        Verb::Discard => t("버리지 않음", "Not discarded"),
                     };
                     let mut status = crate::tr!(
                         "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
@@ -410,6 +451,7 @@ impl App {
                 }
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
+                End::AskDiscard(plan) => self.ask_git_discard(order, *plan),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
                 End::Form(ready) => self.open_commit_form(top, *ready),
                 End::Sign => {
@@ -496,7 +538,12 @@ impl App {
     fn git_write_ended(&mut self, order: Order, top: PathBuf, end: End) -> Option<Option<String>> {
         if matches!(
             end,
-            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) | End::Sign
+            End::AskRun(_)
+                | End::AskFolders(_)
+                | End::AskDownload(_)
+                | End::AskDiscard(_)
+                | End::Form(_)
+                | End::Sign
         ) {
             self.git_write.asks = Some((order, top, end));
             self.git_write.late = false;
@@ -511,11 +558,12 @@ impl App {
             }
             pane.reload();
         }
-        if matches!(order.verb, Verb::Switch | Verb::Stash)
+        if matches!(order.verb, Verb::Switch | Verb::Stash | Verb::Discard)
             && matches!(
                 end,
                 End::Switched(_)
                     | End::Stashed(_)
+                    | End::Discarded(_)
                     | End::Failed { .. }
                     | End::Stopped { .. }
                     | End::Trouble(_)
@@ -535,6 +583,7 @@ impl App {
             End::AskRun(_)
             | End::AskFolders(_)
             | End::AskDownload(_)
+            | End::AskDiscard(_)
             | End::Form(_)
             | End::Sign => return None,
             End::Committed(made) => {
@@ -552,7 +601,7 @@ impl App {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => {
+                    Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => {
                         crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
                     }
                 };
@@ -583,6 +632,19 @@ impl App {
                 title = t("전환한 뒤", "After the switch");
                 let text = switched(&done);
                 with_ill(title, text, done.ill, &mut kept)
+            }
+            End::Discarded(done) => {
+                title = t("버린 뒤", "After discarding");
+                let (text, mut said) = with_ill(title, discarded(&done), done.ill, &mut kept);
+                if let Some((_, why)) = &done.kept {
+                    said.get_or_insert_default().push(why.clone());
+                }
+                if !done.missing.is_empty() {
+                    let said = said.get_or_insert_default();
+                    said.push(not_back().into());
+                    said.extend(done.missing.iter().take(20).map(|name| format!("  {name}")));
+                }
+                (text, said)
             }
             End::Stashed(done) => {
                 title = t("stash 뒤", "After the stash");
@@ -926,6 +988,55 @@ impl App {
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
 
+    /// The files go to the trash: which, and what else goes with a folder.
+    fn ask_git_discard(&mut self, mut order: Order, plan: Plan) {
+        let room = self.question_width();
+        let shown = |files: &[std::ffi::OsString]| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect()
+        };
+        let files = shown(&plan.files);
+        let mut message = crate::dialog::wrap_line(
+            &crate::tr!(
+                "파일 {}개의 변경을 버릴까요? 지금 내용은 휴지통으로 갑니다.",
+                "Discard the changes of {} files? What they hold now goes to the trash.",
+                files.len()
+            ),
+            room,
+        );
+        let list = |files: &[String], most: usize, message: &mut Vec<String>| {
+            let named = push_names(message, files, room, most);
+            if let Some(more) = files.len().checked_sub(named).filter(|n| *n > 0) {
+                message.push(crate::tr!("  외 {more}개", "  and {more} more"));
+            }
+        };
+        // (first, as a low screen gives up the last lines)
+        if !plan.ignored.is_empty() {
+            message.extend(crate::dialog::wrap_line(
+                &crate::tr!(
+                    "폴더 안의 git이 무시하는 파일 {}개도 함께 갑니다:",
+                    "With the folders go {} files that git ignores:",
+                    plan.ignored.len()
+                ),
+                room,
+            ));
+            list(&shown(&plan.ignored), 3, &mut message);
+            message.push(t("버릴 파일:", "The files:").into());
+        }
+        list(&files, 10, &mut message);
+        order.discard = Some(plan);
+        let dialog = Dialog::danger_choice(
+            t("변경 버리기", "Discard changes"),
+            message,
+            t("버리기", "Discard"),
+            t("취소", "Cancel"),
+        );
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
+    }
+
     pub(super) fn make_git_branch(&mut self, top: &Path, name: String) {
         if self
             .git
@@ -1148,6 +1259,15 @@ impl App {
                 match self.quit_ill(title, switched(&done), done.ill) {
                     Some(text) => text,
                     None => return true,
+                }
+            }
+            Some(End::Discarded(done)) => {
+                let title = t("버린 뒤", "After discarding");
+                let well = done.kept.is_none() && done.missing.is_empty();
+                match self.quit_ill(title, discarded(&done), done.ill) {
+                    Some(text) => text,
+                    None if well => return true,
+                    None => discarded(&done),
                 }
             }
             Some(End::Stashed(done)) => {

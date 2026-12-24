@@ -18,6 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::{CompareView, sanitize};
 use crate::git::{self, Commit, Oid, Section, Side, Status};
+use crate::git_discard;
 use crate::git_do::{self, Order, Verb};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
 use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Stop, Trouble};
@@ -985,12 +986,39 @@ impl GitPane {
         }
     }
 
-    /// `d`: drop the stash under the cursor.
+    /// The changes under the cursor, or below the heading: ask to discard them.
+    fn discard_changes(&self) -> Outcome {
+        if let Some(why) = self.not_yet() {
+            return why;
+        }
+        let page = self.here();
+        let Some(Data::Changes { status, stamps, .. }) = &page.data else {
+            return Outcome::None;
+        };
+        let (mut items, mut refusal) = (Vec::new(), None);
+        for i in page.chosen() {
+            match git_discard::refusal(&status.items[i]) {
+                Some(why) => refusal = Some(why),
+                None => items.push((status.items[i].clone(), stamps.get(i).cloned().flatten())),
+            }
+        }
+        match (refusal, items.is_empty()) {
+            (Some(why), true) => Outcome::Notice(why),
+            (None, true) => Outcome::None,
+            // (below a heading: the others stay as they are)
+            _ => Outcome::Write(Box::new(Order::discard(items))),
+        }
+    }
+
+    /// `d`: drop the stash under the cursor, or discard changes.
     fn discard(&self) -> Outcome {
+        if self.here().what == What::Changes {
+            return self.discard_changes();
+        }
         if self.here().what != What::Stashes {
             return notice(
-                "버리기는 stash 목록(s)에서만 됨",
-                "Only a stash can be dropped, in the list (s)",
+                "버리기는 변경(g)과 stash(s) 목록에서만 됨",
+                "Only changes (g) and stashes (s) can be discarded",
             );
         }
         match self.stash() {
@@ -1524,6 +1552,7 @@ impl GitPane {
             items.insert(2, format!("t {verb}"));
             items.insert(3, format!("a {}", t("모두 stage", "stage all")));
             items.insert(4, format!("c {}", t("커밋", "commit")));
+            items.push(format!("d {}", t("버리기", "discard")));
             items.push(format!("e {}", t("편집", "edit")));
             if page.heading().is_some() {
                 items.remove(1);

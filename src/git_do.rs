@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::git::{self, Item, Section, Status};
 use crate::git_commit;
+use crate::git_discard;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_stash;
 use crate::git_switch;
@@ -22,6 +23,7 @@ use crate::git_write::{self, Consent};
 use crate::gitstat::{self, RunError};
 use crate::i18n::t;
 use crate::platform::{os_bytes, os_from_bytes};
+use crate::trash::TrashBackend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
@@ -33,6 +35,9 @@ pub enum Verb {
     Switch,
     /// See [`Order::stash`]; it has no items.
     Stash,
+    /// Put files back as they are in the index: what is there goes to the
+    /// trash.
+    Discard,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -89,6 +94,8 @@ pub struct Order {
     pub to: Option<git_switch::To>,
     /// What to do with [`Verb::Stash`].
     pub stash: Option<git_stash::Act>,
+    /// What the user said may go, for [`Verb::Discard`].
+    pub discard: Option<git_discard::Plan>,
 }
 
 impl Order {
@@ -113,12 +120,13 @@ impl Order {
             commit: None,
             to: None,
             stash: None,
+            discard: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Switched`, `Stashed`, `Failed` or `Stopped`.
+/// `Switched`, `Stashed`, `Discarded`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
@@ -130,6 +138,9 @@ pub enum End {
     Committed(Box<git_commit::Made>),
     Switched(Box<git_switch::Switched>),
     Stashed(Box<git_stash::Stashed>),
+    Discarded(Box<git_discard::Discarded>),
+    /// Ask whether all of this may go to the trash.
+    AskDiscard(Box<git_discard::Plan>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -189,14 +200,26 @@ pub struct Writer {
     envs: Vec<(OsString, OsString)>,
     /// How long git may tidy up after it was asked to stop.
     grace: Duration,
+    /// Where discarded files go. `None`: nothing is discarded.
+    pub(crate) trash: Option<Arc<dyn TrashBackend>>,
 }
 
 impl Writer {
+    pub fn with_trash(&self, trash: Arc<dyn TrashBackend>) -> Writer {
+        Writer {
+            program: self.program,
+            envs: self.envs.clone(),
+            grace: self.grace,
+            trash: Some(trash),
+        }
+    }
+
     pub fn system() -> Writer {
         Writer {
             program: Some(gitstat::git_program),
             envs: Vec::new(),
             grace: Duration::from_secs(5),
+            trash: None,
         }
     }
 
@@ -206,6 +229,7 @@ impl Writer {
             program: None,
             envs: Vec::new(),
             grace: Duration::ZERO,
+            trash: None,
         }
     }
 
@@ -262,6 +286,9 @@ impl Writer {
             Verb::Stash => {
                 return self.try_stash(reader, &repo, order, allowed, progress, stop);
             }
+            Verb::Discard => {
+                return self.try_discard(reader, &repo, order, allowed, progress, stop);
+            }
             Verb::Stage | Verb::Unstage => {}
         }
         let (status, left_out) = reader.status(&repo, stop)?;
@@ -295,7 +322,7 @@ impl Writer {
         let away = match order.verb {
             Verb::Stage => reader.away(&repo, &paths, stop)?,
             // it reads every file whose time changed, not only these
-            Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => left_out,
+            Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => left_out,
         };
         if away > order.downloads {
             return Ok(End::AskDownload(away));
@@ -661,7 +688,7 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
     match verb {
         Verb::Stage => args.push("add".into()),
         // (the others have arguments of their own)
-        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => {
+        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => {
             args.extend(["reset", "-q"].map(OsString::from))
         }
     }
@@ -684,12 +711,20 @@ fn pathspecs(paths: &[OsString]) -> std::io::Result<tempfile::TempPath> {
     Ok(file.into_temp_path())
 }
 
-fn name(path: &OsStr) -> String {
+pub(crate) fn said_too_much() -> String {
+    t(
+        "파일이 너무 많아 다 보여 줄 수 없습니다. 터미널에서 하세요",
+        "too many files to show: use a terminal",
+    )
+    .into()
+}
+
+pub(crate) fn name(path: &OsStr) -> String {
     shown(&path.to_string_lossy())
 }
 
 /// What of `order` is not as it was on the screen.
-fn moved(order: &Order, now: &Status, top: &Path) -> Vec<String> {
+pub(crate) fn moved(order: &Order, now: &Status, top: &Path) -> Vec<String> {
     let key = |i: &Item| (i.section as u8, os_bytes(&i.change.path).into_owned());
     let there: HashMap<_, _> = now.items.iter().map(|i| (key(i), i)).collect();
     let same = |(item, stamp): &&(Item, Option<Stamp>)| {
@@ -707,9 +742,9 @@ fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Why hdir does not do `order` at all.
-fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
+pub(crate) fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let section = match order.verb {
-        Verb::Stage => Section::Changed,
+        Verb::Stage | Verb::Discard => Section::Changed,
         Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => Section::Staged,
     };
     let of = |i: &&Item| i.section == section;
@@ -724,8 +759,12 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let others: HashSet<_> = others.filter(|path| !chosen.contains(path)).collect();
     let above: HashSet<&[u8]> = others.iter().flat_map(|path| folders(path)).collect();
     for (item, _) in &order.items {
-        if let Some(why) = refusal(item) {
-            return Some(why);
+        let why = match order.verb {
+            Verb::Discard => git_discard::refusal(item),
+            _ => refusal(item),
+        };
+        if why.is_some() {
+            return why;
         }
         // git takes the path of a file that is a folder now for all in it.
         // Of the new files there the status says nothing.
@@ -740,7 +779,7 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
         let swapped = above.contains(&*path)
             || !leaves && folders(&path).any(|folder| others.contains(folder))
             || !of(&item) && others.contains(&*path);
-        if swapped || order.verb == Verb::Stage && !item.folder && on_disk() {
+        if swapped || order.verb != Verb::Unstage && !item.folder && on_disk() {
             return Some(crate::tr!(
                 "{}에서 파일과 폴더가 서로 바뀌었습니다. 폴더 안의 파일도 함께 처리되니 터미널에서 하세요",
                 "{} was a file and is a folder now, or the other way: the files of the folder would go with it. Use a terminal",

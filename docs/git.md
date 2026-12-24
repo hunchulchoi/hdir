@@ -193,7 +193,7 @@
 | 새 브랜치 | `switch -c <이름>` (이름은 `check-ref-format --branch`로 먼저 확인) | `post-checkout`, `reference-transaction` |
 | stash | `stash push -m <메시지>` (`-u`는 고르기) | clean, smudge, `post-index-change`, `reference-transaction` |
 | 꺼내기 | `stash apply <해시>` 뒤 `stash drop` | 위와 같음 |
-| 변경 버리기 | 휴지통으로 옮긴 뒤 `restore --worktree -- <경로>` | smudge, `post-checkout`, `post-index-change` |
+| 변경 버리기 | 휴지통으로 옮긴 뒤 `-c core.hooksPath=/dev/null checkout-index -u -- <경로>` | smudge |
 
 - unstage에 `restore --staged`를 쓰지 않는다. 첫 커밋 전에는 실패하고, `reset -- <경로>`는 된다(측정).
 - `add -u`는 충돌 표시(`<<<<<<<`)가 남은 파일도 stage해 해결된 것으로 만든다(측정). 그래서 모두 stage는 `add -u` 대신 화면의 "바뀜" 묶음의 경로만 넘긴다.
@@ -292,7 +292,9 @@
 
 - 확인 창에 파일 이름(많으면 10개와 나머지 수)을 보이고, 기본 선택은 취소다.
 - **지금 내용을 휴지통으로 옮긴 뒤 되돌린다.** git에는 stage하지 않은 내용의 사본이 없어 그냥 되돌리면 찾을 수 없다. 추적 안 하는 파일은 휴지통으로 가는 것이 전부다.
-- 추적 안 하는 폴더(`notes/` 한 줄)에는 `.env` 같은 **무시된 파일**이 함께 있을 수 있고, 폴더를 옮기면 그것도 간다. 확인 창에 폴더 안의 파일 수와, 무시된 파일의 수와 이름을 따로 보인다(`status --ignored=matching --untracked-files=all -- <폴더>`). 목록이 한도(8 MiB)에서 잘리면 수 대신 "더 있음"을 보인다.
+- 추적 안 하는 폴더(`notes/` 한 줄)에는 `.env` 같은 **무시된 파일**이 함께 있을 수 있고, 폴더를 옮기면 그것도 간다. 확인 창에 폴더 안의 파일 수와, 무시된 파일의 수와 이름을 따로 보인다(`status --ignored=matching --untracked-files=all -- <폴더>`). 목록이 한도(8 MiB)에서 잘리면 무엇이 가는지 말할 수 없으므로 버리지 않는다.
+- 되돌리기는 `restore`가 아니라 훅을 끈 `checkout-index`다. `restore`는 방금 되돌린 파일이 훅이면 그것까지 실행한다. `checkout-index`는 훅을 실행하지 않고, 그 자리에 파일이 있으면 덮어쓰지 않는다(git 2.43, 2.54에서 측정).
+- 가는 길에 링크가 있거나, 폴더 안에 다른 저장소가 있거나, `git add -N`으로 이름만 넣은 파일이면 버리지 않는다.
 - 휴지통에 넣지 못하면 버리지 않는다. 되돌리기에 실패하면 휴지통에 있다고 알린다.
 - stage한 변경과 충돌은 버리지 않는다. 먼저 unstage하게 한다.
 - stash 버리기도 묻고, 버린 stash의 해시를 상태 줄에 남긴다. `git stash apply <해시>`로 한동안 되살릴 수 있다.
