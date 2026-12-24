@@ -1472,7 +1472,7 @@ impl GitPane {
             }
         }
         if *what == What::Branches {
-            items.insert(1, format!("w {}", t("전환", "switch")));
+            items.insert(1, format!("u {}", t("전환", "switch")));
             items.insert(2, format!("a {}", t("새 브랜치", "new branch")));
         }
         items.extend([
