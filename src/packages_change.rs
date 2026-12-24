@@ -7,7 +7,7 @@ use std::ffi::OsString;
 
 use crate::i18n::t;
 use crate::packages::{
-    Kind, Manager, Package, field, valid_apt_name, valid_brew_name, valid_dnf_name, words,
+    Kind, Manager, Package, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
 };
 
 /// What the person asked for. The packages are those of the list.
@@ -36,8 +36,19 @@ pub struct Steps {
     pub pinned: Vec<String>,
     /// Names that may not go into a command, left out of an upgrade of all.
     pub unusable: Vec<String>,
-    /// To be removed in every installed version: the id and how many.
-    pub all_versions: Vec<(String, usize)>,
+    /// An upgrade of all with nothing marked newer: no command.
+    pub nothing_outdated: bool,
+}
+
+/// What else a change takes away, as the manager's own dry run says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlsoRemoved {
+    /// These besides what was chosen (none: nothing else).
+    Names(Vec<String>),
+    /// The dry run did not tell, and why: not "nothing else".
+    Unknown(String),
+    /// There is no dry run for this change: the manager's question shows it.
+    NotAsked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +59,8 @@ pub enum Refused {
     Unusable(String),
     /// Removing hdir itself.
     Hdir(String),
+    /// Removing what is installed in several versions under one name.
+    Versions(String, usize),
 }
 
 impl Refused {
@@ -66,6 +79,13 @@ impl Refused {
                 crate::tr!(
                     "{id}: 실행 중인 hdir 자신은 여기서 지우지 않음",
                     "{id}: hdir does not remove itself"
+                )
+            }
+            Refused::Versions(id, n) => {
+                let id = field(id);
+                crate::tr!(
+                    "{id}: {n}개 버전이 설치되어 있어 함께 지워짐. 셸에서 직접 지우세요",
+                    "{id}: {n} versions are installed and all would go; remove it in a shell"
                 )
             }
         }
@@ -119,17 +139,17 @@ fn chosen(manager: Manager, list: &[Package]) -> Result<Vec<&Package>, Refused> 
 }
 
 /// hdir's own package: the formulae of our tap, the deb and the rpm.
-fn is_hdir(manager: Manager, p: &Package) -> bool {
+fn is_hdir(manager: Manager, id: &str, kind: Kind) -> bool {
     match manager {
+        // brew does not tell names apart by case
         Manager::Brew => {
-            p.kind == Kind::Formula
-                && matches!(
-                    p.id.as_str(),
-                    "hunchulchoi/tap/hdir" | "hunchulchoi/tap/hdir-gui"
-                )
+            kind != Kind::Cask
+                && ["hunchulchoi/tap/hdir", "hunchulchoi/tap/hdir-gui"]
+                    .iter()
+                    .any(|ours| id.eq_ignore_ascii_case(ours))
         }
-        Manager::Apt => p.id.split(':').next() == Some("hdir"),
-        Manager::Dnf => p.id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
+        Manager::Apt => id.split(':').next() == Some("hdir"),
+        Manager::Dnf => id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
     }
 }
 
@@ -192,35 +212,44 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
     }
 }
 
-/// The manager's own upgrade of everything; for brew, when hdir is among the
-/// outdated, the others by name. apt and dnf upgrade a running hdir with the
-/// rest: Linux replaces the file and the running program goes on.
+/// The manager's own upgrade of everything, or the usable ones by name when
+/// that would take in what must be left alone: a name that may not be a word
+/// of a command, or, for brew, hdir. apt and dnf upgrade a running hdir with
+/// the rest: Linux replaces the file and the running program goes on.
 fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
-    let outdated = || list.iter().filter(|p| p.available.is_some());
-    steps.pinned = outdated()
-        .filter(|p| p.pinned)
-        .map(|p| p.id.clone())
+    let mut seen = HashSet::new();
+    let outdated: Vec<&Package> = list
+        .iter()
+        .filter(|p| p.available.is_some() && seen.insert((&p.id, p.kind)))
         .collect();
-    steps.pinned.dedup();
-    steps.hdir = manager == Manager::Brew && outdated().any(|p| !p.pinned && is_hdir(manager, p));
-    if !steps.hdir {
-        let program = match manager {
-            Manager::Brew => "brew",
-            Manager::Apt => "apt-get",
-            Manager::Dnf => "dnf",
-        };
-        steps.commands.push(words(&[program, "upgrade"]));
-        return;
-    }
+    steps.nothing_outdated = outdated.is_empty();
     let mut targets = Vec::new();
-    for p in outdated().filter(|p| !p.pinned && !is_hdir(manager, p)) {
-        if p.usable && check(manager, &p.id).is_ok() {
+    for p in outdated {
+        if p.pinned {
+            steps.pinned.push(p.id.clone());
+        } else if manager == Manager::Brew && is_hdir(manager, &p.id, p.kind) {
+            steps.hdir = true;
+        } else if p.usable && check(manager, &p.id).is_ok() {
             targets.push((&p.id, p.kind));
         } else {
             steps.unusable.push(p.id.clone());
         }
     }
-    steps.commands = named(manager, Act::Upgrade, &targets);
+    if targets.is_empty() {
+        return;
+    }
+    if steps.hdir || !steps.unusable.is_empty() {
+        steps.commands = named(manager, Act::Upgrade, &targets);
+        return;
+    }
+    // apt's plain `upgrade` keeps back what needs a new package; with this
+    // it installs that, and still removes nothing
+    let all: &[&str] = match manager {
+        Manager::Brew => &["brew", "upgrade"],
+        Manager::Apt => &["apt-get", "upgrade", "--with-new-pkgs"],
+        Manager::Dnf => &["dnf", "upgrade"],
+    };
+    steps.commands.push(words(all));
 }
 
 /// The commands for `change`. `root`: whether they run as root already
@@ -247,7 +276,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
             for p in chosen {
                 if p.pinned {
                     steps.pinned.push(p.id.clone());
-                } else if is_hdir(manager, p) {
+                } else if is_hdir(manager, &p.id, p.kind) {
                     steps.hdir = true;
                 } else {
                     targets.push((&p.id, p.kind));
@@ -257,14 +286,12 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
         }
         Change::Remove(list) => {
             let chosen = chosen(manager, list)?;
-            if let Some(p) = chosen.iter().find(|p| is_hdir(manager, p)) {
+            if let Some(p) = chosen.iter().find(|p| is_hdir(manager, &p.id, p.kind)) {
                 return Err(Refused::Hdir(p.id.clone()));
             }
-            steps.all_versions = chosen
-                .iter()
-                .filter(|p| p.versions_of_id > 1)
-                .map(|p| (p.id.clone(), p.versions_of_id))
-                .collect();
+            if let Some(p) = chosen.iter().find(|p| p.versions_of_id > 1) {
+                return Err(Refused::Versions(p.id.clone(), p.versions_of_id));
+            }
             let targets: Vec<_> = chosen.iter().map(|p| (&p.id, p.kind)).collect();
             steps.commands = named(manager, Act::Remove, &targets);
         }
@@ -278,6 +305,164 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
     Ok(steps)
 }
 
+/// The dry runs of `change`, without `sudo`. Empty: there is none, or
+/// nothing would run.
+pub fn preview_commands(manager: Manager, change: &Change) -> Result<Vec<Vec<String>>, Refused> {
+    let mut commands = self::commands(manager, change, Some(true))?.commands;
+    let (at, flags): (usize, &[&str]) = match (manager, change) {
+        (_, Change::Refresh) => return Ok(Vec::new()),
+        // apt's simulation is cheap, and an upgrade or install can remove too
+        (Manager::Apt, _) => (1, &["-s"]),
+        // no `-y` either way; the test flag as a second guard
+        (Manager::Dnf, Change::Remove(_)) => (2, &["--assumeno", "--setopt=tsflags=test"]),
+        (Manager::Brew, Change::Remove(_)) => (2, &["--dry-run"]),
+        // theirs download first: the manager's own question shows it
+        _ => return Ok(Vec::new()),
+    };
+    for command in &mut commands {
+        command.splice(at..at, words(flags));
+    }
+    Ok(commands)
+}
+
+/// Every package a dry run says it removes; `None` when its output does not
+/// tell.
+pub fn parse_preview(manager: Manager, out: &[u8]) -> Option<Vec<String>> {
+    let lines = lines(out);
+    match manager {
+        Manager::Apt => apt_removed(&lines),
+        Manager::Dnf if dnf_nothing(&lines) => Some(Vec::new()),
+        Manager::Dnf => dnf_removed(&lines),
+        Manager::Brew => brew_removed(&lines),
+    }
+}
+
+/// Of `removed`, what was not chosen. Refused when hdir is among it.
+pub fn also_removed(
+    manager: Manager,
+    change: &Change,
+    removed: Vec<String>,
+) -> Result<Vec<String>, Refused> {
+    let chosen: HashSet<&str> = match change {
+        Change::Remove(list) | Change::Upgrade(list) | Change::UpgradeAll(list) => {
+            list.iter().map(|p| p.id.as_str()).collect()
+        }
+        Change::Install { id, .. } => HashSet::from([id.as_str()]),
+        Change::Refresh => HashSet::new(),
+    };
+    // apt removes on an upgrade too: what was chosen is then removed all
+    // the same, and is told
+    let removing = matches!(change, Change::Remove(_));
+    let mut seen = HashSet::new();
+    let mut also = Vec::new();
+    for id in removed {
+        if removing && chosen.contains(id.as_str()) {
+            continue;
+        }
+        if is_hdir(manager, &id, Kind::Formula) {
+            return Err(Refused::Hdir(id));
+        }
+        if seen.insert(id.clone()) {
+            also.push(field(&id));
+        }
+    }
+    Ok(also)
+}
+
+/// The `Remv` lines of `apt-get -s`, as many as its summary counts.
+fn apt_removed(lines: &[String]) -> Option<Vec<String>> {
+    let count: usize = lines.iter().find_map(|l| {
+        let (before, _) = l.split_once(" to remove and ")?;
+        before.split_whitespace().last()?.parse().ok()
+    })?;
+    let removed: Vec<String> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("Remv ")?.split_whitespace().next())
+        .map(str::to_string)
+        .collect();
+    (removed.len() == count).then_some(removed)
+}
+
+/// The rows of dnf's `Removing…:` sections as `name.arch`, as many as its
+/// summary counts. A name too long for its column is on a line of its own.
+fn dnf_removed(lines: &[String]) -> Option<Vec<String>> {
+    let mut removed = Vec::new();
+    let mut lines = lines.iter();
+    let mut inside = false;
+    let mut alone: Option<&str> = None;
+    let mut summary = false;
+    for line in lines.by_ref() {
+        if line.starts_with("Transaction Summary") {
+            summary = true;
+            break;
+        }
+        if !line.starts_with(' ') {
+            inside = line.starts_with("Removing") && line.ends_with(':');
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        if let Some(name) = alone.take() {
+            removed.push(format!("{name}.{}", words.next()?));
+        } else if !line.starts_with("  ") {
+            let name = words.next()?;
+            match words.next() {
+                Some(arch) => removed.push(format!("{name}.{arch}")),
+                None => alone = Some(name),
+            }
+        }
+    }
+    if !summary {
+        return None;
+    }
+    // `Remove  3 Packages` (dnf 4), ` Removing:  3 packages` (dnf5)
+    let count: usize = lines.find_map(|l| {
+        let mut words = l.split_whitespace();
+        matches!(words.next()?, "Remove" | "Removing:")
+            .then(|| words.next()?.parse().ok())
+            .flatten()
+    })?;
+    (removed.len() == count).then_some(removed)
+}
+
+fn dnf_nothing(lines: &[String]) -> bool {
+    lines.iter().any(|l| l == "Nothing to do.") && !lines.iter().any(|l| l.starts_with("Removing"))
+}
+
+/// What `brew uninstall --dry-run` would autoremove.
+fn brew_removed(lines: &[String]) -> Option<Vec<String>> {
+    lines.iter().find(|l| l.starts_with("Would uninstall"))?;
+    let Some(at) = lines.iter().position(|l| l.contains("Would autoremove ")) else {
+        return Some(Vec::new());
+    };
+    let count: usize = lines[at]
+        .split_once("Would autoremove ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let names: Vec<String> = lines[at + 1..]
+        .iter()
+        .take_while(|l| !l.is_empty() && !l.starts_with("==>") && !l.starts_with("Would "))
+        .take(count)
+        .cloned()
+        .collect();
+    (names.len() == count).then_some(names)
+}
+
+/// `word` as it is typed: quoted when a shell would read it otherwise.
+fn pasted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.into()
+    } else {
+        String::from_utf8_lossy(&crate::remote::sh_quote(word.as_bytes())).into_owned()
+    }
+}
+
 /// The commands as the person would type them, under the server's name.
 pub fn shown_lines(commands: &[Vec<String>], host: Option<&str>) -> Vec<String> {
     let server = host.map(|h| {
@@ -285,7 +470,7 @@ pub fn shown_lines(commands: &[Vec<String>], host: Option<&str>) -> Vec<String> 
         crate::tr!("서버 {h}에서 실행:", "Runs on {h}:")
     });
     let typed = commands.iter().map(|c| {
-        let argv: Vec<OsString> = c.iter().map(OsString::from).collect();
+        let argv: Vec<OsString> = c.iter().map(|w| OsString::from(pasted(w))).collect();
         format!("$ {}", crate::update::shown(&argv))
     });
     server.into_iter().chain(typed).collect()
@@ -381,7 +566,7 @@ mod tests {
         );
         assert_eq!(
             lines(&run(Manager::Apt, Change::UpgradeAll(vec![s("a")]))),
-            ["sudo apt-get upgrade"]
+            ["sudo apt-get upgrade --with-new-pkgs"]
         );
         assert_eq!(
             lines(&run(Manager::Apt, Change::Refresh)),
@@ -409,7 +594,7 @@ mod tests {
             ["sudo dnf install -- c.aarch64"]
         );
         assert_eq!(
-            lines(&run(Manager::Dnf, Change::UpgradeAll(vec![]))),
+            lines(&run(Manager::Dnf, Change::UpgradeAll(vec![s("a.noarch")]))),
             ["sudo dnf upgrade"]
         );
         assert_eq!(
@@ -485,23 +670,30 @@ mod tests {
         // the manager's own upgrade of all leaves it where it is
         let got = run(Manager::Apt, Change::UpgradeAll(vec![held.clone()]));
         assert_eq!(got.pinned, ["held"]);
+        assert!(got.commands.is_empty() && !got.nothing_outdated);
         // removing it is the manager's to allow
         let got = run(Manager::Brew, Change::Remove(vec![held]));
         assert_eq!(lines(&got), ["brew uninstall --formula -- held"]);
     }
 
     #[test]
-    fn removing_several_versions_is_told_and_a_name_goes_in_once() {
+    fn several_versions_under_one_name_are_not_removed() {
         let mut k = s("kernel.aarch64");
         k.versions_of_id = 2;
-        let got = run(Manager::Dnf, Change::Remove(vec![k.clone(), k.clone()]));
-        assert_eq!(lines(&got), ["sudo dnf remove -- kernel.aarch64"]);
-        assert_eq!(got.all_versions, [("kernel.aarch64".to_string(), 2)]);
-        assert!(
-            run(Manager::Dnf, Change::Upgrade(vec![k]))
-                .all_versions
-                .is_empty()
+        let got = commands(
+            Manager::Dnf,
+            &Change::Remove(vec![s("a.noarch"), k.clone()]),
+            None,
         );
+        assert_eq!(got, Err(Refused::Versions("kernel.aarch64".into(), 2)));
+        run(Manager::Dnf, Change::Upgrade(vec![k]));
+    }
+
+    #[test]
+    fn a_name_goes_in_once() {
+        let a = s("a.noarch");
+        let got = run(Manager::Dnf, Change::Remove(vec![a.clone(), a]));
+        assert_eq!(lines(&got), ["sudo dnf remove -- a.noarch"]);
     }
 
     #[test]
@@ -546,9 +738,13 @@ mod tests {
         odd.usable = false;
         let mut list = vec![f("a"), c("b"), current, held, odd];
         let got = run(Manager::Brew, Change::UpgradeAll(list.clone()));
-        assert_eq!(lines(&got), ["brew upgrade"]);
         assert!(!got.hdir);
         assert_eq!(got.pinned, ["held"]);
+        assert_eq!(got.unusable, ["odd name"]);
+        assert_eq!(
+            lines(&got),
+            ["brew upgrade --formula -- a", "brew upgrade --cask -- b"]
+        );
         list.push(f("hunchulchoi/tap/hdir-gui"));
         let got = run(Manager::Brew, Change::UpgradeAll(list));
         assert_eq!(
@@ -562,8 +758,266 @@ mod tests {
         assert!(got.commands.is_empty() && got.hdir);
         // on Linux a running program may be replaced: apt and dnf upgrade all
         let got = run(Manager::Apt, Change::UpgradeAll(vec![s("hdir")]));
-        assert_eq!(lines(&got), ["sudo apt-get upgrade"]);
+        assert_eq!(lines(&got), ["sudo apt-get upgrade --with-new-pkgs"]);
         assert!(!got.hdir);
+    }
+
+    #[test]
+    fn an_upgrade_of_all_names_the_usable_ones_when_a_name_may_not_be_a_word() {
+        for (m, good, bad, want) in [
+            (
+                Manager::Brew,
+                f("a"),
+                f("-x"),
+                "brew upgrade --formula -- a".to_string(),
+            ),
+            (
+                Manager::Apt,
+                s("a"),
+                s("b_c"),
+                format!("{APT} install --only-upgrade -- a+"),
+            ),
+            (
+                Manager::Dnf,
+                s("a.noarch"),
+                s("-y.noarch"),
+                "sudo dnf upgrade -- a.noarch".into(),
+            ),
+        ] {
+            let id = bad.id.clone();
+            let got = run(m, Change::UpgradeAll(vec![good, bad.clone()]));
+            assert_eq!(lines(&got), [want]);
+            assert_eq!(got.unusable, std::slice::from_ref(&id));
+            // nothing usable: nothing runs
+            let got = run(m, Change::UpgradeAll(vec![bad]));
+            assert!(got.commands.is_empty() && !got.nothing_outdated);
+            assert_eq!(got.unusable, [id]);
+        }
+    }
+
+    #[test]
+    fn nothing_outdated_runs_nothing() {
+        for m in [Manager::Brew, Manager::Apt, Manager::Dnf] {
+            let mut current = s("a.noarch");
+            current.available = None;
+            for list in [vec![], vec![current]] {
+                let got = run(m, Change::UpgradeAll(list));
+                assert!(got.commands.is_empty() && got.nothing_outdated, "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hdir_is_known_in_any_case() {
+        let got = commands(
+            Manager::Brew,
+            &Change::Remove(vec![f("HunchulChoi/Tap/HDir")]),
+            None,
+        );
+        assert_eq!(got, Err(Refused::Hdir("HunchulChoi/Tap/HDir".into())));
+    }
+
+    fn previews(m: Manager, ch: Change) -> Vec<String> {
+        preview_commands(m, &ch)
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn the_dry_run_is_the_command_itself_told_not_to_act() {
+        const P: &str = "-o APT::Cmd::Pattern-Only=true";
+        assert_eq!(
+            previews(Manager::Apt, Change::Remove(vec![s("a")])),
+            [format!("apt-get -s {P} remove -- a-")]
+        );
+        assert_eq!(
+            previews(Manager::Apt, Change::Upgrade(vec![s("a")])),
+            [format!("apt-get -s {P} install --only-upgrade -- a+")]
+        );
+        assert_eq!(
+            previews(Manager::Apt, Change::UpgradeAll(vec![s("a")])),
+            ["apt-get -s upgrade --with-new-pkgs"]
+        );
+        let install = Change::Install {
+            id: "a".into(),
+            kind: Kind::System,
+        };
+        assert_eq!(
+            previews(Manager::Apt, install),
+            [format!("apt-get -s {P} install -- a+")]
+        );
+        assert_eq!(
+            previews(Manager::Dnf, Change::Remove(vec![s("a.noarch")])),
+            ["dnf remove --assumeno --setopt=tsflags=test -- a.noarch"]
+        );
+        assert_eq!(
+            previews(Manager::Brew, Change::Remove(vec![f("a"), c("b")])),
+            [
+                "brew uninstall --dry-run --formula -- a",
+                "brew uninstall --dry-run --cask -- b"
+            ]
+        );
+        // no cheap dry run
+        for m in [Manager::Brew, Manager::Dnf] {
+            let ch = Change::Upgrade(vec![s("a.noarch")]);
+            assert!(previews(m, ch).is_empty());
+        }
+        assert!(previews(Manager::Apt, Change::Refresh).is_empty());
+        let hdir = Change::Remove(vec![s("hdir")]);
+        assert_eq!(
+            preview_commands(Manager::Apt, &hdir),
+            Err(Refused::Hdir("hdir".into()))
+        );
+    }
+
+    #[test]
+    fn apt_s_simulation_names_what_it_removes() {
+        let out = b"NOTE: This is only a simulation!
+The following packages will be REMOVED:
+  ta tdep
+0 upgraded, 0 newly installed, 2 to remove and 1 not upgraded.
+Remv tdep [1]
+Remv ta:i386 [1] [x:amd64 ]
+";
+        assert_eq!(
+            parse_preview(Manager::Apt, out),
+            Some(vec!["tdep".into(), "ta:i386".into()])
+        );
+        let none = b"1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst a
+";
+        assert_eq!(parse_preview(Manager::Apt, none), Some(vec![]));
+        // no summary, or fewer lines than it says: not understood
+        for bad in [
+            &b""[..],
+            b"Reading package lists...
+",
+            b"0 upgraded, 0 newly installed, 2 to remove and 1 not upgraded.
+Remv a [1]
+",
+        ] {
+            assert_eq!(parse_preview(Manager::Apt, bad), None);
+        }
+    }
+
+    #[test]
+    fn dnf_s_tables_name_what_it_removes() {
+        let four = b"Dependencies resolved.
+=====
+ Package   Arch   Version  Repository  Size
+=====
+Removing:
+ git-core   aarch64  2.52-1  @appstream  23 M
+Removing unused dependencies:
+ libcbor    aarch64  0.7.0-5  @baseos  98 k
+ a-name-too-long-for-its-column
+           noarch   1-1   @baseos  1 k
+
+Transaction Summary
+=====
+Remove  3 Packages
+
+Freed space: 1 M
+";
+        let five = b"Package   Arch    Version   Repository   Size
+Removing:
+ git-core  aarch64 0:2.56-1  updates  27.0 MiB
+Removing unused dependencies:
+ libcbor   aarch64 0:0.7.0-5 fedora   98.0 KiB
+ a-name-too-long-for-its-column noarch 0:1-1 fedora 1.0 KiB
+
+Transaction Summary:
+ Removing:           3 packages
+
+";
+        let want = vec![
+            "git-core.aarch64".to_string(),
+            "libcbor.aarch64".into(),
+            "a-name-too-long-for-its-column.noarch".into(),
+        ];
+        assert_eq!(parse_preview(Manager::Dnf, four), Some(want.clone()));
+        assert_eq!(parse_preview(Manager::Dnf, five), Some(want));
+        for none in [
+            &b"Nothing to do.
+"[..],
+            b"Dependencies resolved.
+Nothing to do.
+Complete!
+",
+        ] {
+            assert_eq!(parse_preview(Manager::Dnf, none), Some(vec![]));
+        }
+        for bad in [
+            &b""[..],
+            b"Removing:
+ a noarch 1 r 1 k
+",
+            b"Removing:
+ a noarch 1 r 1 k
+Transaction Summary
+Remove  2 Packages
+",
+        ] {
+            assert_eq!(parse_preview(Manager::Dnf, bad), None);
+        }
+    }
+
+    #[test]
+    fn brew_s_dry_run_names_what_it_would_remove_unasked() {
+        let out = b"Would uninstall cocoapods 1.17.0_1
+/opt/homebrew/bin/pod
+==> Would autoremove 2 unneeded formulae:
+libyaml
+ruby
+";
+        assert_eq!(
+            parse_preview(Manager::Brew, out),
+            Some(vec!["libyaml".into(), "ruby".into()])
+        );
+        let alone = b"Would uninstall Cask azure-cli
+";
+        assert_eq!(parse_preview(Manager::Brew, alone), Some(vec![]));
+        assert_eq!(parse_preview(Manager::Brew, b""), None);
+        let short = b"Would uninstall a 1
+==> Would autoremove 2 unneeded formulae:
+b
+";
+        assert_eq!(parse_preview(Manager::Brew, short), None);
+    }
+
+    #[test]
+    fn what_was_chosen_is_not_else_and_hdir_among_the_rest_refuses() {
+        let ch = Change::Remove(vec![s("a")]);
+        let got = also_removed(Manager::Apt, &ch, vec!["a".into(), "b".into(), "b".into()]);
+        assert_eq!(got, Ok(vec!["b".into()]));
+        for (m, name) in [
+            (Manager::Apt, "hdir"),
+            (Manager::Dnf, "hdir.x86_64"),
+            (Manager::Brew, "hunchulchoi/tap/hdir-gui"),
+        ] {
+            let got = also_removed(m, &ch, vec![name.into()]);
+            assert_eq!(got, Err(Refused::Hdir(name.into())));
+        }
+    }
+
+    #[test]
+    fn a_shown_command_can_be_pasted() {
+        let c = vec![vec![
+            "brew".to_string(),
+            "install".into(),
+            "--".into(),
+            "u/t/a@1+".into(),
+            "a b".into(),
+            "it's".into(),
+            "~x".into(),
+            "".into(),
+        ]];
+        assert_eq!(
+            shown_lines(&c, None),
+            [r"$ brew install -- u/t/a@1+ 'a b' 'it'\''s' '~x' ''"]
+        );
     }
 
     #[test]
@@ -583,6 +1037,7 @@ mod tests {
             Refused::Nothing,
             Refused::Unusable("-x\n".into()),
             Refused::Hdir("hdir".into()),
+            Refused::Versions("kernel".into(), 3),
         ] {
             assert!(!r.message().is_empty());
             assert!(!r.message().contains('\n'));

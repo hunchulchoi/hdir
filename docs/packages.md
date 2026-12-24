@@ -50,7 +50,7 @@
 - 관리자 찾기: brew는 프로그램 하나, apt는 `apt-get`과 `dpkg-query`, dnf는 `dnf`와 `rpm`이 모두 있어야 한다. macOS는 brew가 처음, Linux는 시스템의 것이 처음이다. 서버에서는 한 번의 왕복으로 찾는다.
 - apt와 dnf는 이 컴퓨터에서도 `LC_ALL=C`로 읽는다. 서버에서는 모든 낱말을 따옴표로 싸고, 출력은 16 MiB까지만 받고, 취소하면 서버의 명령도 끝난다. 연결이 끊기면 그 이유를 알리는 오류이지 "관리자 없음"이 아니다.
 - apt의 설치됨: 상태가 `installed`(트리거 대기 포함)인 것과 설치가 끝나지 않은 것(`half-installed`, `unpacked`, `half-configured`, 몇 개인지 안내). 이름은 시스템 아키텍처와 `all`은 `libc6`, 그 밖은 `libc6:i386`이고 명령에도 이대로 넣는다. 고정(pinned)은 같은 조회의 `${db:Status-Want}`가 `hold`인 것이다. `apt-mark showhold`와 같은 목록이라 명령을 따로 실행하지 않는다.
-- dnf의 설치됨: `gpg-pubkey`는 뺀다. 여러 버전이 설치된 패키지(kernel)는 여러 줄이고, 새 버전은 마지막 줄에만 표시한다. 그 줄들은 `id`가 같아 `versions_of_id`가 2 이상이다. 3단계의 삭제는 이를 거절하거나 모두 지운다고 알려야 한다.
+- dnf의 설치됨: `gpg-pubkey`는 뺀다. 여러 버전이 설치된 패키지(kernel)는 여러 줄이고, 새 버전은 마지막 줄에만 표시한다. 그 줄들은 `id`가 같아 `versions_of_id`가 2 이상이다. 삭제는 이를 거절한다.
 - dnf의 종료 코드 100은 "업데이트 있음", 0은 없음이다. 100인데 찾은 것이 없으면 안내한다. `check-update`는 만료된 메타데이터를 스스로 내려받으므로 네트워크를 쓴다. `-y`를 붙이지 않고 stdin을 닫아, 질문하거나 키를 들이지 않는다. 시간 제한은 180초다.
 - 서버의 `PATH`에서 `/`로 시작하지 않는 폴더는 뺀다. 종료 코드 255나 신호는 서버의 스크립트가 끝까지 돌았다는 표시가 없을 때만 연결 끊김이다.
 - 서버에서 취소하면 hdir가 시작한 프로그램만 죽인다. 그 프로그램이 시작한 것은 남을 수 있다. 읽기에는 충분하지만, 바꾸는 단계(3, 4)는 이 방법으로 실행하거나 멈추지 않고 터미널에서 실행해야 한다.
@@ -82,14 +82,14 @@
 - apt와 dnf는 root가 아니면 `sudo`를 붙인다. 서버는 `ssh -t`다. brew는 `sudo`로 실행하지 않는다.
 - 삭제의 확인은 빨간 창이고 Enter만 누르면 취소다.
 - `hdir-gui`에는 터미널이 없다. 명령만 보인다(`update::Plan::in_front`와 같은 규칙).
-- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 막는다. winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩이다. Windows는 실행 중인 exe를 바꿀 수 없다.
+- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 hdir를 골랐거나 시험 실행에 hdir가 함께 지워진다고 나오면 막는다(아래 '함께 지워지는 것'). winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩이다. Windows는 실행 중인 exe를 바꿀 수 없다.
 
 ### 명령 (`packages_change.rs`)
 
 | | brew | apt | dnf |
 |---|---|---|---|
 | 업그레이드 | `brew upgrade --formula\|--cask -- 이름…` | `apt-get -o APT::Cmd::Pattern-Only=true install --only-upgrade -- 이름+…` | `dnf upgrade -- 이름.arch…` |
-| 전부 | `brew upgrade` | `apt-get upgrade` | `dnf upgrade` |
+| 전부 | `brew upgrade` | `apt-get upgrade --with-new-pkgs` | `dnf upgrade` |
 | 삭제 | `brew uninstall --formula\|--cask -- …` | `apt-get -o … remove -- 이름-…` | `dnf remove -- …` |
 | 설치 | `brew install --formula\|--cask -- …` | `apt-get -o … install -- 이름+` | `dnf install -- …` |
 | 색인 | `brew update` | `apt-get update` | `dnf makecache --refresh` |
@@ -97,11 +97,13 @@
 - formula와 cask는 명령을 나눈다. `--refresh`가 없으면 `makecache`는 만료되지 않은 것을 그대로 둔다.
 - root인지 모르면 `sudo`를 붙인다(`root_of`: `id -u`).
 - 고정, 보류한 것은 업그레이드에서 빼고 알린다. 삭제는 관리자가 판단한다.
-- 여러 버전이 설치된 것의 삭제는 `all_versions`로 알린다("N개 버전을 모두 삭제").
-- hdir(우리 tap의 `hdir`, `hdir-gui`, apt와 dnf의 `hdir`)는 삭제를 요청 전체에서 거절하고, 업그레이드는 명령에서 빼고 `hdir`로 알린다.
-- 전부 업그레이드: brew에 hdir의 새 버전이 있으면 `brew upgrade` 대신 나머지를 이름으로 부른다. apt와 dnf는 그대로 `upgrade`다. Linux는 실행 중인 파일을 바꿔도 되고, 빼려면 hold나 `--exclude`가 필요하다.
-- 화면의 글은 `서버 X에서 실행:`과 `$ 명령`이다(`shown_lines`). 서버는 `server_argv`가 만드는 `ssh -t`다. 모든 낱말을 따옴표로 싸고, 로그인 폴더(홈)에서 실행하고, 읽기와 같은 `PATH`를 쓰되 `LC_ALL`은 바꾸지 않는다.
-- 남은 것(3단계 화면): 이 컴퓨터의 `PATH`에 brew가 없으면(Dock에서 띄운 경우) 읽기처럼 절대 경로를 찾아 실행해야 한다.
+- 한 `id`로 여러 버전이 설치된 것(dnf의 kernel)의 삭제는 거절한다. 셸에서 직접 지운다.
+- brew의 formula는 목록에 한 줄이라 여러 버전을 알 수 없고, `brew uninstall`은 기본 버전만 지운다.
+- hdir(우리 tap의 `hdir`, `hdir-gui`, apt와 dnf의 `hdir`)는 삭제를 고르면 요청 전체를 거절하고(brew의 이름은 대소문자를 가리지 않는다), 업그레이드는 명령에서 빼고 `hdir`로 알린다.
+- 전부 업그레이드: 명령에 넣을 수 없는 이름에 새 버전이 있거나 brew에 hdir의 새 버전이 있으면, 관리자의 전체 업그레이드 대신 쓸 수 있는 것을 이름으로 부르고 뺀 이름을 `unusable`, `hdir`로 알린다. 새 버전이 하나도 없으면 명령이 없다(`nothing_outdated`). 새 버전을 확인하지 못한 목록에서도 그렇게 되므로 창은 목록의 안내를 함께 보여야 한다. apt와 dnf는 hdir도 함께 올린다. Linux는 실행 중인 파일을 바꿔도 되고, 빼려면 hold나 `--exclude`가 필요하다.
+- apt의 `upgrade`는 새 패키지가 필요한 업데이트를 남긴다. `--with-new-pkgs`는 새 패키지를 설치해 올리고, 지워야 하는 것은 남긴다(아무것도 지우지 않는다).
+- 화면의 글은 `서버 X에서 실행:`과 `$ 명령`이다(`shown_lines`). 셸이 다르게 읽을 낱말은 따옴표로 싸서 그대로 붙여 넣을 수 있다. 서버는 `server_argv`가 만드는 `ssh -t`다. 모든 낱말을 따옴표로 싸고, 로그인 폴더(홈)에서 실행하고, 읽기와 같은 `PATH`를 쓰되 `LC_ALL`은 바꾸지 않는다.
+- 이 컴퓨터에서는 `LocalRunner::terminal_argv`가 만든 것을 실행한다. 읽을 때처럼 찾은 절대 경로를 넣어, `PATH`가 짧아도(Dock에서 띄운 경우) brew가 실행된다.
 
 ### 잰 것: 없는 이름 (2026-12-24, 일회용 컨테이너: apt 2.4.15, 2.6.2, 2.8.4, dnf 4.14, dnf5 5.4)
 
@@ -112,13 +114,31 @@
 - `dnf remove`는 쓰지 않게 된 의존성도 함께 지운다(dnf의 기본값). 질문에 보인다. `apt-get remove`는 남긴다.
 - brew는 `--` 뒤를 이름으로만 읽는다(`cli/parser.rb`).
 
+### 함께 지워지는 것 (`preview`)
+
+확인 창을 열기 전에 관리자의 시험 실행을 `sudo` 없이 돌린다. 결과는 `Names`(고른 것 말고 지워지는 것), `Unknown`(알 수 없음과 이유), `NotAsked`(시험 실행이 없는 변경)다. `Unknown`을 "더 지워지는 것 없음"으로 보이면 안 된다. `Names`에 hdir가 있으면 변경을 거절한다.
+
+| | 시험 실행 | 대상 | 알 수 없는 경우 |
+|---|---|---|---|
+| apt | `apt-get -s …` | 삭제, 업그레이드, 전부, 설치 | 명령이 실패 |
+| dnf | `dnf remove --assumeno --setopt=tsflags=test …` | 삭제 | dnf 4에서 root가 아님, 의존성 문제 |
+| brew | `brew uninstall --dry-run …` | 삭제 | 다른 것이 쓰고 있어 brew가 거절, `--dry-run`이 없는 옛 brew |
+
+- 그래서 hdir가 함께 지워지는 것을 막는 것은 시험 실행이 될 때뿐이다. dnf 4에서 일반 사용자(RHEL 9, Rocky 9의 보통 경우)는 막지 못하고, 관리자의 질문에서 목록을 보고 판단한다. dnf와 brew의 업그레이드, 설치에서 지워지는 것도 관리자의 질문에만 보인다. 시험 실행과 실제 실행 사이에 패키지 상태가 바뀔 수도 있다.
+- hdir의 deb, rpm은 libc와 libgcc만 필요로 해서 다른 것을 지우다 함께 지워지는 일은 드물다.
+- 잰 것: dnf5 5.4는 일반 사용자도 `--assumeno`로 표를 출력하고(종료 코드 1) 아무것도 바꾸지 않는다. dnf 4.14는 `--assumeno`, `tsflags=test`, `-C` 모두 root를 요구한다. `dnf.conf`에 `assumeyes=True`가 있어도 `--assumeno`가 이긴다. `tsflags=test`는 그래도 확정될 때를 위한 둘째 안전장치다.
+- 잰 것: `apt-get -s`는 일반 사용자도 된다. `install --only-upgrade`도 충돌하는 패키지를 지울 수 있다. `-s upgrade`는 새 의존성이 필요한 것을 남기고, `--with-new-pkgs`는 그것을 올리며 지우지 않고, `dist-upgrade`만 지운다.
+- 출력의 요약에 적힌 수와 읽은 줄 수가 다르면 `Unknown`이다.
+- brew는 쓰는 것이 있으면 지우지 않고 거절하므로 함께 지워지는 것은 자동 정리(autoremove)되는 의존성뿐이다.
+
 ## 3-1. 검색 (`packages_search.rs`, `packages_run::search`)
 
 - brew: `brew search --formula -- 낱말`, `--cask`. brew는 비교할 때 `[a-z0-9@+]`만 남기고 `/…/`는 정규식이다. 그래서 그 글자만 남긴 한 낱말을 보낸다. 남는 것이 없으면(한글, `.*`) 실행하지 않는다. 그대로 보내면 모든 것이 맞는다. 설명은 읽지 않는다. `--desc`는 설명만 비교해 결과가 달라진다. 설치 여부는 `brew list --formula|--cask --full-name -1`.
-- apt: `apt-cache search -- 낱말…` (모든 낱말이 맞아야 한다, 각각 정규식이라 이스케이프). 이름만(`--names-only`)은 0.96초, 설명까지는 1.24초였고 결과는 `tree` 223개와 669개였다. 기능으로 찾을 수 있게 설명까지 찾고, 이름이 같은 것, 그렇게 시작하는 것, 포함하는 것을 위에 둔다.
-- dnf: `dnf -q search -- 낱말…`. 낱말은 glob이라 `()[]{}\*?|^$`를 뺀다(dnf5는 `(`에서 오류). dnf 4는 `--` 뒤에도 `-`로 시작하는 낱말을 옵션으로 읽어 `*낱말*`로 보낸다. 만료된 메타데이터를 내려받으므로 시간 제한은 180초다.
+- apt: `apt-cache search -- 낱말…` (모든 낱말이 맞아야 한다. 각각 대소문자를 가리지 않는 POSIX 확장 정규식(ERE)이라 이스케이프한다). 이름만(`--names-only`)은 0.96초, 설명까지는 1.24초였고 결과는 `tree` 223개와 669개였다. 기능으로 찾을 수 있게 설명까지 찾고, 이름이 같은 것, 그렇게 시작하는 것, 포함하는 것을 위에 둔다.
+- dnf: `dnf -q search -- 낱말…`. 낱말은 glob이라 `()[]{}\*?|^$`를 뺀다(dnf5는 `(`에서 오류). 글자나 숫자가 없는 낱말은 버린다. dnf 4는 `--` 뒤에도 `-`로 시작하는 낱말을 옵션으로 읽어 `*낱말*`로 보낸다. 만료된 메타데이터를 내려받으므로 시간 제한은 180초다.
 - 500개에서 자르고 전체 수를 알린다. brew의 한 글자(`a`)는 8877개였다.
-- 맞는 것이 없으면 빈 목록이다. brew는 종료 코드 1과 `No formulae or casks found`, 그 밖의 실패는 오류다.
+- 맞는 것이 없으면 빈 목록이다. brew는 종료 코드 1과 `No formulae or casks found`, 그 밖의 실패는 오류다. dnf 4.14와 5.4는 `-q`에서 종료 코드 0에 두 스트림 모두 비어 있다(`-q`가 없으면 stderr에 `No matches found.`). 종료 코드 1의 판은 두 스트림에서 이 말을 찾는다.
+- 안내: 100자에서 검색어를 자름, 관리자가 찾을 수 있는 글자가 없어 검색하지 않음("맞는 것 없음"과 다르다), 출력이 16 MiB에 닿아 잘림.
 
 ## 4. 이름
 

@@ -105,7 +105,7 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
         Manager::Dnf => {
             let plain: Vec<String> = split
                 .map(|w| w.replace(|c| r"()[]{}\*?|^$".contains(c), ""))
-                .filter(|w| !w.is_empty())
+                .filter(|w| w.chars().any(char::is_alphanumeric))
                 .map(|w| {
                     if w.starts_with('-') {
                         format!("*{w}*")
@@ -171,6 +171,25 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
             })
         })
         .collect()
+}
+
+/// What is to be said about a text that is not searched for as it is.
+pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    if text.chars().count() > MAX_TEXT {
+        notes.push(crate::tr!(
+            "검색어가 길어 앞의 {MAX_TEXT}자만 찾음",
+            "Only the first {MAX_TEXT} characters are searched for"
+        ));
+    }
+    if !text.trim().is_empty() && search_args(manager, text).is_empty() {
+        let name = manager.name();
+        notes.push(crate::tr!(
+            "{name}(으)로 찾을 수 있는 글자가 없어 검색하지 않음",
+            "Nothing was searched: {name} cannot look for this text"
+        ));
+    }
+    notes
 }
 
 /// Each package once, those named like `text` first, no more than
@@ -293,6 +312,28 @@ mod tests {
         assert_eq!(a[0].1[3..], ["a", "b", "c"]);
         let long = "x".repeat(100_000);
         assert!(search_args(Manager::Apt, &long)[0].1[3].len() <= 200);
+    }
+
+    #[test]
+    fn a_text_that_is_cut_or_holds_nothing_to_look_for_is_told() {
+        for m in [Manager::Brew, Manager::Apt, Manager::Dnf] {
+            assert!(text_notes(m, "tree").is_empty());
+            assert!(text_notes(m, "  ").is_empty(), "nothing was typed");
+            assert_eq!(text_notes(m, &"x".repeat(101)).len(), 1);
+            assert!(text_notes(m, &"x".repeat(100)).is_empty());
+        }
+        assert_eq!(text_notes(Manager::Brew, "한글").len(), 1);
+        assert_eq!(text_notes(Manager::Dnf, "-- *").len(), 1);
+        assert!(text_notes(Manager::Apt, "한글").is_empty());
+    }
+
+    #[test]
+    fn a_word_of_signs_is_no_word_for_dnf() {
+        assert_eq!(
+            args(Manager::Dnf, "- -- + . 한 c++"),
+            ["dnf -q search -- 한 c++"]
+        );
+        assert!(search_args(Manager::Dnf, "-- ++ .").is_empty());
     }
 
     #[test]

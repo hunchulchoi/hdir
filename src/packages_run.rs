@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::docker::OUTPUT_CAP;
+use crate::docker::{OUTPUT_CAP, clip};
 use crate::docker_run::run_capped;
 use crate::i18n::t;
 use crate::monitor_remote::run_streamed;
@@ -21,7 +21,12 @@ use crate::packages::{
     mark_dnf_updates, parse_age_days, parse_apt_index, parse_apt_installed, parse_brew_installed,
     parse_dnf_holds, parse_rpm_installed, sort, words,
 };
-use crate::packages_search::{Found, Results, brew_list_args, order, parse_found, search_args};
+use crate::packages_change::{
+    AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
+};
+use crate::packages_search::{
+    Found, Results, brew_list_args, order, parse_found, search_args, text_notes,
+};
 use crate::remote::SshTarget;
 use crate::services::MISSING_CODE;
 use crate::session::{CmdOutput, RemoteSession};
@@ -71,6 +76,19 @@ pub struct LocalRunner {
 }
 
 impl LocalRunner {
+    /// `command` as the terminal step runs it: the program with its full
+    /// path, found as for reading (hdir started from the Dock has a short
+    /// `PATH`).
+    pub fn terminal_argv(&self, command: &[String]) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = command.iter().map(OsString::from).collect();
+        if let (Some(first), Some(name)) = (argv.first_mut(), command.first())
+            && let Some(program) = self.find(name)
+        {
+            *first = program.into_os_string();
+        }
+        argv
+    }
+
     /// The folders of `PATH`, then where Homebrew is by default (an hdir
     /// started from the Dock has a short `PATH`).
     pub fn system() -> Self {
@@ -297,6 +315,56 @@ fn installed(
     }
 }
 
+/// Why a dry run did not tell what it removes.
+fn no_preview(out: &CmdOutput) -> String {
+    if out.code == Some(0) {
+        return PackagesError::Unreadable.message();
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let mut why = classify(out.code, &said).message();
+    // dnf says what is wrong on the line after its heading
+    if why.ends_with(':') {
+        let next = said.lines().map(str::trim).filter(|l| !l.is_empty()).nth(1);
+        if let Some(next) = next {
+            why = format!("{why} {}", clip(next, 300));
+        }
+    }
+    // brew names who needs it on the next line
+    if let Some(by) = said.lines().find(|l| l.starts_with("because ")) {
+        why = format!("{why} {}", clip(by, 300));
+    }
+    why
+}
+
+/// What else `change` would take away: the manager's dry run, unprivileged.
+/// Only on a worker thread.
+pub fn preview(
+    r: &dyn Runner,
+    manager: Manager,
+    change: &Change,
+    cancel: &AtomicBool,
+) -> Result<AlsoRemoved, Refused> {
+    let commands = preview_commands(manager, change)?;
+    if commands.is_empty() {
+        return Ok(AlsoRemoved::NotAsked);
+    }
+    let limit = match manager {
+        Manager::Dnf => DNF_CHECK_TIMEOUT,
+        _ => READ_TIMEOUT,
+    };
+    let mut removed = Vec::new();
+    for command in &commands {
+        let out = r.run(command, limit, cancel);
+        // dnf ends with 1 when its question is answered no
+        let ran = out.code == Some(0) || (manager == Manager::Dnf && out.code == Some(1));
+        match ran.then(|| parse_preview(manager, &out.stdout)).flatten() {
+            Some(found) => removed.extend(found),
+            None => return Ok(AlsoRemoved::Unknown(no_preview(&out))),
+        }
+    }
+    also_removed(manager, change, removed).map(AlsoRemoved::Names)
+}
+
 /// The packages of `manager` that `text` finds. Only on a worker thread.
 pub fn search(
     r: &dyn Runner,
@@ -316,22 +384,33 @@ pub fn search(
             .then(|| Err(PackagesError::Other(why.into())))
     };
     let mut found: Vec<Found> = Vec::new();
+    let mut cut = false;
     for (kind, argv) in asked {
         if let Some(stop) = closed() {
             return stop;
         }
         let out = r.run(&argv, limit, cancel);
         let said = String::from_utf8_lossy(&out.stderr);
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let no_match = |what: &str| said.contains(what) || printed.contains(what);
         match out.code {
-            Some(0) => found.extend(parse_found(manager, kind, &out.stdout)),
+            Some(0) => {
+                cut |= out.stdout.len() >= OUTPUT_CAP;
+                found.extend(parse_found(manager, kind, &out.stdout));
+            }
             // no match, as brew and some dnf say it
-            Some(1)
-                if said.contains("No formulae or casks found")
-                    || said.contains("No matches found") => {}
+            Some(1) if no_match("No formulae or casks found") || no_match("No matches found") => {}
             code => return Err(classify(code, &said)),
         }
     }
     let mut results = order(found, text);
+    results.notes.splice(0..0, text_notes(manager, text));
+    if cut {
+        results.notes.push(crate::tr!(
+            "출력이 너무 커서 잘림: 결과가 모자랄 수 있음",
+            "The output was too long and was cut: some may be missing"
+        ));
+    }
     if results.found.is_empty() {
         return Ok(results);
     }
@@ -1474,5 +1553,161 @@ mod tests {
             String::from_utf8_lossy(&done.stdout),
             "[a b][it's][$(echo no)][\"q\"][한글]"
         );
+    }
+
+    fn removal(id: &str) -> Change {
+        Change::Remove(vec![Package {
+            name: id.into(),
+            id: id.into(),
+            kind: Kind::System,
+            installed: "1".into(),
+            available: None,
+            description: String::new(),
+            pinned: false,
+            usable: true,
+            versions_of_id: 1,
+        }])
+    }
+
+    fn dry(r: &dyn Runner, m: Manager, ch: &Change) -> Result<AlsoRemoved, Refused> {
+        preview(r, m, ch, &AtomicBool::new(false))
+    }
+
+    const SIM: &str =
+        "0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv b [1]\nRemv a [1]\n";
+
+    #[test]
+    fn a_preview_names_what_else_goes() {
+        let r = Script::new(vec![("apt-get -s", out(0, SIM, ""))]);
+        let got = dry(&r, Manager::Apt, &removal("a"));
+        assert_eq!(got, Ok(AlsoRemoved::Names(vec!["b".into()])));
+        assert!(!r.asked()[0].contains("sudo"));
+        // dnf says no to its own question and ends with 1
+        let table = "Removing:\n a noarch 1 r 1 k\nTransaction Summary\nRemove  1 Package\n";
+        let r = Script::new(vec![("dnf remove", out(1, table, "Operation aborted."))]);
+        let got = dry(&r, Manager::Dnf, &removal("a.noarch"));
+        assert_eq!(got, Ok(AlsoRemoved::Names(vec![])));
+    }
+
+    #[test]
+    fn a_preview_that_removes_hdir_is_refused() {
+        let sim = SIM.replace("Remv b", "Remv hdir");
+        let r = Script::new(vec![("apt-get -s", out(0, &sim, ""))]);
+        assert_eq!(
+            dry(&r, Manager::Apt, &removal("a")),
+            Err(Refused::Hdir("hdir".into()))
+        );
+    }
+
+    #[test]
+    fn a_preview_that_fails_is_not_nothing_else() {
+        let root = "Error: This command has to be run with superuser privileges.";
+        for answer in [
+            out(1, "", root),
+            out(100, SIM, "E: broken"),
+            out(0, "what is this", ""),
+        ] {
+            let m = if answer.code == Some(1) {
+                Manager::Dnf
+            } else {
+                Manager::Apt
+            };
+            let r = Script::new(vec![(" ", answer)]);
+            let got = dry(&r, m, &removal("a.noarch"));
+            assert!(
+                matches!(got, Ok(AlsoRemoved::Unknown(ref w)) if !w.is_empty()),
+                "{got:?}"
+            );
+        }
+        let gone = dry(&Unavailable, Manager::Apt, &removal("a"));
+        assert!(matches!(gone, Ok(AlsoRemoved::Unknown(_))), "{gone:?}");
+        let why =
+            "Error: Refusing to uninstall /c/a\nbecause it is required by b, which is installed.\n";
+        let r = Script::new(vec![("brew uninstall --dry-run", out(1, "", why))]);
+        let mut ch = removal("a");
+        if let Change::Remove(list) = &mut ch {
+            list[0].kind = Kind::Formula;
+        }
+        let got = dry(&r, Manager::Brew, &ch);
+        assert!(
+            matches!(got, Ok(AlsoRemoved::Unknown(ref w)) if w.contains("required by b")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_reason_that_ends_in_a_colon_goes_on_to_the_next_line() {
+        for said in [
+            "Error: \n Problem: protected: dnf\n",
+            "Failed to resolve the transaction:\nProblem 1: protected: dnf\n",
+        ] {
+            let r = Script::new(vec![("dnf remove", out(1, "", said))]);
+            let got = dry(&r, Manager::Dnf, &removal("a.noarch"));
+            assert!(
+                matches!(got, Ok(AlsoRemoved::Unknown(ref w)) if w.contains("protected: dnf")),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_without_a_dry_run_is_not_asked() {
+        let r = Script::new(vec![]);
+        let got = dry(&r, Manager::Dnf, &Change::Refresh);
+        assert_eq!(got, Ok(AlsoRemoved::NotAsked));
+        assert!(r.asked().is_empty());
+    }
+
+    #[test]
+    fn output_that_reached_the_cap_is_told() {
+        let mut big = "tree - viewer\n".to_string();
+        big.push_str(&"x".repeat(OUTPUT_CAP - big.len()));
+        let r = Script::new(vec![
+            ("apt-cache", out(0, &big, "")),
+            (
+                "dpkg-query",
+                out(0, "installed\tinstall\tdpkg\ta\t1\td\n", ""),
+            ),
+        ]);
+        assert_eq!(look(&r, Manager::Apt, "tree").unwrap().notes.len(), 1);
+    }
+
+    #[test]
+    fn a_text_not_searched_for_is_not_no_match() {
+        let r = Script::new(vec![]);
+        let got = look(&r, Manager::Brew, "한글").unwrap();
+        assert!(got.found.is_empty());
+        assert_eq!(got.notes.len(), 1);
+        assert!(r.asked().is_empty());
+    }
+
+    #[test]
+    fn dnf_may_say_no_match_on_either_stream() {
+        for answer in [
+            out(1, "No matches found.\n", ""),
+            out(1, "", "No matches found.\n"),
+        ] {
+            let r = Script::new(vec![("search", answer)]);
+            assert_eq!(look(&r, Manager::Dnf, "x"), Ok(Results::default()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_terminal_gets_the_program_s_full_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let brew = dir.path().join("brew");
+        std::fs::write(&brew, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let local = LocalRunner::with_dirs(vec!["rel".into(), dir.path().into()]);
+        let command: Vec<String> = ["brew", "update"].map(String::from).into();
+        assert_eq!(
+            local.terminal_argv(&command),
+            [brew.into_os_string(), "update".into()]
+        );
+        // not found: as it is, for the terminal to say so
+        let other: Vec<String> = ["sudo", "apt-get"].map(String::from).into();
+        assert_eq!(local.terminal_argv(&other), ["sudo", "apt-get"]);
     }
 }
