@@ -1563,7 +1563,7 @@ fn changes_that_would_be_overwritten_are_named() {
     branches(&mut app);
     stand_on(&mut app, "other · ");
     press(&mut app, KeyCode::Char('w'));
-    wait_for(&mut app, "the box", |a| a.fail_box.is_some());
+    wait_for(&mut app, "the box", |a| a.fail_box_visible());
     let shown = screen(&mut app, 120, 30);
     assert!(shown.contains("전환하지 못함"), "{shown}");
     assert!(shown.contains("git stash"), "{shown}");
