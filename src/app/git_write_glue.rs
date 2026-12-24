@@ -183,6 +183,12 @@ fn discarded(order: &Order, done: &Discarded) -> String {
             " · {files} could not go to the trash and were not put back"
         );
     }
+    if let Some((n, _)) = &done.doubt {
+        text += &crate::tr!(
+            " · {n}개는 휴지통이 오류를 알렸지만 그 자리에 없음: 휴지통을 확인하세요",
+            " · {n} are gone, though the trash gave an error: look in the trash"
+        );
+    }
     if !done.missing.is_empty() {
         text += &crate::tr!(
             " · {}개는 되돌리지 못함",
@@ -666,7 +672,7 @@ impl App {
                 title = t("버린 뒤", "After discarding");
                 let (text, mut said) =
                     with_ill(title, discarded(order, &done), done.ill, &mut kept);
-                if let Some((_, why)) = &done.kept {
+                for (_, why) in done.kept.iter().chain(&done.doubt) {
                     said.get_or_insert_default().push(why.clone());
                 }
                 if !done.missing.is_empty() {

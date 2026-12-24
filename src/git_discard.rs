@@ -42,6 +42,9 @@ pub struct Discarded {
     pub unseen: usize,
     /// These could not go there, and git did not write them: the first reason.
     pub kept: Option<(usize, String)>,
+    /// The trash said that these did not go, but they are not where they
+    /// were: the first reason. git writes them again.
+    pub doubt: Option<(usize, String)>,
     /// git did not write these again, or was stopped while it did.
     pub missing: Vec<String>,
     pub ill: Option<End>,
@@ -308,7 +311,7 @@ impl Writer {
             return Err(Trouble::Stopped);
         }
         // from here on something changes: no error may hide that
-        let mut kept: Option<(usize, String)> = None;
+        let (mut kept, mut doubt) = (None::<(usize, String)>, None::<(usize, String)>);
         let mut trashed = 0;
         let mut left = Vec::new();
         let (mut part, mut ill) = (Vec::new(), None);
@@ -325,8 +328,14 @@ impl Writer {
                     )
                     .into());
                 }
+                let away = path.symlink_metadata();
+                let away = away.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
                 match result {
                     Ok(()) => trashed += 1,
+                    // (the error came after the move)
+                    Err(why) if away => {
+                        doubt.get_or_insert_with(|| (0, why.clone())).0 += 1;
+                    }
                     Err(why) => {
                         kept.get_or_insert_with(|| (0, why.clone())).0 += 1;
                         left.push(path.clone());
@@ -354,6 +363,7 @@ impl Writer {
             trashed,
             unseen: went.lost,
             kept,
+            doubt,
             missing,
             ill,
         })))
@@ -440,13 +450,13 @@ mod tests {
 
     type Delete = Box<dyn Fn(&[PathBuf]) + Send + Sync>;
 
-    /// A trash that says all went well, whatever it did.
-    struct Says(Delete);
+    /// A trash that says the same of all, whatever it did.
+    struct Says(Delete, Result<(), String>);
 
     impl TrashBackend for Says {
         fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
             (self.0)(paths);
-            paths.iter().map(|p| (p.clone(), Ok(()))).collect()
+            paths.iter().map(|p| (p.clone(), self.1.clone())).collect()
         }
         fn list(&self) -> Result<Vec<crate::trash::TrashEntry>, String> {
             Ok(Vec::new())
@@ -465,10 +475,14 @@ mod tests {
         }
     }
 
-    /// Discard `a` with such a trash.
+    /// Discard `a` with one that says all went well.
     fn with_trash(dir: &Path, progress: &Progress, delete: Delete) -> Discarded {
+        with_answer(dir, progress, Says(delete, Ok(())))
+    }
+
+    fn with_answer(dir: &Path, progress: &Progress, trash: Says) -> Discarded {
         let mut order = order(dir, &["a"]);
-        let trash = Arc::new(Says(delete));
+        let trash = Arc::new(trash);
         let go = |order: &Order| carry_to(dir, Arc::clone(&trash) as _, order, &|_| true, progress);
         order.discard = Some(asked(go(&order)));
         match go(&order) {
@@ -491,6 +505,27 @@ mod tests {
         let done = with_trash(d, &Progress::default(), Box::new(gone));
         assert_eq!((done.trashed, done.unseen), (1, 1));
         assert_eq!(read(d, "a"), "1");
+    }
+
+    /// The move was done, and an error came after it.
+    #[test]
+    fn a_file_that_went_with_an_error_comes_back_and_is_told() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "a", "mine\n");
+        let gone = |paths: &[PathBuf]| paths.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        let trash = Says(Box::new(gone), Err("late".into()));
+        let done = with_answer(d, &Progress::default(), trash);
+        assert_eq!(done.doubt, Some((1, "late".into())));
+        assert_eq!((done.items, done.trashed, &done.kept), (1, 0, &None));
+        assert!(done.missing.is_empty() && done.ill.is_none(), "{done:?}");
+        assert_eq!(read(d, "a"), "1");
+        // and one that did not go stays as it is
+        write(d, "a", "mine\n");
+        let trash = Says(Box::new(|_| {}), Err("no".into()));
+        let done = with_answer(d, &Progress::default(), trash);
+        assert_eq!((done.doubt, done.kept), (None, Some((1, "no".into()))));
+        assert_eq!(read(d, "a"), "mine");
     }
 
     /// Asked to stop while the files go to the trash: they come back.
