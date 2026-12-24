@@ -2,6 +2,7 @@
 //! status line says how to get to it when it cannot.
 
 use super::*;
+use crate::fail_box::Failure;
 use crate::i18n::{Lang, with_lang};
 use std::cell::Cell;
 
@@ -46,6 +47,30 @@ fn start_copy(app: &mut App, names: &[&str]) {
 
 fn conflict_open(app: &App) -> bool {
     matches!(app.dialog, Some((_, PendingAction::Conflict)))
+}
+
+/// The question is off the screen, unanswered, and its job goes on waiting.
+fn assert_waits(app: &mut App) {
+    app.tick();
+    assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+    assert!(!app.job.as_ref().unwrap().cancelling, "not cancelled");
+    assert!(app.ask_notice().is_some_and(|n| n.ends_with("\\ w")));
+}
+
+fn open_from_the_list(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('w'));
+    press(app, KeyCode::Enter);
+    assert!(conflict_open(app));
+}
+
+fn selected(app: &App) -> String {
+    match &app.dialog.as_ref().expect("a question").0 {
+        Dialog::Choice {
+            options, selected, ..
+        } => options[*selected].clone(),
+        d => panic!("{d:?}"),
+    }
 }
 
 /// Job 2 (a copy of `names`, which are all there already) waits for its
@@ -202,13 +227,19 @@ fn a_users_own_leader_key_shows_in_the_hint() {
 }
 
 #[test]
-fn with_the_leader_menu_off_the_bound_key_is_named() {
-    let (_tmp, mut app) = another_job_asks();
-    let cfg = config_with("[keys]\nleader_key = \"none\"\n");
-    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
-    let notice = app.ask_notice().unwrap();
-    assert!(notice.ends_with(": Alt+J"), "{notice}");
-    finish(&mut app);
+fn with_the_leader_menu_off_the_bound_key_and_the_f9_menu_are_named() {
+    for (lang, want) in [
+        (Lang::Ko, ": Alt+J · F9 메뉴"),
+        (Lang::En, ": Alt+J · F9 menu"),
+    ] {
+        with_lang(lang, || {
+            let (_tmp, mut app) = another_job_asks();
+            app.settings.leader.keys.clear();
+            let notice = app.ask_notice().unwrap();
+            assert!(notice.ends_with(want), "{notice}");
+            finish(&mut app);
+        });
+    }
 }
 
 #[test]
@@ -237,9 +268,9 @@ fn a_large_extraction_has_its_own_wording() {
                 d => panic!("{d:?}"),
             }
             let esc = if lang == Lang::Ko {
-                "Esc: 이 작업 취소"
+                "Esc: 나중에 답하기"
             } else {
-                "Esc: cancel this job"
+                "Esc: answer later"
             };
             let text = draw_text(&mut app, 80, 24);
             assert!(text.contains(esc), "{text}");
@@ -265,10 +296,10 @@ fn keys_typed_ahead_are_swallowed_for_the_whole_guard_then_enter_skips() {
 }
 
 #[test]
-fn the_question_says_that_esc_cancels_the_job_and_it_does() {
+fn esc_only_puts_an_auto_opened_question_aside() {
     for (lang, want) in [
-        (Lang::Ko, "Esc: 이 작업 취소"),
-        (Lang::En, "Esc: cancel this job"),
+        (Lang::Ko, "Esc: 나중에 답하기"),
+        (Lang::En, "Esc: answer later"),
     ] {
         with_lang(lang, || {
             let (tmp, mut app) = another_job_asks();
@@ -277,13 +308,205 @@ fn the_question_says_that_esc_cancels_the_job_and_it_does() {
             assert!(text.contains(want), "{text}");
             advance(GUARD + 1);
             press(&mut app, KeyCode::Esc);
-            wait_idle(&mut app);
-            assert_eq!(
-                app.queue.get(2).unwrap().state,
-                crate::tasks::State::Cancelled
-            );
+            assert_waits(&mut app);
+            // Esc again at once (a double press) does not stop the job
+            press(&mut app, KeyCode::Esc);
+            assert_waits(&mut app);
+            pause(&mut app);
+            assert!(app.dialog.is_none(), "put aside");
             assert_eq!(dst_a(&tmp), "OLD");
+            finish(&mut app);
         });
+    }
+}
+
+#[test]
+fn esc_only_puts_a_question_opened_from_the_list_aside() {
+    let (_tmp, mut app) = another_job_asks();
+    open_from_the_list(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert_waits(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert_waits(&mut app);
+    finish(&mut app);
+}
+
+#[test]
+fn esc_only_puts_a_large_extraction_question_aside() {
+    let (_tmp, mut app) = another_job_asks();
+    app.pending_conflict = None;
+    app.pending_large = Some(5 << 30);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none() && app.pending_large.is_some());
+    assert!(!app.job.as_ref().unwrap().cancelling);
+    finish(&mut app);
+}
+
+#[test]
+fn the_cancel_button_is_what_cancels() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(
+        app.queue.get(2).unwrap().state,
+        crate::tasks::State::Cancelled
+    );
+    assert_eq!(dst_a(&tmp), "OLD");
+}
+
+#[test]
+fn a_letter_only_moves_the_choice_of_an_auto_opened_question() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    assert!(conflict_open(&app), "o alone does not overwrite");
+    assert_eq!(selected(&app), "Overwrite");
+    assert_eq!(dst_a(&tmp), "OLD");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
+}
+
+#[test]
+fn a_letter_only_moves_the_choice_of_a_large_extraction_question() {
+    let (_tmp, mut app) = another_job_asks();
+    app.pending_conflict = None;
+    app.pending_large = Some(5 << 30);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('g'));
+    assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+    assert_eq!(selected(&app), "Go on");
+    finish(&mut app);
+}
+
+#[test]
+fn the_follow_up_of_an_auto_opened_question_takes_letters_the_same_way() {
+    let (tmp, mut app) = another_job_asks_of(&["a.txt", "b.txt"]);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "the next one", conflict_open);
+    // a double Enter: the whole guard, not a short one
+    advance(GUARD - 1);
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "within the guard");
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    assert!(conflict_open(&app), "o alone does not overwrite");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "OLD");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+        "B"
+    );
+}
+
+#[test]
+fn a_question_opened_from_the_list_still_takes_its_letters() {
+    let (tmp, mut app) = another_job_asks();
+    open_from_the_list(&mut app);
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
+}
+
+#[test]
+fn never_while_a_tool_window_has_the_keys() {
+    for open in [Action::DiskUsage, Action::Monitor, Action::FollowLog] {
+        let (_tmp, mut app) = another_job_asks();
+        app.panels[0].cursor = app.panels[0]
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .unwrap();
+        app.panel_action(open);
+        if !(app.du_takes_keys() || app.monitor_takes_keys() || app.follow_takes_keys()) {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(
+            app.du_takes_keys() || app.monitor_takes_keys() || app.follow_takes_keys(),
+            "{open:?} has no focus"
+        );
+        pause(&mut app);
+        assert!(app.dialog.is_none(), "{open:?}");
+        // back on the panel the question comes
+        press(&mut app, KeyCode::Tab);
+        pause(&mut app);
+        assert!(conflict_open(&app), "{open:?}");
+        finish(&mut app);
+    }
+}
+
+#[test]
+fn the_keys_stay_in_sight_on_a_narrow_screen() {
+    for lang in [Lang::Ko, Lang::En] {
+        with_lang(lang, || {
+            for large in [false, true] {
+                let (_tmp, mut app) = another_job_asks();
+                if large {
+                    app.pending_conflict = None;
+                    app.pending_large = Some(5 << 30);
+                }
+                for mode in [Mode::Classic, Mode::Dev] {
+                    app.mode = mode;
+                    for width in [30, 40] {
+                        for msg in [None, Some("새 메시지 ".repeat(8))] {
+                            app.status = msg;
+                            let text = draw_text(&mut app, width, 24);
+                            assert!(text.contains("\\ w"), "{width}: {text}");
+                            assert!(text.contains("#2"), "{width}: {text}");
+                        }
+                    }
+                }
+                finish(&mut app);
+            }
+        });
+    }
+}
+
+#[test]
+fn under_the_failure_window_the_hint_says_to_close_it_first() {
+    let (_tmp, mut app) = another_job_asks();
+    app.tell_failure(Failure::new("t", "s", Vec::new()));
+    assert!(app.fail_box_visible());
+    let notice = app.ask_notice().unwrap();
+    assert!(notice.ends_with(": Esc 후 \\ w"), "{notice}");
+    // the window closes on a key once it has been seen for a moment
+    draw_text(&mut app, 80, 24);
+    advance(1000);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.fail_box_visible());
+    let notice = app.ask_notice().unwrap();
+    assert!(notice.ends_with(": \\ w"), "{notice}");
+    finish(&mut app);
+}
+
+#[test]
+fn coming_back_to_the_window_starts_the_wait_again() {
+    let back: [fn(&mut App); 2] = [
+        |a| {
+            a.handle_event(Event::FocusGained);
+        },
+        App::note_return,
+    ];
+    for come_back in back {
+        let (_tmp, mut app) = another_job_asks();
+        advance(IDLE + 1);
+        come_back(&mut app);
+        app.tick();
+        assert!(app.dialog.is_none(), "not the moment the user is back");
+        pause(&mut app);
+        assert!(conflict_open(&app));
+        finish(&mut app);
     }
 }
 
@@ -312,11 +535,11 @@ fn the_next_question_of_an_answered_job_follows_at_once() {
     let (tmp, mut app) = another_job_asks_of(&["a.txt", "b.txt"]);
     pause(&mut app);
     advance(GUARD + 1);
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
     // no time passes on the test's clock
     tick_until(&mut app, "the next one", conflict_open);
     advance(GUARD + 1);
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "OLD");
 }
@@ -384,7 +607,7 @@ fn a_question_that_opens_after_a_pause_has_the_whole_guard() {
     advance(101);
     app.tick();
     advance(GUARD + 1);
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Down); // the next one is no longer expected
     tick_until(&mut app, "the next conflict", |a| {
         a.pending_conflict.is_some()
@@ -393,6 +616,22 @@ fn a_question_that_opens_after_a_pause_has_the_whole_guard() {
     app.tick();
     assert!(conflict_open(&app));
     advance(GUARD - 1);
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "within the whole guard");
+    finish(&mut app);
+}
+
+#[test]
+fn a_second_enter_after_a_slow_follow_up_does_not_answer_it() {
+    let (_tmp, mut app) = another_job_asks_of(&["a.txt", "b.txt"]);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    // the next one is slow to come: a short guard would be over 150 ms
+    // later, and the rule for a held key (one second) no longer applies
+    advance(900);
+    tick_until(&mut app, "the next one", conflict_open);
+    advance(150);
     press(&mut app, KeyCode::Enter);
     assert!(conflict_open(&app), "within the whole guard");
     finish(&mut app);
