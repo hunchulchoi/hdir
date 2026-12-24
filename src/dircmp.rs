@@ -39,7 +39,7 @@ pub const TOLERANCE: Duration = Duration::from_secs(2);
 const SEP: char = '\0';
 
 /// How names are matched across the two sides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NameRule {
     /// `A` and `a` are one name.
     pub fold_case: bool,
@@ -68,6 +68,11 @@ impl NameRule {
         let Some(text) = s.to_str() else {
             return format!("/{s:?}");
         };
+        self.fold(text)
+    }
+
+    /// `text` as compared under this rule.
+    pub fn fold(&self, text: &str) -> String {
         let composed;
         let text = if self.nfc && !text.is_ascii() {
             use unicode_normalization::UnicodeNormalization;

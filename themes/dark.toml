@@ -2,6 +2,7 @@ name = "dark"
 base = "mdir"
 
 [colors]
+favorite = "#FAB387"
 bg = "#1E1E2E"
 fg = "#CDD6F4"
 border = "#585B70"
