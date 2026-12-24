@@ -464,7 +464,13 @@ fn quitting_prints_the_items_of_a_permission_change_one_per_line() {
     app.spawn_perm("…".into(), "chmod".into(), move |_| {
         Err(format!("머리{many}"))
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // quit only once the result is there (no "waiting" line comes first);
+    // a tick would take it and open the box instead
+    let pm = app.perm.as_mut().unwrap();
+    let end = pm.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    tx.send(end).unwrap();
+    pm.rx = rx;
     app.quit(true);
     let mut out = Vec::new();
     assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));

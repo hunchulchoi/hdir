@@ -463,11 +463,21 @@ fn under_a_tool_window_tab_does_nothing() {
     let mut e = env();
     e.app.panel_action(Action::DiskUsage);
     assert!(e.app.tool_window().is_some());
+    // the window lists the files itself once its scan ends
+    let start = Instant::now();
+    while e.app.du.as_ref().is_some_and(|d| d.running()) {
+        assert!(start.elapsed() < Duration::from_secs(60), "scan");
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    e.app.tick();
     e.app.cmdline = Some(CmdLine::with_text("cat al".into()));
+    let before = screen(&mut e.app, 80, 24);
     tab(&mut e.app);
     assert_eq!(line(&e.app), "cat al");
     assert!(e.app.completion_names().is_empty());
-    assert!(!shows(&mut e.app, "alps.txt  "));
+    // no list is drawn over the window
+    assert_eq!(screen(&mut e.app, 80, 24), before);
 }
 
 /// A cmdlet reads `\` as a separator everywhere: `a\b` would name `a/b`.
