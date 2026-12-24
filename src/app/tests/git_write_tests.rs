@@ -672,6 +672,8 @@ fn what_git_itself_says_is_kept_where_nothing_else_runs() {
     let objects = d.join(".git/objects");
     let all: Vec<_> = (std::fs::read_dir(&objects).unwrap())
         .map(|e| e.unwrap().path())
+        // not the lock that git's maintenance after a commit holds for a moment
+        .filter(|p| p.is_dir())
         .chain([objects.clone()])
         .collect();
     let set = |mode| {
