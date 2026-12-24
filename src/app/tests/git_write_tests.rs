@@ -2,7 +2,7 @@
 
 use super::git_pane::{app_at, changed, loaded, screen, shows, stand_on, wait_for};
 use super::*;
-use crate::git_do::Writer;
+use crate::git_do::{Order, Writer};
 use crate::git_run::testrepo::{commit_all, repo, write};
 use crate::gitstat::testgit::{alone, git};
 use std::path::Path;
