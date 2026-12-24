@@ -141,6 +141,8 @@ pub fn prepare_with(
     app.base_lang = lang;
     // keys already on their way must not answer a question that opens by itself
     app.ask_guard = Duration::from_millis(400);
+    // a job's question opens by itself once the user pauses
+    app.ask_idle = Some(Duration::from_secs(1));
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
     app.control_path = user.ssh_sockets.unwrap_or_default();

@@ -60,6 +60,16 @@ pub fn with_lang<T>(l: Lang, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The Korean subject particle after the number `n` as it is read.
+pub fn subject_particle(n: u64) -> &'static str {
+    // 2 4 5 9 end in a vowel (이, 사, 오, 구); 0 reads as 영, 십, 백...
+    if matches!(n % 10, 2 | 4 | 5 | 9) {
+        "가"
+    } else {
+        "이"
+    }
+}
+
 /// Pick the Korean or English text.
 pub fn t(ko: &'static str, en: &'static str) -> &'static str {
     match lang() {
@@ -153,6 +163,12 @@ macro_rules! tr {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn the_subject_particle_follows_how_the_number_is_read() {
+        let got: String = (1..=12).map(subject_particle).collect();
+        assert_eq!(got, "이가이가가이이이가이이가");
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs
