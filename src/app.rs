@@ -7479,7 +7479,7 @@ impl App {
         let jobs = self.job.is_some()
             || self.pack.is_some()
             || self.perm.is_some()
-            || self.git_write.running()
+            || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
             || self.remote_deleting();
         [
@@ -7496,7 +7496,7 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.git_write.running() {
+        if self.git_write.writes() {
             lines.push(
                 crate::i18n::t(
                     "git이 저장소를 바꾸는 중입니다. 끝내면 멈추고 최대 5초 기다립니다.",

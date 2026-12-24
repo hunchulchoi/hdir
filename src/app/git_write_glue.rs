@@ -48,10 +48,23 @@ impl Writing {
         self.job.is_some()
     }
 
-    /// `None`: no git runs; else whether it was asked to stop.
-    pub(super) fn stopping(&self) -> Option<bool> {
-        self.job.as_ref().map(Job::stopping)
+    /// A git runs that may change the repository. (For the commit form it is
+    /// only read: that holds up nobody who quits.)
+    pub(super) fn writes(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| !reads(&job.order))
     }
+
+    /// `None`: [no git changes anything](Self::writes); else whether it was
+    /// asked to stop.
+    pub(super) fn stopping(&self) -> Option<bool> {
+        let job = self.job.as_ref().filter(|job| !reads(&job.order));
+        job.map(Job::stopping)
+    }
+}
+
+/// It is for the commit form, and changes nothing.
+fn reads(order: &Order) -> bool {
+    order.verb == Verb::Commit && order.commit.is_none()
 }
 
 /// `3개`, or the name when it is one.
@@ -186,6 +199,9 @@ impl App {
                 (true, _) => t("멈추는 중", "stopping"),
                 (_, Verb::Stage) => t("stage하는 중", "staging"),
                 (_, Verb::Unstage) => t("stage에서 빼는 중", "unstaging"),
+                (_, Verb::Commit) if reads(&job.order) => {
+                    t("커밋할 것을 보는 중", "looking at what is staged")
+                }
                 (_, Verb::Commit) => t("커밋하는 중", "committing"),
             };
             let line = job.progress.line();
@@ -263,7 +279,10 @@ impl App {
                     self.git_write.drafts.remove(&job.top);
                 }
                 let lock = made.lock.as_ref().map(|lock| vec![left_behind(lock)]);
-                title = t("커밋한 뒤", "After the commit");
+                title = match made.clean || made.ours {
+                    true => t("커밋한 뒤", "After the commit"),
+                    false => t("커밋을 확인하세요", "Look at the commit"),
+                };
                 (committed(&made, order), lock)
             }
             End::Done(files) => {
@@ -361,13 +380,14 @@ impl App {
             }
             (None, None) => "HEAD".into(),
         };
-        let form = CommitForm::new(
+        let mut form = CommitForm::new(
             draft.unwrap_or_default(),
             branch,
             seen.staged.len(),
             hooks,
             self.mono_ms(),
         );
+        form.author = seen.author.clone();
         self.status = None;
         self.git_write.form = Some(Open { form, seen, top });
     }
@@ -442,6 +462,12 @@ impl App {
             )));
             let all = [consent.hooks.join(", ")];
             push_names(&mut message, &all, room, 2);
+            if order.verb == Verb::Commit {
+                message.extend(wrapped(t(
+                    "훅은 커밋에 파일을 더하거나 글을 고칠 수 있습니다. 폼에 없던 파일은 커밋한 뒤 알립니다.",
+                    "A hook can add files to the commit and change its message. Files that the form did not show are told after it.",
+                )));
+            }
         }
         if !consent.settings.is_empty() {
             message.extend(wrapped(&crate::tr!(
@@ -541,7 +567,7 @@ impl App {
                 format!("{title}: {why}")
             }
             // (only the form was to come)
-            _ if job.order.verb == Verb::Commit && job.order.commit.is_none() => return true,
+            _ if reads(&job.order) => return true,
             Some(End::Committed(made)) => {
                 if made.clean {
                     let text = crate::compare_view::sanitize(&committed(&made, &job.order));
@@ -608,10 +634,22 @@ pub(super) fn committed(made: &Made, order: &Order) -> String {
             text += &crate::tr!(" (폼에서는 {shown}개)", " (the form showed {shown})");
         }
     }
+    if !made.more.is_empty() {
+        const NAMED: usize = 3;
+        let named: Vec<String> = (made.more.iter().take(NAMED))
+            .map(|name| crate::dialog::middle(name, 40))
+            .collect();
+        let named = named.join(", ");
+        text += &crate::tr!(" · 폼에 없던 파일: {named}", " · not in the form: {named}");
+        if let Some(more) = made.more.len().checked_sub(NAMED).filter(|n| *n > 0) {
+            text += &crate::tr!(" 외 {more}개", " and {more} more");
+        }
+    }
+    // (HEAD may also have moved after the commit)
     if let Some(branch) = &made.branch {
         text += &crate::tr!(
-            " · 폼과 다른 브랜치: {branch}",
-            " · not the branch of the form: {branch}"
+            " · 폼과 달리 지금 브랜치는 {branch}",
+            " · unlike in the form the branch is now {branch}"
         );
     }
     text

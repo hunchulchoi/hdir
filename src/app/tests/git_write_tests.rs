@@ -912,7 +912,13 @@ fn on_a_narrow_screen_hangul_is_told_in_the_pane_and_is_text_in_the_form() {
 
 /// `c`, a title, and the button; git is not waited for.
 fn commit_now(app: &mut App) {
-    form(app);
+    press(app, KeyCode::Char('c'));
+    commit_now_after(app);
+}
+
+/// The same when `c` was pressed.
+fn commit_now_after(app: &mut App) {
+    wait_for(app, "the form", |a| a.git_write.form.is_some());
     typed(app, "mine");
     press(app, KeyCode::Tab);
     press(app, KeyCode::Tab);
@@ -971,6 +977,7 @@ fn quitting_without_an_answer_says_that_there_may_be_a_commit() {
         branch: None,
         head: None,
         staged: Vec::new(),
+        author: None,
     };
     let draft = Default::default();
     for (commit, told) in [(Some(Commit { seen, draft }), true), (None, false)] {
@@ -1038,12 +1045,14 @@ fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
         branch: Some("main".into()),
         head: None,
         staged: Vec::new(),
+        author: None,
     };
     let draft = Default::default();
     let order = Order::commit(Some(Commit { seen, draft }));
     let mut made = Made {
         hash: Some("abcdef0".into()),
-        files: Some(2),
+        files: Some(5),
+        more: ["a", "b", "c", "d", "e"].map(String::from).into(),
         branch: Some("other".into()),
         clean: true,
         ours: true,
@@ -1052,9 +1061,25 @@ fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
     let tell = |made: &Made| crate::app::git_write_glue::committed(made, &order);
     let said = tell(&made);
     assert!(said.starts_with("커밋함: abcdef0"), "{said}");
-    assert!(said.contains("폼에서는 0개") && said.contains("브랜치: other"));
+    assert!(said.contains("폼에서는 0개") && said.contains("브랜치는 other"));
+    assert!(said.contains("폼에 없던 파일: a, b, c 외 2개"), "{said}");
     made.clean = false;
     assert!(tell(&made).contains("정상으로 끝나지 않음"));
     made.hash = None;
     assert!(tell(&made).contains("알 수 없음"));
+}
+
+/// Reading for the form changes nothing: it is no reason not to quit, and a
+/// commit is one.
+#[test]
+fn reading_for_the_form_holds_up_nobody_who_quits() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.git_write.running() && !app.git_write.writes());
+    assert!(app.blockers().is_empty() && app.cut_short_lines().is_empty());
+    commit_now_after(&mut app);
+    assert_eq!(app.blockers().len(), 1);
+    assert_eq!(app.cut_short_lines().len(), 1);
 }

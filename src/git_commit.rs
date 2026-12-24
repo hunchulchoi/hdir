@@ -8,10 +8,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::git::{self, Change, Oid, Section, Status};
-use crate::git_do::{Allowed, End, Order, Progress, Writer, locked, not_done};
+use crate::git_do::{Allowed, End, Order, Progress, Ran, Writer, locked, not_done};
 use crate::git_forms::Draft;
 use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble, WIDE};
-use crate::git_write;
+use crate::git_write::{self, Commands};
 use crate::i18n::t;
 
 /// What a commit would hold and where it would go, as the form showed it.
@@ -21,6 +21,8 @@ pub struct Seen {
     pub head: Option<Oid>,
     /// With the modes and hashes.
     pub staged: Vec<Change>,
+    /// `name <mail>`; `None`: git knows no name, and will say so.
+    pub author: Option<String>,
 }
 
 /// For the form.
@@ -45,7 +47,9 @@ pub struct Made {
     pub hash: Option<String>,
     /// With those a hook added.
     pub files: Option<usize>,
-    /// The branch it went to, when that is not the one of the form.
+    /// Those of them that the form did not show.
+    pub more: Vec<String>,
+    /// The branch HEAD is on now, when that is not the one of the form.
     pub branch: Option<String>,
     /// git ended well. Else it may be the commit of another terminal.
     pub clean: bool,
@@ -63,12 +67,28 @@ struct Now {
     title: String,
 }
 
-/// (Short reads: when hdir quits it waits for this only a moment.)
-fn now(reader: &Reader, repo: &Repo) -> Option<Now> {
-    let done = reader
-        .ok(&git::head_args(&repo.top), PLAIN, &|| false)
-        .ok()?;
-    let mut lines = done.out.split(|b| *b == b'\n');
+enum Head {
+    At(Now),
+    /// No commit yet.
+    Unborn,
+    /// It could not be read.
+    Unknown,
+}
+
+/// `before`: HEAD before git ran. (Short reads: when hdir quits it waits for
+/// this only a moment.)
+fn head(reader: &Reader, repo: &Repo, before: Option<&Oid>) -> Head {
+    match reader.ok(&git::head_args(&repo.top), PLAIN, &|| false) {
+        Ok(done) => now(reader, repo, &done.out).map_or(Head::Unknown, Head::At),
+        // git answered, and that is what it says before the first commit
+        Err(Trouble::Failed(_)) if before.is_none() => Head::Unborn,
+        Err(_) => Head::Unknown,
+    }
+}
+
+/// `out`: the answer to [`git::head_args`].
+fn now(reader: &Reader, repo: &Repo, out: &[u8]) -> Option<Now> {
+    let mut lines = out.split(|b| *b == b'\n');
     let oid = Oid::parse(lines.next()?)?;
     let branch = lines.next()?.strip_prefix(b"refs/heads/");
     let done = reader.ok(&git::commit_args(&repo.top, &oid), PLAIN, &|| false);
@@ -116,6 +136,7 @@ impl Seen {
             branch: status.branch,
             head: status.head,
             staged,
+            author: None,
         })
     }
 
@@ -127,6 +148,9 @@ impl Seen {
         }
         let gone = self.staged.iter().filter(|c| !now.staged.contains(c));
         let new = now.staged.iter().filter(|c| !self.staged.contains(c));
+        if self.author != now.author {
+            moved.push(t("작성자", "the author").into());
+        }
         for change in gone.chain(new) {
             let name = crate::compare_view::sanitize(&change.path.to_string_lossy());
             if !moved.contains(&name) {
@@ -135,6 +159,16 @@ impl Seen {
         }
         moved
     }
+}
+
+/// Who git takes for the author, without the time.
+fn author(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<String>, Trouble> {
+    let done = match reader.ok(&git::author_args(&repo.top), PLAIN, stop) {
+        Err(Trouble::Failed(_)) => return Ok(None),
+        done => done?,
+    };
+    let text = String::from_utf8_lossy(&done.out);
+    Ok(text.rfind('>').map(|end| text[..=end].to_string()))
 }
 
 /// Why no commit is made in the middle of `doing`: it would end or go on
@@ -193,10 +227,11 @@ impl Writer {
         let (status, left_out) = reader.status(repo, stop)?;
         let staged = reader.ok(&git::staged_args(&repo.top), WIDE, stop)?;
         let cut = staged.truncated;
-        let seen = match Seen::of(status, git::parse_changes(&staged.out, cut), cut) {
+        let mut seen = match Seen::of(status, git::parse_changes(&staged.out, cut), cut) {
             Ok(seen) => seen,
             Err(why) => return Ok(End::Refused(why)),
         };
+        seen.author = author(reader, repo, stop)?;
         let (hooks, signs) = git_write::for_a_commit(reader, repo, stop)?;
         if signs {
             return Ok(End::Refused(
@@ -237,50 +272,73 @@ impl Writer {
             file.map_err(|e| Trouble::Failed(crate::tr!("임시 파일: {e}", "temporary file: {e}")))?;
         let ran = self.run(&args(&repo.top, &file), progress);
         drop(file);
-        let ran = ran?;
-        // The hooks after it run when the commit is made: only HEAD tells.
-        let clean = ran.code == Some(0);
-        let now = now(reader, repo);
-        // (before the first commit there is nothing to read)
-        let unread = now.is_none() && seen.head.is_some();
-        let new = now.filter(|n| Some(&n.oid) != seen.head.as_ref());
-        let follows = new.as_ref().is_some_and(|n| n.parent == seen.head);
-        // (another terminal can commit while a hook runs here)
-        let message = commit.draft.message();
-        let title = message.lines().next().unwrap_or_default().trim_end();
-        let ours = follows && new.as_ref().is_some_and(|n| n.title == title);
-        if clean || ours || (ran.stopped && (new.is_some() || unread)) {
-            // a hook may have added files, or somebody else while it ran
-            let files = new.as_ref().filter(|_| clean && follows).and_then(|new| {
-                let args = git::changes_args(&repo.top, seen.head.as_ref(), &new.oid);
-                let done = reader.ok(&args, PLAIN, &|| false).ok()?;
-                let files = git::parse_changes(&done.out, done.truncated);
-                (!done.truncated).then_some(files.len())
-            });
-            let left = !clean && lock.symlink_metadata().is_ok();
-            let branch = new.as_ref().filter(|n| n.branch != seen.branch);
-            // (one that came after this one is not it)
-            let its = new.as_ref().filter(|_| follows || !clean);
-            return Ok(End::Committed(Box::new(Made {
-                hash: its.map(|new| new.oid.short().to_string()),
-                files,
-                branch: branch.map(|n| n.branch.clone().unwrap_or_else(|| "HEAD".into())),
-                clean,
-                ours,
-                lock: left.then_some(lock),
-            })));
-        }
-        let mut end = not_done(&lock, ran, &commands);
-        if let (Some(new), End::Failed { said, .. }) = (new, &mut end) {
-            // (a hook can change the title of this one)
-            said.push(crate::tr!(
-                "그 사이 새 커밋 {}이(가) 생김. 이 커밋인지 다른 터미널의 것인지 기록(h)에서 확인하세요",
-                "There is a new commit {}. Look in the history (h) whether it is this one or that of another terminal",
-                new.oid.short()
-            ));
-        }
-        Ok(end)
+        Ok(after(reader, repo, commit, ran?, &commands))
     }
+}
+
+/// What came of `commit`. The hooks after it run when the commit is made:
+/// only HEAD tells.
+fn after(
+    reader: &Reader,
+    repo: &Repo,
+    Commit { seen, draft }: &Commit,
+    ran: Ran,
+    commands: &Commands,
+) -> End {
+    let lock = repo.own.join("index.lock");
+    let clean = ran.code == Some(0);
+    let head = head(reader, repo, seen.head.as_ref());
+    let unknown = matches!(head, Head::Unknown);
+    let new = match head {
+        Head::At(now) if Some(&now.oid) != seen.head.as_ref() => Some(now),
+        _ => None,
+    };
+    let follows = new.as_ref().is_some_and(|n| n.parent == seen.head);
+    // (another terminal can commit while a hook runs here)
+    let message = draft.message();
+    let title = message.lines().next().unwrap_or_default().trim_end();
+    let ours = follows && new.as_ref().is_some_and(|n| n.title == title);
+    if clean || ours || (ran.stopped && (new.is_some() || unknown)) {
+        // (one that came after this one is not it)
+        let its = new.as_ref().filter(|_| follows);
+        // a hook may have added files, or somebody else while it ran
+        let files = its.filter(|_| clean).and_then(|new| {
+            let args = git::changes_args(&repo.top, seen.head.as_ref(), &new.oid);
+            let done = reader.ok(&args, PLAIN, &|| false).ok()?;
+            (!done.truncated).then(|| git::parse_changes(&done.out, false))
+        });
+        let shown = |f: &&Change| seen.staged.iter().any(|s| s.path == f.path);
+        let more = files.iter().flatten().filter(|f| !shown(f));
+        let branch = its.filter(|n| n.branch != seen.branch);
+        let left = !clean && lock.symlink_metadata().is_ok();
+        let hash = its.or(new.as_ref().filter(|_| !clean));
+        return End::Committed(Box::new(Made {
+            hash: hash.map(|new| new.oid.short().to_string()),
+            files: files.as_ref().map(Vec::len),
+            more: more.map(|f| f.path.to_string_lossy().into()).collect(),
+            branch: branch.map(|n| n.branch.clone().unwrap_or_else(|| "HEAD".into())),
+            clean,
+            ours,
+            lock: left.then_some(lock),
+        }));
+    }
+    let mut end = not_done(&lock, ran, commands);
+    if let End::Failed { why, .. } = &mut end {
+        if let Some(new) = new {
+            // (a hook can change the title of this one)
+            *why += &crate::tr!(
+                " · 그 사이 새 커밋 {}이(가) 생김: 이 커밋인지 다른 터미널의 것인지 git log로 확인하세요",
+                " · there is a new commit {}: look with git log whether it is this one or that of another terminal",
+                new.oid.short()
+            );
+        } else if unknown {
+            *why += t(
+                " · 커밋이 생겼는지 알 수 없음: git log로 확인하세요",
+                " · it is not known whether there is a commit: look with git log",
+            );
+        }
+    }
+    end
 }
 
 #[cfg(test)]
@@ -288,6 +346,7 @@ mod tests {
     use super::*;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::gitstat::testgit::{alone, git};
+    use crate::gitstat::{Limits, RunError};
     use std::time::Duration;
 
     fn ask(dir: &Path, args: &[&str]) -> String {
@@ -385,6 +444,7 @@ mod tests {
             End::Committed(Box::new(Made {
                 hash,
                 files,
+                more: Vec::new(),
                 branch: None,
                 clean: true,
                 ours: true,
@@ -521,6 +581,7 @@ mod tests {
         // (two files: the form said one)
         let end = made(end);
         assert_eq!((end.files, end.branch), (Some(2), None));
+        assert_eq!(end.more, ["z"]);
         assert!(ask(d, &["log", "-1", "--format=%B"]).contains("added"));
     }
 
@@ -568,14 +629,80 @@ mod tests {
             let other: String = titles.iter().map(commit).collect();
             hook(d, "pre-commit", &(other + "echo 'not so' >&2; exit 1"));
             let end = carry(d, &order(d, "mine", ""), true);
-            let End::Failed { why, said, .. } = end else {
+            let End::Failed { why, .. } = end else {
                 panic!("{end:?}");
             };
             assert!(why.contains("not so"), "{why}");
             let head = &ask(d, &["rev-parse", "HEAD"])[..7];
-            assert!(said.iter().any(|l| l.contains(head)), "{said:?}");
+            assert!(why.contains(head), "{why}");
             assert_eq!(ask(d, &["log", "--format=%s"]), log);
         }
+    }
+
+    /// One that a hook makes after this one is not told as this one.
+    #[test]
+    fn a_later_commit_is_not_taken_for_this_one() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        let later = "[ -n \"$LATER\" ] || LATER=1 git commit -q --no-verify --allow-empty -m later";
+        hook(d, "post-commit", later);
+        let made = made(carry(d, &order(d, "mine", ""), true));
+        assert_eq!(ask(d, &["log", "--format=%s"]), "later\nmine\none");
+        assert!(made.clean && !made.ours);
+        assert_eq!((made.hash, made.files, made.branch), (None, None, None));
+    }
+
+    /// Whether there is a commit is not claimed when HEAD cannot be read,
+    /// also where there was none before.
+    #[test]
+    fn a_head_that_cannot_be_read_is_told() {
+        for first in [false, true] {
+            let Some(tmp) = staged() else { return };
+            let d = tmp.path();
+            if first {
+                git(d, &["update-ref", "-d", "HEAD"]);
+            }
+            let r = reader();
+            let repo = r.open(d, &|_| true, &|| false).unwrap();
+            let Order {
+                commit: Some(commit),
+                ..
+            } = order(d, "t", "")
+            else {
+                panic!("it has one");
+            };
+            let (_, commands) = git_write::judge(&r, &repo, &|| false).unwrap();
+            let gone = |_: &[OsString], _: Limits, _: Stop<'_>| Err(RunError::TimedOut);
+            let blind = Reader::new(std::sync::Arc::new(gone), None);
+            let ran = |stopped| Ran::ended(Some(1), "words", stopped);
+            let end = after(&blind, &repo, &commit, ran(true), &commands);
+            let made = made(end);
+            assert!(made.hash.is_none() && !made.clean, "{first}");
+            let failed = |r: &Reader| match after(r, &repo, &commit, ran(false), &commands) {
+                End::Failed { why, .. } => why,
+                end => panic!("{first}: {end:?}"),
+            };
+            assert!(failed(&blind).contains("알 수 없음"), "{first}");
+            assert!(!failed(&r).contains("알 수 없음"), "{first}");
+        }
+    }
+
+    #[test]
+    fn the_author_is_shown_and_another_one_since_is_noticed() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        git(d, &["config", "user.name", "홍 길동"]);
+        let o = order(d, "t", "");
+        let author = o.commit.as_ref().unwrap().seen.author.clone();
+        assert_eq!(author.as_deref(), Some("홍 길동 <t@t>"));
+        git(d, &["config", "user.email", "else@t"]);
+        assert_eq!(carry(d, &o, true), End::Moved(vec!["작성자".into()]));
+        // none at all: git's own words tell what to do
+        git(d, &["config", "user.useConfigOnly", "true"]);
+        git(d, &["config", "--unset", "user.email"]);
+        let o = order(d, "t", "");
+        assert_eq!(o.commit.as_ref().unwrap().seen.author, None);
+        assert!(matches!(carry(d, &o, true), End::Failed { .. }));
     }
 
     /// What happens while a hook runs cannot be kept out, but it is told.

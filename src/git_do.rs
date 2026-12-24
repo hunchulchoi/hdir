@@ -395,6 +395,17 @@ impl Writer {
     }
 }
 
+#[cfg(test)]
+impl Ran {
+    pub(crate) fn ended(code: Option<i32>, said: &str, stopped: bool) -> Ran {
+        Ran {
+            code,
+            said: said.into(),
+            stopped,
+        }
+    }
+}
+
 /// How a git ended that did not do what it was to.
 pub(crate) fn not_done(lock: &Path, ran: Ran, commands: &git_write::Commands) -> End {
     if ran.stopped {

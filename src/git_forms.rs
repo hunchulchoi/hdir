@@ -18,6 +18,8 @@ const TITLE: usize = 50;
 /// A button is not pressed sooner than this after the key before (ms): what
 /// is pasted (`…<Tab><Enter>`) comes as keys too, and is no decision.
 pub const SETTLE_MS: u64 = 300;
+/// The most of a title and a text together, in bytes.
+pub const MOST: usize = 64 * 1024;
 
 /// Text of several lines with a cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +182,8 @@ pub struct CommitForm {
     pub files: usize,
     /// The hooks that will run.
     pub hooks: Vec<String>,
+    /// `name <mail>`; `None`: git knows none.
+    pub author: Option<String>,
     /// Why it is not committed yet; stays until the text changes.
     pub error: Option<String>,
     /// When the last key came.
@@ -197,6 +201,7 @@ impl CommitForm {
             branch,
             files,
             hooks,
+            author: None,
             error: None,
             last_ms: now,
         }
@@ -232,6 +237,25 @@ impl CommitForm {
         // (a clock that went back is one that was changed)
         let settled = now < self.last_ms || now - self.last_ms >= SETTLE_MS;
         self.last_ms = now;
+        let on_text = matches!(self.field, Field::Title | Field::Body);
+        let more = match key.code {
+            KeyCode::Char(c) => c.len_utf8(),
+            KeyCode::Enter if self.field == Field::Body => 1,
+            _ => 0,
+        };
+        if on_text && more > 0 {
+            let text: usize = self.body.text.iter().map(|c| c.len_utf8()).sum();
+            if self.title.len() + text + more > MOST {
+                self.error = Some(
+                    t(
+                        "글은 64 KiB까지입니다",
+                        "The message can have 64 KiB at the most",
+                    )
+                    .into(),
+                );
+                return Event::None;
+            }
+        }
         match (key.code, self.field) {
             (KeyCode::Esc, _) => return Event::Cancel,
             (KeyCode::Tab, _) => self.step(1),
@@ -294,13 +318,29 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     } else {
         crate::tr!("훅: {}", "Hooks: {}", form.hooks.join(", "))
     };
-    let mut notes: Vec<String> = form.error.iter().map(|e| sanitize(e)).collect();
-    notes.push(sanitize(&info));
-    let mut notes: Vec<String> = notes
-        .iter()
-        .flat_map(|n| crate::dialog::wrap_line(n, inside.saturating_sub(2)))
-        .collect();
-    notes.truncate(4);
+    let author = match &form.author {
+        Some(author) => crate::tr!("작성자: {author}", "Author: {author}"),
+        None => t(
+            "작성자: 없음 (git config user.name, user.email)",
+            "Author: not set (git config user.name, user.email)",
+        )
+        .into(),
+    };
+    // each has its own rows: none of them pushes another out
+    let room = inside.saturating_sub(2);
+    let mut notes: Vec<String> = Vec::new();
+    for (text, most) in [
+        (form.error.as_deref().unwrap_or_default(), 2),
+        (&author, 1),
+        (&info, 2),
+    ] {
+        if most == 1 {
+            notes.push(crate::dialog::middle(text, room));
+        } else if !text.is_empty() {
+            let lines = crate::dialog::wrap_line(&sanitize(text), room);
+            notes.extend(lines.into_iter().take(most));
+        }
+    }
     // the frame, the title, the word above the text, the buttons
     let taken = 5 + notes.len();
     let room = usize::from(screen.height).saturating_sub(taken);
@@ -501,6 +541,32 @@ mod tests {
     }
 
     #[test]
+    fn a_text_that_is_too_long_takes_no_more() {
+        let draft = Draft {
+            title: "제목".into(),
+            body: "x".repeat(MOST - "제목".len() - 2),
+        };
+        let mut f = CommitForm::new(draft, "main".into(), 1, Vec::new(), 0);
+        f.field = Field::Body;
+        // (three bytes, then two of one)
+        press(&mut f, KeyCode::Char('가'));
+        assert!(f.error.take().is_some());
+        press(&mut f, KeyCode::Char('a'));
+        press(&mut f, KeyCode::Enter);
+        assert!(f.error.is_none());
+        let full = f.draft();
+        assert_eq!(full.title.len() + full.body.len(), MOST);
+        for field in [Field::Title, Field::Body] {
+            f.field = field;
+            press(&mut f, KeyCode::Char('a'));
+            assert!(f.error.take().is_some() && f.draft() == full);
+        }
+        // what takes out goes on working
+        press(&mut f, KeyCode::Backspace);
+        assert_ne!(f.draft(), full);
+    }
+
+    #[test]
     fn an_enter_that_repeats_presses_no_button() {
         let mut form = form();
         form.title = "t".into();
@@ -596,6 +662,8 @@ mod tests {
     fn it_shows_where_to_what_and_which_hooks_at_every_size() {
         let mut f = form();
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
+        f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
+        f.error = Some("까닭".repeat(60));
         typed(&mut f, "제목\n본문의 글");
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
             let shown = drawn(&mut f, w, h);
@@ -604,6 +672,8 @@ mod tests {
                 "제목",
                 "4/50",
                 "본문의 글",
+                "작성자: 홍길동",
+                "까닭",
                 "pre-commit, commit-msg",
                 "[ 커밋 ]",
                 "[ 취소 ]",
