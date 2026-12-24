@@ -389,7 +389,10 @@ fn text_of_the_repository_does_not_reach_the_terminal_as_it_is() {
                 "e?[31mvil?txt"
             };
             assert!(shown.contains(want), "{list:?} {width}\n{shown}");
-            // what is left of them where one was not taken out
+            // what is left of them where one was not taken out (the name of the
+            // temporary folder may hold any letters: seen `.tmpxyrmTD`)
+            let folder = d.file_name().unwrap().to_str().unwrap();
+            let shown = shown.replace(folder, "");
             for bare in ["e[31m", "viltxt", "xy"] {
                 assert!(!shown.contains(bare), "{list:?} {width}\n{shown}");
             }
