@@ -303,7 +303,6 @@ impl MonitorPane {
     /// closing); `None`: not one of them.
     fn common_key(&mut self, action: Option<Action>) -> Option<Outcome> {
         match action {
-            Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Monitor) => return Some(Outcome::Close),
             // the processes' kept filter goes before the window
             Some(Action::Cancel) if self.tab == Tab::Processes && !self.filter.is_empty() => {
@@ -316,14 +315,6 @@ impl MonitorPane {
     }
 
     fn overview_key(&mut self, key: &KeyEvent, km: &Keymap) -> Outcome {
-        if key.code == KeyCode::Char('+')
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            self.full = !self.full;
-            return Outcome::None;
-        }
         let action = lookup(key, km);
         self.common_key(action).unwrap_or(Outcome::None)
     }
@@ -366,13 +357,9 @@ impl MonitorPane {
                 KeyCode::Char('>') => return self.step_sort(1),
                 KeyCode::Char('<') => return self.step_sort(-1),
                 KeyCode::Char('=') => return self.reverse_sort(),
-                // plain ways to F8 and F3 (not while the filter is typed)
+                // a plain way to F8 (not while the filter is typed)
                 KeyCode::Char('!') | KeyCode::F(8) | KeyCode::Delete => {
                     return self.kill_request();
-                }
-                KeyCode::Char('+') => {
-                    self.full = !self.full;
-                    return Outcome::None;
                 }
                 _ => {}
             }
@@ -504,8 +491,8 @@ pub fn hint(width: usize, tab: Tab) -> String {
             close,
             tabs,
             view,
+            ("/".into(), t("거르기", "filter")),
             ("F8/!".into(), t("종료", "end")),
-            ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("< > =".into(), t("정렬", "sort")),
         ],
@@ -513,8 +500,8 @@ pub fn hint(width: usize, tab: Tab) -> String {
             close,
             tabs,
             view,
+            ("/".into(), t("거르기", "filter")),
             ("F8/!".into(), t("종료", "end")),
-            ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("r".into(), t("새로고침", "refresh")),
         ],
@@ -1875,7 +1862,7 @@ mod tests {
             assert_eq!(r.key(KeyCode::Esc), Outcome::Close, "{tab:?}");
             assert!(r.pane.full, "{tab:?}");
             r.key(KeyCode::F(3));
-            assert!(!r.pane.full);
+            assert!(r.pane.full, "{tab:?}: F3 is no size key");
         }
     }
 

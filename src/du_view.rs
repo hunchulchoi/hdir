@@ -354,6 +354,12 @@ impl DuPane {
             .min(self.order.len().saturating_sub(1));
     }
 
+    /// Esc leaves a folder gone into (not while its count is refused: the
+    /// window must not be stuck).
+    pub fn inside(&self) -> bool {
+        self.root != self.start && self.queued.is_none()
+    }
+
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
         let plain = key.modifiers == KeyModifiers::NONE;
         // a symbol may come with Shift
@@ -388,10 +394,9 @@ impl DuPane {
             }
             Some(Action::Edit) => return self.jump(),
             Some(Action::Parent) => self.parent(),
-            Some(Action::View) => self.full = !self.full,
             // a folder gone into is left first (not while its count is
             // refused: the window must not be stuck)
-            Some(Action::Cancel) if self.root != self.start && self.queued.is_none() => {
+            Some(Action::Cancel) if self.inside() => {
                 self.parent();
             }
             Some(Action::Cancel | Action::Quit | Action::DiskUsage) => return Outcome::Close,
@@ -399,11 +404,10 @@ impl DuPane {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
             None if plain && key.code == KeyCode::Char('o') => return self.jump(),
-            // plain ways to F8 and F3, where function keys do not arrive
+            // a plain way to F8, where function keys do not arrive
             _ if chordless && key.code == KeyCode::Char('!') => {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
-            _ if chordless && key.code == KeyCode::Char('+') => self.full = !self.full,
             _ => {}
         }
         Outcome::None
@@ -569,7 +573,8 @@ impl DuPane {
 
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together.
-pub fn hint(km: &Keymap, width: usize) -> String {
+/// `inside`: a folder below the one it opened on, which Esc leaves.
+pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     let key = |a: Action| {
         if a == Action::Cancel {
             // the panel's table has Esc for jobs; here it closes
@@ -593,7 +598,14 @@ pub fn hint(km: &Keymap, width: usize) -> String {
         (Action::Edit, t("이동", "go")),
         (Action::Delete, t("삭제", "del")),
         (Action::View, t("전체", "full")),
-        (Action::Cancel, t("닫기", "close")),
+        (
+            Action::Cancel,
+            if inside {
+                t("위로", "up")
+            } else {
+                t("닫기", "close")
+            },
+        ),
     ]
     .map(|(a, what)| (key(a), what));
     let long = items
@@ -1412,7 +1424,7 @@ mod tests {
         assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
         assert!(p.full, "Esc never changes the size");
         press(&mut p, KeyCode::F(3));
-        assert!(!p.full, "F3 is the same toggle");
+        assert!(p.full, "F3 is no size key here");
         assert_eq!(press(&mut p, KeyCode::Char('z')), Outcome::None);
     }
 

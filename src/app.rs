@@ -2202,6 +2202,12 @@ pub struct App {
     pub monitor_tab: monitor_view::Tab,
     /// The size each tool window was left in.
     tool_sizes: crate::toolwin::Sizes,
+    /// How many keys of the leader menu's way to the jobs a tool window has
+    /// had (`None`: none under way).
+    tool_lead: Option<usize>,
+    /// The panel load a jump out of disk usage started: the window closes
+    /// when it has arrived.
+    du_jump: Option<u64>,
     /// The Docker containers window. It is out of sight while a log follow
     /// (the logs of one of its containers) is open.
     pub docker: Option<DockerPane>,
@@ -2785,6 +2791,8 @@ impl App {
             monitor: None,
             monitor_tab: monitor_view::Tab::default(),
             tool_sizes: Default::default(),
+            tool_lead: None,
+            du_jump: None,
             docker: None,
             docker_local: docker_glue::default_local(),
             services: None,
@@ -6855,6 +6863,9 @@ impl App {
             return;
         }
         self.held_no = None;
+        if self.tool_jobs_key(&key) {
+            return;
+        }
         if self.leader.is_some() && self.leader_key(key) {
             return;
         }
@@ -7026,10 +7037,11 @@ impl App {
     }
 
     /// Queued edit / shell / run / ssh-password work may take the terminal:
-    /// not while the quit question is open, and never once the app is
-    /// stopping (the main loop would run it in the pass that ends it).
+    /// not while the quit question is open or a tool window is being typed in
+    /// or asks, and never once the app is stopping (the main loop would run
+    /// it in the pass that ends it).
     fn terminal_free(&self) -> bool {
-        self.running && !self.quit_asking()
+        self.running && !self.quit_asking() && !self.tool_busy()
     }
 
     /// The exit wait: one pass for everything quitting stopped.
@@ -11695,6 +11707,7 @@ impl App {
     /// Alt+B: measure the active panel's folder in a window over the panels,
     /// or close it.
     fn toggle_du(&mut self) {
+        self.du_jump = None;
         if self.du.take().is_some() {
             return;
         }
@@ -11780,13 +11793,16 @@ impl App {
             du_view::Outcome::Close => self.du = None,
             du_view::Outcome::Jump(path) => {
                 let session = pane.session().cloned();
-                // it covers the panel it goes to
-                self.du = None;
+                let idx = self.active;
+                let loading = |app: &App| app.panels[idx].loading.as_ref().map(|r| r.id);
+                let before = loading(self);
                 match session {
                     // the panel is local: `go_to_found` would take it off the server
                     Some(session) => self.go_remote_found(&session, &path),
                     None => self.go_to_found(&path),
                 }
+                // nothing started: refused, and the status says why
+                self.du_jump = loading(self).filter(|id| Some(*id) != before);
             }
             du_view::Outcome::Delete(path) => match pane.session().cloned() {
                 // a server has no trash: the same question as F8 in its panel
@@ -13494,6 +13510,9 @@ impl App {
         let (mut close_first, keys) = if self.job_list.is_some() {
             let row = crate::i18n::t("목록 줄에서 Enter", "Enter on its row");
             (false, row.to_string())
+        } else if self.tool_has_the_keys() {
+            // it takes the keys to the jobs itself; in a filter `\` is text
+            (false, if self.pane_typing() { bound() } else { panel() })
         } else {
             match self.leader_view() {
                 Some(ctx @ (Context::Panel | Context::Trash)) => {
@@ -13921,6 +13940,11 @@ impl App {
             let still_there = res.still_there;
             if self.panels[idx].finish_load(res) {
                 changed = true;
+                // it covers the panel it went to: a move that failed leaves
+                // it open, with the reason in its footer
+                if self.du_jump.take_if(|l| *l == id).is_some() && !failed {
+                    self.du = None;
+                }
                 self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
                 // around in it and out again is not a trip somewhere else
@@ -17075,7 +17099,8 @@ impl App {
                 .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into());
+        let logs = self.docker.is_some() || self.services.is_some();
+        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), logs);
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
             (Some(n), true) => format!("{n} · {follow_hint}"),
@@ -17202,10 +17227,18 @@ impl App {
             );
             crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
         } else if let Some(cv) = self.compare.as_mut() {
-            let hint = crate::i18n::t(
-                "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 닫기",
-                "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
-            );
+            // over the Git window it is a view inside it
+            let hint = if self.git.is_some() {
+                crate::i18n::t(
+                    "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 위로",
+                    "↑↓ scroll · n/p next·prev diff · e hide equal · Esc up",
+                )
+            } else {
+                crate::i18n::t(
+                    "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 닫기",
+                    "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
+                )
+            };
             crate::compare_view::render(frame, cv, &self.theme, hint);
         } else if let Some(dv) = self.dircmp.as_mut() {
             let hint = crate::i18n::t(
@@ -51632,7 +51665,7 @@ mod tests {
             assert_eq!(req.dir, PathBuf::from("/srv/it's"));
             assert_eq!(req.focus, Some(OsString::from("sub dir")));
             assert!(app.panels[0].location.is_remote(), "still the server");
-            assert!(app.du.is_none());
+            assert!(app.du.is_some(), "open until the panel has moved");
         }
 
         #[test]
@@ -51649,6 +51682,7 @@ mod tests {
             assert_eq!(app.panels[0].cwd, cwd);
             assert!(app.panels[0].loading.is_none());
             assert!(app.status.is_some());
+            assert!(app.du.is_some(), "a refused move keeps the window");
         }
 
         #[test]
@@ -51664,6 +51698,7 @@ mod tests {
             assert_eq!(app.panels[0].cwd, cwd);
             assert!(app.panels[0].loading.is_none());
             assert!(app.status.is_some());
+            assert!(app.du.is_some(), "a refused move keeps the window");
         }
 
         #[test]

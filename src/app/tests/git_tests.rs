@@ -372,10 +372,11 @@ fn a_command_letter_typed_in_korean_only_gets_the_box() {
 fn every_function_is_in_the_menu_too() {
     let Some(tmp) = changed() else { return };
     let mut app = open(tmp.path());
+    // the size is `f` alone, not an entry of the menu
+    let full = app.tool_full();
     type_str(&mut app, "\\f");
-    assert!(!app.tool_full());
     type_str(&mut app, "\\3");
-    assert!(app.tool_full());
+    assert_eq!(app.tool_full(), full);
     type_str(&mut app, "\\/");
     assert!(app.git_typing());
     press(&mut app, KeyCode::Esc);

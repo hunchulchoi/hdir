@@ -367,7 +367,6 @@ impl ServicesPane {
             Some(Action::Home) => self.cursor = 0,
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
             Some(Action::Enter) => return self.logs_request(),
-            Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Services) => return Outcome::Close,
             Some(Action::Cancel) => return self.back(),
             _ => {}
@@ -389,7 +388,10 @@ impl ServicesPane {
             KeyCode::Char('>') => self.step_sort(1),
             KeyCode::Char('<') => self.step_sort(-1),
             KeyCode::Char('=') => self.reverse_sort(),
-            KeyCode::Char('f') => self.act(Action::View),
+            KeyCode::Char('f') => {
+                self.full = !self.full;
+                Outcome::None
+            }
             KeyCode::Esc => self.back(),
             KeyCode::F(2) => self.start_request(),
             KeyCode::F(4) => self.stop_request(),
@@ -596,11 +598,11 @@ pub fn hint(width: usize, menu: Option<char>) -> String {
         ("Esc".into(), t("닫기", "close")),
         ("Enter".into(), t("로그", "logs")),
         ("f".into(), t("전체", "full")),
+        ("/".into(), t("거르기", "filter")),
         ("F5".into(), t("재시작", "restart")),
         ("F4".into(), t("중지", "stop")),
         ("F2".into(), t("시작", "start")),
         ("F6".into(), t("시스템/사용자", "system/user")),
-        ("/".into(), t("필터", "filter")),
         ("< > =".into(), t("정렬", "sort")),
         ("r".into(), t("새로고침", "refresh")),
     ];
@@ -1263,7 +1265,7 @@ mod tests {
         assert_eq!(press(&mut p, key(KeyCode::Esc)), Outcome::Close);
         assert!(p.full, "Esc never changes the size");
         press(&mut p, key(KeyCode::F(3)));
-        assert!(!p.full, "F3 is the same toggle");
+        assert!(p.full, "F3 is no size key here");
         assert_eq!(
             press(&mut p, ch('k')),
             Outcome::None,

@@ -1136,7 +1136,10 @@ impl GitPane {
             }
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
             KeyCode::Char('a') | KeyCode::F(7) => self.stage_all(),
-            KeyCode::Char('f') => self.act(Action::View),
+            KeyCode::Char('f') => {
+                self.full = !self.full;
+                Outcome::None
+            }
             KeyCode::Char('x') => Outcome::Close,
             KeyCode::Char(c) => {
                 self.choose(TABS.iter().position(|tab| *tab == c)?);
@@ -1189,7 +1192,6 @@ impl GitPane {
             Action::Edit => return self.edit(),
             Action::ShowFolder => return self.go(),
             Action::Filter => self.typing = true,
-            Action::View => self.full = !self.full,
             Action::Quit | Action::Git => return Outcome::Close,
             Action::Cancel => return self.back(),
             _ => {}
@@ -1441,7 +1443,7 @@ impl GitPane {
         } else if !self.here().filter.is_empty() {
             t("거르기 끔", "clear filter")
         } else if self.entered() {
-            t("뒤로", "back")
+            t("위로", "up")
         } else {
             t("닫기", "close")
         };

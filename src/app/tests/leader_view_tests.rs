@@ -214,10 +214,12 @@ fn docker_menu_asks_like_its_f_keys_and_guards_the_question() {
         press(&mut app, KeyCode::Esc);
         assert!(app.dialog.is_none(), "{path}");
     }
-    menu(&mut app, "3");
-    assert!(!app.docker.as_ref().unwrap().full, "3 = F3: the other size");
-    menu(&mut app, "f");
-    assert!(app.docker.as_ref().unwrap().full);
+    // the size is `f` alone: the menu has neither of its old entries
+    let full = app.docker.as_ref().unwrap().full;
+    for path in ["3", "f"] {
+        menu(&mut app, path);
+        assert_eq!(app.docker.as_ref().unwrap().full, full, "{path}");
+    }
     menu(&mut app, "0");
     assert!(app.docker.is_none(), "0 = F10: close the pane");
 }
@@ -234,8 +236,9 @@ fn services_menu_runs_its_f_keys() {
     }
     menu(&mut app, "6");
     assert_eq!(app.services.as_ref().unwrap().scope(), Scope::User);
+    let full = app.services.as_ref().unwrap().full;
     menu(&mut app, "3");
-    assert!(app.services.as_ref().unwrap().full);
+    assert_eq!(app.services.as_ref().unwrap().full, full);
 }
 
 #[test]
@@ -286,9 +289,9 @@ fn du() -> (TempDir, App) {
 #[test]
 fn disk_usage_has_plain_keys_for_delete_and_full_screen() {
     let (t, mut app) = du();
-    press(&mut app, KeyCode::Char('+'));
+    press(&mut app, KeyCode::Char('f'));
     assert!(app.du.as_ref().unwrap().full);
-    press(&mut app, KeyCode::Char('+'));
+    press(&mut app, KeyCode::Char('f'));
     assert!(!app.du.as_ref().unwrap().full);
     slow(&mut app);
     press(&mut app, KeyCode::Char('!'));
@@ -298,11 +301,11 @@ fn disk_usage_has_plain_keys_for_delete_and_full_screen() {
 }
 
 #[test]
-fn the_monitor_has_plain_keys_for_end_and_full_screen() {
+fn the_monitor_has_a_plain_key_for_full_screen() {
     with_lang(Lang::Ko, || {
         let (_t, mut app, _f) = fixture_trash();
         app.panel_action(Action::Monitor);
-        press(&mut app, KeyCode::Char('+'));
+        press(&mut app, KeyCode::Char('f'));
         assert!(app.monitor.as_ref().unwrap().full);
         let s = screen(&mut app, 80, 24);
         assert!(s.contains("f 전체"), "{s}");

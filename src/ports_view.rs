@@ -302,17 +302,10 @@ impl PortsPane {
                 _ => {}
             }
         }
-        // plain ways to F8 and F3 (not while the filter is typed); a symbol
+        // a plain way to F8 (not while the filter is typed); a symbol
         // may come with Shift
-        if !self.typing && plain {
-            match key.code {
-                KeyCode::Char('!') => return self.kill_request(),
-                KeyCode::Char('+') => {
-                    self.full = !self.full;
-                    return Outcome::None;
-                }
-                _ => {}
-            }
+        if !self.typing && plain && key.code == KeyCode::Char('!') {
+            return self.kill_request();
         }
         let action = km.lookup(Context::Panel, &key);
         // a plain character is text for the filter, whatever the keymap
@@ -336,7 +329,6 @@ impl PortsPane {
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
             Some(Action::Enter) => return self.enter(),
             Some(Action::Delete) => return self.kill_request(),
-            Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Monitor) => return Outcome::Close,
             Some(Action::Cancel) => return self.back(),
             _ => {}
@@ -498,7 +490,7 @@ pub fn hint(width: usize) -> String {
         ("Enter".to_string(), t("작업 폴더", "cwd")),
         ("f".to_string(), t("전체", "full")),
         ("F8".to_string(), t("종료", "end")),
-        ("/".to_string(), t("필터", "filter")),
+        ("/".to_string(), t("거르기", "filter")),
         ("r".to_string(), t("새로고침", "refresh")),
         ("Esc".to_string(), t("닫기", "close")),
     ];
@@ -1228,7 +1220,7 @@ mod tests {
         let foot = lines[8];
         assert!(
             foot.contains(&format!("F8 {}", t("종료", "end")))
-                && foot.contains(&format!("/ {}", t("필터", "filter"))),
+                && foot.contains(&format!("/ {}", t("거르기", "filter"))),
             "{s}"
         );
     }

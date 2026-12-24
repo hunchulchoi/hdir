@@ -318,7 +318,8 @@ pub fn marker_text(m: &Marker) -> String {
 
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together.
-pub fn hint(km: &Keymap, width: usize) -> String {
+/// `inside`: the logs of a tool window's row, which Esc goes back up to.
+pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     let key = |a: Action| {
         km.keys_for(Context::Follow, a)
             .first()
@@ -333,7 +334,10 @@ pub fn hint(km: &Keymap, width: usize) -> String {
         (Action::SwitchPanel, t("패널", "panel")),
         (Action::Quit, t("닫기", "close")),
     ]
-    .map(|(a, what)| (key(a), what));
+    .map(|(a, what)| match a {
+        Action::Quit if inside => ("Esc".to_string(), t("위로", "up")),
+        _ => (key(a), what),
+    });
     let long = items
         .iter()
         .map(|(k, what)| format!("{k} {what}"))
@@ -798,16 +802,16 @@ mod tests {
         let km = Keymap::preset("mdir").unwrap();
         // 100, 80 and 60 columns: half of each less the box and a space
         for width in [47, 37, 27] {
-            let h = hint(&km, width);
+            let h = hint(&km, width, false);
             assert!(h.width() <= width, "{width}: {h}");
             assert!(h.contains(&format!("Tab:{}", t("패널", "panel"))), "{h}");
             assert!(h.contains(&format!("q:{}", t("닫기", "close"))), "{h}");
         }
-        assert!(hint(&km, 47).contains("f:"), "the filter still fits");
-        let full = hint(&km, 90);
+        assert!(hint(&km, 47, false).contains("f:"), "the filter still fits");
+        let full = hint(&km, 90, false);
         assert!(full.contains("Space ") && full.contains("/ "), "{full}");
         // what cannot fit is cut by the row, it does not panic
-        hint(&km, 0);
+        hint(&km, 0, false);
     }
 
     #[test]

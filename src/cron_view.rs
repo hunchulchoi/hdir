@@ -610,7 +610,10 @@ impl CronPane {
                 self.reload();
                 Outcome::None
             }
-            KeyCode::Char('f') => self.act(Action::View),
+            KeyCode::Char('f') => {
+                self.full = !self.full;
+                Outcome::None
+            }
             KeyCode::Char('x') => Outcome::Close,
             KeyCode::Esc => Outcome::Close,
             _ => return None,
@@ -628,7 +631,6 @@ impl CronPane {
             Action::Home => self.move_by(isize::MIN / 2),
             Action::End => self.move_by(isize::MAX / 2),
             Action::Enter => return self.edit(),
-            Action::View => self.full = !self.full,
             Action::Quit | Action::Cron => return Outcome::Close,
             Action::Cancel => return Outcome::Close,
             _ => {}

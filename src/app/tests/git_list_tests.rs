@@ -83,7 +83,7 @@ fn h_lists_the_commits_and_enter_goes_down_to_a_diff() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains(&format!("기록 › {new} second")), "{shown}");
     assert!(shown.contains("M  a.txt") && !shown.contains("한글.txt"));
-    assert!(shown.contains("a.txt · 바뀜") && shown.contains("Esc 뒤로"));
+    assert!(shown.contains("a.txt · 바뀜") && shown.contains("Esc 위로"));
     press(&mut app, KeyCode::Enter);
     let shown = diffed(&mut app);
     for want in [
@@ -644,10 +644,10 @@ fn the_hint_says_what_esc_does_now() {
     let mut app = open(tmp.path());
     for (keys, want) in [
         ("h", "Esc 닫기"),
-        ("\n", "Esc 뒤로"),
-        ("f", "Esc 뒤로"),
+        ("\n", "Esc 위로"),
+        ("f", "Esc 위로"),
         ("/a\n", "Esc 거르기 끔"),
-        ("<", "Esc 뒤로"),
+        ("<", "Esc 위로"),
         ("<", "Esc 닫기"),
     ] {
         go(&mut app, keys);

@@ -99,6 +99,112 @@ impl App {
         }
     }
 
+    /// Something is being typed, or asked, in a tool window or in the logs of
+    /// one of its rows: nothing may take the terminal from under it.
+    pub(super) fn tool_busy(&self) -> bool {
+        let logs = self.docker.is_some() || self.services.is_some();
+        if logs && self.follow.as_ref().is_some_and(|f| f.typing()) {
+            return true;
+        }
+        self.tool_window().is_some()
+            && (self.pane_typing()
+                || self.cron_form.is_some()
+                || self.dialog.is_some()
+                || self.git.as_ref().is_some_and(GitPane::asks))
+    }
+
+    /// A tool window is what the next key goes to.
+    pub(super) fn tool_has_the_keys(&self) -> bool {
+        self.tool_window().is_some()
+            && self.dialog.is_none()
+            && !self.jobwin.is_open()
+            && self.cron_form.is_none()
+            && self.palette.is_none()
+            && self.job_list.is_none()
+    }
+
+    /// The keys to the jobs from a tool window: the bound key, and the leader
+    /// menu's way from the panels. The tool menus have no entry for it, and
+    /// disk usage and the monitor have no menu, so the way is followed here.
+    /// `true`: the key is used up.
+    pub(super) fn tool_jobs_key(&mut self, key: &KeyEvent) -> bool {
+        // Shift on the way to a key says nothing
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            return false;
+        }
+        let matched = self.tool_lead.take();
+        if !self.tool_has_the_keys() {
+            return false;
+        }
+        if self.settings.keymap.lookup(Context::Panel, key) == Some(Action::JobList) {
+            self.leader = None;
+            self.open_jobs();
+            return true;
+        }
+        let typed = match key.code {
+            // with Shift: a symbol of some layouts
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        };
+        let Some(matched) = matched else {
+            if let Some(c) = typed
+                && self.settings.leader.is_leader(c)
+                && !self.pane_typing()
+            {
+                self.tool_lead = Some(0);
+                // a window with a menu opens it, as before
+                if matches!(self.tool_window(), Some(Kind::DiskUsage | Kind::Monitor)) {
+                    let jobs = self.jobs_keys();
+                    self.status = Some(crate::tr!("{jobs}: 작업 목록", "{jobs}: jobs"));
+                    return true;
+                }
+            }
+            return false;
+        };
+        let way = self
+            .settings
+            .leader
+            .menu_for(Context::Panel)
+            .and_then(|m| m.path_to(crate::leader::Cmd::Action(Action::JobList)))
+            .unwrap_or_default();
+        let taken_by_the_menu = matched == 0
+            && typed.is_some_and(|c| {
+                self.leader.as_ref().is_some_and(|(ctx, _)| {
+                    let menu = self.settings.leader.menu_for(*ctx);
+                    menu.is_some_and(|m| m.get(c).is_some())
+                })
+            });
+        if typed.is_some() && typed == way.get(matched).copied() && !taken_by_the_menu {
+            self.leader = None;
+            if matched + 1 == way.len() {
+                self.open_jobs();
+            } else {
+                self.tool_lead = Some(matched + 1);
+            }
+            return true;
+        }
+        if self.leader.is_some() {
+            return false;
+        }
+        // no menu: any other key ends the way and does nothing else
+        self.status =
+            (key.code != KeyCode::Esc).then(|| crate::i18n::t("없는 키", "No such key").into());
+        true
+    }
+
+    /// A window the user hid, else the job list: over the tool window.
+    fn open_jobs(&mut self) {
+        if !self.show_hidden_job_window() {
+            self.open_job_list();
+        }
+    }
+
     pub(super) fn handle_tool_key(&mut self, kind: Kind, key: KeyEvent) {
         match kind {
             Kind::DiskUsage => self.handle_du_key(key),
@@ -115,7 +221,9 @@ impl App {
         let km = &self.settings.keymap;
         let menu = self.settings.leader.keys.first().copied();
         match kind {
-            Kind::DiskUsage => du_view::hint(km, width),
+            Kind::DiskUsage => {
+                du_view::hint(km, width, self.du.as_ref().is_some_and(DuPane::inside))
+            }
             Kind::Monitor => {
                 let tab = self.monitor.as_ref().map(MonitorPane::tab);
                 monitor_view::hint(width, tab.unwrap_or(self.monitor_tab))
