@@ -789,12 +789,12 @@ fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path, one_of: usize
     }
     let base = top.parent().unwrap_or(top);
     let inside = at.strip_prefix(base).unwrap_or(at);
-    let inside = inside.display().to_string();
-    if why.contains(&inside) {
-        why
-    } else {
-        format!("{inside}: {why}")
+    let says_it = |c: &(dyn std::error::Error + Send + Sync + 'static)| c.is::<CleanupFailed>();
+    if e.get_ref().is_some_and(says_it) {
+        return why;
     }
+    let inside = crate::dialog::clean(&inside.display().to_string());
+    format!("{inside}: {why}")
 }
 
 /// [`copy_entry`] with `src` reached through its open folder `parent` (only
@@ -2301,6 +2301,8 @@ mod tests {
         let plain = "(고용노동부) 맞춤형 복지제도 운영규정과 그 밖의 아주 긴 이름의 문서.docx";
         let apart: String = plain.nfd().collect();
         assert!(plain.len() > 90 && apart.len() > 133);
+        // at 100 bytes the cut falls inside a character for some of the shifts
+        assert!((0..3).any(|n| !apart.is_char_boundary(100 - n)));
         for shift in 0..3 {
             for name in [plain, apart.as_str()] {
                 let name = "x".repeat(shift) + name;
@@ -2319,6 +2321,22 @@ mod tests {
                 assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is left");
             }
         }
+    }
+
+    /// The words of an error are not searched for the name: "2" and "a" are in
+    /// many of them.
+    #[test]
+    fn a_short_name_is_named_although_the_error_holds_the_same_letters() {
+        let full = io::Error::other("No space left on device (os error 28)");
+        let why = |e: &io::Error, name: &str, n| failed_why(e, None, &Path::new("d").join(name), n);
+        assert_eq!(why(&full, "2", 3), format!("2: {full}"));
+        assert_eq!(why(&full, "a", 3), format!("a: {full}"));
+        assert_eq!(why(&full, "2", 1), full.to_string());
+        // a name cannot write over the screen
+        assert!(why(&full, "x\u{1b}[2J\ny", 2).starts_with("x?[2J?y: "));
+        // this one says the path itself
+        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x")));
+        assert_eq!(why(&left, "x", 2), left.to_string());
     }
 
     /// One item: the user knows which. Of several, the one that failed is
