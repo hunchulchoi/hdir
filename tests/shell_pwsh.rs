@@ -442,6 +442,22 @@ fn expanded_lines_hand_programs_the_right_arguments() {
     }
 }
 
+/// What `name` is in a fresh PowerShell here. Off Windows, PowerShell leaves
+/// the names of the system's own programs alone: they are no aliases there.
+fn original(name: &str) -> Option<&'static str> {
+    if !cfg!(windows) && ["ls", "cat", "sort", "cp"].contains(&name) {
+        return None;
+    }
+    Some(match name {
+        "ls" | "dir" => "Get-ChildItem",
+        "cat" | "gc" => "Get-Content",
+        "echo" => "Write-Output",
+        "sort" => "Sort-Object",
+        "cp" => "Copy-Item",
+        _ => panic!("no original known for {name}"),
+    })
+}
+
 /// An aliases script exported for `items`, loaded inside a function like `h` does.
 fn load_code(files: &[&Path]) -> String {
     let mut c = String::from("$ErrorActionPreference='Stop'; function load($p) { . $p }; ");
@@ -480,19 +496,12 @@ fn built_in_powershell_aliases_are_replaced_and_come_back() {
         for n in names {
             assert!(out.contains(&format!("on:{n}=ours-{n}")), "{host}\n{out}");
         }
-        for (n, real) in [
-            ("ls", "Get-ChildItem"),
-            ("cat", "Get-Content"),
-            ("dir", "Get-ChildItem"),
-            ("echo", "Write-Output"),
-            ("gc", "Get-Content"),
-            ("sort", "Sort-Object"),
-            ("cp", "Copy-Item"),
-        ] {
-            assert!(
-                out.contains(&format!("off:{n}=Alias:{real}")),
-                "{host}\n{out}"
-            );
+        for n in names {
+            let want = match original(n) {
+                Some(real) => format!("off:{n}=Alias:{real}"),
+                None => format!("off:{n}=Application:"),
+            };
+            assert!(out.contains(&want), "{host} {want}\n{out}");
         }
     }
 }
@@ -501,18 +510,26 @@ fn built_in_powershell_aliases_are_replaced_and_come_back() {
 fn a_self_named_alias_calls_the_original_alias_or_function_and_survives_a_reload() {
     for host in hosts() {
         let e = env();
-        let ps1 = export_ps1(&e, &[("mkdir", "mkdir -Force"), ("ls", "ls -Name")]);
+        // an alias and a function on Windows; elsewhere `ls` and `mkdir` are
+        // programs, so an alias that exists everywhere and a program
+        let (list, mkdir, was) = if cfg!(windows) {
+            ("ls", "mkdir -Force", "Function")
+        } else {
+            ("gci", "mkdir -p", "Application")
+        };
+        let list_cmd = format!("{list} -Name");
+        let ps1 = export_ps1(&e, &[("mkdir", mkdir), (list, list_cmd.as_str())]);
         let keep = e.start.parent().unwrap().join("self.ps1");
         fs::copy(&ps1, &keep).unwrap();
         let empty = export_ps1(&e, &[]);
         let code = format!(
             "{} load '{}'; \
              mkdir d1 | Out-Null; mkdir d1 | Out-Null; \
-             [Console]::WriteLine('ls=' + ((ls) -join '|')); \
+             [Console]::WriteLine('ls=' + (({list}) -join '|')); \
              load '{}'; \
-             mkdir d1 | Out-Null; [Console]::WriteLine('again=' + ((ls) -join '|')); \
+             mkdir d1 | Out-Null; [Console]::WriteLine('again=' + (({list}) -join '|')); \
              load '{}'; \
-             [Console]::WriteLine('ls-off=' + (Get-Command ls).Definition + ' mkdir-off=' + (Get-Command mkdir).CommandType)",
+             [Console]::WriteLine('ls-off=' + (Get-Command {list}).Definition + ' mkdir-off=' + (Get-Command mkdir).CommandType)",
             load_code(&[&keep]),
             keep.display(),
             keep.display(),
@@ -522,7 +539,7 @@ fn a_self_named_alias_calls_the_original_alias_or_function_and_survives_a_reload
         assert!(out.contains("ls=d1"), "{host}\n{out}");
         assert!(out.contains("again=d1"), "{host}\n{out}");
         assert!(
-            out.contains("ls-off=Get-ChildItem mkdir-off=Function"),
+            out.contains(&format!("ls-off=Get-ChildItem mkdir-off={was}")),
             "{host}\n{out}"
         );
     }
@@ -626,7 +643,8 @@ fn built_in_aliases_survive_every_reload_through_the_real_loader() {
              foreach ($i in 1..3) {{ _hdir_load_aliases; chk \"reload$i\" }}; \
              Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
              _hdir_load_aliases; \
-             foreach ($n in '{list}') {{ [Console]::WriteLine('off ' + $n + '=' + (Get-Alias -Name $n -Scope Global).Definition) }}",
+             foreach ($n in '{list}') {{ $a = Get-Alias -Name $n -Scope Global -ErrorAction SilentlyContinue; \
+               [Console]::WriteLine('off ' + $n + '=' + $(if ($a) {{ $a.Definition }} else {{ 'no alias' }}) + '.') }}",
             loader_prelude(&e, &appdata, 0),
             empty.display(),
             appdata.join("hdir/aliases.ps1").display()
@@ -640,18 +658,9 @@ fn built_in_aliases_survive_every_reload_through_the_real_loader() {
                 );
             }
         }
-        for (n, real) in [
-            ("ls", "Get-ChildItem"),
-            ("cp", "Copy-Item"),
-            ("echo", "Write-Output"),
-            ("dir", "Get-ChildItem"),
-            ("cat", "Get-Content"),
-            ("gc", "Get-Content"),
-        ] {
-            assert!(
-                out.contains(&format!("off {n}={real}")),
-                "{host} {n}\n{out}"
-            );
+        for n in names {
+            let want = format!("off {n}={}.", original(n).unwrap_or("no alias"));
+            assert!(out.contains(&want), "{host} {want}\n{out}");
         }
     }
 }
