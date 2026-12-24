@@ -290,7 +290,7 @@ pub fn staged_args(top: &Path) -> Vec<OsString> {
         "--no-ext-diff",
         "--no-relative",
         "--ignore-submodules=none",
-        // (a file of the user's settings that may be gone)
+        // (in git's own order, whatever `diff.orderFile` says)
         "-O/dev/null",
         "--",
     ]));

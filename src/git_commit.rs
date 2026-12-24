@@ -608,8 +608,9 @@ mod tests {
         git(d, &["mv", "b", "c"]);
         let before = ready(d).seen;
         assert_eq!(before.staged.len(), 3);
+        write(d, ".git/order", "c\nb\na\n");
         for (key, value) in [
-            ("diff.orderFile", "gone"),
+            ("diff.orderFile", ".git/order"),
             ("diff.renames", "copies"),
             ("diff.relative", "true"),
             ("diff.ignoreSubmodules", "all"),
