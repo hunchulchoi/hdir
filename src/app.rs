@@ -1023,8 +1023,8 @@ fn view_name(windows: u32) -> Option<&'static str> {
 const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
 
 /// The bit of `windows_in_the_way` for the Git window's trust screen: its
-/// Enter is an answer, so no question and no job window opens over it. It is
-/// no typing, so the terminal is not held for it.
+/// Enter is an answer, so no question and no job window opens over it, and what
+/// comes by itself (a login, a late editor) waits: the Enter is not for it.
 const TRUST_BIT: u32 = 1 << 29;
 
 /// An upload of an edited remote file running on a worker.
@@ -8967,9 +8967,7 @@ impl App {
     /// A login waits for the terminal. It gets it only when no window is
     /// open: what is being typed there must not become a password.
     pub fn has_pending_master(&self) -> bool {
-        !self.pending_master.is_empty()
-            && self.terminal_free()
-            && self.windows_over_the_terminal() == 0
+        !self.pending_master.is_empty() && self.terminal_free() && self.windows_in_the_way() == 0
     }
 
     /// The login, editor or program that waits for the windows to close,
@@ -9029,10 +9027,6 @@ impl App {
         let Some((ticket, what)) = self.what_waits() else {
             return false;
         };
-        // only the sudoedit question waits for the trust screen
-        if windows == TRUST_BIT && !matches!(ticket, Ticket::Ask(_)) {
-            return false;
-        }
         if self.waiting_said == Some((ticket, windows)) {
             return false;
         }
@@ -10358,7 +10352,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|v| v.path == w.ctx.remote && v.input.is_none());
         let allowed = if asked_here { VIEWER_WINDOW } else { 0 };
-        self.windows_over_the_terminal() & !allowed == 0
+        self.windows_in_the_way() & !allowed == 0
     }
 
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
@@ -12996,7 +12990,7 @@ impl App {
         self.pending_run.is_none()
             && self.waiting_run.is_some()
             && self.terminal_free()
-            && self.windows_over_the_terminal() == 0
+            && self.windows_in_the_way() == 0
     }
 
     /// Run the queued association program: `suspend` leaves the TUI, calls the
@@ -15433,11 +15427,6 @@ impl App {
 
     /// Nothing else has the keyboard: no dialog, prompt, command line, page
     /// or menu a question could take keys from, nor one about to come back.
-    /// The windows that keep what takes the terminal waiting.
-    fn windows_over_the_terminal(&self) -> u32 {
-        self.windows_in_the_way() & !TRUST_BIT
-    }
-
     fn calm(&self) -> bool {
         self.windows_in_the_way() == 0
     }

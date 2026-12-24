@@ -1054,7 +1054,7 @@ fn toolwin_the_job_keys_work_in_the_git_diff_and_say_so() {
 }
 
 #[test]
-fn toolwin_an_idle_trust_screen_holds_nothing_back() {
+fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
     with_lang(Lang::Ko, || {
         let mut e = env();
         crate::gitstat::testgit::git(e.src.path(), &["config", "strange.key", "1"]);
@@ -1063,6 +1063,13 @@ fn toolwin_an_idle_trust_screen_holds_nothing_back() {
         settle(&mut e.app);
         assert!(e.app.git.as_ref().unwrap().asks());
         queue_terminal_work(&mut e.app);
+        // the login comes by itself, the others from a key just now
+        assert_eq!(takes_the_terminal(&e.app), [true, true, true, false]);
+        e.app.tick();
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("prod") && said.contains("닫으면"), "{said}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(!e.app.git.as_ref().is_some_and(GitPane::asks));
         assert_eq!(takes_the_terminal(&e.app), [true; 4]);
     });
 }
