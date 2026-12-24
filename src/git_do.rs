@@ -433,7 +433,7 @@ pub(crate) struct Ran {
     pub(crate) code: Option<i32>,
     /// The end of what it wrote.
     said: Vec<u8>,
-    stopped: bool,
+    pub(crate) stopped: bool,
 }
 
 #[cfg(unix)]
