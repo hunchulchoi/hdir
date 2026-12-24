@@ -4,6 +4,7 @@ use super::*;
 use crate::i18n::{Lang, with_lang};
 use crate::leader_table::squeeze;
 use crate::panel::{Sort, SortKey};
+use std::time::Duration;
 
 fn leader(app: &mut App) {
     press(app, KeyCode::Char('\\'));
@@ -215,8 +216,13 @@ fn an_unknown_key_closes_says_so_and_is_not_handled_as_a_key() {
 fn a_key_with_ctrl_is_not_a_menu_key() {
     let (_t, mut app) = fixture();
     leader(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
     assert!(!open(&app));
+    assert!(app.rename.is_none());
+    // Ctrl+M is Enter to a terminal: nothing is highlighted, nothing runs
+    leader(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+    assert!(open(&app));
     assert!(app.monitor.is_none());
 }
 
@@ -635,7 +641,7 @@ fn a_dialog_that_comes_up_under_the_menu_closes_it() {
     assert!(app.dialog.is_some());
     let text = draw_text(&mut app, 100, 30);
     assert!(
-        !text.contains("키를 누르면 실행"),
+        !text.contains("Esc 닫기"),
         "no stale menu over the dialog: {text}"
     );
     app.tick();
@@ -756,5 +762,125 @@ fn delete_for_good_from_the_menu_is_refused_in_an_archive() {
         leader(&mut app);
         keys(&mut app, k);
         assert!(app.dialog.is_none() && app.status.is_some(), "{k}");
+    }
+}
+
+// ---- the arrows (the highlight) ----
+
+fn enter(app: &mut App, kind: KeyEventKind) {
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        kind,
+    ));
+}
+
+fn highlighted(app: &App) -> Option<char> {
+    app.leader.as_ref().unwrap().1.at
+}
+
+/// The highlight as the arrows would leave it on `key` (the movement itself
+/// is tested in `leader`).
+fn highlight(app: &mut App, key: char) {
+    app.leader.as_mut().unwrap().1.at = Some(key);
+}
+
+#[test]
+fn down_then_enter_runs_the_highlighted_entry() {
+    let (_t, mut app) = fixture();
+    draw_text(&mut app, 80, 24);
+    leader(&mut app);
+    // three columns: 1, then 4, then 7
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(highlighted(&app), Some('7'));
+    enter(&mut app, KeyEventKind::Press);
+    assert!(!open(&app));
+    assert!(matches!(app.dialog, Some((_, PendingAction::Mkdir { .. }))));
+}
+
+#[test]
+fn keys_typed_before_the_first_draw_of_the_menu_still_move() {
+    let (_t, mut app) = fixture();
+    draw_text(&mut app, 80, 24);
+    leader(&mut app);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(highlighted(&app), Some('1'));
+}
+
+#[test]
+fn enter_alone_keeps_the_menu_and_runs_nothing() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    enter(&mut app, KeyEventKind::Press);
+    enter(&mut app, KeyEventKind::Press);
+    assert!(open(&app));
+    assert!(app.status.is_none() && app.dialog.is_none());
+}
+
+#[test]
+fn left_goes_back_to_the_submenu_that_was_entered() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    highlight(&mut app, 's');
+    enter(&mut app, KeyEventKind::Press);
+    assert_eq!(app.leader.as_ref().unwrap().1.path, vec!['s']);
+    press(&mut app, KeyCode::Left);
+    assert!(app.leader.as_ref().unwrap().1.path.is_empty());
+    assert_eq!(highlighted(&app), Some('s'));
+}
+
+#[test]
+fn a_held_enter_does_not_answer_the_question_it_opened() {
+    let (tmp, mut app) = fixture();
+    app.palette_paste_gap = Duration::ZERO;
+    app.palette_settle = Duration::from_secs(3600);
+    cursor_to(&mut app, "f.txt");
+    leader(&mut app);
+    highlight(&mut app, '8');
+    enter(&mut app, KeyEventKind::Press);
+    assert!(app.dialog.is_some(), "the delete question");
+    // where repeats are reported, and where they come as presses
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+        enter(&mut app, kind);
+        assert!(app.dialog.is_some() && app.task.is_none(), "{kind:?}");
+    }
+    assert!(tmp.path().join("f.txt").exists());
+}
+
+#[test]
+fn a_held_enter_that_opened_a_submenu_runs_nothing_in_it() {
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+        let (_t, mut app) = fixture();
+        app.palette_settle = Duration::from_secs(3600);
+        leader(&mut app);
+        highlight(&mut app, 'x');
+        enter(&mut app, KeyEventKind::Press);
+        enter(&mut app, kind);
+        assert!(open(&app), "{kind:?}");
+        assert!(app.monitor.is_none());
+        // another key ends the guard: Enter was let go
+        press(&mut app, KeyCode::Home);
+        enter(&mut app, KeyEventKind::Press);
+        assert!(app.monitor.is_some(), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_held_enter_does_not_press_enter_in_what_the_command_opened() {
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+        let (_t, mut app) = fixture();
+        app.palette_settle = Duration::from_secs(3600);
+        cursor_to(&mut app, "adir");
+        let before = app.panels[0].location.clone();
+        leader(&mut app);
+        keys(&mut app, "v");
+        highlight(&mut app, 'h');
+        enter(&mut app, KeyEventKind::Press);
+        assert!(!open(&app));
+        enter(&mut app, kind);
+        settle(&mut app);
+        assert_eq!(app.panels[0].location, before, "{kind:?}: did not go in");
     }
 }
