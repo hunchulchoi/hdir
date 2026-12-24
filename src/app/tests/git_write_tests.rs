@@ -1613,7 +1613,7 @@ fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
     stand_on(&mut app, "other · ");
     hit(&mut app, 'w');
     let shown = screen(&mut app, 80, 30);
-    assert!(shown.contains("훅이 작업 폴더의 파일"), "{shown}");
+    assert!(shown.contains("훅 폴더를 저장소가 정했거나"), "{shown}");
     super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none(), "Cancel comes first");

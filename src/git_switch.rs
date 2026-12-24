@@ -10,7 +10,7 @@ use crate::git::{self, Branch, Oid};
 use crate::git_do::{Allowed, End, Order, Progress, Ran, Verb, Writer, locked, not_done};
 use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_trust::Seal;
-use crate::git_write::{self, Commands, Consent};
+use crate::git_write::{self, Commands, Consent, Way, way};
 use crate::i18n::t;
 use crate::platform::os_from_bytes;
 
@@ -29,8 +29,9 @@ pub struct Switched {
     pub name: String,
     /// The branch was made for it.
     pub made: bool,
-    /// The commit that was left, when no branch has it.
-    pub left: Option<Oid>,
+    /// The commit that was left, when no branch has it, or (`false`) that
+    /// could not be found out.
+    pub left: Option<(Oid, bool)>,
     /// Folders of the panels that this branch does not have.
     pub gone: Vec<PathBuf>,
     /// Not all is well: a hook after it failed, git was stopped there, or it
@@ -216,84 +217,18 @@ fn plan(reader: &Reader, repo: &Repo, to: &To, stop: Stop) -> Result<Result<Plan
     Ok(Ok(Plan { head, brings, args }))
 }
 
-/// Does the way to `path` lead through the work tree, or to a file of it? A
-/// switch may put anything there, also what is not there yet: links are
-/// followed by hand, one to nothing too. What git writes is not worked out
-/// (replaced objects, a missing index and sparse rules all change that), so
-/// `true` when it cannot be told. git's own `.git` at the top is not of it.
-fn in_the_tree(path: &Path, top: &Path) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    let Ok(top) = top.canonicalize() else {
-        return true;
-    };
-    let mut rest: Vec<PathBuf> = Vec::new();
-    let ahead = |rest: &mut Vec<PathBuf>, path: &Path| {
-        rest.extend(
-            path.components()
-                .rev()
-                .map(|c| PathBuf::from(c.as_os_str())),
-        );
-    };
-    ahead(&mut rest, path);
-    let (mut at, mut links) = (PathBuf::new(), 0);
-    while let Some(part) = rest.pop() {
-        if part.as_os_str() == ".." {
-            at.pop();
-        } else {
-            at.push(&part);
-        }
-        // (`C:` alone is the folder one is in there, not a place)
-        if !at.has_root() {
-            continue;
-        }
-        match at.symlink_metadata() {
-            Ok(meta) if meta.is_symlink() => {
-                // (the link itself is a file that git may write)
-                if below(&at, &top) {
-                    return true;
-                }
-                let Ok(to) = std::fs::read_link(&at) else {
-                    return true;
-                };
-                links += 1;
-                if links > 40 {
-                    return true;
-                }
-                at.pop();
-                ahead(&mut rest, &to);
-                continue;
-            }
-            // (one name for it: git knows the short ones of Windows, and
-            // other cases)
-            Ok(_) => match at.canonicalize() {
-                Ok(real) => at = real,
-                Err(_) => return true,
-            },
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
-            Err(_) => return true,
-        }
-        if below(&at, &top) {
-            return true;
-        }
-    }
-    at == top
-}
-
-/// Is `at` a file or folder that a commit may have? (`top` is not.)
-fn below(at: &Path, top: &Path) -> bool {
-    let first = at.strip_prefix(top).map(|rel| rel.components().next());
-    matches!(first, Ok(Some(part)) if part.as_os_str() != ".git")
-}
-
-/// Can a switch change the hooks in the folder `at`?
+/// Can a switch change the hooks in the folder `at`? What git writes is not
+/// worked out (replaced objects, a missing index and sparse rules all change
+/// that), only whether it could write there.
 fn hooks_change(at: &Path, top: &Path) -> bool {
-    if in_the_tree(at, top) {
+    let there = |path: &Path| way(path, top) != Way::Elsewhere;
+    if there(at) {
         return true;
     }
     match std::fs::read_dir(at) {
         // (not there: nothing puts one there)
         Err(_) => false,
-        Ok(mut all) => all.any(|e| e.map_or(true, |e| in_the_tree(&e.path(), top))),
+        Ok(mut all) => all.any(|e| e.map_or(true, |e| there(&e.path()))),
     }
 }
 
@@ -308,7 +243,10 @@ fn judge(
 ) -> Result<(Option<Consent>, Commands), Trouble> {
     let (consent, mut commands) = git_write::judge(reader, repo, stop)?;
     let at = commands.hooks_at.clone();
-    let Some(new) = new.filter(|_| hooks_change(&at, &repo.top)) else {
+    // (a folder that the repository names is asked about wherever it seems
+    // to be: a path can be spelled in more ways than are known here)
+    let change = |_: &&Oid| commands.hooks_named || hooks_change(&at, &repo.top);
+    let Some(new) = new.filter(change) else {
         return Ok((consent, commands));
     };
     commands.only_git = false;
@@ -326,8 +264,8 @@ fn judge(
 }
 
 /// The commit HEAD is at, when it is on no branch and none has that commit
-/// (or that is not known): after a switch only the reflog does.
-fn alone(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Oid>, Trouble> {
+/// (`false`: that is not known): after a switch only the reflog does.
+fn alone(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<(Oid, bool)>, Trouble> {
     if head(reader, repo).is_some() {
         return Ok(None);
     }
@@ -341,7 +279,7 @@ fn alone(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Oid>, Troubl
     match reader.ok(&git::holds_args(&repo.top, &oid), PLAIN, stop) {
         Err(Trouble::Stopped) => Err(Trouble::Stopped),
         Ok(done) if !done.out.is_empty() => Ok(None),
-        _ => Ok(Some(oid)),
+        done => Ok(Some((oid, done.is_ok()))),
     }
 }
 
@@ -400,13 +338,17 @@ impl Writer {
             Some(_) => alone(reader, repo, stop)?,
             None => None,
         };
-        let ran = self.run(&plan.args, progress)?;
+        let ran = self.run_with(&plan.args, &ENGLISH, progress)?;
         Ok(match after(reader, repo, &plan, to, ran, &commands) {
             End::Switched(done) => End::Switched(Box::new(Switched { left, ..*done })),
             end => end,
         })
     }
 }
+
+/// git tells of a file it could not write in words alone, and those are in
+/// the user's language otherwise. (This goes before `LC_ALL` there.)
+const ENGLISH: [(&str, &str); 1] = [("LANGUAGE", "en")];
 
 /// What came of it. The hook after a switch runs when it is done, and git
 /// ends as that does: only HEAD tells.
@@ -789,6 +731,9 @@ mod tests {
         ] {
             assert!(hooks_change(&top.join(yes), &top), "{yes}");
         }
+        // a folder in no place that is the same for git
+        #[cfg(target_os = "linux")]
+        assert!(hooks_change(Path::new("/proc/self/cwd/hk"), &top));
         // (a short name of Windows, of a folder that is not there yet)
         assert!(hooks_change(&top.join("toolsf~1"), &top));
         #[cfg(windows)]
@@ -803,6 +748,11 @@ mod tests {
             symlink("r/later", base.join("one")).unwrap();
             symlink("one", base.join("two")).unwrap();
             symlink("loop", base.join("loop")).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                symlink("/proc/self/cwd/later", git.join("cwd")).unwrap();
+                assert!(hooks_change(&git.join("cwd"), &top));
+            }
             for yes in [".git/linked", ".git/dangling"] {
                 assert!(hooks_change(&top.join(yes), &top), "{yes}");
             }
@@ -818,6 +768,43 @@ mod tests {
             symlink("../r/later", other.join("pre-commit")).unwrap();
             assert!(hooks_change(&other, &top));
         }
+    }
+
+    /// Wherever it seems to be: other spellings of a path lead there too.
+    #[test]
+    fn a_hooks_folder_that_the_repository_names_is_always_asked_about() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        let away = tempfile::tempdir().unwrap();
+        let away = away.path().to_string_lossy().replace('\\', "/");
+        git(d, &["config", "core.hooksPath", &away]);
+        match carry(d, &to(d, "other"), true) {
+            End::AskRun(c) => assert!(c.with.is_some()),
+            end => panic!("{end:?}"),
+        }
+        // the user's own for every repository is not
+        git(d, &["config", "--unset", "core.hooksPath"]);
+        let own = tempfile::tempdir().unwrap();
+        let config = own.path().join("config");
+        std::fs::write(&config, format!("[core]\n\thooksPath = {away}\n")).unwrap();
+        let r = crate::git_run::testrepo::reader_with(&config);
+        let order = to(d, "other");
+        assert_eq!(carry_with(&r, d, &order, &|_| false), well("other", false));
+    }
+
+    /// What git says is read, so it is asked to say it in English.
+    #[test]
+    fn git_speaks_english_in_a_switch() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        hook(
+            &d.join(".git/hooks"),
+            "post-checkout",
+            "echo $LANGUAGE > .git/said",
+        );
+        assert_eq!(carry(d, &to(d, "other"), true), well("other", false));
+        let said = std::fs::read_to_string(d.join(".git/said")).unwrap();
+        assert_eq!(said.trim(), "en");
     }
 
     /// Not only the files that git tracks are the user's.
@@ -844,7 +831,9 @@ mod tests {
         let Some(tmp) = two() else { return };
         let d = tmp.path();
         let left = |end: End| match end {
-            End::Switched(done) => done.left.map(|oid| oid.as_str().to_string()),
+            End::Switched(done) => done
+                .left
+                .map(|(oid, sure)| (oid.as_str().to_string(), sure)),
             end => panic!("{end:?}"),
         };
         git(d, &["switch", "-q", "--detach"]);
@@ -852,7 +841,7 @@ mod tests {
         git(d, &["switch", "-q", "--detach"]);
         git(d, &["commit", "-q", "--allow-empty", "-m", "lost"]);
         let lost = ask(d, &["rev-parse", "HEAD"]);
-        assert_eq!(left(carry(d, &to(d, "main"), false)), Some(lost));
+        assert_eq!(left(carry(d, &to(d, "main"), false)), Some((lost, true)));
     }
 
     /// git ends well when it could not take a file away.

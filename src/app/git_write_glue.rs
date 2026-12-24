@@ -124,7 +124,14 @@ fn switched(done: &Switched) -> String {
         true => crate::tr!("새 브랜치로 전환함: {name}", "On the new branch: {name}"),
         false => crate::tr!("전환함: {name}", "Switched to {name}"),
     };
-    if let Some(oid) = &done.left {
+    if let Some((oid, false)) = &done.left {
+        text += &crate::tr!(
+            " · 떠난 커밋 {}이(가) 어느 브랜치에 있는지 확인하지 못함",
+            " · not known whether a branch has the commit left, {}",
+            oid.short()
+        );
+    }
+    if let Some((oid, true)) = &done.left {
         text += &crate::tr!(
             " · 떠난 커밋 {}은(는) 어느 브랜치에도 없음 (git branch <이름> {0})",
             " · no branch has the commit left, {} (git branch <name> {0})",
@@ -771,8 +778,8 @@ impl App {
         }
         if let Some(commit) = &consent.with {
             message.extend(wrapped(&crate::tr!(
-                "훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
-                "The hooks are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
+                "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
+                "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
             )));
         }
         // (a low screen gives up the last lines first)

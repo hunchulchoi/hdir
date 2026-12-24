@@ -347,6 +347,16 @@ impl Writer {
     /// it and `index.lock` stays) for a while. There is no other limit, a
     /// hook may run tests.
     pub(crate) fn run(&self, args: &[OsString], progress: &Progress) -> Result<Ran, RunError> {
+        self.run_with(args, &[], progress)
+    }
+
+    /// [`Writer::run`] with these in the environment.
+    pub(crate) fn run_with(
+        &self,
+        args: &[OsString],
+        envs: &[(&str, &str)],
+        progress: &Progress,
+    ) -> Result<Ran, RunError> {
         use std::process::{Command, Stdio};
         let git = self
             .program
@@ -356,6 +366,7 @@ impl Writer {
         cmd.args(args)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
