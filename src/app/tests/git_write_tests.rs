@@ -1277,6 +1277,7 @@ fn a_signed_commit_is_made_in_the_terminal_after_the_question() {
     assert!(!app.has_pending_monitor());
     assert!(says(&app).contains("커밋함: "), "{}", says(&app));
     assert_eq!(subjects(tmp.path()), "mine\none\n");
+    assert!(is_signed(tmp.path()));
     form_is_empty_after(&mut app);
 }
 
@@ -1366,12 +1367,29 @@ fn an_interrupt_before_git_has_the_terminal_makes_no_commit() {
     app.run_monitor(|f| Ok(f()));
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(subjects(tmp.path()), "one\n");
-    let mut err = Vec::new();
-    assert!(!app.quit_git_write(Instant::now(), &mut err));
-    let err = String::from_utf8(err).unwrap();
-    assert!(err.contains("커밋"), "{err}");
+    let err = said_at_the_end(&mut app);
+    assert_eq!(err.matches("커밋하지 않음").count(), 1, "{err}");
     // (hdir ends: nothing has it any more)
     assert!(!err.contains("남아 있음"), "{err}");
+}
+
+/// hdir ends before a question that came of it is there to be seen.
+#[test]
+fn a_question_that_nobody_sees_any_more_is_told_as_no_commit() {
+    let Some((tmp, _conf, mut app)) = to_sign(SIGNS) else {
+        return;
+    };
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    let hook = ".git/hooks/pre-commit";
+    write(tmp.path(), hook, "#!/bin/sh\nexit 0\n");
+    may_run(&tmp.path().join(hook));
+    app.run_monitor(|f| Ok(f()));
+    let err = said_at_the_end(&mut app);
+    assert_eq!(err.matches("커밋하지 않음").count(), 1, "{err}");
+    assert_eq!(subjects(tmp.path()), "one\n");
 }
 
 /// Nothing else is staged between the last question and the terminal, and
@@ -1389,10 +1407,43 @@ fn a_commit_that_waits_for_the_terminal_holds_up_the_next_git() {
     press(&mut app, KeyCode::Char('a'));
     assert!(app.git_write.job.is_none());
     assert_eq!(short(tmp.path()), before);
-    let mut err = Vec::new();
-    assert!(!app.quit_git_write(Instant::now(), &mut err));
-    assert!(!err.is_empty());
+    let err = said_at_the_end(&mut app);
+    assert_eq!(err.matches("커밋하지 않음").count(), 1, "{err}");
     assert_eq!(subjects(tmp.path()), "one\n");
+}
+
+/// What hdir writes when it ends now, all the way it goes then.
+fn said_at_the_end(app: &mut App) -> String {
+    app.terminate();
+    let mut err = Vec::new();
+    assert!(!app.quit_jobs(Duration::from_secs(60), &mut err));
+    String::from_utf8(err).unwrap()
+}
+
+/// What cannot have the terminal is dropped; the text is not.
+#[test]
+fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
+    let Some((_tmp, _conf, mut app)) = to_sign(SIGNS) else {
+        return;
+    };
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    assert!(app.cancel_pending_actions("no terminal"));
+    assert!(!app.has_pending_monitor() && !app.git_write.running());
+    form(&mut app);
+    assert_eq!(text_of(&app).0, "mine");
+    super::git_pane::later(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Tab);
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let folder = app.git_write.editing.as_ref().unwrap().path().to_path_buf();
+    assert!(app.cancel_pending_actions("no terminal"));
+    assert!(!app.has_pending_edit() && !folder.exists());
+    assert_eq!(text_of(&app).0, "mine");
 }
 
 /// The window: a signer that asks nothing works, and none gets a terminal.
@@ -1409,4 +1460,12 @@ fn without_a_terminal_it_is_signed_by_the_worker() {
     done(&mut app);
     assert!(!app.has_pending_monitor());
     assert_eq!(subjects(tmp.path()), "mine\none\n", "{}", says(&app));
+    assert!(is_signed(tmp.path()));
+}
+
+fn is_signed(dir: &Path) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir);
+    let out = cmd.args(["cat-file", "commit", "HEAD"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("\ngpgsig fake-signature")
 }

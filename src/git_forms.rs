@@ -797,9 +797,13 @@ mod tests {
     }
 
     fn drawn(f: &mut CommitForm, w: u16, h: u16) -> String {
+        drawn_in(crate::i18n::Lang::Ko, f, w, h)
+    }
+
+    fn drawn_in(lang: crate::i18n::Lang, f: &mut CommitForm, w: u16, h: u16) -> String {
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        crate::i18n::with_lang(lang, || {
             t.draw(|frame| render(frame, f, &theme)).unwrap();
         });
         let buf = t.backend().buffer();
@@ -839,6 +843,21 @@ mod tests {
                 "[ 커밋 ]",
                 "[ 편집기로 ]",
                 "[ 취소 ]",
+            ] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            for want in [
+                "Commit · 3 files · main",
+                "Title",
+                "본문의 글",
+                "Author: 홍길동",
+                "까닭",
+                "Signed in the terminal",
+                "pre-commit",
+                "[ Commit ]",
+                "[ Editor ]",
+                "[ Cancel ]",
             ] {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
