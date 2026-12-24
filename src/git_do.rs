@@ -159,8 +159,11 @@ impl Writer {
     /// The real git without the user's settings.
     #[cfg(test)]
     pub fn alone(grace: Duration) -> Writer {
+        let mut envs = gitstat::testgit::alone();
+        // (tests read what it says)
+        envs.push(("LC_ALL".into(), "C".into()));
         Writer {
-            envs: gitstat::testgit::alone(),
+            envs,
             grace,
             ..Writer::system()
         }

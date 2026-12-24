@@ -22,7 +22,7 @@ const SOON: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 pub(super) struct Writing {
-    job: Option<Job>,
+    pub(super) job: Option<Job>,
     /// It ended, and there is something to ask once nothing else is open.
     asks: Option<(Job, End)>,
     /// What was said yes to since hdir started: the file may not take it.
@@ -54,6 +54,15 @@ fn age(age: Duration) -> String {
         3600..86400 => crate::tr!("{}시간", "{} h", s / 3600),
         _ => crate::tr!("{}일", "{} days", s / 86400),
     }
+}
+
+/// The record of a failure: without what git and the hooks wrote.
+fn to_keep(title: &str, summary: String) -> crate::fail_box::Failure {
+    let why = t(
+        "git과 훅이 출력한 것은 화면에서만 보임",
+        "What git and the hooks wrote is only shown on the screen",
+    );
+    crate::fail_box::Failure::new(title, summary, vec![why.into()])
 }
 
 fn failed_title(verb: Verb) -> &'static str {
@@ -276,12 +285,7 @@ impl App {
             let failure = crate::fail_box::Failure::new(title, &status, said);
             match kept {
                 Some(kept) => {
-                    let why = t(
-                        "git과 훅이 출력한 것은 화면에서만 보임",
-                        "What git and the hooks wrote is only shown on the screen",
-                    );
-                    let record = crate::fail_box::Failure::new(title, kept, vec![why.into()]);
-                    self.tell_failure_as(failure, &record);
+                    self.tell_failure_as(failure, &to_keep(title, kept));
                 }
                 None => self.tell_failure(failure),
             }
@@ -404,6 +408,12 @@ impl App {
             job.wait(last)
         });
         let lock = match ended {
+            // it had failed before it was to stop
+            Some(End::Failed { why, record, .. }) => {
+                let title = failed_title(job.order.verb);
+                self.record_failure(&to_keep(title, format!("{title}: {record}")));
+                format!("{title}: {why}")
+            }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None => t(

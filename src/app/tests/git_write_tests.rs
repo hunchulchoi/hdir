@@ -669,3 +669,36 @@ fn what_git_itself_says_is_kept_where_nothing_else_runs() {
         assert!(kept.contains("permission"), "{kept}");
     }
 }
+
+/// git had failed, and hdir ends before that was told.
+#[test]
+fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
+    use crate::git_do::{End, Job, Order, Verb};
+    let (tmp, mut app) = fixture();
+    let conf = tempfile::tempdir().unwrap();
+    app.config_dir = Some(conf.path().to_path_buf());
+    let order = Order {
+        verb: Verb::Stage,
+        items: Vec::new(),
+        skipped: 0,
+        partial: false,
+        folders: Vec::new(),
+        downloads: 0,
+        run: None,
+    };
+    let work = |_: &Order, _: &crate::git_do::Progress| End::Failed {
+        why: "TOKEN=abc".into(),
+        said: vec!["TOKEN=abc".into()],
+        record: "code 9".into(),
+    };
+    let top = tmp.path().to_path_buf();
+    app.git_write.job = Some(Job::start(order, top, Instant::now(), work));
+    let mut said = Vec::new();
+    assert!(!app.quit_jobs(Duration::from_secs(60), &mut said));
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("TOKEN=abc"), "{said}");
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains("code 9") && !kept.contains("TOKEN"), "{kept}");
+}
