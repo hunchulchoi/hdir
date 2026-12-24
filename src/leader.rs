@@ -331,7 +331,7 @@ impl Cmd {
                     )
             }
             (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7 | 8),
-            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'u'),
+            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'u' | 'm'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(

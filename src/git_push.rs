@@ -923,6 +923,8 @@ mod tests {
         write(d, "b", "theirs");
         commit_all(d, "theirs");
         git(d, &["push", "-q", &at(&bare[0]), "HEAD:main"]);
+        // (git notes a push to the address of a remote as seen)
+        git(d, &["update-ref", "refs/remotes/r0/main", &seen]);
         git(d, &["reset", "-q", "--hard", &seen]);
         write(d, "c", "ours");
         commit_all(d, "ours");
