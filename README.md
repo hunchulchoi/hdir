@@ -358,9 +358,9 @@ The help box (F1, in the viewer too) draws framed tables: a table per section wi
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
-Windows에서 휴지통이 없는 곳(네트워크 공유 등)의 항목은 F8로 지우지 않습니다: Windows가 아주 지워 버리므로 그대로 두고 알립니다. 지우려면 Shift+F8을 쓰세요. 휴지통의 한도보다 큰 항목은 아직 미리 확인하지 못하며, Windows가 아주 지울 수도 있습니다.
+Windows에서 휴지통이 없는 곳(네트워크 공유 등)의 항목은 F8로 지우지 않습니다: Windows가 아주 지워 버리므로 그대로 두고 알립니다. 지우려면 Shift+F8을 쓰세요. 휴지통의 한도보다 큰 항목도 그대로 둡니다(폴더는 안의 파일을 모두 더한 크기). 한꺼번에 지우는 것을 드라이브마다 합쳐 한도에 이르면 넘치는 항목은 그대로 둡니다. 휴지통에 전부터 있던 것은 세지 않습니다: 자리가 모자라면 Windows가 오래된 것부터 비웁니다. 한도는 Windows의 휴지통 속성에서 드라이브마다 정한 값이며, 그 드라이브에서 휴지통을 쓴 적이 없으면 Windows가 처음에 정하는 값(드라이브 크기의 40 GB까지 10%, 그 위로 5%)으로 추정하고, 그것도 알 수 없으면 지우지 않습니다. 읽을 수 없는 하위 폴더의 크기는 세지 못하므로, 이런 폴더가 한도보다 크면 Windows가 자기 창으로 아주 지울지 물을 수 있습니다.
 
-On Windows, F8 leaves items alone where there is no Recycle Bin (a network share, for example) and says so: Windows would delete them for good. Use Shift+F8 for that. An item larger than the bin takes is not checked for yet, and Windows may delete it for good.
+On Windows, F8 leaves items alone where there is no Recycle Bin (a network share, for example) and says so: Windows would delete them for good. Use Shift+F8 for that. An item larger than the bin takes is left alone too (for a folder, all of its files together). Of items deleted in one go, those that would bring the sum for a drive up to the limit stay. What was in the bin before is not counted: Windows drops the oldest when it runs out of room. The sum is not compared for items moved to a server (F6): their originals go to the bin one by one, each after its copy is in place, and the first ones may be dropped from the bin again. The limit is the one set for each drive in the properties of the Recycle Bin; where the bin of a drive was never used, it is taken as what Windows starts with (10% of the first 40 GB of the drive and 5% of the rest), and nothing is deleted if that is not known either. What is in a subfolder that cannot be read is not counted: if such a folder is too large after all, Windows may ask in a window of its own whether to delete it for good.
 
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. 로컬 패널의 F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**
 
@@ -590,14 +590,14 @@ System monitor pane (Alt+M, command palette): opens a btop-style tool window. Th
 
 - 묶음: 미완료 다운로드(하루 넘게 변화 없음), 중복 파일(남길 파일을 함께 보여 주며 선택할 수 없음), 압축을 이미 푼 파일(이름·크기만 비교), 설치 파일, 90일 넘은 파일. 한 항목은 한 묶음에만 나옵니다.
 - **아무것도 자동으로 지우거나 미리 선택하지 않습니다.** Space 선택, `a`(Ctrl+A) 커서가 있는 묶음 선택/해제, Enter 패널에서 그 항목으로(창 닫음), F8·Delete 선택 항목을 휴지통으로, Ctrl+Z 되돌리기(macOS는 Finder 휴지통을 열어 주며 `되돌려 놓기`로 복원), Esc 검사 중지 또는 닫기. 휴지통으로 옮기는 중에 닫아도 옮기기는 계속되고 상태 줄이 알립니다. 취소는 작업 창이나 작업 목록의 `x`·Del입니다(패널의 Esc로는 취소되지 않음).
-- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다(Windows에서 휴지통 한도보다 큰 항목은 아직 예외).
+- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다.
 - `[클라우드]` 표시는 내용이 클라우드에만 있는 파일입니다. 지우면 클라우드 사본도 삭제되고 이 컴퓨터의 공간은 거의 늘지 않습니다(확인 창에 개수를 알립니다).
 
 Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; the palette entry `Clean up this folder` looks at the active panel's folder (local panels only). Only direct children are looked at, links are not followed, and the scan runs on a worker (Esc cancels).
 
 - Groups: unfinished downloads (unchanged for a day), duplicates (the kept file is shown and cannot be selected), archives already extracted (names and sizes compared only), installers, files older than 90 days. An item is in one group only.
 - **Nothing is deleted or preselected by itself.** Space selects, `a` (Ctrl+A) selects or clears the group under the cursor, Enter goes to the item in the panel (and leaves), F8 or Delete moves the selection to the trash, Ctrl+Z undoes (on macOS it opens the Finder trash; restore with Put Back), Esc stops the scan or closes. Closing while items are being moved to the trash leaves the move running, and the status line says so; cancel it with `x` or Del in the job window or the job list (the panel's Esc does not).
-- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good (on Windows, an item larger than the bin takes is still an exception).
+- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good.
 - `[cloud]` marks a file whose content is only in the cloud: deleting it deletes the cloud copy too and frees little space here (the question says how many).
 
 ### 외부 시스템 모니터 (btop)
@@ -1257,7 +1257,7 @@ Alt+F1(왼쪽) / Alt+F2(오른쪽), 또는 활성 패널은 `\` `g` `d`(F9 메�
   - 각 항목은 대상 폴더 안의 임시 폴더로 먼저 받고, 다 받은 뒤에 제자리로 옮깁니다. 그래서 Esc로 취소하거나 연결이 끊겨도 기존 파일은 그대로이고 부분 파일도 남지 않습니다.
   - 이미 있는 이름은 덮어쓰기를 묻습니다. 폴더끼리 겹치면 합치지 않고 건너뜁니다.
   - 심볼릭 링크는 링크 그대로 보냅니다. 링크가 가리키는 바깥 파일은 읽지 않습니다.
-  - 이동은 사본이 제자리에 있고 원본이 그동안 바뀌지 않았을 때만 원본을 지웁니다. 로컬 원본은 휴지통으로, 원격 원본은 영구 삭제합니다.
+  - 이동은 사본이 제자리에 있고 원본이 그동안 바뀌지 않았을 때만 원본을 지웁니다. 로컬 원본은 휴지통으로, 원격 원본은 영구 삭제합니다. 원본이 휴지통으로 갈 수 없으면(Windows에서 휴지통 한도보다 큰 항목 등) 원본을 남기고 알립니다. Windows에서 여러 항목을 옮길 때 원본의 합은 한도와 비교하지 않습니다: 합이 한도를 넘으면 Windows가 먼저 들어간 것부터 휴지통에서 비웁니다.
   - 다른 사용자가 바꿀 수 있는 대상 폴더에는 보내지 않습니다.
   - `[rsync]` (`enabled = true`, `compress`, `partial`, `respect_gitignore`, `exclude`): macOS·Linux의 로컬 ↔ 서버 복사(F5)에서 대상 폴더에 겹치는 이름이 없고 양쪽 모두 `rsync`가 있을 때 증분 동기화·이어받기·제외 패턴을 사용합니다. 겹치는 이름이 있거나 `rsync`가 없거나 Windows(드라이브 경로 `C:\`가 rsync `host:path` 구문과 충돌)에서는 자동으로 내장 tar 스트림 경로로 폴백합니다.
 
