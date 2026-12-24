@@ -356,7 +356,7 @@ mod tests {
     use crate::git_do::Stamp;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::git_trust::Seal;
-    use crate::gitstat::testgit::git;
+    use crate::gitstat::testgit::{alone, git};
     use crate::trash::TrashBackend;
     use crate::trash::fake::FakeTrash;
     use std::path::Path;
@@ -536,7 +536,15 @@ mod tests {
         git(d, &["sparse-checkout", "set", "--no-cone", "a", "b"]);
         write(d, "d/x", "mine\n");
         let order = order(d, &["d/x"]);
-        assert_eq!(order.items.len(), 1);
+        // (git before 2.36 does not tell of such a file, and has no option
+        // to write it)
+        if order.items.is_empty() {
+            let mut old = std::process::Command::new("git");
+            old.envs(alone()).current_dir(d);
+            old.args(["checkout-index", "--ignore-skip-worktree-bits", "--"]);
+            assert_eq!(old.output().unwrap().status.code(), Some(129));
+            return;
+        }
         let done = agree(d, &Arc::new(FakeTrash::new()), order);
         assert!(done.missing.is_empty() && done.ill.is_none(), "{done:?}");
         assert_eq!(read(d, "d/x"), "1");
