@@ -8,44 +8,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compare_view::{CompareView, Computed};
 use crate::diff::{self, Outcome, Taken};
-use crate::git::{self, Item, Section, Side};
+use crate::git::{self, Change, Section, Side};
 use crate::git_run::{Content, Reader, Refused, Repo, Trouble};
 use crate::i18n::t;
 
 /// How a git-lfs pointer starts, which git stores in place of the file.
 const LFS: &[u8] = b"version https://git-lfs.github.com/spec/";
 
-/// What the two sides are called: the path, and where that side is.
-pub fn names(item: &Item) -> [String; 2] {
+/// Where the two sides of a change in `section` are.
+pub fn sides(section: Section) -> [String; 2] {
     let tree = t("작업 폴더", "work tree");
-    let (old, new) = match item.section {
+    let (old, new) = match section {
         Section::Conflict => (t("우리 쪽", "ours"), tree),
         Section::Staged => ("HEAD", "stage"),
-        Section::Changed => ("stage", tree),
-        Section::Untracked => ("stage", tree),
+        Section::Changed | Section::Untracked => ("stage", tree),
     };
-    let path = item.change.path.to_string_lossy();
+    [old.into(), new.into()]
+}
+
+/// What the two sides are called: the path, and where that side is.
+fn names(change: &Change, [old, new]: [String; 2]) -> [String; 2] {
+    let path = change.path.to_string_lossy();
     let name = |side: &Side, place: &str| match side {
         Side::None => crate::tr!("(없음) ({place})", "(nothing) ({place})"),
         _ => format!("{path} ({place})"),
     };
-    [name(&item.change.old, old), name(&item.change.new, new)]
+    [name(&change.old, &old), name(&change.new, &new)]
 }
 
-/// The compare view of `item`; a worker opens the repository with `open`
+/// The compare view of `change`, between `sides`; a worker opens the repository with `open`
 /// (its settings may have changed since the list was read) and gets the
 /// contents.
 pub fn view(
     reader: Arc<Reader>,
     open: impl FnOnce(&dyn Fn() -> bool) -> Result<Repo, Trouble> + Send + 'static,
-    item: Item,
+    change: Change,
+    sides: [String; 2],
 ) -> CompareView {
-    let names = names(&item);
+    let names = names(&change, sides);
     CompareView::spawn_named(
         names,
         Box::new(move |cancel| {
             let outcome = match open(&|| cancel.load(Ordering::Relaxed)) {
-                Ok(repo) => compare(&reader, &repo, &item, cancel)?,
+                Ok(repo) => compare(&reader, &repo, &change, cancel)?,
                 Err(Trouble::Stopped) => Outcome::Cancelled,
                 Err(why @ Trouble::Settings(Refused { ask: Some(_), .. })) => {
                     return Err(crate::tr!(
@@ -61,14 +66,13 @@ pub fn view(
     )
 }
 
-/// Compare the sides of `item`. `Err`: why there is no diff to show.
+/// Compare the sides of `change`. `Err`: why there is no diff to show.
 fn compare(
     reader: &Reader,
     repo: &Repo,
-    item: &Item,
+    change: &Change,
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
-    let change = &item.change;
     if change.is_submodule() {
         return Err(crate::tr!(
             "하위 저장소의 커밋: {} → {}",
@@ -191,10 +195,10 @@ mod tests {
             .iter()
             .find(|i| i.section == section && i.change.path == *name)
             .unwrap_or_else(|| panic!("{name}: {st:?}"));
-        compare(&r, &repo, item, &no())
+        compare(&r, &repo, &item.change, &no())
     }
 
-    fn sides(outcome: Result<Outcome, String>) -> (Vec<String>, Vec<String>) {
+    fn shown(outcome: Result<Outcome, String>) -> (Vec<String>, Vec<String>) {
         let Ok(Outcome::Lines(d)) = outcome else {
             panic!("{outcome:?}")
         };
@@ -219,19 +223,19 @@ mod tests {
         std::fs::remove_file(d.join("gone.txt")).unwrap();
         let one = |s: &str| vec![s.to_string()];
         assert_eq!(
-            sides(compared(d, Section::Staged, "a.txt")),
+            shown(compared(d, Section::Staged, "a.txt")),
             (one("committed"), one("staged"))
         );
         assert_eq!(
-            sides(compared(d, Section::Changed, "a.txt")),
+            shown(compared(d, Section::Changed, "a.txt")),
             (one("staged"), one("on disk"))
         );
         assert_eq!(
-            sides(compared(d, Section::Untracked, "한글 이름.txt")),
+            shown(compared(d, Section::Untracked, "한글 이름.txt")),
             (vec![], one("new"))
         );
         assert_eq!(
-            sides(compared(d, Section::Changed, "gone.txt")),
+            shown(compared(d, Section::Changed, "gone.txt")),
             (one("was"), vec![])
         );
     }
@@ -257,7 +261,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(!merge.status.success());
-        let (left, right) = sides(compared(d, Section::Conflict, "a.txt"));
+        let (left, right) = shown(compared(d, Section::Conflict, "a.txt"));
         assert_eq!(left, ["ours"]);
         assert!(
             right.contains(&"theirs".to_string()) && right.len() > 3,
@@ -312,17 +316,13 @@ mod tests {
         let Some(tmp) = repo() else { return };
         let r = reader();
         let repo = r.open(tmp.path(), &|_| false, &|| false).unwrap();
-        let item = Item {
-            section: Section::Staged,
-            folder: false,
-            change: git::Change {
-                path: "sub".into(),
-                letter: 'M',
-                old: side('a'),
-                new: side('b'),
-            },
+        let change = Change {
+            path: "sub".into(),
+            letter: 'M',
+            old: side('a'),
+            new: side('b'),
         };
-        let said = compare(&r, &repo, &item, &no()).unwrap_err();
+        let said = compare(&r, &repo, &change, &no()).unwrap_err();
         let (a, b) = (oid('a'), oid('b'));
         assert!(
             said.contains(a.short()) && said.contains(b.short()),
@@ -369,7 +369,7 @@ mod tests {
         let mode = compared(d, Section::Changed, "run.sh").unwrap_err();
         assert!(mode.contains("100644 → 100755"), "{mode}");
         assert_eq!(
-            sides(compared(d, Section::Changed, "link")),
+            shown(compared(d, Section::Changed, "link")),
             (vec!["run.sh".into()], vec!["no/such/file".into()])
         );
     }
@@ -383,27 +383,26 @@ mod tests {
         let repo = r.open(d, &|_| false, &|| false).unwrap();
         let (st, _) = r.status(&repo, &|| false).unwrap();
         assert_eq!(
-            compare(&r, &repo, &st.items[0], &AtomicBool::new(true)),
+            compare(&r, &repo, &st.items[0].change, &AtomicBool::new(true)),
             Ok(Outcome::Cancelled)
         );
     }
 
     #[test]
     fn the_sides_are_named_by_place() {
-        let item = |section, old, new| Item {
-            section,
-            folder: false,
-            change: git::Change {
+        let named = |section, old, new| {
+            let change = Change {
                 path: "d/x.rs".into(),
                 letter: 'M',
                 old,
                 new,
-            },
+            };
+            names(&change, super::sides(section))
         };
         let file = || Side::File { mode: 0 };
-        let [old, new] = names(&item(Section::Staged, file(), file()));
+        let [old, new] = named(Section::Staged, file(), file());
         assert_eq!((&*old, &*new), ("d/x.rs (HEAD)", "d/x.rs (stage)"));
-        let [old, new] = names(&item(Section::Untracked, Side::None, file()));
+        let [old, new] = named(Section::Untracked, Side::None, file());
         assert!(!old.contains("x.rs"), "{old}");
         assert!(new.starts_with("d/x.rs ("), "{new}");
     }

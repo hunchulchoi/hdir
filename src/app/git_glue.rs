@@ -6,7 +6,7 @@
 use super::docker_glue::no_docker_by_env;
 use super::*;
 use crate::git_run::{Reader, Refused};
-use crate::git_view::{self, Outcome};
+use crate::git_view::Outcome;
 use crate::i18n::t;
 use unicode_width::UnicodeWidthStr;
 
@@ -138,6 +138,10 @@ impl App {
         };
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
+            Cmd::Letter(c) => pane.key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
             Cmd::Key(n) => pane.key(
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
                 &self.settings.keymap,
@@ -289,8 +293,11 @@ impl App {
             .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
         let menu = self.settings.leader.keys.first().copied();
-        let asks = self.git.as_ref().is_some_and(GitPane::asks);
-        let hint = git_view::hint(width.into(), menu, asks);
+        let hint_for = |room| {
+            let pane = self.git.as_ref();
+            pane.map_or_else(String::new, |p| p.hint(room, menu))
+        };
+        let hint = hint_for(width.into());
         // full screen covers the status bar: what it says goes in front
         let said = self
             .status_with_notice(self.status.as_deref())
@@ -298,11 +305,11 @@ impl App {
         let hint = match said {
             Some(said) if full => {
                 // the way out stays, whatever is said
-                let least = git_view::hint(0, None, false).trim_end().width();
+                let least = self.git.as_ref().map_or(0, |p| p.way_out().width());
                 let room = usize::from(width);
                 let said = crate::dialog::middle(&said, room.saturating_sub(least + 3));
                 let left = room.saturating_sub(said.width() + 3);
-                format!("{said} · {}", git_view::hint(left, menu, asks))
+                format!("{said} · {}", hint_for(left))
             }
             _ => hint,
         };

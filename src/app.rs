@@ -50602,6 +50602,8 @@ mod tests {
     mod cron_pane;
     #[path = "git_tests.rs"]
     mod git_pane;
+    #[path = "git_list_tests.rs"]
+    mod git_pane_lists;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

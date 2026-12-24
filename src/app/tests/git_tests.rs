@@ -7,7 +7,7 @@ use crate::git_run::testrepo::{commit_all, reader, repo, write};
 use crate::gitstat::testgit::git;
 use crate::testutil::{FakeCmd, ok, session};
 
-fn later(app: &mut App) {
+pub(super) fn later(app: &mut App) {
     thread_local! {
         static BASE: Instant = Instant::now();
         static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
@@ -20,7 +20,7 @@ fn later(app: &mut App) {
     MS.with(|m| m.set(m.get() + 1000));
 }
 
-fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
+pub(super) fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
     let start = Instant::now();
     while !ok(app) {
         assert!(start.elapsed() < Duration::from_secs(60), "{what}");
@@ -29,7 +29,7 @@ fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
     }
 }
 
-fn screen(app: &mut App, w: u16, h: u16) -> String {
+pub(super) fn screen(app: &mut App, w: u16, h: u16) -> String {
     use unicode_width::UnicodeWidthStr;
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| app.draw(f)).unwrap();
@@ -49,14 +49,14 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
         .join("\n")
 }
 
-fn loaded(app: &mut App) {
+pub(super) fn loaded(app: &mut App) {
     wait_for(app, "the repository", |a| {
         a.git.as_ref().is_some_and(|p| !p.loading())
     });
 }
 
 /// An app with the panels at `dir`, able to read repositories.
-fn app_at(dir: &std::path::Path) -> App {
+pub(super) fn app_at(dir: &std::path::Path) -> App {
     let mut app = App::new(dir.to_path_buf(), dir.to_path_buf());
     app.git_reader = Some(Arc::new(reader()));
     app
@@ -64,7 +64,7 @@ fn app_at(dir: &std::path::Path) -> App {
 
 /// A repository with a file of every kind but a conflict: `src/a.rs` staged
 /// and changed again, `gone.txt` deleted, `한글 이름.txt` and `notes/` new.
-fn changed() -> Option<TempDir> {
+pub(super) fn changed() -> Option<TempDir> {
     let tmp = repo()?;
     let d = tmp.path();
     write(d, "src/a.rs", "one\n");
@@ -84,7 +84,7 @@ fn changed() -> Option<TempDir> {
 }
 
 /// The app with the pane open and read.
-fn open(dir: &std::path::Path) -> App {
+pub(super) fn open(dir: &std::path::Path) -> App {
     let mut app = app_at(dir);
     screen(&mut app, 120, 24);
     app.panel_action(Action::Git);
@@ -93,7 +93,7 @@ fn open(dir: &std::path::Path) -> App {
 }
 
 /// Put the cursor on the line of the pane that shows `text` below `head`.
-fn stand_on(app: &mut App, detail: &str) {
+pub(super) fn stand_on(app: &mut App, detail: &str) {
     press(app, KeyCode::Home);
     for _ in 0..20 {
         if screen(app, 120, 24).contains(detail) {
@@ -204,14 +204,29 @@ fn nothing_in_the_pane_changes_the_repository() {
         !hint.contains("커밋") && !hint.contains("t stage"),
         "{hint}"
     );
-    for c in "tcadwmghbs ".chars() {
-        press(&mut app, KeyCode::Char(c));
-        assert!(app.dialog.is_none() && app.compare.is_none(), "{c}");
-        assert!(app.git.is_some(), "{c}");
-    }
-    for n in [2, 6, 7, 8] {
-        press(&mut app, KeyCode::F(n));
-        assert!(app.dialog.is_none(), "F{n}");
+    for list in ['g', 'h', 'b', 's'] {
+        press(&mut app, KeyCode::Char(list));
+        loaded(&mut app);
+        for c in "tcadwm ".chars() {
+            press(&mut app, KeyCode::Char(c));
+            assert!(app.dialog.is_none() && app.compare.is_none(), "{list}{c}");
+            assert!(app.git.is_some(), "{list}{c}");
+        }
+        for n in [2, 6, 7, 8] {
+            press(&mut app, KeyCode::F(n));
+            assert!(app.dialog.is_none(), "{list} F{n}");
+        }
+        // and what is in the line
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Enter);
+            loaded(&mut app);
+            if app.compare.is_some() {
+                wait_for(&mut app, "the diff", |a| {
+                    a.compare.as_ref().is_some_and(|c| !c.running())
+                });
+                press(&mut app, KeyCode::Esc);
+            }
+        }
     }
     assert_eq!(state(), before);
 }
@@ -307,7 +322,7 @@ fn the_slash_filters_what_was_read() {
     type_str(&mut app, "x\\");
     assert!(app.git.is_some() && app.leader.is_none());
     let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("/x\\_") && shown.contains("맞는 파일 없음"));
+    assert!(shown.contains("/x\\_") && shown.contains("맞는 것 없음"));
     press(&mut app, KeyCode::Backspace);
     press(&mut app, KeyCode::Backspace);
     type_str(&mut app, "한글");
@@ -365,7 +380,7 @@ fn every_function_is_in_the_menu_too() {
 }
 
 /// A repository with a setting hdir does not know.
-fn odd() -> Option<TempDir> {
+pub(super) fn odd() -> Option<TempDir> {
     let tmp = changed()?;
     git(tmp.path(), &["config", "strange.key", "SECRET"]);
     Some(tmp)
