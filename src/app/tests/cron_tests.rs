@@ -202,6 +202,8 @@ fn a_change_underneath_is_refused_and_the_form_keeps_what_was_typed() {
     press(&mut app, KeyCode::Tab);
     typed(&mut app, "bc");
     fake.state.lock().unwrap().tab = Some(b"9 * * * * other\n".to_vec());
+    // Enter goes to the comment, then saves
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     wait_for(&mut app, "refused", |a| {
         a.cron_form

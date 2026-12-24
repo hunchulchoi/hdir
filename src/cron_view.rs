@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::clock::LocalTime;
 use crate::compare_view::sanitize;
-use crate::cron::{Crontab, Draft, Entry, job_label, percent_raw_split, percent_split};
+use crate::cron::{Crontab, Draft, Entry, Kind, job_label, kind, percent_raw_split, percent_split};
 use crate::cron_run::{Runner, Snapshot, WriteError, Written, load, write};
 use crate::cron_schedule::{Dst, Schedule, fixed_local, offset_label};
 use crate::cron_sys::{Read, SystemJob, Timer, unwritable};
@@ -541,7 +541,13 @@ impl CronPane {
         // only a delete may empty the crontab, and only of its last job
         let allow_empty = tab.entries().is_empty() && new.iter().all(u8::is_ascii_whitespace);
         let label = job_label(&e);
-        let name = parse(&base).name_comment(e.line);
+        let before = parse(&base);
+        let name = before.name_comment(e.line);
+        let other_comment = e
+            .line
+            .checked_sub(1)
+            .and_then(|above| before.body(above))
+            .is_some_and(|body| kind(body) == Kind::Comment);
         let mut message = vec![
             sanitize(&e.schedule),
             sanitize(&String::from_utf8_lossy(&e.command)),
@@ -552,7 +558,7 @@ impl CronPane {
                 "이 주석 줄도 함께 삭제: # {text}",
                 "This comment line goes with it: # {text}"
             ));
-        } else if e.comment.is_some() {
+        } else if other_comment {
             message.push(t("위의 주석 줄은 남음", "The comment line above it stays").into());
         }
         if allow_empty {
@@ -703,8 +709,41 @@ fn words(schedule: &str) -> String {
     Schedule::parse(schedule).map_or_else(|_| schedule.to_string(), |s| s.describe())
 }
 
-/// The columns of one row, cut to `width`.
-fn columns(state: &str, schedule: &str, next: &str, command: &str, width: usize) -> String {
+/// `command` and after it `# comment`, in `width` columns: when both do not
+/// fit, the comment keeps at least two fifths.
+fn with_comment(command: &str, comment: Option<&str>, width: usize) -> (String, String) {
+    let comment = comment.map(|c| format!("# {}", sanitize(c)));
+    let Some(comment) = comment else {
+        return (fit_width(command, width), String::new());
+    };
+    let room = width.saturating_sub(2);
+    let wanted = comment.width();
+    let share = room
+        .saturating_sub(command.width())
+        .max(room * 2 / 5)
+        .min(wanted);
+    // too narrow to say anything
+    if share < wanted.min(4) {
+        return (fit_width(command, width), String::new());
+    }
+    let left = command.width().min(room - share);
+    let tail = width - left - 2;
+    (
+        fit_width(command, left),
+        format!("  {}", fit_width(&comment, tail)),
+    )
+}
+
+/// The columns of one row, `width` wide in all: the row, and the comment at
+/// its end.
+fn columns(
+    state: &str,
+    schedule: &str,
+    next: &str,
+    command: &str,
+    comment: Option<&str>,
+    width: usize,
+) -> (String, String) {
     let sw = (width * 24 / 100).clamp(10, 26);
     let next = if width >= 50 {
         format!(" {}", fit_width(&sanitize(next), 15))
@@ -712,19 +751,25 @@ fn columns(state: &str, schedule: &str, next: &str, command: &str, width: usize)
         String::new()
     };
     let text = format!(
-        " {} {}{next} {}",
+        " {} {}{next} ",
         fit_width(state, 4),
         fit_width(&sanitize(schedule), sw),
-        sanitize(command),
     );
-    fit_width(&text, width)
+    let room = width.saturating_sub(text.width());
+    if room == 0 {
+        return (fit_width(&text, width), String::new());
+    }
+    let (command, comment) = with_comment(&sanitize(command), comment, room);
+    (text + &command, comment)
 }
 
 impl CronPane {
-    fn row_line(&self, row: &Row, width: usize) -> String {
+    /// A row of the list and, apart for its own colour, the comment ending it.
+    fn row_line(&self, row: &Row, width: usize) -> (String, String) {
+        let alone = |text: String| (fit_width(&text, width), String::new());
         match row {
-            Row::Head(h) => fit_width(&format!(" ── {h} ──"), width),
-            Row::Note(n) => fit_width(&format!(" {}", sanitize(n)), width),
+            Row::Head(h) => alone(format!(" ── {h} ──")),
+            Row::Note(n) => alone(format!(" {}", sanitize(n))),
             Row::Job(e) => {
                 let state = if e.enabled {
                     t("켬", "on")
@@ -737,13 +782,13 @@ impl CronPane {
                     _ => self.next(&e.schedule),
                 };
                 let command = String::from_utf8_lossy(&e.command);
-                columns(state, &words(&e.schedule), &next, &command, width)
+                let comment = e.comment.as_deref();
+                columns(state, &words(&e.schedule), &next, &command, comment, width)
             }
             // across the columns: the words and the line itself
-            Row::Unreadable(line) => fit_width(
-                &format!(" ?    {}: {}", unreadable_note(), sanitize(line)),
-                width,
-            ),
+            Row::Unreadable(line) => {
+                alone(format!(" ?    {}: {}", unreadable_note(), sanitize(line)))
+            }
             Row::System(j) => columns(
                 &j.user,
                 &words(&j.schedule),
@@ -751,6 +796,7 @@ impl CronPane {
                     .as_ref()
                     .map_or_else(|| self.next(&j.schedule), |_| "CRON_TZ".into()),
                 &String::from_utf8_lossy(&j.command),
+                j.comment.as_deref(),
                 width,
             ),
             Row::Timer(timer, user) => columns(
@@ -758,6 +804,7 @@ impl CronPane {
                 &timer.unit,
                 &timer.next.as_deref().map_or_else(|| "-".into(), timer_time),
                 &timer.activates,
+                None,
                 width,
             ),
         }
@@ -923,11 +970,12 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
     if pane.cursor < body {
         pane.top = 0;
     }
-    let header = columns(
+    let (header, _) = columns(
         "",
         t("일정", "SCHEDULE"),
         t("다음 실행", "NEXT RUN"),
         t("명령", "COMMAND"),
+        None,
         w,
     );
     let mut lines = vec![Line::styled(header, base.add_modifier(Modifier::BOLD))];
@@ -939,7 +987,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
     }
     for i in pane.top..(pane.top + body).min(pane.rows.len()) {
         let row = &pane.rows[i];
-        let style = if i == pane.cursor && row.selectable() {
+        let chosen = i == pane.cursor && row.selectable();
+        let style = if chosen {
             Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
         } else {
             match row {
@@ -949,7 +998,16 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
                 _ => base,
             }
         };
-        lines.push(Line::styled(pane.row_line(row, w), style));
+        let (text, comment) = pane.row_line(row, w);
+        let dim = if chosen {
+            style
+        } else {
+            style.fg(theme.hidden)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(text, style),
+            Span::styled(comment, dim),
+        ]));
     }
     while lines.len() < body + 1 {
         lines.push(Line::styled(" ".repeat(w), base));
@@ -981,6 +1039,7 @@ pub enum FormEvent {
 const SCHEDULE: usize = 0;
 const COMMAND: usize = 1;
 const COMMENT: usize = 2;
+const FIELDS: usize = 3;
 
 pub struct CronForm {
     /// The crontab the form was opened on: what it changes.
@@ -991,6 +1050,8 @@ pub struct CronForm {
     cron_tz: Option<String>,
     /// The command as it was, byte for byte.
     original: Vec<u8>,
+    /// The comment line is not UTF-8: shown with stand-ins, not to be edited.
+    comment_locked: bool,
     values: [String; 3],
     cursors: [usize; 3],
     pub field: usize,
@@ -1017,6 +1078,7 @@ impl CronForm {
             line,
             cron_tz: None,
             original,
+            comment_locked: false,
             values,
             cursors,
             field: SCHEDULE,
@@ -1039,8 +1101,17 @@ impl CronForm {
             base,
             Some(e.line),
             e.command.clone(),
-            [e.schedule.clone(), command, String::new()],
+            [
+                e.schedule.clone(),
+                command,
+                e.comment.clone().unwrap_or_default(),
+            ],
         );
+        let tab = parse(&form.base);
+        form.comment_locked = tab
+            .name_comment(e.line)
+            .and_then(|(above, _)| tab.body(above))
+            .is_some_and(|body| std::str::from_utf8(body).is_err());
         form.cron_tz = e.cron_tz.clone();
         form
     }
@@ -1053,13 +1124,9 @@ impl CronForm {
         &self.values[i]
     }
 
-    fn fields(&self) -> usize {
-        if self.line.is_some() { 2 } else { 3 }
-    }
-
     /// Whether Enter would save from here.
     pub fn on_last_field(&self) -> bool {
-        self.asking.is_some() || self.field + 1 == self.fields()
+        self.asking.is_some() || self.field + 1 == FIELDS
     }
 
     /// The command typed (not one left as it was) has a `%` that starts its
@@ -1100,10 +1167,9 @@ impl CronForm {
         if self.saving {
             return FormEvent::None;
         }
-        let n = self.fields();
         match key.code {
-            KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % n,
-            KeyCode::BackTab | KeyCode::Up => self.field = (self.field + n - 1) % n,
+            KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % FIELDS,
+            KeyCode::BackTab | KeyCode::Up => self.field = (self.field + FIELDS - 1) % FIELDS,
             KeyCode::Enter if !self.on_last_field() => self.field += 1,
             KeyCode::Enter if self.new_bare_percent() => self.asking = Some(false),
             KeyCode::Enter => return FormEvent::Save,
@@ -1112,7 +1178,9 @@ impl CronForm {
                 let (before, at) = (self.values[i].clone(), self.cursors[i]);
                 crate::dialog::input_key(&mut self.values[i], &mut self.cursors[i], key);
                 if self.values[i] == before {
-                } else if i == COMMAND && self.command_locked() {
+                } else if i == COMMAND && self.command_locked()
+                    || i == COMMENT && self.comment_locked
+                {
                     // only the cursor may move in what cannot be edited
                     (self.values[i], self.cursors[i]) = (before, at);
                 } else {
@@ -1143,14 +1211,26 @@ impl CronForm {
 
     /// The write the form stands for, or why it cannot be made.
     pub fn change(&self) -> Result<Change, String> {
+        let comment = &self.values[COMMENT];
         let draft = Draft {
             schedule: self.values[SCHEDULE].clone(),
             command: self.command(),
-            comment: self.values[COMMENT].clone(),
+            // an edit's comment is set on its own: one left as it was is
+            // not checked again
+            comment: match self.line {
+                Some(_) => String::new(),
+                None => comment.clone(),
+            },
         };
         let mut tab = parse(&self.base);
         let line = match self.line {
-            Some(line) => tab.replace(line, &draft).map(|()| line),
+            Some(line) => tab.replace(line, &draft).and_then(|()| {
+                if self.comment_locked {
+                    Ok(line)
+                } else {
+                    tab.set_comment(line, comment)
+                }
+            }),
             None => tab.add(&draft),
         }
         .map_err(|e| e.message())?;
@@ -1246,7 +1326,7 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let width = frame.area().width.min(WIDTH);
     let inside = usize::from(width).saturating_sub(2);
-    let label_w = (0..3).map(|i| label(i).width()).max().unwrap_or(0);
+    let label_w = (0..FIELDS).map(|i| label(i).width()).max().unwrap_or(0);
     let room = inside.saturating_sub(label_w + 3);
     let note = |text: &str| -> Vec<Line<'static>> {
         crate::dialog::wrap_line(&sanitize(text), inside.saturating_sub(label_w + 3))
@@ -1285,11 +1365,17 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
     ) {
         lines.extend(note(&p));
     }
-    for i in 1..form.fields() {
+    for i in 1..FIELDS {
         if i == form.field {
             at = lines.len();
         }
         lines.push(field(i));
+        if i == COMMENT && form.comment_locked {
+            lines.extend(note(t(
+                "주석이 UTF-8이 아니라 hdir에서 고치지 않음",
+                "The comment isn't UTF-8, so hdir won't edit it",
+            )));
+        }
         if i == COMMAND {
             if form.command_locked() {
                 lines.extend(note(t(
@@ -1769,23 +1855,193 @@ mod tests {
     }
 
     #[test]
-    fn editing_has_no_comment_field_and_keeps_untouched_bytes() {
+    fn editing_has_a_prefilled_comment_field_and_keeps_untouched_bytes() {
         let f = Fake::with("");
-        f.state.lock().unwrap().tab = Some(b"1 * * * * echo \xff\n".to_vec());
+        f.state.lock().unwrap().tab = Some(b"# n\n1 * * * * echo \xff\n".to_vec());
         let mut p = open(&f, None);
         let mut form = form_of(press(&mut p, KeyCode::Enter));
         assert!(form.editing());
         let shown = form_drawn(&form, &p, 90, 20);
         assert!(
-            shown.contains("예약 작업 편집") && !shown.contains("주석"),
+            shown.contains("예약 작업 편집") && shown.contains("주석"),
             "{shown}"
         );
+        assert_eq!(form.value(2), "n");
         form.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         form.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         typed(&mut form, "2");
-        assert_eq!(form.change().unwrap().new, b"2 * * * * echo \xff\n");
+        assert_eq!(form.change().unwrap().new, b"# n\n2 * * * * echo \xff\n");
         form.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(form.field, 1, "two fields only");
+        assert_eq!(form.field, 2, "three fields");
+    }
+
+    /// Open the form on the selected job and put `comment` in its field.
+    fn recomment(p: &mut CronPane, comment: &str) -> CronForm {
+        let mut form = form_of(ch(p, 'e'));
+        tab_key(&mut form);
+        tab_key(&mut form);
+        for _ in 0..form.value(2).chars().count() {
+            form.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        typed(&mut form, comment);
+        form
+    }
+
+    #[test]
+    fn editing_adds_changes_and_removes_the_comment() {
+        let start = "A=1\n1 * * * * date +\\%F '한글 파일'%in\n2 * * * * b\n";
+        let f = Fake::with(start);
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = open(&f, Some(dir.path().into()));
+        let job = "1 * * * * date +\\%F '한글 파일'%in\n2 * * * * b\n";
+        for (typed, want) in [
+            ("날짜", format!("A=1\n# 날짜\n{job}")),
+            ("it's \"new\"", format!("A=1\n# it's \"new\"\n{job}")),
+            ("", format!("A=1\n{job}")),
+        ] {
+            let form = recomment(&mut p, typed);
+            let change = form.change().unwrap();
+            assert_eq!(change.label, "1 * * * *", "{typed}");
+            let done = finish(&mut p, change);
+            assert!(done.result.is_ok(), "{done:?}");
+            assert_eq!(f.tab().unwrap(), want, "{typed}");
+        }
+        // the usual install path: the old text is backed up
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert!(kept.iter().any(|k| k == start), "{kept:?}");
+    }
+
+    #[test]
+    fn schedule_and_comment_save_together_and_name_the_new_schedule() {
+        let f = Fake::with("1 * * * * a\n");
+        let mut p = open(&f, None);
+        let mut form = recomment(&mut p, "both");
+        tab_key(&mut form);
+        form.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        form.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        typed(&mut form, "5");
+        let change = form.change().unwrap();
+        assert_eq!(change.label, "5 * * * *");
+        assert_eq!(change.new, b"# both\n5 * * * * a\n");
+    }
+
+    #[test]
+    fn a_commented_out_job_above_stays_and_is_not_offered_as_the_comment() {
+        let f = Fake::with("# 0 * * * * cmd SECRET\n1 * * * * a\n");
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = open(&f, Some(dir.path().into()));
+        assert_eq!(form_of(ch(&mut p, 'e')).value(2), "");
+        assert!(!drawn(&mut p, 110, 16).contains("# 0 * * * *"));
+        let form = recomment(&mut p, "0 * * * * rm x");
+        finish(&mut p, form.change().unwrap());
+        // typed like a schedule, it is still a `#` line and runs nothing
+        assert_eq!(
+            f.tab().unwrap(),
+            "# 0 * * * * cmd SECRET\n# 0 * * * * rm x\n1 * * * * a\n"
+        );
+        assert_eq!(p.rows().len(), 1);
+    }
+
+    #[test]
+    fn a_multi_line_comment_is_refused() {
+        let f = Fake::with("# old\n1 * * * * a\n");
+        let mut p = open(&f, None);
+        let form = recomment(&mut p, "a\n* * * * * evil");
+        let why = form.change().unwrap_err();
+        assert!(why.contains("한 줄"), "{why}");
+    }
+
+    #[test]
+    fn a_comment_that_is_not_utf8_is_read_only() {
+        let f = Fake::with("");
+        let text = b"# \xff\n1 * * * * a\n";
+        f.state.lock().unwrap().tab = Some(text.to_vec());
+        let mut p = open(&f, None);
+        let form = recomment(&mut p, "zz");
+        assert_eq!(form.value(2), "\u{fffd}");
+        assert!(form_drawn(&form, &p, 90, 20).contains("주석이 UTF-8이 아니라"));
+        assert_eq!(form.change().unwrap().new, text);
+    }
+
+    /// The list's line with `what`, not the detail lines under it.
+    fn row_with(shown: &str, what: &str) -> String {
+        shown
+            .lines()
+            .take_while(|l| !l.starts_with("│──"))
+            .find(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("{what}\n{shown}"))
+            .to_string()
+    }
+
+    const COMMENTED: &str = "# 첫째\n1 * * * * a\n# 야간 백업\n\
+30 2 * * * /usr/local/bin/backup --all --compress --destination '/mnt/백업 디스크/매우 긴 경로'\n\
+3 * * * * plain\n";
+
+    #[test]
+    fn the_list_shows_comments_at_80_110_and_200_columns() {
+        let f = Fake::with(COMMENTED);
+        f.state.lock().unwrap().system = System {
+            jobs: parse_system_crontab(
+                "/etc/crontab",
+                "# 시스템 주석\n17 * * * * root hourly\n".as_bytes(),
+            ),
+            ..System::default()
+        };
+        let mut p = open(&f, None);
+        for w in [80, 110, 200] {
+            let shown = drawn(&mut p, w, 16);
+            // under the cursor and not
+            assert!(row_with(&shown, "12:01 a").contains("# 첫째"), "{shown}");
+            assert!(
+                row_with(&shown, "/usr/local").contains("# 야간 백업"),
+                "{shown}"
+            );
+            assert!(
+                row_with(&shown, "hourly").contains("# 시스템 주석"),
+                "{shown}"
+            );
+            assert!(!row_with(&shown, "plain").contains('#'), "{shown}");
+            assert!(
+                shown.lines().all(|l| l.width() == usize::from(w)),
+                "{shown}"
+            );
+        }
+        // the long command is what is cut
+        assert!(row_with(&drawn(&mut p, 80, 16), "/usr/local").contains('…'));
+        // half of an 80-column terminal still has both, each cut
+        let shown = drawn(&mut p, 40, 16);
+        let row = row_with(&shown, "/usr");
+        assert!(row.contains("# 야"), "{shown}");
+    }
+
+    #[test]
+    fn a_comment_is_dim_in_the_list_but_not_under_the_cursor() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let f = Fake::with("# one\n1 * * * * a\n# two\n2 * * * * b\n");
+        let mut p = open(&f, None);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        t.draw(|fr| render(fr, fr.area(), &mut p, &theme, ""))
+            .unwrap();
+        let buf = t.backend().buffer();
+        let hash = |y: u16| {
+            let x = (0..80).find(|&x| buf[(x, y)].symbol() == "#");
+            buf[(x.expect("a comment"), y)].fg
+        };
+        // the border, the heading, then the jobs
+        assert_eq!(hash(2), theme.cursor_fg);
+        assert_eq!(hash(3), theme.hidden);
+    }
+
+    #[test]
+    fn a_comment_s_control_characters_are_not_drawn() {
+        let f = Fake::with("# a\x1b[2Jb\tc\n1 * * * * run\n2 * * * * other\n");
+        let mut p = open(&f, None);
+        press(&mut p, KeyCode::Down);
+        let row = row_with(&drawn(&mut p, 110, 12), "run");
+        assert!(row.contains("# a?[2Jb  c"), "{row:?}");
     }
 
     #[test]
@@ -1964,6 +2220,7 @@ mod tests {
         assert_eq!(form.value(1), before);
         // only the schedule changes
         tab_key(&mut form);
+        tab_key(&mut form);
         form.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         form.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         typed(&mut form, "5");
@@ -2121,6 +2378,7 @@ mod tests {
         let f = Fake::with("1 * * * * mail x%hi\n");
         let mut p = open(&f, None);
         let mut form = form_of(ch(&mut p, 'e'));
+        tab_key(&mut form);
         tab_key(&mut form);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(form.key(enter), FormEvent::Save);

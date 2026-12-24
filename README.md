@@ -617,7 +617,7 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 
 ### 예약 작업 (crontab) 창
 
-예약 작업 창(리더 키 `\ x e`, 명령 팔레트 `예약 작업`, `[keys.bind]`의 `cron`으로 키를 정할 수 있고 기본 키는 없음): 반대편 패널 자리에 내 crontab을 보여 줍니다. 열마다 켬/끔, 일정(말), 다음 실행, 명령이 있고, 아래에 바로 위 주석과 원래 일정 표기가 보입니다. 그 아래에 `/etc/crontab`, `/etc/cron.d`, systemd 타이머(Linux)를 읽기 전용으로 보여 줍니다. macOS와 Linux에서 되고, Windows에서는 지원하지 않는다는 안내만 나옵니다.
+예약 작업 창(리더 키 `\ x e`, 명령 팔레트 `예약 작업`, `[keys.bind]`의 `cron`으로 키를 정할 수 있고 기본 키는 없음): 반대편 패널 자리에 내 crontab을 보여 줍니다. 열마다 켬/끔, 일정(말), 다음 실행, 명령이 있고, 작업에 주석이 있으면 명령 뒤에 흐린 색 `# 주석`이 붙습니다(좁으면 `…`로 자름). 아래에는 고른 작업의 주석과 원래 일정 표기가 보입니다. 그 아래에 `/etc/crontab`, `/etc/cron.d`, systemd 타이머(Linux)를 읽기 전용으로 보여 줍니다. macOS와 Linux에서 되고, Windows에서는 지원하지 않는다는 안내만 나옵니다.
 
 | 키 | 동작 |
 |---|---|
@@ -630,6 +630,7 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 | `x`, Esc | 닫기 |
 
 - 같은 동작이 창 안에서 `\` 메뉴에도 있습니다(`[keys.leader_cron]`).
+- 추가와 편집 화면의 "주석" 칸은 작업 바로 위의 `# 주석` 줄입니다. 편집에서 바꾸면 그 줄만 고치고, 비우면 그 줄을 지우고, 없던 작업에 쓰면 작업 바로 위에 넣습니다. 주석이 여러 줄이면 바로 위 한 줄만 다루고 그 위 줄은 그대로 둡니다(바로 위 줄을 지우면 그 윗줄이 주석으로 보입니다). 빈 줄로 떨어진 주석, 주석 처리한 작업이나 설정(`# 0 * * * * cmd`, `# A=1`), Debian의 열 제목 줄은 작업의 주석으로 보지 않고 건드리지 않습니다. 주석은 한 줄이며 제어 문자를 넣을 수 없습니다. UTF-8이 아닌 주석은 hdir에서 고치지 않습니다. 일정이나 설정처럼 생긴 글(`0 * * * * rm x`, `@`로 시작하는 말)을 주석으로 써도 `#` 줄이라 실행되지 않지만, 주석 처리한 작업으로 보아 목록과 편집 칸에는 나오지 않습니다.
 - 일정을 입력하는 동안 뜻과 다음 실행 3번을 보여 주고, 틀리면 이유를 보여 줍니다. 명령의 `%`는 표준 입력이 되므로 글자로 쓰려면 `\%`입니다. 새로 입력한 명령에 `\` 없는 `%`가 있으면 저장하기 전에 한 번 묻습니다(기본은 취소).
 - 고친 줄만 바뀌고 나머지는 바이트 그대로입니다. 쓰기 직전에 다시 읽어 그사이 바뀌었으면 쓰지 않고, 이전 내용을 이 컴퓨터의 캐시 폴더 `hdir/cron-backup/`에 본인만 읽을 수 있게(0600) 남긴 뒤 `crontab -`로 설치하고 다시 읽어 확인합니다. 백업은 20개까지 남으며, **지운 작업의 명령(비밀번호가 들어 있으면 그것까지)도 백업에 남습니다.**
 - hdir끼리는 한 번에 하나씩 씁니다. 다른 hdir가 같은 crontab을 10초 넘게 쓰고 있으면 쓰지 않고 알립니다. 홈이나 백업 폴더의 주인이 실행 사용자가 아니면(`sudo hdir`) 백업은 실행 사용자(root) 홈의 `.cache/hdir/cron-backup`에 남습니다. `crontab -e` 같은 다른 프로그램과는 잠금이 없어, 마지막 확인과 설치 사이에 바뀐 내용은 덮어쓰이며 백업에도 없습니다.
@@ -643,10 +644,11 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 
 ### Scheduled jobs (crontab) pane
 
-Scheduled jobs pane (leader `\ x e`, command palette `Scheduled jobs`, bind `cron` under `[keys.bind]`; no default key): your crontab in the other panel's place, with on/off, the schedule in words, the next run and the command, and below them the comment above the entry and the schedule as written. `/etc/crontab`, `/etc/cron.d` and systemd timers (Linux) follow, read-only. macOS and Linux; on Windows the pane only says it is not supported.
+Scheduled jobs pane (leader `\ x e`, command palette `Scheduled jobs`, bind `cron` under `[keys.bind]`; no default key): your crontab in the other panel's place, with on/off, the schedule in words, the next run and the command, with the entry's comment dimmed as `# text` after the command (cut with `…` when narrow), and below them the comment of the chosen entry and the schedule as written. `/etc/crontab`, `/etc/cron.d` and systemd timers (Linux) follow, read-only. macOS and Linux; on Windows the pane only says it is not supported.
 
 Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` before the line), `d` delete (asks, Cancel by default; the one comment line naming the job goes with it), `r` reload, `f` full screen, `x` or Esc close. The same actions are in the `\` menu of the pane (`[keys.leader_cron]`).
 
+- The Comment field of the add and edit forms is the `# text` line just above the job. Editing changes only that line, emptying the field removes it, and a comment for a job without one goes just above the job. Of several comment lines only the nearest is edited (the ones above stay, and the next one up shows once the nearest is removed). A comment apart from the job by a blank line, a commented-out job or setting (`# 0 * * * * cmd`, `# A=1`) and Debian's column header are not the job's comment and are left alone. A comment is one line without control characters; one that is not UTF-8 is not edited. Text shaped like a job or a setting (`0 * * * * rm x`, a word starting with `@`) is written as a `#` line and never runs, but reads as a commented-out job, so the list and the form do not show it.
 - While a schedule is typed, its meaning and the next 3 runs are shown, or why it cannot be read. A `%` in a command starts its standard input; write `\%` for a percent sign. A newly typed command with a bare `%` is asked about once before it is saved (Cancel by default).
 - Only the edited line changes, byte for byte. Right before writing, the crontab is read again and nothing is written if it changed; the old content is kept in `hdir/cron-backup/` in this computer's cache folder (0600, the last 20), installed with `crontab -`, then read back and checked. The backups keep the commands of deleted jobs too, **passwords in them included.**
 - Two hdir take turns writing; if another one still writes the same crontab after 10 seconds, nothing is written and it says so. When the home or the backup folder is not owned by the running user (`sudo hdir`), backups go to `.cache/hdir/cron-backup` in that user's (root's) own home. There is no lock against `crontab -e` or other programs: what they change between the last check and the install is overwritten, and is not in the backup either.
