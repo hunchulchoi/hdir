@@ -1488,6 +1488,12 @@ fn ending(exact: bool, itemized: bool, paths: &[PathBuf], report: &OpReport) -> 
             hold: paths.to_vec(),
             undone: paths.len(),
         },
+        // nothing that waits may count on the copies
+        OpOutcome::Done if report.not_on_disk => Ending {
+            state: tasks::State::Partial,
+            hold: paths.to_vec(),
+            undone: paths.len(),
+        },
         OpOutcome::Done => {
             let missing: Vec<PathBuf> = if exact {
                 let done: std::collections::HashSet<&PathBuf> =
@@ -2698,6 +2704,10 @@ fn quit_report(report: &OpReport, kind: JobKind) -> (Vec<String>, bool) {
         ));
     }
     lines.extend(report.warnings.iter().cloned());
+    if report.not_on_disk {
+        clean = false;
+        lines.push(crate::job::not_on_disk_note().to_string());
+    }
     for l in &mut lines {
         *l = crate::compare_view::sanitize(l);
     }
@@ -17801,9 +17811,88 @@ fn held_note(n: usize) -> String {
 }
 
 /// Status-bar text for a finished copy/move job.
+#[cfg(test)]
+mod job_summary_tests {
+    use super::*;
+    use crate::i18n::{Lang, with_lang};
+
+    #[test]
+    fn a_job_that_may_not_be_on_the_disk_is_not_done_nor_quiet() {
+        for outcome in [OpOutcome::Done, OpOutcome::Cancelled] {
+            let report = OpReport {
+                outcome,
+                copied: 1,
+                not_on_disk: true,
+                ..OpReport::failed("")
+            };
+            // what is queued on the same files waits
+            let end = ending(true, false, &[PathBuf::from("a b")], &report);
+            assert!(end.state != tasks::State::Done, "{:?}", report.outcome);
+            assert_eq!(end.hold, [PathBuf::from("a b")]);
+            // the box that follows the job window says it
+            let status = with_lang(Lang::En, || job_summary(JobKind::Copy, &report));
+            let failure = with_lang(Lang::En, || {
+                fail_glue::job_failure(JobKind::Copy, "Copy", &report, &status)
+            });
+            let failure = failure.expect("a box");
+            assert!(
+                format!("{failure:?}").contains("may not be on the disk"),
+                "{failure:?}"
+            );
+            let (lines, clean) = with_lang(Lang::En, || quit_report(&report, JobKind::Copy));
+            assert!(!clean);
+            assert!(
+                lines.iter().any(|l| l.contains("may not be on the disk")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_that_could_not_flush_does_not_say_it_copied() {
+        for outcome in [
+            OpOutcome::Done,
+            OpOutcome::Cancelled,
+            OpOutcome::Failed("disk gone".into()),
+        ] {
+            let report = OpReport {
+                outcome: outcome.clone(),
+                copied: 3,
+                not_on_disk: true,
+                ..OpReport::failed("")
+            };
+            for kind in [JobKind::Copy, JobKind::Move] {
+                let (ko, en) = (
+                    with_lang(Lang::Ko, || job_summary(kind, &report)),
+                    with_lang(Lang::En, || job_summary(kind, &report)),
+                );
+                assert!(ko.starts_with("디스크에 없을 수 있음"), "{ko}");
+                assert!(en.starts_with("May not be on the disk"), "{en}");
+                if let OpOutcome::Failed(why) = &outcome {
+                    assert!(ko.contains(why) && en.contains(why), "{ko} / {en}");
+                }
+            }
+        }
+    }
+}
+
 fn job_summary(kind: JobKind, report: &OpReport) -> String {
     let n = report.copied;
     let mut status = match &report.outcome {
+        // never "copied N" for what a power cut or a pulled drive could undo
+        outcome if report.not_on_disk => {
+            let mut s = crate::tr!(
+                "디스크에 없을 수 있음 (처리 {n}개)",
+                "May not be on the disk ({n} done)"
+            );
+            if let OpOutcome::Failed(why) = outcome
+                && !why.is_empty()
+            {
+                s.push_str(": ");
+                s.push_str(why);
+            }
+            s
+        }
         OpOutcome::Done => {
             let mut s = match kind {
                 JobKind::Copy => crate::tr!("복사 완료: {n}개", "Copied {n} items"),

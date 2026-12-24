@@ -40,6 +40,7 @@ pub mod drives;
 pub mod du;
 pub mod du_remote;
 pub mod du_view;
+pub mod durable;
 pub mod editor;
 pub mod fail_box;
 pub mod failure_log;
