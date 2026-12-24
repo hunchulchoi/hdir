@@ -259,7 +259,7 @@ impl App {
     }
 
     /// A key that was for a job that just ended must not cancel the next.
-    fn guard_esc(&mut self) {
+    pub(super) fn guard_esc(&mut self) {
         if !self.ask_guard.is_zero() {
             self.esc_guard = Some((self.mono)() + self.ask_guard);
         }
@@ -472,7 +472,21 @@ impl App {
             self.open_job_list();
             return;
         }
+        // (`q` closes the window here, as it did)
+        let quits = self.settings.keymap.lookup(Context::Panel, &key);
+        if let Some(a @ (Action::Quit | Action::QuitNoCd)) = quits
+            && key.code != KeyCode::Char('q')
+        {
+            if key.kind == KeyEventKind::Press {
+                self.quit_or_ask(a == Action::Quit, Context::Panel);
+            }
+            return;
+        }
         match key.code {
+            KeyCode::Char('X') if plain => {
+                self.ask_cancel_all(self.cd_on_exit, self.close_context());
+                return;
+            }
             KeyCode::Esc => {
                 self.put_window_away();
                 return;
@@ -611,6 +625,9 @@ impl App {
     }
 
     pub(super) fn draw_job_window(&mut self, frame: &mut Frame) {
+        if self.draw_quit_block(frame) {
+            return;
+        }
         let Some(id) = self.jobwin.open else {
             return;
         };

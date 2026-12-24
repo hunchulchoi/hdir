@@ -47,6 +47,11 @@ impl Writing {
     pub(super) fn running(&self) -> bool {
         self.job.is_some()
     }
+
+    /// `None`: no git runs; else whether it was asked to stop.
+    pub(super) fn stopping(&self) -> Option<bool> {
+        self.job.as_ref().map(Job::stopping)
+    }
 }
 
 /// `3개`, or the name when it is one.

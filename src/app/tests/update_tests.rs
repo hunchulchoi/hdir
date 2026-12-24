@@ -437,23 +437,125 @@ fn a_key_pressed_while_checking_keeps_the_question_away() {
     });
 }
 
+/// A task that changes something, until the sender is dropped.
+fn busy(app: &mut App) -> std::sync::mpsc::Sender<()> {
+    let (hold, rx) = std::sync::mpsc::channel::<()>();
+    app.task = Some(BgTask::spawn(BgKind::TrashPurge { panel: 0 }, move || {
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+        BgResult::TrashPurge(PurgeReport::default(), Ok(Vec::new()))
+    }));
+    hold
+}
+
+const AFTER_JOBS: &str = "작업이 끝나면 업데이트할 수 있습니다";
+
 #[test]
-fn the_question_says_running_jobs_go_on() {
+fn update_is_refused_while_a_job_runs() {
     with_lang(Lang::Ko, || {
         let mut t = setup(BREW, &formula("0.1.3"));
         settle(&mut t.app);
-        let (_hold, rx) = std::sync::mpsc::channel::<()>();
-        t.app.task = Some(BgTask::spawn(BgKind::TrashPurge { panel: 0 }, move || {
-            let _ = rx.recv_timeout(Duration::from_secs(60));
-            BgResult::TrashPurge(PurgeReport::default(), Ok(Vec::new()))
-        }));
+        let _hold = busy(&mut t.app);
         ask(&mut t.app);
-        assert!(
-            dialog_text(&t.app).contains("계속"),
-            "{}",
-            dialog_text(&t.app)
-        );
+        assert!(t.app.dialog.is_none());
+        let shot = screen(&mut t.app, 100, 30);
+        assert!(shot.contains(AFTER_JOBS), "{shot}");
+        assert!(shot.contains("휴지통 비우기"), "{shot}");
+        assert!(!shot.contains("모두 취소하고 끝내기"), "{shot}");
     });
+}
+
+/// The check's answer asks by itself: a job that started meanwhile refuses.
+#[test]
+fn update_is_refused_when_a_job_starts_during_the_check() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        press(&mut t.app, '\\');
+        press(&mut t.app, 'U');
+        assert!(t.app.dialog.is_none() && t.app.update_checking());
+        let _hold = busy(&mut t.app);
+        settle(&mut t.app);
+        assert!(t.app.dialog.is_none());
+        let shot = screen(&mut t.app, 100, 30);
+        assert!(shot.contains(AFTER_JOBS), "{shot}");
+    });
+}
+
+#[test]
+fn update_is_refused_when_the_answer_comes_after_a_job_started() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        ask(&mut t.app);
+        let _hold = busy(&mut t.app);
+        press(&mut t.app, 'y');
+        assert!(!t.app.has_pending_run());
+        let shot = screen(&mut t.app, 100, 30);
+        assert!(shot.contains(AFTER_JOBS), "{shot}");
+    });
+}
+
+#[test]
+fn update_is_refused_just_before_it_would_run() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        ask(&mut t.app);
+        press(&mut t.app, 'y');
+        assert!(t.app.has_pending_run());
+        let _hold = busy(&mut t.app);
+        t.app
+            .run_pending(|_| panic!("no command runs while a job does"));
+        assert!(!t.app.has_pending_run(), "it is not kept for later");
+        assert!(t.shell.log.lock().unwrap().is_empty());
+        let shot = screen(&mut t.app, 100, 30);
+        assert!(shot.contains(AFTER_JOBS), "{shot}");
+    });
+}
+
+/// Commands that are only shown replace nothing: a job is no reason to
+/// refuse.
+#[test]
+fn an_update_that_only_shows_commands_is_not_refused() {
+    with_lang(Lang::Ko, || {
+        let brew = formula("0.1.3");
+        for (exe, body, terminal) in [(BREW, brew.as_str(), false), (PLAIN, "0.1.3", true)] {
+            let mut t = setup_with(exe, Fake::answering(body), "", |e| {
+                e.terminal = terminal;
+            });
+            settle(&mut t.app);
+            let _hold = busy(&mut t.app);
+            ask(&mut t.app);
+            assert!(
+                matches!(t.app.dialog, Some((_, PendingAction::Notice))),
+                "{exe} {terminal}: {}",
+                screen(&mut t.app, 100, 30)
+            );
+            assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+        }
+    });
+}
+
+#[test]
+fn a_check_for_a_new_version_is_not_refused() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.1"));
+        settle(&mut t.app);
+        let _hold = busy(&mut t.app);
+        press(&mut t.app, '\\');
+        press(&mut t.app, 'U');
+        assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+        settle(&mut t.app);
+        assert!(status(&t.app).contains("최신"), "{}", status(&t.app));
+        assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+    });
+}
+
+#[test]
+fn the_mark_for_a_new_version_stays_while_a_job_runs() {
+    let mut t = setup(BREW, &formula("0.1.3"));
+    let _hold = busy(&mut t.app);
+    settle(&mut t.app);
+    assert!(screen(&mut t.app, 80, 24).contains('↑'));
 }
 
 #[test]

@@ -147,7 +147,7 @@ impl App {
             return !matches!(dlg, Dialog::Input { .. });
         }
         // the job window reads its own letters as typed
-        if self.jobwin.is_open()
+        if (self.jobwin.is_open() || self.quit_block.is_open())
             && let KeyCode::Char(c) = key.code
             && super::jobwin_glue::window_letter(c).is_some()
         {
