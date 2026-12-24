@@ -6,8 +6,9 @@
 use super::docker_glue::no_docker_by_env;
 use super::*;
 use crate::git_run::{Reader, Refused};
-use crate::git_view::{self, Outcome};
+use crate::git_view::Outcome;
 use crate::i18n::t;
+use unicode_width::UnicodeWidthStr;
 
 /// How many lines the names of the keys get in the question.
 const KEY_LINES: usize = 7;
@@ -137,6 +138,10 @@ impl App {
         };
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
+            Cmd::Letter(c) => pane.key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
             Cmd::Key(n) => pane.key(
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
                 &self.settings.keymap,
@@ -150,6 +155,16 @@ impl App {
         match out {
             Outcome::None => {}
             Outcome::Close => self.git = None,
+            // (what it goes to would not be seen)
+            Outcome::Unfocus if self.no_side() => {
+                self.status = Some(
+                    t(
+                        "한 패널 화면이라 옮겨 갈 패널이 없음",
+                        "One panel on this screen: none to go to",
+                    )
+                    .into(),
+                );
+            }
             Outcome::Unfocus => self.leave_git(),
             Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
             Outcome::Diff(view) => {
@@ -168,6 +183,25 @@ impl App {
             Outcome::Edit(path) => {
                 self.status = None;
                 self.edit_or_sudoedit(path);
+            }
+            Outcome::EditAway(path, to) => {
+                let to = crate::compare_view::sanitize(&to.to_string_lossy());
+                let dialog = Dialog::danger_choice(
+                    t("저장소 밖으로 가는 링크", "A link out of the repository"),
+                    vec![
+                        t(
+                            "저장소의 파일이 아닌 것을 가리키는 링크입니다. 편집하면 이것이 바뀝니다:",
+                            "This link leads to what is no file of the repository. Editing changes:",
+                        )
+                        .into(),
+                        to,
+                    ],
+                    t("편집", "Edit"),
+                    t("취소", "Cancel"),
+                )
+                .cut_lines(vec![1]);
+                self.status = None;
+                self.dialog = Some((dialog, PendingAction::GitEdit(path)));
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
         }
@@ -224,7 +258,10 @@ impl App {
             message.extend(lines.iter().map(|l| format!("  {l}")));
         }
         if let Some(more) = refused.keys.len().checked_sub(named).filter(|n| *n > 0) {
-            message.push(crate::tr!("  외 {more}개", "  and {more} more"));
+            message.push(crate::tr!(
+                "  외 {more}개 (취소하고 창에서 ↑↓로 보기)",
+                "  and {more} more (cancel, and ↑↓ in the pane)"
+            ));
         }
         let dialog = Dialog::danger_choice(
             t(
@@ -256,14 +293,24 @@ impl App {
             .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
         let menu = self.settings.leader.keys.first().copied();
-        let asks = self.git.as_ref().is_some_and(GitPane::asks);
-        let hint = git_view::hint(width.into(), menu, asks);
+        let hint_for = |room| {
+            let pane = self.git.as_ref();
+            pane.map_or_else(String::new, |p| p.hint(room, menu))
+        };
+        let hint = hint_for(width.into());
         // full screen covers the status bar: what it says goes in front
         let said = self
             .status_with_notice(self.status.as_deref())
             .or_else(|| notice.clone());
         let hint = match said {
-            Some(said) if full => format!("{said} · {hint}"),
+            Some(said) if full => {
+                // the way out stays, whatever is said
+                let least = self.git.as_ref().map_or(0, |p| p.way_out().width());
+                let room = usize::from(width);
+                let said = crate::dialog::middle(&said, room.saturating_sub(least + 3));
+                let left = room.saturating_sub(said.width() + 3);
+                format!("{said} · {}", hint_for(left))
+            }
             _ => hint,
         };
         (full, rect, hint)

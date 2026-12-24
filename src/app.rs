@@ -365,6 +365,8 @@ pub enum PendingAction {
     /// To open a repository with unknown settings: git's folder of it, and
     /// which settings were shown.
     GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),
+    /// To edit what a link of the Git pane leads to, out of the repository.
+    GitEdit(PathBuf),
     /// An action on a unit listed by the Services pane.
     ServiceOp {
         op: crate::services::Op,
@@ -16332,6 +16334,8 @@ impl App {
                 }
             }
             (PendingAction::GitTrust(_), _) => {}
+            (PendingAction::GitEdit(path), DialogResult::Chosen(0)) => self.edit_or_sudoedit(path),
+            (PendingAction::GitEdit(_), _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
@@ -50598,6 +50602,8 @@ mod tests {
     mod cron_pane;
     #[path = "git_tests.rs"]
     mod git_pane;
+    #[path = "git_list_tests.rs"]
+    mod git_pane_lists;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

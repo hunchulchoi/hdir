@@ -739,14 +739,15 @@ pub type Runner = Arc<dyn Fn(&[OsString]) -> Result<Ran, RunError> + Send + Sync
 
 /// The real thing: the `git` found on the PATH.
 pub fn system_runner() -> Runner {
-    system_runner_env(Vec::new())
+    system_runner_env(TIMEOUT, Vec::new())
 }
 
-/// [`system_runner`] with more environment variables for git.
-pub fn system_runner_env(envs: Vec<(OsString, OsString)>) -> Runner {
+/// [`system_runner`] with this much time for git, and more environment
+/// variables.
+fn system_runner_env(timeout: Duration, envs: Vec<(OsString, OsString)>) -> Runner {
     Arc::new(move |args| {
         let git = git_program().ok_or(RunError::Missing)?;
-        run_capture_env(git.as_os_str(), args, TIMEOUT, OUTPUT_CAP, &envs)
+        run_capture_env(git.as_os_str(), args, timeout, OUTPUT_CAP, &envs)
     })
 }
 
@@ -1783,7 +1784,10 @@ mod tests {
         .unwrap();
         let envs = vec![(os("GIT_CONFIG_GLOBAL"), cfg.into_os_string())];
         (
-            Git::new(system_runner_env(envs), Arc::new(Instant::now)),
+            Git::new(
+                system_runner_env(TIMEOUT * 30, envs),
+                Arc::new(Instant::now),
+            ),
             marker,
         )
     }
@@ -3757,8 +3761,9 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             "GIT_ICASE_PATHSPECS",
         ] {
             let away: Vec<PathBuf> = odd.iter().map(|n| repo.join(n)).collect();
-            let runner = system_runner_env(vec![(var.into(), "1".into())]);
-            // (a clock that stands: a busy computer is not too slow here)
+            let runner = system_runner_env(TIMEOUT * 30, vec![(var.into(), "1".into())]);
+            // (that, and a clock that stands: a busy computer is not too
+            // slow here)
             let now = Instant::now();
             let asker = Git::new(runner, Arc::new(move || now)).with_cloud(Some(Ask {
                 synced: Arc::new(|_| true),

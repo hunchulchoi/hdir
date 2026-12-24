@@ -102,6 +102,10 @@ pub struct Refused {
     /// (what the settings are is not known, or a filter cannot be switched
     /// off).
     pub ask: Option<(PathBuf, Seal)>,
+    /// The top of its work tree.
+    pub top: PathBuf,
+    /// There were more settings than were read.
+    pub cut: bool,
 }
 
 impl Trouble {
@@ -128,11 +132,20 @@ impl Trouble {
                 "Not opened: the repository has too many settings to look at them all",
             )
             .into(),
-            Trouble::Settings(refused) => crate::tr!(
-                "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
-                "Not opened: the repository's settings have keys hdir does not know: {}",
-                refused.keys.join(", ")
-            ),
+            Trouble::Settings(refused) => {
+                let mut text = crate::tr!(
+                    "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
+                    "Not opened: the repository's settings have keys hdir does not know: {}",
+                    refused.keys.join(", ")
+                );
+                if refused.cut {
+                    text += t(
+                        " (더 있음: 설정이 많아 일부만 읽음)",
+                        " (there are more: too many settings, some read)",
+                    );
+                }
+                text
+            }
             Trouble::Elsewhere(top) => crate::tr!(
                 "저장소의 설정이 다른 폴더를 작업 폴더로 가리켜 열지 않습니다: {}",
                 "Not opened: the repository's settings name another folder as its work tree: {}",
@@ -367,7 +380,12 @@ impl Reader {
             if settings.truncated || !trusted(&seal) {
                 let ask = (!settings.truncated).then_some((own, seal));
                 let keys = shown_keys(&refused);
-                return Err(Trouble::Settings(Refused { keys, ask }));
+                return Err(Trouble::Settings(Refused {
+                    keys,
+                    ask,
+                    top,
+                    cut: settings.truncated,
+                }));
             }
         }
         let filters = (self.run)(&gitstat::filters_args(&top), PLAIN, stop)?;
@@ -380,7 +398,12 @@ impl Reader {
         // a name that cannot be switched off
         let filters = names.ok_or_else(|| {
             let keys = vec!["filter.*".into()];
-            Trouble::Settings(Refused { keys, ask: None })
+            Trouble::Settings(Refused {
+                keys,
+                ask: None,
+                top: top.clone(),
+                cut: false,
+            })
         })?;
         Ok(Repo {
             top,
@@ -435,18 +458,19 @@ impl Reader {
         })
     }
 
-    /// [`git::LOG_PAGE`] commits from `tip` back, after the first `skip`.
+    /// `count` commits from `tip` back, after the first `skip`.
     pub fn log(
         &self,
         repo: &Repo,
         tip: &Oid,
         skip: usize,
+        count: usize,
         stop: Stop,
     ) -> Result<Listed<Commit>, Trouble> {
         self.there(repo, stop, gitcloud::check_repository)?;
-        let done = self.ok(&git::log_args(&repo.top, tip, skip), PLAIN, stop)?;
+        let done = self.ok(&git::log_args(&repo.top, tip, skip, count), PLAIN, stop)?;
         let items = git::parse_log(&done.out, done.truncated);
-        let more = done.truncated || items.len() >= git::LOG_PAGE;
+        let more = done.truncated || items.len() >= count;
         Ok(Listed { items, more })
     }
 
@@ -725,10 +749,13 @@ mod tests {
         assert!(matches!(changed.change.new, Side::File { .. }));
         // the history, a page at a time, from a commit that stays the same
         let tip = st.head.unwrap();
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         let subjects: Vec<_> = log.items.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!((subjects, log.more), (vec!["second", "첫 커밋"], false));
-        assert_eq!(r.log(&repo, &tip, 1, NEVER).unwrap().items, log.items[1..]);
+        assert_eq!(
+            r.log(&repo, &tip, 1, git::LOG_PAGE, NEVER).unwrap().items,
+            log.items[1..]
+        );
         let files = r
             .commit_files(&repo, &log.items[0], NEVER)
             .unwrap()
@@ -828,7 +855,7 @@ mod tests {
         let r = reader();
         let repo = r.open(d, NEVER).unwrap();
         let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let before = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let before = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         let files = |c| r.commit_files(&repo, c, NEVER).unwrap().unwrap().items;
         let last = files(&before.items[0]);
         let Side::Blob { oid, .. } = &last[0].new else {
@@ -842,13 +869,13 @@ mod tests {
         git(d, &["replace", oid.as_str(), other.as_str()]);
         git(d, &["replace", before.items[1].oid.as_str(), old]);
         assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("3\n"));
-        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+        assert_eq!(r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap(), before);
         assert_eq!(files(&before.items[0]), last);
         // the older way to say that a commit has other parents
         git(d, &["replace", "-d", before.items[1].oid.as_str()]);
         let graft = format!("{} {old}\n", tip.as_str());
         write(d, ".git/info/grafts", &graft);
-        assert_eq!(r.log(&repo, &tip, 0, NEVER).unwrap(), before);
+        assert_eq!(r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap(), before);
     }
 
     #[test]
@@ -868,7 +895,7 @@ mod tests {
         for (at, known) in [(&copy, false), (&d.to_path_buf(), true)] {
             let repo = r.open(at, NEVER).unwrap();
             let tip = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-            let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+            let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap().items;
             assert_eq!(log.len(), if known { 2 } else { 1 });
             let oldest = log.last().unwrap();
             assert!(oldest.parents.is_empty());
@@ -897,7 +924,7 @@ mod tests {
             panic!("{:?}", st.items)
         };
         assert_eq!(r.content(&repo, oid, NEVER).unwrap(), bytes("1\n"));
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r.commit_files(&repo, &log[0], NEVER).unwrap().unwrap();
         assert_eq!(files.items.len(), 1);
         assert_eq!(r.branches(&repo, NEVER).unwrap().items[0].oid, tip);
@@ -999,7 +1026,7 @@ mod tests {
         git(d, &["add", ".gitmodules"]);
         git(d, &["commit", "-q", "-m", "later lib"]);
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &head, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r
             .commit_files(&repo, &log[0], NEVER)
             .unwrap()
@@ -1024,7 +1051,7 @@ mod tests {
         );
         git(tmp.path(), &["config", "core.sshCommand", "secret-value"]);
         let refused = r.open(tmp.path(), NEVER).unwrap_err();
-        let Trouble::Settings(Refused { keys, ask }) = &refused else {
+        let Trouble::Settings(Refused { keys, ask, .. }) = &refused else {
             panic!("{refused:?}")
         };
         assert_eq!(*keys, ["core.sshcommand"]);
@@ -1072,7 +1099,7 @@ mod tests {
         write(d, "f", "2\n");
         let r = reader();
         let asked = |trusted: &dyn Fn(&Seal) -> bool| match r.reader.open(d, trusted, NEVER) {
-            Err(Trouble::Settings(Refused { keys, ask })) => (keys, ask.unwrap().1),
+            Err(Trouble::Settings(Refused { keys, ask, .. })) => (keys, ask.unwrap().1),
             other => panic!("{other:?}"),
         };
         let (keys, seal) = asked(&|_| false);
@@ -1140,11 +1167,18 @@ mod tests {
 
     #[test]
     fn settings_that_are_cut_say_so() {
-        let none = Refused {
-            keys: Vec::new(),
+        let refused = |keys: &[&str]| Refused {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
             ask: None,
+            top: PathBuf::new(),
+            cut: true,
         };
-        let text = Trouble::Settings(none).text();
+        let some = Trouble::Settings(refused(&["odd.key"])).text();
+        assert!(
+            some.contains("odd.key") && some.contains("더 있음"),
+            "{some}"
+        );
+        let text = Trouble::Settings(refused(&[])).text();
         assert!(!text.ends_with(": ") && text.contains("많"), "{text}");
     }
 
@@ -1341,7 +1375,10 @@ mod tests {
             let ran = calls.lock().unwrap().len() - before;
             assert_eq!(ran, usize::from(!branches) + usize::from(!stashes));
             // the history starts at a hash
-            assert!(r.log(&repo, &tip, 0, NEVER).is_ok(), "{file:?}");
+            assert!(
+                r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).is_ok(),
+                "{file:?}"
+            );
         }
         // from a linked work tree: what the main one has checked out
         let own = tmp.path().join(".git/worktrees/w");
@@ -1515,7 +1552,7 @@ mod tests {
         assert_eq!(taken(traps), ["gpg"], "the control");
         plain(d, &["stash", "list"]);
         assert_eq!(taken(traps), ["gpg"], "the control");
-        let log = r.log(&repo, &tip, 0, NEVER).unwrap();
+        let log = r.log(&repo, &tip, 0, git::LOG_PAGE, NEVER).unwrap();
         r.stashes(&repo, NEVER).unwrap();
         r.branches(&repo, NEVER).unwrap();
         r.commit_files(&repo, &log.items[0], NEVER).unwrap();
@@ -1597,7 +1634,7 @@ mod tests {
         };
         let r = reader();
         let head = r.status(&repo, NEVER).unwrap().0.head.unwrap();
-        let log = r.log(&repo, &head, 0, NEVER).unwrap().items;
+        let log = r.log(&repo, &head, 0, git::LOG_PAGE, NEVER).unwrap().items;
         let files = r
             .commit_files(&repo, &log[0], NEVER)
             .unwrap()

@@ -23,6 +23,9 @@ pub enum Cmd {
     /// Press the F key with this number in a pane whose F keys are its own
     /// (Docker, services): `"f4"` in the config.
     Key(u8),
+    /// Press this letter, a command of the pane that no action stands for
+    /// (Git): `"key_h"` in the config.
+    Letter(char),
 }
 
 /// How an entry is named on screen.
@@ -141,6 +144,7 @@ impl Cmd {
             Cmd::Sort(SortKey::Time) => "sort_date".into(),
             Cmd::SortReverse => "sort_reverse".into(),
             Cmd::Key(n) => format!("f{n}"),
+            Cmd::Letter(c) => format!("key_{c}"),
         }
     }
 
@@ -151,6 +155,13 @@ impl Cmd {
             "sort_size" => Some(Cmd::Sort(SortKey::Size)),
             "sort_date" => Some(Cmd::Sort(SortKey::Time)),
             "sort_reverse" => Some(Cmd::SortReverse),
+            _ if s.starts_with("key_") => {
+                let mut letter = s["key_".len()..].chars();
+                match (letter.next(), letter.next()) {
+                    (Some(c), None) => Some(Cmd::Letter(c)),
+                    _ => None,
+                }
+            }
             _ => match s.strip_prefix('f').and_then(|n| n.parse().ok()) {
                 Some(n) => Some(Cmd::Key(n)),
                 None => Action::from_name(s).map(Cmd::Action),
@@ -165,6 +176,7 @@ impl Cmd {
             Cmd::Sort(k) => k.label().to_string(),
             Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
             Cmd::Key(n) => format!("F{n}"),
+            Cmd::Letter(c) => c.to_string(),
         }
     }
 }
@@ -182,7 +194,7 @@ impl Cmd {
             )
         };
         match (ctx, self) {
-            (Context::Panel, c) => !matches!(c, Cmd::Key(_)),
+            (Context::Panel, c) => !matches!(c, Cmd::Key(_) | Cmd::Letter(_)),
             (Context::Search, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -224,6 +236,7 @@ impl Cmd {
                     )
             }
             (Context::Git, Cmd::Key(n)) => *n == 5,
+            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -788,6 +801,14 @@ fn kk(key: char, n: u8, ko: &'static str, en: &'static str) -> Item {
     }
 }
 
+/// A letter that is that letter in the pane.
+fn letter(key: char, ko: &'static str, en: &'static str) -> Item {
+    Item {
+        label: Label::Text(ko, en),
+        ..cmd(key, Cmd::Letter(key))
+    }
+}
+
 fn docker_menu() -> Group {
     use Action as A;
     root(vec![
@@ -835,6 +856,10 @@ fn git_menu() -> Group {
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
         f('0', A::Quit, "닫기", "Close"),
+        letter('g', "변경", "Changes"),
+        letter('h', "기록", "History"),
+        letter('b', "브랜치", "Branches"),
+        letter('s', "stash", "Stashes"),
         named('o', A::ShowFolder, "패널에서 보기", "Show in panel"),
         named('e', A::Edit, "편집", "Edit"),
         named('/', A::Filter, "거르기", "Filter"),
@@ -1890,6 +1915,23 @@ mod tests {
             cmd_at(&l, Context::Panel, "z"),
             Some(Cmd::Sort(SortKey::Name))
         );
+    }
+
+    #[test]
+    fn a_letter_of_the_git_pane_can_be_put_in_its_menu_only() {
+        for c in ['g', 'h', 'b', 's'] {
+            let name = Cmd::Letter(c).name();
+            assert_eq!(Cmd::from_name(&name), Some(Cmd::Letter(c)));
+        }
+        for bad in ["key_", "key_hh", "key"] {
+            assert_eq!(Cmd::from_name(bad), None, "{bad}");
+        }
+        let (l, w) = build(&cfg("[keys.leader_git]\ny = \"key_h\"\nz = \"key_q\"\n\
+             [keys.leader]\ny = \"key_h\"\n[keys.leader_viewer]\nz = \"key_h\"\n"));
+        assert_eq!(cmd_at(&l, Context::Git, "y"), Some(Cmd::Letter('h')));
+        assert_eq!(cmd_at(&l, Context::Git, "z"), None);
+        assert_eq!(l.viewer.get('z'), None);
+        assert_eq!(w.len(), 3, "{w:?}");
     }
 
     #[test]
