@@ -152,6 +152,14 @@ pub struct PendingWrite {
     label: String,
 }
 
+impl Change {
+    /// The edit left everything as it was: what would be installed is what
+    /// is there, but for the last newline an install adds.
+    pub fn unchanged(&self) -> bool {
+        matches!(&self.base, Read::Content(b) if Crontab::parse(b).install_bytes() == self.new)
+    }
+}
+
 impl PendingWrite {
     /// How it ended, once. A thread that is gone without a word is a failure.
     pub fn poll(&self) -> Option<Done> {
@@ -1052,6 +1060,10 @@ pub struct CronForm {
     original: Vec<u8>,
     /// The comment line is not UTF-8: shown with stand-ins, not to be edited.
     comment_locked: bool,
+    /// The comment line of the job edited, as written.
+    comment_line: Option<String>,
+    /// How many more comment lines are above that one; they are kept.
+    comments_above: usize,
     values: [String; 3],
     cursors: [usize; 3],
     pub field: usize,
@@ -1059,8 +1071,8 @@ pub struct CronForm {
     pub error: Option<String>,
     /// A save is under way.
     pub saving: bool,
-    /// The question about a bare `%` is open; whether "save anyway" is the
-    /// button chosen.
+    /// The question before saving (a bare `%`, a comment to delete) is open;
+    /// whether the saving button is the one chosen.
     asking: Option<bool>,
 }
 
@@ -1079,6 +1091,8 @@ impl CronForm {
             cron_tz: None,
             original,
             comment_locked: false,
+            comment_line: None,
+            comments_above: 0,
             values,
             cursors,
             field: SCHEDULE,
@@ -1108,10 +1122,16 @@ impl CronForm {
             ],
         );
         let tab = parse(&form.base);
-        form.comment_locked = tab
-            .name_comment(e.line)
-            .and_then(|(above, _)| tab.body(above))
-            .is_some_and(|body| std::str::from_utf8(body).is_err());
+        if let Some((above, _)) = tab.name_comment(e.line)
+            && let Some(body) = tab.body(above)
+        {
+            form.comment_locked = std::str::from_utf8(body).is_err();
+            form.comment_line = Some(String::from_utf8_lossy(body).into_owned());
+            form.comments_above = (0..above)
+                .rev()
+                .take_while(|&i| tab.body(i).is_some_and(|b| kind(b) == Kind::Comment))
+                .count();
+        }
         form.cron_tz = e.cron_tz.clone();
         form
     }
@@ -1139,6 +1159,12 @@ impl CronForm {
             && percent_raw_split(self.values[COMMAND].as_bytes())
                 .1
                 .is_some()
+    }
+
+    /// The line a save would delete: the field of a job's comment emptied.
+    fn removed_comment(&self) -> Option<&str> {
+        let emptied = !self.comment_locked && self.values[COMMENT].trim().is_empty();
+        self.comment_line.as_deref().filter(|_| emptied)
     }
 
     pub fn key(&mut self, key: KeyEvent) -> FormEvent {
@@ -1171,7 +1197,9 @@ impl CronForm {
             KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % FIELDS,
             KeyCode::BackTab | KeyCode::Up => self.field = (self.field + FIELDS - 1) % FIELDS,
             KeyCode::Enter if !self.on_last_field() => self.field += 1,
-            KeyCode::Enter if self.new_bare_percent() => self.asking = Some(false),
+            KeyCode::Enter if self.new_bare_percent() || self.removed_comment().is_some() => {
+                self.asking = Some(false)
+            }
             KeyCode::Enter => return FormEvent::Save,
             _ => {
                 let i = self.field;
@@ -1314,6 +1342,22 @@ fn stdin_note(command: &[u8]) -> Option<String> {
 
 const WIDTH: u16 = 72;
 
+/// A field as drawn: each character that must not reach the screen is one
+/// visible cell, so the cursor stays where it is counted. The emoji joiner
+/// (U+200D) is left to join.
+fn visible(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c != '\u{200d}' && crate::search_view::is_unsafe(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn label(i: usize) -> &'static str {
     match i {
         SCHEDULE => t("일정", "Schedule"),
@@ -1338,16 +1382,16 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
     let field = |i: usize| -> Line<'static> {
         let pad = " ".repeat(label_w - label(i).width());
         let mut spans = vec![Span::raw(format!(" {}{pad} ", label(i)))];
+        let value = visible(&form.values[i]);
         if i == form.field {
-            let (before, under, after) =
-                crate::server_form::window(&form.values[i], form.cursors[i], room);
+            let (before, under, after) = crate::server_form::window(&value, form.cursors[i], room);
             spans.extend([
                 Span::raw(before),
                 Span::styled(under, base.add_modifier(Modifier::REVERSED)),
                 Span::raw(after),
             ]);
         } else {
-            spans.push(Span::raw(crate::ui::tail_width(&form.values[i], room)));
+            spans.push(Span::raw(crate::ui::tail_width(&value, room)));
         }
         Line::from(spans)
     };
@@ -1376,6 +1420,13 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
                 "The comment isn't UTF-8, so hdir won't edit it",
             )));
         }
+        if i == COMMENT && form.comments_above > 0 {
+            let n = form.comments_above;
+            lines.extend(note(&crate::tr!(
+                "위에 {n}줄 더 있음(그대로 둠)",
+                "{n} more line(s) above (kept)"
+            )));
+        }
         if i == COMMAND {
             if form.command_locked() {
                 lines.extend(note(t(
@@ -1390,10 +1441,24 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
     }
     lines.push(Line::default());
     if let Some(anyway) = form.asking {
-        lines.extend(note(t(
-            "%부터는 표준 입력이 됩니다 (글자 %는 \\%). 저장할까요?",
-            "From the % on it is standard input (write \\% for a %). Save?",
-        )));
+        if form.new_bare_percent() {
+            lines.extend(note(t(
+                "%부터는 표준 입력이 됩니다 (글자 %는 \\%). 저장할까요?",
+                "From the % on it is standard input (write \\% for a %). Save?",
+            )));
+        }
+        let removed = form.removed_comment();
+        if let Some(line) = removed {
+            lines.extend(note(t(
+                "이 주석 줄을 삭제하고 저장할까요?",
+                "Delete this comment line and save?",
+            )));
+            lines.extend(note(line));
+        }
+        let save = match removed {
+            Some(_) => t("삭제하고 저장", "Delete and save"),
+            None => t("그대로 저장", "Save anyway"),
+        };
         let button = |text: &str, chosen: bool| {
             let style = if chosen {
                 base.add_modifier(Modifier::REVERSED)
@@ -1406,7 +1471,7 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
             Span::raw(" ".repeat(label_w + 2)),
             button(t("취소", "Cancel"), !anyway),
             Span::raw("  "),
-            button(t("그대로 저장", "Save anyway"), anyway),
+            button(save, anyway),
         ]));
         at = lines.len() - 1;
     } else if form.saving {
@@ -1935,12 +2000,11 @@ mod tests {
         let mut p = open(&f, Some(dir.path().into()));
         assert_eq!(form_of(ch(&mut p, 'e')).value(2), "");
         assert!(!drawn(&mut p, 110, 16).contains("# 0 * * * *"));
-        let form = recomment(&mut p, "0 * * * * rm x");
+        let form = recomment(&mut p, "new");
         finish(&mut p, form.change().unwrap());
-        // typed like a schedule, it is still a `#` line and runs nothing
         assert_eq!(
             f.tab().unwrap(),
-            "# 0 * * * * cmd SECRET\n# 0 * * * * rm x\n1 * * * * a\n"
+            "# 0 * * * * cmd SECRET\n# new\n1 * * * * a\n"
         );
         assert_eq!(p.rows().len(), 1);
     }
@@ -1952,6 +2016,115 @@ mod tests {
         let form = recomment(&mut p, "a\n* * * * * evil");
         let why = form.change().unwrap_err();
         assert!(why.contains("한 줄"), "{why}");
+    }
+
+    #[test]
+    fn the_forms_say_why_a_comment_that_reads_as_a_job_is_refused() {
+        let f = Fake::with("# old\n1 * * * * a\n");
+        let mut p = open(&f, None);
+        let mut add = form_of(ch(&mut p, 'a'));
+        typed(&mut add, "@daily");
+        tab_key(&mut add);
+        typed(&mut add, "run");
+        tab_key(&mut add);
+        typed(&mut add, "0 * * * * rm x");
+        let edit = recomment(&mut p, "A=1");
+        for form in [&add, &edit] {
+            let why = form.change().unwrap_err();
+            assert!(why.contains("꺼 둔 작업(또는 설정)으로 읽힘"), "{why}");
+            let en = with_lang(Lang::En, || form.change().unwrap_err());
+            assert!(en.contains("reads as a disabled job"), "{en}");
+        }
+    }
+
+    fn enter(form: &mut CronForm) -> FormEvent {
+        form.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn the_form_says_how_many_comment_lines_above_are_kept() {
+        let f = Fake::with(
+            "# one\n# two\n# near\n1 * * * * a\n\n# alone\n2 * * * * b\n# x\n# A=1\n3 * * * * c\n",
+        );
+        let mut p = open(&f, None);
+        let form = form_of(ch(&mut p, 'e'));
+        let shown = form_drawn(&form, &p, 90, 24);
+        assert!(shown.contains("위에 2줄 더 있음(그대로 둠)"), "{shown}");
+        let en = with_lang(Lang::En, || form_drawn(&form, &p, 90, 24));
+        assert!(en.contains("2 more line(s) above (kept)"), "{en}");
+        // a lone comment, and a line that is not the job's comment
+        for _ in 0..2 {
+            press(&mut p, KeyCode::Down);
+            let form = form_of(ch(&mut p, 'e'));
+            let shown = form_drawn(&form, &p, 90, 24);
+            assert!(!shown.contains("줄 더 있음"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn emptying_a_comment_shows_the_line_and_asks_before_deleting_it() {
+        let f = Fake::with("# above\n##  백업 원문\n1 * * * * a\n");
+        let mut p = open(&f, None);
+        let mut form = recomment(&mut p, "");
+        assert_eq!(enter(&mut form), FormEvent::None);
+        let shown = form_drawn(&form, &p, 90, 24);
+        for want in ["##  백업 원문", "삭제하고 저장", "취소"] {
+            assert!(shown.contains(want), "{want}\n{shown}");
+        }
+        let en = with_lang(Lang::En, || form_drawn(&form, &p, 90, 24));
+        assert!(en.contains("Delete and save"), "{en}");
+        // a bare Enter cancels
+        assert_eq!(enter(&mut form), FormEvent::None);
+        assert!(!form_drawn(&form, &p, 90, 24).contains("삭제하고 저장"));
+        assert_eq!(enter(&mut form), FormEvent::None);
+        form.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(enter(&mut form), FormEvent::Save);
+        assert_eq!(form.change().unwrap().new, b"# above\n1 * * * * a\n");
+    }
+
+    #[test]
+    fn only_removing_a_comment_asks() {
+        let f = Fake::with("# old\n1 * * * * a\n2 * * * * b\n");
+        let mut p = open(&f, None);
+        for typed in ["old", "new"] {
+            assert_eq!(enter(&mut recomment(&mut p, typed)), FormEvent::Save);
+        }
+        // there was none to remove
+        press(&mut p, KeyCode::Down);
+        assert_eq!(enter(&mut recomment(&mut p, "")), FormEvent::Save);
+    }
+
+    #[test]
+    fn a_new_percent_and_a_removed_comment_are_asked_in_one_question() {
+        let f = Fake::with("# old\n1 * * * * a\n");
+        let mut p = open(&f, None);
+        let mut form = recomment(&mut p, "");
+        form.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        typed(&mut form, " %F");
+        tab_key(&mut form);
+        assert_eq!(enter(&mut form), FormEvent::None);
+        let shown = form_drawn(&form, &p, 90, 24);
+        for want in ["표준 입력이 됩니다", "# old", "삭제하고 저장"] {
+            assert!(shown.contains(want), "{want}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn the_form_draws_control_characters_as_one_visible_cell_each() {
+        let f = Fake::with("# a\x1b[2J\u{202e}b\n1 * * * * echo \x1b[31m\tx\n");
+        let mut p = open(&f, None);
+        let mut form = form_of(ch(&mut p, 'e'));
+        let raw = form.value(1).to_string();
+        // cut at its tail when not typed into, windowed when it is
+        for _ in 0..3 {
+            let shown = form_drawn(&form, &p, 90, 24);
+            for want in ["a\u{fffd}[2J\u{fffd}b", "echo \u{fffd}[31m\u{fffd}x"] {
+                assert!(shown.contains(want), "{want}\n{shown}");
+            }
+            tab_key(&mut form);
+        }
+        // only what is drawn changes
+        assert_eq!(form.value(1), raw);
     }
 
     #[test]

@@ -196,6 +196,32 @@ fn delete_asks_and_a_bare_enter_cancels() {
 }
 
 #[test]
+fn saving_an_untouched_job_writes_nothing() {
+    // no final newline: an install would add one
+    let (fake, _t, _b, mut app) = open("# c\n1 * * * * a");
+    let installs = || fake.calls().iter().filter(|c| *c == "install").count();
+    press(&mut app, KeyCode::Char('e'));
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Enter);
+    }
+    wait_for(&mut app, "closed", |a| a.cron_form.is_none());
+    loaded(&mut app);
+    assert_eq!(installs(), 0);
+    assert_eq!(app.status.as_deref(), Some("바뀐 것이 없음"));
+    assert_eq!(fake.tab().unwrap(), "# c\n1 * * * * a");
+    // a change is written, with the newline cron needs
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Tab);
+    typed(&mut app, "b");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "saved", |a| a.cron_form.is_none());
+    loaded(&mut app);
+    assert_eq!(installs(), 1);
+    assert_eq!(fake.tab().unwrap(), "# c\n1 * * * * ab\n");
+}
+
+#[test]
 fn a_change_underneath_is_refused_and_the_form_keeps_what_was_typed() {
     let (fake, _t, _b, mut app) = open("1 * * * * a\n");
     press(&mut app, KeyCode::Char('e'));

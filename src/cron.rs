@@ -75,6 +75,8 @@ pub enum EditError {
     EmptyCommand,
     BadCommand,
     BadComment,
+    /// The comment would be taken for a job or a setting switched off.
+    CommentReadsAsJob,
     /// The line would not read back as this job (`@daily =x` is a setting).
     NotReadAsJob,
 }
@@ -199,10 +201,14 @@ impl EditError {
                 "cron이 이 줄을 작업으로 읽지 않음 (명령이 '='로 시작하면 설정으로 읽힘)",
                 "cron would not read this line as the job (a command starting with '=' makes it a setting)"
             ),
+            EditError::CommentReadsAsJob => crate::tr!(
+                "이 글은 꺼 둔 작업(또는 설정)으로 읽힘. 앞에 글자를 붙이세요",
+                "This reads as a disabled job (or a setting); put some text in front"
+            ),
             EditError::BadComment => {
                 crate::tr!(
-                    "주석은 한 줄이어야 하고 제어 문자를 넣을 수 없음",
-                    "A comment is a single line without control characters"
+                    "주석은 한 줄이어야 하고 제어·보이지 않는 문자를 넣을 수 없음",
+                    "A comment is a single line without control or invisible characters"
                 )
             }
         }
@@ -233,15 +239,23 @@ fn is_commented_out(comment: &str) -> bool {
 }
 
 /// By shape, for the schedules hdir cannot read but cron runs (`1~5`, `5-1`,
-/// `-5`): `@word`, or a first word of digits and `*/,-~` with five more.
+/// `-5`): `@word`, or five words that are each a schedule field, and a sixth.
 fn looks_like_a_job(text: &str) -> bool {
-    let mut words = text.split_whitespace();
-    words.next().is_some_and(|first| {
-        first.starts_with('@')
-            || (first
-                .chars()
-                .all(|c| c.is_ascii_digit() || "*/,-~".contains(c))
-                && words.nth(4).is_some())
+    let words: Vec<&str> = text.split_whitespace().take(6).collect();
+    words.first().is_some_and(|w| w.starts_with('@'))
+        || words.len() == 6 && words[..5].iter().all(|w| is_schedule_field(w))
+}
+
+/// Numbers, `*` and month or day names, joined by `,` `-` `/` `~`.
+fn is_schedule_field(word: &str) -> bool {
+    const NAMES: [&str; 19] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun",
+        "mon", "tue", "wed", "thu", "fri", "sat",
+    ];
+    word.split([',', '-', '/', '~']).all(|part| {
+        part == "*"
+            || part.chars().all(|c| c.is_ascii_digit())
+            || NAMES.iter().any(|n| part.eq_ignore_ascii_case(n))
     })
 }
 
@@ -349,13 +363,24 @@ fn checked(draft: &Draft) -> Result<String, EditError> {
 }
 
 /// The `# text` of what was typed, without an ending; `None` when it is
-/// empty. The `#` keeps a comment that reads like a job from running.
+/// empty. One that would not be read back above a job as its comment (a job
+/// or a setting switched off) is refused.
 fn comment_line(typed: &str) -> Result<Option<Vec<u8>>, EditError> {
-    if typed.chars().any(char::is_control) {
+    if typed.chars().any(crate::search_view::is_unsafe) {
         return Err(EditError::BadComment);
     }
     let text = typed.trim();
-    Ok((!text.is_empty()).then(|| format!("# {text}").into_bytes()))
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let line = format!("# {text}").into_bytes();
+    let probe = Crontab {
+        lines: vec![[&line[..], b"\n"].concat(), b"@daily x\n".to_vec()],
+    };
+    match probe.name_comment(1) {
+        Some(_) => Ok(Some(line)),
+        None => Err(EditError::CommentReadsAsJob),
+    }
 }
 
 /// The lines, each with its own ending.
@@ -527,7 +552,12 @@ impl Crontab {
                 return Ok(above);
             }
             (None, Some(text)) => {
-                self.lines.insert(line, [&text[..], b"\n"].concat());
+                let end: &[u8] = if self.lines[line].ends_with(b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                self.lines.insert(line, [&text[..], end].concat());
                 return Ok(line + 1);
             }
             (None, None) => {}
@@ -1237,21 +1267,89 @@ junk line\n";
     }
 
     #[test]
-    fn a_comment_that_looks_like_a_job_stays_a_comment() {
+    fn a_comment_that_would_read_as_a_job_or_a_setting_is_refused() {
+        let text = b"# old\n5 * * * * a\n";
         for typed in [
             "0 * * * * rm x",
-            "@reboot rm x",
+            "  @reboot rm x",
             "hdir-off# 1 * * * * rm x",
             "#hdir-off# 1 * * * * rm x",
+            "## @daily x",
             "PATH=/tmp",
+            "1~5 * * * * x",
         ] {
-            let (bytes, at) = commented(b"5 * * * * a\n", 0, typed);
-            let want = format!("# {typed}\n5 * * * * a\n");
-            assert_eq!(bytes, want.as_bytes(), "{typed}");
-            let c = tab(&bytes);
-            assert_eq!(kind(c.body(0).unwrap()), Kind::Comment, "{typed}");
-            let jobs = c.entries();
-            assert_eq!((jobs.len(), jobs[0].line), (1, at), "{typed}");
+            let mut c = tab(text);
+            let want = Err(EditError::CommentReadsAsJob);
+            assert_eq!(c.set_comment(1, typed), want, "{typed}");
+            let d = Draft {
+                comment: typed.into(),
+                ..draft("@daily", "b")
+            };
+            assert_eq!(c.add(&d), Err(EditError::CommentReadsAsJob), "{typed}");
+            assert_eq!(c.to_bytes(), text, "{typed}");
+        }
+        for typed in ["backup at 3", "run: 0 * * * *", "- PATH=/tmp", ""] {
+            assert!(tab(text).set_comment(1, typed).is_ok(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn prose_that_starts_with_a_number_is_a_comment() {
+        for prose in [
+            "5 apples and 3 pears today",
+            "3 times a day sync all mailboxes",
+            "2 * 3 is six, see the note",
+        ] {
+            let text = format!("# {prose}\n1 * * * * a\n");
+            let got = tab(text.as_bytes()).name_comment(1);
+            assert_eq!(got, Some((0, prose.to_string())));
+            // and can be typed
+            assert!(
+                tab(b"1 * * * * a\n").set_comment(0, prose).is_ok(),
+                "{prose}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_switched_off_by_hand_is_still_no_comment() {
+        for off in [
+            "@reboot x",
+            "0 9 * * mon-fri x",
+            "0 0 1 jan,feb sun x",
+            "*/5 9-17 1,15 JAN-MAR MON x",
+            // cron may run these; hdir cannot read them
+            "1~5 * * * * x",
+            "5-1 * * * * x",
+            "-5 9 * * mon x",
+            "5/10 * * * * x",
+        ] {
+            let text = format!("# {off}\n1 * * * * a\n");
+            assert_eq!(tab(text.as_bytes()).name_comment(1), None, "{off}");
+        }
+        // hdir's own mark: a row of the list, to be switched on
+        let e = tab(b"#hdir-off# @reboot x\n#hdir-off# 0 9 * jan mon-fri y\n").entries();
+        assert_eq!(e.iter().filter(|e| !e.enabled).count(), 2);
+    }
+
+    #[test]
+    fn a_new_comment_ends_as_its_job_s_line_does() {
+        let got = commented(b"A=1\r\n1 * * * * a\r\n", 1, "new");
+        assert_eq!(got.0, b"A=1\r\n# new\r\n1 * * * * a\r\n");
+    }
+
+    #[test]
+    fn a_comment_with_a_character_that_hides_or_reorders_text_is_refused() {
+        for bad in [
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{202e}x",
+            "x\u{2066}",
+            "\u{feff}x",
+            "a\u{200d}b",
+        ] {
+            let mut c = tab(b"1 * * * * a\n");
+            assert_eq!(c.set_comment(0, bad), Err(EditError::BadComment), "{bad:?}");
         }
     }
 
