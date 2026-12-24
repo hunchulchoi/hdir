@@ -24,6 +24,8 @@ pub struct Theme {
     pub symlink: Color,
     pub hidden: Color,
     pub assoc_file: Color,
+    /// A folder that is in the favorites (name and ★).
+    pub favorite: Color,
     pub selected: Color,
     pub cursor_bg: Color,
     pub cursor_fg: Color,
@@ -61,6 +63,7 @@ impl Theme {
             symlink: c,
             hidden: c,
             assoc_file: c,
+            favorite: c,
             selected: c,
             cursor_bg: c,
             cursor_fg: c,
@@ -94,6 +97,7 @@ impl Theme {
             "symlink" => &mut self.symlink,
             "hidden" => &mut self.hidden,
             "assoc_file" => &mut self.assoc_file,
+            "favorite" => &mut self.favorite,
             "selected" => &mut self.selected,
             "cursor_bg" => &mut self.cursor_bg,
             "cursor_fg" => &mut self.cursor_fg,
@@ -128,6 +132,7 @@ impl Theme {
         t.symlink = to_256(t.symlink);
         t.hidden = to_256(t.hidden);
         t.assoc_file = to_256(t.assoc_file);
+        t.favorite = to_256(t.favorite);
         t.selected = to_256(t.selected);
         t.cursor_bg = to_256(t.cursor_bg);
         t.cursor_fg = to_256(t.cursor_fg);
@@ -932,5 +937,17 @@ mod tests {
             (m.fg, m.bg, m.border),
             (Color::Red, Color::Indexed(17), Color::Reset)
         );
+    }
+
+    #[test]
+    fn every_builtin_has_a_readable_favorite_color() {
+        for (name, _) in BUILTINS {
+            let t = builtin(name).unwrap();
+            let c = crate::compare_view::contrast(t.favorite, t.bg);
+            assert!(c.is_some_and(|c| c >= 3.0), "{name}: {c:?}");
+            for other in [t.dir, t.selected, t.symlink, t.title] {
+                assert_ne!(t.favorite, other, "{name}");
+            }
+        }
     }
 }
