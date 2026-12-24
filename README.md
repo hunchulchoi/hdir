@@ -260,7 +260,7 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 
 - 방향키로 골라 Enter로 실행할 수도 있습니다. 처음에는 아무 항목도 고른 상태가 아니고(이때 Enter는 아무것도 하지 않습니다), 첫 방향키가 왼쪽 위 항목을 고릅니다. ←→는 같은 줄에서, ↑↓는 윗줄·아랫줄의 가장 가까운 항목으로 옮기고 끝에서는 멈춥니다. Home/End는 처음/끝입니다. Enter는 고른 명령을 실행하거나 `▸` 하위 메뉴를 열고(오른쪽에 항목이 없는 `▸`에서는 →도 엽니다), 이렇게 연 하위 메뉴는 첫 항목이 골라져 있습니다. 방향키를 쓰다가 위 메뉴로 돌아오면 나온 하위 메뉴가 골라져 있습니다. 글자로 연 하위 메뉴에는 고른 항목이 없고, 이때 ←는 이전 메뉴로 돌아갑니다. 누른 채 반복되는 Enter는 방금 열거나 실행한 것에 전달되지 않으며, 그래서 하위 메뉴를 연 뒤 0.7초 안에 누른 Enter는 무시합니다(다른 키를 누르면 바로 풀립니다).
 - 목록의 키를 누르면 그 동작을 실행하고 닫힙니다. `▸`가 붙은 항목은 하위 메뉴(그룹)로, 제목에 `\ s 정렬`처럼 지나온 키가 보입니다. 하위 메뉴에서는 Esc, Backspace, 그리고 ←(고른 항목의 왼쪽에 옮길 곳이 없을 때)가 한 단계 위로 돌아갑니다. 맨 위 메뉴에서는 Esc와 Backspace가 아무것도 하지 않고 닫고, `\` 한 번 더는 어느 단계에서든 닫습니다. 맨 위의 ←는 메뉴를 닫지 않습니다. 목록에 없는 키는 메뉴를 닫고 상태 줄에 "없는 키"만 보입니다(그 키의 평소 동작은 실행하지 않습니다).
-- 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
+- 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스·패키지의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
 - Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말 끝에 기본 리더 키 전체가 나옵니다.
 
 F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 메뉴가 방금 연 확인 창은, 붙여 넣었거나 한꺼번에 들어온 키가 대신 답하지 못합니다.
@@ -283,7 +283,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `!` | 셸 열기 | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
@@ -293,7 +293,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 #### 다른 화면의 메뉴
 
-아래 목록에서도 `\`로 메뉴가 열립니다. 숫자는 그 화면의 F키입니다. Docker·서비스·모니터 창은 `\`가 필터의 첫 글자로는 들어가지 않으므로, `\`를 필터에 넣으려면 `/`를 먼저 누릅니다.
+아래 목록에서도 `\`로 메뉴가 열립니다. 숫자는 그 화면의 F키입니다. Docker·서비스·모니터·패키지 창은 `\`가 필터의 첫 글자로는 들어가지 않으므로, `\`를 필터에 넣으려면 `/`를 먼저 누릅니다.
 
 | 화면 | 숫자(F키) | 글자 |
 |---|---|---|
@@ -301,6 +301,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 다운로드 정리 | `1` 도움말, `8` 휴지통으로, `0` 닫기 | `d` 휴지통으로, `u` 되돌리기, `a` 묶음 선택, `?` 도움말, `x` 닫기 |
 | Docker 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `e` 셸, `d` 삭제, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
+| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `y` 이름 복사, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
@@ -341,7 +342,7 @@ a = "undo"
 [keys.leader_trash]       # 휴지통 보기 메뉴, 같은 문법
 [keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
 [keys.leader_search]      # 파일 찾기 결과. 그 밖에 leader_cleanup, leader_docker,
-                          # leader_services, leader_cron, leader_git, leader_favorites,
+                          # leader_services, leader_packages, leader_cron, leader_git, leader_favorites,
                           # leader_aliases, leader_locations
 [keys.leader_docker]
 z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적음
@@ -623,27 +624,27 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·모니터·디스크 사용량·실패 기록)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·모니터·디스크 사용량·실패 기록)
 
-일곱 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
+여덟 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
-- **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
+- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·패키지·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
-- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
+- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용, 패키지의 자세히)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
 - **작업 목록**: 도구 창에서도 `\ w`와 Alt+J가 작업 목록(숨긴 작업 창이 있으면 그 창)을 도구 창 위에 엽니다. 닫으면 도구 창으로 돌아옵니다. 필터를 입력하는 동안에는 Alt+J만 되고, 예약 작업의 입력 창에서는 둘 다 안 됩니다.
 - **질문·작업 창**: 덮어쓰기 질문과 작업 창은 도구 창 위에 뜹니다. 필터나 입력 칸에 글자를 치는 동안에는 뜨지 않습니다. 질문이 쓰지 않는 키는 아래 창으로 넘어가지 않습니다.
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
 
-- **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
+- **Filtering** starts with `/` in Docker, services, packages, the monitor's processes and ports, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
-- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
+- **Size**: Git, scheduled jobs and Docker open full screen; services, packages, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
+- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
 
@@ -718,6 +719,24 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
   scope = "user"   # default: "system"
   ```
 - Not there yet: enable / disable, socket and timer units.
+
+### 패키지 창
+
+패키지 창(리더 키 `\ x a`, 명령 팔레트 `설치된 패키지`, `[keys.bind]`의 `packages`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 설치된 패키지(brew, apt, dnf)를 보여 줍니다. **보기만 합니다**: 설치·업그레이드·삭제·검색은 아직 없습니다. 활성 패널이 서버(ssh) 패널이면 이미 열린 접속으로 그 서버의 것을, 아니면 이 컴퓨터의 것을 읽습니다. 창을 열 때와 `r`, `m`을 눌렀을 때만 작업 스레드에서 읽으며 저절로 다시 읽지 않습니다. 창을 닫으면 읽기도 멈춥니다.
+
+- 제목에 관리자, 컴퓨터(서버 이름), 개수, 업데이트 수가 나옵니다. 열은 이름, 설치됨, 새 버전, 종류이고 업데이트할 수 있는 것이 위에 옵니다. 새 버전을 다 확인하지 못하면 제목에 "업데이트 확인 안 됨"(또는 "N개 이상"), 새 버전 칸에 `?`, 목록 위에 그 이유가 나옵니다. 색인이 오래됨, 읽지 못한 저장소, 알아보지 못한 줄, 잠긴 패키지 같은 안내도 목록 위에 나옵니다.
+- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 거르기(이름·ID·설명, 이름이 맞는 것이 먼저, Enter 확정, Esc 지움), `s`(또는 `>` `<`) 정렬 기준(업데이트·이름·종류)과 `=` 방향, Space 선택(`*`, 필터·정렬·다시 읽기에도 유지), `m` 다음 관리자(둘 이상일 때), `r` 다시 읽기, `f` 창 크기, Enter 모든 정보를 아래에 보기, `y` 이름 복사, Esc 자세히 닫기 다음 필터 지우기 다음 닫기.
+- 관리자가 없거나 읽기에 실패하거나 접속이 끊기면 그 이유를 창 안에 보여 주고 `r`로 다시 시도합니다.
+- `HDIR_NO_PACKAGES`를 비어 있지 않은 값으로 두면 이 컴퓨터의 패키지 관리자를 실행하지 않습니다.
+
+### Packages window
+
+Packages window (leader `\ x a`, command palette `Installed packages`, bind `packages` under `[keys.bind]`; no default key): lists the installed packages (brew, apt, dnf) in a tool window. **It only looks**: there is no install, upgrade, remove or search yet. On a server (ssh) panel it reads that server over the connection already open, otherwise this computer. A worker thread reads when the window opens and on `r` and `m`, never by itself; closing the window stops it.
+
+- The title names the manager, the computer (the server's name), the count and the number of updates. The columns are name, installed, new and kind, those with an update first. When the newer versions could not all be read the title says "updates not checked" (or "at least N updates"), the new column shows `?` and the reason stands above the list; so do an old index, repositories not read, lines not understood and held packages.
+- Keys: arrows, PageUp/PageDown, Home/End move; `/` filters by name, ID or description, name matches first (Enter keeps it, Esc clears); `s` (or `>` `<`) changes the sort key (updates, name, kind) and `=` the direction; Space selects (`*`, kept across filter, sort and re-read); `m` goes to the next manager when there is more than one; `r` reads again; `f` switches the size; Enter shows every detail in the lower part; `y` copies the name; Esc closes the details, then clears the filter, then closes.
+- No manager, a failed read or a lost connection is said in the window with the reason, and `r` tries again.
+- With `HDIR_NO_PACKAGES` set to a non-empty value this computer's package manager is never run.
 
 ### 예약 작업 (crontab) 창
 
@@ -920,7 +939,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|

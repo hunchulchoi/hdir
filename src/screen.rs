@@ -631,6 +631,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "systemd 서비스 (목록·로그·시작·중지·재시작)",
             "systemd services (list, journal, start, stop, restart)",
         ),
+        Action::Packages => (
+            "설치된 패키지 (brew·apt·dnf 목록과 새 버전)",
+            "Installed packages (brew, apt, dnf: list and newer versions)",
+        ),
         Action::Cron => (
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",
             "Scheduled jobs (view, add, edit, switch crontab entries)",
@@ -764,6 +768,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Cleanup => t("다운로드 정리", "Cleanup"),
         Context::Docker => "Docker",
         Context::Services => t("서비스", "Services"),
+        Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Git => "Git",
         Context::Favorites => t("즐겨찾기", "Favorites"),

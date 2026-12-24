@@ -47,11 +47,11 @@ pub fn offer(action: Action) -> Offer {
         | Aliases | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | PanelCount | FollowLog | DiskUsage | Monitor
-        | SystemMonitor | Docker | Services | Cron | Git | FailureLog | CycleColumns | CopyPath
-        | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList
-        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell | CopyPathMenu
-        | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
+        | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog | CycleColumns
+        | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties
+        | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell
+        | CopyPathMenu | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -149,6 +149,7 @@ pub const ORDER: &[Action] = &{
         SystemMonitor,
         Docker,
         Services,
+        Packages,
         Cron,
         Git,
         FailureLog,
@@ -578,6 +579,7 @@ mod tests {
             SystemMonitor,
             Docker,
             Services,
+            Packages,
             Cron,
             Git,
             FailureLog,

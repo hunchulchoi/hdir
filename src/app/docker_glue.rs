@@ -65,6 +65,7 @@ impl App {
         self.du = None;
         self.monitor = None;
         self.services = None;
+        self.packages = None;
         self.close_cron();
         self.git = None;
         let mut pane = DockerPane::open(transport);

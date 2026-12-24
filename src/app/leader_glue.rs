@@ -107,6 +107,10 @@ impl App {
             let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
             return (!typing).then_some(Context::Services);
         }
+        if self.packages_takes_keys() {
+            let typing = self.packages.as_ref().is_some_and(PackagesPane::typing);
+            return (!typing).then_some(Context::Packages);
+        }
         if self.cron_takes_keys() {
             return Some(Context::Cron);
         }
@@ -242,6 +246,7 @@ impl App {
             (Context::Cleanup, Cmd::Action(a)) => self.cleanup_action(a),
             (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.docker_command(c),
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
+            (Context::Packages, c @ (Cmd::Action(_) | Cmd::Letter(_))) => self.packages_command(c),
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
             (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {

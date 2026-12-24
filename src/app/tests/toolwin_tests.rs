@@ -1,4 +1,4 @@
-//! HDIR-335: the seven tool windows are windows over both panels. One table of
+//! HDIR-335: the eight tool windows are windows over both panels. One table of
 //! them, and what each must do.
 
 use super::job_window::{Gate, advance, fake_mono, tick_until, wait_reached};
@@ -8,6 +8,7 @@ use crate::docker_run::fake::Fake as FakeDocker;
 use crate::git_run::testrepo::{commit_all, reader, repo, write};
 use crate::i18n::{Lang, with_lang};
 use crate::monitor_view::Tab as MonitorTab;
+use crate::packages_run::fake::Fake as FakeBrew;
 use crate::platform::same_dir;
 use crate::services_run::fake::Fake as FakeSystemd;
 use crate::toolwin::Kind;
@@ -51,6 +52,10 @@ fn env() -> Env {
     app.cron_backups = Some(backups.path().to_path_buf());
     app.docker_local = Some(docker.clone());
     app.services_local = Some(services.clone());
+    app.packages_local = Some(FakeBrew::brew(
+        &[("wget", "1.0"), ("zsh", "5.9")],
+        &[("wget", "1.1")],
+    ));
     let cfg = tempfile::tempdir().unwrap();
     for title in ["copy a", "delete b"] {
         let failure = crate::fail_box::Failure::new(title, "s", vec!["why".into()]);
@@ -80,6 +85,7 @@ fn action(kind: Kind) -> Action {
         Kind::Cron => Action::Cron,
         Kind::Docker => Action::Docker,
         Kind::Services => Action::Services,
+        Kind::Packages => Action::Packages,
         Kind::Monitor => Action::Monitor,
         Kind::DiskUsage => Action::DiskUsage,
         Kind::FailureLog => Action::FailureLog,
@@ -89,6 +95,7 @@ fn action(kind: Kind) -> Action {
 fn loading(app: &App) -> bool {
     app.docker.as_ref().is_some_and(|p| p.loading())
         || app.services.as_ref().is_some_and(|p| p.loading())
+        || app.packages.as_ref().is_some_and(|p| p.loading())
         || app.cron.as_ref().is_some_and(|p| p.loading())
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
@@ -143,7 +150,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             settle(&mut e.app);
         }
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
-        Kind::FailureLog => press(&mut e.app, KeyCode::Enter),
+        Kind::FailureLog | Kind::Packages => press(&mut e.app, KeyCode::Enter),
         Kind::Monitor => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
@@ -160,6 +167,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         }
         Kind::Cron => e.app.cron_form.is_some(),
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
+        Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Monitor => false,
     }
 }
@@ -168,6 +176,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
     match kind {
         Kind::Docker => app.docker.as_ref().unwrap().filter().to_string(),
         Kind::Services => app.services.as_ref().unwrap().filter().to_string(),
+        Kind::Packages => app.packages.as_ref().unwrap().filter().to_string(),
         Kind::Monitor => app.monitor.as_ref().unwrap().filter().to_string(),
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
@@ -710,7 +719,7 @@ fn toolwin_table_only_f_changes_the_size() {
 fn toolwin_a_config_that_binds_the_old_size_keys_loads_and_they_do_nothing() {
     with_lang(Lang::Ko, || {
         let cfg = tempfile::tempdir().unwrap();
-        let menus: String = ["docker", "services", "cron", "git"]
+        let menus: String = ["docker", "services", "packages", "cron", "git"]
             .iter()
             .map(|m| format!("[keys.leader_{m}]\n3 = \"view\"\nf = \"view\"\n"))
             .collect();
@@ -739,6 +748,7 @@ fn toolwin_table_the_hint_says_slash_filters() {
             for (kind, tab) in [
                 (Kind::Docker, MonitorTab::Processes),
                 (Kind::Services, MonitorTab::Processes),
+                (Kind::Packages, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Ports),
                 (Kind::FailureLog, MonitorTab::Processes),
@@ -874,11 +884,12 @@ fn takes_the_terminal(app: &App) -> [bool; 4] {
 #[test]
 fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
     with_lang(Lang::Ko, || {
-        let cases: [(Kind, &str, KeyCode); 11] = [
+        let cases: [(Kind, &str, KeyCode); 12] = [
             (Kind::FailureLog, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "confirm", KeyCode::Char('c')),
             (Kind::Docker, "filter", KeyCode::Char('/')),
             (Kind::Services, "filter", KeyCode::Char('/')),
+            (Kind::Packages, "filter", KeyCode::Char('/')),
             (Kind::Monitor, "filter", KeyCode::Char('/')),
             (Kind::Git, "filter", KeyCode::Char('/')),
             (Kind::Cron, "form", KeyCode::Char('a')),
@@ -993,7 +1004,12 @@ const REFUSED: &str = "작업이 끝나면 hdir를 끝낼 수 있습니다";
 #[test]
 fn toolwin_the_quit_windows_lie_over_a_modal_and_take_the_keys_first() {
     with_lang(Lang::Ko, || {
-        for kind in [Kind::Services, Kind::Monitor, Kind::DiskUsage] {
+        for kind in [
+            Kind::Services,
+            Kind::Packages,
+            Kind::Monitor,
+            Kind::DiskUsage,
+        ] {
             let (mut e, gate) = over_a_job(kind);
             assert!(!e.app.tool_full(), "{kind:?}");
             e.app.request_quit();
@@ -1090,9 +1106,10 @@ fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
 }
 
 /// The windows with a filter, and what to type so that rows stay.
-const FILTERS: [(Kind, MonitorTab, &str); 6] = [
+const FILTERS: [(Kind, MonitorTab, &str); 7] = [
     (Kind::Docker, MonitorTab::Processes, "w"),
     (Kind::Services, MonitorTab::Processes, "s"),
+    (Kind::Packages, MonitorTab::Processes, "w"),
     (Kind::Monitor, MonitorTab::Processes, "a"),
     (Kind::Monitor, MonitorTab::Ports, "1"),
     (Kind::Git, MonitorTab::Processes, "a"),
@@ -1395,7 +1412,12 @@ fn toolwin_a_small_screen_gives_it_the_whole() {
 #[test]
 fn toolwin_a_resize_changes_the_size_shown_and_not_the_one_kept() {
     with_lang(Lang::Ko, || {
-        for kind in [Kind::DiskUsage, Kind::Monitor, Kind::Services] {
+        for kind in [
+            Kind::DiskUsage,
+            Kind::Monitor,
+            Kind::Services,
+            Kind::Packages,
+        ] {
             let mut e = open_at(kind, 120, 40);
             assert!(!e.app.tool_full(), "{kind:?}");
             draw_text(&mut e.app, 120, 8);
