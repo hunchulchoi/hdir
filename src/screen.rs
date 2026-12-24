@@ -568,6 +568,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
         ),
+        Action::FailureLog => (
+            "실패 기록 (보기·복사·비우기)",
+            "Failure log (read, copy, clear)",
+        ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
@@ -872,7 +876,7 @@ pub(crate) fn log_filter_section() -> Section {
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
 pub(crate) fn pane_section() -> Section {
-    let rows: [(&str, &str); 3] = [
+    let rows: [(&str, &str); 4] = [
         (
             "!",
             t(
@@ -885,6 +889,13 @@ pub(crate) fn pane_section() -> Section {
             t(
                 "디스크 사용량·모니터: 전체 화면",
                 "disk usage, monitor: full screen",
+            ),
+        ),
+        (
+            "y Y c r F8",
+            t(
+                "실패 기록: 복사·전부·비움·다시·삭제",
+                "failure log: copy, all, clear, reread, del",
             ),
         ),
         (

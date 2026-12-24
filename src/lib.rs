@@ -45,6 +45,7 @@ pub mod du_view;
 pub mod durable;
 pub mod editor;
 pub mod fail_box;
+pub mod fail_view;
 pub mod failure_log;
 pub mod favmark;
 pub mod feed;

@@ -1,4 +1,4 @@
-//! The six tool windows over both panels: which there are, the size each
+//! The seven tool windows over both panels: which there are, the size each
 //! opens in and where the smaller one goes.
 
 use ratatui::crossterm::event::KeyCode;
@@ -22,16 +22,18 @@ pub enum Kind {
     Services,
     Monitor,
     DiskUsage,
+    FailureLog,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Git,
         Kind::Cron,
         Kind::Docker,
         Kind::Services,
         Kind::Monitor,
         Kind::DiskUsage,
+        Kind::FailureLog,
     ];
 
     /// The size a window opens in until `f` was pressed in it.
