@@ -43,8 +43,6 @@ pub enum SortKey {
 pub enum Outcome {
     None,
     Close,
-    /// Focus goes back to the file panel (and full screen ends).
-    Unfocus,
     /// A message for the status line.
     Notice(String),
     /// Follow the journal of this unit.
@@ -103,8 +101,6 @@ pub struct ServicesPane {
     paused: bool,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
-    /// Keys go to the pane.
-    pub focused: bool,
 }
 
 impl ServicesPane {
@@ -138,7 +134,6 @@ impl ServicesPane {
             refresh_after_terminal: false,
             paused: false,
             full: false,
-            focused: false,
         }
     }
 
@@ -372,11 +367,8 @@ impl ServicesPane {
             Some(Action::Home) => self.cursor = 0,
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
             Some(Action::Enter) => return self.logs_request(),
-            Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Services) => return Outcome::Close,
-            Some(Action::Cancel) if self.full => self.full = false,
-            Some(Action::Cancel) => return Outcome::Close,
-            Some(Action::SwitchPanel) => return Outcome::Unfocus,
+            Some(Action::Cancel) => return self.back(),
             _ => {}
         }
         Outcome::None
@@ -396,14 +388,11 @@ impl ServicesPane {
             KeyCode::Char('>') => self.step_sort(1),
             KeyCode::Char('<') => self.step_sort(-1),
             KeyCode::Char('=') => self.reverse_sort(),
-            KeyCode::Esc => {
-                if self.full {
-                    self.full = false;
-                    Outcome::None
-                } else {
-                    Outcome::Close
-                }
+            KeyCode::Char('f') => {
+                self.full = !self.full;
+                Outcome::None
             }
+            KeyCode::Esc => self.back(),
             KeyCode::F(2) => self.start_request(),
             KeyCode::F(4) => self.stop_request(),
             KeyCode::F(5) => self.restart_request(),
@@ -414,6 +403,15 @@ impl ServicesPane {
             _ => return None,
         };
         Some(out)
+    }
+
+    /// Esc: the filter first, then the window.
+    fn back(&mut self) -> Outcome {
+        if self.filter.is_empty() {
+            return Outcome::Close;
+        }
+        self.set_filter(String::new());
+        Outcome::None
     }
 
     /// Keys while the filter is being typed; `None`: not a key of the input.
@@ -432,7 +430,9 @@ impl ServicesPane {
                 self.set_filter(f);
             }
             KeyCode::Char(c) if plain && !c.is_control() => self.push_filter(c),
-            _ => return None,
+            code => {
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
+            }
         }
         Some(Outcome::None)
     }
@@ -594,26 +594,19 @@ pub fn matches(u: &Unit, needle: &str) -> bool {
 /// fits in `width` columns, else closer together, then with the least
 /// useful items left out.
 /// `menu`: the leader key, when the pane has its menu.
-pub fn hint(km: &Keymap, width: usize, menu: Option<char>) -> String {
-    let key = |a: Action| {
-        km.keys_for(Context::Panel, a)
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_default()
-    };
+pub fn hint(width: usize, menu: Option<char>) -> String {
     // most important first
     let mut items: Vec<(String, &str)> = vec![
         ("Esc".into(), t("닫기", "close")),
         ("Enter".into(), t("로그", "logs")),
+        ("f".into(), t("전체", "full")),
+        ("/".into(), t("거르기", "filter")),
         ("F5".into(), t("재시작", "restart")),
         ("F4".into(), t("중지", "stop")),
         ("F2".into(), t("시작", "start")),
         ("F6".into(), t("시스템/사용자", "system/user")),
-        ("/".into(), t("필터", "filter")),
         ("< > =".into(), t("정렬", "sort")),
         ("r".into(), t("새로고침", "refresh")),
-        (key(Action::View), t("전체", "full")),
-        (key(Action::SwitchPanel), t("패널", "panel")),
     ];
     if let Some(c) = menu {
         items.insert(2, (c.to_string(), t("메뉴", "menu")));
@@ -744,16 +737,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut ServicesPane, theme: &Th
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let border = if focused {
-        theme.border_active
-    } else {
-        theme.border
-    };
-    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
-    if focused {
-        border_style = border_style.add_modifier(Modifier::BOLD);
-    }
+    let border_style = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     let title = title_text(pane, usize::from(area.width).saturating_sub(2));
     let block = Block::default()
         .borders(Borders::ALL)
@@ -885,7 +872,6 @@ mod tests {
 
     fn pane_over(f: &Arc<Fake>, scope: Scope) -> ServicesPane {
         let mut p = ServicesPane::open_every(f.clone(), scope, Duration::from_secs(3600));
-        p.focused = true;
         wait(&mut p, "the list", |p| !p.loading());
         p
     }
@@ -1274,16 +1260,14 @@ mod tests {
     #[test]
     fn the_keys_that_leave_or_resize_the_pane() {
         let (_f, mut p) = pane();
-        assert_eq!(press(&mut p, key(KeyCode::Tab)), Outcome::Unfocus);
+        assert_eq!(press(&mut p, key(KeyCode::Tab)), Outcome::None);
         assert_eq!(press(&mut p, key(KeyCode::Esc)), Outcome::Close);
-        press(&mut p, key(KeyCode::F(3)));
+        press(&mut p, key(KeyCode::Char('f')));
         assert!(p.full);
-        assert_eq!(
-            press(&mut p, key(KeyCode::Esc)),
-            Outcome::None,
-            "Esc leaves full screen first"
-        );
-        assert!(!p.full);
+        assert_eq!(press(&mut p, key(KeyCode::Esc)), Outcome::Close);
+        assert!(p.full, "Esc never changes the size");
+        press(&mut p, key(KeyCode::F(3)));
+        assert!(p.full, "F3 is no size key here");
         assert_eq!(
             press(&mut p, ch('k')),
             Outcome::None,
@@ -1510,7 +1494,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            render(f, area, p, &th(), &hint(&km(), usize::from(w), None));
+            render(f, area, p, &th(), &hint(usize::from(w), None));
         })
         .unwrap();
         let buf = t.backend().buffer().clone();
@@ -1684,14 +1668,14 @@ mod tests {
 
     #[test]
     fn the_hint_fits_and_shortens_with_the_width() {
-        let long = hint(&km(), 200, None);
+        let long = hint(200, None);
         for key in ["Enter", "F2", "F4", "F5", "F6"] {
             assert!(long.contains(key), "{long}");
         }
         for w in [20, 40, 60, 80, 100] {
-            let h = hint(&km(), w, None);
+            let h = hint(w, None);
             assert!(h.width() <= w, "{w}: {h}");
         }
-        assert!(hint(&km(), 20, None).contains("Esc"));
+        assert!(hint(20, None).contains("Esc"));
     }
 }

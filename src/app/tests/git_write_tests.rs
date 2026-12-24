@@ -861,17 +861,18 @@ fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
         return;
     };
     press(&mut app, KeyCode::Char('c'));
-    app.git.as_mut().unwrap().focused = false;
-    assert!(!app.git_takes_keys());
+    // the job list over the window has the keys
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(app.job_list.is_some());
     wait_for(&mut app, "git", |a| !a.git_write.running());
     for _ in 0..3 {
         app.tick_git_write();
         assert!(app.git_write.form.is_none());
     }
-    app.git.as_mut().unwrap().focused = true;
+    press(&mut app, KeyCode::Esc);
     wait_for(&mut app, "the form", |a| a.git_write.form.is_some());
     // it counts as a window: nothing else opens over it
-    assert!(app.windows_but_git() > 0);
+    assert!(!app.calm());
     press(&mut app, KeyCode::F(10));
     press(&mut app, KeyCode::Char('\\'));
     assert!(app.leader.is_none() && app.dialog.is_none());
@@ -1535,7 +1536,9 @@ fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
     stand_on(&mut app, "main · ");
     press(&mut app, KeyCode::Char('w'));
     assert!(says(&app).contains("이미"), "{}", says(&app));
-    assert!(!screen(&mut app, 120, 24).contains("there"));
+    // (the window covers the panels)
+    let shows_there = |a: &App| a.panels[0].entries.iter().any(|e| e.name == "there");
+    assert!(!shows_there(&app));
     stand_on(&mut app, "other · ");
     // Hangul is told of, and does nothing
     press(&mut app, KeyCode::Char('ㅈ'));
@@ -1544,9 +1547,7 @@ fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
     hit(&mut app, 'w');
     assert_eq!(says(&app), "전환함: other");
     assert_eq!(on(d), "other");
-    wait_for(&mut app, "the panel", |a| {
-        screen(a, 120, 24).contains("there")
-    });
+    wait_for(&mut app, "the panel", |a| shows_there(a));
     // a panel in a folder that the other branch does not have
     app.panels[0].cwd = d.join("there/deep");
     stand_on(&mut app, "main · ");
@@ -1615,6 +1616,8 @@ fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
     let shown = screen(&mut app, 80, 30);
     assert!(shown.contains("훅 폴더를 저장소가 정했거나"), "{shown}");
     assert!(shown.contains("훅 폴더에 있는 파일 1개"), "{shown}");
+    // a dialog like any other: no other question opens over it
+    assert!(!app.calm());
     super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none(), "Cancel comes first");
@@ -1663,4 +1666,27 @@ fn a_panel_leaves_a_folder_that_is_a_file_on_the_other_branch() {
         let top = d.to_path_buf();
         wait_for(&mut app, "the folder above", |a| a.panels[0].cwd == top);
     }
+}
+
+/// Esc that came in one batch with the key of the button.
+#[test]
+fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "one");
+    app.editor_vars = (None, Some("ed --wait".into()));
+    super::git_pane::later(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Tab);
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.has_pending_edit());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.git_write.form.is_none());
+    assert!(!app.has_pending_edit() && app.git_write.editing.is_none());
+    form(&mut app);
+    assert_eq!(text_of(&app).0, "one", "the text is kept");
 }

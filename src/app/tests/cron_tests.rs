@@ -114,7 +114,7 @@ fn the_leader_x_e_and_the_palette_open_it_and_x_closes_it() {
 }
 
 #[test]
-fn the_pane_takes_the_other_half_and_the_leader_menu_has_its_keys() {
+fn the_window_keeps_the_keys_and_the_leader_menu_has_them() {
     let (_f, _t, _b, mut app) = open("# 백업\n1 * * * * a\n");
     let shown = screen(&mut app, 120, 24);
     for want in [
@@ -134,14 +134,12 @@ fn the_pane_takes_the_other_half_and_the_leader_menu_has_its_keys() {
     press(&mut app, KeyCode::Char('a'));
     assert!(app.cron_form.is_some(), "the menu adds");
     press(&mut app, KeyCode::Esc);
-    // Tab goes to the files and back
-    press(&mut app, KeyCode::Tab);
-    assert!(!app.cron_takes_keys());
+    // the window keeps the keys
     press(&mut app, KeyCode::Tab);
     assert!(app.cron_takes_keys());
     // a narrow window shows it alone
     app.term_width = 40;
-    assert!(app.cron_full());
+    assert!(app.tool_full());
     assert!(screen(&mut app, 40, 20).contains("예약 작업"));
 }
 
@@ -296,7 +294,7 @@ fn another_pane_takes_the_form_with_it() {
 fn a_full_screen_pane_shows_a_failed_write_in_its_footer() {
     let (_f, _t, _b, mut app) = open("1 * * * * a\n");
     app.term_width = 40;
-    assert!(app.cron_full());
+    assert!(app.tool_full());
     app.run_cron_write(Change {
         base: Read::Content(b"1 * * * * a\n".to_vec()),
         new: Vec::new(),
@@ -473,13 +471,12 @@ fn a_write_that_loses_the_server_is_told_once_and_reconnects_as_usual() {
     assert!(app.dialog.is_none());
     assert_eq!(cmd.remote_cmds().len(), sent);
     assert_eq!(cmd.stdins.lock().unwrap().len(), 1);
-    // the panel's Enter reconnects, and the pane reads again
+    // the panel's Enter reconnects, and the window opened again reads
     down.store(false, Ordering::SeqCst);
-    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Enter);
     wait_for(&mut app, "reconnected", |a| alive(a));
-    press(&mut app, KeyCode::Tab);
-    press(&mut app, KeyCode::Char('r'));
+    app.panel_action(Action::Cron);
     loaded(&mut app);
     assert!(screen(&mut app, 160, 24).contains("1 * * * *"));
 }
@@ -504,39 +501,26 @@ fn opening_another_pane_closes_it() {
 // ---- one panel (HDIR-323)
 
 #[test]
-fn seventy_nine_columns_give_the_pane_the_whole_screen() {
+fn seventy_nine_columns_give_the_window_the_whole_screen() {
     let (_f, _t, _b, mut app) = open("1 * * * * a\n");
+    // the smaller size is asked for
+    screen(&mut app, 120, 20);
+    press(&mut app, KeyCode::Char('f'));
     let text = screen(&mut app, 79, 20);
-    assert!(app.cron_full(), "{text}");
+    assert!(app.tool_full(), "{text}");
     assert!(
-        text.contains("예약 작업") && !text.contains("adir"),
+        text.contains("예약 작업") && !text.contains("UpDir"),
         "{text}"
     );
     let text = screen(&mut app, 80, 20);
-    assert!(!app.cron_full(), "{text}");
-    assert!(
-        text.contains("예약 작업") && text.contains("adir"),
-        "{text}"
-    );
+    assert!(!app.tool_full(), "{text}");
+    assert!(text.contains("예약 작업"), "{text}");
 }
 
 #[test]
-fn one_panel_chosen_on_a_wide_screen_gives_it_the_whole_screen_too() {
+fn a_window_over_the_panels_leaves_the_other_one_where_it_is() {
     let (_f, _t, _b, mut app) = open("");
     screen(&mut app, 120, 20);
-    assert!(!app.cron_full());
-    app.panel_action(Action::PanelCount);
-    screen(&mut app, 120, 20);
-    assert!(app.cron_full());
-}
-
-#[test]
-fn the_pane_hides_the_other_panel() {
-    let (_f, _t, _b, mut app) = open("");
-    screen(&mut app, 120, 20);
-    // the copy and move questions then name the folder out of sight
-    assert!(app.other_panel_hidden());
-    press(&mut app, KeyCode::Char('x'));
     assert!(!app.other_panel_hidden());
 }
 
@@ -634,7 +618,7 @@ fn quitting_during_a_write_asks_first() {
 fn the_failure_box_shows_over_the_full_screen_pane() {
     let (_f, _t, _b, mut app) = open("1 * * * * a\n");
     screen(&mut app, 70, 24);
-    assert!(app.cron_full());
+    assert!(app.tool_full());
     app.run_cron_write(Change {
         base: Read::Content(b"1 * * * * a\n".to_vec()),
         new: Vec::new(),
