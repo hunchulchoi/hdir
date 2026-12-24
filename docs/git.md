@@ -285,7 +285,7 @@
 | 병합 중에 stash | `stash push`는 끝나 가는 병합의 `MERGE_HEAD`를 말없이 지운다(측정). 병합·rebase·cherry-pick·revert 중에는 넣지도 꺼내지도 않는다 |
 | 넣으면 잃는 것 | `stash push`는 끝에 파일을 커밋대로 되돌린다. 커밋된 파일의 자리에 있는 추적 안 하는 폴더나 파일, 안쪽 저장소, assume-unchanged 파일의 변경은 stash에도 없이 사라진다(측정). `diff-index HEAD`, `diff-files`, `ls-files -v`로 먼저 보고 거절한다 |
 | 꺼내면 덮어쓰는 것 | `stash apply`는 git이 무시하는 파일을 말없이 덮어쓴다(측정). stash의 파일 자리에 추적 안 하는 것이 있으면 거절한다 |
-| stage에만 있던 내용 | `apply`는 되돌리지 않는다(측정). 있으면 `drop`하지 않는다 |
+| stage에만 있던 내용 | `apply`는 되돌리지 않는다(측정). `git rm --cached`처럼 stage에만 있던 삭제도 같다. 있으면 `drop`하지 않는다 |
 | 넣을 것이 없음 | git은 성공으로 끝난다(측정). `refs/stash`가 바뀌었는지로 판정한다 |
 
 ### 변경 버리기

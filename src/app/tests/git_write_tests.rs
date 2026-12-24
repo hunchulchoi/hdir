@@ -1570,6 +1570,7 @@ fn changes_that_would_be_overwritten_are_named() {
     let shown = screen(&mut app, 120, 30);
     assert!(shown.contains("전환하지 못함"), "{shown}");
     assert!(shown.contains("stash 목록(s)"), "{shown}");
+    assert!(shown.contains("직접 옮기거나"), "{shown}");
     assert_eq!(on(d), "main");
 }
 
@@ -1775,6 +1776,61 @@ fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
     assert_eq!(text_of(&app).0, "one", "the text is kept");
 }
 
+/// The job list opens over git's work, and closes when that has a question.
+fn kept_waiting(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(app.job_list.is_some());
+    wait_for(app, "git", |a| !a.git_write.running());
+    app.tick();
+    assert!(app.git_write.asks.is_some() && app.dialog.is_none());
+    super::git_pane::later(app);
+    press(app, KeyCode::Esc);
+    assert!(app.job_list.is_none());
+}
+
+/// The same for both ways of a stash.
+#[test]
+fn a_question_about_a_stash_that_had_to_wait_is_dropped_and_told() {
+    for take in [false, true] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        write(d, "there/b", "1\n");
+        commit_all(d, "hooks");
+        write(d, "a", "333\n");
+        if take {
+            git(d, &["stash", "push", "-q", "-m", "old"]);
+        }
+        git(d, &["config", "core.hooksPath", "there"]);
+        let before = (short(d), stashed(d));
+        let mut app = open(d);
+        stashes(&mut app);
+        let start = |app: &mut App| {
+            if take {
+                stand_on(app, "old");
+                press(app, KeyCode::Char('u'));
+            } else {
+                press(app, KeyCode::Char('a'));
+                super::git_pane::later(app);
+                typed(app, "x");
+                press(app, KeyCode::Enter);
+            }
+        };
+        start(&mut app);
+        kept_waiting(&mut app);
+        wait_for(&mut app, "the line", |a| says(a).contains("stash하지 않음"));
+        assert!(app.dialog.is_none());
+        // and not later either
+        app.tick();
+        assert!(app.git_write.asks.is_none() && app.dialog.is_none());
+        assert_eq!((short(d), stashed(d)), before, "take: {take}");
+        // with no window between it asks
+        super::git_pane::later(&mut app);
+        start(&mut app);
+        done(&mut app);
+        assert!(app.dialog.is_some(), "take: {take}");
+    }
+}
+
 /// Asked minutes later, nobody would know what a question is about.
 #[test]
 fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
@@ -1785,13 +1841,7 @@ fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
     branches(&mut app);
     stand_on(&mut app, "other · ");
     press(&mut app, KeyCode::Char('u'));
-    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
-    assert!(app.job_list.is_some());
-    wait_for(&mut app, "git", |a| !a.git_write.running());
-    app.tick();
-    super::git_pane::later(&mut app);
-    press(&mut app, KeyCode::Esc);
-    assert!(app.job_list.is_none());
+    kept_waiting(&mut app);
     wait_for(&mut app, "the line", |a| says(a).contains("전환하지 않음"));
     assert!(app.dialog.is_none());
     assert_eq!(on(d), "main");
