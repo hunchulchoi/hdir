@@ -152,6 +152,24 @@ fn a_junction_goes_and_what_it_leads_to_stays() {
     assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "mine");
 }
 
+/// Once a bin was used, Windows has noted how much it takes. (Nothing that is
+/// too large is tried here: Windows would ask in a window, and wait.)
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn the_limit_of_the_bin_is_known() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("limit");
+    let file = t.path().join(ours.name("a"));
+    std::fs::write(&file, "x").unwrap();
+    assert!(
+        system_store().delete(std::slice::from_ref(&file))[0]
+            .1
+            .is_ok()
+    );
+    let limit = hdir::recycle::limit(&file).unwrap().expect("a limit");
+    assert!(!limit.guessed && limit.bytes > 1 << 20, "{limit:?}");
+}
+
 /// The Shell hides the extension of shortcuts; they come back with it, and
 /// not over another of that name.
 #[test]

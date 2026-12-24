@@ -80,7 +80,7 @@ impl CleanupJob {
         let mut blocked = Vec::new();
         let mut checker = Rechecker::default();
         let mut done = trash::delete_tracked_by(trash, || {
-            let mut results = Vec::new();
+            let (mut results, mut load) = (Vec::new(), Default::default());
             for c in &self.items {
                 if let Some(why) = stopped.get(&c.path) {
                     blocked.push((c.path.clone(), Err(why.clone())));
@@ -96,7 +96,9 @@ impl CleanupJob {
                 };
                 match why {
                     Some(why) => left.push(why),
-                    None => results.extend(trash.delete(std::slice::from_ref(&c.path))),
+                    None => {
+                        results.extend(trash.delete_after(std::slice::from_ref(&c.path), &mut load))
+                    }
                 }
                 self.done.fetch_add(1, Ordering::Relaxed);
             }
