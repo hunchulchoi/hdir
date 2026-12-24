@@ -64,6 +64,20 @@ fn m_asks_and_then_pushes_in_the_terminal() {
     assert!(says(&app).contains("보낼 커밋이 없음"), "{}", says(&app));
 }
 
+/// Without a terminal git could not ask for a password.
+#[test]
+fn the_window_version_does_not_push_yet() {
+    let Some((tmp, bare)) = with_remotes(1) else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    app.batch_login = true;
+    press(&mut app, KeyCode::Char('m'));
+    assert!(app.dialog.is_none() && !app.git_write.running());
+    assert!(says(&app).contains("아직 push하지"), "{}", says(&app));
+    assert_eq!(there(&bare[0]), "");
+}
+
 /// With Hangul on, `m` comes as a jamo: the box says so, and pushes nothing.
 #[test]
 fn a_jamo_in_the_place_of_m_is_told() {

@@ -296,10 +296,17 @@ impl App {
             commit.place = Place::Worker;
         }
         if let Some(push) = order.push.as_mut() {
-            push.place = match self.batch_login {
-                true => Place::NoTerminal,
-                false => Place::Worker,
-            };
+            // (whether git and ssh fail there where they would ask, or wait
+            // for good, is not measured yet)
+            if self.batch_login {
+                let why = t(
+                    "창 버전에서는 아직 push하지 않습니다. 터미널에서 하세요",
+                    "No push from the window version yet. Use a terminal",
+                );
+                self.status = Some(why.into());
+                return;
+            }
+            push.place = Place::Worker;
         }
         let Some(pane) = self.git.as_mut() else {
             return;
