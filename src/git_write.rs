@@ -120,6 +120,10 @@ pub fn way(path: &Path, top: &Path) -> Way {
                 let Some(to) = std::fs::read_link(&at).ok().filter(|_| links <= 40) else {
                     return Way::Tree;
                 };
+                // (this computer has a name there too)
+                if on_another_server(&to, &top) {
+                    return Way::Tree;
+                }
                 at.pop();
                 ahead(&mut rest, &to);
                 continue;
@@ -218,6 +222,10 @@ pub fn judge(
 
 /// `Err`: hdir would look at other hooks than git runs.
 fn same_for_git(at: &Path, top: &Path) -> Result<(), Trouble> {
+    // (one that is not downloaded is told of when it is read)
+    if !cfg!(unix) || cloud::path_not_downloaded(at) {
+        return Ok(());
+    }
     let odd = |path: &Path| way(path, top) == Way::Odd;
     let entry = || {
         let mut all = std::fs::read_dir(at).into_iter().flatten().flatten();
@@ -351,6 +359,9 @@ pub fn for_a_commit(
         if !ours && on_another_server(&at, &repo.top) {
             // ([`judge`] says why)
             return Ok(Vec::new());
+        }
+        if !ours {
+            same_for_git(&at, &repo.top)?;
         }
         hooks(&at, stop)
     });
