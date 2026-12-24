@@ -504,6 +504,11 @@ impl Reader {
         Ok(away.len())
     }
 
+    /// See [`git::raw_args`].
+    pub(crate) fn raw_args(&self, repo: &Repo, ask: &[&str]) -> Vec<OsString> {
+        git::raw_args(&repo.top, &repo.filters, ask)
+    }
+
     /// Asks for the files of the folder `path` that are not tracked, one
     /// that is a repository as itself, with a `/`.
     pub fn untracked_args(&self, repo: &Repo, path: &OsStr) -> Vec<OsString> {

@@ -1,6 +1,6 @@
 //! The Docker pane in the app (HDIR-197): opening it for the active panel's
-//! host, the keys it takes, the question before an action, the logs in the
-//! follow pane and the shell on the terminal. The pane is `docker_view`, the
+//! host, the keys it takes, the question before an action, the logs inside
+//! the window and the shell on the terminal. The pane is `docker_view`, the
 //! commands `docker`, running them `docker_run`, the logs `docker_logs`.
 
 use super::*;
@@ -37,10 +37,9 @@ pub(super) fn host_suffix(host: Option<String>) -> String {
 
 impl App {
     /// The window over the panels (on the active panel's host), or close it
-    /// (and the logs that hide it).
+    /// (and the logs in it).
     pub(super) fn toggle_docker(&mut self) {
         if self.docker.take().is_some() {
-            self.follow = None;
             return;
         }
         let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
@@ -190,13 +189,13 @@ impl App {
 
     /// Take what the pane's workers sent; true when something changed.
     pub(super) fn tick_docker(&mut self) -> bool {
-        // behind the logs nothing is shown: over ssh each ask is a session
-        let hidden = self.follow.is_some();
         let Some(pane) = self.docker.as_mut() else {
             return false;
         };
-        pane.set_paused(hidden);
-        let mut changed = pane.tick();
+        // behind the logs nothing is shown: over ssh each ask is a session
+        pane.set_paused(pane.log.is_some());
+        let mut changed = pane.log.as_mut().is_some_and(FollowPane::tick);
+        changed |= pane.tick();
         let replies: Vec<_> = std::iter::from_fn(|| pane.take_reply()).collect();
         for reply in replies {
             changed = true;
@@ -217,9 +216,9 @@ impl App {
         changed
     }
 
-    /// `docker logs -f` of the container, in the follow pane that takes the
-    /// pane's place until it is closed.
-    fn open_docker_logs(&mut self, id: &str, name: &str) {
+    /// `docker logs -f` of the container, followed inside the window until it
+    /// is closed.
+    pub(super) fn open_docker_logs(&mut self, id: &str, name: &str) {
         let Some(pane) = self.docker.as_ref() else {
             return;
         };
@@ -228,8 +227,12 @@ impl App {
                 let title = format!("docker logs {}", name.replace(['/', '\\'], "_"));
                 let mut follow = FollowPane::with_follower(PathBuf::from(title), follower);
                 follow.focused = true;
+                follow.inside = true;
                 self.status = None;
-                self.follow = Some(follow);
+                if let Some(pane) = self.docker.as_mut() {
+                    pane.log = Some(follow);
+                    pane.log_of = Some((id.to_string(), name.to_string()));
+                }
             }
             Err(why) => self.status = Some(why),
         }

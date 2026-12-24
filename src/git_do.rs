@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::git::{self, Item, Section, Status};
 use crate::git_commit;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
+use crate::git_stash;
 use crate::git_switch;
 use crate::git_trust::Seal;
 use crate::git_write::{self, Consent};
@@ -30,6 +31,8 @@ pub enum Verb {
     Unstage,
     /// See [`Order::to`]; it has no items.
     Switch,
+    /// See [`Order::stash`]; it has no items.
+    Stash,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -84,6 +87,8 @@ pub struct Order {
     pub commit: Option<git_commit::Commit>,
     /// Which branch, with [`Verb::Switch`].
     pub to: Option<git_switch::To>,
+    /// What to do with [`Verb::Stash`].
+    pub stash: Option<git_stash::Act>,
 }
 
 impl Order {
@@ -107,12 +112,13 @@ impl Order {
             once: None,
             commit: None,
             to: None,
+            stash: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Switched`, `Failed` or `Stopped`.
+/// `Switched`, `Stashed`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
@@ -123,6 +129,7 @@ pub enum End {
     Sign,
     Committed(Box<git_commit::Made>),
     Switched(Box<git_switch::Switched>),
+    Stashed(Box<git_stash::Stashed>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -252,6 +259,9 @@ impl Writer {
             Verb::Switch => {
                 return self.try_switch(reader, &repo, order, allowed, progress, stop);
             }
+            Verb::Stash => {
+                return self.try_stash(reader, &repo, order, allowed, progress, stop);
+            }
             Verb::Stage | Verb::Unstage => {}
         }
         let (status, left_out) = reader.status(&repo, stop)?;
@@ -285,7 +295,7 @@ impl Writer {
         let away = match order.verb {
             Verb::Stage => reader.away(&repo, &paths, stop)?,
             // it reads every file whose time changed, not only these
-            Verb::Unstage | Verb::Commit | Verb::Switch => left_out,
+            Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => left_out,
         };
         if away > order.downloads {
             return Ok(End::AskDownload(away));
@@ -522,14 +532,32 @@ pub(crate) struct Ran {
     pub(crate) stopped: bool,
 }
 
+/// (the second line of the warning about line ends in git before 2.37)
+fn harmless(line: &str) -> bool {
+    let ends = "The file will have its original line endings in your working directory";
+    line.starts_with("warning: ") || line.starts_with(ends)
+}
+
 impl Ran {
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.said)
+    }
+
+    /// Leave out the lines with `what` in them.
+    pub(crate) fn forget(&mut self, what: &str) {
+        let text = self.text().into_owned();
+        if text.contains(what) {
+            let kept: Vec<&str> = text.lines().filter(|l| !l.contains(what)).collect();
+            self.said = kept.join("\n").into_bytes();
+        }
+    }
+
     /// Did git say something that is no mere warning? `only_git`: nobody
     /// else can have written it.
     pub(crate) fn tells(&self, only_git: bool) -> bool {
         let text = String::from_utf8_lossy(&self.said);
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-        crate::git_run::told_in(&text).is_some()
-            || only_git && lines.any(|l| !l.starts_with("warning: "))
+        crate::git_run::told_in(&text).is_some() || only_git && lines.any(|l| !harmless(l))
     }
 }
 
@@ -633,7 +661,7 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
     match verb {
         Verb::Stage => args.push("add".into()),
         // (the others have arguments of their own)
-        Verb::Unstage | Verb::Commit | Verb::Switch => {
+        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => {
             args.extend(["reset", "-q"].map(OsString::from))
         }
     }
@@ -682,7 +710,7 @@ fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let section = match order.verb {
         Verb::Stage => Section::Changed,
-        Verb::Unstage | Verb::Commit | Verb::Switch => Section::Staged,
+        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => Section::Staged,
     };
     let of = |i: &&Item| i.section == section;
     let chosen = order.items.iter().map(|(i, _)| i).filter(of);

@@ -421,6 +421,11 @@ pub enum PendingAction {
     GitWrite(Box<crate::git_do::Order>),
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
+    /// The message of a new stash, for the repository with this top; `true`:
+    /// ask about the files that are not tracked then.
+    GitStash(PathBuf, bool),
+    /// Which files go into this one.
+    GitStashWhat(PathBuf, String),
     /// To stop the git that changes the repository.
     GitStop,
     /// An action on a unit listed by the Services pane.
@@ -2152,6 +2157,8 @@ pub struct App {
     ask_answered: Option<(JobId, Instant)>,
     /// The monotonic clock the guard uses; tests replace it.
     pub mono: fn() -> Instant,
+    /// The last Enter on an ended log of a tool window.
+    tool_log_enter: Option<Instant>,
     /// The key list of a held modifier (HDIR-244).
     pub hints: crate::key_hints::Hints,
     /// The leader menu while it is open (HDIR-247): where in the tree, and
@@ -2287,8 +2294,8 @@ pub struct App {
     /// The panel load a jump out of a tool window (disk usage, the monitor)
     /// started: that window closes when it has arrived.
     window_jump: Option<(crate::toolwin::Kind, u64)>,
-    /// The Docker containers window. It is out of sight while a log follow
-    /// (the logs of one of its containers) is open.
+    /// The Docker containers window, with the logs of one of its containers
+    /// when they are open.
     pub docker: Option<DockerPane>,
     /// How this computer's docker is reached; tests put a fake here (a test
     /// build starts with one that has no docker). `None`: the real CLI.
@@ -2809,6 +2816,7 @@ impl App {
             stranded_waiting: Vec::new(),
             ask_answered: None,
             mono: Instant::now,
+            tool_log_enter: None,
             hints: crate::key_hints::Hints::default(),
             leader: None,
             ask_fresh: None,
@@ -7137,6 +7145,7 @@ impl App {
         self.cd_on_exit = cd;
         self.running = false;
         self.quit_block.close();
+        self.close_tool_log();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -9067,8 +9076,8 @@ impl App {
                 "close the {view} view to go on"
             ),
             None if windows & !TYPING_BITS == 0 => crate::i18n::t(
-                "필터 입력을 끝내면 계속: Enter·Esc",
-                "goes on when the filter input ends: Enter or Esc",
+                "검색·필터 입력을 끝내면 계속: Enter·Esc",
+                "goes on when the search or filter input ends: Enter or Esc",
             )
             .to_string(),
             None => crate::i18n::t("창을 닫으면 계속", "close the window to go on").to_string(),
@@ -12133,28 +12142,16 @@ impl App {
     }
 
     fn handle_follow_key(&mut self, key: KeyEvent) {
-        // The logs of a tool window's row are a view inside the window: the
-        // focus never leaves them (the panel under them would get the keys
-        // while the window is out of sight), and Esc goes back to the list.
-        let inside = self.docker.is_some() || self.services.is_some();
         let Some(pane) = self.follow.as_mut() else {
             return;
         };
-        let back = inside
-            && !pane.typing()
-            && self.settings.keymap.lookup(Context::Follow, &key) == Some(Action::Cancel);
-        let out = if back {
-            follow_view::Outcome::Close
-        } else {
-            pane.key(key, &self.settings.keymap)
-        };
-        match out {
+        match pane.key(key, &self.settings.keymap) {
             follow_view::Outcome::Close => self.close_follow(),
-            follow_view::Outcome::Unfocus if !inside => {
+            follow_view::Outcome::Unfocus => {
                 pane.focused = false;
                 pane.full = false;
             }
-            follow_view::Outcome::Unfocus | follow_view::Outcome::None => {}
+            follow_view::Outcome::None => {}
         }
     }
 
@@ -15728,6 +15725,7 @@ impl App {
             || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
             || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
             || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
+            || self.tool_log().is_some_and(FollowPane::typing)
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then
@@ -17230,6 +17228,18 @@ impl App {
                 self.make_git_branch(&top, name);
             }
             (PendingAction::GitBranch(_), _) => {}
+            (PendingAction::GitStash(top, ask), DialogResult::Submitted(message)) => {
+                if ask {
+                    self.ask_git_stash_what(top, message);
+                } else {
+                    self.make_git_stash(&top, message, false);
+                }
+            }
+            (PendingAction::GitStash(..), _) => {}
+            (PendingAction::GitStashWhat(top, message), DialogResult::Chosen(n @ (0 | 1))) => {
+                self.make_git_stash(&top, message, n == 1);
+            }
+            (PendingAction::GitStashWhat(..), _) => {}
             (PendingAction::GitStop, DialogResult::Chosen(0)) => self.stop_git_write(),
             (PendingAction::GitStop, _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
@@ -17640,8 +17650,7 @@ impl App {
                 .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let logs = self.docker.is_some() || self.services.is_some();
-        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), logs);
+        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
             (Some(n), true) => format!("{n} · {follow_hint}"),
