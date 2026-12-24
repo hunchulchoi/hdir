@@ -344,18 +344,35 @@ fn stop_pause(quick: u32) -> Duration {
 /// the terminal back first. Gives the exit code, -1 for a signal.
 #[cfg(unix)]
 fn wait_resuming(pid: libc::pid_t) -> Result<i32, String> {
-    let mut quick = 0;
-    let mut since = std::time::Instant::now();
-    loop {
+    wait_resuming_with(pid, |pid| {
         let mut status = 0;
         // SAFETY: waits for a child of ours that nothing else waits for
         if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e.to_string());
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(status)
+    })
+}
+
+/// [`wait_resuming`] with the wait given. A wait that fails leaves the child
+/// running, not stopped.
+#[cfg(unix)]
+fn wait_resuming_with(
+    pid: libc::pid_t,
+    mut wait: impl FnMut(libc::pid_t) -> std::io::Result<libc::c_int>,
+) -> Result<i32, String> {
+    let mut quick = 0;
+    let mut since = std::time::Instant::now();
+    loop {
+        let status = match wait(pid) {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // SAFETY: a child of ours; one already gone is no matter
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+                return Err(e.to_string());
+            }
+        };
         if !libc::WIFSTOPPED(status) {
             return Ok(if libc::WIFEXITED(status) {
                 libc::WEXITSTATUS(status)
@@ -550,6 +567,35 @@ mod tests {
         assert_eq!(stop_pause(1), Duration::from_millis(50));
         assert_eq!(stop_pause(2), Duration::from_millis(100));
         assert_eq!(stop_pause(100), Duration::from_secs(1));
+    }
+
+    /// A wait that fails must not leave a stopped shell stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_is_continued_when_waiting_for_it_fails() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: waits for this test's own child to stop
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(status));
+        let failed = super::wait_resuming_with(pid, |_| Err(std::io::Error::other("no wait")));
+        assert_eq!(failed, Err("no wait".into()));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if std::time::Instant::now() > end {
+                let _ = child.kill();
+                panic!("still stopped");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ended.code(), Some(7));
     }
 
     #[test]

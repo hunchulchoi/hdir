@@ -430,13 +430,13 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
 
 /// `ssh -t` argv that opens the user's own login shell on the host, in `cwd`
 /// (HDIR-349). A folder that is gone is said there and the shell starts in
-/// the home folder: an exit status could not tell it from an `exit` typed in
+/// the login folder: an exit status could not tell it from an `exit` typed in
 /// the shell.
 pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
     let shown = crate::compare_view::sanitize(&String::from_utf8_lossy(cwd));
     let gone = crate::tr!(
-        "서버에서 폴더를 열 수 없음: {shown}. 홈 폴더에서 엽니다",
-        "Cannot open the folder on the server: {shown}. Opening in the home folder"
+        "서버에서 폴더를 열 수 없음: {shown}. 로그인 폴더에서 엽니다",
+        "Cannot open the folder on the server: {shown}. Opening in the login folder"
     );
     let script = cat(&[
         b"cd -- ",
@@ -3517,7 +3517,7 @@ mod login_shell_tests {
         assert_eq!(argv[n - 2], "u@h");
         assert_eq!(
             String::from_utf8(script(b"/srv")).unwrap(),
-            "cd -- '/srv' || { printf '%s\\n' '서버에서 폴더를 열 수 없음: /srv. 홈 폴더에서 엽니다'; cd; }; \
+            "cd -- '/srv' || { printf '%s\\n' '서버에서 폴더를 열 수 없음: /srv. 로그인 폴더에서 엽니다'; cd; }; \
 HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
         );
     }
@@ -3541,7 +3541,7 @@ HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
     /// The script run by a real `sh`, with a fake shell of the user's.
     #[cfg(unix)]
     #[test]
-    fn a_folder_that_is_gone_is_said_and_the_shell_starts_at_home() {
+    fn a_folder_that_is_gone_is_said_and_the_shell_starts_in_the_login_folder() {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let home = t.path().canonicalize().unwrap();
@@ -3566,11 +3566,31 @@ HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
         assert_eq!(
             said,
             format!(
-                "서버에서 폴더를 열 수 없음: /no such/it's $(x) `y` ?[2J 한글. 홈 폴더에서 엽니다\n\
+                "서버에서 폴더를 열 수 없음: /no such/it's $(x) `y` ?[2J 한글. 로그인 폴더에서 엽니다\n\
                  at={} mark=1 args=-l\n",
                 home.display()
             )
         );
         assert!(out.status.success());
+    }
+
+    /// Without a HOME the shell stays where `ssh` started it, which the same
+    /// words name.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_without_a_home_stays_in_the_login_folder() {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&script(b"/no such")))
+            .env_remove("HOME")
+            .env("SHELL", "/bin/pwd")
+            .current_dir("/usr")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.starts_with("서버에서 폴더를 열 수 없음: /no such. 로그인 폴더에서 엽니다\n"),
+            "{said}"
+        );
     }
 }

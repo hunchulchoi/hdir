@@ -159,7 +159,7 @@ source /path/to/hdir/shell/hdir.fish
 - 셸은 터미널이 여는 방식대로 시작합니다. macOS에서는 로그인 셸(`-l -i`), Linux에서는 대화형 셸(`-i`)이고, sh·bash·zsh·fish·dash·ksh가 아닌 셸은 옵션 없이 실행합니다. Windows에서는 `pwsh`(없으면 `powershell`)를 `-NoLogo`로, 시작하지 못하면 `cmd`를 엽니다(Ctrl+D 대신 `exit`).
 - 셸에는 `HDIR_SUBSHELL=1`이 설정됩니다. 그 안에서 hdir을 또 실행하면 상태 줄에 한 번 알리고 그대로 동작합니다.
 - 작업 중에도 열 수 있습니다. 실행 중인 작업은 계속되고, 대기 중인 작업의 시작과 작업의 질문(덮어쓰기 등)은 돌아온 뒤에 합니다. 이미 기다리는 질문이 있으면 셸 대신 그 질문부터 보여 줍니다.
-- 서버 패널에서는 `ssh -t`로 그 서버의 폴더에서 서버의 로그인 셸을 엽니다. 폴더가 없어졌으면 터미널에 알리고 홈 폴더에서 엽니다. 연결이 끊겼으면 알립니다.
+- 서버 패널에서는 `ssh -t`로 그 서버의 폴더에서 서버의 로그인 셸을 엽니다. 폴더가 없어졌으면 터미널에 알리고 로그인 폴더(보통 홈)에서 엽니다. 연결이 끊겼으면 알립니다.
 - 셸이 스스로 멈추면(`suspend -f`, `kill -STOP $$`) 다시 이어 줍니다.
 - 압축 파일 안과 찾기 목록에서는 열 수 없습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다.
 - `hdir-gui`에는 터미널이 없어 Alt+N처럼 새 터미널 창을 엽니다(서버 패널은 아직 안 됩니다).
@@ -171,7 +171,7 @@ source /path/to/hdir/shell/hdir.fish
 - The shell starts as your terminal would start it: a login shell on macOS (`-l -i`), an interactive one on Linux (`-i`); a shell other than sh, bash, zsh, fish, dash or ksh gets no options. On Windows it is `pwsh` (or `powershell`) with `-NoLogo`, and `cmd` when that cannot be started (leave with `exit`, not Ctrl+D).
 - The shell has `HDIR_SUBSHELL=1`. An hdir started inside it says so once in the status line and runs as usual.
 - It works while jobs run. They go on; jobs still waiting start, and a job's question (overwrite and so on) is asked, after you are back. A question that already waits is shown instead of the shell.
-- On a server panel it is the server's login shell, over `ssh -t`, in the panel's folder; a folder that is gone is said in the terminal and the shell starts in the home folder; a dead connection is told.
+- On a server panel it is the server's login shell, over `ssh -t`, in the panel's folder; a folder that is gone is said in the terminal and the shell starts in the login folder (normally home); a dead connection is told.
 - A shell that stops itself (`suspend -f`, `kill -STOP $$`) is continued.
 - Not inside an archive or on a list of found files. A `cd` in the shell does not move the panel.
 - `hdir-gui` has no terminal of its own: it opens a new terminal window as Alt+N does (not yet possible for a server panel).

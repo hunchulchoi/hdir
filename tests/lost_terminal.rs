@@ -1436,6 +1436,30 @@ fn a_shell_that_suspends_itself_goes_on() {
     quits_after_the_shell(&mut p, &home);
 }
 
+/// Stopped from elsewhere while one of its jobs has the terminal (an editor
+/// in the shell), the shell is continued and the job keeps the keys.
+#[test]
+fn a_stopped_shell_does_not_take_the_terminal_from_its_job() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    // the job stops its own shell and speaks once that one goes on
+    let job = home.script(
+        "job",
+        "kill -STOP $PPID; \
+         while ps -o state= -p $PPID | grep -q T; do sleep 0.05; done; \
+         echo rea''dy; read line; echo got-$line",
+    );
+    let mut p = bash_prompt(&home);
+    p.send(format!("{}\r", job.display()).as_bytes());
+    p.wait_text("ready");
+    p.send(b"ping\r");
+    p.wait_text("got-ping");
+    p.send(b"exit\r");
+    quits_after_the_shell(&mut p, &home);
+}
+
 #[test]
 fn a_shell_that_stops_itself_again_and_again_goes_on() {
     let home = Home::new();
