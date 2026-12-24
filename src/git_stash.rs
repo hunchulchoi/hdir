@@ -795,27 +795,28 @@ mod tests {
     /// Each of these is gone after `git stash push`, and in no stash.
     #[test]
     fn what_a_push_would_lose_keeps_it_from_being_done() {
-        let lose: [(&str, &dyn Fn(&Path)); 5] = [
-            ("a folder for a file", &|d| {
+        type Case = (&'static str, fn(&Path));
+        let lose: [Case; 5] = [
+            ("a folder for a file", |d| {
                 std::fs::remove_file(d.join("a")).unwrap();
                 write(d, "a/x", "mine");
             }),
-            ("a file for a folder", &|d| {
+            ("a file for a folder", |d| {
                 std::fs::remove_dir_all(d.join("d")).unwrap();
                 write(d, "d", "mine");
             }),
-            ("an ignored one", &|d| {
+            ("an ignored one", |d| {
                 write(d, ".git/info/exclude", "x\n");
                 std::fs::remove_file(d.join("a")).unwrap();
                 write(d, "a/x", "mine");
             }),
-            ("a repository for a file", &|d| {
+            ("a repository for a file", |d| {
                 std::fs::remove_file(d.join("a")).unwrap();
                 write(d, "a/x", "mine");
                 git(&d.join("a"), &["init", "-q", "-b", "main"]);
                 commit_all(&d.join("a"), "inner");
             }),
-            ("assume unchanged", &|d| {
+            ("assume unchanged", |d| {
                 git(d, &["update-index", "--assume-unchanged", "a"]);
                 write(d, "a", "mine");
             }),
