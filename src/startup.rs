@@ -131,6 +131,9 @@ pub fn prepare_with(
         (dir, Reads::on_workers(&job))
     });
     let mut app = App::new(start.clone(), start);
+    if restore == Some(Program::Gui) {
+        app.failure_log.set_gui();
+    }
     if let Some((dir, reads)) = reads {
         app.reads_began(Some(dir), reads);
     }
@@ -254,6 +257,7 @@ fn steps() -> Vec<Step> {
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
+        ("failures", failures),
         ("result", report),
     ]
 }
@@ -390,6 +394,12 @@ fn notices(q: &mut Quit) {
             crate::tr!("이름 변경 실패", "rename failed")
         );
     }
+}
+
+/// The record of failures, what failed during the end too.
+fn failures(q: &mut Quit) {
+    let wait = q.config_wait(Duration::from_secs(2));
+    q.app.flush_failure_log(wait);
 }
 
 /// An edited remote file may still be uploading; what does not arrive in
@@ -768,6 +778,7 @@ mod tests {
                 "jobs",
                 "notices",
                 "uploads",
+                "failures",
                 "result"
             ]
         );

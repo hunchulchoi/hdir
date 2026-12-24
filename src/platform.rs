@@ -20,12 +20,21 @@ use std::path::Path;
 
 // ---------------------------------------------------------------- names
 
-/// `name` capped to `max` bytes (unix, byte-exact) or characters (windows).
+/// `name` capped to `max` bytes (unix) or characters (windows). A character is
+/// never cut in two: APFS refuses such a name (os error 92).
 #[cfg(unix)]
 pub fn truncated_name(name: &OsStr, max: usize) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let b = name.as_bytes();
-    OsString::from_vec(b[..b.len().min(max)].to_vec())
+    let mut end = b.len().min(max);
+    // back to where a character starts: at most three bytes, whatever they are
+    let inside = |at: usize| b.get(at).is_some_and(|c| c & 0xc0 == 0x80);
+    for _ in 0..3 {
+        if end > 0 && inside(end) {
+            end -= 1;
+        }
+    }
+    OsString::from_vec(b[..end].to_vec())
 }
 
 #[cfg(windows)]
@@ -4156,4 +4165,33 @@ fn only_a_file_that_was_given_back_keeps_its_special_bits() {
         assert_eq!(kept_mode(0o106_750, owner, group), mode);
     }
     assert_eq!(kept_mode(0o100_604, false, false), 0o604);
+}
+
+#[cfg(all(test, unix))]
+mod name_tests {
+    use super::*;
+
+    /// APFS refuses a name that is not UTF-8, so a cut one must stay whole.
+    #[test]
+    fn a_name_is_never_cut_inside_a_character() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        // composed (3 bytes), decomposed (3 bytes a jamo) and 4 byte ones
+        for unit in ["한", "\u{1112}\u{1161}\u{11ab}", "😀", "é", "a"] {
+            for before in 0..4 {
+                let name = "x".repeat(before) + &unit.repeat(100);
+                let cut = truncated_name(OsStr::new(&name), 100);
+                let text = cut
+                    .to_str()
+                    .unwrap_or_else(|| panic!("{unit} {before}: {cut:?}"));
+                assert!(name.starts_with(text));
+                assert!((97..=100).contains(&text.len()), "{unit}: {}", text.len());
+            }
+        }
+        assert_eq!(truncated_name(OsStr::new("짧은 이름"), 100), "짧은 이름");
+        // bytes that are no text (Linux) are kept as they are
+        let raw = OsString::from_vec(vec![0xe9; 150]);
+        assert_eq!(truncated_name(&raw, 100).as_bytes(), [0xe9; 100]);
+        let raw = OsString::from_vec(vec![0x80; 150]);
+        assert_eq!(truncated_name(&raw, 100).len(), 97);
+    }
 }

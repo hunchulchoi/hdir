@@ -14,7 +14,7 @@ pub(super) struct Start {
     config: Option<Receiver<Part>>,
     home: Option<Receiver<Part>>,
     /// Not read yet.
-    settings: bool,
+    pub(super) settings: bool,
     favorites: bool,
     aliases: bool,
     visits: bool,

@@ -786,6 +786,36 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
   - 확인하지 않는 것: git 객체의 낱개 파일, 추적하지 않는 하위 폴더의 목록과 그 안의 `.gitignore`·`.gitattributes`, `alternates`가 가리키는 저장소, 저장소 설정이 `include`로 부르는 파일, `origin`이 아닌 원격의 브랜치 정보. 클라우드라는 표식이 없는 예전 방식의 `~/Dropbox`·`~/OneDrive`는 알아보지 못합니다. Linux에는 내려받지 않은 파일의 표식이 없어 확인하지 않습니다.
 - 끄기: `[ui] git_status = false`(기본 `true`). 끄면 git을 전혀 실행하지 않습니다.
 
+### 실패 기록
+
+실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다. 목록 화면은 아직 없습니다.
+
+- 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나입니다. 550건이나 2MB를 넘으면 최신 500건(1MB 이하)으로 줄입니다. 실패가 한꺼번에 몰려 다 적지 못하면 `N건 생략` 한 건을 남기고, 끝낼 때 2초 안에 다 쓰지 못한 것은 알리지 않고 버립니다. 지우려면 파일을 삭제하세요.
+- 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
+- 적지 않는 것: 비밀번호, 환경 변수, 명령의 본문. 시작하지 못한 프로그램은 인자 없이 프로그램 이름(경로 포함)만 적고, 가릴 수 없으면 `?`로 적습니다. 따옴표 없이 빈칸이 든 경로는 첫 빈칸에서 잘립니다(`C:\Program Files\...`는 `C:\Program`).
+- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 온 그대로 들어가므로, 거기 섞인 것은 걸러지지 않습니다.
+- 홈이 네트워크 폴더이면 잠금이 듣지 않을 수 있어, 두 hdir이 동시에 쓸 때 한 건이 빠질 수 있습니다.
+- 파일은 사용자만 읽을 수 있습니다(macOS·Linux: 파일 0600, `log` 폴더 0700). 심볼릭 링크는 따라가지 않고, 쓰지 못해도 따로 알리지 않습니다.
+- 설정 폴더를 dotfiles 저장소나 동기화 폴더에 두었다면 `log/`는 빼 두세요(Windows의 `%APPDATA%`는 도메인 환경의 로밍 프로필에 포함될 수 있습니다).
+- 끝낼 때 터미널에만 알리는 실패(파일 작업, 권한·소유자 변경, 끝나지 않은 업로드 등)도 적습니다. 상태 줄에만 뜨는 실패는 적지 않습니다.
+- `sudo hdir`로 실행했고 설정 폴더(또는 그 위의 폴더)가 다른 사용자의 것이거나, 그룹·다른 사용자가 쓸 수 있으면(sticky 비트가 없을 때) 아무것도 적지 않습니다.
+- 끄기: `config.toml`에 `failure_log = false`(기본 `true`). 이미 적은 것은 지우지 않습니다. `config.toml`의 다른 줄이 잘못돼도 계속 적지만, 파일을 아예 읽거나 해석할 수 없으면(원하는 값을 알 수 없으므로) 적지 않습니다.
+
+### Failure log
+
+What a failure box says is also kept in one file on this computer. It is never sent anywhere. There is no window that lists it yet.
+
+- Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line. Past 550 entries or 2 MB it is cut to the newest 500 (at most 1 MB). When failures come faster than they can be written, one entry `N more not recorded` says how many; what is not written within 2 seconds at quit is dropped without a word. Delete the file to clear it.
+- Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
+- Not written: passwords, environment variables, the text of a command. A program that did not start is named without its arguments (the folder is kept), or `?` when that cannot be told for sure. An unquoted path with spaces is cut at the first space (`C:\Program Files\...` gives `C:\Program`).
+- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded as they came: nothing in them is filtered.
+- On a network home folder the lock may not work, and two hdir writing at once may lose an entry.
+- Only you can read it (macOS and Linux: file 0600, the `log` folder 0700). A symbolic link is not followed, and nothing is said when it cannot be written.
+- If the config folder is in a dotfiles repository or a synced folder, leave `log/` out (on Windows, `%APPDATA%` may be part of a roaming profile in a domain).
+- What only the terminal is told while quitting (a file job, a permission or owner change, an unfinished upload and the like) is kept too. Failures that show in the status line only are not.
+- Under `sudo hdir`, nothing is written when the config folder (or a folder above it) belongs to another user, or is writable by group or others without the sticky bit.
+- Off: `failure_log = false` in `config.toml` (default `true`). What is there stays. A wrong line elsewhere in `config.toml` does not turn it off; nothing is written while the file cannot be read or parsed at all, since what you asked for is unknown.
+
 ## 설정
 
 설정 파일은 다음 위치에 있습니다. 없으면 기본값으로 동작합니다.
@@ -799,6 +829,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 `clipboard`는 경로 복사(Ctrl+Insert / Alt+C)가 쓸 방법을 정합니다. `"auto"`(기본)는 hdir이 SSH 세션 안에서 돌면(`SSH_CONNECTION`·`SSH_TTY`) 터미널에 OSC 52 시퀀스를 보내고, 아니면 OS 명령(macOS `pbcopy`, Linux `wl-copy`·`xclip`·`xsel`, Windows `clip.exe`)을 쓰며, 명령이 없으면 OSC 52로 갑니다. `"osc52"`는 항상 OSC 52, `"off"`는 OS 명령만 씁니다. 선택한 항목(없으면 커서 항목, `..` 제외)의 전체 경로를 줄바꿈으로 이어 복사하며, 원격 패널에서는 원격 경로 문자열 그대로입니다. 이름에 제어 문자(개행 포함)가 있거나 UTF-8이 아니면 붙여 넣을 때 줄이 갈리거나 셸에서 실행될 수 있어 전체를 복사하지 않고 알립니다. OSC 52는 base64로 약 75000바이트까지이며 넘으면 자르지 않고 복사를 거부합니다. OSC 52를 쓰려면 터미널이 지원·허용해야 하고, tmux 안에서는 `set -g set-clipboard on`과 `set -g allow-passthrough on` 중 하나만 켜져 있으면 됩니다(두 형식을 모두 보냅니다). Linux에서 화면(`WAYLAND_DISPLAY`·`DISPLAY`)이 없으면 `xclip` 등이 설치돼 있어도 OS 명령이 없는 것으로 봅니다. OS 명령은 별도 스레드에서 3초 안에 끝나야 하며 실패하면 상태 줄에 알립니다.
 
 `confirm_quit`는 종료 전에 확인을 물을지 정합니다. `true`(기본)이면 묻고 `false`이면 종료 키를 누르는 즉시 끝납니다. 다만 작업, 무언가를 바꾸는 백그라운드 작업, 압축 만들기, 업로드가 진행 중이면 `false`여도 묻습니다. `true`·`false`가 아닌 값은 경고하고 기본값(`true`)을 쓰며, 나머지 설정은 그대로 읽습니다. 설정을 다시 읽으면 바로 적용됩니다. 자세한 동작은 위 "종료 확인"을 보세요.
+
+`failure_log`는 실패 기록을 남길지 정합니다. `true`(기본) 또는 `false`이며, 다른 값은 경고하고 `true`를 씁니다. 자세한 것은 위 "실패 기록"을 보세요.
 
 `auto_refresh`는 패널이 보여 주는 로컬 폴더를 감시해, hdir 밖에서 파일이 생기거나 바뀌거나 지워지면 잠시(약 0.2초) 조용해진 뒤 그 패널을 다시 읽습니다. 커서·선택·빠른 필터는 그대로 유지됩니다. 기본은 `true`이고 `false`면 감시하지 않습니다(설정 다시 읽기로 켜고 끌 수 있음). 원격(SSH) 패널, 압축 파일 안, 휴지통 보기는 감시하지 않습니다. 대화상자·이름 바꾸기·메뉴·뷰어 같은 창이 열려 있는 동안은 닫힐 때까지 미루고, 복사·이동 같은 작업 중에는 재로딩을 1.5초에 한 번 이하로 제한합니다. Windows에서는 감시가 폴더를 붙잡아 두면 그 폴더나 상위 폴더의 이름을 바꿀 수 없으므로, 이벤트 대신 약 1초 간격(훑는 데 매번 오래 걸리는 큰 폴더는 그 시간의 30배, 최대 60초)으로 목록의 이름·종류·크기·수정 시각·속성을 비교해 바뀐 것을 찾습니다. 그래서 다른 프로그램이 쓰는 중인 파일의 크기는 닫힐 때까지 늦게 보일 수 있고, 크기와 시각이 그대로인 덮어쓰기는 알아채지 못합니다. 네트워크 드라이브(UNC 경로, 매핑된 네트워크 드라이브)는 감시하지 않습니다(안내 없이 건너뜀). NFS·SMB 같은 네트워크 마운트는 다른 컴퓨터의 변경을 알려 주지 않을 수 있습니다(F5로 새로 고침). Linux에서 감시 개수가 `fs.inotify.max_user_watches`를 넘으면 상태줄에 한 번 알리고 그 폴더는 감시하지 않습니다.
 
@@ -844,6 +876,9 @@ icons = "auto"
 clipboard = "auto"
 # 종료할 때 확인: true(기본), false면 종료 키를 누르는 즉시 끝남 (실행·대기 중인 작업이 있으면 false여도 묻는다)
 confirm_quit = true
+
+# 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
+failure_log = true
 
 # 외부 변경 자동 새로고침: true(기본) 또는 false
 auto_refresh = true

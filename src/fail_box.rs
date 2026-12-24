@@ -26,6 +26,11 @@ pub struct Failure {
     pub details: Vec<String>,
     /// Already printed by another report when hdir quits.
     pub said_at_exit: bool,
+    /// The server it is about, for the record.
+    pub server: Option<String>,
+    /// The item of the box is this command line: the record names only its
+    /// program.
+    pub command: Option<String>,
 }
 
 impl Failure {
@@ -36,7 +41,14 @@ impl Failure {
             note: None,
             details,
             said_at_exit: false,
+            server: None,
+            command: None,
         }
+    }
+
+    pub fn on(mut self, server: Option<String>) -> Self {
+        self.server = server;
+        self
     }
 
     pub fn note(mut self, note: impl Into<String>) -> Self {

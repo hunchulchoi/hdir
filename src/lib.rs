@@ -42,6 +42,7 @@ pub mod du_remote;
 pub mod du_view;
 pub mod editor;
 pub mod fail_box;
+pub mod failure_log;
 pub mod feed;
 pub mod fetcher;
 pub mod follow;
@@ -91,6 +92,10 @@ pub mod nerdfont;
 #[cfg(unix)]
 mod orphan;
 pub mod owner;
+pub mod packages;
+pub mod packages_change;
+pub mod packages_run;
+pub mod packages_search;
 pub mod palette;
 pub mod panel;
 pub mod panels_layout;
