@@ -2481,7 +2481,7 @@ mod private_win {
     }
 
     /// Whether `path` is on another machine (a share or a mapped drive).
-    fn is_remote(path: &Path) -> bool {
+    pub(super) fn is_remote(path: &Path) -> bool {
         use std::path::{Component, Prefix};
         let Some(Component::Prefix(p)) = path.components().next() else {
             return false;
@@ -3181,6 +3181,18 @@ fn long_name(path: &Path) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
         &buf,
     )))
+}
+
+/// Is `path` on a share or a mapped drive of Windows? The Shell deletes there
+/// for good, there is no recycle bin.
+pub fn on_another_computer(path: &Path) -> bool {
+    #[cfg(windows)]
+    return private_win::is_remote(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Err when a plain path that Win32 would misread is going to be written or

@@ -222,6 +222,14 @@ pub fn untracked_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsStr
     a
 }
 
+/// The same for the files that git ignores.
+pub fn ignored_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
+    let mut a = untracked_args(top, filters, path);
+    let at = a.iter().position(|arg| arg == "--others");
+    a.insert(at.map_or(a.len(), |at| at + 1), "--ignored".into());
+    a
+}
+
 /// The content of `oid`, as git stores it (no filter, no textconv).
 pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
