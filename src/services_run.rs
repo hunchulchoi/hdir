@@ -343,6 +343,17 @@ pub struct Lister {
 
 impl Lister {
     pub fn spawn(t: Arc<dyn Transport>, scope: Scope, every: Duration) -> Self {
+        Self::spawn_counted(t, scope, every, &Arc::default())
+    }
+
+    /// As [`spawn`](Self::spawn), `readers` counting the workers still alive.
+    pub fn spawn_counted(
+        t: Arc<dyn Transport>,
+        scope: Scope,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
+        let alive = Arc::clone(readers);
         // every answer is kept; the next is not asked while one is unread
         let (tx, rx) = coalesce::channel(|_: &ListResult| None);
         let (wake, wake_rx) = mpsc::channel::<()>();
@@ -354,6 +365,8 @@ impl Lister {
         let _ = std::thread::Builder::new()
             .name("hdir-services".into())
             .spawn(move || {
+                // until the call in flight has been stopped or has ended
+                let _alive = alive;
                 // ends when the pane is gone
                 while tx.wait_read() {
                     // an ask made before this one began is answered by it

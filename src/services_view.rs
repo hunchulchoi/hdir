@@ -75,6 +75,8 @@ pub struct ServicesPane {
     pub log_of: Option<(Scope, String)>,
     transport: Arc<dyn Transport>,
     lister: Lister,
+    /// Counts the list workers still alive.
+    readers: Arc<()>,
     /// The list is of this scope (what a refresh and an action are about).
     scope: Scope,
     every: Duration,
@@ -114,11 +116,23 @@ impl ServicesPane {
     }
 
     pub fn open_every(t: Arc<dyn Transport>, scope: Scope, every: Duration) -> Self {
+        Self::open_counted(t, scope, every, &Arc::default())
+    }
+
+    /// As [`open_every`](Self::open_every), `readers` counting the list
+    /// workers still alive.
+    pub fn open_counted(
+        t: Arc<dyn Transport>,
+        scope: Scope,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel();
         Self {
             log: None,
             log_of: None,
-            lister: Lister::spawn(Arc::clone(&t), scope, every),
+            lister: Lister::spawn_counted(Arc::clone(&t), scope, every, readers),
+            readers: Arc::clone(readers),
             transport: t,
             scope,
             every,
@@ -160,7 +174,8 @@ impl ServicesPane {
     /// it are dropped, so that nothing of the old scope can land in the new.
     pub fn toggle_scope(&mut self) {
         self.scope = self.scope.other();
-        self.lister = Lister::spawn(Arc::clone(&self.transport), self.scope, self.every);
+        let t = Arc::clone(&self.transport);
+        self.lister = Lister::spawn_counted(t, self.scope, self.every, &self.readers);
         self.lister.set_paused(self.paused);
         self.rows.clear();
         self.notes.clear();

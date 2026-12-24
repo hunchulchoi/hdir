@@ -828,3 +828,69 @@ fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
     screen(&mut app, 80, 20);
     assert!(!app.tool_full());
 }
+
+// ---- quitting stops the list readers (HDIR-369)
+
+use super::docker_pane::Stall;
+
+impl crate::services_run::Transport for Stall {
+    fn run(
+        &self,
+        _: &[String],
+        _: Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::session::CmdOutput {
+        self.until_cancelled(cancel, Duration::from_millis(50))
+    }
+    fn stream(&self, _: &[String]) -> Result<crate::session::Stream, String> {
+        Err(String::new())
+    }
+    fn tty_argv(&self, _: &[String]) -> Result<Vec<OsString>, String> {
+        Ok(vec![])
+    }
+    fn host(&self) -> Option<String> {
+        None
+    }
+    fn is_root(&self, _: &std::sync::atomic::AtomicBool) -> Option<bool> {
+        None
+    }
+}
+
+fn quit(app: &mut App) {
+    app.terminate();
+    app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+}
+
+#[test]
+fn quitting_waits_until_every_services_reader_has_ended() {
+    // open at the quit; closed just before it; the scope switched, which
+    // leaves the old scope's reader behind
+    for case in ["open", "closed", "scope"] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.services_local = Some(stall.clone());
+        app.panel_action(Action::Services);
+        wait_for(&mut app, "systemctl runs", |_| stall.started() == 1);
+        let mut readers = 1;
+        if case == "closed" {
+            app.panel_action(Action::Services);
+        } else if case == "scope" {
+            app.services.as_mut().unwrap().toggle_scope();
+            wait_for(&mut app, "the other scope", |_| stall.started() == 2);
+            readers = 2;
+        }
+        quit(&mut app);
+        assert_eq!(stall.ended(), readers, "{case}");
+    }
+}
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_services_reader_is_stopped() {
+    let stall = Arc::new(Stall::default());
+    let (_t, mut app, _f) = fixture_trash();
+    app.panels[0].location = Location::Remote(stall.server());
+    app.panel_action(Action::Services);
+    wait_for(&mut app, "ssh runs", |_| stall.started() == 1);
+    quit(&mut app);
+    assert_eq!(stall.ended(), 1);
+}
