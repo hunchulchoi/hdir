@@ -55,6 +55,12 @@ pub(super) fn loaded(app: &mut App) {
     });
 }
 
+/// `e`, and what the worker finds out about the file.
+pub(super) fn press_e(app: &mut App) {
+    press(app, KeyCode::Char('e'));
+    loaded(app);
+}
+
 /// An app with the panels at `dir`, able to read repositories.
 pub(super) fn app_at(dir: &std::path::Path) -> App {
     let mut app = App::new(dir.to_path_buf(), dir.to_path_buf());
@@ -299,11 +305,11 @@ fn e_edits_the_file_and_the_list_is_read_again() {
         Ok(())
     });
     stand_on(&mut app, "gone.txt · 바뀜");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     assert!(!app.has_pending_edit(), "a deleted file");
     assert!(app.status.as_ref().unwrap().contains("지워진"));
     stand_on(&mut app, "한글 이름.txt · 추적 안 함");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     assert!(app.has_pending_edit());
     app.run_edit(|f| Ok(f()));
     loaded(&mut app);
@@ -407,7 +413,7 @@ fn unknown_settings_are_asked_about_once() {
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     assert!(!app.git.as_ref().unwrap().loading());
-    assert!(!crate::git_trust::file(conf.path()).exists());
+    assert!(!crate::git_trust::file(conf.path(), crate::git_trust::Kind::Look).exists());
 
     let yes = |app: &mut App| {
         press(app, KeyCode::Enter);
@@ -419,7 +425,11 @@ fn unknown_settings_are_asked_about_once() {
     };
     yes(&mut app);
     assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
-    let kept = std::fs::read_to_string(crate::git_trust::file(conf.path())).unwrap();
+    let kept = std::fs::read_to_string(crate::git_trust::file(
+        conf.path(),
+        crate::git_trust::Kind::Look,
+    ))
+    .unwrap();
     assert!(!kept.contains("SECRET"), "{kept}");
 
     // another day: it just opens
@@ -545,6 +555,8 @@ fn a_very_low_window_keeps_the_reason_and_a_file() {
     git(tmp.path(), &["config", "strange.key", "1"]);
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
+    // of two lines, one is the keys: the other says why
+    assert!(screen(&mut app, 60, 4).contains("저장소 설정에"));
     for height in [5, 6, 8] {
         let shown = screen(&mut app, 60, height);
         for want in ["저장소 설정에", "M  src/a.rs"] {
@@ -600,7 +612,7 @@ fn a_link_that_leaves_the_repository_is_asked_about_before_it_is_edited() {
         ("z-dangling", "../no/such"),
     ] {
         stand_on(&mut app, &format!("{name} · 추적 안 함"));
-        press(&mut app, KeyCode::Char('e'));
+        press_e(&mut app);
         assert!(!app.has_pending_edit(), "{name}");
         let shown = screen(&mut app, 120, 24);
         assert!(shown.contains(want), "{want}\n{shown}");
@@ -610,11 +622,11 @@ fn a_link_that_leaves_the_repository_is_asked_about_before_it_is_edited() {
         assert!(app.dialog.is_none() && !app.has_pending_edit(), "{name}");
     }
     stand_on(&mut app, "z-inside · 추적 안 함");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     assert!(app.dialog.is_none() && app.has_pending_edit());
     app.pending_edit = None;
     stand_on(&mut app, "z-away · 추적 안 함");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     later(&mut app);
     press(&mut app, KeyCode::Left);
     later(&mut app);
@@ -738,7 +750,7 @@ fn a_staged_file_that_is_gone_is_not_edited() {
     let mut app = open(d);
     app.editor_vars = (None, Some("vim".into()));
     stand_on(&mut app, "short-lived · stage됨");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     assert!(!app.has_pending_edit());
     assert!(app.status.as_ref().unwrap().contains("지워진"));
 }
@@ -762,7 +774,7 @@ fn editing_a_file_elsewhere_leaves_the_cursor_of_the_panel() {
         .position(|e| e.name == "z.rs")
         .unwrap();
     stand_on(&mut app, "src/a.rs · 바뀜");
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     app.run_edit(|f| Ok(f()));
     settle(&mut app);
     loaded(&mut app);
@@ -773,7 +785,11 @@ fn editing_a_file_elsewhere_leaves_the_cursor_of_the_panel() {
 fn a_yes_that_cannot_be_kept_opens_this_once() {
     let Some(tmp) = odd() else { return };
     let conf = tempfile::tempdir().unwrap();
-    std::fs::write(crate::git_trust::file(conf.path()), "not [ toml").unwrap();
+    std::fs::write(
+        crate::git_trust::file(conf.path(), crate::git_trust::Kind::Look),
+        "not [ toml",
+    )
+    .unwrap();
     let mut app = app_at(tmp.path());
     app.config_dir = Some(conf.path().to_path_buf());
     screen(&mut app, 120, 24);
@@ -934,7 +950,7 @@ fn full_screen_shows_what_the_status_bar_would_say() {
     let mut app = open(tmp.path());
     stand_on(&mut app, "gone.txt · 바뀜");
     press(&mut app, KeyCode::Char('f'));
-    press(&mut app, KeyCode::Char('e'));
+    press_e(&mut app);
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("지워진 파일 · "), "{shown}");
 }
@@ -949,4 +965,164 @@ fn control_characters_in_a_name_are_not_drawn() {
     let shown = screen(&mut app, 120, 24);
     assert!(!shown.contains('\u{1b}'), "{shown}");
     assert!(shown.contains("[31mb"), "{shown}");
+}
+
+/// Where a link leads is found out by a worker: the disk may not answer.
+/// Whatever is typed meanwhile, the answer is not for that.
+#[test]
+fn what_is_typed_while_a_file_is_looked_at_drops_the_editor() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    assert!(!app.has_pending_edit(), "nothing yet: a worker looks");
+    press(&mut app, KeyCode::Up);
+    loaded(&mut app);
+    app.tick();
+    assert!(!app.has_pending_edit());
+    // a window over the pane
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    let other = Dialog::danger_choice("x", vec![], "a", "b");
+    app.dialog = Some((other, PendingAction::GitEdit(tmp.path().into())));
+    loaded(&mut app);
+    app.tick();
+    app.dialog = None;
+    app.tick();
+    assert!(!app.has_pending_edit());
+    press_e(&mut app);
+    assert!(app.has_pending_edit());
+}
+
+/// The lists are from before the read that failed: they are not gone by.
+#[test]
+fn after_a_failed_read_o_and_e_say_why_like_enter() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    std::fs::write(tmp.path().join(".git/index"), "no index").unwrap();
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let cwd = app.panels[0].cwd.clone();
+    for key in ['o', 'e'] {
+        press(&mut app, KeyCode::Char(key));
+        loaded(&mut app);
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("git 오류"), "{key}: {said}");
+        assert!(!app.has_pending_edit() && app.git.as_ref().unwrap().focused);
+    }
+    assert_eq!(app.panels[0].cwd, cwd);
+}
+
+/// macOS hands out names in parts (NFD), and a commit may hold them so.
+#[test]
+fn the_filter_finds_hangul_however_it_is_stored() {
+    let Some(tmp) = repo() else { return };
+    let d = tmp.path();
+    let apart = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+    write(d, "a", "1\n");
+    commit_all(d, &format!("{apart} one"));
+    write(d, "a", "2\n");
+    commit_all(d, "other");
+    git(d, &["branch", &format!("{apart}-b")]);
+    write(d, "a", "3\n");
+    git(d, &["stash", "push", "-q", "-m", "other"]);
+    write(d, "a", "3\n");
+    git(d, &["stash", "push", "-q", "-m", &format!("{apart} s")]);
+    write(d, &format!("{apart}.txt"), "1\n");
+    write(d, "other.txt", "1\n");
+    let mut app = open(d);
+    for list in ['g', 'h', 'b', 's'] {
+        press(&mut app, KeyCode::Char(list));
+        loaded(&mut app);
+        for text in ["한글", apart] {
+            type_str(&mut app, "/");
+            type_str(&mut app, text);
+            press(&mut app, KeyCode::Enter);
+            let rows = app.git.as_ref().unwrap().rows_for_test();
+            assert_eq!(rows, 1, "{list} {text}");
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+}
+
+#[test]
+fn a_long_branch_name_leaves_the_filter_in_the_title() {
+    let Some(tmp) = changed() else { return };
+    git(tmp.path(), &["switch", "-q", "-c", &"long-".repeat(12)]);
+    let mut app = open(tmp.path());
+    type_str(&mut app, "/gone");
+    press(&mut app, KeyCode::Enter);
+    let shown = screen(&mut app, 40, 20);
+    assert!(shown.lines().next().unwrap().contains("/gone"), "{shown}");
+}
+
+#[test]
+fn e_works_in_full_screen_and_on_a_narrow_one() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    screen(&mut app, 60, 20);
+    assert!(app.git_full());
+    press_e(&mut app);
+    assert!(app.has_pending_edit(), "narrow");
+    app.pending_edit = None;
+    screen(&mut app, 120, 24);
+    press(&mut app, KeyCode::Char('f'));
+    press_e(&mut app);
+    assert!(app.has_pending_edit(), "full");
+}
+
+/// The menu is a window of its own: the editor does not start over it, and
+/// its letters are not typed into a question.
+#[test]
+fn the_menu_opened_while_a_file_is_looked_at_drops_the_editor() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    type_str(&mut app, "\\");
+    assert!(app.leader.is_some());
+    loaded(&mut app);
+    app.tick();
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(!app.has_pending_edit());
+}
+
+/// A question that comes late is guarded like one that comes at once: what
+/// was typed before it was there does not answer it.
+#[cfg(unix)]
+#[test]
+fn a_late_question_is_not_answered_by_what_was_typed_ahead() {
+    let Some(tmp) = changed() else { return };
+    std::os::unix::fs::symlink("../no/such", tmp.path().join("z-away")).unwrap();
+    let mut app = open(tmp.path());
+    stand_on(&mut app, "z-away · 추적 안 함");
+    press_e(&mut app);
+    assert!(app.dialog.is_some());
+    assert_eq!(app.held_no, Some(KeyCode::Char('e')));
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some() && !app.has_pending_edit());
+}
+
+/// A key held on a slow disk waits for the answer to its first press.
+#[test]
+fn a_held_key_does_not_look_again() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    let pane = app.git.as_mut().unwrap();
+    let go = pane.look_for_test(crate::git_view::Outcome::Notice("the first".into()));
+    pane.asked_by = Some(KeyCode::Char('e'));
+    let held =
+        KeyEvent::new_with_kind(KeyCode::Char('e'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    app.handle_key(held);
+    drop(go);
+    loaded(&mut app);
+    assert_eq!(app.status.as_deref(), Some("the first"));
 }

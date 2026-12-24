@@ -181,9 +181,25 @@ pub fn settings_args(dir: &Path) -> Vec<OsString> {
     a
 }
 
+/// Arguments that tell where git looks for hooks, from `dir`. (Not with
+/// [`base_args`], which name another place.)
+pub fn hooks_args(dir: &Path) -> Vec<OsString> {
+    let mut a = plain_args(dir);
+    a.extend(["rev-parse", "--git-path", "hooks"].map(OsString::from));
+    a
+}
+
 /// The settings in the output of [`settings_args`] that are not known to be
 /// inert (see [`config_is_inert`]), in git's order.
 pub fn refused_settings(out: &[u8]) -> Vec<Setting> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let mut all = settings(out);
+    all.retain(|s| !is_known(&text(&s.scope), &text(&s.key)));
+    all
+}
+
+/// All of the output of [`settings_args`].
+pub fn settings(out: &[u8]) -> Vec<Setting> {
     let whole = out.strip_suffix(b"\0").unwrap_or(out);
     if whole.is_empty() {
         return Vec::new();
@@ -202,10 +218,7 @@ pub fn refused_settings(out: &[u8]) -> Vec<Setting> {
             value: end.map(|end| line[end + 1..].to_vec()),
         }
     });
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    pairs
-        .filter(|s| !is_known(&text(&s.scope), &text(&s.key)))
-        .collect()
+    pairs.collect()
 }
 
 /// The keys (see [`config_is_inert`]) that are not known to be inert, each

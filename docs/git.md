@@ -95,7 +95,7 @@
 |---|---|---|---|
 | 상태 | `status --porcelain=v2 -z --branch --no-renames --untracked-files=normal --ignore-submodules=dirty` | 15초 | 8 MiB |
 | diff의 내용 | `cat-file blob <oid>` | 10초 | 8 MiB (`diff::MAX_BYTES`) |
-| 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%an%x00%at%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
+| 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%at%x00%an%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
 | 커밋의 파일 | `diff-tree -r -z --root --raw --no-abbrev --no-renames --no-commit-id --ignore-submodules=none <oid>`, 병합이면 `<부모1> <oid>` | 10초 | 8 MiB |
 | 브랜치 | `for-each-ref --format=…%00… refs/heads refs/remotes` | 10초 | 8 MiB |
 | stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%P%x00%ct%x00%gs` | 10초 | 8 MiB |
@@ -112,6 +112,8 @@
 - **얕은 복제**(`--depth`)의 가장 오래된 커밋은 `%P`가 비어 첫 커밋처럼 보이고 `diff-tree --root`는 모든 파일을 추가로 낸다(측정). 부모가 없는 커밋은 `cat-file commit <oid>`로 원래 부모가 적혀 있는지 본다. 적혀 있으면 파일 목록 대신 "부모가 이 컴퓨터에 없음"이라고 보인다.
 - **SHA-256 저장소**도 연다(`extensions.objectformat`을 허용 목록에 넣음, 테스트로 고정). `extensions.refstorage`(reftable)는 아직 "모르는 설정"이다.
 - 특별한 항목: 하위 저장소(모드 160000)는 해시만, 심볼릭 링크(120000)는 가리키는 경로를 비교한다. 내용이 같고 모드만 다르면 "권한만 바뀜"이다. 충돌은 우리 쪽(2단계)과 작업 폴더를 비교한다. 추적 안 하는 파일은 빈 내용과 비교한다.
+- 커밋과 stash의 글(제목, 작성자)에 NUL이 있어도 두 git(2.53, Apple 2.54) 모두 그 자리에서 끊어 줄 뿐 필드가 밀리지 않았다(측정). 그래도 자유로운 글은 뒤에 두고, 읽을 때 해시로 줄의 시작을 확인한다.
+- 파일에 대해 디스크에 물어야 하는 것(`e`의 링크)은 작업 스레드가 하고, 답이 오기 전에 다른 키를 누르거나 다른 창이 뜨면 버린다.
 - 병합 커밋: `diff-tree`는 병합에 아무것도 내지 않는다(측정). 첫 부모와 비교하고 화면에 그렇게 적는다.
 - stash의 추적 안 하던 파일은 셋째 부모에 있다(측정). `ls-tree -r -z <stash>^3`을 더한다.
 - `%aN`은 `--no-mailmap`을 줘도 mailmap을 적용한다(측정). `%an`만 쓴다.
@@ -181,7 +183,7 @@
 | 동작 | 명령 | 실행되는 것 (측정) |
 |---|---|---|
 | stage | `add -- <경로>` (삭제 포함) | clean, `post-index-change` |
-| 모두 stage | `add -u -- <루트>` | 위와 같음 |
+| 모두 stage | `add -- <"바뀜" 묶음의 경로들>` | 위와 같음 |
 | unstage | `reset -q -- <경로>` | clean, `post-index-change` |
 | 커밋 | `commit -F <파일> --cleanup=whitespace` | clean, `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-index-change`, `reference-transaction` |
 | 전환 | `switch <브랜치>`, 원격이면 `switch -c <이름> --track <원격/이름>` | clean, smudge, `post-checkout`, `post-index-change`, `reference-transaction` |
@@ -191,7 +193,9 @@
 | 변경 버리기 | 휴지통으로 옮긴 뒤 `restore --worktree -- <경로>` | smudge, `post-checkout`, `post-index-change` |
 
 - unstage에 `restore --staged`를 쓰지 않는다. 첫 커밋 전에는 실패하고, `reset -- <경로>`는 된다(측정).
-- 경로는 `--literal-pathspecs`와 `--pathspec-from-file=<0600 임시 파일> --pathspec-file-nul`로 넘긴다. `*`, `:(top)x`, `-n`, 줄바꿈과 따옴표가 든 한글 이름이 그 파일 하나로만 처리됐다(측정). 명령줄 길이도 문제되지 않는다.
+- `add -u`는 충돌 표시(`<<<<<<<`)가 남은 파일도 stage해 해결된 것으로 만든다(측정). 그래서 모두 stage는 `add -u` 대신 화면의 "바뀜" 묶음의 경로만 넘긴다.
+- `reset -- <경로>`는 다른 파일의 필터도 실행한다. 수정 시각이 바뀐 파일을 모두 다시 읽기 때문이다(측정).
+- 경로는 `:(top,literal)<경로>`로 적어 `--pathspec-from-file=<0600 임시 파일> --pathspec-file-nul`로 넘긴다. `--literal-pathspecs`는 `GIT_LITERAL_PATHSPECS=1`로 훅에도 전해져 훅 안의 git이 다르게 동작한다(측정). `*`, `:(top)x`, `-n`, 줄바꿈과 따옴표가 든 한글 이름이 그 파일 하나로만 처리됐다(측정). 명령줄 길이도 문제되지 않는다.
 
 ### 저장소에서 온 이름을 인자로 쓸 때
 
@@ -209,7 +213,16 @@
 - 제안: 사용자가 시작한 동작은 훅과 필터를 git이 하는 대로 실행한다. `--no-verify`는 쓰지 않는다.
 - 이유: 훅은 팀의 규칙(검사, 메시지 형식)이고 필터는 내용의 일부다. 끄면 셸에서와 다른 커밋이 생긴다.
 - 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. 이 허락은 §4의 "믿고 열기"와 **따로** 묻고 따로 적는다. 보려고 믿은 저장소에서 stage했다고 훅과 필터가 묻지 않고 실행되면 안 된다. 훅이 새로 생기거나 내용이 바뀌면 다시 묻는다(내용의 해시). 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. git 2.54부터는 설정의 `hook.<이름>.command`도 훅이라 함께 찾는다. `core.hooksPath=/dev/null`로 꺼지지 않지만 배지와 보기의 `status`에서는 실행되지 않았다(측정). 훅이 부르는 다른 스크립트의 변화는 알 수 없다. husky는 `.husky/_`에 껍데기만 있고 내용은 `.husky/pre-commit`에 있어, 받아온 뒤 내용이 바뀌어도 다시 묻지 않는다. 필터가 부르는 스크립트도 같다. 셸에서 git을 쓸 때와 같은 한계이고, 묻는 글에 "이 저장소의 스크립트를 앞으로도 실행"한다고 적는다. 아무것도 없으면 묻지 않는다.
-- 커밋 폼은 실행될 훅의 이름을 항상 보인다.
+- 커밋 폼은 실행될 훅의 이름을 항상 보인다. 사용자의 전역 훅은 아래의 판정에 들어가지 않으므로 2b가 따로 읽는다.
+
+판정 (`git_write.rs`):
+
+- **묻는 것**: 저장소 범위의 설정 가운데 §4의 허용 목록에 없는 것 전부, 그리고 훅 폴더에서 git이 실행할 수 있는 파일 전부(`.sample` 제외, Unix는 실행 권한이 있는 것만, 링크는 따라감). 이름을 모르는 파일도 넣는다. 사용자의 전역 설정은 사용자의 것이라 묻지 않는다. 전역 `core.hooksPath`가 저장소 밖의 절대 경로이면 그 훅도 그렇다. 상대 경로이거나 저장소 안이면 저장소의 내용이므로 묻는다. 훅 폴더를 찾을 때는 보기의 인자를 쓰지 않는다. 그 인자가 훅 폴더를 끄기 때문이다.
+- **지문**: git 폴더, 걸린 설정의 범위·이름·값, 훅 폴더의 경로, 훅마다 이름과 내용의 해시. 보기의 지문과 머리말이 달라 서로 통하지 않는다. 기록은 `git-write.toml`에 따로 둔다. `git-trust.toml`에 항목을 더하면 0.1.15가 그 파일을 통째로 이해하지 못한다.
+- **확인할 수 없으면 쓰지 않는다**: 훅을 읽지 못했거나, 내려받지 않았거나, 모두 합쳐 16 MiB를 넘을 때. Windows에서는 훅 폴더의 이름이 UTF-8이 아닐 때(git은 다른 이름으로 바꿔 실행한다, 측정), `C:hooks`처럼 드라이브만 있고 온전하지 않을 때(git은 저장소에서 찾는다, 측정)와 저장소와 다른 서버(`\\서버\공유`)에 있을 때도 그렇다(사용자가 전역으로 정한 서버는 괜찮다). 들여다보기만 해도 그 서버에 로그인을 시도한다.
+- **하위 저장소에는 자기 설정이 있다.** 바깥 저장소의 설정이 모두 무해해도, 하위 저장소의 `core.fsmonitor`에 적힌 프로그램이 `add -- <하위 저장소>`, `stash push`, `stash apply`, `switch`에서 실행됐다. 다른 파일의 `add`와 `reset`, `commit -F`, `switch -c`, `merge --ff-only`에서는 실행되지 않았다(측정). 위의 판정은 바깥만 본다. 그래서 2a는 하위 저장소(`.gitmodules`에 없어도 mode 160000이면, 추적 안 하는 것은 안에 저장소가 있으면)를 stage하지 않고 터미널에서 하라고 한다. 2c는 전환과 stash 전에 하위 저장소의 설정도 판정에 넣는다.
+- **훅이 작업 폴더 안에 있으면 전환이 훅을 바꾼다.** 훅 폴더나 훅 하나하나가 링크를 따라가 작업 폴더 안에 닿을 때도 그렇다(`.git/hooks`가 추적하는 폴더로 가는 링크일 때 측정). `core.hooksPath=hk`인 저장소에서 `switch other`는 `other`의 `hk/post-checkout`을 꺼내 바로 실행했다(측정). 지금의 훅을 본 허락은 여기에 통하지 않는다. 2c와 3의 전환, 꺼내기, pull은 이때 대상 커밋의 훅으로 판정하거나 매번 묻는다.
+- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`)만 프로그램의 **파일 이름**을 함께 보인다. 폴더와 인자는 보이지 않고, 앞의 `이름=값`은 건너뛴다(`TOKEN=… git-lfs`에서 비밀이 첫 낱말이다). 앞의 `이름=값`에 `\`, `$`, `` ` ``, `(`가 있거나(셸이 자르는 자리가 다르다), 주소이거나, `=`나 `@`가 있거나, 32자가 넘거나 영문·숫자·`._+-`가 아닌 글자가 있으면 "(값 숨김)"이다.
 
 ### 실행
 

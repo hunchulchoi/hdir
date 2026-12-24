@@ -58,6 +58,7 @@ pub mod git_lists;
 pub mod git_run;
 pub mod git_trust;
 pub mod git_view;
+pub mod git_write;
 pub mod gitcloud;
 pub mod gitstat;
 pub mod goto;
@@ -91,6 +92,8 @@ pub mod nerdfont;
 #[cfg(unix)]
 mod orphan;
 pub mod owner;
+pub mod packages;
+pub mod packages_run;
 pub mod palette;
 pub mod panel;
 pub mod panels_layout;

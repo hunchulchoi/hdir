@@ -952,6 +952,8 @@ enum Ticket {
     Run(u64),
 }
 
+/// The bit of the Git pane in full screen, the one after all others.
+const GIT_WINDOW: u32 = 29;
 /// The viewer's bit of `App::windows_in_the_way`.
 const VIEWER_WINDOW: u32 = 1 << 5;
 
@@ -14989,6 +14991,12 @@ impl App {
     /// The windows that have the screen or the keyboard, a bit for each. The
     /// lowest bits are the full screen views, in the order of [`view_name`].
     fn windows_in_the_way(&self) -> u32 {
+        self.windows_but_git() | u32::from(self.git_full()) << GIT_WINDOW
+    }
+
+    /// [`Self::windows_in_the_way`] without the Git pane in full screen: what
+    /// is in the way of the pane itself.
+    fn windows_but_git(&self) -> u32 {
         [
             self.follow_full(),
             self.du_full(),
@@ -15019,7 +15027,6 @@ impl App {
             self.server_ui.form.is_some(),
             self.cron_form.is_some(),
             self.cron_full(),
-            self.git_full(),
         ]
         .iter()
         .rev()

@@ -182,7 +182,7 @@ impl What {
     fn note(&self) -> Option<String> {
         match self {
             What::Commit(c) if c.parents.len() > 1 => Some(crate::tr!(
-                "병합 커밋: 첫 부모 {}와 비교",
+                "병합 커밋: 첫 부모와 비교 ({})",
                 "A merge: compared with its first parent {}",
                 c.parents[0].short()
             )),
@@ -255,6 +255,13 @@ pub fn section_name(section: Section) -> &'static str {
 /// `5`, `200+`.
 fn count(n: usize, more: bool) -> String {
     format!("{n}{}", if more { "+" } else { "" })
+}
+
+/// `text` for the filter: without case, and Hangul in whole syllables
+/// however it was stored.
+pub fn folded(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    text.nfc().collect::<String>().to_lowercase()
 }
 
 impl Data {
@@ -348,8 +355,9 @@ impl Data {
     }
 
     /// Does line `i` match `needle`, which is in lower case?
+    /// (`needle` is [`folded`].)
     pub fn matches(&self, i: usize, needle: &str) -> bool {
-        let has = |text: &str| text.to_lowercase().contains(needle);
+        let has = |text: &str| folded(text).contains(needle);
         match self {
             _ if needle.is_empty() => true,
             Data::Changes { .. } | Data::Files(_) => self
