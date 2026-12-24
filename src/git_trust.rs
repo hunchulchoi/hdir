@@ -59,7 +59,7 @@ impl Seal {
         parts.seal()
     }
 
-    /// The same, for the switch to `commit`.
+    /// The same, for the files of `commit`.
     pub fn with(&self, commit: &str) -> Seal {
         let mut parts = Parts::new(b"hdir git trust: write with");
         parts.add(self.0.as_bytes());

@@ -1,5 +1,5 @@
 //! The Services pane in the app (HDIR-198): opening it, the list, the scope,
-//! the actions with their questions, the journal in the follow pane and
+//! the actions with their questions, the journal inside the window and
 //! `sudo` on the terminal. systemd itself is never run: a test build starts
 //! with a transport that has none, and these tests put fakes in its place.
 
@@ -500,13 +500,13 @@ fn a_failing_sudo_reports_its_exit_code() {
 // ---- the journal
 
 #[test]
-fn enter_opens_the_journal_in_the_follow_pane_and_it_follows() {
+fn enter_opens_the_journal_inside_the_window_and_it_follows() {
     let (fake, _t, mut app) = env();
     let child = fake.streams.child();
     press(&mut app, KeyCode::Down); // ssh
     press(&mut app, KeyCode::Enter);
-    let f = app.follow.as_ref().expect("the follow pane");
-    assert!(f.focused);
+    assert!(app.follow.is_none(), "not beside the panel");
+    let f = app.tool_log().expect("the log in the window");
     assert!(
         f.path.to_string_lossy().contains("ssh.service"),
         "{:?}",
@@ -532,14 +532,13 @@ fn enter_opens_the_journal_in_the_follow_pane_and_it_follows() {
     );
     child.stdout("첫 줄\nsecond line\n".as_bytes());
     wait_for(&mut app, "the text", |a| {
-        a.follow
-            .as_ref()
+        a.tool_log()
             .is_some_and(|f| f.state == FollowState::Following)
             && screen_has(a, "second line")
     });
     // Esc closes the journal and the list is back
     press(&mut app, KeyCode::Esc);
-    assert!(app.follow.is_none());
+    assert!(app.tool_log().is_none());
     let s = screen(&mut app, 200, 20);
     assert!(s.contains("OpenBSD Secure Shell server"), "{s}");
     child.wait_killed();
@@ -566,7 +565,7 @@ fn another_pane_replaces_the_hidden_services_pane() {
     let (fake, _t, mut app) = env();
     let _child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
-    assert!(app.follow.is_some() && app.services.is_some());
+    assert!(app.tool_log().is_some() && app.follow.is_none());
     // (the logs keep every key: only the action gets another pane up)
     app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.services.is_none() && app.follow.is_none());
@@ -583,8 +582,8 @@ fn the_list_is_not_asked_while_the_journal_hides_the_pane_and_is_again_after() {
     let (fake, _t, mut app) = env();
     let child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
-    assert!(app.follow.is_some());
-    // the pane saw the follow on the next tick
+    assert!(app.tool_log().is_some());
+    // the pane saw the log on the next tick
     app.tick();
     std::thread::sleep(Duration::from_millis(100));
     app.tick();

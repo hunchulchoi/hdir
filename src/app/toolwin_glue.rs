@@ -2,13 +2,13 @@
 //! and how it is drawn. A tool window lies over both panels and takes all
 //! keys until it is closed.
 
+use super::leader_glue::HELD_GAP;
 use super::*;
 use crate::toolwin::{self, Kind, MODAL_MIN_HEIGHT, MODAL_MIN_WIDTH};
 use unicode_width::UnicodeWidthStr;
 
 impl App {
-    /// The tool window on screen. A log follow takes the place of the one
-    /// its logs were opened from.
+    /// The tool window on screen.
     pub(super) fn tool_window(&self) -> Option<Kind> {
         if self.du.is_some() {
             Some(Kind::DiskUsage)
@@ -16,8 +16,6 @@ impl App {
             Some(Kind::FailureLog)
         } else if self.monitor.is_some() {
             Some(Kind::Monitor)
-        } else if self.follow.is_some() {
-            None
         } else if self.docker.is_some() {
             Some(Kind::Docker)
         } else if self.services.is_some() {
@@ -28,6 +26,25 @@ impl App {
             Some(Kind::Git)
         } else {
             None
+        }
+    }
+
+    /// The log that is followed inside the window on screen.
+    pub(super) fn tool_log(&self) -> Option<&FollowPane> {
+        match self.tool_window()? {
+            Kind::Docker => self.docker.as_ref()?.log.as_ref(),
+            Kind::Services => self.services.as_ref()?.log.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Back from the log to the list of its window; its process ends.
+    pub(super) fn close_tool_log(&mut self) {
+        if let Some(p) = self.docker.as_mut() {
+            p.log = None;
+        }
+        if let Some(p) = self.services.as_mut() {
+            p.log = None;
         }
     }
 
@@ -108,13 +125,9 @@ impl App {
         }
     }
 
-    /// Something is being typed, or asked, in a tool window or in the logs of
-    /// one of its rows: nothing may take the terminal from under it.
+    /// Something is being typed, or asked, in a tool window: nothing may take
+    /// the terminal from under it.
     pub(super) fn tool_busy(&self) -> bool {
-        let logs = self.docker.is_some() || self.services.is_some();
-        if logs && self.follow.as_ref().is_some_and(|f| f.typing()) {
-            return true;
-        }
         self.tool_window().is_some()
             && (self.pane_typing()
                 || self.cron_form.is_some()
@@ -195,7 +208,7 @@ impl App {
         let taken_by_the_menu = matched == 0
             && typed.is_some_and(|c| {
                 self.leader.as_ref().is_some_and(|(ctx, _)| {
-                    let menu = self.settings.leader.menu_for(*ctx);
+                    let menu = self.leader_group(*ctx);
                     menu.is_some_and(|m| m.get(c).is_some())
                 })
             });
@@ -224,7 +237,87 @@ impl App {
         }
     }
 
+    /// An entry of the log's leader menu.
+    pub(super) fn tool_log_action(&mut self, action: Action) {
+        let log = match self.tool_window() {
+            Some(Kind::Docker) => self.docker.as_mut().and_then(|p| p.log.as_mut()),
+            Some(Kind::Services) => self.services.as_mut().and_then(|p| p.log.as_mut()),
+            _ => None,
+        };
+        if let Some(log) = log {
+            log.apply(action);
+        }
+    }
+
+    /// Start the stream of the ended log anew, as Esc and Enter would.
+    fn follow_tool_log_again(&mut self) {
+        match self.tool_window() {
+            Some(Kind::Docker) => {
+                if let Some((id, name)) = self.docker.as_ref().and_then(|p| p.log_of.clone()) {
+                    self.open_docker_logs(&id, &name);
+                }
+            }
+            Some(Kind::Services) => {
+                let of = self.services.as_ref().and_then(|p| p.log_of.clone());
+                if let Some((scope, unit)) = of {
+                    self.open_services_logs(scope, &unit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The keys of a log inside a window: the follow view's, but `f` is the
+    /// window's size as in the list, and no key goes anywhere else.
+    fn handle_tool_log_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self.tool_log().is_some_and(|l| l.ended() && !l.typing())
+        {
+            // A held Enter would start stream after stream on a log that fails
+            // at once. Most terminals send its repeats as presses.
+            let now = (self.mono)();
+            let held = key.kind == KeyEventKind::Repeat
+                || self
+                    .tool_log_enter
+                    .is_some_and(|last| now.saturating_duration_since(last) < HELD_GAP);
+            self.tool_log_enter = Some(now);
+            if !held {
+                self.follow_tool_log_again();
+            }
+            return;
+        }
+        let typing = self.tool_log().is_some_and(FollowPane::typing);
+        if !typing && self.open_leader(&key, Context::Follow) {
+            return;
+        }
+        let size_key = key.code == KeyCode::Char('f')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let parts = match self.tool_window() {
+            Some(Kind::Docker) => self.docker.as_mut().map(|p| (&mut p.log, &mut p.full)),
+            Some(Kind::Services) => self.services.as_mut().map(|p| (&mut p.log, &mut p.full)),
+            _ => None,
+        };
+        let Some((log, full)) = parts else {
+            return;
+        };
+        let Some(pane) = log.as_mut() else {
+            return;
+        };
+        if size_key && !pane.typing() {
+            *full = !*full;
+        } else if pane.key_inside(key, &self.settings.keymap) == follow_view::Outcome::Close {
+            *log = None;
+        }
+    }
+
     pub(super) fn handle_tool_key(&mut self, kind: Kind, key: KeyEvent) {
+        if self.tool_log().is_some() {
+            self.handle_tool_log_key(key);
+            return;
+        }
         match kind {
             Kind::DiskUsage => self.handle_du_key(key),
             Kind::Monitor => self.handle_monitor_key(key),
@@ -240,6 +333,9 @@ impl App {
     fn tool_hint(&self, kind: Kind, width: usize) -> String {
         let km = &self.settings.keymap;
         let menu = self.settings.leader.keys.first().copied();
+        if self.tool_log().is_some() {
+            return follow_view::hint_inside(km, width, menu);
+        }
         match kind {
             Kind::DiskUsage => {
                 du_view::hint(km, width, self.du.as_ref().is_some_and(DuPane::inside))
@@ -316,12 +412,18 @@ impl App {
             }
             Kind::Docker => {
                 if let Some(p) = self.docker.as_mut() {
-                    crate::docker_view::render(frame, area, p, theme, &hint);
+                    match p.log.as_mut() {
+                        Some(log) => follow_view::render(frame, area, log, theme, &hint),
+                        None => crate::docker_view::render(frame, area, p, theme, &hint),
+                    }
                 }
             }
             Kind::Services => {
                 if let Some(p) = self.services.as_mut() {
-                    crate::services_view::render(frame, area, p, theme, &hint);
+                    match p.log.as_mut() {
+                        Some(log) => follow_view::render(frame, area, log, theme, &hint),
+                        None => crate::services_view::render(frame, area, p, theme, &hint),
+                    }
                 }
             }
             Kind::Cron => {

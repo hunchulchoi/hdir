@@ -339,27 +339,97 @@ pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
     a
 }
 
-/// What is in the folder `path` of `commit`, as a checkout would write it:
-/// with the objects that stand in for others.
+/// Asks with `ask` for changed paths, as `--raw -z` tells them: with the
+/// objects that stand in for others, as a write uses them.
+pub fn raw_args(top: &Path, filters: &[String], ask: &[&str]) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.retain(|arg| arg != "--no-replace-objects");
+    a.extend(words([ask[0], "--raw", "-z", "--no-renames"]));
+    a.extend(words(["--ignore-submodules=all", "--no-abbrev"]));
+    a.extend(ask[1..].iter().map(OsString::from));
+    // (a file may have the name of a commit)
+    a.push("--".into());
+    a
+}
+
+/// A path in the answer to [`raw_args`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raw {
+    /// The mode and the content before and after: a mode of `000000` is
+    /// "not there".
+    pub old: (Vec<u8>, Vec<u8>),
+    pub new: (Vec<u8>, Vec<u8>),
+    pub path: Vec<u8>,
+}
+
+impl Raw {
+    pub fn gone(&self) -> bool {
+        self.new.0 == b"000000"
+    }
+}
+
+/// `None`: not as git writes it.
+pub fn parse_raw(out: &[u8]) -> Option<Vec<Raw>> {
+    let mut parts = out.split(|b| *b == 0).filter(|p| !p.is_empty());
+    let mut all = Vec::new();
+    while let Some(head) = parts.next() {
+        let head = head.strip_prefix(b":")?;
+        let words: Vec<_> = head.split(|b| *b == b' ').map(<[u8]>::to_vec).collect();
+        let [a, b, c, d, _] = <[Vec<u8>; 5]>::try_from(words).ok()?;
+        all.push(Raw {
+            old: (a, c),
+            new: (b, d),
+            path: parts.next()?.to_vec(),
+        });
+    }
+    Some(all)
+}
+
+/// All files of `commit`, by name.
+pub fn names_args(top: &Path, commit: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.retain(|arg| arg != "--no-replace-objects");
+    a.extend(words([
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        commit.as_str(),
+    ]));
+    a
+}
+
+/// The tracked files, each with a letter: a small one is "assume unchanged".
+pub fn marked_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["ls-files", "-v", "-z", "--", "."]));
+    a
+}
+
+/// What is in the folder `path` of `commit` (empty: in its top), as a checkout
+/// would write it: with the objects that stand in for others.
 pub fn folder_args(top: &Path, commit: &Oid, path: &OsStr) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
     a.retain(|arg| arg != "--no-replace-objects");
     a.extend(words(["ls-tree", "-z", commit.as_str(), "--"]));
-    let mut path = path.to_owned();
-    path.push("/");
-    a.push(path);
+    if !path.is_empty() {
+        let mut path = path.to_owned();
+        path.push("/");
+        a.push(path);
+    }
     a
 }
 
-/// The names of the files in the answer to [`folder_args`].
-pub fn parse_folder(out: &[u8]) -> Vec<String> {
-    let name = |r: &[u8]| {
+/// The type (`blob`, `tree`, `commit`) and the name of all that the answer to
+/// [`folder_args`] has. A link is a `blob`.
+pub fn parse_folder(out: &[u8]) -> Vec<(String, String)> {
+    let entry = |r: &[u8]| {
         let tab = r.iter().position(|b| *b == b'\t')?;
-        let is_file = r[..tab].split(|b| *b == b' ').nth(1) == Some(b"blob");
-        let last = r[tab + 1..].rsplit(|b| *b == b'/').next();
-        last.filter(|_| is_file).map(text)
+        let kind = r[..tab].split(|b| *b == b' ').nth(1)?;
+        let last = r[tab + 1..].rsplit(|b| *b == b'/').next()?;
+        Some((text(kind), text(last)))
     };
-    records(out, false).filter_map(name).collect()
+    records(out, false).filter_map(entry).collect()
 }
 
 /// Says something when a branch or a tag has `commit`.

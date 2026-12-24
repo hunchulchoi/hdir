@@ -915,6 +915,12 @@ impl Follow {
         self.query.as_ref().map(|(q, _)| q.as_str())
     }
 
+    /// Forget the search: no hit is marked any more.
+    pub fn clear_search(&mut self) {
+        self.query = None;
+        self.match_seq = None;
+    }
+
     pub fn search_ranges(&self, text: &str) -> Vec<Range<usize>> {
         self.query
             .as_ref()

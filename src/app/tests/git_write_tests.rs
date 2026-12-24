@@ -363,8 +363,8 @@ fn a_submodule_and_the_other_lists_say_why_not() {
     for list in ['h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
-        // (`a` in the branches makes one)
-        for c in ['t', 'a'].into_iter().filter(|c| (list, *c) != ('b', 'a')) {
+        // (`a` in the branches and the stashes makes one)
+        for c in ['t', 'a'].into_iter().filter(|c| list == 'h' || *c != 'a') {
             press(&mut app, KeyCode::Char(c));
             assert!(says(&app).contains("변경 목록"), "{list}{c} {}", says(&app));
             assert!(!app.git_write.running());
@@ -1569,7 +1569,8 @@ fn changes_that_would_be_overwritten_are_named() {
     wait_for(&mut app, "the box", |a| a.fail_box_visible());
     let shown = screen(&mut app, 120, 30);
     assert!(shown.contains("전환하지 못함"), "{shown}");
-    assert!(shown.contains("stash 하세요"), "{shown}");
+    assert!(shown.contains("stash 목록(s)"), "{shown}");
+    assert!(shown.contains("직접 옮기거나"), "{shown}");
     assert_eq!(on(d), "main");
 }
 
@@ -1644,6 +1645,90 @@ fn the_hint_and_the_menu_have_the_branch_keys() {
     assert_eq!(on(tmp.path()), "other");
 }
 
+fn stashes(app: &mut App) {
+    press(app, KeyCode::Char('s'));
+    loaded(app);
+}
+
+fn stashed(dir: &Path) -> usize {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir).args(["stash", "list"]);
+    let out = cmd.output().unwrap().stdout;
+    String::from_utf8(out).unwrap().lines().count()
+}
+
+#[test]
+fn changes_are_stashed_taken_out_and_dropped() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(d, "new", "1\n");
+    let mut app = open(d);
+    stashes(&mut app);
+    shows(&mut app, 40, 24, "u 꺼내기");
+    // Hangul is told of, and does nothing
+    for key in ['ㅁ', 'ㅇ', 'ㅕ'] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.hangul_notice.is_some(), "{key}");
+        assert!(app.dialog.is_none() && !app.git_write.running(), "{key}");
+        app.hangul_notice = None;
+        super::git_pane::later(&mut app);
+    }
+    press(&mut app, KeyCode::Char('a'));
+    super::git_pane::later(&mut app);
+    typed(&mut app, "한글 w");
+    press(&mut app, KeyCode::Enter);
+    // there is an untracked file: that one too?
+    for w in [120, 80, 40] {
+        let shown = screen(&mut app, w, 24);
+        assert!(shown.contains("추적 안 하는"), "{shown}");
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert_eq!(says(&app), "stash에 넣음: 한글 w");
+    assert_eq!(short(d), ["?? new"]);
+    assert_eq!(stashed(d), 1);
+    stand_on(&mut app, "한글 w");
+    hit(&mut app, 'u');
+    assert!(says(&app).contains("꺼냄"), "{}", says(&app));
+    assert_eq!((short(d).len(), stashed(d)), (4, 0));
+    // dropping one asks, and Cancel comes first
+    git(d, &["stash", "push", "-q", "-m", "old"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+        stand_on(&mut app, "old");
+        press(&mut app, key);
+        shows(&mut app, 80, 24, "버릴까요");
+        shows(&mut app, 40, 24, "버릴까요");
+        super::git_pane::later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(stashed(d), 1);
+    }
+    press(&mut app, KeyCode::Char('d'));
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("git stash apply"), "{}", says(&app));
+    assert_eq!(stashed(d), 0);
+}
+
+#[test]
+fn a_conflict_shows_the_changes_and_keeps_the_stash() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    write(d, "a", "mine\n");
+    git(d, &["stash", "push", "-q", "-m", "x"]);
+    git(d, &["switch", "-q", "other"]);
+    let mut app = open(d);
+    stashes(&mut app);
+    shows(&mut app, 160, 24, "u 꺼내기 · a 넣기 · d 버리기");
+    stand_on(&mut app, "stash@{0}");
+    hit(&mut app, 'u');
+    assert!(says(&app).contains("충돌 1개"), "{}", says(&app));
+    assert_eq!(stashed(d), 1);
+    shows(&mut app, 120, 24, "충돌 (1)");
+}
+
 /// The other branch has a file where the panel's folder was.
 #[test]
 fn a_panel_leaves_a_folder_that_is_a_file_on_the_other_branch() {
@@ -1689,4 +1774,78 @@ fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
     assert!(!app.has_pending_edit() && app.git_write.editing.is_none());
     form(&mut app);
     assert_eq!(text_of(&app).0, "one", "the text is kept");
+}
+
+/// The job list opens over git's work, and closes when that has a question.
+fn kept_waiting(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(app.job_list.is_some());
+    wait_for(app, "git", |a| !a.git_write.running());
+    app.tick();
+    assert!(app.dialog.is_none());
+    super::git_pane::later(app);
+    press(app, KeyCode::Esc);
+    assert!(app.job_list.is_none());
+}
+
+/// The same for both ways of a stash.
+#[test]
+fn a_question_about_a_stash_that_had_to_wait_is_dropped_and_told() {
+    for take in [false, true] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        write(d, "there/b", "1\n");
+        commit_all(d, "hooks");
+        write(d, "a", "333\n");
+        if take {
+            git(d, &["stash", "push", "-q", "-m", "old"]);
+        }
+        git(d, &["config", "core.hooksPath", "there"]);
+        let before = (short(d), stashed(d));
+        let mut app = open(d);
+        stashes(&mut app);
+        let start = |app: &mut App| {
+            if take {
+                stand_on(app, "old");
+                press(app, KeyCode::Char('u'));
+            } else {
+                press(app, KeyCode::Char('a'));
+                super::git_pane::later(app);
+                typed(app, "x");
+                press(app, KeyCode::Enter);
+            }
+        };
+        start(&mut app);
+        kept_waiting(&mut app);
+        wait_for(&mut app, "the line", |a| says(a).contains("stash하지 않음"));
+        assert!(app.dialog.is_none());
+        // and not later either
+        app.tick();
+        assert!(app.dialog.is_none());
+        assert_eq!((short(d), stashed(d)), before, "take: {take}");
+        // with no window between it asks
+        super::git_pane::later(&mut app);
+        start(&mut app);
+        done(&mut app);
+        assert!(app.dialog.is_some(), "take: {take}");
+    }
+}
+
+/// Asked minutes later, nobody would know what a question is about.
+#[test]
+fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    git(d, &["config", "core.hooksPath", "there"]);
+    let mut app = open(d);
+    branches(&mut app);
+    stand_on(&mut app, "other · ");
+    press(&mut app, KeyCode::Char('u'));
+    kept_waiting(&mut app);
+    wait_for(&mut app, "the line", |a| says(a).contains("전환하지 않음"));
+    assert!(app.dialog.is_none());
+    assert_eq!(on(d), "main");
+    // with no window between it asks
+    hit(&mut app, 'u');
+    assert!(app.dialog.is_some());
 }
