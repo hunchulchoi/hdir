@@ -219,7 +219,8 @@ fn for_the_shell(path: &str) -> String {
     }
 }
 
-use super::{Fate, Watch, all, fits, for_the_shell, no_device};
+#[cfg(windows)]
+pub use win::{limit, recycle};
 
 #[cfg(windows)]
 mod win {
@@ -239,7 +240,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Watch, all, for_the_shell, no_device};
+    use super::{Fate, Watch, all, fits, for_the_shell, no_device};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
