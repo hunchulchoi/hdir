@@ -57,12 +57,6 @@ pub enum PanelMode {
 pub enum OtherView {
     QuickView,
     Follow,
-    DiskUsage,
-    Monitor,
-    Docker,
-    Services,
-    Cron,
-    Git,
 }
 
 /// Where the [`OtherView`] is drawn.
@@ -215,25 +209,8 @@ fn split(screen: Mode, body: Rect) -> [Rect; 2] {
 mod tests {
     use super::*;
 
-    const VIEWS: [OtherView; 8] = [
-        OtherView::QuickView,
-        OtherView::Follow,
-        OtherView::DiskUsage,
-        OtherView::Monitor,
-        OtherView::Docker,
-        OtherView::Services,
-        OtherView::Cron,
-        OtherView::Git,
-    ];
-    const PANES: [OtherView; 7] = [
-        OtherView::Follow,
-        OtherView::DiskUsage,
-        OtherView::Monitor,
-        OtherView::Docker,
-        OtherView::Services,
-        OtherView::Cron,
-        OtherView::Git,
-    ];
+    const VIEWS: [OtherView; 2] = [OtherView::QuickView, OtherView::Follow];
+    const PANES: [OtherView; 1] = [OtherView::Follow];
 
     fn body(width: u16) -> Rect {
         Rect::new(0, 3, width, 20)
@@ -534,7 +511,7 @@ mod tests {
         assert_eq!(two.panel_at(39, 5), Some(0));
         assert_eq!(two.panel_at(40, 5), Some(1));
         let side = compute(&Input {
-            view: Some(OtherView::Monitor),
+            view: Some(OtherView::Follow),
             ..input(81)
         });
         assert_eq!(side.panel_at(40, 5), None);

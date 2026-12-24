@@ -1,0 +1,1485 @@
+//! HDIR-335: the six tool windows are windows over both panels. One table of
+//! them, and what each must do.
+
+use super::job_window::{Gate, advance, fake_mono, tick_until, wait_reached};
+use super::*;
+use crate::cron_run::fake::Fake as FakeCron;
+use crate::docker_run::fake::Fake as FakeDocker;
+use crate::git_run::testrepo::{commit_all, reader, repo, write};
+use crate::i18n::{Lang, with_lang};
+use crate::monitor_view::Tab as MonitorTab;
+use crate::platform::same_dir;
+use crate::services_run::fake::Fake as FakeSystemd;
+use crate::toolwin::Kind;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const AFTER: u64 = 500;
+
+/// Both panels in temporary folders (the left one a repository with history
+/// and a folder to descend into), and fakes for everything else.
+struct Env {
+    src: TempDir,
+    _dst: TempDir,
+    _backups: TempDir,
+    docker: Arc<FakeDocker>,
+    services: Arc<FakeSystemd>,
+    app: App,
+}
+
+fn env() -> Env {
+    let src = repo().expect("git is needed");
+    let d = src.path();
+    write(d, "a.txt", "A");
+    write(d, "b.txt", "B");
+    write(d, "sub/deep.txt", "deep");
+    commit_all(d, "one");
+    write(d, "a.txt", "AA");
+    let dst = tempfile::tempdir().unwrap();
+    fs::write(dst.path().join("b.txt"), "OLD").unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    let docker = FakeDocker::listing(&format!(
+        "{{\"ID\":\"{}\",\"Names\":\"web\",\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up\"}}\n",
+        "a".repeat(12)
+    ));
+    let services = FakeSystemd::listing("ssh.service loaded active running Secure Shell\n");
+    let mut app = App::new(d.to_path_buf(), dst.path().to_path_buf());
+    app.git_reader = Some(Arc::new(reader()));
+    app.cron_local = Some(FakeCron::with("1 * * * * a\n"));
+    app.cron_backups = Some(backups.path().to_path_buf());
+    app.docker_local = Some(docker.clone());
+    app.services_local = Some(services.clone());
+    app.monitor_tab = MonitorTab::Processes;
+    app.mono = fake_mono;
+    app.ask_guard = Duration::from_millis(400);
+    app.ask_idle = Some(Duration::from_secs(1));
+    app.job_window_after = Some(Duration::from_millis(AFTER));
+    Env {
+        src,
+        _dst: dst,
+        _backups: backups,
+        docker,
+        services,
+        app,
+    }
+}
+
+fn action(kind: Kind) -> Action {
+    match kind {
+        Kind::Git => Action::Git,
+        Kind::Cron => Action::Cron,
+        Kind::Docker => Action::Docker,
+        Kind::Services => Action::Services,
+        Kind::Monitor => Action::Monitor,
+        Kind::DiskUsage => Action::DiskUsage,
+    }
+}
+
+fn loading(app: &App) -> bool {
+    app.docker.as_ref().is_some_and(|p| p.loading())
+        || app.services.as_ref().is_some_and(|p| p.loading())
+        || app.cron.as_ref().is_some_and(|p| p.loading())
+        || app.git.as_ref().is_some_and(|p| p.loading())
+        || app.du.as_ref().is_some_and(DuPane::running)
+}
+
+fn settle(app: &mut App) {
+    tick_until(app, "the window has read", |a| !loading(a));
+}
+
+/// A screen of `w` x `h` with the window of `kind` on it.
+fn open_at(kind: Kind, w: u16, h: u16) -> Env {
+    let mut e = env();
+    draw_text(&mut e.app, w, h);
+    e.app.panel_action(action(kind));
+    settle(&mut e.app);
+    assert_eq!(e.app.tool_window(), Some(kind));
+    e
+}
+
+fn full_by_default(kind: Kind) -> bool {
+    matches!(kind, Kind::Git | Kind::Cron | Kind::Docker)
+}
+
+/// The windows with a filter. Cron and disk usage have none.
+fn has_filter(kind: Kind) -> bool {
+    !matches!(kind, Kind::Cron | Kind::DiskUsage)
+}
+
+/// Goes into the window's inner view; false: it has none. Docker and
+/// services: the logs. Git: a commit. Disk usage: a folder. Cron: the form.
+fn enter_inner(e: &mut Env, kind: Kind) -> bool {
+    match kind {
+        Kind::Docker | Kind::Services => {
+            let child = match kind {
+                Kind::Docker => e.docker.streams.child(),
+                _ => e.services.streams.child(),
+            };
+            std::mem::forget(child);
+            press(&mut e.app, KeyCode::Enter);
+        }
+        Kind::Git => {
+            press(&mut e.app, KeyCode::Char('h'));
+            settle(&mut e.app);
+            press(&mut e.app, KeyCode::Enter);
+            settle(&mut e.app);
+        }
+        Kind::DiskUsage => {
+            // the biggest comes first: `.git`, a folder
+            press(&mut e.app, KeyCode::Home);
+            press(&mut e.app, KeyCode::Enter);
+            settle(&mut e.app);
+        }
+        Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
+        Kind::Monitor => return false,
+    }
+    assert!(inside(e, kind), "{kind:?}: no inner view");
+    true
+}
+
+fn inside(e: &mut Env, kind: Kind) -> bool {
+    match kind {
+        Kind::Docker | Kind::Services => e.app.follow.is_some(),
+        Kind::Git => draw_text(&mut e.app, 120, 40).contains("Esc 위로"),
+        Kind::DiskUsage => {
+            let top = src_dir(e);
+            e.app.du.as_ref().is_some_and(|p| !same_dir(&p.root, &top))
+        }
+        Kind::Cron => e.app.cron_form.is_some(),
+        Kind::Monitor => false,
+    }
+}
+
+fn filter_of(app: &App, kind: Kind) -> String {
+    match kind {
+        Kind::Docker => app.docker.as_ref().unwrap().filter().to_string(),
+        Kind::Services => app.services.as_ref().unwrap().filter().to_string(),
+        Kind::Monitor => app.monitor.as_ref().unwrap().filter().to_string(),
+        Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
+        Kind::Cron | Kind::DiskUsage => String::new(),
+    }
+}
+
+#[test]
+fn toolwin_table_default_size_at_120x40_and_79x30() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let e = open_at(kind, 120, 40);
+            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} at 120");
+            let e = open_at(kind, 79, 30);
+            assert!(e.app.tool_full(), "{kind:?} at 79");
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_f_toggles_and_the_size_is_remembered() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            let first = e.app.tool_full();
+            press(&mut e.app, KeyCode::Char('f'));
+            assert_eq!(e.app.tool_full(), !first, "{kind:?}: f");
+            press(&mut e.app, KeyCode::Char('f'));
+            assert_eq!(e.app.tool_full(), first, "{kind:?}: f again");
+            press(&mut e.app, KeyCode::Char('f'));
+            e.app.panel_action(action(kind));
+            assert_eq!(e.app.tool_window(), None, "{kind:?}: closed");
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            assert_eq!(e.app.tool_full(), !first, "{kind:?}: reopened");
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_f_under_80_columns_changes_nothing() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 79, 30);
+            press(&mut e.app, KeyCode::Char('f'));
+            assert!(e.app.tool_full(), "{kind:?}");
+            draw_text(&mut e.app, 120, 40);
+            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} widened");
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            for toggled in [false, true] {
+                let mut e = open_at(kind, 120, 40);
+                if toggled {
+                    press(&mut e.app, KeyCode::Char('f'));
+                }
+                let full = e.app.tool_full();
+                let same = |app: &App, when: &str| {
+                    assert_eq!(app.tool_window(), Some(kind), "{kind:?}: {when}");
+                    assert_eq!(app.tool_full(), full, "{kind:?}: {when}");
+                };
+                if has_filter(kind) {
+                    // typed, and kept with Enter: Esc clears either first
+                    for keep in [false, true] {
+                        type_text(&mut e.app, "/s");
+                        if keep {
+                            press(&mut e.app, KeyCode::Enter);
+                        }
+                        assert_eq!(filter_of(&e.app, kind), "s", "{kind:?}");
+                        press(&mut e.app, KeyCode::Esc);
+                        same(&e.app, "filter cleared");
+                        assert_eq!(filter_of(&e.app, kind), "", "{kind:?}");
+                    }
+                }
+                if enter_inner(&mut e, kind) {
+                    press(&mut e.app, KeyCode::Esc);
+                    settle(&mut e.app);
+                    assert!(!inside(&mut e, kind), "{kind:?}: left the inner view");
+                    same(&e.app, "inner view left");
+                }
+                press(&mut e.app, KeyCode::Esc);
+                assert_eq!(e.app.tool_window(), None, "{kind:?}: closed");
+                assert!(e.app.follow.is_none(), "{kind:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_has_no_panel_focus_keys() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            let before = (e.app.active, e.app.panels[0].cursor, e.app.panels[1].cursor);
+            for key in [
+                KeyCode::Tab,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::BackTab,
+            ] {
+                press(&mut e.app, key);
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {key:?}");
+                assert!(e.app.dialog.is_none(), "{kind:?} {key:?}");
+                assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} {key:?}");
+                // the next key is still the window's
+                press(&mut e.app, KeyCode::Down);
+                let now = (e.app.active, e.app.panels[0].cursor, e.app.panels[1].cursor);
+                assert_eq!(now, before, "{kind:?} {key:?}");
+            }
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(!text.contains("Tab 패널"), "{kind:?}\n{text}");
+            assert!(
+                text.contains("f 전체") || text.contains("f:전체"),
+                "{kind:?}\n{text}"
+            );
+        }
+    });
+}
+
+/// A copy of a.txt and b.txt held in a.txt; b.txt will ask.
+fn copying(e: &mut Env) -> Gate {
+    let gate = Gate::hook(&mut e.app);
+    for name in ["a.txt", "b.txt"] {
+        let i = e.app.panels[0]
+            .entries
+            .iter()
+            .position(|x| x.name == name)
+            .unwrap();
+        e.app.panels[0].cursor = i;
+        press(&mut e.app, KeyCode::Char(' '));
+    }
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    wait_reached(&mut e.app, &gate.reached);
+    gate
+}
+
+fn asks(app: &App) -> bool {
+    matches!(app.dialog, Some((_, PendingAction::Conflict)))
+}
+
+/// The window of `kind` opened over a job that is under way.
+fn over_a_job(kind: Kind) -> (Env, Gate) {
+    let mut e = env();
+    draw_text(&mut e.app, 120, 40);
+    let gate = copying(&mut e);
+    e.app.panel_action(action(kind));
+    settle(&mut e.app);
+    (e, gate)
+}
+
+#[test]
+fn toolwin_table_the_job_window_opens_over_it() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let (mut e, gate) = over_a_job(kind);
+            advance(AFTER);
+            e.app.tick();
+            assert!(e.app.job_window().is_some(), "{kind:?}");
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains("x·Del"), "{kind:?}\n{text}");
+            // its keys are the topmost one's
+            advance(401);
+            press(&mut e.app, KeyCode::Esc);
+            assert_eq!(e.app.job_window(), None, "{kind:?}");
+            assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+            drop(gate);
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_no_job_window_while_typing() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let (mut e, gate) = over_a_job(kind);
+            if has_filter(kind) {
+                type_text(&mut e.app, "/s");
+            } else if kind == Kind::Cron {
+                press(&mut e.app, KeyCode::Char('a'));
+            } else {
+                continue;
+            }
+            advance(AFTER * 4);
+            e.app.tick();
+            assert_eq!(e.app.job_window(), None, "{kind:?}");
+            drop(gate);
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_a_question_opens_over_it_while_idle() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let (mut e, gate) = over_a_job(kind);
+            // a key in the window: the question is no longer the fresh one
+            press(&mut e.app, KeyCode::Down);
+            gate.release();
+            tick_until(&mut e.app, "asks or waits", |a| {
+                a.pending_conflict.is_some() || asks(a)
+            });
+            advance(1001);
+            e.app.tick();
+            assert!(asks(&e.app), "{kind:?}");
+            assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_no_question_while_typing() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let (mut e, gate) = over_a_job(kind);
+            let done = if has_filter(kind) {
+                type_text(&mut e.app, "/s");
+                vec![KeyCode::Esc]
+            } else if kind == Kind::Cron {
+                press(&mut e.app, KeyCode::Char('a'));
+                vec![KeyCode::Esc]
+            } else {
+                continue;
+            };
+            gate.release();
+            tick_until(&mut e.app, "the question waits", |a| {
+                a.pending_conflict.is_some() || asks(a)
+            });
+            advance(5000);
+            e.app.tick();
+            assert!(!asks(&e.app), "{kind:?}");
+            for key in done {
+                press(&mut e.app, key);
+            }
+            advance(1001);
+            e.app.tick();
+            assert!(asks(&e.app), "{kind:?}: asked once the input is done");
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_keys_under_a_question_never_reach_the_window() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let (mut e, gate) = over_a_job(kind);
+            press(&mut e.app, KeyCode::Down);
+            gate.release();
+            tick_until(&mut e.app, "asks or waits", |a| {
+                a.pending_conflict.is_some() || asks(a)
+            });
+            advance(1001);
+            e.app.tick();
+            assert!(asks(&e.app), "{kind:?}");
+            advance(401);
+            // Delete would remove a container or end a process
+            press(&mut e.app, KeyCode::F(8));
+            assert!(e.app.dialog.is_none(), "{kind:?}: {:?}", e.app.dialog);
+            assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+            assert!(e.app.cron_form.is_none(), "{kind:?}");
+            e.app.job.as_ref().unwrap().handle.cancel();
+            wait_idle(&mut e.app);
+        }
+    });
+}
+
+fn rows(text: &str) -> Vec<Vec<char>> {
+    // one char per cell: wide glyphs take their filler back
+    text.lines()
+        .map(|l| {
+            l.chars()
+                .flat_map(|c| {
+                    let wide = unicode_width::UnicodeWidthChar::width(c) == Some(2);
+                    std::iter::once(c).chain(wide.then_some('\0'))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn toolwin_snapshot_modal_at_120x40() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::Services, 120, 40);
+        let text = draw_text(&mut e.app, 120, 40);
+        let r = rows(&text);
+        // 108 x 36 in the middle
+        assert_eq!(
+            (r[2][6], r[2][113], r[37][6], r[37][113]),
+            ('┌', '┐', '└', '┘'),
+            "\n{text}"
+        );
+        let title: String = r[2][6..114].iter().filter(|c| **c != '\0').collect();
+        assert!(
+            title.contains("Services") || title.contains("서비스"),
+            "{title}"
+        );
+        assert!(text.contains("ssh.service"), "{text}");
+        // the panels show beside it
+        let left: String = r[5][..6].iter().collect();
+        assert!(!left.trim().is_empty(), "the panel beside it\n{text}");
+    });
+}
+
+#[test]
+fn toolwin_snapshot_full_screen_at_120x40() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::Docker, 120, 40);
+        let text = draw_text(&mut e.app, 120, 40);
+        let r = rows(&text);
+        assert_eq!(
+            (r[0][0], r[0][119], r[39][0], r[39][119]),
+            ('┌', '┐', '└', '┘'),
+            "\n{text}"
+        );
+        assert!(text.contains("web") && !text.contains("sub"), "{text}");
+    });
+}
+
+#[test]
+fn toolwin_table_the_f_key_in_korean_is_no_filter() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            press(&mut e.app, KeyCode::Char('ㄹ'));
+            assert!(e.app.hangul_notice.is_some(), "{kind:?}");
+            assert_eq!(filter_of(&e.app, kind), "", "{kind:?}");
+            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?}");
+        }
+    });
+}
+
+fn alt_j(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+}
+
+fn leader_w(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('w'));
+}
+
+type Way = (&'static str, fn(&mut App));
+
+const WAYS: [Way; 2] = [("\\ w", leader_w), ("Alt+J", alt_j)];
+
+#[test]
+fn toolwin_table_the_job_list_opens_over_it_and_esc_returns() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            for (name, way) in WAYS {
+                let mut e = open_at(kind, 120, 40);
+                press(&mut e.app, KeyCode::Char('f'));
+                let full = e.app.tool_full();
+                assert_eq!(full, !full_by_default(kind), "{kind:?}");
+                way(&mut e.app);
+                assert!(e.app.job_list.is_some(), "{kind:?} {name}");
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(text.contains("작업 목록"), "{kind:?} {name}\n{text}");
+                press(&mut e.app, KeyCode::Esc);
+                assert!(e.app.job_list.is_none(), "{kind:?} {name}");
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {name}");
+                assert_eq!(e.app.tool_full(), full, "{kind:?} {name}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_the_keys_bring_a_hidden_job_window_back() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            for (name, way) in WAYS {
+                let (mut e, gate) = over_a_job(kind);
+                advance(AFTER);
+                e.app.tick();
+                advance(401);
+                press(&mut e.app, KeyCode::Esc);
+                assert_eq!(e.app.job_window(), None, "{kind:?} {name}");
+                way(&mut e.app);
+                assert!(e.app.job_window().is_some(), "{kind:?} {name}");
+                advance(401);
+                press(&mut e.app, KeyCode::Esc);
+                assert_eq!(e.app.job_window(), None, "{kind:?} {name}");
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {name}");
+                drop(gate);
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_messages_name_the_job_keys_without_closing_first() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            assert_eq!(e.app.answer_keys(), "\\ w", "{kind:?}");
+            if has_filter(kind) {
+                type_text(&mut e.app, "/s");
+                let keys = e.app.answer_keys();
+                assert!(
+                    keys.contains("Alt+J") && !keys.contains("Esc"),
+                    "{kind:?} {keys}"
+                );
+            }
+        }
+    });
+}
+
+/// Disk usage and the monitor have no leader menu: `\` waits for its `w`,
+/// and another key does nothing in the window.
+#[test]
+fn toolwin_backslash_without_a_menu_takes_the_next_key() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::DiskUsage, Kind::Monitor] {
+            for other in [KeyCode::Char('f'), KeyCode::Esc, KeyCode::F(8)] {
+                let mut e = open_at(kind, 120, 40);
+                press(&mut e.app, KeyCode::Char('\\'));
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(text.contains("작업 목록"), "{kind:?}\n{text}");
+                press(&mut e.app, other);
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {other:?}");
+                assert!(!e.app.tool_full(), "{kind:?} {other:?}");
+                assert!(e.app.dialog.is_none(), "{kind:?} {other:?}");
+                // and the way is over
+                press(&mut e.app, KeyCode::Char('w'));
+                assert!(e.app.job_list.is_none(), "{kind:?} {other:?}");
+            }
+        }
+    });
+}
+
+/// The repository as the panels hold it: canonical, which on Windows is the
+/// long name of a temp folder given by its short one.
+fn src_dir(e: &Env) -> PathBuf {
+    crate::platform::canonicalize(e.src.path()).unwrap()
+}
+
+/// Disk usage in `sub`, its rows read. The row is found by its name: the
+/// order by size is the file system's.
+fn du_in_sub() -> Env {
+    let mut e = open_at(Kind::DiskUsage, 120, 40);
+    let sub = src_dir(&e).join("sub");
+    let on_sub = |e: &Env| {
+        let at = e.app.du.as_ref().and_then(DuPane::selected_path);
+        at.is_some_and(|p| same_dir(&p, &sub))
+    };
+    let rows = e.app.du.as_ref().map_or(0, |p| p.rows().len());
+    press(&mut e.app, KeyCode::Home);
+    for _ in 1..rows {
+        if on_sub(&e) {
+            break;
+        }
+        press(&mut e.app, KeyCode::Down);
+    }
+    assert!(on_sub(&e), "no row for sub");
+    press(&mut e.app, KeyCode::Enter);
+    settle(&mut e.app);
+    assert!(e.app.du.as_ref().is_some_and(|p| same_dir(&p.root, &sub)));
+    e
+}
+
+fn panel_loaded(app: &mut App) {
+    tick_until(app, "the panel has read", |a| a.panels[0].loading.is_none());
+}
+
+#[test]
+fn toolwin_disk_usage_closes_once_the_panel_has_moved() {
+    with_lang(Lang::Ko, || {
+        let mut e = du_in_sub();
+        press(&mut e.app, KeyCode::Char('o'));
+        panel_loaded(&mut e.app);
+        assert!(same_dir(&e.app.panels[0].cwd, &src_dir(&e).join("sub")));
+        assert_eq!(e.app.tool_window(), None);
+    });
+}
+
+#[test]
+fn toolwin_disk_usage_stays_and_says_why_when_the_move_is_refused() {
+    with_lang(Lang::Ko, || {
+        let mut e = du_in_sub();
+        fs::remove_dir_all(e.src.path().join("sub")).unwrap();
+        press(&mut e.app, KeyCode::Char('o'));
+        panel_loaded(&mut e.app);
+        assert!(same_dir(&e.app.panels[0].cwd, &src_dir(&e)));
+        assert_eq!(e.app.tool_window(), Some(Kind::DiskUsage));
+        let why = e.app.status.clone().expect("a reason");
+        let text = draw_text(&mut e.app, 120, 40);
+        let start: String = why.chars().take(8).collect();
+        assert!(text.contains(&start), "{why}\n{text}");
+    });
+}
+
+/// Presses every old way to the size; none may change it.
+fn old_size_keys_do_nothing(app: &mut App, kind: Kind, extra: &[(KeyCode, KeyModifiers)]) {
+    let full = app.tool_full();
+    let check = |app: &mut App, what: &str| {
+        assert_eq!(app.tool_window(), Some(kind), "{kind:?} {what}");
+        assert_eq!(app.tool_full(), full, "{kind:?} {what}");
+    };
+    press(app, KeyCode::F(3));
+    check(app, "F3");
+    for c in ['3', 'f'] {
+        press(app, KeyCode::Char('\\'));
+        press(app, KeyCode::Char(c));
+        check(app, &format!("\\ {c}"));
+        assert!(app.leader.is_none(), "{kind:?} \\ {c}");
+    }
+    for &(code, mods) in extra {
+        app.handle_key(KeyEvent::new(code, mods));
+        check(app, "a bound key");
+    }
+    // last: where letters are a filter, `+` is one of them
+    press(app, KeyCode::Char('+'));
+    check(app, "+");
+}
+
+#[test]
+fn toolwin_table_only_f_changes_the_size() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            old_size_keys_do_nothing(&mut e.app, kind, &[]);
+        }
+        for tab in [MonitorTab::Overview, MonitorTab::Ports] {
+            let mut e = env();
+            draw_text(&mut e.app, 120, 40);
+            e.app.monitor_tab = tab;
+            e.app.panel_action(Action::Monitor);
+            old_size_keys_do_nothing(&mut e.app, Kind::Monitor, &[]);
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_config_that_binds_the_old_size_keys_loads_and_they_do_nothing() {
+    with_lang(Lang::Ko, || {
+        let cfg = tempfile::tempdir().unwrap();
+        let menus: String = ["docker", "services", "cron", "git"]
+            .iter()
+            .map(|m| format!("[keys.leader_{m}]\n3 = \"view\"\nf = \"view\"\n"))
+            .collect();
+        fs::write(
+            cfg.path().join("config.toml"),
+            format!("[keys.bind]\nview = [\"f3\", \"Ctrl+F12\"]\n{menus}"),
+        )
+        .unwrap();
+        for kind in Kind::ALL {
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            assert_eq!(e.app.settings.warnings, Vec::<String>::new());
+            draw_text(&mut e.app, 120, 40);
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            let bound = (KeyCode::F(12), KeyModifiers::CONTROL);
+            old_size_keys_do_nothing(&mut e.app, kind, &[bound]);
+        }
+    });
+}
+
+#[test]
+fn toolwin_table_the_hint_says_slash_filters() {
+    for (lang, want) in [(Lang::Ko, "거르기"), (Lang::En, "filter")] {
+        with_lang(lang, || {
+            for (kind, tab) in [
+                (Kind::Docker, MonitorTab::Processes),
+                (Kind::Services, MonitorTab::Processes),
+                (Kind::Monitor, MonitorTab::Processes),
+                (Kind::Monitor, MonitorTab::Ports),
+            ] {
+                for (w, h) in [(120, 40), (79, 30)] {
+                    let mut e = env();
+                    draw_text(&mut e.app, w, h);
+                    e.app.monitor_tab = tab;
+                    e.app.panel_action(action(kind));
+                    settle(&mut e.app);
+                    let text = draw_text(&mut e.app, w, h);
+                    assert!(
+                        text.contains(&format!("/ {want}")) || text.contains(&format!("/:{want}")),
+                        "{kind:?} {tab:?} {w}\n{text}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+fn says(text: &str, key: &str, what: &str) -> bool {
+    text.contains(&format!("{key} {what}")) || text.contains(&format!("{key}:{what}"))
+}
+
+#[test]
+fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
+    for (lang, up, close) in [(Lang::Ko, "위로", "닫기"), (Lang::En, "up", "close")] {
+        with_lang(lang, || {
+            for kind in Kind::ALL {
+                let mut e = open_at(kind, 120, 40);
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(says(&text, "Esc", close), "{kind:?}\n{text}");
+                // the form is typed in, and the monitor has nothing inside;
+                // the git list's `inside` is read off the Korean hint
+                if matches!(kind, Kind::Cron | Kind::Monitor) {
+                    continue;
+                }
+                if kind == Kind::Git {
+                    press(&mut e.app, KeyCode::Char('h'));
+                    settle(&mut e.app);
+                    press(&mut e.app, KeyCode::Enter);
+                    settle(&mut e.app);
+                } else {
+                    enter_inner(&mut e, kind);
+                }
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(says(&text, "Esc", up), "{kind:?}\n{text}");
+                press(&mut e.app, KeyCode::Esc);
+                settle(&mut e.app);
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(!says(&text, "Esc", up), "{kind:?}\n{text}");
+            }
+        });
+    }
+}
+
+#[test]
+fn toolwin_the_git_diff_says_esc_goes_up() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::Git, 120, 40);
+        press(&mut e.app, KeyCode::Enter);
+        tick_until(&mut e.app, "the diff is up", |a| a.compare.is_some());
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(says(&text, "Esc", "위로"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.compare.is_none());
+        assert_eq!(e.app.tool_window(), Some(Kind::Git));
+    });
+}
+
+/// An editor, a command line, a program and an ssh login that wait for the
+/// terminal.
+fn queue_terminal_work(app: &mut App) {
+    let cwd = app.panels[0].cwd.clone();
+    app.pending_edit = Some(EditJob {
+        argv: vec!["vim".into(), "a b.txt".into()],
+        panel: 0,
+        name: "a b.txt".into(),
+        listed: true,
+    });
+    app.pending_shell = Some(ShellJob {
+        cmd: Some("ls".into()),
+        cwd: cwd.clone(),
+        session: None,
+    });
+    app.pending_run = Some(RunJob {
+        plan: assoc::Plan::from(vec![OsString::from("open")]),
+        cwd,
+        mode: assoc::RunMode::Wait,
+        panel: 0,
+        name: "한글's.txt".into(),
+        key: "한글's.txt".into(),
+        label: "open".into(),
+        temp: None,
+    });
+    app.connecting[1] = Some(7);
+    app.pending_master.push_back(ConnectJob {
+        cancel: Default::default(),
+        unshared: None,
+        socket: None,
+        idx: 1,
+        attempt: 7,
+        kind: ConnectKind::New {
+            server: Server {
+                name: "prod".into(),
+                host: "prod".into(),
+                port: None,
+                start_path: None,
+                theme: None,
+                from_ssh_config: false,
+            },
+            path: None,
+        },
+        target: SshTarget {
+            host: "prod".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+    });
+}
+
+fn takes_the_terminal(app: &App) -> [bool; 4] {
+    [
+        app.has_pending_edit(),
+        app.has_pending_shell(),
+        app.has_pending_run(),
+        app.has_pending_master(),
+    ]
+}
+
+#[test]
+fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
+    with_lang(Lang::Ko, || {
+        let cases: [(Kind, &str, KeyCode); 9] = [
+            (Kind::Docker, "filter", KeyCode::Char('/')),
+            (Kind::Services, "filter", KeyCode::Char('/')),
+            (Kind::Monitor, "filter", KeyCode::Char('/')),
+            (Kind::Git, "filter", KeyCode::Char('/')),
+            (Kind::Cron, "form", KeyCode::Char('a')),
+            (Kind::Cron, "confirm", KeyCode::F(8)),
+            (Kind::Docker, "confirm", KeyCode::F(8)),
+            (Kind::Docker, "log filter", KeyCode::Enter),
+            (Kind::Services, "confirm", KeyCode::F(4)),
+        ];
+        for (kind, what, key) in cases {
+            let mut e = open_at(kind, 120, 40);
+            queue_terminal_work(&mut e.app);
+            assert_eq!(
+                takes_the_terminal(&e.app),
+                [true; 4],
+                "{kind:?}: an idle window holds nothing back"
+            );
+            if what == "log filter" {
+                assert!(enter_inner(&mut e, kind));
+                press(&mut e.app, KeyCode::Char('f'));
+                assert!(
+                    e.app.follow.as_ref().is_some_and(|f| f.typing()),
+                    "{kind:?}"
+                );
+            } else {
+                press(&mut e.app, key);
+            }
+            if what == "confirm" {
+                assert!(e.app.dialog.is_some(), "{kind:?}");
+            }
+            assert_eq!(takes_the_terminal(&e.app), [false; 4], "{kind:?} {what}");
+            press(&mut e.app, KeyCode::Esc);
+            assert_eq!(
+                takes_the_terminal(&e.app),
+                [true; 4],
+                "{kind:?} {what} closed"
+            );
+        }
+    });
+}
+
+/// The Git window with something staged and the commit form open in it.
+fn commit_form() -> Env {
+    let mut e = env();
+    for args in [
+        &["config", "user.name", "t"][..],
+        &["config", "user.email", "t@t"],
+        &["add", "a.txt"],
+    ] {
+        crate::gitstat::testgit::git(e.src.path(), args);
+    }
+    e.app.git_writer = Some(Arc::new(crate::git_do::Writer::alone(Duration::from_secs(
+        3600,
+    ))));
+    draw_text(&mut e.app, 120, 40);
+    e.app.panel_action(Action::Git);
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Char('c'));
+    tick_until(&mut e.app, "the form", |a| a.git_write.form.is_some());
+    e
+}
+
+#[test]
+fn toolwin_the_commit_form_takes_every_key_and_esc_closes_it_first() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        let full = e.app.tool_full();
+        for key in [
+            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
+            KeyCode::Char('w'),
+            KeyCode::Char('/'),
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::F(3),
+        ] {
+            press(&mut e.app, key);
+            assert!(e.app.git_write.form.is_some(), "{key:?}");
+            assert!(
+                e.app.leader.is_none() && e.app.job_list.is_none(),
+                "{key:?}"
+            );
+            assert_eq!(e.app.tool_full(), full, "{key:?}");
+            assert_eq!(e.app.active, 0, "{key:?}");
+        }
+        e.app
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+        assert!(e.app.job_list.is_none(), "Alt+J");
+        let title = &e.app.git_write.form.as_ref().unwrap().form.draft().title;
+        assert!(title.starts_with("f\\w/"), "{title}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.git_write.form.is_none() && e.app.dialog.is_none());
+        assert_eq!(e.app.tool_window(), Some(Kind::Git));
+        assert_eq!(e.app.tool_full(), full);
+        press(&mut e.app, KeyCode::Esc);
+        assert_eq!(e.app.tool_window(), None);
+    });
+}
+
+#[test]
+fn toolwin_terminal_work_waits_while_the_commit_form_is_open() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        queue_terminal_work(&mut e.app);
+        assert_eq!(takes_the_terminal(&e.app), [false; 4]);
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.git_write.form.is_none());
+        assert_eq!(takes_the_terminal(&e.app), [true; 4]);
+    });
+}
+
+const REFUSED: &str = "작업이 끝나면 hdir를 끝낼 수 있습니다";
+
+#[test]
+fn toolwin_the_quit_windows_lie_over_a_modal_and_take_the_keys_first() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::Services, Kind::Monitor, Kind::DiskUsage] {
+            let (mut e, gate) = over_a_job(kind);
+            assert!(!e.app.tool_full(), "{kind:?}");
+            e.app.request_quit();
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains(REFUSED), "{kind:?}\n{text}");
+            queue_terminal_work(&mut e.app);
+            assert_eq!(takes_the_terminal(&e.app), [false; 4], "{kind:?}");
+            for c in ['f', '/', 'q', '\\'] {
+                press(&mut e.app, KeyCode::Char(c));
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {c}");
+                assert!(!e.app.tool_full(), "{kind:?} {c}");
+                assert_eq!(filter_of(&e.app, kind), "", "{kind:?} {c}");
+                assert!(e.app.job_list.is_none(), "{kind:?} {c}");
+            }
+            // the red question
+            advance(1000);
+            press(&mut e.app, KeyCode::Char('X'));
+            assert!(e.app.dialog.is_some(), "{kind:?}");
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains("모든 작업을 취소하고"), "{kind:?}\n{text}");
+            assert_eq!(takes_the_terminal(&e.app), [false; 4], "{kind:?}");
+            press(&mut e.app, KeyCode::Char('f'));
+            assert!(!e.app.tool_full() && e.app.dialog.is_some(), "{kind:?}");
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.dialog.is_none(), "{kind:?}");
+            assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+            // the job keys are the refusal window's own
+            assert!(draw_text(&mut e.app, 120, 40).contains(REFUSED), "{kind:?}");
+            alt_j(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+            assert!(
+                !draw_text(&mut e.app, 120, 40).contains(REFUSED),
+                "{kind:?}"
+            );
+            press(&mut e.app, KeyCode::Esc);
+            e.app.request_quit();
+            alt_j(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+            assert!(
+                !draw_text(&mut e.app, 120, 40).contains(REFUSED),
+                "{kind:?}"
+            );
+            drop(gate);
+        }
+    });
+}
+
+#[test]
+fn toolwin_the_job_keys_work_in_the_git_diff_and_say_so() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::Git, 120, 40);
+        press(&mut e.app, KeyCode::Enter);
+        tick_until(&mut e.app, "the diff is up", |a| a.compare.is_some());
+        for (name, way) in WAYS {
+            way(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{name}");
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.job_list.is_none(), "{name}");
+            assert!(e.app.compare.is_some(), "{name}");
+        }
+        // half way: the bottom line says what is waited for, Esc drops it
+        press(&mut e.app, KeyCode::Char('\\'));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("작업 목록"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.compare.is_some());
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(says(&text, "Esc", "위로"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.compare.is_none());
+        assert_eq!(e.app.tool_window(), Some(Kind::Git));
+    });
+}
+
+#[test]
+fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
+    with_lang(Lang::Ko, || {
+        let mut e = env();
+        crate::gitstat::testgit::git(e.src.path(), &["config", "strange.key", "1"]);
+        draw_text(&mut e.app, 120, 40);
+        e.app.panel_action(Action::Git);
+        settle(&mut e.app);
+        assert!(e.app.git.as_ref().unwrap().asks());
+        queue_terminal_work(&mut e.app);
+        // the login comes by itself, the others from a key just now
+        assert_eq!(takes_the_terminal(&e.app), [true, true, true, false]);
+        e.app.tick();
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("prod") && said.contains("닫으면"), "{said}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(!e.app.git.as_ref().is_some_and(GitPane::asks));
+        assert_eq!(takes_the_terminal(&e.app), [true; 4]);
+    });
+}
+
+/// The windows with a filter, and what to type so that rows stay.
+const FILTERS: [(Kind, MonitorTab, &str); 5] = [
+    (Kind::Docker, MonitorTab::Processes, "w"),
+    (Kind::Services, MonitorTab::Processes, "s"),
+    (Kind::Monitor, MonitorTab::Processes, "a"),
+    (Kind::Monitor, MonitorTab::Ports, "1"),
+    (Kind::Git, MonitorTab::Processes, "a"),
+];
+
+fn filtering(kind: Kind, tab: MonitorTab, text: &str) -> Env {
+    let mut e = env();
+    draw_text(&mut e.app, 120, 40);
+    e.app.monitor_tab = tab;
+    e.app.panel_action(action(kind));
+    settle(&mut e.app);
+    type_text(&mut e.app, &format!("/{text}"));
+    assert!(e.app.pane_typing(), "{kind:?} {tab:?}");
+    e
+}
+
+#[test]
+fn toolwin_table_a_key_that_is_no_text_ends_the_typing_and_keeps_the_filter() {
+    with_lang(Lang::Ko, || {
+        for (kind, tab, text) in FILTERS {
+            for key in [
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::PageUp,
+                KeyCode::PageDown,
+                KeyCode::Home,
+                KeyCode::End,
+                KeyCode::Delete,
+                KeyCode::F(8),
+                KeyCode::Tab,
+            ] {
+                let mut e = filtering(kind, tab, text);
+                press(&mut e.app, key);
+                assert!(!e.app.pane_typing(), "{kind:?} {tab:?} {key:?}");
+                let kept = match (kind, tab) {
+                    (Kind::Monitor, MonitorTab::Ports) => e
+                        .app
+                        .monitor
+                        .as_ref()
+                        .map(|p| p.ports_filter().to_string())
+                        .unwrap_or_default(),
+                    _ => filter_of(&e.app, kind),
+                };
+                assert_eq!(kept, text, "{kind:?} {tab:?} {key:?}");
+            }
+            // letters and Backspace are the filter's still
+            let mut e = filtering(kind, tab, text);
+            press(&mut e.app, KeyCode::Char('z'));
+            press(&mut e.app, KeyCode::Backspace);
+            assert!(e.app.pane_typing(), "{kind:?} {tab:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_the_waiting_note_says_how_a_filter_lets_go() {
+    with_lang(Lang::Ko, || {
+        let mut e = filtering(Kind::Docker, MonitorTab::Processes, "w");
+        queue_terminal_work(&mut e.app);
+        e.app.tick();
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("필터 입력을 끝내면"), "{said}");
+        assert!(said.contains("Enter") && said.contains("Esc"), "{said}");
+    });
+}
+
+#[test]
+fn toolwin_the_help_names_f_for_the_size() {
+    with_lang(Lang::Ko, || {
+        let rows = crate::screen::pane_section().rows;
+        let keys: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::help_table::Row::Pair { key, text } => Some((key.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            keys.iter()
+                .any(|(k, t)| k == "f" && t.contains("전체 화면")),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|(k, t)| k == "+" || t.contains("F3")),
+            "{keys:?}"
+        );
+    });
+}
+
+#[test]
+fn toolwin_table_the_panels_key_list_is_not_shown_over_it() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let e = open_at(kind, 120, 40);
+            assert_eq!(e.app.hint_context(), None, "{kind:?}");
+            assert_eq!(e.app.dispatch_context(), None, "{kind:?}");
+        }
+        // the control chords for Enter still reach the window
+        for (kind, tab, text) in FILTERS {
+            let mut e = filtering(kind, tab, text);
+            e.app
+                .handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+            assert!(!e.app.pane_typing(), "{kind:?} {tab:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_nothing_pops_up_half_way_to_the_jobs() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::DiskUsage, Kind::Monitor] {
+            let (mut e, gate) = over_a_job(kind);
+            press(&mut e.app, KeyCode::Char('\\'));
+            advance(AFTER * 4);
+            e.app.tick();
+            assert_eq!(e.app.job_window(), None, "{kind:?}");
+            gate.release();
+            tick_until(&mut e.app, "asks or waits", |a| {
+                a.pending_conflict.is_some() || asks(a)
+            });
+            advance(1001);
+            e.app.tick();
+            assert!(!asks(&e.app), "{kind:?}");
+            press(&mut e.app, KeyCode::Esc);
+            advance(1001);
+            e.app.tick();
+            assert!(asks(&e.app), "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_menu_with_no_way_to_the_jobs_leaves_backslash_alone() {
+    with_lang(Lang::Ko, || {
+        let cfg = tempfile::tempdir().unwrap();
+        fs::write(
+            cfg.path().join("config.toml"),
+            "[keys.leader]\nw = \"none\"\n",
+        )
+        .unwrap();
+        for kind in [Kind::DiskUsage, Kind::Monitor] {
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            draw_text(&mut e.app, 120, 40);
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            press(&mut e.app, KeyCode::Char('\\'));
+            press(&mut e.app, KeyCode::Char('f'));
+            if kind == Kind::DiskUsage {
+                assert!(e.app.tool_full(), "`f` was eaten");
+            } else {
+                // any character is the process filter
+                assert_eq!(filter_of(&e.app, kind), "\\f", "{kind:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_question_and_the_job_window_open_over_the_git_diff() {
+    with_lang(Lang::Ko, || {
+        let diff = |e: &mut Env| {
+            press(&mut e.app, KeyCode::Enter);
+            tick_until(&mut e.app, "the diff is up", |a| a.compare.is_some());
+        };
+        let (mut e, gate) = over_a_job(Kind::Git);
+        diff(&mut e);
+        advance(AFTER);
+        e.app.tick();
+        assert!(e.app.job_window().is_some());
+        drop(gate);
+
+        let (mut e, gate) = over_a_job(Kind::Git);
+        diff(&mut e);
+        press(&mut e.app, KeyCode::Down);
+        gate.release();
+        tick_until(&mut e.app, "asks or waits", |a| {
+            a.pending_conflict.is_some() || asks(a)
+        });
+        // the user was just there: it waits, and the diff says so
+        assert!(!asks(&e.app));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("덮어쓸지"), "{text}");
+        advance(1001);
+        e.app.tick();
+        assert!(asks(&e.app));
+        advance(401);
+        press(&mut e.app, KeyCode::Esc);
+        assert!(!asks(&e.app), "the question has the keys");
+        assert!(e.app.compare.is_some(), "the diff stays under it");
+    });
+}
+
+#[test]
+fn toolwin_an_f_key_that_ends_the_typing_does_nothing_else() {
+    with_lang(Lang::Ko, || {
+        // Git: F2 stages the file under the cursor
+        let mut e = filtering(Kind::Git, MonitorTab::Processes, "a");
+        e.app.git_writer = Some(Arc::new(crate::git_do::Writer::alone(Duration::from_secs(
+            3600,
+        ))));
+        let dir = e.src.path().to_path_buf();
+        let staged = || {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["diff", "--cached", "--name-only"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        press(&mut e.app, KeyCode::F(2));
+        assert!(!e.app.pane_typing());
+        for _ in 0..50 {
+            e.app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(staged(), "", "the press that ended the typing staged");
+        press(&mut e.app, KeyCode::F(2));
+        tick_until(&mut e.app, "staged", |_| staged().contains("a.txt"));
+
+        // Docker: F8 asks about removing the container under the cursor
+        let mut e = filtering(Kind::Docker, MonitorTab::Processes, "w");
+        press(&mut e.app, KeyCode::F(8));
+        assert!(!e.app.pane_typing());
+        assert!(
+            e.app.dialog.is_none(),
+            "the press that ended the typing acted"
+        );
+        press(&mut e.app, KeyCode::F(8));
+        assert!(e.app.dialog.is_some());
+    });
+}
+
+#[test]
+fn toolwin_disk_usage_closed_by_hand_forgets_the_jump() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::DiskUsage, 120, 40);
+        press(&mut e.app, KeyCode::Char('o'));
+        assert!(e.app.window_jump.is_some(), "the panel is reading");
+        press(&mut e.app, KeyCode::Esc);
+        assert_eq!(e.app.tool_window(), None);
+        assert!(e.app.window_jump.is_none());
+    });
+}
+
+/// Keys that would act on the panel if they got to it.
+const PANEL_KEYS: [KeyCode; 7] = [
+    KeyCode::Tab,
+    KeyCode::F(8),
+    KeyCode::F(5),
+    KeyCode::F(6),
+    KeyCode::Delete,
+    KeyCode::Enter,
+    KeyCode::Tab,
+];
+
+#[test]
+fn toolwin_a_log_keeps_every_key_from_the_panel() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::Docker, Kind::Services] {
+            for ending in ["live", "ended", "gone"] {
+                let gone = Arc::new(AtomicBool::new(false));
+                let mut e = env();
+                let there = Arc::clone(&gone);
+                e.docker = FakeDocker::new(move |a| {
+                    let ps = a.first().is_some_and(|a| a == "ps");
+                    crate::testutil::ok(&if ps && !there.load(Ordering::SeqCst) {
+                        format!(
+                            "{{\"ID\":\"{}\",\"Names\":\"web\",\"State\":\"running\"}}\n",
+                            "a".repeat(12)
+                        )
+                    } else {
+                        String::new()
+                    })
+                });
+                e.app.docker_local = Some(e.docker.clone());
+                draw_text(&mut e.app, 120, 40);
+                let at = e.app.panels[0]
+                    .entries
+                    .iter()
+                    .position(|x| x.name == "a.txt")
+                    .unwrap();
+                e.app.panels[0].cursor = at;
+                e.app.panel_action(action(kind));
+                settle(&mut e.app);
+                let child = match kind {
+                    Kind::Docker => e.docker.streams.child(),
+                    _ => e.services.streams.child(),
+                };
+                press(&mut e.app, KeyCode::Enter);
+                assert!(e.app.follow.is_some(), "{kind:?}");
+                let hint = crate::follow_view::hint(&e.app.settings.keymap, 200, true);
+                assert!(!hint.contains("패널"), "{hint}");
+                if ending != "live" {
+                    gone.store(ending == "gone", Ordering::SeqCst);
+                    child.end(Some(i32::from(ending == "gone")));
+                }
+                for _ in 0..20 {
+                    e.app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let here = (
+                    e.app.active,
+                    e.app.panels[0].cursor,
+                    e.app.panels[0].cwd.clone(),
+                );
+                for key in PANEL_KEYS {
+                    press(&mut e.app, key);
+                    let what = format!("{kind:?} {ending} {key:?}");
+                    assert!(e.app.follow.is_some(), "{what}");
+                    assert!(e.app.follow_takes_keys(), "{what}");
+                    assert!(e.app.dialog.is_none(), "{what}");
+                    let now = (
+                        e.app.active,
+                        e.app.panels[0].cursor,
+                        e.app.panels[0].cwd.clone(),
+                    );
+                    assert_eq!(now, here, "{what}");
+                }
+                assert!(e.src.path().join("a.txt").exists());
+                // Enter made the log full: Esc still goes back to the list
+                press(&mut e.app, KeyCode::Esc);
+                assert!(e.app.follow.is_none(), "{kind:?} {ending}");
+                assert_eq!(e.app.tool_window(), Some(kind), "{ending}");
+                std::mem::forget(child);
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_nothing_opens_over_the_trust_screen() {
+    with_lang(Lang::Ko, || {
+        let mut e = env();
+        draw_text(&mut e.app, 120, 40);
+        let gate = copying(&mut e);
+        crate::gitstat::testgit::git(e.src.path(), &["config", "strange.key", "1"]);
+        e.app.panel_action(Action::Git);
+        settle(&mut e.app);
+        assert!(e.app.git.as_ref().is_some_and(GitPane::asks));
+        advance(AFTER * 4);
+        e.app.tick();
+        assert_eq!(e.app.job_window(), None);
+        press(&mut e.app, KeyCode::Down);
+        gate.release();
+        tick_until(&mut e.app, "asks or waits", |a| {
+            a.pending_conflict.is_some() || asks(a)
+        });
+        advance(1001);
+        e.app.tick();
+        assert!(!asks(&e.app));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("덮어쓸지"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        advance(1001);
+        e.app.tick();
+        assert!(asks(&e.app), "it opens once the screen is closed");
+    });
+}
+
+#[test]
+fn toolwin_a_small_screen_gives_it_the_whole() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            for (w, h) in [(40, 15), (20, 5), (120, 8), (120, 19)] {
+                let mut e = open_at(kind, w, h);
+                assert!(e.app.tool_full(), "{kind:?} {w}x{h}");
+                let open = draw_text(&mut e.app, w, h);
+                press(&mut e.app, KeyCode::Esc);
+                assert_eq!(e.app.tool_window(), None, "{kind:?} {w}x{h}");
+                assert_ne!(open, draw_text(&mut e.app, w, h), "{kind:?} {w}x{h}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_resize_changes_the_size_shown_and_not_the_one_kept() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::DiskUsage, Kind::Monitor, Kind::Services] {
+            let mut e = open_at(kind, 120, 40);
+            assert!(!e.app.tool_full(), "{kind:?}");
+            draw_text(&mut e.app, 120, 8);
+            assert!(e.app.tool_full(), "{kind:?}: too low for a window");
+            press(&mut e.app, KeyCode::Char('f'));
+            draw_text(&mut e.app, 120, 40);
+            assert!(!e.app.tool_full(), "{kind:?}: the size stays");
+        }
+    });
+}
+
+#[test]
+fn toolwin_the_commit_form_gets_its_own_editor_and_nothing_else_does() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        queue_terminal_work(&mut e.app);
+        assert_eq!(takes_the_terminal(&e.app), [false; 4]);
+        // as the form's editor button leaves it
+        e.app.git_write.editing = Some(tempfile::tempdir().unwrap());
+        assert_eq!(takes_the_terminal(&e.app), [true, false, false, false]);
+    });
+}

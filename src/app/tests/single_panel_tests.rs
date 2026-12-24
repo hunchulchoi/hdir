@@ -213,15 +213,15 @@ fn side_panes_take_the_whole_screen_below_the_width() {
         screen(&mut app, 70, 20);
         app.panel_action(action);
         let text = screen(&mut app, 70, 20);
-        let full = app.monitor_full() || app.du_full() || app.follow_full();
+        let full = app.tool_full() || app.follow_full();
         assert!(full, "{action:?}: {text}");
         assert!(
             !text.contains("bdir") || action == Action::DiskUsage,
             "{action:?}: {text}"
         );
-        // beside the panel from the threshold up
+        // smaller, or beside the panel, from the threshold up
         screen(&mut app, 80, 20);
-        let full = app.monitor_full() || app.du_full() || app.follow_full();
+        let full = app.tool_full() || app.follow_full();
         assert!(!full, "{action:?}");
     }
 }
@@ -230,11 +230,11 @@ fn side_panes_take_the_whole_screen_below_the_width() {
 fn a_pane_makes_way_for_the_command_line_in_one_panel_mode() {
     let (_t, mut app) = two_folders();
     screen(&mut app, 70, 20);
-    app.panel_action(Action::Monitor);
+    app.panel_action(Action::FollowLog);
     press(&mut app, KeyCode::Tab);
-    assert!(app.monitor_full(), "the whole screen without an input line");
+    assert!(app.follow_full(), "the whole screen without an input line");
     app.cmdline = Some(CmdLine::with_text("ls".into()));
-    assert!(!app.monitor_full());
+    assert!(!app.follow_full());
     let text = screen(&mut app, 70, 20);
     assert_eq!(lists(&text), (true, false), "{text}");
 }
@@ -608,20 +608,14 @@ fn a_quick_view_over_the_other_panel_asks_too() {
 
 #[test]
 fn a_side_pane_over_the_other_panel_asks_too() {
-    for action in [Action::Monitor, Action::DiskUsage, Action::FollowLog] {
-        let (_t, _cfg, mut app, _other) = alias_setup();
-        screen(&mut app, 100, 30);
-        app.panel_action(action);
-        screen(&mut app, 100, 30);
-        // the pane stays beside the panel; the keys go back to the panel
-        // (a log follow leaves them there)
-        if action != Action::FollowLog {
-            press(&mut app, KeyCode::Tab);
-        }
-        run_line(&mut app, "send");
-        assert!(app.dialog.is_some(), "{action:?}: {:?}", app.status);
-        assert_eq!(job(&mut app), None, "{action:?}");
-    }
+    let (_t, _cfg, mut app, _other) = alias_setup();
+    screen(&mut app, 100, 30);
+    // the keys stay on the panel
+    app.panel_action(Action::FollowLog);
+    screen(&mut app, 100, 30);
+    run_line(&mut app, "send");
+    assert!(app.dialog.is_some(), "{:?}", app.status);
+    assert_eq!(job(&mut app), None);
 }
 
 #[test]

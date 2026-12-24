@@ -87,7 +87,9 @@ fn calls(f: &Fake) -> Vec<Call> {
 fn the_shell_alone_runs_in_the_folder_as_it_is_spelled() {
     let (t, mut app) = fixture();
     let fake = faked(&mut app);
-    for name in ["a b", "한글", "it's \"q\"", "-dash"] {
+    // (a name on Windows has no double quote)
+    let quoted = if cfg!(windows) { "it's" } else { "it's \"q\"" };
+    for name in ["a b", "한글", quoted, "-dash"] {
         let dir = t.path().join(name);
         fs::create_dir(&dir).unwrap();
         app.panels[0].cwd = dir.clone();

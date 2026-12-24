@@ -843,10 +843,10 @@ pub(crate) fn pane_section() -> Section {
             ),
         ),
         (
-            "+",
+            "f",
             t(
-                "디스크 사용량·모니터: F3 (전체 화면)",
-                "disk usage, monitor: F3 (full screen)",
+                "디스크 사용량·모니터: 전체 화면",
+                "disk usage, monitor: full screen",
             ),
         ),
         (

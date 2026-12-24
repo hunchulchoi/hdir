@@ -912,7 +912,6 @@ fn docker_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "시작", "Start"),
-        f('3', A::View, "전체 화면", "Full screen"),
         fk(4, "중지", "Stop"),
         fk(5, "재시작", "Restart"),
         fk(6, "셸", "Shell"),
@@ -923,7 +922,6 @@ fn docker_menu() -> Group {
         kk('r', 5, "재시작", "Restart"),
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
-        named('f', A::View, "전체 화면", "Full screen"),
         named('l', A::Enter, "로그", "Logs"),
         named('x', A::Quit, "닫기", "Close"),
     ])
@@ -933,7 +931,6 @@ fn services_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "시작", "Start"),
-        f('3', A::View, "전체 화면", "Full screen"),
         fk(4, "중지", "Stop"),
         fk(5, "재시작", "Restart"),
         fk(6, "시스템/사용자", "System/user"),
@@ -942,7 +939,6 @@ fn services_menu() -> Group {
         kk('s', 4, "중지", "Stop"),
         kk('r', 5, "재시작", "Restart"),
         kk('c', 6, "시스템/사용자", "System/user"),
-        named('f', A::View, "전체 화면", "Full screen"),
         named('l', A::Enter, "로그", "Logs"),
         named('x', A::Quit, "닫기", "Close"),
     ])
@@ -952,7 +948,6 @@ fn git_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "stage 넣기/빼기", "Stage/unstage"),
-        f('3', A::View, "전체 화면", "Full screen"),
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
         fk(7, "모두 stage", "Stage all"),
@@ -968,7 +963,6 @@ fn git_menu() -> Group {
         named('e', A::Edit, "편집", "Edit"),
         named('/', A::Filter, "거르기", "Filter"),
         kk('r', 5, "새로고침", "Reload"),
-        named('f', A::View, "전체 화면", "Full screen"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }
@@ -977,7 +971,6 @@ fn cron_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "켜기/끄기", "On/off"),
-        f('3', A::View, "전체 화면", "Full screen"),
         fk(4, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
         fk(7, "추가", "Add"),
@@ -988,7 +981,6 @@ fn cron_menu() -> Group {
         kk('t', 2, "켜기/끄기", "On/off"),
         kk('d', 8, "삭제", "Delete"),
         kk('r', 5, "새로고침", "Reload"),
-        named('f', A::View, "전체 화면", "Full screen"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }
@@ -2977,6 +2969,9 @@ mod tests {
                 (A::ItemDown, "favorites only: in their menu"),
                 (A::Edit, "the drives and servers list only: in its menu"),
             ],
+            Context::Docker | Context::Services | Context::Cron | Context::Git => {
+                &[(A::View, "a tool window's size key is `f` alone")]
+            }
             _ => &[],
         }
     }
@@ -3220,7 +3215,7 @@ mod tests {
             "{f:?}"
         );
         let a = named_in(src, "Action::");
-        assert!(a.contains(&"View") && a.contains(&"Delete"), "{a:?}");
+        assert!(a.contains(&"Quit") && a.contains(&"Delete"), "{a:?}");
         // a checkout on Windows may have CRLF: the tests stay out there too
         let crlf = "KeyCode::F(2)\r\n#[cfg(test)]\r\nmod tests {\r\nKeyCode::F(3)\r\n}\r\n";
         assert_eq!(named_in(crlf, "KeyCode::F("), ["2"]);
@@ -3234,7 +3229,7 @@ mod tests {
             include_str!("monitor_view.rs"),
             include_str!("ports_view.rs"),
         ] {
-            assert!(src.contains("Char('!')") && src.contains("Char('+')"));
+            assert!(src.contains("Char('!')"));
         }
     }
 
@@ -3250,7 +3245,8 @@ mod tests {
             (Context::Cleanup, "8", act(A::Delete)),
             (Context::Cleanup, "0", act(A::Quit)),
             (Context::Docker, "2", Some(Cmd::Key(2))),
-            (Context::Docker, "3", act(A::View)),
+            (Context::Docker, "3", None),
+            (Context::Docker, "f", None),
             (Context::Docker, "4", Some(Cmd::Key(4))),
             (Context::Docker, "5", Some(Cmd::Key(5))),
             (Context::Docker, "6", Some(Cmd::Key(6))),

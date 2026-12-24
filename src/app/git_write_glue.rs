@@ -249,7 +249,7 @@ impl App {
         };
         if self.git_write.asks.is_some()
             && !elsewhere
-            && self.windows_but_git() == 0
+            && self.windows_in_the_way() == 0
             && self.leader.is_none()
         {
             let (mut order, top, end) = self.git_write.asks.take().expect("it is there");
@@ -627,6 +627,10 @@ impl App {
         let Some(Open { form, seen, top }) = self.git_write.form.take() else {
             return;
         };
+        // an editor that has not started yet has nowhere to bring the text
+        if self.git_write.editing.take().is_some() {
+            self.pending_edit = None;
+        }
         let draft = form.draft();
         if draft == Draft::default() {
             self.git_write.drafts.remove(&top);

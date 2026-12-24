@@ -124,11 +124,11 @@ pub enum Action {
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
     FollowLog,
-    /// Show what takes the disk space (ncdu style) in the other panel's
-    /// place: open or close (Alt+B).
+    /// Show what takes the disk space (ncdu style) in a tool window: open
+    /// or close (Alt+B).
     DiskUsage,
-    /// The system monitor (overview, processes, listening ports) in the
-    /// other panel's place: open or close (Alt+M). `ports` was its name when
+    /// The system monitor (overview, processes, listening ports) in a tool
+    /// window: open or close (Alt+M). `ports` was its name when
     /// it showed only the listening ports.
     #[serde(alias = "ports")]
     Monitor,
@@ -147,20 +147,18 @@ pub enum Action {
     /// `\ x b` or the palette.
     SystemMonitor,
     /// The Docker containers pane (list, logs, start / stop / restart /
-    /// remove, a shell in the container) in the other panel's place: open or
-    /// close. On a server panel it is that server's docker. No default key:
+    /// remove, a shell in the container) in a tool window: open or close. On a server panel it is that server's docker. No default key:
     /// the leader menu `\ x k` or the palette.
     Docker,
     /// The systemd services pane (units of the system or the user, journal,
-    /// start / stop / restart) in the other panel's place: open or close. On
+    /// start / stop / restart) in a tool window: open or close. On
     /// a server panel it is that server's systemd. No default key: the leader
     /// menu `\ x u` or the palette.
     Services,
-    /// The scheduled jobs pane (crontab) in the other panel's place (again:
-    /// close it). No default key: the leader menu `\ x e` or the palette.
+    /// The scheduled jobs pane (crontab) in a tool window (again: close it). No default key: the leader menu `\ x e` or the palette.
     Cron,
-    /// The Git pane (the changed files of the folder's repository) in the
-    /// other panel's place (again: close it). No default key: the leader menu
+    /// The Git pane (the changed files of the folder's repository) in a tool
+    /// window (again: close it). No default key: the leader menu
     /// `\ x g` or the palette.
     Git,
     /// Log follow pane: stop / resume following.

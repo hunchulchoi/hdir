@@ -11,8 +11,6 @@ use crate::launcher::Launcher;
 use crate::testutil::{FakeCmd, FakeStreamCmd, fail, ok, session};
 use std::sync::Mutex;
 
-const ALT: KeyModifiers = KeyModifiers::ALT;
-
 fn id(c: char) -> String {
     c.to_string().repeat(64)
 }
@@ -118,8 +116,7 @@ fn the_action_the_leader_menu_and_the_palette_open_the_pane_and_close_it() {
     press(&mut app, KeyCode::Char('\\'));
     press(&mut app, KeyCode::Char('x'));
     press(&mut app, KeyCode::Char('k'));
-    let p = app.docker.as_ref().expect("opened");
-    assert!(p.focused);
+    assert!(app.docker.is_some(), "opened");
     assert!(app.monitor.is_none() && app.du.is_none() && app.follow.is_none());
     // the same action closes it
     app.panel_action(Action::Docker);
@@ -139,14 +136,11 @@ fn the_action_the_leader_menu_and_the_palette_open_the_pane_and_close_it() {
 #[test]
 fn it_shares_the_place_with_the_other_panes_both_ways() {
     let (_f, _t, mut app) = env();
-    // the pane has the keys: the panel's key needs the focus there first
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.docker.is_none());
     app.panel_action(Action::Docker);
     assert!(app.docker.is_some() && app.monitor.is_none());
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('b'), ALT);
+    app.panel_action(Action::DiskUsage);
     assert!(app.du.is_some() && app.docker.is_none());
     app.panel_action(Action::Docker);
     assert!(app.docker.is_some() && app.du.is_none());
@@ -406,7 +400,6 @@ fn enter_opens_the_logs_in_the_follow_pane_and_they_follow() {
     assert!(app.follow.is_none());
     let s = screen(&mut app, 200, 20);
     assert!(s.contains("nginx:latest"), "{s}");
-    assert!(app.docker.as_ref().unwrap().focused);
     child.wait_killed();
 }
 
@@ -420,8 +413,8 @@ fn another_pane_replaces_the_hidden_docker_pane() {
     let _child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
     assert!(app.follow.is_some() && app.docker.is_some());
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    // (the logs keep every key: only the action gets another pane up)
+    app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.docker.is_none() && app.follow.is_none());
     // the action while the logs show closes both
     let (fake, _t, mut app) = env();
@@ -701,7 +694,8 @@ fn the_list_is_not_asked_while_the_logs_hide_the_pane_and_is_again_after() {
 fn a_finished_checksum_waits_while_the_filter_is_typed() {
     let (_fake, _t, mut app) = env();
     screen(&mut app, 160, 24);
-    assert!(app.docker_takes_keys() && !app.docker_full());
+    press(&mut app, KeyCode::Char('f'));
+    assert!(app.docker_takes_keys() && !app.tool_full());
     press(&mut app, KeyCode::Char('/'));
     assert!(app.docker.as_ref().unwrap().typing());
     app.pending_checksum.push_back((
@@ -740,8 +734,9 @@ fn a_failed_docker_action_opens_the_box() {
 #[test]
 fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
     let (_fake, _t, mut app) = env();
+    press(&mut app, KeyCode::Char('f'));
     screen(&mut app, 79, 20);
-    assert!(app.docker_full());
+    assert!(app.tool_full());
     screen(&mut app, 80, 20);
-    assert!(!app.docker_full());
+    assert!(!app.tool_full());
 }
