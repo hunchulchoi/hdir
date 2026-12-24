@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "hdir"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "ab_glyph",
  "anyhow",
