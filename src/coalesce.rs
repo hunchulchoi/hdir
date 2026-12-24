@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 /// Which messages replace each other; `None`: this one is never dropped.
 pub type KeyOf<T> = fn(&T) -> Option<u64>;
 
-/// What is kept of the older message (first) and the newer one of a key.
+/// What is kept of the older message (first) and the newer one of a key. It
+/// runs under the lock, so it is only for messages that are cheap to drop.
 pub type Merge<T> = fn(T, T) -> T;
 
 struct State<T> {
@@ -31,8 +32,10 @@ struct State<T> {
 struct Shared<T> {
     state: Mutex<State<T>>,
     came: Condvar,
+    /// The queue became empty, or the receiver went.
+    read: Condvar,
     key: KeyOf<T>,
-    merge: Merge<T>,
+    merge: Option<Merge<T>>,
 }
 
 impl<T> Shared<T> {
@@ -47,11 +50,15 @@ pub struct Receiver<T>(Arc<Shared<T>>);
 
 /// A channel where the newest message of a key replaces the queued one.
 pub fn channel<T>(key: KeyOf<T>) -> (Sender<T>, Receiver<T>) {
-    merging(key, |_, new| new)
+    with(key, None)
 }
 
 /// [`channel`] that makes one message of the two instead.
 pub fn merging<T>(key: KeyOf<T>, merge: Merge<T>) -> (Sender<T>, Receiver<T>) {
+    with(key, Some(merge))
+}
+
+fn with<T>(key: KeyOf<T>, merge: Option<Merge<T>>) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             queue: BTreeMap::new(),
@@ -61,6 +68,7 @@ pub fn merging<T>(key: KeyOf<T>, merge: Merge<T>) -> (Sender<T>, Receiver<T>) {
             heard: true,
         }),
         came: Condvar::new(),
+        read: Condvar::new(),
         key,
         merge,
     });
@@ -68,19 +76,20 @@ pub fn merging<T>(key: KeyOf<T>, merge: Merge<T>) -> (Sender<T>, Receiver<T>) {
 }
 
 impl<T> Sender<T> {
-    /// Fails when the receiver is gone.
+    /// Fails when the receiver is gone. A message it replaces is dropped after
+    /// the lock is released (it may be a long list).
     pub fn send(&self, msg: T) -> Result<(), SendError<T>> {
         let key = (self.0.key)(&msg);
         let mut s = self.0.lock();
         if !s.heard {
             return Err(SendError(msg));
         }
-        let msg = match key.and_then(|k| s.at.get(&k).copied()) {
-            Some(turn) => match s.queue.remove(&turn) {
-                Some((_, old)) => (self.0.merge)(old, msg),
-                None => msg,
-            },
-            None => msg,
+        let old = key
+            .and_then(|k| s.at.get(&k).copied())
+            .and_then(|turn| s.queue.remove(&turn));
+        let (msg, replaced) = match (old, self.0.merge) {
+            (Some((_, old)), Some(merge)) => (merge(old, msg), None),
+            (old, _) => (msg, old),
         };
         let turn = s.next;
         s.next += 1;
@@ -89,8 +98,21 @@ impl<T> Sender<T> {
         }
         s.queue.insert(turn, (key, msg));
         drop(s);
+        drop(replaced);
         self.0.came.notify_one();
         Ok(())
+    }
+}
+
+impl<T> Sender<T> {
+    /// Waits until nothing is queued; `false` when nobody will read. For a
+    /// periodic reader, which makes no new answer while one is unread.
+    pub fn wait_read(&self) -> bool {
+        let mut s = self.0.lock();
+        while s.heard && !s.queue.is_empty() {
+            s = self.0.read.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.heard
     }
 }
 
@@ -122,7 +144,10 @@ impl<T> Receiver<T> {
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let mut s = self.0.lock();
         match s.pop() {
-            Some(m) => Ok(m),
+            Some(m) => {
+                self.0.read.notify_all();
+                Ok(m)
+            }
             None if s.senders == 0 => Err(TryRecvError::Disconnected),
             None => Err(TryRecvError::Empty),
         }
@@ -133,6 +158,7 @@ impl<T> Receiver<T> {
         let mut s = self.0.lock();
         loop {
             if let Some(m) = s.pop() {
+                self.0.read.notify_all();
                 return Ok(m);
             }
             if s.senders == 0 {
@@ -157,6 +183,7 @@ impl<T> Receiver<T> {
         s.at.clear();
         let queue = std::mem::take(&mut s.queue);
         drop(s);
+        self.0.read.notify_all();
         queue.into_values().map(|(_, m)| m)
     }
 
@@ -180,6 +207,7 @@ impl<T> Drop for Receiver<T> {
         s.at.clear();
         let queue = std::mem::take(&mut s.queue);
         drop(s);
+        self.0.read.notify_all();
         drop(queue);
     }
 }
@@ -206,6 +234,54 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(7));
         tx.send(9).unwrap();
         assert_eq!(rx.try_recv(), Ok(9));
+    }
+
+    #[test]
+    fn a_sender_waits_until_the_queue_is_read_or_nobody_will() {
+        let (tx, rx) = channel(odd);
+        assert!(tx.wait_read(), "nothing queued");
+        let waiting = || {
+            tx.send(2).unwrap();
+            let tx = tx.clone();
+            let t = std::thread::spawn(move || tx.wait_read());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!t.is_finished(), "went on while unread");
+            t
+        };
+        let t = waiting();
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert!(t.join().unwrap());
+        let t = waiting();
+        drop(rx);
+        assert!(!t.join().unwrap());
+    }
+
+    /// Says on drop whether the channel's lock was free.
+    struct Probe(
+        Arc<std::sync::OnceLock<Sender<Probe>>>,
+        Arc<Mutex<Vec<bool>>>,
+    );
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.get() {
+                let free = tx.0.state.try_lock().is_ok();
+                self.1.lock().unwrap_or_else(|e| e.into_inner()).push(free);
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_message_is_dropped_after_the_lock_is_released() {
+        let (tx, rx) = channel(|_: &Probe| Some(0));
+        let own = Arc::new(std::sync::OnceLock::new());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let probe = || Probe(Arc::clone(&own), Arc::clone(&drops));
+        tx.send(probe()).unwrap();
+        assert!(own.set(tx.clone()).is_ok());
+        tx.send(probe()).unwrap();
+        assert_eq!(*drops.lock().unwrap(), [true]);
+        drop(rx);
     }
 
     #[test]

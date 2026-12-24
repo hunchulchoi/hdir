@@ -20484,7 +20484,7 @@ mod tests {
                 "HDIR-356 first tick back: {queued} events, {:?}",
                 back.elapsed()
             );
-            assert!(queued <= 3, "{queued} events wait");
+            assert_eq!(queued, 3, "events wait");
             let job = app.job.as_ref().unwrap();
             assert_eq!(job.view.bytes_done, 100_000);
             assert_eq!(job.handle.queued(), 0);

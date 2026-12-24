@@ -1990,7 +1990,7 @@ mod tests {
         until("no question", || h.has_asked());
         let queued = h.queued();
         eprintln!("HDIR-356 events waiting after 100,000 updates: {queued}");
-        assert!(queued <= 3, "{queued} events wait");
+        assert_eq!(queued, 3, "events wait");
         let ev = h.try_events();
         assert!(
             matches!(
@@ -2023,7 +2023,7 @@ mod tests {
         until("not over", || h.is_finished());
         let queued = h.queued();
         eprintln!("HDIR-356 events waiting after 1,000 flushes: {queued}");
-        assert!(queued <= 4, "{queued} events wait");
+        assert_eq!(queued, 4, "events wait");
         let ev = h.try_events();
         let flushes: Vec<bool> = ev
             .iter()

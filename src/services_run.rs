@@ -343,8 +343,8 @@ pub struct Lister {
 
 impl Lister {
     pub fn spawn(t: Arc<dyn Transport>, scope: Scope, every: Duration) -> Self {
-        // a good list and a failure replace only their own kind
-        let (tx, rx) = coalesce::channel(|r: &ListResult| Some(u64::from(r.is_err())));
+        // every answer is kept; the next is not asked while one is unread
+        let (tx, rx) = coalesce::channel(|_: &ListResult| None);
         let (wake, wake_rx) = mpsc::channel::<()>();
         let guard = CloseGuard::new();
         let closed = guard.flag();
@@ -354,7 +354,8 @@ impl Lister {
         let _ = std::thread::Builder::new()
             .name("hdir-services".into())
             .spawn(move || {
-                loop {
+                // ends when the pane is gone
+                while tx.wait_read() {
                     // an ask made before this one began is answered by it
                     while wake_rx.try_recv().is_ok() {}
                     if !worker_paused.load(Ordering::SeqCst) {
@@ -813,13 +814,31 @@ mod tests {
     // ---- the worker
 
     #[test]
-    fn lists_nobody_reads_do_not_pile_up() {
-        let f = Fake::listing(LIST);
+    fn no_list_is_asked_while_one_is_unread_so_an_error_is_never_replaced() {
+        let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = Fake::new({
+            let asks = Arc::clone(&asks);
+            move |a| match a.iter().any(|w| w == "list-units") {
+                true => {
+                    let n = asks.fetch_add(1, Ordering::SeqCst);
+                    testutil::fail(1, &format!("boom {n}."))
+                }
+                false => testutil::ok(""),
+            }
+        });
         let l = Lister::spawn(f.clone(), Scope::User, Duration::from_millis(1));
-        wait_for("fifty asks", || f.list_calls() >= 50);
-        let queued = l.rx.try_iter().count();
-        eprintln!("HDIR-356 unit lists waiting after 50: {queued}");
-        assert!(queued <= 1, "{queued} lists wait");
+        wait_for("an answer", || l.rx.waiting() > 0);
+        // long enough for many intervals: a worker that waits asks in none
+        std::thread::sleep(Duration::from_millis(100));
+        let (asked, queued) = (f.list_calls(), l.rx.waiting());
+        eprintln!("HDIR-356 unit lists unread after 100ms: {asked} asks, {queued} waiting");
+        assert_eq!((asked, queued), (1, 1));
+        // every answer asked for arrives, in order; reading lets the next be asked
+        for n in 0..3 {
+            let e = l.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let e = format!("{:?}", e.unwrap_err());
+            assert!(e.contains(&format!("boom {n}.")), "{n}: {e}");
+        }
     }
 
     #[test]
@@ -828,7 +847,10 @@ mod tests {
         let l = Lister::spawn(f.clone(), Scope::User, Duration::from_millis(10));
         let first = l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(first.units.len(), 1);
-        wait_for("three asks", || f.list_calls() >= 3);
+        wait_for("three asks", || {
+            let _ = l.rx.try_recv();
+            f.list_calls() >= 3
+        });
         assert!(f.list_argvs().iter().all(|a| a[1] == "--user"));
         drop(l);
         // the one in flight may finish; then it is quiet

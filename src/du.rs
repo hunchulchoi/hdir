@@ -1904,6 +1904,7 @@ mod tests {
         }
         // sent late by another thread: the count does not go back
         tx.send(size(1, 5, false)).unwrap();
+        tx.send(Msg::Unreadable(5)).unwrap();
         tx.send(size(0, 10_001, true)).unwrap();
         tx.send(Msg::End {
             cancelled: false,
@@ -1912,7 +1913,8 @@ mod tests {
         .unwrap();
         let got: Vec<Msg> = rx.try_iter().collect();
         eprintln!("HDIR-356 size messages waiting after 30,000: {}", got.len());
-        assert!(got.len() <= 5, "{} messages wait", got.len());
+        assert_eq!(got.len(), 5, "messages wait");
+        assert!(got.contains(&Msg::Unreadable(10_000)));
         assert!(got.contains(&size(0, 10_001, true)));
         assert!(got.contains(&size(1, 10_000, false)));
         assert!(matches!(got.last(), Some(Msg::End { .. })));

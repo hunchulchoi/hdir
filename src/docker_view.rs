@@ -913,6 +913,14 @@ mod tests {
         }
     }
 
+    fn wait_unread(p: &DockerPane) {
+        let start = Instant::now();
+        while p.lister.rx.waiting() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn pane_over(f: &Arc<Fake>) -> DockerPane {
         let mut p = DockerPane::open_every(f.clone(), Duration::from_secs(3600));
         wait(&mut p, "the list", |p| !p.loading());
@@ -1036,6 +1044,49 @@ mod tests {
         wait(&mut p, "the error", |p| p.error().is_some());
         assert_eq!(p.error(), Some("Error response from daemon: busy"));
         assert_eq!(p.shown().len(), 4, "what was known stays");
+    }
+
+    #[test]
+    fn a_clearing_error_followed_by_a_hiccup_still_clears_the_list() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let asks = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let list = sample();
+        let f = Fake::new({
+            let (asks, go) = (Arc::clone(&asks), Arc::clone(&go));
+            move |a| {
+                if !(a.first().map(String::as_str) == Some("ps")) {
+                    return testutil::ok("");
+                }
+                let n = asks.fetch_add(1, SeqCst);
+                if n == 0 {
+                    return testutil::ok(&list);
+                }
+                // held until the pane has taken the good list
+                while !go.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                match n {
+                    1 => testutil::fail(
+                        1,
+                        "permission denied while trying to connect to the Docker daemon socket",
+                    ),
+                    _ => testutil::fail(1, "Error response: busy"),
+                }
+            }
+        });
+        let mut p = DockerPane::open_every(f.clone(), Duration::from_millis(1));
+        wait(&mut p, "the list", |p| !p.shown().is_empty());
+        go.store(true, SeqCst);
+        // the terminal is away: nothing ticks for many intervals
+        wait_unread(&p);
+        std::thread::sleep(Duration::from_millis(100));
+        p.tick();
+        assert!(p.shown().is_empty(), "the rows of the old list stay");
+        wait(&mut p, "the hiccup", |p| {
+            p.error() == Some("Error response: busy")
+        });
+        assert!(p.shown().is_empty());
     }
 
     #[test]

@@ -1527,7 +1527,7 @@ mod tests {
             .unwrap();
         let got: Vec<Msg> = scan.rx.try_iter().collect();
         eprintln!("HDIR-356 cleanup messages waiting: {}", got.len());
-        assert!(got.len() <= 1, "{} messages wait", got.len());
+        assert_eq!(got.len(), 1, "messages wait");
         assert!(matches!(
             got[..],
             [Msg::Progress(Progress::Listed { entries: 10_000 })]

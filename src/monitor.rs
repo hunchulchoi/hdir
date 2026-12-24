@@ -129,10 +129,10 @@ fn error_snapshot(why: String) -> Snapshot {
     }
 }
 
-/// The channel samples come on: only the newest waits, and an error does not
-/// take the place of the last good one.
+/// The channel samples come on. Every one is kept: the worker takes no new
+/// sample while one is unread.
 pub(crate) fn channel() -> (coalesce::Sender<Snapshot>, coalesce::Receiver<Snapshot>) {
-    coalesce::channel(|s| Some(u64::from(s.error.is_some())))
+    coalesce::channel(|_| None)
 }
 
 impl Worker {
@@ -161,7 +161,8 @@ impl Worker {
             if matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                 return;
             }
-            loop {
+            // ends when the pane is gone
+            while tx.wait_read() {
                 let procs = wanted.load(Ordering::Relaxed);
                 let (snap, dead) = match catch_unwind(AssertUnwindSafe(|| sampler.sample(procs))) {
                     Ok(s) => (s, false),
@@ -652,17 +653,23 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let s = Arc::clone(&seen);
         let w = Worker::spawn(move || Box::new(Rec(s)), Duration::from_millis(5), false);
-        wait_for("three samples", || seen.lock().unwrap().len() >= 3);
+        // a sample is taken only when the one before has been read
+        let read_until = |what: &str, done: &dyn Fn(&[bool]) -> bool| {
+            wait_for(what, || {
+                w.latest();
+                done(&seen.lock().unwrap())
+            });
+        };
+        read_until("three samples", &|all| all.len() >= 3);
         assert!(seen.lock().unwrap().iter().all(|&p| !p), "not wanted");
         w.want_procs(true);
-        wait_for("a wanting sample", || seen.lock().unwrap().contains(&true));
+        read_until("a wanting sample", &|all| all.contains(&true));
         // and not wanted again
         w.want_procs(false);
-        std::thread::sleep(Duration::from_millis(30));
-        let n = seen.lock().unwrap().len();
-        std::thread::sleep(Duration::from_millis(60));
+        // (one may be in the making: it is left out)
+        let n = seen.lock().unwrap().len() + 1;
+        read_until("more samples", &|all| all.len() >= n + 3);
         let all = seen.lock().unwrap().clone();
-        assert!(all.len() > n);
         assert!(all[n..].iter().all(|&p| !p), "{all:?}");
     }
 
@@ -805,19 +812,40 @@ mod tests {
     }
 
     #[test]
-    fn samples_nobody_reads_do_not_pile_up() {
+    fn no_sample_is_taken_while_one_is_unread_so_an_error_is_never_replaced() {
+        /// Numbered samples; the first one is an error.
+        struct FailsOnce(Arc<AtomicUsize>);
+        impl Sampler for FailsOnce {
+            fn sample(&mut self, _procs: bool) -> Snapshot {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Snapshot {
+                    uptime: n as _,
+                    error: (n == 0).then(|| "boom".into()),
+                    ..Snapshot::default()
+                }
+            }
+        }
         let samples = Arc::new(AtomicUsize::new(0));
         let w = Worker::spawn(
             {
                 let samples = Arc::clone(&samples);
-                move || Box::new(Count(samples))
+                move || Box::new(FailsOnce(samples))
             },
             Duration::from_millis(1),
             true,
         );
-        wait_for("fifty samples", || samples.load(Ordering::SeqCst) >= 50);
-        let queued = w.rx.try_iter().count();
-        eprintln!("HDIR-356 samples waiting after 50: {queued}");
-        assert!(queued <= 1, "{queued} samples wait");
+        wait_for("a sample", || w.rx.waiting() > 0);
+        // long enough for many intervals: a worker that waits samples in none
+        std::thread::sleep(Duration::from_millis(100));
+        let (taken, queued) = (samples.load(Ordering::SeqCst), w.rx.waiting());
+        eprintln!("HDIR-356 samples unread after 100ms: {taken} taken, {queued} waiting");
+        assert_eq!((taken, queued), (1, 1));
+        let next = || w.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(next().error.as_deref(), Some("boom"));
+        // every sample taken arrives; reading lets the next one be taken
+        for n in 1..5 {
+            let s = next();
+            assert_eq!((s.uptime, s.error), (n, None));
+        }
     }
 }
