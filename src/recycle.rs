@@ -8,66 +8,147 @@
 //!
 //! Not known this way: an item larger than the bin takes. The Shell says of
 //! one, too, that it can go there.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::i18n::t;
 
-/// What the Shell told while it deleted.
-#[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Seen {
-    /// The Shell would have deleted something for good: it was stopped.
-    refused: bool,
-    /// Items that are in the bin now.
-    recycled: usize,
-    /// The first one that failed.
-    failed: Option<String>,
+/// What became of one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fate {
+    /// The Shell did not come to it.
+    Waiting,
+    Recycled,
+    /// It would have been deleted for good: it was not touched.
+    Refused,
+    /// The same for something in a folder that itself was to go to the bin.
+    Part,
+    /// The Shell says that it is done, but not that it is in the bin.
+    Unseen,
+    Failed(String),
+}
+
+impl Fate {
+    fn result(self) -> Result<(), String> {
+        let why = match self {
+            Fate::Recycled => return Ok(()),
+            Fate::Refused => t(
+                "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음",
+                "Not moved to the trash, and left as it was. This disk may have no trash",
+            ),
+            Fate::Part => t(
+                "폴더 안에 휴지통으로 갈 수 없는 것이 있어 멈춤. 폴더와 휴지통을 확인하세요",
+                "Stopped: something in the folder cannot go to the trash. Look at the folder and the trash",
+            ),
+            Fate::Unseen => t(
+                "휴지통에서 확인되지 않음: 아주 지워졌을 수 있음",
+                "Not seen in the trash: it may be deleted for good",
+            ),
+            Fate::Waiting => t("지우지 않음", "Not deleted"),
+            Fate::Failed(why) => return Err(why),
+        };
+        Err(why.into())
+    }
 }
 
 /// Is the Shell going to move the item to the bin? (`dwFlags` of
 /// `PreDeleteItem`; `TSF_DELETE_RECYCLE_IF_POSSIBLE`.)
-#[cfg_attr(not(windows), allow(dead_code))]
 fn goes_to_the_bin(flags: u32) -> bool {
     flags & 0x80 != 0
 }
 
-/// Did all `items` go to the bin? `ended`: what the whole call said.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn verdict(
-    seen: &Seen,
-    items: usize,
-    ended: Result<(), String>,
-    aborted: bool,
-) -> Result<(), String> {
-    if seen.refused {
-        let e = t(
-            "Windows가 휴지통을 쓰지 않는 위치",
-            "Windows does not recycle there",
-        );
-        return Err(crate::tr!(
-            "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
-            "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
-        ));
+/// Listens to one call of the Shell.
+struct Watch {
+    /// The items as the Shell names them, and what became of each.
+    items: Vec<(String, Fate)>,
+    /// The one the Shell is at.
+    now: Option<usize>,
+}
+
+impl Watch {
+    fn find(&self, name: &str) -> Option<usize> {
+        // (nothing else tells an item from a file in one)
+        self.items.iter().position(|(item, _)| item == name)
     }
-    if let Some(why) = &seen.failed {
-        return Err(why.clone());
+
+    /// Before an item, or a file in one, is deleted: may it be?
+    fn before(&mut self, name: &str, flags: u32) -> bool {
+        let item = self.find(name);
+        self.now = item.or(self.now);
+        let fine = goes_to_the_bin(flags);
+        if let Some(now) = self.now.filter(|_| !fine) {
+            self.items[now].1 = if item.is_some() {
+                Fate::Refused
+            } else {
+                Fate::Part
+            };
+        }
+        fine
     }
-    ended?;
-    if aborted {
-        return Err(t("지우는 일이 중단됨", "the delete was aborted").into());
+
+    /// After it. `in_the_bin`: the Shell named what is there now.
+    fn after(&mut self, name: &str, failed: Option<String>, in_the_bin: bool) {
+        let Some(item) = self.find(name) else {
+            return;
+        };
+        let fate = &mut self.items[item].1;
+        if *fate == Fate::Waiting {
+            *fate = match failed {
+                Some(why) => Fate::Failed(why),
+                None if in_the_bin => Fate::Recycled,
+                None => Fate::Unseen,
+            };
+        }
     }
-    if seen.recycled < items {
-        return Err(t(
-            "휴지통에서 확인되지 않음: 아주 지워졌을 수 있음",
-            "not seen in the trash: it may be deleted for good",
-        )
-        .into());
+}
+
+/// Have `shell` delete all of `paths`: it stops at the first that is refused,
+/// so what it did not come to is given to it again. `shell` fills in the
+/// names of the items it gets, and what it cannot even name.
+fn all(
+    paths: &[PathBuf],
+    mut shell: impl FnMut(&[&Path], &Rc<RefCell<Watch>>) -> Result<(), String>,
+) -> Vec<Result<(), String>> {
+    let mut fates = vec![Fate::Waiting; paths.len()];
+    loop {
+        let waiting = (0..paths.len()).filter(|&i| fates[i] == Fate::Waiting);
+        let waiting: Vec<usize> = waiting.collect();
+        let Some(&first) = waiting.first() else {
+            break;
+        };
+        let now: Vec<&Path> = waiting.iter().map(|&i| &*paths[i]).collect();
+        let watch = Rc::new(RefCell::new(Watch {
+            items: vec![(String::new(), Fate::Waiting); now.len()],
+            now: None,
+        }));
+        let ended = shell(&now, &watch);
+        for (&i, (_, fate)) in waiting.iter().zip(&watch.borrow().items) {
+            fates[i] = fate.clone();
+        }
+        // what lies beside a refused one is on the same disk
+        for &i in &waiting {
+            let beside =
+                |&k: &usize| fates[k] == Fate::Refused && paths[k].parent() == paths[i].parent();
+            if fates[i] == Fate::Waiting && waiting.iter().any(beside) {
+                fates[i] = Fate::Refused;
+            }
+        }
+        if waiting.iter().all(|&i| fates[i] == Fate::Waiting) {
+            // (each round settles one at least: this ends)
+            match ended {
+                Err(why) => fates[first] = Fate::Failed(why),
+                Ok(()) => waiting.iter().for_each(|&i| fates[i] = Fate::Unseen),
+            }
+        }
     }
-    Ok(())
+    fates.into_iter().map(Fate::result).collect()
 }
 
 /// `path` as the Shell reads it: `canonicalize` gives `\\?\C:\x` and
 /// `\\?\UNC\server\share`, which it does not take.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn for_the_shell(path: &str) -> String {
     let Some(rest) = path.strip_prefix(r"\\?\") else {
         return path.into();
@@ -92,64 +173,77 @@ mod win {
 
     use windows::Win32::Foundation::E_ABORT;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_NO_UI, FOF_WANTNUKEWARNING, FileOperation, IFileOperation,
         IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-        SHCreateItemFromParsingName,
+        SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING,
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Seen, for_the_shell, goes_to_the_bin, verdict};
+    use super::{Fate, Watch, all, for_the_shell};
+    use crate::i18n::t;
 
-    /// COM on this thread, as the `trash` crate wants it too.
-    struct Com(bool);
+    /// COM on this thread, as the `trash` crate starts it too.
+    struct Com;
 
     impl Com {
-        fn start() -> Com {
-            // SAFETY: no pointers; undone in `drop` when it was done here.
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            // (an error: it was started in the other way, which does as well)
-            Com(hr.is_ok())
+        fn start() -> Result<Com> {
+            // SAFETY: no pointers; undone in `drop`.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+            Ok(Com)
         }
     }
 
     impl Drop for Com {
         fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: goes with the call in `start`, on the same thread.
-                unsafe { CoUninitialize() }
-            }
+            // SAFETY: goes with the call in `start`, on the same thread.
+            unsafe { CoUninitialize() }
         }
     }
 
-    #[implement(IFileOperationProgressSink)]
-    struct Sink(Rc<RefCell<Seen>>);
+    /// The Shell's name for `item`.
+    fn name_of(item: &IShellItem) -> Result<String> {
+        // SAFETY: the name is the caller's, and is let go once it is copied.
+        unsafe {
+            let name = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
+            let text = String::from_utf16_lossy(name.as_wide());
+            CoTaskMemFree(Some(name.0 as *const _));
+            Ok(text)
+        }
+    }
+
+    fn name_in(item: &Ref<IShellItem>) -> String {
+        let item = item.as_ref();
+        item.and_then(|item| name_of(item).ok()).unwrap_or_default()
+    }
+
+    // (it is called on this thread alone)
+    #[implement(IFileOperationProgressSink, Agile = false)]
+    struct Sink(Rc<RefCell<Watch>>);
 
     impl IFileOperationProgressSink_Impl for Sink_Impl {
-        fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Result<()> {
-            // (a folder is asked about before what is in it)
-            if goes_to_the_bin(flags) {
-                return Ok(());
+        fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Result<()> {
+            let name = name_in(&item);
+            match self.0.borrow_mut().before(&name, flags) {
+                true => Ok(()),
+                false => Err(E_ABORT.into()),
             }
-            self.0.borrow_mut().refused = true;
-            Err(E_ABORT.into())
         }
         fn PostDeleteItem(
             &self,
             _: u32,
-            _: Ref<IShellItem>,
+            item: Ref<IShellItem>,
             ended: HRESULT,
             in_the_bin: Ref<IShellItem>,
         ) -> Result<()> {
-            let mut seen = self.0.borrow_mut();
-            if ended.is_err() {
-                let why = windows_core::Error::from(ended).to_string();
-                seen.failed.get_or_insert(why);
-            } else if !in_the_bin.is_null() {
-                seen.recycled += 1;
-            }
+            let name = name_in(&item);
+            let failed = ended.is_err();
+            let failed = failed.then(|| windows_core::Error::from(ended).to_string());
+            let there = !in_the_bin.is_null();
+            self.0.borrow_mut().after(&name, failed, there);
             Ok(())
         }
         fn StartOperations(&self) -> Result<()> {
@@ -240,70 +334,91 @@ mod win {
         }
     }
 
-    /// Move all of `paths` to the Recycle Bin. Where that cannot be, nothing
-    /// is deleted; `Err` when not every one went there. Blocking.
-    pub fn recycle(paths: &[PathBuf]) -> std::result::Result<(), String> {
-        let exact: std::result::Result<Vec<PathBuf>, String> = paths
-            .iter()
-            .map(|path| {
-                let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-                // (the folder is followed, the item itself is not: it may be
-                // a link)
-                let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-                    return Err(crate::i18n::t("드라이브 전체임", "a whole drive").to_string());
-                };
-                let folder = folder.canonicalize().map_err(|e| e.to_string())?;
-                Ok(folder.join(name))
-            })
-            .collect();
-        recycle_exact(&exact?)
+    /// Move each of `paths` to the Recycle Bin. What cannot go there is not
+    /// deleted. Blocking.
+    pub fn recycle(paths: &[PathBuf]) -> Vec<(PathBuf, std::result::Result<(), String>)> {
+        let exact: Vec<_> = paths.iter().map(|path| exact(path)).collect();
+        let good: Vec<PathBuf> = exact.iter().flatten().cloned().collect();
+        let mut done = recycle_exact(&good).into_iter();
+        let result = |exact| match exact {
+            Ok(_) => done.next().expect("one for each"),
+            Err(why) => Err(why),
+        };
+        let results: Vec<_> = exact.into_iter().map(result).collect();
+        paths.iter().cloned().zip(results).collect()
+    }
+
+    /// Where `path` is. The folder is followed, the item itself is not: it
+    /// may be a link.
+    fn exact(path: &Path) -> std::result::Result<PathBuf, String> {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(t("드라이브 전체임", "a whole drive").into());
+        };
+        let path = folder.canonicalize().map_err(|e| e.to_string())?.join(name);
+        // (the Shell would take the look-alike)
+        crate::platform::plain_only(&path)?;
+        if path.to_str().is_none() {
+            // (and with one in the bin that cannot be listed any more)
+            return Err(t(
+                "이름이 올바른 유니코드가 아니어서 휴지통에 넣지 않음",
+                "Not moved to the trash: the name is no valid Unicode",
+            )
+            .into());
+        }
+        Ok(path)
     }
 
     /// The same for paths that are taken as they are.
-    pub(super) fn recycle_exact(paths: &[PathBuf]) -> std::result::Result<(), String> {
-        if paths.is_empty() {
-            return Ok(());
-        }
+    pub(super) fn recycle_exact(paths: &[PathBuf]) -> Vec<std::result::Result<(), String>> {
         // (first, so that it ends last)
-        let _com = Com::start();
-        let seen = Rc::new(RefCell::new(Seen::default()));
-        let (ended, aborted) = run(paths, &seen).map_err(|e| e.to_string())?;
-        let seen = seen.borrow();
-        verdict(
-            &seen,
-            paths.len(),
-            ended.map_err(|e| e.to_string()),
-            aborted,
-        )
+        let _com = match Com::start() {
+            Ok(com) => com,
+            Err(e) => return paths.iter().map(|_| Err(e.to_string())).collect(),
+        };
+        all(paths, |paths, watch| {
+            run(paths, watch).map_err(|e| e.to_string())
+        })
     }
 
-    fn item(path: &Path) -> Result<IShellItem> {
-        // (the Shell takes no name that is no Unicode)
-        let name = path
-            .to_str()
-            .ok_or_else(|| windows_core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-        let name = HSTRING::from(for_the_shell(name));
+    fn item(path: &Path) -> Result<(IShellItem, String)> {
+        let name = HSTRING::from(for_the_shell(&path.to_string_lossy()));
         // SAFETY: `name` ends in a NUL and lives until the call is over.
-        unsafe { SHCreateItemFromParsingName(&name, None) }
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(&name, None) }?;
+        let name = name_of(&item)?;
+        Ok((item, name))
     }
 
-    /// `Err`: nothing was started.
-    fn run(paths: &[PathBuf], seen: &Rc<RefCell<Seen>>) -> Result<(Result<()>, bool)> {
+    fn run(paths: &[&Path], watch: &Rc<RefCell<Watch>>) -> Result<()> {
         // SAFETY: COM runs on this thread (`Com`), and all that is made here
         // is let go before that ends.
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING)?;
-            let sink: IFileOperationProgressSink = Sink(Rc::clone(seen)).into();
+            let sink: IFileOperationProgressSink = Sink(Rc::clone(watch)).into();
             // (without the sink nothing would hold the Shell back)
             let cookie = op.Advise(&sink)?;
-            for path in paths {
-                op.DeleteItem(&item(path)?, None)?;
+            let mut some = false;
+            for (i, path) in paths.iter().enumerate() {
+                let found = item(path).and_then(|(item, name)| {
+                    op.DeleteItem(&item, None)?;
+                    Ok(name)
+                });
+                let slot = &mut watch.borrow_mut().items[i];
+                match found {
+                    Ok(name) => {
+                        slot.0 = name;
+                        some = true;
+                    }
+                    Err(e) => slot.1 = Fate::Failed(e.to_string()),
+                }
             }
-            let ended = op.PerformOperations();
-            let aborted = op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool());
+            let ended = match some {
+                true => op.PerformOperations(),
+                false => Ok(()),
+            };
             let _ = op.Unadvise(cookie);
-            Ok((ended, aborted))
+            ended
         }
     }
 }
@@ -320,30 +435,87 @@ mod tests {
         assert!(!goes_to_the_bin(0x2));
     }
 
+    /// A shell for which `flags` and `ends` say what happens to each path.
+    fn played(
+        paths: &[&str],
+        flags: impl Fn(&str) -> u32,
+        ends: impl Fn(&str) -> (Option<String>, bool),
+    ) -> (Vec<Result<(), String>>, usize) {
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let mut calls = 0;
+        let done = all(&paths, |paths, watch| {
+            calls += 1;
+            let names = paths.iter().map(|p| p.to_string_lossy().into_owned());
+            let names: Vec<String> = names.collect();
+            for (slot, name) in watch.borrow_mut().items.iter_mut().zip(&names) {
+                slot.0.clone_from(name);
+            }
+            for name in &names {
+                if !watch.borrow_mut().before(name, flags(name)) {
+                    watch.borrow_mut().after(name, Some("abort".into()), false);
+                    return Err("aborted".into());
+                }
+                let (failed, there) = ends(name);
+                watch.borrow_mut().after(name, failed, there);
+            }
+            Ok(())
+        });
+        (done, calls)
+    }
+
     #[test]
-    fn all_items_have_to_be_in_the_bin() {
-        let two = Seen {
-            recycled: 2,
-            ..Seen::default()
+    fn each_item_has_its_own_answer() {
+        let ends = |name: &str| match name {
+            "d/used" => (Some("in use".into()), false),
+            "d/huge" => (None, false),
+            _ => (None, true),
         };
-        assert_eq!(verdict(&two, 2, Ok(()), false), Ok(()));
-        // the Shell says that all went well, and one is not there
-        let said = verdict(&two, 3, Ok(()), false).unwrap_err();
-        assert!(said.contains("아주 지워졌을 수"), "{said}");
-        assert!(verdict(&two, 2, Ok(()), true).is_err());
-        assert_eq!(verdict(&two, 2, Err("x".into()), false), Err("x".into()));
-        let failed = Seen {
-            failed: Some("in use".into()),
-            ..two.clone()
+        let all = ["d/a", "d/used", "d/huge", "d/b"];
+        let (done, calls) = played(&all, |_| 0x282, ends);
+        assert_eq!(
+            (&done[0], &done[1], calls),
+            (&Ok(()), &Err("in use".into()), 1)
+        );
+        // the Shell says that all went well, and one is not in the bin
+        assert!(done[2].as_ref().unwrap_err().contains("아주 지워졌을 수"));
+        assert_eq!(done[3], Ok(()));
+    }
+
+    #[test]
+    fn what_comes_after_a_refused_one_still_goes() {
+        let flags = |name: &str| if name.starts_with("s/") { 0x202 } else { 0x282 };
+        let (done, calls) = played(&["s/a", "d/a", "s/b", "d/b"], flags, |_| (None, true));
+        for i in [0, 2] {
+            let why = done[i].as_ref().unwrap_err();
+            assert!(why.contains("그대로 둠"), "{why}");
+        }
+        assert!(done[1].is_ok() && done[3].is_ok());
+        // (the other one of that disk is not tried)
+        assert_eq!(calls, 2);
+    }
+
+    /// In a folder that goes to the bin, one file would not.
+    #[test]
+    fn a_folder_that_went_in_part_is_not_called_untouched() {
+        let mut watch = Watch {
+            items: vec![("d".into(), Fate::Waiting), ("e".into(), Fate::Waiting)],
+            now: None,
         };
-        assert_eq!(verdict(&failed, 2, Ok(()), false), Err("in use".into()));
-        // (the refusal is told, not the abort that comes of it)
-        let refused = Seen {
-            refused: true,
-            ..failed
-        };
-        let said = verdict(&refused, 2, Err("aborted".into()), true).unwrap_err();
-        assert!(said.contains("그대로 둠"), "{said}");
+        assert!(watch.before("d", 0x282));
+        watch.after("d/x", None, true);
+        assert!(!watch.before("d/y", 0x2));
+        watch.after("d", Some("abort".into()), false);
+        assert_eq!(watch.items[0].1, Fate::Part);
+        assert_eq!(watch.items[1].1, Fate::Waiting);
+    }
+
+    /// A shell that never comes to an item, or never names one.
+    #[test]
+    fn it_ends_when_the_shell_does_nothing() {
+        let paths = ["a", "b"].map(PathBuf::from);
+        let done = all(&paths, |_, _| Err("no".into()));
+        assert_eq!(done, [Err("no".into()), Err("no".into())]);
+        assert!(all(&paths, |_, _| Ok(())).iter().all(Result::is_err));
     }
 
     #[test]
@@ -411,13 +583,15 @@ mod tests {
             vec![on("dir")],
             vec![on("b"), on("dir")],
         ] {
-            let said = win::recycle_exact(&paths).unwrap_err();
-            assert!(said.contains("그대로 둠"), "{paths:?}: {said}");
+            for said in win::recycle_exact(&paths) {
+                let said = said.unwrap_err();
+                assert!(said.contains("그대로 둠"), "{paths:?}: {said}");
+            }
         }
         for name in ["한글 a", "b", "dir/x", "dir/deep/y"] {
             assert_eq!(std::fs::read_to_string(d.join(name)).unwrap(), "mine");
         }
         // one that is not there is an error too
-        assert!(win::recycle_exact(&[on("none")]).is_err());
+        assert!(win::recycle_exact(&[on("none")])[0].is_err());
     }
 }

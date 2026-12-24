@@ -585,14 +585,14 @@ System monitor pane (Alt+M, command palette): opens a btop-style tool window. Th
 
 - 묶음: 미완료 다운로드(하루 넘게 변화 없음), 중복 파일(남길 파일을 함께 보여 주며 선택할 수 없음), 압축을 이미 푼 파일(이름·크기만 비교), 설치 파일, 90일 넘은 파일. 한 항목은 한 묶음에만 나옵니다.
 - **아무것도 자동으로 지우거나 미리 선택하지 않습니다.** Space 선택, `a`(Ctrl+A) 커서가 있는 묶음 선택/해제, Enter 패널에서 그 항목으로(창 닫음), F8·Delete 선택 항목을 휴지통으로, Ctrl+Z 되돌리기(macOS는 Finder 휴지통을 열어 주며 `되돌려 놓기`로 복원), Esc 검사 중지 또는 닫기. 휴지통으로 옮기는 중에 닫아도 옮기기는 계속되고 상태 줄이 알립니다. 취소는 작업 창이나 작업 목록의 `x`·Del입니다(패널의 Esc로는 취소되지 않음).
-- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다.
+- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다(Windows에서 휴지통 한도보다 큰 항목은 아직 예외).
 - `[클라우드]` 표시는 내용이 클라우드에만 있는 파일입니다. 지우면 클라우드 사본도 삭제되고 이 컴퓨터의 공간은 거의 늘지 않습니다(확인 창에 개수를 알립니다).
 
 Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; the palette entry `Clean up this folder` looks at the active panel's folder (local panels only). Only direct children are looked at, links are not followed, and the scan runs on a worker (Esc cancels).
 
 - Groups: unfinished downloads (unchanged for a day), duplicates (the kept file is shown and cannot be selected), archives already extracted (names and sizes compared only), installers, files older than 90 days. An item is in one group only.
 - **Nothing is deleted or preselected by itself.** Space selects, `a` (Ctrl+A) selects or clears the group under the cursor, Enter goes to the item in the panel (and leaves), F8 or Delete moves the selection to the trash, Ctrl+Z undoes (on macOS it opens the Finder trash; restore with Put Back), Esc stops the scan or closes. Closing while items are being moved to the trash leaves the move running, and the status line says so; cancel it with `x` or Del in the job window or the job list (the panel's Esc does not).
-- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good.
+- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good (on Windows, an item larger than the bin takes is still an exception).
 - `[cloud]` marks a file whose content is only in the cloud: deleting it deletes the cloud copy too and frees little space here (the question says how many).
 
 ### 외부 시스템 모니터 (btop)

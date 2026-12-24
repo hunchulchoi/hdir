@@ -537,13 +537,6 @@ fn name_in_info(info: &[u8]) -> Option<String> {
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
 
-/// Not by the `trash` crate: where there is no bin that deletes for good, and
-/// says that all went well.
-#[cfg(windows)]
-fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
-    crate::recycle::recycle(paths)
-}
-
 #[cfg(not(windows))]
 fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
     trash::delete_all(paths).map_err(|e| e.to_string())
@@ -555,6 +548,11 @@ pub fn system_store() -> Arc<dyn TrashBackend> {
 
 impl TrashBackend for SystemTrash {
     fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+        // not by the `trash` crate: where there is no bin, the Shell deletes
+        // for good that way, and says that all went well
+        #[cfg(windows)]
+        return crate::recycle::recycle(paths);
+        #[cfg(not(windows))]
         delete_with(paths, to_the_trash, |p| to_the_trash(&[p.to_path_buf()]))
     }
 

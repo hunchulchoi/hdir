@@ -97,6 +97,37 @@ fn folders_and_archives_are_told_apart() {
     assert_eq!(of(&zip), Some((false, Some(22))));
 }
 
+/// Each kind is seen in the bin after the delete: none is called lost. A
+/// long path, a junction and a file that is read only are among them.
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn every_kind_is_seen_in_the_bin() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("kinds");
+    let at = |n: &str| t.path().join(ours.name(n));
+    let (file, fixed, dir, link) = (at("a"), at("ro"), at("dir"), at("jj"));
+    std::fs::write(&file, "x").unwrap();
+    std::fs::write(&fixed, "x").unwrap();
+    let mut only = fixed.metadata().unwrap().permissions();
+    only.set_readonly(true);
+    std::fs::set_permissions(&fixed, only).unwrap();
+    std::fs::create_dir_all(dir.join("deep")).unwrap();
+    std::fs::write(dir.join("deep/x"), "x").unwrap();
+    std::fs::write(dir.join("y"), "x").unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &dir])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    // (the link first: it leads to the folder)
+    let all = [link, file, fixed, dir];
+    let went = hdir::trash::delete_tracked(&*system_store(), &all);
+    assert!(went.results.iter().all(|r| r.1.is_ok()), "{went:?}");
+    assert_eq!((went.undo.len(), went.lost), (all.len(), 0));
+    assert!(all.iter().all(|p| p.symlink_metadata().is_err()));
+}
+
 /// The Shell hides the extension of shortcuts; they come back with it, and
 /// not over another of that name.
 #[test]
