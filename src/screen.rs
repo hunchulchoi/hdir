@@ -568,6 +568,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
         ),
+        Action::FailureLog => (
+            "실패 기록 (보기·복사·비우기)",
+            "Failure log (read, copy, clear)",
+        ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
@@ -718,6 +722,7 @@ pub fn help_sections(km: &Keymap) -> Vec<Section> {
     out.extend([
         rule_section(),
         location_section(),
+        command_line_section(),
         tree_search_section(),
         jump_section(),
         dir_jump_section(),
@@ -736,6 +741,43 @@ pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>) -> Vec<Section> {
     out.extend(leader);
     out.push(log_filter_section());
     out
+}
+
+/// The fixed keys of the `:` line (HDIR-350), for the help page.
+pub(crate) fn command_line_section() -> Section {
+    let rows: [(&str, &str); 6] = [
+        (
+            "Tab",
+            t(
+                "커서의 단어 완성 (경로·PATH 명령·별칭)",
+                "complete the word (path, program, alias)",
+            ),
+        ),
+        (
+            "Tab, Shift+Tab",
+            t(
+                "목록에서 다음 / 이전 이름",
+                "in the list: next / previous name",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "목록: 보이는 이름 고르기 (실행 안 함)",
+                "in the list: take the name (no run)",
+            ),
+        ),
+        (
+            "Esc",
+            t(
+                "목록 닫고 치던 대로 되돌림",
+                "close the list, back to what was typed",
+            ),
+        ),
+        ("↑ ↓", t("이전에 실행한 명령", "commands run before")),
+        ("cd <Tab>", t("폴더만", "folders only")),
+    ];
+    pairs(t("명령줄 (:)", "Command line (:)"), &rows)
 }
 
 /// The list of drives and servers (HDIR-306), for the help pages.
@@ -834,7 +876,14 @@ pub(crate) fn log_filter_section() -> Section {
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
 pub(crate) fn pane_section() -> Section {
-    let rows: [(&str, &str); 3] = [
+    let rows: [(&str, &str); 5] = [
+        (
+            "Enter",
+            t(
+                "Docker·서비스: 로그 (f 크기, 필터 &, \\ f)",
+                "Docker, services: log (f size; filter &, \\ f)",
+            ),
+        ),
         (
             "!",
             t(
@@ -847,6 +896,13 @@ pub(crate) fn pane_section() -> Section {
             t(
                 "디스크 사용량·모니터: 전체 화면",
                 "disk usage, monitor: full screen",
+            ),
+        ),
+        (
+            "y Y c r F8",
+            t(
+                "실패 기록: 복사·전부·비움·다시·삭제",
+                "failure log: copy, all, clear, reread, del",
             ),
         ),
         (
@@ -1276,6 +1332,25 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    /// The log filter's section is in the viewer's help too: it names no key
+    /// the viewer does not have.
+    #[test]
+    fn the_viewers_log_filter_help_names_only_the_viewers_keys() {
+        let km = Keymap::preset("mdir").unwrap();
+        let has: Vec<String> = km
+            .keys_for(Context::Viewer, Action::FollowFilter)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let title = crate::i18n::with_lang(lang, || log_filter_section().title);
+            let named = title.split_once('(').expect("keys named").1;
+            for key in named.trim_end_matches(')').split(", ") {
+                assert!(has.iter().any(|k| k == key), "{lang:?} {key}: {has:?}");
+            }
+        }
     }
 
     #[test]

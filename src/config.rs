@@ -1311,6 +1311,11 @@ fn followed(path: &Path) -> Result<PathBuf, String> {
 /// (0600 on unix, never a fixed name, never follows a symlink), give it the
 /// existing file's permissions, then atomically replace.
 pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
+    write_atomic_bytes(real, text.as_bytes())
+}
+
+/// [`write_atomic`] of what need not be text.
+pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
     let folder = real.parent().unwrap_or(Path::new("."));
@@ -1335,7 +1340,7 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
         })
         .map_err(err)?;
     let result = (|| {
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
         } else {

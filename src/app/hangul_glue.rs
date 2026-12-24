@@ -113,7 +113,7 @@ impl App {
                 Some((ctx, _)) => Some(*ctx),
                 None => self.leader_view(),
             };
-            let menu = ctx.and_then(|ctx| self.settings.leader.menu_for(ctx));
+            let menu = ctx.and_then(|ctx| self.leader_group(ctx));
             if menu.is_some() && self.settings.leader.is_leader(c) {
                 return true;
             }
@@ -204,6 +204,13 @@ impl App {
         }
         if self.du_takes_keys() {
             return true;
+        }
+        // the follow view's keys, not the list's letters
+        if let Some(log) = self.tool_log() {
+            return !log.typing();
+        }
+        if self.faillog_takes_keys() {
+            return !self.faillog.as_ref().is_some_and(|p| p.typing());
         }
         // A pane that filters by any letter: Hangul goes on filtering unless
         // the letter on its key is a command there.
@@ -314,7 +321,7 @@ impl App {
             Some((ctx, nav)) => (Some(*ctx), Some(nav)),
             None => (self.leader_view(), None),
         };
-        ctx.and_then(|ctx| self.settings.leader.menu_for(ctx))
+        ctx.and_then(|ctx| self.leader_group(ctx))
             .is_some_and(|root| {
                 let group = nav.map_or(root, |n| n.group(root));
                 group.items.iter().any(|i| i.key.is_ascii_digit())

@@ -106,8 +106,13 @@ impl App {
     /// Is `key` a chord bound in the context it
     /// goes to? Then it is not turned into Enter, Tab or Esc.
     pub(super) fn bound_here(&self, key: &KeyEvent) -> bool {
-        self.dispatch_context()
-            .is_some_and(|c| self.settings.keymap.lookup(c, key).is_some())
+        // a log inside a tool window reads the follow view's table
+        let context = if self.tool_log().is_some() && self.tool_has_the_keys() {
+            Some(Context::Follow)
+        } else {
+            self.dispatch_context()
+        };
+        context.is_some_and(|c| self.settings.keymap.lookup(c, key).is_some())
     }
 
     /// Milliseconds on the monotonic clock since the app started.
@@ -145,6 +150,7 @@ impl App {
             || self.cron_form.is_some()
             || self.git_write.form.is_some()
             || self.git_typing()
+            || self.faillog.as_ref().is_some_and(|p| p.typing())
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }
 

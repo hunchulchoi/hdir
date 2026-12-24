@@ -31,6 +31,10 @@ pub struct Failure {
     /// The item of the box is this command line: the record names only its
     /// program.
     pub command: Option<String>,
+    /// The names of what it was about, for the record.
+    pub items: Vec<String>,
+    /// Their folder (and where to), for the record.
+    pub place: Option<String>,
 }
 
 impl Failure {
@@ -43,6 +47,8 @@ impl Failure {
             said_at_exit: false,
             server: None,
             command: None,
+            items: Vec::new(),
+            place: None,
         }
     }
 
@@ -99,6 +105,8 @@ fn body_rows(f: &Failure, extra: usize, text_w: usize) -> Vec<String> {
 
 #[derive(Default)]
 pub struct FailBox {
+    /// The keys to the failure log, for the hint.
+    pub record_keys: Option<String>,
     queue: VecDeque<Failure>,
     extra: usize,
     scroll: usize,
@@ -289,6 +297,13 @@ impl FailBox {
             }
             if below {
                 hint.push('▼');
+            }
+        }
+        // where to read it again, when it fits
+        if let Some(keys) = &self.record_keys {
+            let more = crate::tr!(" · 실패 기록 {keys}", " · log {keys}");
+            if hint.width() + more.width() + 3 <= usize::from(width) {
+                hint.push_str(&more);
             }
         }
         hint.push(' ');

@@ -35,6 +35,7 @@ impl App {
             && let Some(dir) = &self.config_dir
         {
             self.failure_log.record(dir, failure);
+            self.load_faillog(crate::fail_view::Change::None);
         }
     }
 
@@ -44,6 +45,14 @@ impl App {
             || (crate::i18n::t("파일 작업", "File job"), None),
             |j| (j.meta.kind.label(), j.meta.host.clone()),
         )
+    }
+
+    /// [`about`] what job `id` was to do.
+    pub(super) fn about_job(&self, id: JobId, failure: Failure) -> Failure {
+        match self.queue.get(id) {
+            Some(j) => about(failure, &j.meta.paths, &j.meta.to),
+            None => failure,
+        }
     }
 
     /// The record of a job whose end only the terminal is told as hdir
@@ -63,7 +72,8 @@ impl App {
         };
         let (label, host) = self.job_named(id);
         if let Some(failure) = job_failure(kind, label, report, &status) {
-            self.record_failure(&failure.on(host));
+            let failure = self.about_job(id, failure.on(host));
+            self.record_failure(&failure);
         }
     }
 
@@ -71,7 +81,8 @@ impl App {
     pub(super) fn record_quit_running(&mut self, id: JobId, why: &str) {
         let (label, host) = self.job_named(id);
         let title = crate::tr!("{label} 실패", "{label} failed");
-        self.record_failure(&Failure::new(title, why, Vec::new()).on(host));
+        let failure = self.about_job(id, Failure::new(title, why, Vec::new()).on(host));
+        self.record_failure(&failure);
     }
 
     /// What else the end of hdir says went wrong.
@@ -97,6 +108,7 @@ impl App {
     pub(super) fn tell_item_not_started(&mut self, what: &str, why: &str) {
         let mut failure = not_started(what, why);
         failure.command = None;
+        failure.items = vec![what.to_string()];
         self.tell_failure(failure);
     }
 
@@ -176,6 +188,8 @@ impl App {
     pub(super) fn draw_fail_box(&mut self, frame: &mut Frame) {
         if self.fail_box_visible() {
             let now = (self.mono)();
+            let kept = self.settings.failure_log && self.config_dir.is_some();
+            self.fail_box.record_keys = kept.then(|| self.faillog_keys()).flatten();
             self.fail_box.render(frame, &self.theme, now);
         } else {
             self.fail_box.hide();
@@ -263,11 +277,13 @@ pub(super) fn say_rows<'a>(err: &mut dyn std::io::Write, rows: impl Iterator<Ite
 }
 
 fn item_failure(title: &str, what: &str, why: &str) -> Failure {
-    Failure::new(
+    let mut failure = Failure::new(
         title,
         crate::tr!("대상: {what}", "Item: {what}"),
         vec![why.to_string()],
-    )
+    );
+    failure.items = vec![what.to_string()];
+    failure
 }
 
 fn not_started(what: &str, why: &str) -> Failure {
@@ -373,6 +389,24 @@ pub(super) fn job_failure(
         failure = failure.note(note);
     }
     Some(failure)
+}
+
+/// `failure` with what the job was about, for the record.
+pub(super) fn about(mut failure: Failure, paths: &[PathBuf], to: &str) -> Failure {
+    failure.items = paths
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    failure.place = paths.first().and_then(|p| p.parent()).map(|from| {
+        let from = from.display();
+        if to.is_empty() {
+            from.to_string()
+        } else {
+            format!("{from} → {to}")
+        }
+    });
+    failure
 }
 
 /// The box for a restore from the trash that left something out.
