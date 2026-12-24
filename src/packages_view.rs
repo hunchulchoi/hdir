@@ -2,11 +2,13 @@
 //! [`crate::packages_run::fetch`] reads, the filter, the sort, the selection,
 //! the details of one, and the drawing. The package manager is read on a
 //! worker thread, when the window opens, on `r`, on `m` and after a change;
-//! never by itself. A change (`u`, `U`, `d`, `R`) is only worked out here
-//! ([`crate::packages_ask`]): the app asks, and runs it on the terminal.
+//! never by itself. A change (`u`, `U`, `d`, `R`, `I`) is only worked out
+//! here ([`crate::packages_ask`]): the app asks, and runs it on the terminal.
+//! A search (`i`) is a worker's too; its results take the place of the list,
+//! which is put aside until Esc.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtOrd};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -26,7 +28,8 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::packages::{Kind, Listing, Manager, Package, PackagesError};
 use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_change::Change;
-use crate::packages_run::{Runner, fetch};
+use crate::packages_run::{Runner, fetch, search};
+use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
@@ -98,6 +101,38 @@ impl Drop for Working {
     }
 }
 
+/// A search on a worker. Dropped it is cancelled.
+struct Searching {
+    rx: Receiver<Result<Results, PackagesError>>,
+    cancel: Arc<AtomicBool>,
+    text: String,
+}
+
+impl Drop for Searching {
+    fn drop(&mut self) {
+        self.cancel.store(true, AtOrd::SeqCst);
+    }
+}
+
+/// What is known about the results on screen, and the list of the installed
+/// put aside for them: its keys cannot reach what is not there.
+struct Searched {
+    text: String,
+    /// The manager could look for the text.
+    asked: bool,
+    total: usize,
+    notes: Vec<String>,
+    error: Option<String>,
+    /// What is installed could not be read.
+    unknown: bool,
+    rows: Vec<Package>,
+    selected: HashSet<Id>,
+    filter: String,
+    cursor: usize,
+    top: usize,
+    details: bool,
+}
+
 /// Which package: the manager's own name for it, and what it is.
 type Id = (Kind, String);
 
@@ -145,6 +180,18 @@ pub struct PackagesPane {
     selected: HashSet<Id>,
     /// The package under the cursor is shown in full in the lower part.
     details: bool,
+    /// The text to search for, being typed.
+    prompt: Option<String>,
+    searching: Option<Searching>,
+    /// `Some` while `rows` are the results of a search.
+    searched: Option<Searched>,
+    /// The text searched for last, to edit.
+    last: String,
+    /// What the install being asked about names.
+    installing: Vec<Id>,
+    /// Where the cursor goes when the next list is there: the first of these
+    /// that is in it.
+    goto: Vec<Id>,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
 }
@@ -185,6 +232,12 @@ impl PackagesPane {
             reverse: false,
             selected: HashSet::new(),
             details: false,
+            prompt: None,
+            searching: None,
+            searched: None,
+            last: String::new(),
+            installing: Vec::new(),
+            goto: Vec::new(),
             full: false,
         };
         pane.start();
@@ -238,7 +291,167 @@ impl PackagesPane {
             }
             changed = true;
         }
+        changed |= self.tick_search();
         changed | self.tick_working()
+    }
+
+    fn tick_search(&mut self) -> bool {
+        let Some(searching) = &self.searching else {
+            return false;
+        };
+        let result = match searching.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                let why = t("검색이 중단됨", "the search was interrupted");
+                Err(PackagesError::Other(why.into()))
+            }
+        };
+        let text = searching.text.clone();
+        self.searching = None;
+        self.show_results(text, result);
+        true
+    }
+
+    /// Search for `text` on a new worker; an earlier one is cancelled.
+    fn search(&mut self, text: String) {
+        let Some(manager) = self.manager else {
+            return;
+        };
+        // a question about rows that are going
+        self.working = None;
+        self.ready = None;
+        self.hush();
+        self.last = text.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
+        let alive = Arc::clone(&self.readers);
+        let asked = text.clone();
+        let started = std::thread::Builder::new()
+            .name("hdir-packages".into())
+            .spawn(move || {
+                let _alive = alive;
+                let _ = tx.send(search(&*runner, manager, &asked, &stop));
+            });
+        match started {
+            Ok(_) => self.searching = Some(Searching { rx, cancel, text }),
+            Err(e) => self.said = vec![e.to_string()],
+        }
+    }
+
+    /// Put the answer of a search where the list is.
+    fn show_results(&mut self, text: String, result: Result<Results, PackagesError>) {
+        let Some(manager) = self.manager else {
+            return;
+        };
+        self.working = None;
+        self.ready = None;
+        let (results, error) = match result {
+            Ok(results) => (results, None),
+            Err(e) => (Results::default(), Some(e.message())),
+        };
+        let mut aside = match self.searched.take() {
+            Some(before) => before,
+            None => Searched {
+                text: String::new(),
+                asked: false,
+                total: 0,
+                notes: Vec::new(),
+                error: None,
+                unknown: false,
+                rows: std::mem::take(&mut self.rows),
+                selected: std::mem::take(&mut self.selected),
+                filter: std::mem::take(&mut self.filter),
+                cursor: self.cursor,
+                top: self.top,
+                details: self.details,
+            },
+        };
+        let versions: HashMap<Id, &str> = aside
+            .rows
+            .iter()
+            .map(|p| (id_of(p), p.installed.as_str()))
+            .collect();
+        self.rows = results
+            .found
+            .into_iter()
+            .map(|f| {
+                let installed = match versions.get(&(f.kind, f.id.clone())) {
+                    Some(version) => (*version).to_string(),
+                    None if f.installed => t("예", "yes").into(),
+                    None => String::new(),
+                };
+                Package {
+                    name: f.name,
+                    id: f.id,
+                    kind: f.kind,
+                    installed,
+                    available: None,
+                    description: f.description,
+                    pinned: false,
+                    usable: f.usable,
+                    versions_of_id: 1,
+                }
+            })
+            .collect();
+        drop(versions);
+        aside.asked = !search_args(manager, &text).is_empty();
+        aside.text = text;
+        aside.total = results.total;
+        aside.notes = results.notes;
+        aside.unknown = results.installed_unknown;
+        aside.error = error;
+        self.searched = Some(aside);
+        self.selected.clear();
+        self.filter.clear();
+        self.typing = false;
+        self.details = false;
+        self.cursor = 0;
+        self.top = 0;
+        self.rebuild(None);
+    }
+
+    /// Back to the list of the installed, as it was left.
+    fn leave_results(&mut self) {
+        self.searching = None;
+        let Some(aside) = self.searched.take() else {
+            return;
+        };
+        self.rows = aside.rows;
+        self.selected = aside.selected;
+        self.filter = aside.filter;
+        self.cursor = aside.cursor;
+        self.top = aside.top;
+        self.details = aside.details;
+        self.typing = false;
+        self.hush();
+        self.rebuild(None);
+    }
+
+    pub fn searching(&self) -> bool {
+        self.searching.is_some()
+    }
+
+    /// The rows are what a search found.
+    pub fn in_results(&self) -> bool {
+        self.searched.is_some()
+    }
+
+    /// A key of the list of the installed, pressed over the results.
+    fn not_in_results(&mut self) -> bool {
+        if self.searched.is_none() {
+            return false;
+        }
+        self.done = None;
+        self.said = vec![
+            t(
+                "검색 결과에서는 안 됨: Esc로 목록에 돌아가서",
+                "Not in the search results: Esc goes back to the list",
+            )
+            .into(),
+        ];
+        true
     }
 
     fn tick_working(&mut self) -> bool {
@@ -269,7 +482,22 @@ impl PackagesPane {
         let Some(manager) = self.manager else {
             return;
         };
+        if verb != Verb::Install && self.not_in_results() {
+            return;
+        }
         self.hush();
+        if self.searching.is_some() {
+            self.said = vec![t("검색 중 (Esc 취소)", "Searching (Esc cancels)").into()];
+            return;
+        }
+        if verb == Verb::Install && self.searched.is_none() {
+            let how = t(
+                "설치는 i로 검색한 결과에서 I",
+                "To install, search with i, then press I",
+            );
+            self.said = vec![how.into()];
+            return;
+        }
         // the rows may be those of before, and a reading dnf may hold the lock
         if self.reading.is_some() {
             self.said = vec![
@@ -294,8 +522,27 @@ impl PackagesPane {
                 return;
             }
         }
+        if verb == Verb::Install {
+            upgraded.retain(|p| {
+                let there = !p.installed.is_empty();
+                if there {
+                    current.push(p.id.clone());
+                }
+                !there
+            });
+            if upgraded.is_empty() && !current.is_empty() {
+                let names = current.join(" ");
+                self.said = vec![crate::tr!(
+                    "이미 설치되어 있음: {names}",
+                    "Already installed: {names}"
+                )];
+                return;
+            }
+            self.installing = upgraded.iter().map(id_of).collect();
+        }
         let change = match verb {
             Verb::Upgrade => Change::Upgrade(upgraded),
+            Verb::Install => Change::Install(upgraded),
             Verb::Remove => Change::Remove(self.chosen()),
             Verb::Refresh => Change::Refresh,
             Verb::UpgradeAll => Change::UpgradeAll(Listing {
@@ -386,6 +633,16 @@ impl PackagesPane {
     /// Commands have run on the terminal: what went wrong, or that all
     /// succeeded, and the list again.
     pub fn after_run(&mut self, said: Vec<String>, done: Option<String>) {
+        // an install was asked about in the results: to the list, on what is new
+        if self.searched.is_some() {
+            self.leave_results();
+            self.goto = std::mem::take(&mut self.installing);
+            if done.is_some() {
+                self.filter.clear();
+                self.details = false;
+            }
+        }
+        self.prompt = None;
         self.selected.clear();
         self.said = said;
         self.done = done;
@@ -395,7 +652,9 @@ impl PackagesPane {
     }
 
     fn apply(&mut self, result: Result<Listing, PackagesError>) {
-        let keep = self.cursor_key();
+        let mut keep = self.cursor_key();
+        // for this list only: not one read later
+        let goto = std::mem::take(&mut self.goto);
         match result {
             Ok(listing) => {
                 self.rows = listing.packages;
@@ -404,6 +663,9 @@ impl PackagesPane {
                 self.held_back = listing.held_back;
                 let there: HashSet<Id> = self.rows.iter().map(id_of).collect();
                 self.selected.retain(|id| there.contains(id));
+                if let Some(id) = goto.into_iter().find(|id| there.contains(id)) {
+                    keep = Some((id, String::new()));
+                }
             }
             // an old list is not shown as if it were this one; the selection
             // waits for the next list
@@ -424,6 +686,10 @@ impl PackagesPane {
 
     /// Read again, unless a reading is on its way.
     fn reload(&mut self) {
+        if self.not_in_results() {
+            return;
+        }
+        self.searching = None;
         // what waits to be asked was made from the list that goes
         self.working = None;
         self.ready = None;
@@ -434,9 +700,10 @@ impl PackagesPane {
     }
 
     fn next_manager(&mut self) {
-        if !self.several() {
+        if self.not_in_results() || !self.several() {
             return;
         }
+        self.searching = None;
         let at = self.managers.iter().position(|&m| Some(m) == self.manager);
         self.manager = Some(self.managers[(at.unwrap_or(0) + 1) % self.managers.len()]);
         self.clear_list();
@@ -473,8 +740,9 @@ impl PackagesPane {
         self.manager
     }
 
+    /// Keys are text: of the filter, or of the search.
     pub fn typing(&self) -> bool {
-        self.typing
+        self.typing || self.prompt.is_some()
     }
 
     pub fn filter(&self) -> &str {
@@ -517,9 +785,12 @@ impl PackagesPane {
         let mut order: Vec<usize> = (0..self.rows.len())
             .filter(|&i| matches(&self.rows[i], &needle))
             .collect();
-        order.sort_by(|&a, &b| compare(&self.rows[a], &self.rows[b], self.sort));
-        if self.reverse {
-            order.reverse();
+        // what a search found keeps its order
+        if self.searched.is_none() {
+            order.sort_by(|&a, &b| compare(&self.rows[a], &self.rows[b], self.sort));
+            if self.reverse {
+                order.reverse();
+            }
         }
         // stable: inside each group the order stays. An exact name first,
         // then the other names, then the descriptions
@@ -543,12 +814,16 @@ impl PackagesPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if self.typing
+        if self.prompt.is_some() {
+            if let Some(out) = self.prompt_key(&key, plain) {
+                return out;
+            }
+        } else if self.typing
             && let Some(out) = self.typing_key(&key, plain)
         {
             return out;
         }
-        if !self.typing
+        if !self.typing()
             && plain
             && let Some(out) = self.command_key(&key)
         {
@@ -587,6 +862,11 @@ impl PackagesPane {
             KeyCode::Char('d') => self.request(Verb::Remove),
             KeyCode::Char('R') => self.request(Verb::Refresh),
             KeyCode::Char('m') => self.next_manager(),
+            KeyCode::Char('i') => self.open_prompt(),
+            KeyCode::Char('I') => self.request(Verb::Install),
+            KeyCode::Char('s' | '>' | '<' | '=') if self.searched.is_some() => {
+                self.not_in_results();
+            }
             KeyCode::Char('s' | '>') => self.step_sort(1),
             KeyCode::Char('<') => self.step_sort(-1),
             KeyCode::Char('=') => self.reverse_sort(),
@@ -604,15 +884,69 @@ impl PackagesPane {
         Some(Outcome::None)
     }
 
-    /// Esc: a check under way, the details, then the filter, then the window.
+    /// The line to type a search in, with the last one to edit. Not while
+    /// the list is read: what is installed comes from it, and a reading dnf
+    /// may hold the lock.
+    fn open_prompt(&mut self) {
+        if self.manager.is_none() {
+            return;
+        }
+        self.hush();
+        if self.reading.is_some() {
+            self.said = vec![
+                t(
+                    "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
+                    "Still reading the list: press again when it is there",
+                )
+                .into(),
+            ];
+            return;
+        }
+        self.prompt = Some(self.last.clone());
+    }
+
+    /// Keys while the search is being typed; `None`: not a key of the input.
+    fn prompt_key(&mut self, key: &KeyEvent, plain: bool) -> Option<Outcome> {
+        let text = self.prompt.as_mut()?;
+        match key.code {
+            KeyCode::Esc => self.prompt = None,
+            KeyCode::Enter => {
+                let text = self.prompt.take().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    self.search(text);
+                }
+            }
+            KeyCode::Backspace => {
+                if text.pop().is_none() {
+                    self.prompt = None;
+                }
+            }
+            KeyCode::Char(c) if plain && !c.is_control() => text.push(c),
+            // Ctrl and F keys act
+            KeyCode::Char(_) => return None,
+            KeyCode::F(_) => {
+                self.prompt = None;
+                return None;
+            }
+            _ => {}
+        }
+        Some(Outcome::None)
+    }
+
+    /// Esc: a check or a search under way, the details, the filter, the
+    /// results, then the window.
     fn back(&mut self) -> Outcome {
         if self.working.is_some() || self.ready.is_some() {
             self.working = None;
             self.ready = None;
+        } else if self.searching.is_some() {
+            self.searching = None;
         } else if self.details {
             self.details = false;
         } else if !self.filter.is_empty() {
             self.set_filter(String::new());
+        } else if self.searched.is_some() {
+            self.leave_results();
         } else {
             return Outcome::Close;
         }
@@ -761,6 +1095,27 @@ fn sort_label(k: SortKey) -> &'static str {
     }
 }
 
+/// How many were found: never "none" for what was not searched or failed.
+fn found_text(p: &PackagesPane, found: &Searched) -> String {
+    if found.error.is_some() {
+        return t("검색 실패", "search failed").into();
+    }
+    if !found.asked {
+        return t("검색하지 않음", "not searched").into();
+    }
+    let (all, n) = (found.total, p.rows.len());
+    let count = if p.filter.is_empty() {
+        n.to_string()
+    } else {
+        format!("{}/{n}", p.order.len())
+    };
+    if all > n {
+        crate::tr!("{all}개 중 {count}개", "{count} of {all} found")
+    } else {
+        crate::tr!("{count}개 찾음", "{count} found")
+    }
+}
+
 /// The title: manager, computer, counts, and what narrows or orders the list.
 pub fn title_text(p: &PackagesPane, width: usize) -> String {
     let mut parts = vec![t("패키지", "Packages").to_string()];
@@ -769,7 +1124,14 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
         Some(h) => sanitize(h),
         None => t("이 컴퓨터", "this computer").into(),
     });
-    if p.error.is_none() && !(p.loading() && p.rows.is_empty()) {
+    if let Some(found) = &p.searched {
+        parts[0] = t("검색", "Search").to_string();
+        parts.push(format!(
+            "/{}",
+            crate::dialog::middle(&sanitize(&found.text), 24)
+        ));
+        parts.push(found_text(p, found));
+    } else if p.error.is_none() && !(p.loading() && p.rows.is_empty()) {
         let all = p.rows.len();
         let count = if p.filter.is_empty() {
             all.to_string()
@@ -784,14 +1146,22 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
         parts.push(crate::tr!("선택 {n}", "{n} selected"));
     }
     if !p.filter.is_empty() {
-        parts.push(format!("/{}", sanitize(&p.filter)));
+        let filter = sanitize(&p.filter);
+        parts.push(match p.searched {
+            // `/word` is what was searched for there
+            Some(_) => crate::tr!("거르기 {filter}", "filter {filter}"),
+            None => format!("/{filter}"),
+        });
     }
-    if (p.sort, p.reverse) != (SortKey::Update, false) {
+    if p.searched.is_none() && (p.sort, p.reverse) != (SortKey::Update, false) {
         let arrow = if p.reverse { "↑" } else { "↓" };
         parts.push(format!("{arrow}{}", sort_label(p.sort)));
     }
     if p.loading() {
         parts.push(t("읽는 중", "loading").into());
+    }
+    if p.searching() {
+        parts.push(t("검색 중", "searching").into());
     }
     if p.checking() {
         parts.push(t("확인 중", "checking").into());
@@ -801,9 +1171,17 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
 
 /// The key hint for the footer. `inside`: the details are open; `several`:
 /// there is another manager to go to; `menu`: the leader key.
-pub fn hint(width: usize, menu: Option<char>, inside: bool, several: bool) -> String {
+pub fn hint(
+    width: usize,
+    menu: Option<char>,
+    inside: bool,
+    several: bool,
+    results: bool,
+) -> String {
     let out = if inside {
         t("위로", "up")
+    } else if results {
+        t("목록", "list")
     } else {
         t("닫기", "close")
     };
@@ -815,6 +1193,7 @@ pub fn hint(width: usize, menu: Option<char>, inside: bool, several: bool) -> St
         ("/".into(), t("거르기", "filter")),
         ("u".into(), t("업그레이드", "upgrade")),
         ("d".into(), t("삭제", "remove")),
+        ("i".into(), t("검색", "search")),
         ("U".into(), t("전부", "all")),
         ("r".into(), t("다시 읽기", "reload")),
         ("R".into(), t("색인", "index")),
@@ -823,7 +1202,19 @@ pub fn hint(width: usize, menu: Option<char>, inside: bool, several: bool) -> St
         ("y".into(), t("이름 복사", "copy name")),
     ];
     if several {
-        items.insert(7, ("m".into(), t("관리자", "manager")));
+        items.insert(8, ("m".into(), t("관리자", "manager")));
+    }
+    if results {
+        items = vec![
+            ("Esc".into(), out),
+            ("Enter".into(), t("자세히", "details")),
+            ("I".into(), t("설치", "install")),
+            ("i".into(), t("다시 검색", "search again")),
+            ("Space".into(), t("선택", "select")),
+            ("/".into(), t("거르기", "filter")),
+            ("f".into(), t("전체", "full")),
+            ("y".into(), t("이름 복사", "copy name")),
+        ];
     }
     if let Some(c) = menu {
         items.insert(2, (c.to_string(), t("메뉴", "menu")));
@@ -863,8 +1254,8 @@ fn cols_for(width: usize) -> (usize, usize, usize) {
 
 const KIND_WIDTH: usize = 7;
 
-fn line_of(mark: char, cells: [&str; 4], width: usize) -> String {
-    let (nw, iw, aw) = cols_for(width);
+fn line_of(mark: char, cells: [&str; 4], cols: (usize, usize, usize), width: usize) -> String {
+    let (nw, iw, aw) = cols;
     let text = format!(
         " {mark} {} {} {} {}",
         fit_width(&sanitize(cells[0]), nw),
@@ -888,7 +1279,32 @@ fn row_text(p: &Package, selected: bool, known: bool, width: usize) -> String {
         ' '
     };
     let cells = [p.name.as_str(), &p.installed, newer, kind_label(p.kind)];
-    line_of(mark, cells, width)
+    line_of(mark, cells, cols_for(width), width)
+}
+
+/// The widths of the name, "installed" and the description of the results.
+fn found_cols(width: usize) -> (usize, usize, usize) {
+    let rest = width.saturating_sub(6 + KIND_WIDTH);
+    let name = rest * 34 / 100;
+    let installed = (rest / 5).min(12);
+    (name, installed, rest - name - installed)
+}
+
+/// A row of the results; `unknown`: what is installed was not read.
+fn found_row(p: &Package, selected: bool, unknown: bool, width: usize) -> String {
+    let installed = match p.installed.as_str() {
+        "" if unknown => "?",
+        "" => t("아니오", "no"),
+        version => version,
+    };
+    let mark = if selected { '*' } else { ' ' };
+    let cells = [
+        p.name.as_str(),
+        installed,
+        &p.description,
+        kind_label(p.kind),
+    ];
+    line_of(mark, cells, found_cols(width), width)
 }
 
 /// `text` in lines of at most `width` columns, broken at spaces where it can.
@@ -928,7 +1344,12 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
     if p.checking() {
         notes.push(t("확인 중… (Esc 취소)", "Checking… (Esc cancels)").into());
     }
-    if !p.checked && !p.rows.is_empty() {
+    if p.searching() {
+        notes.push(t("검색 중… (Esc 취소)", "Searching… (Esc cancels)").into());
+    }
+    if let Some(found) = &p.searched {
+        notes.extend(found.notes.iter().cloned());
+    } else if !p.checked && !p.rows.is_empty() {
         notes.push(
             t(
                 "새 버전을 다 확인하지 못함 (?: 알 수 없음)",
@@ -937,12 +1358,56 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
             .to_string(),
         );
     }
-    notes.extend(p.notes.iter().cloned());
+    if p.searched.is_none() {
+        notes.extend(p.notes.iter().cloned());
+    }
     let width = width.saturating_sub(1);
     let done = p.done.iter().flat_map(|d| wrap(&sanitize(d), width));
     let wrapped = |n: &String| wrap(&format!("! {}", sanitize(n)), width);
     let warnings = notes.iter().flat_map(wrapped).map(|l| (l, true));
     done.map(|l| (l, false)).chain(warnings).collect()
+}
+
+/// What a search tells of a package.
+fn found_lines(p: &Package, unknown: bool, width: usize) -> Vec<String> {
+    let installed = match p.installed.as_str() {
+        "" if unknown => t("알 수 없음", "unknown").into(),
+        "" => t("아니오", "no").into(),
+        version => sanitize(version),
+    };
+    let usable = if p.usable {
+        t("예", "yes")
+    } else {
+        t("아니오", "no")
+    };
+    let text = [
+        format!("{}: {}", t("이름", "Name"), sanitize(&p.name)),
+        format!("ID: {} · {}", sanitize(&p.id), kind_label(p.kind)),
+        format!(
+            "{}: {installed} · {}: {usable}",
+            t("설치됨", "Installed"),
+            t("명령에 사용", "Usable in commands"),
+        ),
+        sanitize(&p.description),
+    ];
+    text.iter()
+        .flat_map(|l| wrap(l, width.saturating_sub(1)))
+        .collect()
+}
+
+/// The end of `text` that fits in `width` cells: where the typing is.
+fn tail(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    let start = text
+        .grapheme_indices(true)
+        .rev()
+        .take_while(|(_, g)| {
+            used += g.width();
+            used <= width
+        })
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    &text[start..]
 }
 
 /// Every field of a package.
@@ -1025,20 +1490,31 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         .iter()
         .map(|(n, warns)| text_line(n, if *warns { warning } else { base }))
         .collect();
+    let results = pane.searched.is_some();
+    let unknown = pane.searched.as_ref().is_some_and(|s| s.unknown);
+    let (third, cols) = if results {
+        (t("설명", "Description"), found_cols(w))
+    } else {
+        (t("새 버전", "New"), cols_for(w))
+    };
     let header = [
         t("이름", "Name"),
         t("설치됨", "Installed"),
-        t("새 버전", "New"),
+        third,
         t("종류", "Kind"),
     ];
     lines.push(Line::styled(
-        line_of(' ', header, w),
+        line_of(' ', header, cols, w),
         base.add_modifier(Modifier::BOLD),
     ));
     let mut body = room.saturating_sub(lines.len());
     let details = match pane.current() {
         Some(p) if pane.details => {
-            let mut d = detail_lines(p, pane.checked, pane.held_back, w);
+            let mut d = if results {
+                found_lines(p, unknown, w)
+            } else {
+                detail_lines(p, pane.checked, pane.held_back, w)
+            };
             // at least a few rows of the list stay
             d.truncate(body.saturating_sub(4));
             d
@@ -1065,18 +1541,30 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
             base.fg(theme.selected)
         } else if !p.usable {
             base.fg(theme.hidden)
-        } else if p.available.is_some() {
+        } else if p.available.is_some() || (results && !p.installed.is_empty()) {
             base.fg(theme.exec)
         } else {
             base
         };
-        lines.push(Line::styled(
-            row_text(p, selected, pane.checked && !pane.held_back, w),
-            style,
-        ));
+        let text = if results {
+            found_row(p, selected, unknown, w)
+        } else {
+            row_text(p, selected, pane.checked && !pane.held_back, w)
+        };
+        lines.push(Line::styled(text, style));
     }
     if pane.order.is_empty() {
-        let message = if let Some(e) = &pane.error {
+        let message = if let Some(found) = &pane.searched {
+            if let Some(e) = &found.error {
+                sanitize(e)
+            } else if !found.asked {
+                t("검색하지 않음", "Not searched").into()
+            } else if !pane.filter.is_empty() {
+                t("일치하는 항목 없음", "Nothing matches").into()
+            } else {
+                t("찾은 패키지가 없음", "Nothing found").into()
+            }
+        } else if let Some(e) = &pane.error {
             if pane.runner.lost() {
                 sanitize(e)
             } else {
@@ -1103,7 +1591,18 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         lines.extend(details.iter().map(|d| text_line(d, base)));
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
-    let foot = if pane.typing {
+    let foot = if let Some(text) = &pane.prompt {
+        let head = format!(" {}: ", t("검색", "Search"));
+        // the cursor mark, and the cell a cut would take
+        let room = w.saturating_sub(head.width() + 2);
+        let text = sanitize(text);
+        format!(
+            "{head}{}_ · Enter {} · Esc {}",
+            tail(&text, room),
+            t("검색", "search"),
+            t("취소", "cancel")
+        )
+    } else if pane.typing {
         format!(
             " /{}_ · Enter {} · Esc {}",
             sanitize(&pane.filter),
@@ -1186,7 +1685,13 @@ mod tests {
     fn draw(p: &mut PackagesPane, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
-            let hint = hint(usize::from(w) - 3, Some('\\'), p.details(), p.several());
+            let hint = hint(
+                usize::from(w) - 3,
+                Some('\\'),
+                p.details(),
+                p.several(),
+                p.in_results(),
+            );
             render(f, f.area(), p, &th(), &hint);
         })
         .unwrap();
@@ -1281,9 +1786,6 @@ mod tests {
                     "{text}"
                 );
                 assert!(text.contains("f 전체") || text.contains("f:전체"), "{text}");
-                for later in ["검색", "설치 "] {
-                    assert!(!text.lines().last().unwrap().contains(later), "{text}");
-                }
             }
         });
     }
@@ -1336,7 +1838,7 @@ mod tests {
         let f = fake();
         let mut p = open(&f);
         let asked = f.asked();
-        for c in ['i', 'x'] {
+        for c in ['z', 'x'] {
             assert_eq!(ch(&mut p, c), Outcome::None, "{c}");
         }
         assert_eq!(p.filter(), "");
@@ -1516,7 +2018,7 @@ mod tests {
     #[test]
     fn packages_hint_names_the_keys_there_are() {
         with_lang(Lang::En, || {
-            let long = hint(200, Some('\\'), false, true);
+            let long = hint(200, Some('\\'), false, true, false);
             for want in [
                 "Esc close",
                 "Enter details",
@@ -1529,9 +2031,9 @@ mod tests {
             ] {
                 assert!(long.contains(want), "{long}");
             }
-            assert!(!hint(200, None, false, false).contains("manager"));
-            assert!(hint(200, None, true, false).contains("Esc up"));
-            assert!(hint(12, None, false, false).width() <= 12);
+            assert!(!hint(200, None, false, false, false).contains("manager"));
+            assert!(hint(200, None, true, false, false).contains("Esc up"));
+            assert!(hint(12, None, false, false, false).width() <= 12);
         });
     }
 
@@ -1692,7 +2194,7 @@ mod tests {
                 "│   한글이름이아주긴패키지입니다… 1.0                                   formula│",
             ];
             let foot = [
-                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 U:전부 Esc:닫기      │",
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 Esc:닫기      │",
                 "└──────────────────────────────────────────────────────────────────────────────┘",
             ];
             assert_rows(&draw(&mut p, 80, 24), 80, 24, &head, &foot);
@@ -1705,7 +2207,7 @@ mod tests {
                 "│   한글이름이아주긴패키지입니다정말로               1.0                                                        formula│",
             ];
             let foot = [
-                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 U:전부 r:다시 읽기 R:색인 Space:선택 s:정렬 Esc:닫기         │",
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 r:다시 읽기 R:색인 Space:선택 s:정렬 Esc:닫기  │",
                 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
             ];
             assert_rows(&draw(&mut p, 120, 40), 120, 40, &head, &foot);

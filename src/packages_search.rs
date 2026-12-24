@@ -27,6 +27,10 @@ pub struct Found {
 pub struct Results {
     pub found: Vec<Found>,
     pub notes: Vec<String>,
+    /// How many there were before the list was cut at [`MAX_FOUND`].
+    pub total: usize,
+    /// What is installed could not be read: not marked is then not known.
+    pub installed_unknown: bool,
 }
 
 /// The most of a text that is searched for.
@@ -223,7 +227,12 @@ pub fn order(found: Vec<Found>, text: &str) -> Results {
             "Showing {MAX_FOUND} of {all}: type more to narrow it down"
         ));
     }
-    Results { found, notes }
+    Results {
+        found,
+        notes,
+        total: all,
+        installed_unknown: false,
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +467,7 @@ dtc.aarch64: Device Tree Compiler\n";
         all.push(found("tree", Kind::System));
         let r = order(all, "tree");
         assert_eq!(r.found.len(), MAX_FOUND);
+        assert_eq!(r.total, MAX_FOUND + 6);
         assert_eq!(r.found[0].id, "tree");
         assert_eq!(r.notes.len(), 1);
     }

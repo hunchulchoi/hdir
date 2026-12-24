@@ -1073,3 +1073,457 @@ fn packages_a_success_is_no_warning() {
         assert_ne!(buf[(x, row)].fg, app.theme.error, "{line}");
     });
 }
+
+// ---- searching and installing (HDIR-340, 3) ----
+
+/// `wget` and `zsh` installed; a search finds `ripgrep`, `wget` and the cask
+/// `rip-app`.
+fn searching() -> (Arc<FakeBrew>, Arc<Shell>, TempDir, App) {
+    let (fake, shell, t, app) = changing();
+    *fake.found.lock().unwrap() = out(0, "ripgrep\nwget\n", "");
+    *fake.casks.lock().unwrap() = out(0, "rip-app\n", "");
+    (fake, shell, t, app)
+}
+
+fn pane(app: &App) -> &PackagesPane {
+    app.packages.as_ref().unwrap()
+}
+
+/// The search has been answered.
+fn answered(app: &mut App) {
+    wait_for(app, "the answer", |a| {
+        a.packages.as_ref().is_some_and(|p| !p.searching())
+    });
+}
+
+fn search_for(app: &mut App, text: &str) {
+    press(app, KeyCode::Char('i'));
+    keys(app, text);
+    press(app, KeyCode::Enter);
+    answered(app);
+}
+
+fn found(app: &App) -> Vec<String> {
+    pane(app).shown().iter().map(|p| p.name.clone()).collect()
+}
+
+fn under(app: &App) -> String {
+    pane(app)
+        .current()
+        .map(|p| p.name.clone())
+        .unwrap_or_default()
+}
+
+fn searches(fake: &FakeBrew) -> Vec<String> {
+    let asked = fake.asked.lock().unwrap();
+    asked
+        .iter()
+        .filter(|l| l.contains("search"))
+        .cloned()
+        .collect()
+}
+
+fn line<'a>(text: &'a str, part: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.contains(part))
+        .unwrap_or_else(|| panic!("no {part}\n{text}"))
+}
+
+#[test]
+fn packages_i_types_a_line_and_only_enter_searches() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        press(&mut app, KeyCode::Char('i'));
+        // letters of commands, Hangul and the leader key are text
+        keys(&mut app, "u d\\ㅇ한");
+        assert!(app.hangul_notice.is_none() && app.leader.is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        app.tick();
+        assert!(searches(&fake).is_empty() && !asking(&app));
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("검색: u d\\ㅇ한_"), "{text}");
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        keys(&mut app, "rip");
+        press(&mut app, KeyCode::Enter);
+        answered(&mut app);
+        assert_eq!(
+            searches(&fake),
+            ["brew search --formula -- rip", "brew search --cask -- rip"]
+        );
+    });
+}
+
+#[test]
+fn packages_a_pasted_text_goes_into_the_search_line() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = searching();
+        press(&mut app, KeyCode::Char('i'));
+        app.burst = true;
+        keys(&mut app, "d u q");
+        app.burst = false;
+        assert!(draw_text(&mut app, 80, 24).contains("검색: d u q_"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.packages.is_some() && !asking(&app));
+        assert_eq!(found(&app), ["zsh", "wget"]);
+    });
+}
+
+#[test]
+fn packages_the_results_say_what_they_are() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = searching();
+        search_for(&mut app, "rip");
+        assert_eq!(found(&app), ["rip-app", "ripgrep", "wget"]);
+        let text = draw_text(&mut app, 100, 24);
+        line(&text, "검색 · brew · 이 컴퓨터 · /rip · 3개 찾음");
+        for head in ["이름", "설치됨", "설명", "종류"] {
+            line(&text, head);
+        }
+        assert!(line(&text, "ripgrep").contains("아니오"), "{text}");
+        assert!(line(&text, "rip-app").contains("cask"), "{text}");
+        // the version of the list
+        assert!(line(&text, "wget").contains("1.0"), "{text}");
+        assert!(!text.contains("zsh"), "{text}");
+        let foot = line(&text, "Enter").replace(':', " ");
+        assert!(
+            foot.contains("I 설치") && foot.contains("i 다시 검색"),
+            "{foot}"
+        );
+        press(&mut app, KeyCode::Enter);
+        let text = draw_text(&mut app, 100, 24);
+        line(&text, "ID: rip-app · cask");
+        press(&mut app, KeyCode::Esc);
+        assert!(!pane(&app).details());
+    });
+}
+
+#[test]
+fn packages_esc_goes_back_to_the_list_as_it_was() {
+    let (_f, _s, _t, mut app) = searching();
+    // select zsh, cursor on wget
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(under(&app), "wget");
+    search_for(&mut app, "rip");
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(found(&app), ["zsh", "wget"]);
+    assert_eq!(under(&app), "wget");
+    assert_eq!(pane(&app).selected_count(), 1);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(pane(&app).selected_count(), 0, "it was zsh");
+}
+
+#[test]
+fn packages_the_results_can_be_filtered_and_searched_again() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        search_for(&mut app, "rip");
+        keys(&mut app, "/grep");
+        assert_eq!(found(&app), ["ripgrep"]);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(found(&app).len(), 3, "the filter goes first");
+        // the old text, to edit
+        press(&mut app, KeyCode::Char('i'));
+        line(&draw_text(&mut app, 80, 24), "검색: rip_");
+        keys(&mut app, "g");
+        press(&mut app, KeyCode::Enter);
+        answered(&mut app);
+        assert_eq!(
+            searches(&fake).last().unwrap(),
+            "brew search --cask -- ripg"
+        );
+        line(&draw_text(&mut app, 80, 24), "/ripg");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(found(&app), ["zsh", "wget"]);
+    });
+}
+
+#[test]
+fn packages_esc_cancels_a_search_and_an_older_answer_is_dropped() {
+    use std::sync::atomic::Ordering::SeqCst;
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        fake.hold.store(true, SeqCst);
+        press(&mut app, KeyCode::Char('i'));
+        keys(&mut app, "rip");
+        press(&mut app, KeyCode::Enter);
+        line(&draw_text(&mut app, 80, 24), "검색 중");
+        wait_for(&mut app, "brew runs", |_| searches(&fake).len() == 1);
+        // nothing is changed meanwhile
+        press(&mut app, KeyCode::Char('d'));
+        assert!(!pane(&app).checking());
+        press(&mut app, KeyCode::Esc);
+        assert!(!pane(&app).searching());
+        wait_for(&mut app, "it stops", |_| fake.stopped.load(SeqCst) == 1);
+        assert_eq!(found(&app), ["zsh", "wget"]);
+        // a newer search takes the place of an older one
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Enter);
+        wait_for(&mut app, "it runs", |_| searches(&fake).len() == 2);
+        press(&mut app, KeyCode::Char('i'));
+        keys(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        wait_for(&mut app, "the older stops", |_| {
+            fake.stopped.load(SeqCst) == 2
+        });
+        fake.hold.store(false, SeqCst);
+        answered(&mut app);
+        line(&draw_text(&mut app, 80, 24), "/ripx");
+    });
+}
+
+#[test]
+fn packages_keys_of_the_list_never_act_on_it_from_the_results() {
+    with_lang(Lang::Ko, || {
+        let (fake, shell, _t, mut app) = searching();
+        press(&mut app, KeyCode::Char(' '));
+        search_for(&mut app, "rip");
+        let asked = fake.asked();
+        for c in ['u', 'U', 'd', 'R', 'r', 'm', 's', '>', '='] {
+            press(&mut app, KeyCode::Char(c));
+            assert!(!pane(&app).checking() && !pane(&app).loading(), "{c}");
+            line(&draw_text(&mut app, 80, 24), "Esc로 목록에");
+        }
+        assert_eq!(fake.asked(), asked);
+        assert!(app.dialog.is_none() && shell.log().is_empty());
+    });
+}
+
+#[test]
+fn packages_nothing_found_not_searched_and_an_error_differ() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        let none = out(1, "", "Error: No formulae or casks found");
+        *fake.found.lock().unwrap() = none;
+        *fake.casks.lock().unwrap() = out(0, "", "");
+        search_for(&mut app, "qq");
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "0개 찾음");
+        line(&text, "찾은 패키지가 없음");
+        search_for(&mut app, "");
+        // (the old text was kept: clear it for Hangul)
+        press(&mut app, KeyCode::Char('i'));
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        keys(&mut app, "한글");
+        press(&mut app, KeyCode::Enter);
+        answered(&mut app);
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "검색하지 않음");
+        assert!(
+            !text.contains("0개") && !text.contains("찾은 패키지가 없음"),
+            "{text}"
+        );
+        *fake.found.lock().unwrap() = out(1, "", "Error: offline");
+        search_for(&mut app, "a");
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "Error: offline");
+        line(&text, "검색 실패");
+        assert!(
+            !text.contains("0개") && !text.contains("찾은 패키지가 없음"),
+            "{text}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(found(&app), ["zsh", "wget"]);
+    });
+}
+
+#[test]
+fn packages_a_cut_result_gives_the_full_number() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        let many: String = (0..600).map(|i| format!("rip{i:03}\n")).collect();
+        *fake.found.lock().unwrap() = out(0, &many, "");
+        search_for(&mut app, "rip");
+        let text = draw_text(&mut app, 100, 24);
+        line(&text, "601개 중 500개");
+        line(&text, "검색어를 더 입력하세요");
+    });
+}
+
+#[test]
+fn packages_capital_i_asks_and_after_the_install_the_cursor_is_on_the_new_one() {
+    with_lang(Lang::Ko, || {
+        let (fake, shell, _t, mut app) = searching();
+        search_for(&mut app, "rip");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(under(&app), "ripgrep");
+        ask(&mut app, 'I');
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "패키지 설치");
+        line(&text, "이 컴퓨터에서 실행");
+        line(&text, "$ brew install --formula -- ripgrep");
+        line(&text, "미리 확인하지 않음");
+        // Enter alone cancels
+        later();
+        press(&mut app, KeyCode::Enter);
+        run(&mut app);
+        assert!(shell.log().is_empty() && app.dialog.is_none());
+        assert_eq!(found(&app).len(), 3, "still the results");
+        ask(&mut app, 'I');
+        *fake.installed.lock().unwrap() = out(
+            0,
+            &crate::packages_run::fake::formulae(&[
+                ("ripgrep", "14"),
+                ("wget", "1.0"),
+                ("zsh", "5.9"),
+            ]),
+            "",
+        );
+        yes(&mut app);
+        run(&mut app);
+        assert_eq!(
+            shell.log(),
+            [format!("{FAKE} install --formula -- ripgrep"), "key".into()]
+        );
+        read(&mut app);
+        assert_eq!(found(&app), ["zsh", "ripgrep", "wget"]);
+        assert_eq!(under(&app), "ripgrep");
+    });
+}
+
+#[test]
+fn packages_what_is_installed_is_left_out_of_an_install() {
+    with_lang(Lang::Ko, || {
+        let (_f, shell, _t, mut app) = searching();
+        search_for(&mut app, "rip");
+        press(&mut app, KeyCode::End);
+        assert_eq!(under(&app), "wget");
+        let text = told(&mut app, 'I');
+        line(&text, "이미 설치되어 있음: wget");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Up);
+        }
+        press(&mut app, KeyCode::Home);
+        for _ in 0..3 {
+            if pane(&app).selected_count() < 3 {
+                press(&mut app, KeyCode::Char(' '));
+            }
+        }
+        ask(&mut app, 'I');
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "$ brew install --formula -- ripgrep");
+        line(&text, "$ brew install --cask -- rip-app");
+        line(&text, "이미 설치되어 뺌: wget");
+        *shell.code.lock().unwrap() = 1;
+        yes(&mut app);
+        run(&mut app);
+        assert_eq!(shell.log().len(), 2, "the first failure ends it");
+        read(&mut app);
+        let text = draw_text(&mut app, 100, 30);
+        line(&text, "실행하지 않음: $ brew install --cask -- rip-app");
+        line(&text, "패키지 · brew");
+    });
+}
+
+#[test]
+fn packages_a_name_no_command_takes_is_shown_and_never_installed() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        *fake.found.lock().unwrap() = out(0, "-rf\n", "");
+        *fake.casks.lock().unwrap() = out(0, "", "");
+        search_for(&mut app, "rf");
+        assert_eq!(found(&app), ["-rf"]);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(pane(&app).selected_count(), 0);
+        let text = told(&mut app, 'I');
+        line(&text, "-rf");
+        assert!(app.dialog.is_none());
+    });
+}
+
+#[test]
+fn packages_the_menu_hint_and_help_have_search_and_install() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = searching();
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("i 검색") || text.contains("i:검색"), "{text}");
+        // I in the list says where it is
+        press(&mut app, KeyCode::Char('I'));
+        line(&draw_text(&mut app, 80, 24), "i로 검색");
+        keys(&mut app, "\\i");
+        keys(&mut app, "rip");
+        press(&mut app, KeyCode::Enter);
+        answered(&mut app);
+        press(&mut app, KeyCode::Down);
+        keys(&mut app, "\\I");
+        wait_for(&mut app, "the question", asking);
+        later();
+        press(&mut app, KeyCode::Esc);
+        let help = crate::screen::help_sections(&app.settings.keymap);
+        let is = |r: &crate::help_table::Row| matches!(r, crate::help_table::Row::Pair { key, .. } if key == "i I");
+        assert!(help.iter().any(|s| s.rows.iter().any(is)));
+    });
+}
+
+#[test]
+fn packages_a_search_waits_for_the_list() {
+    use std::sync::atomic::Ordering::SeqCst;
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        fake.hold.store(true, SeqCst);
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(!pane(&app).typing());
+        line(&draw_text(&mut app, 80, 24), "목록을 읽는 중");
+        fake.hold.store(false, SeqCst);
+        read(&mut app);
+    });
+}
+
+#[test]
+fn packages_search_on_a_small_screen_keeps_the_line_being_typed() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        press(&mut app, KeyCode::Char('i'));
+        keys(&mut app, "abcdefghijklmnopqrstuvwxyz한글끝");
+        for (w, h) in [(80, 24), (30, 8), (20, 6)] {
+            let text = draw_text(&mut app, w, h);
+            assert!(text.contains("한글끝_"), "{w}x{h}\n{text}");
+        }
+        press(&mut app, KeyCode::Esc);
+        *fake.found.lock().unwrap() = out(1, "", &"Error: long ".repeat(40));
+        search_for(&mut app, "rip");
+        for (w, h) in [(80, 24), (20, 6), (1, 1)] {
+            draw_text(&mut app, w, h);
+            press(&mut app, KeyCode::Enter);
+            draw_text(&mut app, w, h);
+        }
+    });
+}
+
+#[test]
+fn packages_an_install_on_a_server_names_it_and_without_a_terminal_is_copied() {
+    with_lang(Lang::Ko, || {
+        let fake = FakeBrew::brew(&[("zsh", "5.9")], &[]);
+        let fake = {
+            let mut f = fake;
+            Arc::get_mut(&mut f).unwrap().host = Some("web1".into());
+            f
+        };
+        *fake.found.lock().unwrap() = out(0, "ripgrep\n", "");
+        let (_f, shell, _t, mut app) = changing_with(fake);
+        search_for(&mut app, "rip");
+        line(&draw_text(&mut app, 80, 24), "brew · web1 · /rip");
+        ask(&mut app, 'I');
+        line(&draw_text(&mut app, 80, 24), "서버 web1에서 실행");
+        press(&mut app, KeyCode::Esc);
+        app.dialog = None;
+        app.log_in_without_a_terminal();
+        press(&mut app, KeyCode::Char('I'));
+        wait_for(&mut app, "the box", |a| a.dialog.is_some());
+        line(
+            &draw_text(&mut app, 80, 24),
+            "brew install --formula -- ripgrep",
+        );
+        assert!(shell.log().is_empty() && !app.has_pending_run());
+    });
+}

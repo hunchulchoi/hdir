@@ -459,6 +459,7 @@ pub fn search(
             }
         }
         Err(e) => {
+            results.installed_unknown = true;
             let why = e.message();
             results.notes.push(crate::tr!(
                 "설치 여부를 확인하지 못함: {why}",
@@ -762,6 +763,9 @@ pub(crate) mod fake {
         pub stopped: AtomicUsize,
         pub asked: Mutex<Vec<String>>,
         pub host: Option<String>,
+        /// `brew search --formula`, `--cask` and `apt-cache search`.
+        pub found: Mutex<CmdOutput>,
+        pub casks: Mutex<CmdOutput>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -807,6 +811,8 @@ pub(crate) mod fake {
                 stopped: AtomicUsize::new(0),
                 asked: Mutex::default(),
                 host: None,
+                found: Mutex::new(out(0, "", "")),
+                casks: Mutex::new(out(0, "", "")),
             })
         }
 
@@ -837,6 +843,9 @@ pub(crate) mod fake {
                 return out(0, "/x\n", "");
             }
             self.asked.lock().unwrap().push(line.clone());
+            if argv[0] == "apt-cache" {
+                return copy(&self.found.lock().unwrap());
+            }
             if argv[0] == "dpkg-query" {
                 return out(0, &self.apt.lock().unwrap(), "");
             }
@@ -860,10 +869,13 @@ pub(crate) mod fake {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if argv[1] == "info" {
-                copy(&self.installed.lock().unwrap())
-            } else {
-                copy(&self.outdated.lock().unwrap())
+            match argv[1].as_str() {
+                "info" => copy(&self.installed.lock().unwrap()),
+                "search" if argv[2] == "--cask" => copy(&self.casks.lock().unwrap()),
+                "search" => copy(&self.found.lock().unwrap()),
+                // `brew list`: what is installed is that of `info`
+                "list" => out(0, "", ""),
+                _ => copy(&self.outdated.lock().unwrap()),
             }
         }
 
@@ -1812,6 +1824,7 @@ mod tests {
         let got = look(&r, Manager::Apt, "tree").unwrap();
         assert_eq!(got.found.len(), 1);
         assert_eq!(got.notes.len(), 1);
+        assert!(got.installed_unknown, "not the same as not installed");
     }
 
     #[test]
