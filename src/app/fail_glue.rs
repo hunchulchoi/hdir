@@ -25,7 +25,14 @@ impl App {
     /// Every failure that gets a box comes through here. The status line is
     /// the caller's, as before.
     pub(super) fn tell_failure(&mut self, failure: Failure) {
-        self.record_failure(&failure);
+        let record = failure.clone();
+        self.tell_failure_as(failure, &record);
+    }
+
+    /// The same, with `record` for the disk: the box shows what is not to be
+    /// kept.
+    pub(super) fn tell_failure_as(&mut self, failure: Failure, record: &Failure) {
+        self.record_failure(record);
         let now = (self.mono)();
         self.fail_box.push(failure, now);
     }

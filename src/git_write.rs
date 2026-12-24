@@ -266,13 +266,15 @@ fn shown(settings: &[Setting], top: &Path) -> Vec<String> {
 
 /// `text`, which git, a filter or a hook wrote, without the command lines of
 /// the settings, also the user's own: when one fails, git and the shell name
-/// it as it is written, with what may be a secret. Blocking.
+/// it as it is written, with what may be a secret. And whether git alone wrote
+/// it, as far as the settings tell (they name no such command, nor a folder
+/// of hooks). Blocking.
 pub fn without_commands(
     reader: &Reader,
     repo: &Repo,
     text: &str,
     stop: Stop,
-) -> Result<String, Trouble> {
+) -> Result<(String, bool), Trouble> {
     let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
     if done.truncated {
         return Err(unsure(t(
@@ -280,7 +282,12 @@ pub fn without_commands(
             "the repository has too many settings",
         )));
     }
-    let mut commands: Vec<String> = gitstat::settings(&done.out)
+    let settings = gitstat::settings(&done.out);
+    let only_git = !settings.iter().any(|s| {
+        let key = String::from_utf8_lossy(&s.key);
+        is_command(&key) || key.eq_ignore_ascii_case("core.hookspath")
+    });
+    let mut commands: Vec<String> = settings
         .iter()
         .filter(|s| is_command(&String::from_utf8_lossy(&s.key)))
         .filter_map(|s| s.value.as_ref())
@@ -326,7 +333,7 @@ pub fn without_commands(
     for part in parts {
         text = text.replace(part, hidden);
     }
-    Ok(text)
+    Ok((text, only_git))
 }
 
 /// `text` with `told` in place of `command`, as it is written or as the

@@ -36,15 +36,10 @@ fn hit(app: &mut App, c: char) {
 
 /// Yes to a question, once it takes an answer: `y` only picks it.
 fn yes(app: &mut App) {
-    // (a dialog goes by the clock of the app, which a test may have stopped)
-    let wait = |app: &mut App| {
-        std::thread::sleep(Duration::from_millis(400));
-        super::git_pane::later(app);
-    };
-    wait(app);
+    super::git_pane::later(app);
     press(app, KeyCode::Char('y'));
     assert!(app.dialog.is_some());
-    wait(app);
+    super::git_pane::later(app);
     press(app, KeyCode::Enter);
     assert!(app.dialog.is_none());
 }
@@ -201,7 +196,7 @@ fn a_folder_asks_with_the_names_in_it() {
     );
     assert!(shown.contains("파일 2개"), "{shown}");
     // a bare Enter is no
-    std::thread::sleep(Duration::from_millis(400));
+    super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none() && !app.git_write.running());
     assert!(says(&app).contains("바꾸지 않음"));
@@ -280,7 +275,7 @@ fn what_would_run_is_asked_once_and_kept_apart_from_looking() {
     );
     assert!(shown.contains("git config --list --show-origin"), "{shown}");
     assert!(shown.contains("확인하지 못합니다"), "{shown}");
-    std::thread::sleep(Duration::from_millis(400));
+    super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     done(&mut app);
     assert!(app.dialog.is_none());
@@ -448,7 +443,7 @@ fn a_slow_one_shows_what_it_says_and_esc_asks_to_stop_it() {
     let shown = screen(&mut app, 100, 24);
     assert!(shown.contains("멈출까요"), "{shown}");
     // Enter goes on with it
-    std::thread::sleep(Duration::from_millis(400));
+    super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.git_write.running() && app.git.is_some());
     press(&mut app, KeyCode::Esc);
@@ -580,5 +575,97 @@ fn quitting_ends_a_filter_that_does_not_listen() {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(40), "it still runs");
+    }
+}
+
+/// The app at `dir` with a folder for the record; press `t` on `a`, say yes
+/// to all, and give what the box shows and what is on the disk.
+fn failed(dir: &Path) -> (String, String) {
+    let conf = tempfile::tempdir().unwrap();
+    let mut app = app_at(dir);
+    app.config_dir = Some(conf.path().to_path_buf());
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    if app.git.as_ref().unwrap().asks() {
+        press(&mut app, KeyCode::Enter);
+        yes(&mut app);
+        done(&mut app);
+    }
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 't');
+    if app.dialog.is_some() {
+        yes(&mut app);
+        done(&mut app);
+    }
+    let boxes: Vec<String> = (app.fail_box.waiting())
+        .map(|f| format!("{}\n{}", f.summary, f.details.join("\n")))
+        .collect();
+    assert_eq!(boxes.len(), 1, "{}", says(&app));
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    (boxes.concat(), std::fs::read_to_string(kept).unwrap())
+}
+
+/// A line of it that looks like git's own is not told from git's.
+#[test]
+fn what_a_filter_writes_is_shown_and_not_kept_on_the_disk() {
+    for line in ["TOKEN=abc", "error: TOKEN=abc", "fatal: TOKEN=abc"] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        write(d, ".git/f.sh", &format!("echo '{line}' >&2\nexit 1\n"));
+        write(d, ".git/info/attributes", "a filter=no\n");
+        git(d, &["config", "filter.no.clean", "sh .git/f.sh"]);
+        git(d, &["config", "filter.no.required", "true"]);
+        let (shown, kept) = failed(d);
+        assert!(shown.contains("TOKEN=abc"), "{shown}");
+        assert!(!kept.contains("TOKEN"), "{kept}");
+        assert!(kept.contains("종료 코드 128"), "{kept}");
+        assert!(kept.contains("화면에서만 보임"), "{kept}");
+    }
+}
+
+/// (git does not mind how that hook ends: this one ends git.)
+#[cfg(unix)]
+#[test]
+fn what_a_hook_writes_is_shown_and_not_kept_on_the_disk() {
+    for line in ["TOKEN=abc", "error: TOKEN=abc"] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        let hook = ".git/hooks/post-index-change";
+        let text = format!("#!/bin/sh\necho '{line}' >&2\nkill -9 $PPID\n");
+        write(d, hook, &text);
+        may_run(&d.join(hook));
+        let (shown, kept) = failed(d);
+        assert!(shown.contains("TOKEN=abc"), "{shown}");
+        assert!(!kept.contains("TOKEN"), "{kept}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_git_itself_says_is_kept_where_nothing_else_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let objects = d.join(".git/objects");
+    let all: Vec<_> = (std::fs::read_dir(&objects).unwrap())
+        .map(|e| e.unwrap().path())
+        .chain([objects.clone()])
+        .collect();
+    let set = |mode| {
+        for dir in &all {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o555);
+    // (root may write all the same)
+    let root = std::fs::write(objects.join("x"), "").is_ok();
+    let told = (!root).then(|| failed(d));
+    set(0o755);
+    if let Some((shown, kept)) = told {
+        assert!(shown.contains("permission"), "{shown}");
+        assert!(kept.contains("permission"), "{kept}");
     }
 }

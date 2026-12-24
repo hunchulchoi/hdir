@@ -225,14 +225,20 @@ fn reason(done: &Done) -> String {
     reason_in(&done.err, done.code)
 }
 
+/// What git itself gives as the reason in `err`. A hook or a filter may write
+/// such a line too.
+pub(crate) fn told_in(err: &str) -> Option<String> {
+    let mut lines = err.lines().map(str::trim);
+    lines
+        .find_map(|l| l.strip_prefix("fatal: ").or(l.strip_prefix("error: ")))
+        .map(shown)
+}
+
 pub(crate) fn reason_in(err: &[u8], code: Option<i32>) -> String {
     let err = String::from_utf8_lossy(err);
     let mut lines = err.lines().map(str::trim).filter(|l| !l.is_empty());
-    let told = lines
-        .clone()
-        .find_map(|l| l.strip_prefix("fatal: ").or(l.strip_prefix("error: ")));
-    match (told.or_else(|| lines.next()), code) {
-        (Some(line), _) => shown(line),
+    match (told_in(&err).or_else(|| lines.next().map(shown)), code) {
+        (Some(line), _) => line,
         (None, Some(code)) => crate::tr!("종료 코드 {code}", "exit code {code}"),
         (None, None) => t("신호로 끝남", "ended by a signal").into(),
     }

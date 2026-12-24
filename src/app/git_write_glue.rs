@@ -212,6 +212,8 @@ impl App {
             pane.reload();
         }
         let title = failed_title(order.verb);
+        // what the record of failures has in place of what the screen shows
+        let mut kept = None;
         let (status, said) = match end {
             End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) => return,
             End::Done(files) => {
@@ -256,7 +258,10 @@ impl App {
                     Some(vec![why, left_behind(&lock)]),
                 )
             }
-            End::Failed { why, said } => (format!("{title}: {why}"), Some(said)),
+            End::Failed { why, said, record } => {
+                kept = Some(format!("{title}: {record}"));
+                (format!("{title}: {why}"), Some(said))
+            }
             End::Stopped { lock } => (
                 // (stopped in the last hook, the change is made already)
                 t(
@@ -268,7 +273,18 @@ impl App {
             ),
         };
         if let Some(said) = said {
-            self.tell_failure(crate::fail_box::Failure::new(title, &status, said));
+            let failure = crate::fail_box::Failure::new(title, &status, said);
+            match kept {
+                Some(kept) => {
+                    let why = t(
+                        "git과 훅이 출력한 것은 화면에서만 보임",
+                        "What git and the hooks wrote is only shown on the screen",
+                    );
+                    let record = crate::fail_box::Failure::new(title, kept, vec![why.into()]);
+                    self.tell_failure_as(failure, &record);
+                }
+                None => self.tell_failure(failure),
+            }
         }
         self.status = Some(crate::compare_view::sanitize(&status));
     }

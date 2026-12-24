@@ -91,9 +91,12 @@ pub enum End {
     Refused(String),
     /// Another git is at work, or was: its lock, and how old that is.
     Locked(PathBuf, Option<Duration>),
+    /// `record`: what may be kept of it on the disk, where nothing that a
+    /// hook or a filter wrote is to be.
     Failed {
         why: String,
         said: Vec<String>,
+        record: String,
     },
     Trouble(Trouble),
     /// `lock`: git left it behind.
@@ -227,7 +230,9 @@ impl Writer {
         if away > order.downloads {
             return Ok(End::AskDownload(away));
         }
-        if let Some(consent) = git_write::needs(reader, &repo, stop)?
+        let consent = git_write::needs(reader, &repo, stop)?;
+        let asks = consent.is_some();
+        if let Some(consent) = consent
             && !allowed(&consent.seal)
         {
             return Ok(End::AskRun(Box::new(consent)));
@@ -252,10 +257,14 @@ impl Writer {
         } else {
             let text = String::from_utf8_lossy(&ran.said);
             match git_write::without_commands(reader, &repo, &text, &|| false) {
-                Ok(text) => End::Failed {
-                    why: crate::git_run::reason_in(text.as_bytes(), ran.code),
-                    said: said(text.as_bytes()),
-                },
+                Ok((text, only_git)) => {
+                    let own = crate::git_run::told_in(&text).filter(|_| only_git && !asks);
+                    End::Failed {
+                        why: crate::git_run::reason_in(text.as_bytes(), ran.code),
+                        said: said(text.as_bytes()),
+                        record: own.unwrap_or_else(|| crate::git_run::reason_in(b"", ran.code)),
+                    }
+                }
                 // it is not known what to hide
                 Err(why) => End::Failed {
                     why: crate::git_run::reason_in(b"", ran.code),
@@ -264,6 +273,7 @@ impl Writer {
                         "What git said is hidden, it may hold a secret: {}",
                         why.text()
                     )],
+                    record: crate::git_run::reason_in(b"", ran.code),
                 },
             }
         })
@@ -358,11 +368,15 @@ impl Writer {
                 }
                 // what a hook left running keeps the pipe, and is let go on
                 // (why it failed is worth a longer wait: on a busy computer
-                // the threads that read come late)
-                let failed = code != Some(0) && !progress.stop.load(Ordering::SeqCst);
-                let most = Duration::from_secs(if failed { 5 } else { 1 });
+                // the threads that read come late, and one that is asked to
+                // stop only now has a reason to tell too)
+                let failed = code != Some(0) && asked.is_none();
+                let hurry = progress.stop.load(Ordering::SeqCst);
+                let most = Duration::from_secs(if failed && !hurry { 5 } else { 1 });
                 let since = *quiet.get_or_insert(now);
-                if eof || !failed && now >= since + Duration::from_millis(200) || now >= at + most {
+                let quiet = now >= since + Duration::from_millis(200);
+                let kill = progress.kill.load(Ordering::SeqCst);
+                if eof || kill || !failed && quiet || now >= at + most {
                     break;
                 }
             }
@@ -688,6 +702,7 @@ impl Job {
             Err(RecvTimeoutError::Disconnected) => Some(End::Failed {
                 why: t("작업이 중단됨", "it was interrupted").into(),
                 said: Vec::new(),
+                record: t("작업이 중단됨", "it was interrupted").into(),
             }),
         }
     }
@@ -1119,9 +1134,10 @@ mod tests {
         };
         let progress = Progress::default();
         let end = carry(d, &o, &HashSet::from([consent.seal]), &progress);
-        let End::Failed { why, said } = end else {
+        let End::Failed { why, said, record } = end else {
             panic!("{end:?}");
         };
+        assert!(!record.contains("because"), "{record}");
         assert!(
             !why.is_empty() && said.iter().any(|l| l == "because"),
             "{said:?}"
@@ -1172,10 +1188,10 @@ mod tests {
                 &|_| true,
                 &Progress::default(),
             );
-            let End::Failed { why, said } = end else {
+            let End::Failed { why, said, record } = end else {
                 panic!("{end:?}");
             };
-            let all = format!("{why}\n{}", said.join("\n"));
+            let all = format!("{why}\n{record}\n{}", said.join("\n"));
             assert!(!all.contains("s3cret"), "{all}");
             assert!(
                 !all.contains("correct-horse") && !all.contains("z9q"),
