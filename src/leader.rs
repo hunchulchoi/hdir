@@ -472,6 +472,22 @@ impl Group {
         self.items.iter().find(|i| i.key == c)
     }
 
+    /// The keys that reach `cmd` from this menu, the nearest entry first.
+    pub fn path_to(&self, cmd: Cmd) -> Option<Vec<char>> {
+        if let Some(item) = (self.items.iter()).find(|i| matches!(i.node, Node::Cmd(c) if c == cmd))
+        {
+            return Some(vec![item.key]);
+        }
+        self.items.iter().find_map(|item| match &item.node {
+            Node::Group(g) => {
+                let mut path = g.path_to(cmd)?;
+                path.insert(0, item.key);
+                Some(path)
+            }
+            Node::Cmd(_) => None,
+        })
+    }
+
     fn get_mut(&mut self, c: char) -> Option<&mut Item> {
         self.items.iter_mut().find(|i| i.key == c)
     }
@@ -1855,6 +1871,17 @@ mod tests {
             cmd_at(&l, Context::Panel, "rr"),
             Some(Cmd::Action(Action::ConnectRight))
         );
+    }
+
+    #[test]
+    fn the_path_to_a_command_goes_through_submenus_and_prefers_the_nearest() {
+        let l = Leader::default();
+        let jobs = Cmd::Action(Action::JobList);
+        assert_eq!(l.panel.path_to(jobs), Some(vec!['w']));
+        assert_eq!(l.trash.path_to(jobs), Some(vec!['j']));
+        assert_eq!(l.viewer.path_to(jobs), None);
+        // in a submenu: `s` sorts, `r` reverses
+        assert_eq!(l.panel.path_to(Cmd::SortReverse), Some(vec!['s', 'r']));
     }
 
     #[test]

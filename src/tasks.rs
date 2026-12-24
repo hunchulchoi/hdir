@@ -1069,7 +1069,8 @@ pub fn stamps_changed_since(expect: &[(PathBuf, Stamp)]) -> Vec<(PathBuf, String
 pub fn row_text<P>(j: &Job<P>) -> String {
     use crate::ui::{fit_width, tail_width};
     let state = match j.state {
-        State::Running if j.asking => crate::tr!("질문 대기", "asking"),
+        // (Enter on the row opens the question)
+        State::Running if j.asking => crate::tr!("Enter: 답하기", "Enter: answer"),
         State::Running => format!("{} {}%", j.state.label(), j.progress.percent),
         State::Waiting if j.asking => crate::tr!("질문 대기", "asking"),
         State::Partial if j.undone > 0 => {
@@ -2304,7 +2305,7 @@ mod tests {
             q.set_asking(a.id, true);
             let rows = draw_list(&q, 0, 80, 6);
             assert!(
-                rows[1].contains("asking") && !rows[1].contains("45%"),
+                rows[1].contains("Enter: answer") && !rows[1].contains("45%"),
                 "{rows:?}"
             );
         });
@@ -2323,7 +2324,7 @@ mod tests {
 
     const EXPECT_KO: &[&str] = &[
         "┌ 작업 목록 (6) · Del 취소 · c 지우기 · Esc 닫기 ──────────────────────────────┐",
-        "│ #4   질문 대기      복사       …-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #4   Enter: 답하기  복사       …-folder-name-here → …disk/2026/12/19/snapshot│",
         "│ #5   대기           압축 풀기  … 자료.zip · docs  → /tmp/out                 │",
         "│ #6   대기           비교 복사  /data/left         → /data/right              │",
         "│ #3   취소           삭제       old.log            → 휴지통                   │",
@@ -2333,7 +2334,7 @@ mod tests {
     ];
     const EXPECT_EN: &[&str] = &[
         "┌ Jobs (6) · Del cancel · c clear · Esc close ─────────────────────────────────┐",
-        "│ #4   asking         Copy       …-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #4   Enter: answer  Copy       …-folder-name-here → …disk/2026/12/19/snapshot│",
         "│ #5   waiting        Extract    … 자료.zip · docs  → /tmp/out                 │",
         "│ #6   waiting        Sync       /data/left         → /data/right              │",
         "│ #3   cancelled      Delete     old.log            → 휴지통                   │",
