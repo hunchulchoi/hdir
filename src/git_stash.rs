@@ -637,6 +637,34 @@ mod tests {
         }
     }
 
+    /// An older git (seen: 2.33) does not stash a folder in the place of a
+    /// file, nor beside a repository: it fails, and all stays as it was.
+    fn pushed(dir: &Path, act: Act) -> Option<Stashed> {
+        let state = || {
+            (
+                ask(dir, &["status", "--porcelain", "-uall"]),
+                list(dir).len(),
+            )
+        };
+        let before = state();
+        match carry(dir, act, false) {
+            End::Failed { .. } if old_git() => {
+                assert_eq!(state(), before);
+                None
+            }
+            end => Some(well(end)),
+        }
+    }
+
+    fn old_git() -> bool {
+        let said = ask(Path::new("."), &["--version"]);
+        let mut numbers = said
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap());
+        (numbers.next().unwrap(), numbers.next().unwrap()) < (2, 40)
+    }
+
     fn why(end: End) -> String {
         match end {
             End::Refused(why) => why,
@@ -873,8 +901,10 @@ mod tests {
         std::fs::remove_file(d.join("a")).unwrap();
         write(d, "a/x", "mine\n");
         git(d, &["add", "-A"]);
-        let done = well(carry(d, push("x", false), false));
-        assert!(done.ill.is_none(), "{done:?}");
+        if pushed(d, push("x", false)).is_none() {
+            assert_eq!(read(d, "a/x"), "mine");
+            return;
+        }
         assert!(d.join("a").is_file());
         let done = well(carry(d, Act::Take(list(d).remove(0)), false));
         assert!(!done.kept && list(d).is_empty());
@@ -1046,7 +1076,10 @@ mod tests {
         assert!(why(carry(d, push("x", true), false)).contains("변경이 없음"));
         assert!(list(d).is_empty());
         write(d, "new", "1\n");
-        let done = well(carry(d, push("x", true), false));
+        let Some(done) = pushed(d, push("x", true)) else {
+            assert!(read(d, "in/z") == "1" && read(d, "new") == "1");
+            return;
+        };
         assert_eq!(done.nested, 1);
         assert!(read(d, "in/z") == "1" && !d.join("new").exists());
     }
