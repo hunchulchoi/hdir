@@ -339,6 +339,29 @@ pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
     a
 }
 
+/// What is in the folder `path` of `commit`, as a checkout would write it:
+/// with the objects that stand in for others.
+pub fn folder_args(top: &Path, commit: &Oid, path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.retain(|arg| arg != "--no-replace-objects");
+    a.extend(words(["ls-tree", "-z", commit.as_str(), "--"]));
+    let mut path = path.to_owned();
+    path.push("/");
+    a.push(path);
+    a
+}
+
+/// The names of the files in the answer to [`folder_args`].
+pub fn parse_folder(out: &[u8]) -> Vec<String> {
+    let name = |r: &[u8]| {
+        let tab = r.iter().position(|b| *b == b'\t')?;
+        let is_file = r[..tab].split(|b| *b == b' ').nth(1) == Some(b"blob");
+        let last = r[tab + 1..].rsplit(|b| *b == b'/').next();
+        last.filter(|_| is_file).map(text)
+    };
+    records(out, false).filter_map(name).collect()
+}
+
 /// Says something when a branch or a tag has `commit`.
 pub fn holds_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);

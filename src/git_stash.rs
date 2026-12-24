@@ -6,7 +6,7 @@ use std::ffi::OsString;
 
 use crate::git::{self, Oid, Section, Stash};
 use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, locked, not_done};
-use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble, WIDE};
+use crate::git_run::{Doing, Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_switch::{ENGLISH, at, judge};
 use crate::i18n::t;
 

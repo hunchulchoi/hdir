@@ -38,8 +38,18 @@ pub struct Consent {
     /// name, and of a known kind of command what it starts (see [`told`]).
     /// Nothing else of a value, it may be a secret.
     pub settings: Vec<String>,
-    /// The commit that may bring other hooks, in short: the yes is for once.
-    pub with: Option<String>,
+    /// The commit that may bring other hooks: the yes is for once.
+    pub with: Option<With>,
+}
+
+/// A commit whose files come into the work tree, maybe hooks among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct With {
+    /// In short.
+    pub commit: String,
+    /// The files that it has in the folder of the hooks. Empty: there are
+    /// none, or it is not known which.
+    pub hooks: Vec<String>,
 }
 
 /// The command lines of the settings, the user's own too, as they were

@@ -961,4 +961,30 @@ mod tests {
         assert!(matches!(carry(d, &o, true), End::Locked(..)));
         assert!(d.join(".git/index.lock").exists());
     }
+
+    /// `/proc/self/cwd` is the repository for git only: hdir would find no
+    /// hook there, and ask nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hook_by_way_of_proc_does_not_run_in_a_commit() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        git(d, &["config", "user.name", "t"]);
+        git(d, &["config", "user.email", "t@t"]);
+        write(d, "a", "1\n");
+        write(d, "hk/pre-commit", "#!/bin/sh\necho x > .git/ran\n");
+        let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(d.join("hk/pre-commit"), run).unwrap();
+        git(d, &["add", "a"]);
+        git(d, &["config", "core.hooksPath", "/proc/self/cwd/hk"]);
+        let order = order(d, "one", "");
+        // (also with a yes to everything)
+        let end = carry(d, &order, true);
+        assert!(matches!(end, End::Trouble(Trouble::Unsure(_))), "{end:?}");
+        assert!(!d.join(".git/ran").exists());
+        assert_eq!(ask(d, &["rev-parse", "--verify", "-q", "HEAD"]), "");
+        // git itself runs it: the bait works
+        git(d, &["commit", "-q", "-m", "one"]);
+        assert!(d.join(".git/ran").exists());
+    }
 }

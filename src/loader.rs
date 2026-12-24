@@ -31,7 +31,8 @@ pub struct LoadResult {
     /// The order the listing was put in (on the worker, not the UI thread).
     pub sorted: crate::panel::Sort,
     /// The read failed although the folder is there, or may be (no
-    /// permission, a drive that does not answer). Local folders only.
+    /// permission, a drive that does not answer). A file in its place is no
+    /// folder. Local folders only.
     pub still_there: bool,
 }
 
@@ -298,8 +299,7 @@ fn pump(inner: &Arc<Inner>) {
             let local_ok = req.source == 0 && result.is_ok();
             let still_there = req.source == 0
                 && result.is_err()
-                && !std::fs::metadata(crate::platform::exact(&req.dir))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                && !crate::platform::no_folder(&crate::platform::exact(&req.dir));
             if let Ok(mut st) = inner.state.lock() {
                 let current = st.slots.get(&key).is_some_and(|s| s.epoch == epoch);
                 if !current {
