@@ -369,6 +369,7 @@ fn a_letter_only_moves_the_choice_of_an_auto_opened_question() {
     assert!(conflict_open(&app), "o alone does not overwrite");
     assert_eq!(selected(&app), "Overwrite");
     assert_eq!(dst_a(&tmp), "OLD");
+    advance(GUARD + 1);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "A");
@@ -398,9 +399,10 @@ fn the_follow_up_of_an_auto_opened_question_takes_letters_the_same_way() {
     advance(GUARD - 1);
     press(&mut app, KeyCode::Enter);
     assert!(conflict_open(&app), "within the guard");
-    advance(GUARD + 1);
+    advance(1100); // Enter answered the one before
     press(&mut app, KeyCode::Char('o'));
     assert!(conflict_open(&app), "o alone does not overwrite");
+    advance(1100);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "OLD");
@@ -538,7 +540,7 @@ fn the_next_question_of_an_answered_job_follows_at_once() {
     press(&mut app, KeyCode::Enter);
     // no time passes on the test's clock
     tick_until(&mut app, "the next one", conflict_open);
-    advance(GUARD + 1);
+    advance(1100);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "OLD");
@@ -634,5 +636,166 @@ fn a_second_enter_after_a_slow_follow_up_does_not_answer_it() {
     advance(150);
     press(&mut app, KeyCode::Enter);
     assert!(conflict_open(&app), "within the whole guard");
+    finish(&mut app);
+}
+
+#[test]
+fn the_panels_esc_never_cancels_a_job_that_waits_for_an_answer() {
+    let (_tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc); // later
+    // at once, when a held key starts to repeat, and long after
+    for wait in [0, 500, 30, 2000] {
+        advance(wait);
+        press(&mut app, KeyCode::Esc);
+        assert_waits(&mut app);
+    }
+    open_from_the_list(&mut app);
+    finish(&mut app);
+}
+
+#[test]
+fn nor_one_whose_question_was_never_on_screen() {
+    let (_tmp, mut app) = another_job_asks();
+    app.status = Some("전에 있던 말".into());
+    press(&mut app, KeyCode::Esc);
+    assert_waits(&mut app);
+    assert_eq!(app.status, None, "the hint has the line");
+    finish(&mut app);
+}
+
+#[test]
+fn the_panels_esc_still_cancels_a_job_with_no_question() {
+    let (_tmp, mut app) = fixture_job();
+    start_copy(&mut app, &["a.txt"]);
+    // nothing has been asked: the worker's events are not even read yet
+    press(&mut app, KeyCode::Esc);
+    assert!(app.job.as_ref().is_some_and(|j| j.cancelling));
+    wait_idle(&mut app);
+}
+
+/// Job 2 has two files to ask about; Enter has just answered the first and
+/// the second question is on the screen. No time has passed since.
+fn a_follow_up_after_enter() -> (TempDir, App) {
+    let (tmp, mut app) = another_job_asks_of(&["a.txt", "b.txt"]);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "the next one", conflict_open);
+    (tmp, app)
+}
+
+#[test]
+fn a_held_enter_does_not_answer_the_next_question() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    // the delay before a key repeats, then its repeats
+    advance(500);
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..60 {
+        advance(30);
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(conflict_open(&app), "still held");
+    advance(550);
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "still arriving within 0.6 s");
+    advance(700);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn the_same_key_does_not_answer_within_a_second_of_the_last_answer() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(900);
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app));
+    advance(700);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn another_key_answers_the_next_question_at_the_usual_time() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    // the Cancel button, with Enter a second after the last one
+    advance(700);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(
+        app.queue.get(2).unwrap().state,
+        crate::tasks::State::Cancelled
+    );
+}
+
+#[test]
+fn a_key_the_terminal_calls_a_repeat_never_answers() {
+    for opened_from_the_list in [false, true] {
+        let (_tmp, mut app) = another_job_asks();
+        if opened_from_the_list {
+            open_from_the_list(&mut app);
+        } else {
+            pause(&mut app);
+        }
+        advance(5000);
+        for code in [KeyCode::Enter, KeyCode::Char('o'), KeyCode::Esc] {
+            app.handle_key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ));
+            assert!(conflict_open(&app), "{code:?}");
+        }
+        finish(&mut app);
+    }
+}
+
+#[test]
+fn an_enter_right_after_a_letter_moved_the_choice_does_not_answer() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "a stray Enter");
+    assert_eq!(dst_a(&tmp), "OLD");
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
+}
+
+// a window beside the panel has no way to start a copy, and the key that
+// moves the focus there ends "open at once": these pin that down
+
+#[test]
+fn a_tool_window_with_the_focus_does_not_start_a_copy() {
+    let (_tmp, mut app) = fixture_job();
+    app.panel_action(Action::DiskUsage);
+    assert!(app.du_takes_keys());
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_none() && app.job.is_none());
+}
+
+#[test]
+fn the_focus_moved_to_a_tool_window_holds_a_confirmed_jobs_question() {
+    let (tmp, mut app) = fixture_job();
+    fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    app.panel_action(Action::DiskUsage);
+    press(&mut app, KeyCode::Tab); // back to the panel
+    assert!(!app.du_takes_keys());
+    start_copy(&mut app, &["a.txt"]);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.du_takes_keys());
+    tick_until(&mut app, "the job asks", |a| {
+        a.pending_conflict.is_some() || a.dialog.is_some()
+    });
+    app.tick();
+    assert!(app.dialog.is_none(), "not over the window");
     finish(&mut app);
 }
