@@ -54,6 +54,9 @@ pub struct Listing {
     /// The newer versions were all read. Without it, nothing marked newer is
     /// not "up to date".
     pub checked: bool,
+    /// Something is locked or excluded that the answer about newer versions
+    /// leaves out without naming it (dnf).
+    pub held_back: bool,
 }
 
 /// Why there is no list.
@@ -365,6 +368,21 @@ pub fn parse_rpm_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
     Ok(packages)
 }
 
+/// How the lines begin that dnf and subscription-manager are known to print
+/// among the updates. Any other line that is no package makes the answer
+/// incomplete.
+const DNF_CHATTER: [&str; 8] = [
+    "Updating Subscription Management repositories.",
+    "Unable to read consumer identity",
+    "Not root, Subscription Management repositories not updated",
+    "This system is not registered",
+    "Last metadata expiration check:",
+    "Updating and loading repositories:",
+    "Repositories loaded.",
+    // dnf 4's note about a kernel
+    "Security:",
+];
+
 /// Mark the packages that `dnf check-update` names: `name.arch version
 /// repository`, which may go on indented lines. How many of them were not
 /// understood or name nothing installed.
@@ -375,8 +393,8 @@ pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
         if line.to_ascii_lowercase().starts_with("obsoleting") {
             break;
         }
-        // dnf 4's note about a kernel; dnf5's heading
-        if line.starts_with("Security:") || line.trim() == "Upgrades" {
+        // what is known to be no package; `Upgrades` is dnf5's heading
+        if DNF_CHATTER.iter().any(|c| line.starts_with(c)) || line.trim() == "Upgrades" {
             continue;
         }
         let found = line.split_whitespace().map(str::to_string);
@@ -425,15 +443,15 @@ pub struct AptIndex {
 }
 
 /// The answer to [`apt_index_args`].
-pub fn parse_apt_index(out: &[u8]) -> AptIndex {
+pub fn parse_apt_index(out: &[u8]) -> Option<AptIndex> {
     let lines = lines(out);
     let [_, _, files @ ..] = lines.as_slice() else {
-        return AptIndex::default();
+        return None;
     };
-    AptIndex {
+    Some(AptIndex {
         missing: files.iter().all(|f| f.trim().is_empty()),
         age_days: parse_age_days(out),
-    }
+    })
 }
 
 /// The days between the first two lines, a time then and the time now, both
@@ -1079,8 +1097,31 @@ tzdata.noarch 9-1 updates\n";
     fn what_dnf_says_that_is_no_package_is_counted() {
         let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
         let out = "Updating Subscription Management repositories.\nopenssl.aarch64 1:4.0-1\n";
-        assert_eq!(mark_dnf_updates(&mut l, out.as_bytes()), 2);
+        assert_eq!(mark_dnf_updates(&mut l, out.as_bytes()), 1);
         assert!(l.iter().all(|p| p.available.is_none()));
+    }
+
+    #[test]
+    fn what_dnf_is_known_to_say_besides_is_not_counted() {
+        for said in [
+            "Updating Subscription Management repositories.",
+            "Unable to read consumer identity",
+            "Not root, Subscription Management repositories not updated",
+            "This system is not registered with an entitlement server. You can use subscription-manager to register.",
+            "This system is not registered to Red Hat Subscription Management.",
+            "Last metadata expiration check: 0:00:25 ago on Thu Dec 24 06:10:17 2026.",
+            "Updating and loading repositories:",
+            "Repositories loaded.",
+        ] {
+            let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+            let out = format!("{said}\n\nopenssl.aarch64 1:4.0-1 updates\n");
+            assert_eq!(mark_dnf_updates(&mut l, out.as_bytes()), 0, "{said}");
+            assert!(named(&l, "openssl").available.is_some());
+        }
+        // only as it begins
+        let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        let out = b"Warning: Repositories loaded.\nsomething else\n";
+        assert_eq!(mark_dnf_updates(&mut l, out), 2);
     }
 
     #[test]
@@ -1227,13 +1268,15 @@ triggers-pending\tinstall\tt\tall\t1\td
         let day = 86_400;
         let file = "/var/lib/apt/lists/x_Packages.lz4\n";
         let read = |out: String| parse_apt_index(out.as_bytes());
-        let none = read(format!("1000\n{}\n", 1000 + day));
+        let none = read(format!("1000\n{}\n", 1000 + day)).unwrap();
         assert_eq!((none.missing, none.age_days), (true, Some(1)));
-        let there = read(format!("1000\n{}\n{file}", 1000 + 9 * day + 5));
+        let there = read(format!("1000\n{}\n{file}", 1000 + 9 * day + 5)).unwrap();
         assert_eq!((there.missing, there.age_days), (false, Some(9)));
         // no folder to tell the age by
-        let unknown = read(format!("\n5000\n{file}"));
+        let unknown = read(format!("\n5000\n{file}")).unwrap();
         assert_eq!((unknown.missing, unknown.age_days), (false, None));
+        // cut short: nothing is told of the index
+        assert_eq!(read("5000\n".into()), None);
     }
 
     #[test]

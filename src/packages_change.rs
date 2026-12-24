@@ -42,6 +42,9 @@ pub struct Steps {
     /// An upgrade of all of a list whose newer versions were not all read:
     /// there may be more.
     pub unchecked: bool,
+    /// An upgrade of all where locked packages may have newer versions that
+    /// are not listed.
+    pub held_back: bool,
 }
 
 /// What else a change takes away, as the manager's own dry run says.
@@ -308,6 +311,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
         }
         Change::UpgradeAll(all) => {
             upgrade_all(manager, &all.packages, &mut steps);
+            steps.held_back = all.held_back;
             // nothing marked in a list that was not checked is not known to
             // be up to date
             if !all.checked {
@@ -544,6 +548,7 @@ mod tests {
             packages,
             notes: Vec::new(),
             checked: true,
+            held_back: false,
         })
     }
 
@@ -1080,7 +1085,28 @@ Remove  2 Packages
             packages,
             notes: Vec::new(),
             checked: false,
+            held_back: false,
         })
+    }
+
+    #[test]
+    fn locked_packages_that_may_be_newer_are_told_without_a_refusal() {
+        let mut current = s("a.noarch");
+        current.available = None;
+        for (list, nothing) in [(vec![current], true), (vec![s("a.noarch")], false)] {
+            let got = run(
+                Manager::Dnf,
+                Change::UpgradeAll(Listing {
+                    packages: list,
+                    notes: Vec::new(),
+                    checked: true,
+                    held_back: true,
+                }),
+            );
+            assert!(got.held_back);
+            assert_eq!(got.nothing_outdated, nothing);
+        }
+        assert!(!run(Manager::Dnf, all(vec![])).held_back);
     }
 
     #[test]

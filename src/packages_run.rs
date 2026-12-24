@@ -465,27 +465,36 @@ fn unchecked(why: PackagesError) -> String {
 const OLD_INDEX_DAYS: u64 = 7;
 
 struct IndexNote {
-    /// There is none: nothing can have been found newer.
-    missing: bool,
+    /// There is no index, or whether there is one is not known: nothing
+    /// found newer says nothing.
+    unsure: bool,
     note: String,
 }
 
-/// What is to be said about apt's index; nothing when it cannot be asked.
+/// What is to be said about apt's index; nothing when it is there and new.
 fn apt_index_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<IndexNote> {
     let out = r.run(&apt_index_args(""), READ_TIMEOUT, cancel);
-    if out.code != Some(0) {
-        return None;
-    }
-    let index = parse_apt_index(&out.stdout);
+    let index = (out.code == Some(0))
+        .then(|| parse_apt_index(&out.stdout))
+        .flatten();
+    let Some(index) = index else {
+        let why = if out.code == Some(0) {
+            PackagesError::Unreadable.message()
+        } else {
+            classify(out.code, &String::from_utf8_lossy(&out.stderr)).message()
+        };
+        let note = crate::tr!(
+            "패키지 색인이 있는지 확인하지 못함: {why}",
+            "Could not check the package index: {why}"
+        );
+        return Some(IndexNote { unsure: true, note });
+    };
     if index.missing {
         let note = crate::tr!(
             "패키지 색인이 없어 새 버전을 알 수 없음: 색인을 새로 받으세요",
             "There is no package index, newer versions are unknown: refresh the index"
         );
-        return Some(IndexNote {
-            missing: true,
-            note,
-        });
+        return Some(IndexNote { unsure: true, note });
     }
     let days = index.age_days.filter(|&d| d >= OLD_INDEX_DAYS)?;
     let note = crate::tr!(
@@ -493,7 +502,7 @@ fn apt_index_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<IndexNote> {
         "The package index is {days} days old: there may be more updates"
     );
     Some(IndexNote {
-        missing: false,
+        unsure: false,
         note,
     })
 }
@@ -625,6 +634,7 @@ pub fn fetch(
     let mut unread = 0;
     // until the newer versions have been read
     let mut checked = false;
+    let mut held_back = false;
     if !closed() {
         match manager {
             Manager::Brew => {
@@ -649,9 +659,11 @@ pub fn fetch(
                     if !checked {
                         notes.push(cut_newer());
                     }
-                    if !closed() {
+                    if closed() {
+                        checked = false;
+                    } else {
                         let index = apt_index_note(r, cancel);
-                        checked &= !index.as_ref().is_some_and(|i| i.missing);
+                        checked &= !index.as_ref().is_some_and(|i| i.unsure);
                         notes.extend(index.map(|i| i.note));
                     }
                 }
@@ -660,7 +672,9 @@ pub fn fetch(
             Manager::Dnf => {
                 (unread, checked) = dnf_updates(r, &mut packages, &mut notes, cancel);
                 if !closed() {
-                    notes.extend(dnf_holds_notes(r, cancel));
+                    let holds = dnf_holds_notes(r, cancel);
+                    held_back = !holds.is_empty();
+                    notes.extend(holds);
                 }
             }
         }
@@ -687,6 +701,7 @@ pub fn fetch(
         packages,
         notes,
         checked,
+        held_back,
     })
 }
 
@@ -1041,10 +1056,22 @@ mod tests {
             assert_eq!(missing.len(), 1, "{missing:?}");
             let old = go("0\n864000\nx_Packages\n");
             assert!(old.len() == 1 && old[0].contains("10"), "{old:?}");
-            // a probe that fails says nothing
+        }
+
+        #[test]
+        fn an_apt_index_that_cannot_be_asked_about_is_not_a_checked_list() {
+            // failed, gave no code (timed out, cancelled), or said too little
+            for probe in [(127, ""), (1, "100\n200\n"), (0, ""), (0, "100\n")] {
+                let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
+                f.probe = probe;
+                let l = get(&f, Manager::Apt).unwrap();
+                assert!(!l.checked, "{probe:?}");
+                assert_eq!(l.notes.len(), 1, "{probe:?} {:?}", l.notes);
+            }
+            // closed before it was asked
             let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
-            f.probe = (127, "");
-            assert!(get(&f, Manager::Apt).unwrap().notes.is_empty());
+            f.cancel_at = 2;
+            assert!(!get(&f, Manager::Apt).unwrap().checked);
         }
 
         #[test]
@@ -1093,6 +1120,8 @@ mod tests {
                 f.probe = (0, probe);
                 let l = get(&f, Manager::Dnf).unwrap();
                 assert_eq!(l.notes.len(), notes, "{probe} {:?}", l.notes);
+                assert_eq!(l.held_back, notes > 0, "{probe}");
+                assert!(l.checked);
                 assert_eq!(f.probed.load(Ordering::SeqCst), 1);
             }
         }
@@ -1104,6 +1133,7 @@ mod tests {
             let l = get(&f, Manager::Dnf).unwrap();
             assert_eq!(l.notes.len(), 1);
             assert!(l.notes[0].contains("/etc/dnf/dnf.conf"), "{:?}", l.notes);
+            assert!(l.held_back);
         }
 
         #[test]
