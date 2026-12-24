@@ -20,8 +20,24 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
+/// What a page was built from, so that a config reload can build it again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    /// Nothing that names a key, but for the footer.
+    #[default]
+    Text,
+    Help,
+    ViewerHelp,
+    KeySettings {
+        /// The config file was there when the page was opened (looked up
+        /// once: not again while the screen is in use).
+        file_exists: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextScreen {
+    pub page_kind: Page,
     pub title: String,
     pub lines: Vec<String>,
     pub scroll: usize,
@@ -83,6 +99,7 @@ pub fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
 impl TextScreen {
     pub fn new(title: &str, lines: Vec<String>, footer: String) -> Self {
         Self {
+            page_kind: Page::Text,
             title: title.to_string(),
             lines,
             scroll: 0,
@@ -124,6 +141,15 @@ impl TextScreen {
     }
 
     fn refilter(&mut self) {
+        self.filter();
+        self.scroll = 0;
+        self.pending.clear();
+        if let Some(width) = self.width {
+            self.page = self.laid_out(width);
+        }
+    }
+
+    fn filter(&mut self) {
         self.filtered = (!self.query.is_empty()).then(|| {
             let (sections, matches) = help_table::filter(&self.sections, &self.query);
             Filtered {
@@ -132,10 +158,18 @@ impl TextScreen {
                 matches,
             }
         });
-        self.scroll = 0;
-        self.pending.clear();
+    }
+
+    /// Put new tables into an open page. The search stays, and the scroll as
+    /// far as the new page goes.
+    pub fn renew(&mut self, title: &str, sections: Vec<Section>) {
+        self.title = title.to_string();
+        self.lines = help_table::to_lines(&sections);
+        self.sections = sections;
+        self.filter();
         if let Some(width) = self.width {
             self.page = self.laid_out(width);
+            self.scroll = self.scroll.min(self.max_scroll());
         }
     }
 

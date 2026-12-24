@@ -42,7 +42,7 @@ use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
 use crate::remote_ops::{self, EditCopy};
-use crate::screen::{self, TextScreen};
+use crate::screen::{self, Page, TextScreen};
 use crate::servers::{self, Server, SshHost};
 use crate::services_view::ServicesPane;
 use crate::session::{self, Cmd, Established, RemoteSession, SystemCmd, disconnected_msg};
@@ -3170,39 +3170,129 @@ impl App {
     }
 
     /// The help box: a searchable modal over the current screen.
-    fn open_help_box(&mut self, title: &str, sections: Vec<help_table::Section>) {
+    fn open_help_box(&mut self, kind: Page) {
+        let (title, sections) = self.page_tables(kind);
         self.status = None;
         self.invalidate_probe();
-        self.screen = Some(TextScreen::table(title, sections, String::new(), true));
+        let mut page = TextScreen::table(title, sections, String::new(), true);
+        page.page_kind = kind;
+        self.screen = Some(page);
+    }
+
+    /// The title and tables of a page of kind `kind`, from the settings in
+    /// force.
+    fn page_tables(&self, kind: Page) -> (&'static str, Vec<help_table::Section>) {
+        match kind {
+            Page::Text => ("", Vec::new()),
+            Page::Help => {
+                let mut sections = screen::help_sections(&self.settings.keymap);
+                self.add_leader_help(&mut sections, Context::Panel);
+                sections.extend(crate::leader::help_other_sections(&self.settings.leader));
+                (crate::i18n::t("도움말", "Help"), sections)
+            }
+            Page::ViewerHelp => {
+                let mut leader = Vec::new();
+                self.add_leader_help(&mut leader, Context::Viewer);
+                let sections = screen::viewer_help_sections(&self.settings.keymap, leader);
+                (crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections)
+            }
+            Page::KeySettings { file_exists } => {
+                let path = self.config_dir.as_deref().map(config::config_file);
+                let preset = self.settings.config.keys.preset.as_deref();
+                let sections = screen::key_settings_sections(
+                    path.as_deref(),
+                    file_exists,
+                    preset.unwrap_or("mdir"),
+                    &self.settings.keymap,
+                );
+                (crate::i18n::t("키 설정", "Key settings"), sections)
+            }
+        }
     }
 
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
-        let mut sections = screen::help_sections(&self.settings.keymap);
-        self.add_leader_help(&mut sections, Context::Panel);
-        sections.extend(crate::leader::help_other_sections(&self.settings.leader));
-        self.open_help_box(crate::i18n::t("도움말", "Help"), sections);
+        self.open_help_box(Page::Help);
     }
 
     /// Config file location plus the current bindings.
     pub fn open_key_settings(&mut self) {
         let path = self.config_dir.as_deref().map(config::config_file);
         // (a folder that does not answer is not asked again on this thread)
-        let exists = !self.config_hangs() && path.as_deref().is_some_and(std::path::Path::is_file);
-        let preset = self
-            .settings
-            .config
-            .keys
-            .preset
-            .clone()
-            .unwrap_or_else(|| "mdir".to_string());
-        let sections =
-            screen::key_settings_sections(path.as_deref(), exists, &preset, &self.settings.keymap);
+        let file_exists =
+            !self.config_hangs() && path.as_deref().is_some_and(std::path::Path::is_file);
+        let kind = Page::KeySettings { file_exists };
+        let (title, sections) = self.page_tables(kind);
         self.status = None;
         self.invalidate_probe();
-        let title = crate::i18n::t("키 설정", "Key settings");
-        let page = TextScreen::table(title, sections, self.close_hint(), false);
+        let mut page = TextScreen::table(title, sections, self.close_hint(), false);
+        page.page_kind = kind;
         self.screen = Some(page);
+    }
+
+    /// The keymap changed: what an open window copied from the old one is
+    /// made again, without moving the user. (Everything else reads the
+    /// settings as it is drawn.)
+    fn renew_key_texts(&mut self) {
+        if let Some(kind) = self.screen.as_ref().map(|s| s.page_kind) {
+            let tables = (kind != Page::Text).then(|| self.page_tables(kind));
+            let hint = self.close_hint();
+            if let Some(page) = self.screen.as_mut() {
+                // (the help box has its own line under it)
+                if !page.is_modal() {
+                    page.footer = hint;
+                }
+                if let Some((title, sections)) = tables {
+                    page.renew(title, sections);
+                }
+            }
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            palette.rekey(&self.settings.keymap);
+        }
+        // the open leader menu names the keys that led into it
+        if let Some((ctx, nav)) = self.leader.as_mut()
+            && let Some(root) = self.settings.leader.menu_for(*ctx)
+            && root.at(&nav.path).is_none()
+        {
+            *nav = Default::default();
+        }
+        let jobs = self.jobs_item();
+        let failures = self.failures_item();
+        let favorites = self.favorites_hint();
+        if let Some(open) = self.menu.as_mut() {
+            match open.kind {
+                MenuKind::Main => {
+                    for (at, item) in [(MENU_JOBS, jobs), (MENU_FAILURES, failures)] {
+                        if let Some(old) = open.menu.items.get_mut(at) {
+                            *old = item;
+                        }
+                    }
+                }
+                MenuKind::Favorites => open.menu.hint = favorites,
+                _ => {}
+            }
+        }
+    }
+
+    /// The F9 menu's line for the job list, with its keys.
+    fn jobs_item(&self) -> String {
+        let keys = self.jobs_keys();
+        crate::tr!("작업 목록 ({keys})", "Job list ({keys})")
+    }
+
+    /// The F9 menu's line for the failure log, with its keys.
+    fn failures_item(&self) -> String {
+        match self.faillog_keys() {
+            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
+            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
+        }
+    }
+
+    /// The leader key named under the favorites.
+    fn favorites_hint(&self) -> Option<String> {
+        self.leader_hint_key(Context::Favorites)
+            .map(|c| crate::tr!("{c} 메뉴", "{c} menu"))
     }
 
     pub fn open_warnings(&mut self) {
@@ -3244,12 +3334,8 @@ impl App {
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
-        let keys = self.jobs_keys();
-        items.push(crate::tr!("작업 목록 ({keys})", "Job list ({keys})"));
-        items.push(match self.faillog_keys() {
-            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
-            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
-        });
+        items.push(self.jobs_item());
+        items.push(self.failures_item());
         items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         items.push(
@@ -3318,10 +3404,7 @@ impl App {
                 .keeping_end_after(2)
                 .with_notes(notes)
                 .with_rules(rules)
-                .with_hint(
-                    self.leader_hint_key(Context::Favorites)
-                        .map(|c| crate::tr!("{c} 메뉴", "{c} menu")),
-                ),
+                .with_hint(self.favorites_hint()),
             kind: MenuKind::Favorites,
         });
     }
@@ -13293,10 +13376,7 @@ impl App {
 
     /// F1 inside the viewer: help for the viewer keys only.
     fn open_viewer_help(&mut self) {
-        let mut leader = Vec::new();
-        self.add_leader_help(&mut leader, Context::Viewer);
-        let sections = screen::viewer_help_sections(&self.settings.keymap, leader);
-        self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections);
+        self.open_help_box(Page::ViewerHelp);
     }
 
     fn handle_viewer_key(&mut self, key: KeyEvent) {
@@ -15167,6 +15247,8 @@ impl App {
                 }
                 self.apply_theme();
                 self.apply_lang();
+                // after the language: the pages are written in it
+                self.renew_key_texts();
                 self.icons_on = icons_on;
                 if self.apply_owner_lookup() {
                     self.reload_both();
@@ -51896,6 +51978,9 @@ mod tests {
 
     #[path = "faillog_tests.rs"]
     mod faillog_tests;
+
+    #[path = "help_reload_tests.rs"]
+    mod help_reload_tests;
 
     #[path = "jobwin_tests.rs"]
     mod job_window;
