@@ -786,21 +786,23 @@ fn copy_entry(
     copy_entry_in(None, src, dest, ctl, prompt, replace_ok, acc)
 }
 
-/// Why the top-level source `top` failed, with the item inside it that did.
-fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
+/// Why the top-level source `top` failed, with the item that did: one inside
+/// it, or `top` when it was `one_of` several. A single item is what was asked
+/// for, and is not named.
+fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path, one_of: usize) -> String {
     let why = e.to_string();
-    // the top item itself is what was asked for: only an inner one is named
-    let Some(at) = failed_at.filter(|at| *at != top) else {
+    let at = failed_at.unwrap_or(top);
+    if at == top && one_of < 2 {
         return why;
-    };
+    }
     let base = top.parent().unwrap_or(top);
     let inside = at.strip_prefix(base).unwrap_or(at);
-    let inside = inside.display().to_string();
-    if why.contains(&inside) {
-        why
-    } else {
-        format!("{inside}: {why}")
+    let says_it = |c: &(dyn std::error::Error + Send + Sync + 'static)| c.is::<CleanupFailed>();
+    if e.get_ref().is_some_and(says_it) {
+        return why;
     }
+    let inside = crate::dialog::clean(&inside.display().to_string());
+    format!("{inside}: {why}")
 }
 
 /// [`copy_entry`] with `src` reached through its open folder `parent` (only
@@ -911,7 +913,7 @@ fn copy_loop(
             Ok(step) => step,
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
-                let why = failed_why(&e, acc.failed_at.as_deref(), src);
+                let why = failed_why(&e, acc.failed_at.as_deref(), src, sources.len());
                 return Ok(OpOutcome::Failed(why));
             }
         };
@@ -1021,7 +1023,7 @@ fn move_loop(
             Ok(step) => step,
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
-                let why = failed_why(&e, acc.failed_at.as_deref(), src);
+                let why = failed_why(&e, acc.failed_at.as_deref(), src, sources.len());
                 return Ok(OpOutcome::Failed(why));
             }
         };
@@ -2302,6 +2304,80 @@ mod tests {
         fs::create_dir(&s).unwrap();
         fs::create_dir(&d).unwrap();
         (t, s, d)
+    }
+
+    /// The name of a file from a Mac's own programs: 133 bytes, decomposed.
+    /// The temporary name beside the destination was cut inside a character,
+    /// which APFS refuses (os error 92).
+    #[test]
+    fn a_long_hangul_name_is_copied_replaced_and_moved() {
+        use unicode_normalization::UnicodeNormalization;
+        let plain = "(고용노동부) 맞춤형 복지제도 운영규정과 그 밖의 아주 긴 이름의 문서.docx";
+        let apart: String = plain.nfd().collect();
+        assert!(plain.len() > 90 && apart.len() > 133);
+        // at 100 bytes the cut falls inside a character for some of the shifts
+        assert!((0..3).any(|n| !apart.is_char_boundary(100 - n)));
+        for shift in 0..3 {
+            for name in [plain, apart.as_str()] {
+                let name = "x".repeat(shift) + name;
+                let (_t, s, d) = two_dirs();
+                fs::write(s.join(&name), "new").unwrap();
+                let from = [s.join(&name)];
+                let r = copy_items(&from, &d, &mut ctl());
+                assert_eq!(r.outcome, OpOutcome::Done, "{name}: {r:?}");
+                fs::write(d.join(&name), "old").unwrap();
+                let r = copy_items(&from, &d, &mut Ctl::new(ConflictAction::Overwrite));
+                assert_eq!(r.outcome, OpOutcome::Done, "{name}: {r:?}");
+                assert_eq!(fs::read(d.join(&name)).unwrap(), b"new");
+                fs::write(d.join(&name), "old").unwrap();
+                let r = move_items(&from, &d, &mut Ctl::new(ConflictAction::Overwrite));
+                assert_eq!(r.outcome, OpOutcome::Done, "{name}: {r:?}");
+                assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is left");
+            }
+        }
+    }
+
+    /// The words of an error are not searched for the name: "2" and "a" are in
+    /// many of them.
+    #[test]
+    fn a_short_name_is_named_although_the_error_holds_the_same_letters() {
+        let full = io::Error::other("No space left on device (os error 28)");
+        let why = |e: &io::Error, name: &str, n| failed_why(e, None, &Path::new("d").join(name), n);
+        assert_eq!(why(&full, "2", 3), format!("2: {full}"));
+        assert_eq!(why(&full, "a", 3), format!("a: {full}"));
+        assert_eq!(why(&full, "2", 1), full.to_string());
+        // a name cannot write over the screen
+        assert!(why(&full, "x\u{1b}[2J\ny", 2).starts_with("x?[2J?y: "));
+        // this one says the path itself
+        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x")));
+        assert_eq!(why(&left, "x", 2), left.to_string());
+    }
+
+    /// One item: the user knows which. Of several, the one that failed is
+    /// named.
+    #[cfg(unix)]
+    #[test]
+    fn of_several_items_the_one_that_failed_is_named() {
+        let (_t, s, d) = two_dirs();
+        for n in ["a", "b", "c"] {
+            fs::write(s.join(n), n).unwrap();
+        }
+        // a folder is in the way of `b`
+        fs::create_dir(d.join("b")).unwrap();
+        fs::write(d.join("b/x"), "").unwrap();
+        let all = ["a", "b", "c"].map(|n| s.join(n));
+        type Op = fn(&[PathBuf], &Path, &mut dyn OpControl) -> OpReport;
+        for op in [copy_items as Op, move_items as Op] {
+            let failed = |from: &[PathBuf]| {
+                let mut ctl = Ctl::new(ConflictAction::Overwrite);
+                match op(from, &d, &mut ctl).outcome {
+                    OpOutcome::Failed(why) => why,
+                    o => panic!("{o:?}"),
+                }
+            };
+            assert!(failed(&all).starts_with("b: "), "{}", failed(&all[1..]));
+            assert!(!failed(&all[1..2]).starts_with("b: "));
+        }
     }
 
     #[test]

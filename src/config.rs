@@ -102,6 +102,9 @@ pub struct Config {
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
+    /// `true` (default) or `false`: keep a record of failures; see
+    /// [`crate::failure_log`]. Read like `confirm_quit`.
+    pub failure_log: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -766,6 +769,8 @@ pub struct Settings {
     pub confirm_quit: bool,
     /// The `job_window` setting: a long job opens its window (default on).
     pub job_window: bool,
+    /// The `failure_log` setting (default on).
+    pub failure_log: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
     /// The `hangul_notice` setting: say that the Korean input source is on
@@ -810,6 +815,27 @@ fn resolve_job_window(value: Option<&toml::Value>) -> Result<bool, String> {
         Some(_) => Err(crate::tr!(
             "config: job_window는 true 또는 false여야 함, 기본값(true) 사용",
             "config: job_window must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// `failure_log` of a config that could not be taken whole (a wrong type
+/// elsewhere): off only if it says so, or if nothing of the file can be read.
+fn failure_log_in_broken(dir: &Path) -> bool {
+    std::fs::read_to_string(config_file(dir))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
+}
+
+/// The `failure_log` value, read like `confirm_quit`.
+fn resolve_failure_log(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(crate::tr!(
+            "config: failure_log는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: failure_log must be true or false, using the default (true)"
         )),
     }
 }
@@ -909,6 +935,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let splash = match resolve_splash(config.splash.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -969,6 +1002,9 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     let (mut update, w) = resolve_update(config.update.as_ref());
     // (it may be turned off in there)
     update.check &= !broken;
+    if broken {
+        failure_log = dir.is_some_and(failure_log_in_broken);
+    }
     warnings.extend(w);
     Settings {
         config,
@@ -986,6 +1022,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         terminal,
         confirm_quit,
         job_window,
+        failure_log,
         splash,
         hangul_notice,
         restore,
@@ -1760,6 +1797,48 @@ cmd = "x {}"
                 s.warnings
             );
             assert_eq!(s.config.icons.as_deref(), Some("nerd"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failure_log_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).failure_log);
+        assert!(load_settings(None).failure_log);
+        write_cfg(tmp.path(), "failure_log = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.failure_log && s.warnings.is_empty(), "{:?}", s.warnings);
+        for bad in ["\"off\"", "0"] {
+            write_cfg(
+                tmp.path(),
+                &format!("failure_log = {bad}\nicons = \"nerd\"\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.failure_log, "{bad}: stays on");
+            assert!(s.warnings.iter().any(|w| w.contains("failure_log")));
+            assert_eq!(s.icons, crate::icons::IconMode::Nerd);
+        }
+        // a bad line elsewhere does not turn it off; a `false` there does
+        for (text, on) in [
+            ("lang = 3\n", true),
+            ("lang = 3\nfailure_log = true\n", true),
+            ("lang = 3\nfailure_log = false\n", false),
+            // nothing can be read: what the user wants is not known
+            ("failure_log = false\n]", false),
+            ("]", false),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert!(!s.warnings.is_empty(), "{text}");
+            assert_eq!(s.failure_log, on, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_readme_says_what_the_failure_log_keeps() {
+        let readme = include_str!("../README.md");
+        for want in ["failure_log = true", "failures.jsonl", "500", "0600"] {
+            assert!(readme.contains(want), "README lacks {want}");
         }
     }
 

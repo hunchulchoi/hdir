@@ -262,13 +262,13 @@ fn a_large_extraction_has_its_own_wording() {
                 Dialog::Choice {
                     options, selected, ..
                 } => assert!(
-                    ["취소", "Cancel"].contains(&options[*selected].as_str()),
+                    ["취소(c)", "Cancel"].contains(&options[*selected].as_str()),
                     "{options:?}"
                 ),
                 d => panic!("{d:?}"),
             }
             let esc = if lang == Lang::Ko {
-                "Esc: 나중에 답하기"
+                "나중에 답하기(Esc)"
             } else {
                 "Esc: answer later"
             };
@@ -298,7 +298,7 @@ fn keys_typed_ahead_are_swallowed_for_the_whole_guard_then_enter_skips() {
 #[test]
 fn esc_only_puts_an_auto_opened_question_aside() {
     for (lang, want) in [
-        (Lang::Ko, "Esc: 나중에 답하기"),
+        (Lang::Ko, "나중에 답하기(Esc)"),
         (Lang::En, "Esc: answer later"),
     ] {
         with_lang(lang, || {
@@ -367,8 +367,9 @@ fn a_letter_only_moves_the_choice_of_an_auto_opened_question() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Char('o'));
     assert!(conflict_open(&app), "o alone does not overwrite");
-    assert_eq!(selected(&app), "Overwrite");
+    assert_eq!(selected(&app), "덮어쓰기(o)");
     assert_eq!(dst_a(&tmp), "OLD");
+    advance(GUARD + 1);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "A");
@@ -383,7 +384,7 @@ fn a_letter_only_moves_the_choice_of_a_large_extraction_question() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Char('g'));
     assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
-    assert_eq!(selected(&app), "Go on");
+    assert_eq!(selected(&app), "계속(g)");
     finish(&mut app);
 }
 
@@ -398,9 +399,10 @@ fn the_follow_up_of_an_auto_opened_question_takes_letters_the_same_way() {
     advance(GUARD - 1);
     press(&mut app, KeyCode::Enter);
     assert!(conflict_open(&app), "within the guard");
-    advance(GUARD + 1);
+    advance(1100); // Enter answered the one before
     press(&mut app, KeyCode::Char('o'));
     assert!(conflict_open(&app), "o alone does not overwrite");
+    advance(1100);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "OLD");
@@ -538,7 +540,7 @@ fn the_next_question_of_an_answered_job_follows_at_once() {
     press(&mut app, KeyCode::Enter);
     // no time passes on the test's clock
     tick_until(&mut app, "the next one", conflict_open);
-    advance(GUARD + 1);
+    advance(1100);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(dst_a(&tmp), "OLD");
@@ -635,4 +637,356 @@ fn a_second_enter_after_a_slow_follow_up_does_not_answer_it() {
     press(&mut app, KeyCode::Enter);
     assert!(conflict_open(&app), "within the whole guard");
     finish(&mut app);
+}
+
+#[test]
+fn the_panels_esc_never_cancels_a_job_that_waits_for_an_answer() {
+    let (_tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc); // later
+    // at once, when a held key starts to repeat, and long after
+    for wait in [0, 500, 30, 2000] {
+        advance(wait);
+        press(&mut app, KeyCode::Esc);
+        assert_waits(&mut app);
+    }
+    open_from_the_list(&mut app);
+    finish(&mut app);
+}
+
+#[test]
+fn nor_one_whose_question_was_never_on_screen() {
+    let (_tmp, mut app) = another_job_asks();
+    app.status = Some("전에 있던 말".into());
+    press(&mut app, KeyCode::Esc);
+    assert_waits(&mut app);
+    assert_eq!(app.status, None, "the hint has the line");
+    finish(&mut app);
+}
+
+#[test]
+fn the_panels_esc_still_cancels_a_job_with_no_question() {
+    let (_tmp, mut app) = fixture_job();
+    start_copy(&mut app, &["a.txt"]);
+    // nothing has been asked: the worker's events are not even read yet
+    press(&mut app, KeyCode::Esc);
+    assert!(app.job.as_ref().is_some_and(|j| j.cancelling));
+    wait_idle(&mut app);
+}
+
+/// Job 2 has two files to ask about; Enter has just answered the first and
+/// the second question is on the screen. No time has passed since.
+fn a_follow_up_after_enter() -> (TempDir, App) {
+    let (tmp, mut app) = another_job_asks_of(&["a.txt", "b.txt"]);
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "the next one", conflict_open);
+    (tmp, app)
+}
+
+#[test]
+fn a_held_enter_does_not_answer_the_next_question() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    // the delay before a key repeats, then its repeats
+    advance(700);
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..60 {
+        advance(30);
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(conflict_open(&app), "still held");
+    // let go, and pressed again
+    advance(250);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn a_key_repeating_fast_never_answers() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    for _ in 0..170 {
+        advance(30);
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(conflict_open(&app), "five seconds of it");
+    finish(&mut app);
+}
+
+#[test]
+fn someone_tapping_enter_is_ignored_once_at_most() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(400);
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "it could be the first repeat");
+    advance(400);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn the_same_key_answers_at_once_after_the_repeat_delay() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(800);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn another_key_answers_the_next_question_at_the_usual_time() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    // the Cancel button, with Enter sooner than a held one would repeat
+    advance(50);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(
+        app.queue.get(2).unwrap().state,
+        crate::tasks::State::Cancelled
+    );
+}
+
+#[test]
+fn a_key_the_terminal_calls_a_repeat_never_answers() {
+    for opened_from_the_list in [false, true] {
+        let (_tmp, mut app) = another_job_asks();
+        if opened_from_the_list {
+            open_from_the_list(&mut app);
+        } else {
+            pause(&mut app);
+        }
+        advance(5000);
+        for code in [KeyCode::Enter, KeyCode::Char('o'), KeyCode::Esc] {
+            app.handle_key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ));
+            assert!(conflict_open(&app), "{code:?}");
+        }
+        finish(&mut app);
+    }
+}
+
+fn repeat(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new_with_kind(
+        code,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+}
+
+#[test]
+fn a_repeat_of_a_key_that_decides_nothing_does_what_it_does() {
+    let (_tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(5000);
+    repeat(&mut app, KeyCode::Right);
+    assert_eq!(selected(&app), "모두 건너뛰기");
+    let side = app.active;
+    repeat(&mut app, KeyCode::Tab);
+    assert!(app.dialog.is_none(), "not for this question");
+    assert_ne!(app.active, side);
+    finish(&mut app);
+}
+
+#[test]
+fn an_ignored_enter_does_not_lengthen_the_wait_after_a_letter() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    for wait in [100, 200] {
+        advance(wait);
+        press(&mut app, KeyCode::Enter);
+        assert!(conflict_open(&app), "too soon");
+    }
+    advance(GUARD - 300);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
+}
+
+#[test]
+fn an_enter_right_after_a_letter_moved_the_choice_does_not_answer() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Enter);
+    assert!(conflict_open(&app), "a stray Enter");
+    assert_eq!(dst_a(&tmp), "OLD");
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
+}
+
+// a window beside the panel has no way to start a copy, and the key that
+// moves the focus there ends "open at once": these pin that down
+
+#[test]
+fn a_tool_window_with_the_focus_does_not_start_a_copy() {
+    let (_tmp, mut app) = fixture_job();
+    app.panel_action(Action::DiskUsage);
+    assert!(app.du_takes_keys());
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_none() && app.job.is_none());
+}
+
+#[test]
+fn the_focus_moved_to_a_tool_window_holds_a_confirmed_jobs_question() {
+    let (tmp, mut app) = fixture_job();
+    fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    app.panel_action(Action::DiskUsage);
+    press(&mut app, KeyCode::Tab); // back to the panel
+    assert!(!app.du_takes_keys());
+    start_copy(&mut app, &["a.txt"]);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.du_takes_keys());
+    tick_until(&mut app, "the job asks", |a| {
+        a.pending_conflict.is_some() || a.dialog.is_some()
+    });
+    app.tick();
+    assert!(app.dialog.is_none(), "not over the window");
+    finish(&mut app);
+}
+
+const KO_BUTTONS: [&str; 5] = [
+    "건너뛰기(s)",
+    "모두 건너뛰기",
+    "취소(c)",
+    "덮어쓰기(o)",
+    "모두 덮어쓰기",
+];
+const EN_BUTTONS: [&str; 5] = ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"];
+
+/// Every button is drawn whole, in rows that read in the order of `buttons`,
+/// and the arrows step through them in that order.
+fn assert_buttons(app: &mut App, buttons: &[&str], start: usize, esc: &str) {
+    for mode in [Mode::Classic, Mode::Dev] {
+        app.mode = mode;
+        for width in [40, 60, 80] {
+            let text = draw_text(app, width, 24);
+            let at: Vec<usize> = buttons
+                .iter()
+                .map(|b| {
+                    let whole = format!("[ {b} ]");
+                    text.find(&whole)
+                        .unwrap_or_else(|| panic!("{width}: {whole}\n{text}"))
+                })
+                .collect();
+            assert!(at.is_sorted(), "{width}: {at:?}\n{text}");
+            assert!(text.contains(esc), "{width}: {text}");
+        }
+    }
+    for _ in 0..buttons.len() {
+        press(app, KeyCode::Left);
+    }
+    assert_eq!(selected(app), buttons[0]);
+    for want in &buttons[1..] {
+        press(app, KeyCode::Right);
+        assert_eq!(selected(app), *want);
+    }
+    for _ in start + 1..buttons.len() {
+        press(app, KeyCode::Left);
+    }
+    assert_eq!(selected(app), buttons[start]);
+}
+
+#[test]
+fn the_buttons_of_the_overwrite_question_are_whole_and_in_order() {
+    for (lang, buttons, esc) in [
+        (Lang::Ko, KO_BUTTONS, "나중에 답하기(Esc)"),
+        (Lang::En, EN_BUTTONS, "Esc: answer later"),
+    ] {
+        with_lang(lang, || {
+            let (_tmp, mut app) = another_job_asks();
+            open_from_the_list(&mut app);
+            assert_buttons(&mut app, &buttons, 0, esc);
+            finish(&mut app);
+        });
+    }
+}
+
+/// Job 2 asks before a large extraction, and the question is on the screen.
+fn asks_about_a_large_extraction() -> (TempDir, App) {
+    let (tmp, mut app) = another_job_asks();
+    app.pending_conflict = None;
+    app.pending_large = Some(5 << 30);
+    open_from_the_list_large(&mut app);
+    (tmp, app)
+}
+
+fn open_from_the_list_large(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('w'));
+    press(app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+}
+
+#[test]
+fn the_buttons_of_the_large_extraction_question_follow_the_language() {
+    for (lang, buttons, esc) in [
+        (Lang::Ko, ["취소(c)", "계속(g)"], "나중에 답하기(Esc)"),
+        (Lang::En, ["Cancel", "Go on"], "Esc: answer later"),
+    ] {
+        with_lang(lang, || {
+            let (_tmp, mut app) = asks_about_a_large_extraction();
+            assert_buttons(&mut app, &buttons, 0, esc);
+            finish(&mut app);
+        });
+    }
+}
+
+#[test]
+fn the_letters_of_the_large_extraction_question_stay() {
+    for lang in [Lang::Ko, Lang::En] {
+        with_lang(lang, || {
+            for (letter, want) in [('c', 0), ('g', 1), ('G', 1)] {
+                let (_tmp, app) = asks_about_a_large_extraction();
+                let mut dialog = app.dialog.as_ref().unwrap().0.clone();
+                let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+                assert_eq!(
+                    dialog.handle_key(key),
+                    DialogResult::Chosen(want),
+                    "{letter}"
+                );
+                let mut app = app;
+                finish(&mut app);
+            }
+        });
+    }
+}
+
+#[test]
+fn the_letters_stay_what_they_were_on_the_korean_screen() {
+    with_lang(Lang::Ko, || {
+        for (letter, after) in [('s', "OLD"), ('o', "A"), ('c', "OLD"), ('O', "A")] {
+            let (tmp, mut app) = another_job_asks();
+            open_from_the_list(&mut app);
+            press(&mut app, KeyCode::Char(letter));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), after, "{letter}");
+        }
+    });
+}
+
+#[test]
+fn hangul_from_a_two_set_keyboard_still_gets_the_notice() {
+    with_lang(Lang::Ko, || {
+        for jamo in ['ㄴ', 'ㅐ', '모'] {
+            let (tmp, mut app) = another_job_asks();
+            open_from_the_list(&mut app);
+            press(&mut app, KeyCode::Char(jamo));
+            assert!(app.hangul_notice.is_some(), "{jamo}");
+            assert!(conflict_open(&app), "{jamo}");
+            assert_eq!(dst_a(&tmp), "OLD", "{jamo}");
+            finish(&mut app);
+        }
+    });
 }

@@ -195,7 +195,8 @@ pub enum Installed {
 
 /// Where Homebrew installs by default: `HOMEBREW_PREFIX` is only set in a
 /// shell that has run `brew shellenv`.
-const BREW_PREFIXES: [&str; 3] = ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
+pub(crate) const BREW_PREFIXES: [&str; 3] =
+    ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
 
 /// The Homebrew formula, which is also the name of its program.
 fn brew_name(gui: bool) -> &'static str {

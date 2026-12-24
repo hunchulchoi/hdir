@@ -5,6 +5,9 @@
 use super::*;
 use crate::leader::{Cmd, Nav, NavKey, Step};
 
+/// The repeats of a held key come closer together than this.
+const HELD_GAP: Duration = Duration::from_millis(200);
+
 impl App {
     /// The key that opens the menu, for the hint of the key list.
     pub(super) fn leader_hint_key(&self, ctx: Context) -> Option<char> {
@@ -122,15 +125,17 @@ impl App {
         if self.leader_view() != Some(ctx) {
             return false;
         }
-        let Some(root) = self.settings.leader.menu_for(ctx) else {
-            return false;
-        };
         let nk = match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => NavKey::Esc,
             KeyCode::Backspace if key.modifiers.is_empty() => NavKey::Backspace,
             // with Shift, Ctrl or Alt held too: an arrow never ends the menu
             KeyCode::Left => NavKey::Left,
-            KeyCode::Right | KeyCode::Up | KeyCode::Down => NavKey::Arrow,
+            KeyCode::Right => NavKey::Right,
+            KeyCode::Up => NavKey::Up,
+            KeyCode::Down => NavKey::Down,
+            KeyCode::Home => NavKey::Home,
+            KeyCode::End => NavKey::End,
+            KeyCode::Enter if key.modifiers.is_empty() => NavKey::Enter,
             KeyCode::Char(c)
                 if !key
                     .modifiers
@@ -142,7 +147,30 @@ impl App {
             }
             _ => NavKey::Other,
         };
-        match nav.press(root, &self.settings.leader.keys, nk) {
+        // Enter held, or pressed twice at once, after it opened a submenu:
+        // the same guard as after it ran a command, ended by any other key
+        let guard = self.palette_guard_until;
+        if self.palette_guard_drops(&key) {
+            // the menu is in plain sight: only the gap of a held key is
+            // added, so that Enter pressed again and again gets through
+            if let Some(until) = guard.filter(|_| self.palette_guard_until.is_some()) {
+                self.palette_guard_until = Some(until.max(Instant::now() + HELD_GAP));
+            }
+            self.leader = Some((ctx, nav));
+            return true;
+        }
+        let Some(root) = self.settings.leader.menu_for(ctx) else {
+            return false;
+        };
+        nav.screen = (self.term_width, self.term_height);
+        let depth = nav.path.len();
+        let step = nav.press(root, &self.settings.leader.keys, nk);
+        // what Enter just ran or opened must not get its repeats
+        if nk == NavKey::Enter && (matches!(step, Step::Run(_)) || nav.path.len() > depth) {
+            self.held_no = Some(key.code);
+            self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+        }
+        match step {
             Step::Stay => self.leader = Some((ctx, nav)),
             Step::Run(cmd) => {
                 self.run_leader(ctx, cmd);

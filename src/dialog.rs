@@ -254,9 +254,11 @@ impl Dialog {
 
     /// Feed a key event. `Release` events are ignored.
     ///
-    /// Choice letter shortcuts pick the FIRST option whose first character
-    /// matches case-insensitively; later options sharing that letter (e.g.
+    /// Choice letter shortcuts pick the FIRST option whose letter matches
+    /// case-insensitively; later options sharing that letter (e.g.
     /// "Overwrite all" after "Overwrite") are only reachable via Left/Right/Tab.
+    /// The letter is the label's first character, or the one it ends with in
+    /// brackets (see [`shortcut`]).
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
         self.handle_key_at(key, None)
     }
@@ -378,9 +380,9 @@ impl Dialog {
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
                     KeyCode::Char(c) => {
+                        let named = options.iter().any(|o| bracketed(o).is_some());
                         let hit = options.iter().position(|o| {
-                            o.chars()
-                                .next()
+                            shortcut(o, named)
                                 .is_some_and(|f| f.to_lowercase().eq(c.to_lowercase()))
                         });
                         // (the letter of a guarded yes waits as Enter does)
@@ -395,6 +397,20 @@ impl Dialog {
             }
         }
     }
+}
+
+/// The letter a label ends with in brackets: `덮어쓰기(o)`.
+fn bracketed(label: &str) -> Option<char> {
+    let mut end = label.strip_suffix(')')?.chars().rev();
+    let letter = end.next().filter(char::is_ascii_alphabetic)?;
+    (end.next() == Some('(')).then_some(letter)
+}
+
+/// The letter that picks a button. Where the labels name their letters
+/// (`named`), one without has only an ASCII first character: a Hangul one is
+/// not a key.
+fn shortcut(label: &str, named: bool) -> Option<char> {
+    bracketed(label).or_else(|| label.chars().next().filter(|c| !named || c.is_ascii()))
 }
 
 fn byte_index(s: &str, chars: usize) -> usize {
@@ -1146,6 +1162,21 @@ mod tests {
     const RED: Color = Color::Rgb(0xAA, 0x00, 0x00);
     /// The highlighted button: the theme's cursor color.
     const HIGHLIGHT: Color = Color::Rgb(0xFF, 0x55, 0x55);
+
+    #[test]
+    fn a_letter_in_brackets_is_the_buttons_shortcut() {
+        let options = ["건너뛰기(s)", "모두 건너뛰기", "덮어쓰기(o)"]
+            .map(String::from)
+            .to_vec();
+        let mut d = Dialog::choice("t", vec![], options);
+        for (c, want) in [('s', 0), ('S', 0), ('o', 2)] {
+            assert_eq!(d.handle_key(ch(c)), DialogResult::Chosen(want), "{c}");
+        }
+        // a button without one has no key, not even its first syllable
+        for c in ['모', '건', '덮', '(', ')'] {
+            assert_eq!(d.handle_key(ch(c)), DialogResult::Pending, "{c}");
+        }
+    }
 
     #[test]
     fn a_no_wrap_choice_stops_at_both_ends() {

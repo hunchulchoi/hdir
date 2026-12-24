@@ -518,6 +518,7 @@ mod over_ssh {
         let b = failure(&app);
         assert_eq!(b.title, "업로드 실패");
         assert!(b.said_at_exit, "printed with the kept copy at exit");
+        assert_eq!(b.server.as_deref(), Some("prod"));
         assert!(b.details.iter().any(|d| d == "no space left"), "{b:?}");
         let kept = b
             .details
@@ -525,6 +526,20 @@ mod over_ssh {
             .find_map(|d| d.strip_prefix("편집한 복사본: "))
             .expect("names the copy");
         let _ = fs::remove_dir_all(Path::new(kept).parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_download_names_the_server() {
+        let (_t, mut app, f) = ssh_env();
+        connect_prod(&mut app);
+        script(&f, |a| (a[0] == "scp").then(|| out(1, "")));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(5));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app);
+        let b = failure(&app);
+        assert_eq!(b.server.as_deref(), Some("prod"), "{b:?}");
     }
 
     #[test]
@@ -551,6 +566,7 @@ mod over_ssh {
         wait(&mut app);
         let b = failure(&app);
         assert_eq!(b.title, "원격 영구 삭제 실패");
+        assert_eq!(b.server.as_deref(), Some("prod"));
         assert!(b.details[0].contains("Permission denied"), "{b:?}");
         assert!(b.note.is_some());
     }
