@@ -132,8 +132,9 @@ fn args(repo: &Repo, sparse: bool, paths: &[OsString]) -> Vec<OsString> {
 }
 
 impl Writer {
-    /// Have git write `paths`, which are not there. It ends at the first one
-    /// that it cannot write (measured): the others are tried without that.
+    /// Have git write `paths`, which are not there. One that it cannot write
+    /// may end it before the others (measured; which are left out depends on
+    /// the version and on why): these are tried again.
     /// Also those that it may have written only in part.
     fn put_back(
         &self,
@@ -176,10 +177,12 @@ impl Writer {
                 continue;
             }
             ill.get_or_insert(end);
-            // (one less each time: this ends)
-            let rest: Vec<OsString> = paths.into_iter().filter(gone).skip(1).collect();
-            if !rest.is_empty() {
-                left.push(rest);
+            // the first may be the bad one, or a good one that git did not
+            // come to: alone it tells (and the lists get shorter: this ends)
+            if paths.len() > 1 {
+                let mut rest: Vec<OsString> = paths.into_iter().filter(gone).collect();
+                let others = rest.split_off(rest.len().min(1));
+                left.extend([others, rest].into_iter().filter(|p| !p.is_empty()));
             }
         }
         (Vec::new(), ill)
@@ -503,7 +506,7 @@ mod tests {
         assert_eq!(read(d, "a"), "1");
     }
 
-    /// git gives up at the first file that a filter fails for.
+    /// git gives up when a filter fails for one file.
     #[test]
     fn the_files_after_a_bad_one_come_back() {
         let Some(tmp) = one() else { return };
@@ -709,14 +712,50 @@ mod tests {
         let Some(tmp) = one() else { return };
         let d = tmp.path();
         write(d, "a", "22\n");
-        let mut order = order(d, &["a"]);
-        order.items[0].0.section = Section::Staged;
-        assert!(refusal(&order.items[0].0).unwrap().contains("먼저 t"));
+        git(d, &["add", "a"]);
+        write(d, "a", "mine\n");
+        // staged and changed again: two lines, and only the change goes
+        let r = reader();
+        let repo = r.open(d, &|_| true, NEVER).unwrap();
+        let (status, _) = r.status(&repo, NEVER).unwrap();
+        let of = |section| status.items.iter().find(|i| i.section == section);
+        assert!(refusal(of(Section::Changed).unwrap()).is_none());
+        let staged = of(Section::Staged).unwrap().clone();
+        assert!(refusal(&staged).unwrap().contains("먼저 t"));
+        let stamp = Stamp::of(&repo.top, &staged.change.path);
+        let trash = Arc::new(FakeTrash::new());
+        let end = carry(d, &trash, &Order::discard(vec![(staged, stamp)]), &|_| true);
+        assert!(why(end).contains("먼저 t"));
+        assert_eq!(read(d, "a"), "mine");
         write(d, "new", "1\n");
         git(d, &["add", "-N", "new"]);
-        let order = self::order(d, &["new"]);
-        let trash = Arc::new(FakeTrash::new());
+        let order = order(d, &["new"]);
         assert!(why(carry(d, &trash, &order, &|_| true)).contains("git add -N"));
+    }
+
+    /// git tells of the file only (measured), and not of what is there now.
+    #[test]
+    fn a_folder_in_the_place_of_a_file_is_not_discarded() {
+        for (name, ignored) in [("a/u", false), ("a/u", true), ("a/", false)] {
+            let Some(tmp) = one() else { return };
+            let d = tmp.path();
+            if ignored {
+                write(d, ".git/info/exclude", "u\n");
+            }
+            std::fs::remove_file(d.join("a")).unwrap();
+            std::fs::create_dir(d.join("a")).unwrap();
+            if !name.ends_with('/') {
+                write(d, name, "mine\n");
+            }
+            let trash = Arc::new(FakeTrash::new());
+            for names in [&["a"][..], &[]] {
+                let order = order(d, names);
+                assert!(!order.items.is_empty());
+                let end = carry(d, &trash, &order, &|_| true);
+                assert!(why(end).contains("서로 바뀌었습니다"), "{name}");
+            }
+            assert!(d.join("a").is_dir() && trash.trashed.lock().unwrap().is_empty());
+        }
     }
 
     /// The file put back is a hook of the repository: no hook runs.
