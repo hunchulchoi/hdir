@@ -19,7 +19,7 @@ use crate::compare_view::{CompareView, sanitize};
 use crate::git::{self, Commit, Oid, Side, Status};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
 use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Trouble};
-use crate::git_trust::{self, Seal};
+use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -69,7 +69,7 @@ impl Opener {
                 || self
                     .trust
                     .as_deref()
-                    .is_some_and(|folder| git_trust::load(folder).contains(seal))
+                    .is_some_and(|folder| git_trust::load(folder, Kind::Look).contains(seal))
         };
         let got = self.reader.open(&self.dir, &trusted, stop);
         // another one around it is not shown, nor asked about, when the
@@ -134,7 +134,9 @@ impl Answer {
 /// Do `task`. Blocking.
 fn work(opener: &Opener, task: Task, stop: &AtomicBool) -> Answer {
     let unsaved = match (task.yes, &opener.trust) {
-        (Some((own, seal)), Some(folder)) => git_trust::remember(folder, &own, &seal).err(),
+        (Some((own, seal)), Some(folder)) => {
+            git_trust::remember(folder, Kind::Look, &own, &seal).err()
+        }
         _ => None,
     };
     let stop = || stop.load(Ordering::Relaxed);

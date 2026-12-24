@@ -1,0 +1,408 @@
+//! Before hdir changes a repository (HDIR-329, `docs/git.md` §5): what git
+//! would run of it then. A write goes as in a shell, with hooks and filters,
+//! so the user is told of them and asked once. That yes is not the one for
+//! looking ([`crate::git_trust::Kind`]).
+//!
+//! Nothing here writes yet.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::checksum::Sha256;
+use crate::cloud::{self, Asks};
+use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble, shown_key};
+use crate::git_trust::Seal;
+use crate::gitcloud::Halt;
+use crate::gitstat::{self, Setting};
+use crate::i18n::t;
+use crate::platform::os_from_bytes;
+
+/// The most that is read of all hooks together.
+const MOST_OF_HOOKS: u64 = 16 * 1024 * 1024;
+
+/// What the user has to say yes to before the repository is written to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// git's folder, and what the yes is for.
+    pub own: PathBuf,
+    pub seal: Seal,
+    /// Where the hooks are, and their names.
+    pub hooks_at: PathBuf,
+    pub hooks: Vec<String>,
+    /// The settings of the repository that hdir does not know, to show: the
+    /// name, and of a known kind of command the program (`filter.x.clean →
+    /// git-lfs`). Nothing else of a value, it may be a secret.
+    pub settings: Vec<String>,
+}
+
+/// What git would run of the repository itself in a write; `None`: nothing.
+/// The user's own settings are not asked about. Blocking.
+pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>, Trouble> {
+    // (never the arguments of a read: they switch the hooks off)
+    let settings = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    if settings.truncated {
+        return Err(unsure(t(
+            "저장소의 설정이 너무 많음",
+            "the repository has too many settings",
+        )));
+    }
+    let settings = gitstat::refused_settings(&settings.out);
+    let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
+    let at = at.out.strip_suffix(b"\n").unwrap_or(&at.out);
+    // (told from the top, where the command ran)
+    let at = repo.top.join(os_from_bytes(at.to_vec()));
+    let hooks = hooks(&at, stop)?;
+    if settings.is_empty() && hooks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Consent {
+        own: repo.own.clone(),
+        seal: Seal::of_write(&repo.own, &settings, &at, &hooks),
+        hooks_at: at,
+        hooks: hooks.into_iter().map(|h| h.name).collect(),
+        settings: shown(&settings),
+    }))
+}
+
+fn unsure(why: &str) -> Trouble {
+    Trouble::Unsure(why.into())
+}
+
+/// A hook, and a hash of its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub name: String,
+    pub hash: String,
+}
+
+/// Everything in the folder `at` that git could run, by name. What a hook
+/// calls in turn is not known.
+fn hooks(at: &Path, stop: Stop) -> Result<Vec<Hook>, Trouble> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let failed = |e: std::io::Error| {
+        Trouble::Unsure(crate::tr!(
+            "훅 폴더를 읽지 못함: {e}",
+            "the hooks folder could not be read: {e}"
+        ))
+    };
+    if cloud::path_not_downloaded(at) {
+        return Err(Trouble::Cloud(Halt::NotDownloaded));
+    }
+    let entries = match std::fs::read_dir(at) {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
+        entries => entries.map_err(failed)?,
+    };
+    let (mut found, mut left) = (Vec::new(), MOST_OF_HOOKS);
+    for entry in entries {
+        if stop() {
+            return Err(Trouble::Stopped);
+        }
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".sample") {
+            continue;
+        }
+        let path = entry.path();
+        // (following a link, as git does; one to nothing is no hook)
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() && may_run(&m) => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => return Err(failed(e)),
+        }
+        let hash = hash(&path, &mut left).map_err(|why| match why {
+            Unread::Away => Trouble::Cloud(Halt::NotDownloaded),
+            Unread::TooLarge => unsure(t("훅 파일이 너무 큼", "the hooks are too large")),
+            Unread::Failed(e) => Trouble::Unsure(crate::tr!(
+                "훅 {name}을(를) 읽지 못함: {e}",
+                "the hook {name} could not be read: {e}"
+            )),
+        })?;
+        found.push(Hook { name, hash });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn may_run(m: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+}
+
+/// Git for Windows runs a hook by its first line, whatever it is allowed.
+#[cfg(not(unix))]
+fn may_run(_: &std::fs::Metadata) -> bool {
+    true
+}
+
+enum Unread {
+    Away,
+    TooLarge,
+    Failed(std::io::Error),
+}
+
+/// `left`: how much may still be read.
+fn hash(path: &Path, left: &mut u64) -> Result<String, Unread> {
+    let (file, _) = cloud::open_here(path, &Asks::UNBIDDEN).map_err(|why| match why {
+        cloud::Refused::NotDownloaded => Unread::Away,
+        cloud::Refused::NotRegular => Unread::Failed(std::io::ErrorKind::InvalidInput.into()),
+        cloud::Refused::Io(e) => Unread::Failed(e),
+    })?;
+    let mut hash = Sha256::new();
+    let mut file = file.take(*left + 1);
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(Unread::Failed)?;
+        if n == 0 {
+            return Ok(hash.finalize_hex());
+        }
+        *left = left.checked_sub(n as u64).ok_or(Unread::TooLarge)?;
+        hash.update(&buf[..n]);
+    }
+}
+
+/// The names of `settings`, each once, with the program of a command.
+fn shown(settings: &[Setting]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for s in settings {
+        let mut line = shown_key(&s.key);
+        if let Some(value) = &s.value
+            && is_command(&String::from_utf8_lossy(&s.key))
+            && !value.is_empty()
+        {
+            let program = program(&String::from_utf8_lossy(value));
+            line += &format!(
+                " → {}",
+                program.unwrap_or_else(|| t("(값 숨김)", "(value hidden)").into())
+            );
+        }
+        if !all.contains(&line) {
+            all.push(line);
+        }
+    }
+    all
+}
+
+/// Is the value of `key` a command line git runs?
+fn is_command(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let section = key.split('.').next().unwrap_or_default();
+    let var = key.rsplit('.').next().unwrap_or_default();
+    matches!(
+        (section, var),
+        ("filter", "clean" | "smudge" | "process")
+            | ("core", "sshcommand" | "fsmonitor")
+            | ("hook", "command")
+    )
+}
+
+/// The file name of the program that the command line `command` starts: no
+/// folder, no argument, and no `NAME=value` in front, where a secret may be.
+/// `None` when the word does not look like the name of a program.
+fn program(command: &str) -> Option<String> {
+    let mut left = command.trim_start();
+    loop {
+        let (word, rest) = first_word(left)?;
+        left = rest.trim_start();
+        let assigns = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if assigns {
+            continue;
+        }
+        let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+        let fits = (1..=32).contains(&name.len()) && name.chars().all(plain);
+        return fits.then(|| name.to_string());
+    }
+}
+
+/// The first word of `line` without its quotes, and what follows. `None`
+/// when there is none, or a quote does not end.
+fn first_word(line: &str) -> Option<(String, &str)> {
+    let mut word = String::new();
+    let mut quote = None;
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() => return Some((word, &line[at..])),
+            None => word.push(c),
+        }
+    }
+    (quote.is_none() && !word.is_empty()).then_some((word, ""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_run::testrepo::{commit_all, reader, repo, write};
+    use crate::gitstat::testgit::git;
+
+    const NEVER: Stop<'static> = &|| false;
+
+    fn asked(dir: &Path) -> Option<Consent> {
+        let r = reader();
+        let repo = r.open(dir, &|_| true, NEVER).unwrap();
+        needs(&r, &repo, NEVER).unwrap()
+    }
+
+    fn hook(at: &Path, name: &str, text: &str) {
+        write(at, name, text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(at.join(name), run).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_plain_repository_needs_no_yes() {
+        let Some(tmp) = repo() else { return };
+        // the samples git puts there are no hooks
+        hook(tmp.path(), ".git/hooks/pre-commit.sample", "#!/bin/sh\n");
+        std::fs::create_dir_all(tmp.path().join(".git/hooks/folder")).unwrap();
+        assert_eq!(asked(tmp.path()), None);
+        std::fs::remove_dir_all(tmp.path().join(".git/hooks")).unwrap();
+        assert_eq!(asked(tmp.path()), None);
+    }
+
+    #[test]
+    fn a_hook_is_told_and_another_content_is_another_question() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        hook(d, ".git/hooks/pre-commit", "#!/bin/sh\n");
+        let one = asked(d).unwrap();
+        assert_eq!(one.hooks, ["pre-commit"]);
+        assert!(one.hooks_at.ends_with("hooks") && one.settings.is_empty());
+        assert_eq!(
+            asked(d).unwrap(),
+            one,
+            "the same as long as nothing changes"
+        );
+        hook(d, ".git/hooks/pre-commit", "#!/bin/zh\n");
+        let two = asked(d).unwrap();
+        assert_ne!(two.seal, one.seal);
+        hook(d, ".git/hooks/post-commit", "#!/bin/sh\n");
+        let three = asked(d).unwrap();
+        assert_eq!(three.hooks, ["post-commit", "pre-commit"]);
+        assert_ne!(three.seal, two.seal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_git_would_not_run_is_no_hook() {
+        let Some(tmp) = repo() else { return };
+        let hooks = tmp.path().join(".git/hooks");
+        write(tmp.path(), ".git/hooks/pre-commit", "#!/bin/sh\n");
+        std::os::unix::fs::symlink("no-such", hooks.join("commit-msg")).unwrap();
+        assert_eq!(asked(tmp.path()), None);
+        // a link to one is
+        hook(tmp.path(), "real", "#!/bin/sh\n");
+        std::os::unix::fs::symlink("../../real", hooks.join("post-merge")).unwrap();
+        assert_eq!(asked(tmp.path()).unwrap().hooks, ["post-merge"]);
+    }
+
+    /// husky and others: the folder is the repository's to name. (A read
+    /// switches it off, which must not be what is asked here.)
+    #[test]
+    fn the_hooks_are_looked_for_where_git_does() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        hook(d, "team/한글 hooks/pre-push", "#!/bin/sh\n");
+        assert_eq!(asked(d), None);
+        git(d, &["config", "core.hooksPath", "team/한글 hooks"]);
+        let one = asked(d).unwrap();
+        assert_eq!(one.hooks, ["pre-push"]);
+        // also from a folder below, and from another work tree
+        std::fs::create_dir_all(d.join("sub/deep")).unwrap();
+        assert_eq!(asked(&d.join("sub/deep")).unwrap(), one);
+        git(d, &["config", "--unset", "core.hooksPath"]);
+        write(d, "a", "1\n");
+        commit_all(d, "one");
+        hook(d, ".git/hooks/pre-push", "#!/bin/sh\n");
+        let other = tempfile::tempdir().unwrap();
+        let tree = other.path().join("tree");
+        git(d, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        assert_eq!(asked(&tree).unwrap().hooks, ["pre-push"]);
+    }
+
+    #[test]
+    fn hooks_too_large_to_look_at_are_not_passed_over() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        hook(d, ".git/hooks/pre-commit", "#!/bin/sh\n");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(d.join(".git/hooks/pre-commit"));
+        file.unwrap().set_len(MOST_OF_HOOKS + 1).unwrap();
+        let r = reader();
+        let repo = r.open(d, &|_| true, NEVER).unwrap();
+        let why = needs(&r, &repo, NEVER).unwrap_err();
+        assert!(matches!(why, Trouble::Unsure(_)), "{why:?}");
+    }
+
+    #[test]
+    fn settings_are_told_without_their_values() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        let set = |key: &str, value: &str| git(d, &["config", key, value]);
+        set(
+            "filter.f.clean",
+            "TOKEN='s3 cret' /opt/x/git-lfs clean -- %f --key=s3cret",
+        );
+        set("strange.key", "s3cret");
+        set("hook.x.command", "\"./my tools/run it\" s3cret");
+        set("branch.main.remote", "origin");
+        let one = asked(d).unwrap();
+        assert!(one.hooks.is_empty());
+        assert_eq!(
+            one.settings,
+            [
+                "filter.f.clean → git-lfs",
+                "strange.key",
+                "hook.x.command → (값 숨김)"
+            ]
+        );
+        assert!(!format!("{one:?}").contains("cret"));
+        set("strange.key", "other");
+        assert_ne!(asked(d).unwrap().seal, one.seal);
+    }
+
+    /// The yes for looking is of the same settings, and is not this one.
+    #[test]
+    fn a_yes_for_looking_is_none_for_writing() {
+        let Some(tmp) = repo() else { return };
+        git(tmp.path(), &["config", "strange.key", "1"]);
+        let r = reader();
+        let Err(Trouble::Settings(look)) = r.open(tmp.path(), &|_| false, NEVER) else {
+            panic!("it is to ask");
+        };
+        assert_ne!(asked(tmp.path()).unwrap().seal, look.ask.unwrap().1);
+    }
+
+    #[test]
+    fn of_a_command_only_a_plain_program_name_is_told() {
+        for (command, want) in [
+            ("git-lfs clean -- %f", Some("git-lfs")),
+            ("/usr/bin/env A=1 x", Some("env")),
+            ("A=secret B=\"se cret\" prog x", Some("prog")),
+            (
+                "\"C:\\Program Files\\Git LFS\\git-lfs.exe\" clean",
+                Some("git-lfs.exe"),
+            ),
+            ("  sh -c 'secret'", Some("sh")),
+            ("A=secret", None),
+            ("", None),
+            ("https://me:secret@host/x?y", None),
+            ("$(secret)", None),
+            ("'secret", None),
+            ("ghp_0123456789abcdefghijABCDEFGHIJ0123456", None),
+            ("한글", None),
+        ] {
+            assert_eq!(program(command).as_deref(), want, "{command}");
+        }
+    }
+}

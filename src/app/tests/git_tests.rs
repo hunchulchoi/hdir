@@ -413,7 +413,7 @@ fn unknown_settings_are_asked_about_once() {
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     assert!(!app.git.as_ref().unwrap().loading());
-    assert!(!crate::git_trust::file(conf.path()).exists());
+    assert!(!crate::git_trust::file(conf.path(), crate::git_trust::Kind::Look).exists());
 
     let yes = |app: &mut App| {
         press(app, KeyCode::Enter);
@@ -425,7 +425,11 @@ fn unknown_settings_are_asked_about_once() {
     };
     yes(&mut app);
     assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
-    let kept = std::fs::read_to_string(crate::git_trust::file(conf.path())).unwrap();
+    let kept = std::fs::read_to_string(crate::git_trust::file(
+        conf.path(),
+        crate::git_trust::Kind::Look,
+    ))
+    .unwrap();
     assert!(!kept.contains("SECRET"), "{kept}");
 
     // another day: it just opens
@@ -781,7 +785,11 @@ fn editing_a_file_elsewhere_leaves_the_cursor_of_the_panel() {
 fn a_yes_that_cannot_be_kept_opens_this_once() {
     let Some(tmp) = odd() else { return };
     let conf = tempfile::tempdir().unwrap();
-    std::fs::write(crate::git_trust::file(conf.path()), "not [ toml").unwrap();
+    std::fs::write(
+        crate::git_trust::file(conf.path(), crate::git_trust::Kind::Look),
+        "not [ toml",
+    )
+    .unwrap();
     let mut app = app_at(tmp.path());
     app.config_dir = Some(conf.path().to_path_buf());
     screen(&mut app, 120, 24);

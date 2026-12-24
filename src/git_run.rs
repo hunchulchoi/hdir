@@ -89,6 +89,8 @@ pub enum Trouble {
     NoEnd,
     /// Nobody waits for the answer.
     Stopped,
+    /// What a write would run is not known, so nothing is written: why.
+    Unsure(String),
     /// git's own words.
     Failed(String),
 }
@@ -182,6 +184,11 @@ impl Trouble {
             )
             .into(),
             Trouble::Stopped => t("멈췄습니다", "Stopped").into(),
+            Trouble::Unsure(why) => crate::tr!(
+                "실행될 것을 확인할 수 없어 바꾸지 않습니다: {}",
+                "Not changed, what would run is not known: {}",
+                shown(why)
+            ),
             Trouble::Failed(why) => crate::tr!("git 오류: {why}", "git failed: {why}"),
         }
     }
@@ -246,17 +253,22 @@ fn not_opened(done: &Done) -> Trouble {
 fn shown_keys(settings: &[gitstat::Setting]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for s in settings {
-        let mut key = String::from_utf8_lossy(&s.key).into_owned();
-        if let Some(at) = key.rfind('@') {
-            let from = login_at(&key[..at]);
-            key.replace_range(from..at, "…");
-        }
-        let key = shown(&key);
+        let key = shown_key(&s.key);
         if !keys.contains(&key) {
             keys.push(key);
         }
     }
     keys
+}
+
+/// The name of a setting, safe to draw and without a login.
+pub(crate) fn shown_key(key: &[u8]) -> String {
+    let mut key = String::from_utf8_lossy(key).into_owned();
+    if let Some(at) = key.rfind('@') {
+        let from = login_at(&key[..at]);
+        key.replace_range(from..at, "…");
+    }
+    shown(&key)
 }
 
 /// Where the login starts in `head`, a key up to its last `@`: behind the
@@ -594,7 +606,12 @@ impl Reader {
 
     /// Run git; anything but success (or an output that was cut) is a
     /// [`Trouble`].
-    fn ok(&self, args: &[OsString], limits: Limits, stop: Stop) -> Result<Done, Trouble> {
+    pub(crate) fn ok(
+        &self,
+        args: &[OsString],
+        limits: Limits,
+        stop: Stop,
+    ) -> Result<Done, Trouble> {
         let done = (self.run)(args, limits, stop)?;
         if done.code == Some(0) || done.truncated {
             Ok(done)

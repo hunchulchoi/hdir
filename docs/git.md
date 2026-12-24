@@ -183,7 +183,7 @@
 | 동작 | 명령 | 실행되는 것 (측정) |
 |---|---|---|
 | stage | `add -- <경로>` (삭제 포함) | clean, `post-index-change` |
-| 모두 stage | `add -u -- <루트>` | 위와 같음 |
+| 모두 stage | `add -- <"바뀜" 묶음의 경로들>` | 위와 같음 |
 | unstage | `reset -q -- <경로>` | clean, `post-index-change` |
 | 커밋 | `commit -F <파일> --cleanup=whitespace` | clean, `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-index-change`, `reference-transaction` |
 | 전환 | `switch <브랜치>`, 원격이면 `switch -c <이름> --track <원격/이름>` | clean, smudge, `post-checkout`, `post-index-change`, `reference-transaction` |
@@ -193,7 +193,9 @@
 | 변경 버리기 | 휴지통으로 옮긴 뒤 `restore --worktree -- <경로>` | smudge, `post-checkout`, `post-index-change` |
 
 - unstage에 `restore --staged`를 쓰지 않는다. 첫 커밋 전에는 실패하고, `reset -- <경로>`는 된다(측정).
-- 경로는 `--literal-pathspecs`와 `--pathspec-from-file=<0600 임시 파일> --pathspec-file-nul`로 넘긴다. `*`, `:(top)x`, `-n`, 줄바꿈과 따옴표가 든 한글 이름이 그 파일 하나로만 처리됐다(측정). 명령줄 길이도 문제되지 않는다.
+- `add -u`는 충돌 표시(`<<<<<<<`)가 남은 파일도 stage해 해결된 것으로 만든다(측정). 그래서 모두 stage는 `add -u` 대신 화면의 "바뀜" 묶음의 경로만 넘긴다.
+- `reset -- <경로>`는 다른 파일의 필터도 실행한다. 수정 시각이 바뀐 파일을 모두 다시 읽기 때문이다(측정).
+- 경로는 `:(top,literal)<경로>`로 적어 `--pathspec-from-file=<0600 임시 파일> --pathspec-file-nul`로 넘긴다. `--literal-pathspecs`는 `GIT_LITERAL_PATHSPECS=1`로 훅에도 전해져 훅 안의 git이 다르게 동작한다(측정). `*`, `:(top)x`, `-n`, 줄바꿈과 따옴표가 든 한글 이름이 그 파일 하나로만 처리됐다(측정). 명령줄 길이도 문제되지 않는다.
 
 ### 저장소에서 온 이름을 인자로 쓸 때
 
@@ -212,6 +214,13 @@
 - 이유: 훅은 팀의 규칙(검사, 메시지 형식)이고 필터는 내용의 일부다. 끄면 셸에서와 다른 커밋이 생긴다.
 - 다만 훅은 설정이 아니라 `.git/hooks`의 파일이라 허용 목록에 보이지 않는다. 내려받은 압축 파일에 든 저장소라면 남의 코드다. 그래서 **저장소마다 첫 쓰기 전에 한 번**, 켜진 훅이나 저장소 자신의 필터·모르는 키가 있으면 그 이름을 보이고 묻는다. 이 허락은 §4의 "믿고 열기"와 **따로** 묻고 따로 적는다. 보려고 믿은 저장소에서 stage했다고 훅과 필터가 묻지 않고 실행되면 안 된다. 훅이 새로 생기거나 내용이 바뀌면 다시 묻는다(내용의 해시). 훅 폴더는 `rev-parse --git-path hooks`로 찾는다. `core.hooksPath`(husky)를 따라간다(측정). §4에서 이 키를 목록에 넣어도 이 질문은 그대로 나온다. git 2.54부터는 설정의 `hook.<이름>.command`도 훅이라 함께 찾는다. `core.hooksPath=/dev/null`로 꺼지지 않지만 배지와 보기의 `status`에서는 실행되지 않았다(측정). 훅이 부르는 다른 스크립트의 변화는 알 수 없다. husky는 `.husky/_`에 껍데기만 있고 내용은 `.husky/pre-commit`에 있어, 받아온 뒤 내용이 바뀌어도 다시 묻지 않는다. 필터가 부르는 스크립트도 같다. 셸에서 git을 쓸 때와 같은 한계이고, 묻는 글에 "이 저장소의 스크립트를 앞으로도 실행"한다고 적는다. 아무것도 없으면 묻지 않는다.
 - 커밋 폼은 실행될 훅의 이름을 항상 보인다.
+
+판정 (`git_write.rs`):
+
+- **묻는 것**: 저장소 범위의 설정 가운데 §4의 허용 목록에 없는 것 전부, 그리고 훅 폴더에서 git이 실행할 수 있는 파일 전부(`.sample` 제외, Unix는 실행 권한이 있는 것만, 링크는 따라감). 이름을 모르는 파일도 넣는다. 사용자의 전역 설정은 사용자의 것이라 묻지 않는다. 훅 폴더를 찾을 때는 보기의 인자를 쓰지 않는다. 그 인자가 훅 폴더를 끄기 때문이다.
+- **지문**: git 폴더, 걸린 설정의 범위·이름·값, 훅 폴더의 경로, 훅마다 이름과 내용의 해시. 보기의 지문과 머리말이 달라 서로 통하지 않는다. 기록은 `git-write.toml`에 따로 둔다. `git-trust.toml`에 항목을 더하면 0.1.15가 그 파일을 통째로 이해하지 못한다.
+- **확인할 수 없으면 쓰지 않는다**: 훅을 읽지 못했거나, 내려받지 않았거나, 모두 합쳐 16 MiB를 넘을 때.
+- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`)만 프로그램의 **파일 이름**을 함께 보인다. 폴더와 인자는 보이지 않고, 앞의 `이름=값`은 건너뛴다(`TOKEN=… git-lfs`에서 비밀이 첫 낱말이다). 32자가 넘거나 영문·숫자·`._+-`가 아닌 글자가 있으면 "(값 숨김)"이다.
 
 ### 실행
 
