@@ -140,7 +140,7 @@ fn the_first_commit_and_a_merge_have_files_too() {
     let mut app = open(d);
     go(&mut app, "h\n");
     let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("병합 커밋: 첫 부모"), "{shown}");
+    assert!(shown.contains("병합 커밋: 첫 부모와 비교 ("), "{shown}");
     assert!(shown.contains("A  side.txt") && !shown.contains("한글.txt"));
     go(&mut app, "<");
     press(&mut app, KeyCode::End);
@@ -474,13 +474,14 @@ fn o_goes_to_a_file_of_a_commit_and_e_is_for_the_changes() {
     let mut app = open(tmp.path());
     app.editor_vars = (None, Some("vim".into()));
     go(&mut app, "h");
-    for key in ['o', 'e'] {
-        press(&mut app, KeyCode::Char(key));
-        assert!(app.status.is_some() && !app.has_pending_edit(), "{key}");
-    }
-    go(&mut app, "\n");
-    press(&mut app, KeyCode::Char('e'));
-    assert!(app.status.is_some() && !app.has_pending_edit());
+    let said = |app: &App| app.status.clone().unwrap_or_default();
+    go(&mut app, "o");
+    assert!(said(&app).contains("파일 목록에서만"), "{}", said(&app));
+    go(&mut app, "e");
+    assert!(said(&app).contains("변경 목록에서만"), "{}", said(&app));
+    go(&mut app, "\ne");
+    assert!(said(&app).contains("변경 목록에서만"), "{}", said(&app));
+    assert!(!app.has_pending_edit());
     press(&mut app, KeyCode::Char('o'));
     wait_for(&mut app, "the folder", |a| {
         a.panels[0].cwd.ends_with("sub") && name_at(a, 0) == "한글.txt"
