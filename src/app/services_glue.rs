@@ -1,6 +1,6 @@
 //! The Services pane in the app (HDIR-198): opening it for the active
 //! panel's host, the keys it takes, the question before an action, the
-//! journal in the follow pane and `sudo` on the terminal. The pane is
+//! journal inside the window and `sudo` on the terminal. The pane is
 //! `services_view`, the commands `services`, running them `services_run`,
 //! the journal `services_logs`.
 
@@ -28,10 +28,9 @@ pub(super) fn default_local() -> Option<Arc<dyn Transport>> {
 
 impl App {
     /// The window over the panels (on the active panel's host), or close it
-    /// (and the journal that hides it).
+    /// (and the journal in it).
     pub(super) fn toggle_services(&mut self) {
         if self.services.take().is_some() {
-            self.follow = None;
             return;
         }
         let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
@@ -156,13 +155,13 @@ impl App {
 
     /// Take what the pane's workers sent; true when something changed.
     pub(super) fn tick_services(&mut self) -> bool {
-        // behind the journal nothing is shown: over ssh each ask is a session
-        let hidden = self.follow.is_some();
         let Some(pane) = self.services.as_mut() else {
             return false;
         };
-        pane.set_paused(hidden);
-        let mut changed = pane.tick();
+        // behind the journal nothing is shown: over ssh each ask is a session
+        pane.set_paused(pane.log.is_some());
+        let mut changed = pane.log.as_mut().is_some_and(FollowPane::tick);
+        changed |= pane.tick();
         // the terminal job (a `sudo`) is over: what it did is on the list
         if pane.refresh_after_terminal && self.pending_monitor.is_none() {
             pane.refresh_after_terminal = false;
@@ -200,9 +199,9 @@ impl App {
         }
     }
 
-    /// `journalctl -f` of the unit, in the follow pane that takes the pane's
-    /// place until it is closed.
-    fn open_services_logs(&mut self, scope: Scope, unit: &str) {
+    /// `journalctl -f` of the unit, followed inside the window until it is
+    /// closed.
+    pub(super) fn open_services_logs(&mut self, scope: Scope, unit: &str) {
         let Some(pane) = self.services.as_ref() else {
             return;
         };
@@ -211,8 +210,12 @@ impl App {
                 let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
                 let mut follow = FollowPane::with_follower(PathBuf::from(title), follower);
                 follow.focused = true;
+                follow.inside = true;
                 self.status = None;
-                self.follow = Some(follow);
+                if let Some(pane) = self.services.as_mut() {
+                    pane.log = Some(follow);
+                    pane.log_of = Some((scope, unit.to_string()));
+                }
             }
             Err(why) => self.status = Some(why),
         }

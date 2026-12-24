@@ -4,12 +4,34 @@
 
 use super::*;
 use crate::help_table::{Row, Section};
-use crate::leader::{Cmd, Nav, NavKey, Step};
+use crate::leader::{Cmd, Group, Item, Label, Nav, NavKey, Node, Step};
+use std::sync::LazyLock;
+
+/// The menu of a log inside a tool window, for terminals that pass few
+/// chords. Not one of `[keys.leader*]`: it has the one entry.
+static LOG_MENU: LazyLock<Group> = LazyLock::new(|| Group {
+    title: Label::Text("로그", "Log"),
+    items: vec![Item {
+        key: 'f',
+        label: Label::Text("로그 필터", "Log filter"),
+        node: Node::Cmd(Cmd::Action(Action::FollowFilter)),
+        fkey: false,
+    }],
+});
 
 /// The repeats of a held key come closer together than this.
-const HELD_GAP: Duration = Duration::from_millis(200);
+pub(super) const HELD_GAP: Duration = Duration::from_millis(200);
 
 impl App {
+    /// The menu `\` opens in `ctx`. The follow view has one only as a log
+    /// inside a tool window.
+    pub(super) fn leader_group(&self, ctx: Context) -> Option<&Group> {
+        if ctx == Context::Follow {
+            return self.tool_log().map(|_| &*LOG_MENU);
+        }
+        self.settings.leader.menu_for(ctx)
+    }
+
     /// The key that opens the menu, for the hint of the key list.
     pub(super) fn leader_hint_key(&self, ctx: Context) -> Option<char> {
         self.settings
@@ -74,6 +96,9 @@ impl App {
         {
             return None;
         }
+        if let Some(log) = self.tool_log() {
+            return (!log.typing()).then_some(Context::Follow);
+        }
         if self.docker_takes_keys() {
             let typing = self.docker.as_ref().is_some_and(DockerPane::typing);
             return (!typing).then_some(Context::Docker);
@@ -113,7 +138,7 @@ impl App {
         if key.kind == KeyEventKind::Release
             || !(key.modifiers.is_empty() || shifted_symbol)
             || !self.settings.leader.is_leader(c)
-            || self.settings.leader.menu_for(ctx).is_none()
+            || self.leader_group(ctx).is_none()
         {
             return false;
         }
@@ -165,7 +190,7 @@ impl App {
             self.leader = Some((ctx, nav));
             return true;
         }
-        let Some(root) = self.settings.leader.menu_for(ctx) else {
+        let Some(root) = self.leader_group(ctx) else {
             return false;
         };
         nav.screen = (self.term_width, self.term_height);
@@ -218,6 +243,7 @@ impl App {
             (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.docker_command(c),
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
+            (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.git_command(c)
             }
@@ -264,10 +290,9 @@ impl App {
         if self.leader_view() != Some(*ctx) {
             return;
         }
-        let (Some(root), Some(&lead)) = (
-            self.settings.leader.menu_for(*ctx),
-            self.settings.leader.keys.first(),
-        ) else {
+        let (Some(root), Some(&lead)) =
+            (self.leader_group(*ctx), self.settings.leader.keys.first())
+        else {
             return;
         };
         crate::leader::render(frame, nav, root, lead, &self.theme);

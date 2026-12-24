@@ -74,6 +74,10 @@ pub struct Reply {
 }
 
 pub struct DockerPane {
+    /// The log of a row, followed inside the window; `None`: the list.
+    pub log: Option<crate::follow_view::FollowPane>,
+    /// What that log is of, to follow it again once it has ended.
+    pub log_of: Option<(String, String)>,
     transport: Arc<dyn Transport>,
     lister: Lister,
     reply_tx: Sender<Reply>,
@@ -110,6 +114,8 @@ impl DockerPane {
     pub fn open_every(t: Arc<dyn Transport>, every: Duration) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel();
         Self {
+            log: None,
+            log_of: None,
             lister: Lister::spawn(Arc::clone(&t), every),
             transport: t,
             reply_tx,
