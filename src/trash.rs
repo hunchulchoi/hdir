@@ -535,37 +535,72 @@ fn name_in_info(info: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// May the Finder take the item, by the devices of the item, its folder and
-/// the trash in the home? It gives "Put Back", but on a disk that can have no
-/// trash it deletes for good without a word.
+/// The volume that holds a folder.
 #[cfg(target_os = "macos")]
-fn by_finder(item: Option<u64>, parent: Option<u64>, trash: Option<u64>) -> bool {
-    trash.is_some() && item == trash && parent == trash
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Volume {
+    /// Where it is mounted.
+    at: OsString,
+    /// A disk of this computer, of a kind that always takes a trash.
+    own: bool,
 }
 
-/// The way for `path`: the Finder, or the system's own call, which refuses
-/// where there is no trash.
 #[cfg(target_os = "macos")]
-fn way_for(path: &Path) -> trash::macos::DeleteMethod {
+fn volume(path: &Path) -> Option<Volume> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: a terminated path and a buffer of the right type; it is read
+    // only after the call has filled it.
+    let st = unsafe {
+        if libc::statfs(path.as_ptr(), st.as_mut_ptr()) != 0 {
+            return None;
+        }
+        st.assume_init()
+    };
+    let text = |field: &[libc::c_char]| -> Vec<u8> {
+        let bytes = field.iter().map(|&c| c.cast_unsigned());
+        bytes.take_while(|&b| b != 0).collect()
+    };
+    let kind = text(&st.f_fstypename);
+    Some(Volume {
+        at: OsStr::from_bytes(&text(&st.f_mntonname)).into(),
+        own: st.f_flags & libc::MNT_LOCAL as u32 != 0 && (kind == b"apfs" || kind == b"hfs"),
+    })
+}
+
+/// May the Finder take an item from `folder`'s volume, with the home trash on
+/// `trash`'s? It gives "Put Back", but on a disk that can have no trash it
+/// deletes for good without a word.
+#[cfg(target_os = "macos")]
+fn by_finder(folder: Option<&Volume>, trash: Option<&Volume>, mounted_there: bool) -> bool {
+    !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
+}
+
+/// `path` with its folder resolved, and whether the Finder may take it. The
+/// answer holds for that very path, so no link is followed after it.
+#[cfg(target_os = "macos")]
+fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     use std::os::unix::fs::MetadataExt;
-    use trash::macos::DeleteMethod;
-    let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
-    let trash = dirs::home_dir()
-        .and_then(|h| h.join(".Trash").symlink_metadata().ok())
-        .filter(|m| m.is_dir())
-        .map(|m| m.dev());
-    match by_finder(dev(path), path.parent().and_then(dev), trash) {
-        true => DeleteMethod::Finder,
-        false => DeleteMethod::NsFileManager,
-    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let folder = folder.canonicalize()?;
+    let path = folder.join(name);
+    let mounted_there = path.symlink_metadata()?.dev() != folder.metadata()?.dev();
+    let trash = dirs::home_dir().and_then(|h| volume(&h.join(".Trash")));
+    let finder = by_finder(volume(&folder).as_ref(), trash.as_ref(), mounted_there);
+    Ok((path, finder))
 }
 
 #[cfg(target_os = "macos")]
 fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
     use trash::macos::{DeleteMethod, TrashContextExtMacos};
-    let (finder, system): (Vec<&PathBuf>, Vec<&PathBuf>) = paths
-        .iter()
-        .partition(|p| matches!(way_for(p), DeleteMethod::Finder));
+    let (mut finder, mut system) = (Vec::new(), Vec::new());
+    for path in paths {
+        let (path, by_finder) = way_for(path).map_err(|e| e.to_string())?;
+        if by_finder { &mut finder } else { &mut system }.push(path);
+    }
     let mut ctx = trash::TrashContext::default();
     if !finder.is_empty() {
         ctx.set_delete_method(DeleteMethod::Finder);
@@ -1281,32 +1316,56 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn only_the_disk_of_the_home_trash_is_left_to_the_finder() {
-        assert!(super::by_finder(Some(1), Some(1), Some(1)));
-        for (item, parent, trash) in [
-            (Some(2), Some(2), Some(1)),
-            // a disk mounted there, and a folder on another disk
-            (Some(2), Some(1), Some(1)),
-            (Some(1), Some(2), Some(1)),
+        let volume = |at: &str, own| super::Volume { at: at.into(), own };
+        let (home, net) = (volume("/data", true), volume("/data", false));
+        let other = volume("/Volumes/x", true);
+        assert!(super::by_finder(Some(&home), Some(&home), false));
+        for (folder, trash, mounted_there) in [
+            (Some(&other), Some(&home), false),
+            // a disk mounted at the item itself
+            (Some(&home), Some(&home), true),
+            // a home on a server, with a `.Trash` in it
+            (Some(&net), Some(&net), false),
             // not known
-            (None, Some(1), Some(1)),
-            (Some(1), None, Some(1)),
-            (Some(1), Some(1), None),
-            (None, None, None),
+            (None, Some(&home), false),
+            (Some(&home), None, false),
+            (None, None, false),
         ] {
-            assert!(
-                !super::by_finder(item, parent, trash),
-                "{item:?} {parent:?} {trash:?}"
-            );
+            let finder = super::by_finder(folder, trash, mounted_there);
+            assert!(!finder, "{folder:?} {trash:?} {mounted_there}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_another_disk_is_resolved_before_the_way_is_chosen() {
+        let disk = Disk::new();
+        std::fs::write(disk.at().join("a"), "1").unwrap();
+        let link = disk.tmp.path().join("link");
+        std::os::unix::fs::symlink(disk.at(), &link).unwrap();
+        let (path, finder) = super::way_for(&link.join("a")).unwrap();
+        assert!(!finder);
+        assert_eq!(path, disk.at().canonicalize().unwrap().join("a"));
+        // the disk itself, mounted in a folder of the home's disk
+        assert!(!super::way_for(&disk.at()).unwrap().1);
+        assert!(super::way_for(&link.join("..")).is_err());
+        let (own, here) = (super::volume(&disk.at()), super::volume(disk.tmp.path()));
+        assert!(own.is_some() && own != here, "{own:?} {here:?}");
     }
 
     /// A disk of its own (an image), detached with the test's end.
     #[cfg(target_os = "macos")]
-    struct Disk(tempfile::TempDir);
+    struct Disk {
+        tmp: tempfile::TempDir,
+        /// One disk at a time.
+        _one: std::sync::MutexGuard<'static, ()>,
+    }
 
     #[cfg(target_os = "macos")]
     impl Disk {
         fn new() -> Self {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
             let run = |cmd: &mut std::process::Command| {
                 let out = cmd.output().unwrap();
@@ -1322,25 +1381,29 @@ mod tests {
             run(tool()
                 .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
                 .args([&at, &image]));
-            Self(tmp)
+            Self { tmp, _one: one }
         }
 
         fn at(&self) -> PathBuf {
-            self.0.path().join("disk")
+            self.tmp.path().join("disk")
         }
     }
 
     #[cfg(target_os = "macos")]
     impl Drop for Disk {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("/usr/bin/hdiutil")
+            let end = std::process::Command::new("/usr/bin/hdiutil")
                 .args(["detach", "-quiet", "-force"])
                 .arg(self.at())
                 .status();
+            if !end.is_ok_and(|s| s.success()) {
+                eprintln!("still mounted: {}", self.at().display());
+            }
         }
     }
 
-    /// The Finder deletes for good there, and says that all went well.
+    /// The Finder would delete for good there and say that all went well: the
+    /// way chosen must be the one that refuses.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_disk_that_can_have_no_trash_keeps_its_files() {
