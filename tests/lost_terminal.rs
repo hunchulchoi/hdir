@@ -156,6 +156,11 @@ fn spawn(mut cmd: Command, ignore_hup: bool) -> Pty {
                 libc::SIG_DFL
             };
             libc::signal(libc::SIGHUP, hup);
+            // a test run in the background of a script inherits these ignored,
+            // and hdir and its shell keep what they inherit
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
             Ok(())
         });
     }
