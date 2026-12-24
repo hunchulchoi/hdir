@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::platform::os_from_bytes;
 use crate::remote::{SshTarget, check_argv, config_argv};
-use crate::session::{Cmd, CmdOutput, cancelled_msg, log_tail, master_alive};
+use crate::session::{Cmd, CmdOutput, QUICK_CHECK, cancelled_msg, log_tail, master_alive};
 
 /// How long a worker waits for another hdir that is starting the same master.
 pub const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -299,9 +299,17 @@ pub fn lock_socket(path: &Path, wait: Duration, cancel: &AtomicBool) -> Result<S
     }
 }
 
-/// The socket of `t` as ssh will name it (`%C` expanded), if it is ours.
-pub fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
-    let out = cmd.run(&config_argv(t));
+/// The socket of `t` as ssh will name it (`%C` expanded), if it is ours. A
+/// `Match exec` of the config may hold ssh up: after [`QUICK_CHECK`], as when
+/// `cancel` is set, the socket is not known.
+pub fn socket_of(cmd: &dyn Cmd, t: &SshTarget, cancel: &AtomicBool) -> Option<PathBuf> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let out = cmd.run_within(&config_argv(t), QUICK_CHECK);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     parse_control_path(&out.stdout).filter(|p| out.code == Some(0) && is_ours(p, &t.control_path))
 }
 
@@ -328,7 +336,7 @@ pub fn guarded_start(
 ) -> Result<Start, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    let socket = terms.socket.unwrap_or_else(|| socket_of(cmd, t));
+    let socket = terms.socket.unwrap_or_else(|| socket_of(cmd, t, cancel));
     let lock = socket
         .as_deref()
         .map(|p| lock_socket(p, terms.wait, cancel));
@@ -973,6 +981,56 @@ mod tests {
         });
         assert!(why.contains("cm-a") && logged_in, "{why}");
         assert_eq!(pkills(&f).len(), 1);
+    }
+
+    /// ssh whose config holds it up (a `Match exec`): `-G` gets no answer.
+    struct StuckConfig(std::sync::Mutex<Vec<(String, Option<Duration>)>>);
+    impl Cmd for StuckConfig {
+        fn run(&self, a: &[OsString]) -> CmdOutput {
+            let what = a[1].to_string_lossy().into_owned();
+            self.0.lock().unwrap().push((what, None));
+            code(255)
+        }
+        fn run_within(&self, a: &[OsString], limit: Duration) -> CmdOutput {
+            let what = a[1].to_string_lossy().into_owned();
+            self.0.lock().unwrap().push((what.clone(), Some(limit)));
+            if what == "-G" {
+                CmdOutput::default()
+            } else {
+                code(255)
+            }
+        }
+        fn run_interactive(&self, _: &[OsString]) -> CmdOutput {
+            code(0)
+        }
+    }
+
+    #[test]
+    fn the_settings_are_asked_with_a_short_limit_and_no_answer_is_no_socket() {
+        let d = dir();
+        let cmd = StuckConfig(Default::default());
+        let go = AtomicBool::new(false);
+        let mut started = false;
+        let out = guarded_start(&cmd, &target(d.path()), argv(), terms(), &go, |_| {
+            started = true;
+            fail(255, "")
+        });
+        assert!(started && out.is_ok(), "{out:?}");
+        let asked = cmd.0.lock().unwrap();
+        assert_eq!(asked[0], ("-G".into(), Some(Duration::from_secs(3))));
+    }
+
+    #[test]
+    fn a_start_that_is_given_up_asks_ssh_nothing() {
+        let d = dir();
+        let f = ssh(d.path().join("cm-a"));
+        let go = AtomicBool::new(true);
+        let out = guarded_start(&*f, &target(d.path()), argv(), terms(), &go, |_| {
+            panic!("no start")
+        });
+        assert_eq!(out.err().as_deref(), Some(cancelled_msg()));
+        let log = f.log.lock().unwrap();
+        assert!(log.is_empty(), "{log:?}");
     }
 
     #[test]

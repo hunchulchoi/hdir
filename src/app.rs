@@ -480,8 +480,8 @@ impl ConnectJob {
         };
         if matches!(self.kind, ConnectKind::Reconnect(_)) {
             return Err(crate::tr!(
-                "{why}. 서버를 다시 선택해 연결하세요",
-                "{why}. Pick the server again to connect"
+                "{why}. 그 파일을 지우고 서버를 다시 선택해 연결하세요",
+                "{why}. Remove that file and pick the server again"
             ));
         }
         self.target = self.target.without_sharing();
@@ -494,7 +494,7 @@ impl ConnectJob {
 fn blocked_socket(cmd: &dyn Cmd, job: &mut ConnectJob) -> Option<String> {
     #[cfg(unix)]
     if remote::uses_master(&job.target) {
-        let socket = crate::ssh_socket::socket_of(cmd, &job.target);
+        let socket = crate::ssh_socket::socket_of(cmd, &job.target, &job.cancel);
         let why = crate::ssh_socket::blocked(socket.as_deref());
         job.socket = Some(socket);
         return why;
@@ -8525,6 +8525,16 @@ impl App {
                 // what sits where hdir's socket is to be is not asked: it
                 // may answer, and is no master of hdir's
                 let blocked = blocked_socket(&*cmd, &mut job);
+                // given up meanwhile (the answer is not looked at)
+                if job.cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(ConnectMsg::Done {
+                        idx,
+                        attempt,
+                        result: Err(session::cancelled_msg().to_string()),
+                        note: None,
+                    });
+                    return;
+                }
                 if let Some(why) = &blocked
                     && matches!(job.kind, ConnectKind::Reconnect(_))
                 {
@@ -8546,9 +8556,13 @@ impl App {
                             let _ = tx.send(ConnectMsg::NeedAuth(job));
                             return;
                         }
-                    } else if let Err(e) =
-                        session::start_master_without_a_terminal(&*cmd, &job.target, &job.cancel)
-                            .and_then(|sharing| job.take_sharing(sharing))
+                    } else if let Err(e) = session::start_master_without_a_terminal(
+                        &*cmd,
+                        &job.target,
+                        job.socket.clone(),
+                        &job.cancel,
+                    )
+                    .and_then(|sharing| job.take_sharing(sharing))
                     {
                         let result = Err(e);
                         let _ = tx.send(ConnectMsg::Done {
@@ -34951,6 +34965,33 @@ mod tests {
             assert!(app.panels[1].error.is_none(), "{:?}", app.status);
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn a_connect_without_a_terminal_asks_for_the_settings_once() {
+            let (_t, mut app, f) = env_with(false);
+            app.log_in_without_a_terminal();
+            connect_prod(&mut app);
+            assert!(app.panels[1].location.is_remote(), "{:?}", app.status);
+            assert_eq!(*f.asked.lock().unwrap(), 1);
+        }
+
+        /// Given up while ssh reads its config: nothing more is run.
+        #[cfg(unix)]
+        #[test]
+        fn a_connect_given_up_while_the_settings_are_asked_goes_no_further() {
+            let (_t, mut app, f) = env_with(false);
+            // (the fake counts in `asked` when it gets `-G`)
+            let held = f.asked.lock().unwrap();
+            alt(&mut app, 2);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            app.switch_local(1);
+            drop(held);
+            let msg = app.connect_rx.recv_timeout(Duration::from_secs(30));
+            assert!(matches!(msg, Ok(ConnectMsg::Done { .. })), "not given up");
+            assert_eq!(*f.checks.lock().unwrap(), 0);
+        }
+
         /// The session holds its socket: it is not swapped for one without.
         #[cfg(unix)]
         #[test]
@@ -34972,6 +35013,7 @@ mod tests {
             let said = app.status.clone().unwrap_or_default();
             assert!(said.contains("cm-0a"), "{said}");
             assert!(said.contains("다시") || said.contains("again"), "{said}");
+            assert!(said.contains("지우") || said.contains("Remove"), "{said}");
             assert!(f.interactive.lock().unwrap().is_empty());
         }
 

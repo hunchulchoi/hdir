@@ -1303,10 +1303,11 @@ fn without_sharing(
 /// Start the master where nothing can be typed (the window): keys only. ssh
 /// fails at once instead of asking for a password or a host key. For a
 /// worker: another hdir that starts the same master is waited for, until
-/// `cancel` is set.
+/// `cancel` is set. `socket` is as in [`start_master_at`].
 pub fn start_master_without_a_terminal(
     cmd: &dyn Cmd,
     t: &SshTarget,
+    socket: Option<Option<PathBuf>>,
     cancel: &AtomicBool,
 ) -> Result<Sharing, String> {
     let mut argv = master_argv(t);
@@ -1317,7 +1318,7 @@ pub fn start_master_without_a_terminal(
         let wait = crate::ssh_socket::LOCK_WAIT;
         let terms = crate::ssh_socket::Terms {
             wait,
-            socket: None,
+            socket,
             check: CMD_TIMEOUT,
         };
         match crate::ssh_socket::guarded_start(cmd, t, argv, terms, cancel, |a| {
@@ -1326,7 +1327,7 @@ pub fn start_master_without_a_terminal(
             crate::ssh_socket::Start::Ran(out) => out,
             crate::ssh_socket::Start::Unshared { why, logged_in } => {
                 return without_sharing(why, logged_in, || {
-                    start_master_without_a_terminal(cmd, &t.without_sharing(), cancel)
+                    start_master_without_a_terminal(cmd, &t.without_sharing(), None, cancel)
                 });
             }
         }
@@ -1335,7 +1336,7 @@ pub fn start_master_without_a_terminal(
     };
     #[cfg(not(unix))]
     let out = {
-        let _ = cancel;
+        let _ = (socket, cancel);
         cmd.run_detaching(&argv)
     };
     match out.code {
@@ -1432,8 +1433,9 @@ pub fn start_master_at(
         match crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)? {
             crate::ssh_socket::Start::Ran(out) => out,
             crate::ssh_socket::Start::Unshared { why, logged_in } => {
-                // ahead of the password prompt: it will not be enough
-                if !logged_in && alone {
+                // ahead of the password prompt (or right after it, when it
+                // only shows then): a password will not be enough
+                if alone {
                     let _ = writeln!(
                         say,
                         "{}",
@@ -2601,7 +2603,7 @@ mod tests {
             ] {
                 let f = master_fake(sock, said);
                 let got = if batch {
-                    start_master_without_a_terminal(&*f, t, &AtomicBool::new(false))
+                    start_master_without_a_terminal(&*f, t, None, &AtomicBool::new(false))
                 } else {
                     start_master(&*f, t)
                 };
@@ -2629,7 +2631,7 @@ mod tests {
         for batch in [false, true] {
             let f = master_fake(Some(sock.clone()), "");
             let got = if batch {
-                start_master_without_a_terminal(&*f, &t, &AtomicBool::new(false))
+                start_master_without_a_terminal(&*f, &t, None, &AtomicBool::new(false))
             } else {
                 start_master(&*f, &t)
             };
@@ -2666,10 +2668,43 @@ mod tests {
                 out(255, "")
             }
         });
-        let e = start_master_without_a_terminal(&*f, &t, &AtomicBool::new(false)).unwrap_err();
+        let e =
+            start_master_without_a_terminal(&*f, &t, None, &AtomicBool::new(false)).unwrap_err();
         let last = in_one_line(&e);
         assert!(last.contains("cm-0a"), "{e}");
         assert!(last.contains("지우") || last.contains("Remove"), "{e}");
+    }
+
+    /// Where it shows only after the password, it is said right then.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_that_turns_out_not_to_share_says_so_on_the_terminal() {
+        struct Refused;
+        impl Cmd for Refused {
+            fn run(&self, _: &[OsString]) -> CmdOutput {
+                out(255, "")
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                std::fs::write(&a[2], "disabling multiplexing\n").unwrap();
+                out(0, "")
+            }
+        }
+        // (no lock can be had there)
+        let t = SshTarget {
+            control_path: PathBuf::from("/nonexistent/hdir/cm-%C"),
+            ..target()
+        };
+        for alone in [true, false] {
+            let sock = Some(Some(PathBuf::from("/nonexistent/hdir/cm-0a")));
+            let mut said = Vec::new();
+            let got = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                start_master_at(&Refused, &t, sock, alone, &mut said)
+            });
+            assert!(matches!(got, Ok(Sharing::Without(_))), "{got:?}");
+            let said = String::from_utf8(said).unwrap();
+            assert_eq!(said.contains("key auth"), alone, "{said}");
+            assert_eq!(said.contains("cm-0a"), alone, "{said}");
+        }
     }
 
     /// The password is asked for after it was said what it will not do.
