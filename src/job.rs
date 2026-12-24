@@ -119,6 +119,13 @@ pub enum JobEvent {
         bytes_done: u64,
         current: PathBuf,
     },
+    /// What was copied is being made permanent (`true`), or is (`false`).
+    /// The counts are those reached, which throttling may have held back.
+    Flushing {
+        on: bool,
+        files_done: u64,
+        bytes_done: u64,
+    },
     /// Worker is blocked until [`JobHandle::answer`] (or cancel).
     Conflict {
         dest: PathBuf,
@@ -251,6 +258,14 @@ impl OpControl for Worker {
             self.current = src.to_path_buf();
             self.send_progress_throttled();
         }
+    }
+
+    fn on_flushing(&mut self, on: bool) {
+        let _ = self.events.send(JobEvent::Flushing {
+            on,
+            files_done: self.files_done,
+            bytes_done: self.bytes_done,
+        });
     }
 
     fn is_cancelled(&self) -> bool {
@@ -490,6 +505,8 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     // a batch that fails does not stop the others; the first failure is
     // reported at the end, a cancel stops everything
     let mut failures: Vec<String> = Vec::new();
+    // one flush for the whole job, not one per source
+    let mut run = fs_ops::CopyRun::default();
     'batches: for (bi, b) in live.iter().enumerate() {
         if b.sources.is_empty() {
             continue; // nothing left to copy there: its folder does not matter
@@ -526,7 +543,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 }
                 continue;
             }
-            let r = fs_ops::copy_items(std::slice::from_ref(src), &b.dest_dir, w);
+            let r = run.copy(std::slice::from_ref(src), &b.dest_dir, w);
             total.moved.extend(r.moved);
             total.marks.extend(r.marks);
             total.overwritten += r.overwritten;
@@ -563,6 +580,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
         }
         total.outcome = OpOutcome::Failed(msg);
     }
+    run.finish(&mut total, w);
     w.send_progress();
     total
 }
@@ -810,7 +828,14 @@ impl JobHandle {
             interval,
             on_chunk,
         };
+        #[cfg(test)]
+        let disk = crate::durable::replaced();
         let thread = std::thread::spawn(move || {
+            #[cfg(test)]
+            let job = move |w: &mut Worker| match disk {
+                Some(d) => crate::durable::with_disk(d, || job(w)),
+                None => job(w),
+            };
             let report = catch_unwind(AssertUnwindSafe(|| job(&mut worker)))
                 .unwrap_or_else(|_| OpReport::failed("worker panicked"));
             let _ = etx.send(JobEvent::Finished { report });
@@ -857,6 +882,8 @@ pub struct ProgressView {
     pub bytes_total: u64,
     pub current: Option<PathBuf>,
     pub kind: JobKind,
+    /// What was copied is being made permanent.
+    pub flushing: bool,
 }
 
 impl ProgressView {
@@ -868,6 +895,7 @@ impl ProgressView {
             bytes_total: 0,
             current: None,
             kind,
+            flushing: false,
         }
     }
 
@@ -885,6 +913,15 @@ impl ProgressView {
                 self.files_done = *files_done;
                 self.bytes_done = *bytes_done;
                 self.current = Some(current.clone());
+            }
+            JobEvent::Flushing {
+                on,
+                files_done,
+                bytes_done,
+            } => {
+                self.flushing = *on;
+                self.files_done = *files_done;
+                self.bytes_done = *bytes_done;
             }
             JobEvent::Conflict { .. } | JobEvent::Large { .. } | JobEvent::Finished { .. } => {}
         }
@@ -905,6 +942,7 @@ impl ProgressView {
 
     pub fn status_line(&self) -> String {
         let verb = match self.kind {
+            _ if self.flushing => writing_to_disk(),
             JobKind::Copy => crate::i18n::t("복사 중", "Copying"),
             JobKind::Move => crate::i18n::t("이동 중", "Moving"),
             JobKind::Delete => crate::i18n::t("영구 삭제 중", "Deleting permanently"),
@@ -928,6 +966,11 @@ impl ProgressView {
     }
 }
 
+/// What a job that is flushing says it does.
+pub fn writing_to_disk() -> &'static str {
+    crate::i18n::t("디스크에 쓰는 중", "Writing to the disk")
+}
+
 /// The box lists these: bounded.
 fn note_left(left: &mut Vec<String>, line: String) {
     if left.len() < 100 {
@@ -946,6 +989,86 @@ fn changed_row(src: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_line_says_it_is_writing_to_the_disk() {
+        use crate::i18n::{Lang, with_lang};
+        let mut v = ProgressView::new(JobKind::Copy);
+        let flushing = |on| JobEvent::Flushing {
+            on,
+            files_done: 2,
+            bytes_done: 0,
+        };
+        v.apply(&flushing(true));
+        assert_eq!(v.files_done, 2);
+        with_lang(Lang::Ko, || {
+            assert!(v.status_line().starts_with("디스크에 쓰는 중 "))
+        });
+        with_lang(Lang::En, || {
+            assert!(v.status_line().starts_with("Writing to the disk "))
+        });
+        v.apply(&flushing(false));
+        with_lang(Lang::Ko, || {
+            assert!(v.status_line().starts_with("복사 중 "))
+        });
+    }
+
+    /// Records each flush of a whole job.
+    #[derive(Default)]
+    struct Flushes(std::sync::Mutex<Vec<usize>>);
+
+    impl crate::durable::Disk for Flushes {
+        fn written(&self, _: &std::fs::File, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn before_replace(&self, _: &std::fs::File, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn settle(&self, set: &crate::durable::Unflushed, _: &AtomicBool) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(set.files.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_job_of_many_batches_flushes_once_at_its_end() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let batches = ["a b", "한글", "c"]
+            .iter()
+            .map(|n| {
+                let p = t.path().join(n);
+                std::fs::write(&p, "x").unwrap();
+                CopyBatch {
+                    sources: vec![p],
+                    dest_dir: dest.clone(),
+                    checks: vec![],
+                }
+            })
+            .collect();
+        let disk = Arc::new(Flushes::default());
+        let h = crate::durable::with_disk(disk.clone(), || JobHandle::spawn_batches(batches));
+        let start = Instant::now();
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|e| matches!(e, JobEvent::Finished { .. }))
+        {
+            assert!(start.elapsed() < Duration::from_secs(30), "timeout");
+            events.extend(h.try_events());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*disk.0.lock().unwrap(), [3]);
+        let said: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                JobEvent::Flushing { on, .. } => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, [true, false]);
+    }
 
     #[test]
     fn extract_job_reports_totals_progress_and_finished_sources() {
@@ -1728,8 +1851,8 @@ mod tests {
         let (_t, s, d) = dirs();
         let tree = s.join("tree");
         fs::create_dir(&tree).unwrap();
-        // every copy is fsynced: a few files are enough (a slow disk takes
-        // tens of ms per file), and the interval is longer than any run, so
+        // Windows flushes every copy: a few files are enough (a slow disk
+        // takes tens of ms per file), and the interval is longer than any run, so
         // the count of events does not depend on the machine's speed
         let files = 100;
         for i in 0..files {
