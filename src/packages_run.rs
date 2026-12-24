@@ -357,7 +357,10 @@ pub fn preview(
         let out = r.run(command, limit, cancel);
         // dnf ends with 1 when its question is answered no
         let ran = out.code == Some(0) || (manager == Manager::Dnf && out.code == Some(1));
-        match ran.then(|| parse_preview(manager, &out.stdout)).flatten() {
+        match ran
+            .then(|| parse_preview(manager, command, &out.stdout))
+            .flatten()
+        {
             Some(found) => removed.extend(found),
             None => return Ok(AlsoRemoved::Unknown(no_preview(&out))),
         }
@@ -461,33 +464,48 @@ fn unchecked(why: PackagesError) -> String {
 /// apt's index and brew's last fetch are told when they are this old.
 const OLD_INDEX_DAYS: u64 = 7;
 
+struct IndexNote {
+    /// There is none: nothing can have been found newer.
+    missing: bool,
+    note: String,
+}
+
 /// What is to be said about apt's index; nothing when it cannot be asked.
-fn apt_index_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
+fn apt_index_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<IndexNote> {
     let out = r.run(&apt_index_args(""), READ_TIMEOUT, cancel);
     if out.code != Some(0) {
         return None;
     }
     let index = parse_apt_index(&out.stdout);
     if index.missing {
-        return Some(crate::tr!(
+        let note = crate::tr!(
             "패키지 색인이 없어 새 버전을 알 수 없음: 색인을 새로 받으세요",
             "There is no package index, newer versions are unknown: refresh the index"
-        ));
+        );
+        return Some(IndexNote {
+            missing: true,
+            note,
+        });
     }
     let days = index.age_days.filter(|&d| d >= OLD_INDEX_DAYS)?;
-    Some(crate::tr!(
+    let note = crate::tr!(
         "패키지 색인을 {days}일 전에 받음: 새 버전이 더 있을 수 있음",
         "The package index is {days} days old: there may be more updates"
-    ))
+    );
+    Some(IndexNote {
+        missing: false,
+        note,
+    })
 }
 
-/// Ask dnf what is newer and mark it. How many lines were not understood.
+/// Ask dnf what is newer and mark it. How many lines were not understood,
+/// and whether every repository answered in full.
 fn dnf_updates(
     r: &dyn Runner,
     packages: &mut [Package],
     notes: &mut Vec<String>,
     cancel: &AtomicBool,
-) -> usize {
+) -> (usize, bool) {
     let check = |strict| r.run(&dnf_check_args(strict), DNF_CHECK_TIMEOUT, cancel);
     // 100: there are updates
     let good = |o: &CmdOutput| matches!(o.code, Some(0 | 100));
@@ -510,7 +528,11 @@ fn dnf_updates(
     }
     if !good(&out) {
         notes.push(unchecked(first.unwrap_or_else(|| why(&out))));
-        return 0;
+        return (0, false);
+    }
+    let mut complete = first.is_none() && !cut(&out.stdout);
+    if cut(&out.stdout) {
+        notes.push(cut_newer());
     }
     let unread = mark_dnf_updates(packages, &out.stdout);
     if out.code == Some(100) && unread == 0 && packages.iter().all(|p| p.available.is_none()) {
@@ -518,8 +540,9 @@ fn dnf_updates(
             "dnf는 업데이트가 있다고 하지만 목록에서 찾지 못함",
             "dnf says there are updates, but none could be found in its answer"
         ));
+        complete = false;
     }
-    unread
+    (unread, complete)
 }
 
 fn dnf_holds_notes(r: &dyn Runner, cancel: &AtomicBool) -> Vec<String> {
@@ -563,6 +586,18 @@ fn brew_age_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
     ))
 }
 
+/// Whether an output was not all read.
+fn cut(out: &[u8]) -> bool {
+    out.len() >= OUTPUT_CAP || out.iter().filter(|&&b| b == b'\n').count() > MAX_LINES
+}
+
+fn cut_newer() -> String {
+    crate::tr!(
+        "새 버전 출력이 너무 커서 잘림: 업데이트가 더 있을 수 있음",
+        "The answer about newer versions was cut: there may be more updates"
+    )
+}
+
 /// The installed packages of `manager`, the ones with a newer version marked
 /// and first. Where the answer about newer versions is missing or partial the
 /// list has a note: it must not look as if everything were up to date.
@@ -579,7 +614,7 @@ pub fn fetch(
     let out = answer(r, &argv, READ_TIMEOUT, &[0], cancel)?;
     let mut packages = parse(&out)?;
     let mut notes = Vec::new();
-    if out.len() >= OUTPUT_CAP || out.iter().filter(|&&b| b == b'\n').count() > MAX_LINES {
+    if cut(&out) {
         notes.push(crate::tr!(
             "출력이 너무 커서 잘림: 목록이 모자랄 수 있음",
             "The output was too long and was cut: the list may be incomplete"
@@ -588,11 +623,15 @@ pub fn fetch(
     // the window is closed: nobody waits for the rest
     let closed = || cancel.load(Ordering::SeqCst);
     let mut unread = 0;
+    // until the newer versions have been read
+    let mut checked = false;
     if !closed() {
         match manager {
             Manager::Brew => {
                 let marked = answer(r, &brew_outdated_args(), READ_TIMEOUT, &[0], cancel)
                     .and_then(|out| mark_brew_outdated(&mut packages, &out));
+                // a cut one is no JSON
+                checked = marked.is_ok();
                 match marked {
                     Ok(unclear) => {
                         unread = unclear;
@@ -606,14 +645,20 @@ pub fn fetch(
             Manager::Apt => match answer(r, &apt_upgradable_args(), READ_TIMEOUT, &[0], cancel) {
                 Ok(newer) => {
                     unread = mark_apt_upgradable(&mut packages, &newer);
+                    checked = !cut(&newer);
+                    if !checked {
+                        notes.push(cut_newer());
+                    }
                     if !closed() {
-                        notes.extend(apt_index_note(r, cancel));
+                        let index = apt_index_note(r, cancel);
+                        checked &= !index.as_ref().is_some_and(|i| i.missing);
+                        notes.extend(index.map(|i| i.note));
                     }
                 }
                 Err(e) => notes.push(unchecked(e)),
             },
             Manager::Dnf => {
-                unread = dnf_updates(r, &mut packages, &mut notes, cancel);
+                (unread, checked) = dnf_updates(r, &mut packages, &mut notes, cancel);
                 if !closed() {
                     notes.extend(dnf_holds_notes(r, cancel));
                 }
@@ -637,7 +682,12 @@ pub fn fetch(
         ));
     }
     sort(&mut packages);
-    Ok(Listing { packages, notes })
+    let checked = checked && unread == 0 && !cut(&out);
+    Ok(Listing {
+        packages,
+        notes,
+        checked,
+    })
 }
 
 #[cfg(test)]
@@ -710,6 +760,14 @@ mod tests {
         assert_eq!(l.packages.len(), 4);
         assert_eq!(l.packages[0].available.as_deref(), Some("1.6.6"));
         assert!(l.notes.is_empty());
+    }
+
+    #[test]
+    fn brew_s_list_is_checked_only_when_outdated_was_read() {
+        let go = |newer| go(&fake(out(0, INSTALLED, ""), newer)).unwrap().checked;
+        assert!(go(out(0, OUTDATED, "")));
+        assert!(!go(out(1, "", "Error: offline")));
+        assert!(!go(out(0, "{", "")));
     }
 
     #[test]
@@ -987,6 +1045,40 @@ mod tests {
             let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
             f.probe = (127, "");
             assert!(get(&f, Manager::Apt).unwrap().notes.is_empty());
+        }
+
+        #[test]
+        fn a_list_says_whether_its_newer_versions_were_all_read() {
+            let checked = |m, answers: Vec<CmdOutput>| get(&seq(answers), m).unwrap().checked;
+            let apt = |newer| checked(Manager::Apt, vec![out(0, DPKG, ""), newer]);
+            assert!(apt(out(0, "Listing...\n", "")));
+            assert!(apt(out(0, APT_LIST, "")));
+            assert!(!apt(out(1, "", "Error: offline")));
+            assert!(!apt(out(0, "a line that is not understood\n", "")));
+            let cut = format!("Listing...\n{}", "N: x\n".repeat(MAX_LINES));
+            assert!(!apt(out(0, &cut, "")));
+            // no index: nothing could be newer. An old one is only told
+            for (probe, want) in [("100\n200\n", false), ("0\n864000\nx\n", true)] {
+                let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
+                f.probe = (0, probe);
+                assert_eq!(get(&f, Manager::Apt).unwrap().checked, want);
+            }
+
+            let dnf = |answers: Vec<CmdOutput>| {
+                let mut all = vec![out(0, RPM, "")];
+                all.extend(answers);
+                checked(Manager::Dnf, all)
+            };
+            assert!(dnf(vec![out(0, "", "")]));
+            assert!(!dnf(vec![out(1, "", "Error: a"), out(1, "", "Error: b")]));
+            // a repository was left out
+            assert!(!dnf(vec![out(1, "", "Error: dead"), out(0, "", "")]));
+            // updates that could not be found
+            assert!(!dnf(vec![out(100, "Obsoleting Packages\n", "")]));
+            // closed before the question
+            let mut f = seq(vec![out(0, RPM, "")]);
+            f.cancel_at = 1;
+            assert!(!get(&f, Manager::Dnf).unwrap().checked);
         }
 
         #[test]

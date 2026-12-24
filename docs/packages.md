@@ -100,7 +100,7 @@
 - 한 `id`로 여러 버전이 설치된 것(dnf의 kernel)의 삭제는 거절한다. 셸에서 직접 지운다.
 - brew의 formula는 목록에 한 줄이라 여러 버전을 알 수 없고, `brew uninstall`은 기본 버전만 지운다.
 - hdir(우리 tap의 `hdir`, `hdir-gui`, apt와 dnf의 `hdir`)는 삭제를 고르면 요청 전체를 거절하고(brew의 이름은 대소문자를 가리지 않는다), 업그레이드는 명령에서 빼고 `hdir`로 알린다.
-- 전부 업그레이드: 명령에 넣을 수 없는 이름에 새 버전이 있거나 brew에 hdir의 새 버전이 있으면, 관리자의 전체 업그레이드 대신 쓸 수 있는 것을 이름으로 부르고 뺀 이름을 `unusable`, `hdir`로 알린다. 새 버전이 하나도 없으면 명령이 없다(`nothing_outdated`). 새 버전을 확인하지 못한 목록에서도 그렇게 되므로 창은 목록의 안내를 함께 보여야 한다. apt와 dnf는 hdir도 함께 올린다. Linux는 실행 중인 파일을 바꿔도 되고, 빼려면 hold나 `--exclude`가 필요하다.
+- 전부 업그레이드: 명령에 넣을 수 없는 이름에 새 버전이 있거나 brew에 hdir의 새 버전이 있으면, 관리자의 전체 업그레이드 대신 쓸 수 있는 것을 이름으로 부르고 뺀 이름을 `unusable`, `hdir`로 알린다. 새 버전이 하나도 없으면 명령이 없다(`nothing_outdated`). 새 버전을 다 읽지 못한 목록(`Listing.checked`가 거짓: 읽기 실패, 잘림, 시간 초과, 알아보지 못한 줄, 읽지 못한 저장소, apt 색인 없음. 오래된 색인 같은 안내는 아니다)에서는 "업데이트 없음"이라 하지 않고 거절한다(`Refused::Unchecked`). 알려진 새 버전이 있으면 업그레이드하고 `unchecked`로 알린다. apt와 dnf는 hdir도 함께 올린다. Linux는 실행 중인 파일을 바꿔도 되고, 빼려면 hold나 `--exclude`가 필요하다.
 - apt의 `upgrade`는 새 패키지가 필요한 업데이트를 남긴다. `--with-new-pkgs`는 새 패키지를 설치해 올리고, 지워야 하는 것은 남긴다(아무것도 지우지 않는다).
 - 화면의 글은 `서버 X에서 실행:`과 `$ 명령`이다(`shown_lines`). 셸이 다르게 읽을 낱말은 따옴표로 싸서 그대로 붙여 넣을 수 있다. 서버는 `server_argv`가 만드는 `ssh -t`다. 모든 낱말을 따옴표로 싸고, 로그인 폴더(홈)에서 실행하고, 읽기와 같은 `PATH`를 쓰되 `LC_ALL`은 바꾸지 않는다.
 - 이 컴퓨터에서는 `LocalRunner::terminal_argv`가 만든 것을 실행한다. 읽을 때처럼 찾은 절대 경로를 넣어, `PATH`가 짧아도(Dock에서 띄운 경우) brew가 실행된다.
@@ -128,7 +128,7 @@
 - hdir의 deb, rpm은 libc와 libgcc만 필요로 해서 다른 것을 지우다 함께 지워지는 일은 드물다.
 - 잰 것: dnf5 5.4는 일반 사용자도 `--assumeno`로 표를 출력하고(종료 코드 1) 아무것도 바꾸지 않는다. dnf 4.14는 `--assumeno`, `tsflags=test`, `-C` 모두 root를 요구한다. `dnf.conf`에 `assumeyes=True`가 있어도 `--assumeno`가 이긴다. `tsflags=test`는 그래도 확정될 때를 위한 둘째 안전장치다.
 - 잰 것: `apt-get -s`는 일반 사용자도 된다. `install --only-upgrade`도 충돌하는 패키지를 지울 수 있다. `-s upgrade`는 새 의존성이 필요한 것을 남기고, `--with-new-pkgs`는 그것을 올리며 지우지 않고, `dist-upgrade`만 지운다.
-- 출력의 요약에 적힌 수와 읽은 줄 수가 다르면 `Unknown`이다.
+- 출력의 요약에 적힌 수와 읽은 줄 수가 다르면 `Unknown`이다. brew는 고른 것이 모두 `Would uninstall` 줄에 있고 모르는 모양의 줄이 없을 때만 읽는다. autoremove의 짧은 이름 `hdir`, `hdir-gui`는 누구의 것인지 알 수 없어 우리 것으로 보고 거절한다.
 - brew는 쓰는 것이 있으면 지우지 않고 거절하므로 함께 지워지는 것은 자동 정리(autoremove)되는 의존성뿐이다.
 
 ## 3-1. 검색 (`packages_search.rs`, `packages_run::search`)

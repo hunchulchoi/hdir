@@ -51,6 +51,9 @@ pub struct Package {
 pub struct Listing {
     pub packages: Vec<Package>,
     pub notes: Vec<String>,
+    /// The newer versions were all read. Without it, nothing marked newer is
+    /// not "up to date".
+    pub checked: bool,
 }
 
 /// Why there is no list.
