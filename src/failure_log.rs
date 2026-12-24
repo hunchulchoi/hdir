@@ -1,0 +1,790 @@
+//! The record of failures (HDIR-342): every failure box is also a line of
+//! `log/failures.jsonl` in the config folder, one JSON object each, so that
+//! it can be looked at later. It never leaves this computer.
+//!
+//! No password, environment or command text goes in: a program that did not
+//! start is named without its arguments ([`program_name`]).
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{LocalTime, civil_to_unix};
+use crate::fail_box::Failure;
+
+/// Entries kept, about.
+pub const MAX_ENTRIES: usize = 500;
+/// How far the file may run over before it is cut back.
+const SLACK: usize = 50;
+const MAX_TITLE: usize = 200;
+const MAX_SUMMARY: usize = 1000;
+const MAX_NOTE: usize = 500;
+const MAX_DETAILS: usize = 50;
+const MAX_DETAIL: usize = 500;
+/// Characters of all detail lines of one entry.
+const MAX_DETAIL_TOTAL: usize = 8000;
+/// A file this large is cut back, to at most [`TRIM_TO`].
+const TRIM_AT: u64 = 2 * 1024 * 1024;
+const TRIM_TO: usize = 1024 * 1024;
+/// The most that is read of the file, its end.
+const MAX_READ: u64 = 4 * 1024 * 1024;
+const FILE: &str = "failures.jsonl";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// Entries waiting to be written.
+const QUEUE: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Local time with its offset, `2026-12-24T10:20:30+09:00`.
+    pub at: String,
+    #[serde(default)]
+    pub version: String,
+    /// `hdir` or `hdir-gui`.
+    #[serde(default)]
+    pub program: String,
+    /// The kind of job.
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub details: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+/// The folder of the record, in the config folder.
+pub fn folder(config_dir: &Path) -> PathBuf {
+    config_dir.join("log")
+}
+
+pub fn file(config_dir: &Path) -> PathBuf {
+    folder(config_dir).join(FILE)
+}
+
+/// `ts` with the offset of the zone `local` was read in (`None`: UTC).
+pub fn stamp(ts: i64, local: Option<LocalTime>) -> String {
+    let second = ts.rem_euclid(60);
+    let offset = local.map_or(0, |l| {
+        let shown = civil_to_unix(
+            l.year.into(),
+            l.month.into(),
+            l.day.into(),
+            l.hour.into(),
+            l.minute.into(),
+            second,
+        );
+        shown - ts
+    });
+    let shown = ts + offset;
+    let (year, month, day) = crate::cron_schedule::civil_from_days(shown.div_euclid(86_400));
+    let of_day = shown.rem_euclid(86_400);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let off = offset.unsigned_abs() / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        off / 60,
+        off % 60
+    )
+}
+
+fn now() -> String {
+    let ts = crate::clock::unix_secs(SystemTime::now());
+    stamp(ts, crate::clock::local(ts))
+}
+
+/// The program a command line starts, without anything else of it; `?` when
+/// that cannot be told for sure.
+pub fn program_name(command: &str) -> String {
+    let command = command.trim_start();
+    let token = match command.chars().next() {
+        Some(q @ ('"' | '\'')) => command[1..].split_once(q).map(|(t, _)| t),
+        _ => command
+            .split(|c: char| c.is_whitespace() || ";|&<>()".contains(c))
+            .next()
+            .filter(|t| !t.contains(['"', '\'', '`']) && !t.starts_with(['$', '-', '{', '%'])),
+    };
+    match token {
+        // (an assignment or a URL may hold a secret)
+        Some(t) if !t.is_empty() && !t.contains('=') && !t.contains("://") => t.to_string(),
+        _ => "?".to_string(),
+    }
+}
+
+/// `text` as one harmless line of at most `max` characters.
+fn tidy(text: &str, max: usize) -> String {
+    let (kept, cut) = match text.char_indices().nth(max) {
+        Some((at, _)) => (&text[..at], true),
+        None => (text, false),
+    };
+    let mut out = crate::compare_view::sanitize(&kept.replace(['\r', '\n'], " "));
+    // (a tab is widened)
+    if let Some((at, _)) = out.char_indices().nth(max) {
+        out.truncate(at);
+    }
+    if cut && !out.ends_with('…') {
+        out.push('…');
+    }
+    out
+}
+
+/// The detail lines that fit, then how many did not.
+fn capped<'a>(rows: impl Iterator<Item = &'a str>, most: usize, total: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut used, mut more) = (0, 0);
+    for row in rows {
+        if more > 0 || out.len() >= most {
+            more += 1;
+            continue;
+        }
+        let row = tidy(row, MAX_DETAIL);
+        used += row.chars().count();
+        if used > total {
+            more += 1;
+        } else {
+            out.push(row);
+        }
+    }
+    if more > 0 {
+        out.push(crate::tr!("외 {more}개", "and {more} more"));
+    }
+    out
+}
+
+/// Every text of `e` made harmless and short.
+fn tidied(e: Entry, most: usize, total: usize) -> Entry {
+    Entry {
+        at: tidy(&e.at, MAX_TITLE),
+        version: tidy(&e.version, MAX_TITLE),
+        program: tidy(&e.program, MAX_TITLE),
+        title: tidy(&e.title, MAX_TITLE),
+        summary: tidy(&e.summary, MAX_SUMMARY),
+        details: capped(e.details.iter().flat_map(|d| d.lines()), most, total),
+        note: e.note.map(|n| tidy(&n, MAX_NOTE)),
+        server: e.server.map(|n| tidy(&n, MAX_TITLE)),
+    }
+}
+
+/// What is written for `failure`.
+pub fn entry(failure: &Failure, program: &str, at: String) -> Entry {
+    let mut summary = failure.summary.clone();
+    let mut details = failure.details.clone();
+    if let Some(command) = failure.command.as_deref().filter(|c| !c.is_empty()) {
+        let name = program_name(command);
+        summary = crate::tr!("대상: {name}", "Item: {name}");
+        for d in &mut details {
+            *d = d.replace(command, &name);
+        }
+    }
+    details.retain(|d| !d.is_empty());
+    let whole = Entry {
+        at,
+        version: crate::VERSION.to_string(),
+        program: program.to_string(),
+        title: failure.title.clone(),
+        summary,
+        details,
+        note: failure.note.clone(),
+        server: failure.server.clone(),
+    };
+    tidied(whole, MAX_DETAILS, MAX_DETAIL_TOTAL)
+}
+
+/// One line of the file, with its line break.
+pub fn line(entry: &Entry) -> String {
+    // (strings and lists of them: it cannot fail)
+    let mut line = serde_json::to_string(entry).unwrap_or_default();
+    line.push('\n');
+    line
+}
+
+fn parse_line(line: &str) -> Option<Entry> {
+    let e = serde_json::from_str(line).ok()?;
+    // (room for the line that says how many are left out, in any language)
+    Some(tidied(e, MAX_DETAILS + 1, 2 * MAX_DETAIL_TOTAL))
+}
+
+/// The entries of `text`, the newest first. Damaged lines are passed over.
+pub fn parse(text: &str) -> Vec<Entry> {
+    text.lines()
+        .rev()
+        .filter_map(parse_line)
+        .take(MAX_ENTRIES)
+        .collect()
+}
+
+/// The end of `file`, at most [`MAX_READ`] of it, from the start of a line.
+fn tail(file: &mut File) -> io::Result<String> {
+    let len = file.metadata()?.len();
+    let from = len.saturating_sub(MAX_READ);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ).read_to_end(&mut bytes)?;
+    let skip = match bytes.iter().position(|&b| b == b'\n') {
+        Some(at) if from > 0 => at + 1,
+        _ if from > 0 => bytes.len(),
+        _ => 0,
+    };
+    Ok(String::from_utf8_lossy(&bytes[skip..]).into_owned())
+}
+
+/// The folder of the record, when it is a folder of its own: not a link.
+fn own_folder(config_dir: &Path) -> io::Result<PathBuf> {
+    let base = crate::config::real_dir(config_dir).map_err(io::Error::other)?;
+    let dir = folder(&base);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if !m.is_dir() => Err(io::Error::other("not a folder")),
+        _ => Ok(dir),
+    }
+}
+
+/// [`own_folder`] to change what is in it.
+fn folder_to_write(config_dir: &Path) -> io::Result<PathBuf> {
+    let dir = own_folder(config_dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    #[cfg(unix)]
+    may_write_below(&dir, unsafe { libc::geteuid() })?;
+    Ok(dir)
+}
+
+/// The record in `config_dir`, the newest first. Blocking.
+pub fn read(config_dir: &Path) -> Vec<Entry> {
+    let text = own_folder(config_dir)
+        .and_then(|dir| crate::platform::open_source(&dir.join(FILE)))
+        .and_then(|f| f.map(|mut f| tail(&mut f)).transpose());
+    text.ok().flatten().map_or_else(Vec::new, |t| parse(&t))
+}
+
+/// Throw the record away. Blocking.
+pub fn clear(config_dir: &Path) -> io::Result<()> {
+    let dir = folder_to_write(config_dir)?;
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _lock = lock(&dir)?;
+    match std::fs::remove_file(dir.join(FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Open a plain file of this user's alone, made if it is not there; a link
+/// is not followed.
+fn open_own(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.create(true).open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("a link"));
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+/// Held while the file is changed; let go when it is closed.
+fn lock(dir: &Path) -> io::Result<File> {
+    let file = open_own(
+        &dir.join("failures.lock"),
+        OpenOptions::new().read(true).write(true),
+    )?;
+    let begun = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if begun.elapsed() >= LOCK_WAIT => {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Whether hdir of user `euid` writes the record below a folder of `owner`.
+/// Root (`sudo hdir` with the user's home) does not below a user's folder:
+/// the user could not append to what root left there, and could swap the
+/// folder for a link under it.
+pub fn may_record(euid: u32, owner: u32) -> bool {
+    euid != 0 || owner == 0
+}
+
+/// [`may_record`] for `config_dir` and every folder above it.
+#[cfg(unix)]
+fn may_write_below(config_dir: &Path, euid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for folder in std::path::absolute(config_dir)?.ancestors() {
+        match std::fs::metadata(folder) {
+            Ok(m) if !may_record(euid, m.uid()) => {
+                return Err(io::Error::other("a folder of another user"));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The folder, made for this user alone.
+fn make_folder(config_dir: &Path) -> io::Result<PathBuf> {
+    let dir = folder_to_write(config_dir)?;
+    crate::config::make_cache_dir(&dir).map_err(io::Error::other)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)?;
+        if opened.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            opened.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(dir)
+}
+
+/// The newest lines of `text` that are kept when it is cut back.
+fn trimmed(text: &str) -> String {
+    let mut size = 0;
+    let mut kept: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|l| parse_line(l).is_some())
+        .take(MAX_ENTRIES)
+        .take_while(|l| {
+            size += l.len() + 1;
+            size <= TRIM_TO
+        })
+        .collect();
+    kept.reverse();
+    kept.iter().flat_map(|l| [l, "\n"]).collect()
+}
+
+/// Add `entry`, with other hdir doing the same. Blocking.
+pub fn append(config_dir: &Path, entry: &Entry) -> io::Result<()> {
+    let dir = make_folder(config_dir)?;
+    let _lock = lock(&dir)?;
+    let path = dir.join(FILE);
+    let mut file = open_own(&path, OpenOptions::new().read(true).append(true))?;
+    let mut text = line(entry);
+    // a line cut off by a crash must not take this one with it
+    if file.metadata()?.len() > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            text.insert(0, '\n');
+        }
+    }
+    file.write_all(text.as_bytes())?;
+    let size = file.metadata()?.len();
+    let held = tail(&mut file)?;
+    drop(file);
+    if size > TRIM_AT || held.lines().count() > MAX_ENTRIES + SLACK {
+        crate::config::write_atomic(&path, &trimmed(&held)).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Writes entries off the UI thread, in order.
+pub struct Writer {
+    program: &'static str,
+    /// Started on first use.
+    send: Option<SyncSender<(PathBuf, Entry)>>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Writer {
+            program: "hdir",
+            send: None,
+            pending: Arc::default(),
+        }
+    }
+}
+
+impl Writer {
+    pub fn set_gui(&mut self) {
+        self.program = "hdir-gui";
+    }
+
+    fn start(&self) -> Option<SyncSender<(PathBuf, Entry)>> {
+        let (send, receive) = mpsc::sync_channel::<(PathBuf, Entry)>(QUEUE);
+        let pending = Arc::clone(&self.pending);
+        std::thread::Builder::new()
+            .name("hdir-failure-log".into())
+            .spawn(move || {
+                for (dir, entry) in receive {
+                    // silent: a box about the record would be written too
+                    let _ = append(&dir, &entry);
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .ok()?;
+        Some(send)
+    }
+
+    /// Send `failure` to be written; a failure to write says nothing.
+    pub fn record(&mut self, config_dir: &Path, failure: &Failure) {
+        if self.send.is_none() {
+            self.send = self.start();
+        }
+        let Some(send) = &self.send else { return };
+        let job = (
+            config_dir.to_path_buf(),
+            entry(failure, self.program, now()),
+        );
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        // (a full queue: the folder does not answer, this one is lost)
+        if send.try_send(job).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Wait (at most `max`) for what was sent; `false`: not all of it.
+    pub fn flush(&self, max: Duration) -> bool {
+        let begun = Instant::now();
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            if begun.elapsed() >= max {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn sample(n: usize) -> Entry {
+        entry(
+            &Failure::new(
+                format!("복사 실패 {n}"),
+                "요약",
+                vec!["한 글 'a\" b: no".into()],
+            ),
+            "hdir",
+            "2026-12-24T10:20:30+09:00".into(),
+        )
+    }
+
+    fn titles(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|e| e.title.as_str()).collect()
+    }
+
+    #[test]
+    fn an_entry_holds_the_box_and_who_and_when() {
+        let mut f = Failure::new("업로드 실패", "a b.txt", vec!["x\ny".into()]).note("일부");
+        f.server = Some("서버".into());
+        let e = entry(&f, "hdir-gui", "2026-01-02T03:04:05-03:30".into());
+        assert_eq!(e.version, crate::VERSION);
+        assert_eq!(
+            (e.program.as_str(), e.server.as_deref()),
+            ("hdir-gui", Some("서버"))
+        );
+        assert_eq!(
+            (e.summary.as_str(), e.note.as_deref()),
+            ("a b.txt", Some("일부"))
+        );
+        assert_eq!(e.details, ["x", "y"]);
+        let text = line(&e);
+        assert!(
+            text.ends_with('\n') && text.matches('\n').count() == 1,
+            "{text}"
+        );
+        assert_eq!(parse(&text), [e]);
+    }
+
+    #[test]
+    fn the_stamp_has_the_offset() {
+        let at = |day, hour, minute| {
+            Some(LocalTime {
+                year: 2023,
+                month: 11,
+                day,
+                hour,
+                minute,
+                weekday: 0,
+            })
+        };
+        // 1_700_000_000 = 2023-11-14 22:13:20 UTC
+        let ts = 1_700_000_000;
+        assert_eq!(stamp(ts, at(15, 7, 13)), "2023-11-15T07:13:20+09:00");
+        assert_eq!(stamp(ts, at(14, 18, 43)), "2023-11-14T18:43:20-03:30");
+        assert_eq!(stamp(ts, None), "2023-11-14T22:13:20+00:00");
+    }
+
+    #[test]
+    fn a_damaged_line_is_passed_over_and_unknown_fields_are_fine() {
+        let good = line(&sample(1));
+        let text = format!(
+            "not json\n{{}}\n{good}\n\n{{\"at\":\"t\",\"title\":\"새\",\"later\":[1]}}\n{{\"at\":\"t\",\"ti"
+        );
+        assert_eq!(titles(&parse(&text)), ["새", "복사 실패 1"]);
+    }
+
+    #[test]
+    fn long_and_unsafe_text_is_cut_and_harmless() {
+        let mut details: Vec<String> = (0..80).map(|i| format!("{i}")).collect();
+        details[0] = "z".repeat(5000);
+        let f = Failure::new("t\u{1b}[31m".repeat(100), "a\nb\u{7}\u{202e}", details);
+        let e = entry(&f, "hdir", "t".into());
+        assert!(e.title.chars().count() <= MAX_TITLE + 1 && !e.title.contains('\u{1b}'));
+        assert_eq!(e.summary, "a b??");
+        assert!(e.details[0].chars().count() <= MAX_DETAIL + 1);
+        assert_eq!(e.details.len(), MAX_DETAILS + 1);
+        assert!(
+            e.details[MAX_DETAILS].contains("30"),
+            "{:?}",
+            e.details.last()
+        );
+        // read back as it was written
+        assert_eq!(parse(&line(&e)), [e]);
+
+        // the total of the lines is capped too
+        let f = Failure::new("t", "s", vec!["z".repeat(500); 40]);
+        let e = entry(&f, "hdir", "t".into());
+        assert_eq!(e.details.len(), 17);
+        assert!(e.details[16].contains("24"), "{:?}", e.details.last());
+    }
+
+    #[test]
+    fn a_program_is_named_without_its_arguments() {
+        for (command, name) in [
+            ("sshpass -p s3cret ssh a@b", "sshpass"),
+            (
+                "  /opt/my@20/bin/node --token=s3cret",
+                "/opt/my@20/bin/node",
+            ),
+            (
+                r#""C:\Program Files\x\code.cmd" -g s3cret"#,
+                r"C:\Program Files\x\code.cmd",
+            ),
+            ("'/a b/한글' 's3cret'", "/a b/한글"),
+            ("tool>out s3cret", "tool"),
+            ("echo s3cret|sudo -S ls", "echo"),
+            ("PGPASSWORD=s3cret psql", "?"),
+            (r"A=s3\ cret psql", "?"),
+            (r#"$env:TOKEN="s3cret"; tool"#, "?"),
+            (r#"A"=s3cret" tool"#, "?"),
+            ("https://u:s3cret@host/x", "?"),
+            ("'s3cret", "?"),
+            ("", "?"),
+        ] {
+            assert_eq!(program_name(command), name, "{command}");
+        }
+    }
+
+    #[test]
+    fn it_is_appended_read_newest_first_and_cleared() {
+        let t = tempdir().unwrap();
+        let cfg = t.path().join("설정 's'");
+        assert_eq!(read(&cfg), []);
+        clear(&cfg).unwrap();
+        for n in 1..=3 {
+            append(&cfg, &sample(n)).unwrap();
+        }
+        assert_eq!(
+            titles(&read(&cfg)),
+            ["복사 실패 3", "복사 실패 2", "복사 실패 1"]
+        );
+        clear(&cfg).unwrap();
+        assert_eq!(read(&cfg), []);
+        assert!(!file(&cfg).exists());
+    }
+
+    #[test]
+    fn a_half_line_does_not_take_the_next_one_with_it() {
+        let t = tempdir().unwrap();
+        append(t.path(), &sample(1)).unwrap();
+        let mut text = fs::read_to_string(file(t.path())).unwrap();
+        text.push_str("{\"at\":\"t\",\"ti");
+        fs::write(file(t.path()), text).unwrap();
+        append(t.path(), &sample(2)).unwrap();
+        assert_eq!(titles(&read(t.path())), ["복사 실패 2", "복사 실패 1"]);
+    }
+
+    #[test]
+    fn the_file_is_cut_back_to_the_newest() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        let old: String = (0..MAX_ENTRIES + SLACK).map(|n| line(&sample(n))).collect();
+        fs::write(file(t.path()), old).unwrap();
+        assert_eq!(read(t.path()).len(), MAX_ENTRIES, "no more is given out");
+        append(t.path(), &sample(9999)).unwrap();
+        let text = fs::read_to_string(file(t.path())).unwrap();
+        assert_eq!(text.lines().count(), MAX_ENTRIES);
+        assert_eq!(read(t.path())[0].title, "복사 실패 9999");
+        assert_eq!(
+            read(t.path())[1].title,
+            format!("복사 실패 {}", MAX_ENTRIES + SLACK - 1)
+        );
+    }
+
+    #[test]
+    fn a_huge_file_is_read_from_its_end_and_cut_back() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        let mut old = "x".repeat(MAX_READ as usize + 10);
+        old.push('\n');
+        old.push_str(&line(&sample(1)));
+        fs::write(file(t.path()), old).unwrap();
+        assert_eq!(titles(&read(t.path())), ["복사 실패 1"]);
+        append(t.path(), &sample(2)).unwrap();
+        assert!(fs::metadata(file(t.path())).unwrap().len() < TRIM_AT);
+        assert_eq!(titles(&read(t.path())), ["복사 실패 2", "복사 실패 1"]);
+    }
+
+    #[test]
+    fn writers_at_once_lose_nothing() {
+        let t = tempdir().unwrap();
+        // over the cap, so that cutting back runs beside the appends
+        fs::create_dir(folder(t.path())).unwrap();
+        let old: String = (0..MAX_ENTRIES).map(|n| line(&sample(n))).collect();
+        fs::write(file(t.path()), old).unwrap();
+        std::thread::scope(|s| {
+            for w in 0..4 {
+                let dir = t.path();
+                s.spawn(move || {
+                    for n in 0..40 {
+                        append(dir, &sample(1000 + w * 100 + n)).unwrap();
+                    }
+                });
+            }
+        });
+        let new = read(t.path())
+            .iter()
+            .filter(|e| e.title.len() >= sample(1000).title.len())
+            .count();
+        assert_eq!(new, 160);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        append(t.path(), &sample(1)).unwrap();
+        assert_eq!(
+            (mode(&folder(t.path())), mode(&file(t.path()))),
+            (0o700, 0o600)
+        );
+        // opened up by hand: closed again
+        for p in [folder(t.path()), file(t.path())] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        append(t.path(), &sample(2)).unwrap();
+        assert_eq!(
+            (mode(&folder(t.path())), mode(&file(t.path()))),
+            (0o700, 0o600)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_what_is_not_a_file_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        let t = tempdir().unwrap();
+        let other = t.path().join("남의 것");
+        fs::write(&other, line(&sample(7))).unwrap();
+        let cfg = t.path().join("cfg");
+        fs::create_dir_all(folder(&cfg)).unwrap();
+        symlink(&other, file(&cfg)).unwrap();
+        assert!(append(&cfg, &sample(1)).is_err());
+        assert_eq!(read(&cfg), []);
+        assert_eq!(fs::read_to_string(&other).unwrap(), line(&sample(7)));
+
+        // a folder in the file's place
+        fs::remove_file(file(&cfg)).unwrap();
+        fs::create_dir(file(&cfg)).unwrap();
+        assert!(append(&cfg, &sample(1)).is_err());
+
+        // the folder itself a link
+        fs::remove_dir_all(folder(&cfg)).unwrap();
+        let aside = t.path().join("aside");
+        fs::create_dir(&aside).unwrap();
+        symlink(&aside, folder(&cfg)).unwrap();
+        assert!(append(&cfg, &sample(1)).is_err());
+        assert_eq!(fs::read_dir(&aside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn root_writes_no_record_below_a_folder_of_another_user() {
+        assert!(may_record(501, 501) && may_record(501, 0));
+        assert!(may_record(0, 0));
+        assert!(!may_record(0, 501));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_folder_above_is_asked_for_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempdir().unwrap();
+        let owner = fs::metadata(t.path()).unwrap().uid();
+        let cfg = t.path().join("없는/설정");
+        assert!(may_write_below(&cfg, owner).is_ok());
+        // as root would see a user's folder (nothing to see as root itself)
+        assert_eq!(may_write_below(&cfg, 0).is_ok(), owner == 0);
+    }
+
+    #[test]
+    fn the_writer_is_waited_for_and_silent_when_it_cannot_write() {
+        let t = tempdir().unwrap();
+        let mut w = Writer::default();
+        assert!(w.flush(Duration::ZERO), "nothing sent");
+        let f = Failure::new("t", "s", vec![]);
+        w.record(t.path(), &f);
+        assert!(w.flush(Duration::from_secs(30)));
+        w.set_gui();
+        w.record(t.path(), &f);
+        assert!(w.flush(Duration::from_secs(30)));
+        let programs: Vec<_> = read(t.path()).into_iter().map(|e| e.program).collect();
+        assert_eq!(programs, ["hdir-gui", "hdir"]);
+        // (a file where the folder should be)
+        let block = t.path().join("block");
+        fs::write(&block, "x").unwrap();
+        w.record(&block, &f);
+        assert!(w.flush(Duration::from_secs(30)));
+    }
+}

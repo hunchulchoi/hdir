@@ -99,6 +99,9 @@ pub struct Config {
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
+    /// `true` (default) or `false`: keep a record of failures; see
+    /// [`crate::failure_log`]. Read like `confirm_quit`.
+    pub failure_log: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -761,6 +764,8 @@ pub struct Settings {
     pub terminal: Option<String>,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
+    /// The `failure_log` setting (default on).
+    pub failure_log: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
     /// The `hangul_notice` setting: say that the Korean input source is on
@@ -794,6 +799,18 @@ impl Settings {
             Mode::Classic => &self.classic,
             Mode::Dev => &self.dev,
         }
+    }
+}
+
+/// The `failure_log` value, read like `confirm_quit`.
+fn resolve_failure_log(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(crate::tr!(
+            "config: failure_log는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: failure_log must be true or false, using the default (true)"
+        )),
     }
 }
 
@@ -885,6 +902,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let splash = match resolve_splash(config.splash.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -945,6 +969,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     let (mut update, w) = resolve_update(config.update.as_ref());
     // (it may be turned off in there)
     update.check &= !broken;
+    failure_log &= !broken;
     warnings.extend(w);
     Settings {
         config,
@@ -961,6 +986,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         ide,
         terminal,
         confirm_quit,
+        failure_log,
         splash,
         hangul_notice,
         restore,
@@ -1712,6 +1738,37 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn failure_log_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).failure_log);
+        assert!(load_settings(None).failure_log);
+        write_cfg(tmp.path(), "failure_log = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.failure_log && s.warnings.is_empty(), "{:?}", s.warnings);
+        for bad in ["\"off\"", "0"] {
+            write_cfg(
+                tmp.path(),
+                &format!("failure_log = {bad}\nicons = \"nerd\"\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.failure_log, "{bad}: stays on");
+            assert!(s.warnings.iter().any(|w| w.contains("failure_log")));
+            assert_eq!(s.icons, crate::icons::IconMode::Nerd);
+        }
+        // it may be turned off in a file that cannot be read
+        write_cfg(tmp.path(), "failure_log = false\n]");
+        assert!(!load_settings(Some(tmp.path())).failure_log);
+    }
+
+    #[test]
+    fn the_readme_says_what_the_failure_log_keeps() {
+        let readme = include_str!("../README.md");
+        for want in ["failure_log = true", "failures.jsonl", "500", "0600"] {
+            assert!(readme.contains(want), "README lacks {want}");
+        }
     }
 
     #[test]
