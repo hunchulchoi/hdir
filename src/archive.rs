@@ -493,7 +493,7 @@ pub struct Plan {
     /// Their declared bytes.
     pub bytes: u64,
     /// Entries that cannot be written here, with the reason.
-    pub refused: Vec<String>,
+    pub refused: Vec<(PathBuf, String)>,
     /// The declared sizes add up to more than a `u64`: `bytes` is saturated.
     pub overflow: bool,
 }
@@ -516,11 +516,12 @@ pub fn plan_extract(index: &Index, inner: &[String], names: &[String], windows: 
             continue;
         };
         if windows && !crate::untar::windows_part_ok(&name) {
-            plan.refused.push(crate::tr!(
+            let why = crate::tr!(
                 "Windows에서 만들 수 없는 이름: {}",
                 "Windows cannot make this name: {}",
                 rel.display()
-            ));
+            );
+            plan.refused.push((rel, why));
             continue;
         }
         if node.kind == NodeKind::File && !node.encrypted {
@@ -900,7 +901,7 @@ mod tests {
         let p = plan_extract(&i, &[], &["d".into()], true);
         assert_eq!(p.items.len(), 2); // d, d/fine
         assert_eq!(p.refused.len(), 1);
-        assert!(p.refused[0].contains("a:b"));
+        assert!(p.refused[0].1.contains("a:b"));
     }
 
     #[test]

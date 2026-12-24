@@ -659,7 +659,9 @@ fn what_git_itself_says_is_kept_where_nothing_else_runs() {
         let folder = d.join(folder);
         let mut all = vec![folder.clone()];
         if below {
-            all.extend((std::fs::read_dir(&folder).unwrap()).map(|e| e.unwrap().path()));
+            // (not the lock that git's maintenance holds for a moment)
+            let inside = (std::fs::read_dir(&folder).unwrap()).map(|e| e.unwrap().path());
+            all.extend(inside.filter(|p| p.is_dir()));
         }
         let set = |mode| {
             for dir in &all {
