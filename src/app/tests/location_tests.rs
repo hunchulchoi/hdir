@@ -337,7 +337,7 @@ fn a_reopened_list_waits_again_for_the_space_and_keeps_no_old_number() {
 #[test]
 fn the_help_page_names_the_key_of_the_list() {
     let km = crate::keymap::Keymap::preset("mdir").unwrap();
-    let help = crate::screen::help_lines(&km).join("\n");
+    let help = crate::help_table::to_lines(&crate::screen::help_sections(&km)).join("\n");
     assert!(help.contains("\\ g d"), "{help}");
     assert!(help.contains("드라이브·서버"), "{help}");
 }

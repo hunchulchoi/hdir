@@ -5,13 +5,13 @@
 //! glue is `app/leader_glue.rs`; the popup is drawn by
 //! [`crate::key_hints::render_box_with_head`].
 
+use crate::help_table::{Row, Section};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};
 use crate::leader_table::Band;
 use crate::panel::SortKey;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use unicode_width::UnicodeWidthStr;
 
 /// What a menu entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1549,65 +1549,64 @@ pub fn render(
     }
 }
 
-/// The help page section of the panel menu: every leader key.
-pub fn help_lines(l: &Leader) -> Vec<String> {
-    help_lines_for(l, Context::Panel)
+/// A row of the help page for a menu entry.
+fn help_row(key: String, it: &Item) -> Row {
+    Row::Pair {
+        key,
+        text: it.text(),
+    }
 }
 
-/// The help page section of one context's menu.
-pub fn help_lines_for(l: &Leader, ctx: Context) -> Vec<String> {
+/// The help page section of one context's menu: what a note says about the
+/// keys, then every entry, sub-menus included.
+pub fn help_section(l: &Leader, ctx: Context) -> Option<Section> {
     let (Some(lead), Some(menu)) = (l.keys.first(), l.menu_for(ctx)) else {
-        return Vec::new();
+        return None;
     };
-    let mut out = vec![
-        format!(
-            "[{}]",
-            crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})")
-        ),
-        format!(
-            "  {}",
+    let mut rows = vec![
+        Row::Note(
             t(
                 "터미널 멀티플렉서가 Ctrl/Alt를 가로챌 때: 리더 키를 누른 뒤 키 하나",
                 "When a multiplexer takes Ctrl/Alt: press the leader key, then one key",
             )
+            .to_string(),
+        ),
+        Row::Note(
+            t(
+                "↑↓←→로 고르고 Enter로 실행해도 됨 (Home/End: 처음/끝)",
+                "Or pick with ↑↓←→ and run with Enter (Home/End: first/last)",
+            )
+            .to_string(),
         ),
     ];
-    out.push(format!(
-        "  {}",
-        t(
-            "↑↓←→로 고르고 Enter로 실행해도 됨 (Home/End: 처음/끝)",
-            "Or pick with ↑↓←→ and run with Enter (Home/End: first/last)",
-        )
-    ));
     if menu.items.iter().any(|i| i.fkey) {
-        out.push(format!(
-            "  {}",
+        rows.push(Row::Note(
             t(
                 "맨 위 메뉴의 숫자 = F1~F10 (0은 F10): F키가 안 듣는 터미널용",
                 "Digits at the top level = F1~F10 (0 is F10), where F keys do not work",
             )
+            .to_string(),
         ));
     }
-    fn rows(g: &Group, prefix: &str, out: &mut Vec<String>) {
+    fn entries(g: &Group, prefix: &str, out: &mut Vec<Row>) {
         for it in &g.items {
             let keys = format!("{prefix} {}", it.key);
-            out.push(format!(
-                "  {}{}",
-                crate::ui::fit_width(&keys, 14),
-                it.text()
-            ));
+            out.push(help_row(keys.clone(), it));
             if let Node::Group(sub) = &it.node {
-                rows(sub, &keys, out);
+                entries(sub, &keys, out);
             }
         }
     }
-    rows(menu, &lead.to_string(), &mut out);
-    out
+    entries(menu, &lead.to_string(), &mut rows);
+    Some(Section {
+        title: crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})"),
+        rows,
+    })
 }
 
 /// The help page's short list of the other screens' menus: a section each,
-/// its entries run together, 78 columns at most.
-pub fn help_other_views(l: &Leader) -> Vec<String> {
+/// with its top entries.
+pub fn help_other_sections(l: &Leader) -> Vec<Section> {
     let Some(lead) = l.keys.first() else {
         return Vec::new();
     };
@@ -1622,31 +1621,20 @@ pub fn help_other_views(l: &Leader) -> Vec<String> {
         (Context::Aliases, t("별칭", "Aliases")),
         (Context::Locations, t("드라이브·서버", "Drives & servers")),
     ];
-    let mut out = Vec::new();
-    for (ctx, name) in views {
-        let Some(menu) = l.menu_for(ctx).filter(|m| !m.items.is_empty()) else {
-            continue;
-        };
-        out.push(String::new());
-        out.push(format!(
-            "[{}: {name} ({lead})]",
-            t("리더 키 메뉴", "Leader key menu")
-        ));
-        let mut line = String::new();
-        for it in &menu.items {
-            let entry = format!("{} {}", it.key, it.text());
-            if !line.is_empty() && line.width() + 3 + entry.width() > 76 {
-                out.push(format!("  {line}"));
-                line.clear();
-            }
-            if !line.is_empty() {
-                line.push_str(" · ");
-            }
-            line.push_str(&entry);
-        }
-        out.push(format!("  {line}"));
-    }
-    out
+    views
+        .into_iter()
+        .filter_map(|(ctx, name)| {
+            let menu = l.menu_for(ctx).filter(|m| !m.items.is_empty())?;
+            Some(Section {
+                title: format!("{}: {name} ({lead})", t("리더 키 메뉴", "Leader key menu")),
+                rows: menu
+                    .items
+                    .iter()
+                    .map(|it| help_row(it.key.to_string(), it))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1654,6 +1642,7 @@ mod tests {
     use super::*;
     use crate::leader_table::squeeze;
     use std::collections::HashSet;
+    use unicode_width::UnicodeWidthStr;
 
     fn cfg(src: &str) -> KeysConfig {
         #[derive(serde::Deserialize)]
@@ -2608,12 +2597,14 @@ mod tests {
 
     #[test]
     fn help_lists_the_menu_and_is_empty_when_off() {
-        let text = help_lines(&Leader::default()).join("\n");
+        let section = help_section(&Leader::default(), Context::Panel).unwrap();
+        let text = crate::help_table::to_lines(&[section]).join("\n");
         assert!(text.contains("\u{2191}\u{2193}\u{2190}\u{2192}"), "{text}");
         assert!(text.contains("\\ m"), "{text}");
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
-        assert!(help_lines(&off).is_empty());
+        assert_eq!(help_section(&off, Context::Panel), None);
+        assert!(help_other_sections(&off).is_empty());
     }
 
     // ---- the popup ----
@@ -3294,15 +3285,14 @@ d = "none"
     }
 
     #[test]
-    fn the_help_lines_of_the_other_screens_fit_78_columns() {
+    fn the_other_screens_menus_are_sections_of_their_entries() {
         use crate::i18n::{Lang, with_lang};
-        use unicode_width::UnicodeWidthStr;
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let lines = help_other_views(&Leader::default());
-                assert!(lines.len() > 6);
-                for l in &lines {
-                    assert!(UnicodeWidthStr::width(l.as_str()) <= 78, "{lang:?} {l}");
+                let sections = help_other_sections(&Leader::default());
+                assert!(sections.len() > 6);
+                for s in &sections {
+                    assert!(!s.rows.is_empty(), "{lang:?} {}", s.title);
                 }
             });
         }
@@ -3412,18 +3402,13 @@ d = "none"
     }
 
     #[test]
-    fn the_help_says_the_digits_are_the_f_keys_within_78_columns() {
+    fn the_help_says_the_digits_are_the_f_keys() {
         use crate::i18n::{Lang, with_lang};
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let lines = help_lines(&Leader::default());
+                let section = help_section(&Leader::default(), Context::Panel).unwrap();
+                let lines = crate::help_table::to_lines(&[section]);
                 assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
-                for s in &lines {
-                    assert!(
-                        unicode_width::UnicodeWidthStr::width(s.as_str()) <= 78,
-                        "{s}"
-                    );
-                }
             });
         }
     }

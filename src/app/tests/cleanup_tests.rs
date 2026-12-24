@@ -772,18 +772,18 @@ fn a_running_job_refuses_the_delete() {
 #[test]
 fn the_help_tells_the_keys_in_both_languages() {
     with_lang(Lang::Ko, || {
-        let text = crate::screen::cleanup_help_lines().join("\n");
+        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section()]).join("\n");
         assert!(
             text.contains("다운로드 정리") && text.contains("F8"),
             "{text}"
         );
     });
     with_lang(Lang::En, || {
-        let text = crate::screen::cleanup_help_lines().join("\n");
+        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section()]).join("\n");
         assert!(text.contains("Clean up Downloads"), "{text}");
     });
     let km = crate::keymap::Keymap::preset("mdir").unwrap();
-    let all = crate::screen::help_lines(&km).join("\n");
+    let all = crate::help_table::to_lines(&crate::screen::help_sections(&km)).join("\n");
     assert!(all.contains("다운로드 정리"));
     let _ = Ordering::Relaxed;
 }
