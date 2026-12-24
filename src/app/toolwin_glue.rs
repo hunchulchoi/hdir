@@ -14,12 +14,13 @@ impl App {
     /// Quitting: stop the list readers of the packages, Docker and services
     /// windows and wait, briefly, until each has killed its command (a
     /// `dnf check-update` would go on for minutes, a `docker ps` for
-    /// seconds). One wait for all of them; actions are not waited for.
-    pub(super) fn stop_list_readers(&mut self) {
+    /// seconds). One wait for all of them, never past `by`; actions are not
+    /// waited for.
+    pub(super) fn stop_list_readers(&mut self, by: Instant) {
         self.packages = None;
         self.docker = None;
         self.services = None;
-        let end = Instant::now() + READER_STOP;
+        let end = by.min(Instant::now() + READER_STOP);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
         }

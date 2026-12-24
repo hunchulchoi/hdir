@@ -75,7 +75,9 @@ pub struct ServicesPane {
     pub log_of: Option<(Scope, String)>,
     transport: Arc<dyn Transport>,
     lister: Lister,
-    /// Counts the list workers still alive.
+    /// Counts the list workers still alive: the window holds a clone of its
+    /// own for those it starts later, so it is dropped before the count is
+    /// read.
     readers: Arc<()>,
     /// The list is of this scope (what a refresh and an action are about).
     scope: Scope,

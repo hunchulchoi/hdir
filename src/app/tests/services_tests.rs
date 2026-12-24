@@ -858,7 +858,7 @@ impl crate::services_run::Transport for Stall {
 
 fn quit(app: &mut App) {
     app.terminate();
-    app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
 }
 
 #[test]

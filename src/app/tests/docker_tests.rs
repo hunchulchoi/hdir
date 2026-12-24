@@ -816,7 +816,11 @@ impl crate::session::Cmd for Stall {
         _: &[OsString],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::session::CmdOutput {
-        self.until_cancelled(cancel, Duration::from_millis(10))
+        self.until_cancelled(cancel, Duration::from_millis(50))
+    }
+    /// Far over the linger: the order is proved, not raced.
+    fn stop_grace(&self) -> Duration {
+        Duration::from_secs(30)
     }
 }
 
@@ -843,11 +847,15 @@ impl crate::docker_run::Transport for Stall {
     }
 }
 
-fn quit(app: &mut App) -> Duration {
+fn quit_within(app: &mut App, limit: Duration) -> Duration {
     app.terminate();
     let start = Instant::now();
-    app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    app.quit_jobs(limit, &mut Vec::new());
     start.elapsed()
+}
+
+fn quit(app: &mut App) -> Duration {
+    quit_within(app, Duration::from_secs(30))
 }
 
 #[test]
@@ -894,6 +902,20 @@ fn quitting_waits_only_so_long_for_a_reader_that_ignores_cancel() {
     assert_eq!(ended, 0);
     assert!(took >= Duration::from_millis(500), "{took:?}");
     assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn a_hurried_quit_does_not_wait_for_a_reader_over_its_limit() {
+    let stall = Stall::deaf();
+    let (_t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(stall.clone());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ps runs", |_| stall.started() == 1);
+    let took = quit_within(&mut app, Duration::ZERO);
+    stall
+        .release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(took < Duration::from_millis(500), "{took:?}");
 }
 
 #[test]

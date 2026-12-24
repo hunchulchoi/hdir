@@ -75,6 +75,12 @@ pub trait Cmd: Send + Sync {
     fn run_cancellable(&self, argv: &[OsString], _cancel: &AtomicBool) -> CmdOutput {
         self.run_transfer(argv)
     }
+    /// How long a cancelled [`crate::monitor_remote::run_bounded`] waits for
+    /// [`run_cancellable`](Self::run_cancellable) to have killed its command.
+    /// A test sets its own, so that it does not race a loaded machine.
+    fn stop_grace(&self) -> Duration {
+        Duration::from_millis(100)
+    }
     /// Like [`run_cancellable`](Self::run_cancellable) with `stdin` on the
     /// command's standard input, stopped after `limit`.
     fn run_with_stdin(
@@ -885,6 +891,11 @@ impl RemoteSession {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// See [`Cmd::stop_grace`].
+    pub fn stop_grace(&self) -> Duration {
+        self.cmd.stop_grace()
     }
 
     pub fn set_alive(&self, alive: bool) {

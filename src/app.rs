@@ -2314,7 +2314,8 @@ pub struct App {
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
     /// Held once by each list reader (packages, Docker, services) still
-    /// alive.
+    /// alive, and once by an open services window, for the readers it starts
+    /// later. The windows are dropped before the count is read.
     list_readers: Arc<()>,
     /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
@@ -7305,10 +7306,11 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
-        self.stop_list_readers();
+        self.stop_list_readers(end);
         // (it tidies up while the others are waited for)
         self.stop_git_write();
-        let clean = self.quit_job(timeout, err);
+        let left = end.saturating_duration_since(Instant::now());
+        let clean = self.quit_job(left, err);
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_pack(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());

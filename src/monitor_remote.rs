@@ -552,9 +552,6 @@ pub const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a server is sampled.
 pub const REMOTE_EVERY: Duration = Duration::from_secs(2);
 
-/// How long a cancelled [`run_bounded`] waits for its command to be killed.
-const STOP_GRACE: Duration = Duration::from_millis(100);
-
 /// Run `cmd` over the session, stopped when `closed` is set or `timeout`
 /// passes. Blocks: a worker only.
 pub fn run_bounded(
@@ -597,7 +594,7 @@ pub fn run_bounded(
             // a closed pane may be hdir quitting: the helper is what kills
             // the ssh, so it is let finish (it says so at once)
             if closed.load(Ordering::SeqCst) {
-                let _ = rx.recv_timeout(STOP_GRACE);
+                let _ = rx.recv_timeout(session.stop_grace());
             }
             return Err(why.to_string());
         }

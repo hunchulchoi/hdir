@@ -297,7 +297,7 @@ fn packages_quitting_stops_a_reader_still_at_work() {
             app.panel_action(Action::Packages);
         }
         app.terminate();
-        app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
         // SAFETY: signal 0 only asks whether the process is there
         let there = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!there, "brew outlives hdir (closed first: {close_first})");
