@@ -12,6 +12,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -56,14 +57,15 @@ impl Fate {
 }
 
 /// The size of what is at `path`, with all that a folder holds, but only
-/// until it is `enough`. Links are not followed. What cannot be read is not
-/// counted.
-fn size_until(path: &Path, enough: u64) -> u64 {
-    let Ok(meta) = path.symlink_metadata() else {
-        return 0;
-    };
+/// until it is `enough`. Links are not followed. What cannot be read in a
+/// folder is not counted.
+///
+/// How Windows counts is not known. This is the size that a program reads: a
+/// sparse or compressed file that would go in may be refused.
+fn size_until(path: &Path, enough: u64) -> Result<u64, String> {
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
     if !meta.is_dir() {
-        return if meta.is_file() { meta.len() } else { 0 };
+        return Ok(if meta.is_file() { meta.len() } else { 0 });
     }
     let (mut size, mut left) = (0u64, vec![path.to_path_buf()]);
     while let Some(folder) = left.pop() {
@@ -78,26 +80,70 @@ fn size_until(path: &Path, enough: u64) -> u64 {
                 size = size.saturating_add(meta.len());
             }
             if size >= enough {
-                return size;
+                return Ok(size);
             }
         }
     }
-    size
+    Ok(size)
 }
 
-/// Does the item at `path` go into a bin that takes `limit` bytes? With no
-/// limit known the Shell is asked, as before.
-///
-/// How Windows counts is not known. This is the size that a program reads: a
-/// sparse or compressed file that would go in may be refused.
-fn fits(path: &Path, limit: Option<u64>) -> Result<(), String> {
-    match limit {
-        Some(limit) if size_until(path, limit) >= limit => Err(crate::tr!(
-            "휴지통에 넣기에는 너무 커서 그대로 둠(한도 {:.1} GB)",
-            "Too large for the trash, and left as it was (limit {:.1} GB)",
-            limit as f64 / f64::from(1 << 30)
-        )),
-        _ => Ok(()),
+/// How much the bin of a volume takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    pub volume: String,
+    pub bytes: u64,
+    /// Windows has not noted one: it is a part of the size of the volume.
+    pub guessed: bool,
+}
+
+impl Limit {
+    /// The least that Windows gives a bin by itself, of `total` bytes.
+    fn guess(volume: String, total: u64) -> Limit {
+        Limit {
+            volume,
+            bytes: total / 20,
+            guessed: true,
+        }
+    }
+
+    fn text(&self) -> String {
+        let size = self.bytes as f64 / f64::from(1 << 30);
+        match self.guessed {
+            true => crate::tr!(
+                "한도를 몰라 {size:.1} GB로 추정",
+                "limit not known, taken as {size:.1} GB"
+            ),
+            false => crate::tr!("한도 {size:.1} GB", "limit {size:.1} GB"),
+        }
+    }
+}
+
+/// What goes into the bins in one go: more than one takes would push the
+/// first ones out again.
+#[derive(Default)]
+struct Load(HashMap<String, u64>);
+
+impl Load {
+    /// Does the item at `path` go in with the others?
+    fn add(&mut self, path: &Path, limit: Limit) -> Result<(), String> {
+        let size = size_until(path, limit.bytes)?;
+        if size >= limit.bytes {
+            return Err(crate::tr!(
+                "휴지통에 넣기에는 너무 커서 그대로 둠({})",
+                "Too large for the trash, and left as it was ({})",
+                limit.text()
+            ));
+        }
+        let text = limit.text();
+        let others = self.0.entry(limit.volume).or_default();
+        if others.saturating_add(size) >= limit.bytes {
+            return Err(crate::tr!(
+                "함께 지우는 것을 합치면 휴지통에 다 들어가지 않아 그대로 둠({text})",
+                "Left as it was: with the others it is too much for the trash ({text})"
+            ));
+        }
+        *others += size;
+        Ok(())
     }
 }
 
@@ -106,12 +152,13 @@ fn fits(path: &Path, limit: Option<u64>) -> Result<(), String> {
 fn what_fits(
     paths: &[PathBuf],
     exact: impl Fn(&Path) -> Result<PathBuf, String>,
-    limit: impl Fn(&Path) -> Option<u64>,
+    limit: impl Fn(&Path) -> Result<Limit, String>,
     shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
+    let mut load = Load::default();
     let checked = paths.iter().map(|path| {
         let path = exact(path)?;
-        fits(&path, limit(&path))?;
+        load.add(&path, limit(&path)?)?;
         Ok(path)
     });
     let checked: Vec<Result<PathBuf, String>> = checked.collect();
@@ -270,7 +317,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Watch, all, for_the_shell, no_device, what_fits};
+    use super::{Fate, Limit, Watch, all, for_the_shell, no_device, what_fits};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
@@ -427,16 +474,41 @@ mod win {
         what_fits(paths, exact, limit, recycle_exact)
     }
 
-    /// How many bytes the bin for `path` takes, if the user has one there
-    /// already: Windows notes the limit when it makes the bin. Also none
-    /// where it cannot be read, or the volume has no name (a share).
-    pub fn limit(path: &Path) -> Option<u64> {
+    /// How many bytes the bin for `path` takes. Windows notes it for the user
+    /// when it makes the bin: before that it is guessed.
+    pub fn limit(path: &Path) -> std::result::Result<Limit, String> {
+        let root = path.parent().and_then(root);
+        let space = root.as_deref().and_then(space);
+        let name = root.as_deref().and_then(volume);
+        if let Some(name) = &name
+            && let Some(bytes) = noted(name)
+        {
+            return Ok(Limit {
+                volume: name.clone(),
+                bytes,
+                guessed: false,
+            });
+        }
+        match (root, space) {
+            (Some(root), Some((_, total))) => {
+                let name = name.unwrap_or_else(|| String::from_utf16_lossy(&root));
+                Ok(Limit::guess(name, total))
+            }
+            _ => Err(t(
+                "휴지통의 한도를 알 수 없어 그대로 둠",
+                "Left as it was: how much the trash takes is not known",
+            )
+            .into()),
+        }
+    }
+
+    /// The limit in the properties of the Recycle Bin.
+    fn noted(volume: &str) -> Option<u64> {
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
         };
         let key = HSTRING::from(format!(
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
-            volume(path.parent()?)?
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{volume}"
         ));
         let (mut megabytes, mut size) = (0u32, 4u32);
         // SAFETY: both names end in a NUL, `size` is the size of the number,
@@ -455,28 +527,46 @@ mod win {
         (ended == 0).then_some(u64::from(megabytes) << 20)
     }
 
-    /// The volume that `folder` lies on: `{dc30e11f-…}`.
-    pub(super) fn volume(folder: &Path) -> Option<String> {
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-        };
+    /// The root of the volume that `folder` lies on, with a NUL at its end.
+    pub(super) fn root(folder: &Path) -> Option<Vec<u16>> {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
         let folder = HSTRING::from(folder);
         let mut root = vec![0u16; folder.len() + 2];
+        // SAFETY: `folder` ends in a NUL, and the length is that of `root`.
+        let found =
+            unsafe { GetVolumePathNameW(folder.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+        let end = root.iter().position(|&unit| unit == 0)?;
+        root.truncate(end + 1);
+        (found != 0).then_some(root)
+    }
+
+    /// The name of the volume at `root`: `{dc30e11f-…}`.
+    pub(super) fn volume(root: &[u16]) -> Option<String> {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+        debug_assert_eq!(root.last(), Some(&0));
         let mut name = [0u16; 64];
-        // SAFETY: the names end in a NUL (the first call writes one), and the
-        // lengths are those of the buffers.
+        // SAFETY: `root` ends in a NUL, and the length is that of `name`.
         let found = unsafe {
-            GetVolumePathNameW(folder.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
-                && GetVolumeNameForVolumeMountPointW(
-                    root.as_ptr(),
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                ) != 0
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32)
         };
         let end = name.iter().position(|&unit| unit == 0)?;
-        let name = String::from_utf16(&name[..end]).ok().filter(|_| found)?;
+        let name = String::from_utf16(&name[..end]).ok();
+        let name = name.filter(|_| found != 0)?;
         let name = name.strip_prefix(r"\\?\Volume")?;
         Some(name.trim_end_matches('\\').into())
+    }
+
+    /// Free and all bytes of the volume at `root`.
+    pub(super) fn space(root: &[u16]) -> Option<(u64, u64)> {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        debug_assert_eq!(root.last(), Some(&0));
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: `root` ends in a NUL, and both numbers are written before
+        // the call is over.
+        let found = unsafe {
+            GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+        };
+        (found != 0 && total > 0).then_some((free, total))
     }
 
     /// Where `path` is. The folder is followed, the item itself is not: it
@@ -578,18 +668,70 @@ mod tests {
             std::fs::write(dir.join(name), [0; 40]).unwrap();
         }
         for (path, size) in [(&file, 100), (&dir, 120)] {
-            assert_eq!(size_until(path, u64::MAX), size);
-            assert_eq!(fits(path, Some(size + 1)), Ok(()));
+            assert_eq!(size_until(path, u64::MAX), Ok(size));
+            assert_eq!(Load::default().add(path, takes(size + 1)), Ok(()));
             for limit in [size, size - 1, 0] {
-                let said = fits(path, Some(limit)).unwrap_err();
-                assert!(said.contains("그대로 둠"), "{said}");
+                let said = Load::default().add(path, takes(limit)).unwrap_err();
+                assert!(said.contains("너무 커서"), "{said}");
             }
-            // no bin was made there yet
-            assert_eq!(fits(path, None), Ok(()));
         }
-        assert!(size_until(&dir, 40) < 120, "it goes on for nothing");
-        let said = fits(&file, Some(0)).unwrap_err();
-        assert!(said.contains("0.0 GB"), "{said}");
+        assert!(
+            size_until(&dir, 40).unwrap() < 120,
+            "it goes on for nothing"
+        );
+        // what cannot be measured does not go
+        assert!(size_until(&tmp.path().join("none"), 1).is_err());
+        assert!(
+            Load::default()
+                .add(&tmp.path().join("none"), takes(9))
+                .is_err()
+        );
+    }
+
+    fn takes(bytes: u64) -> Limit {
+        Limit {
+            volume: "v".into(),
+            bytes,
+            guessed: false,
+        }
+    }
+
+    #[test]
+    fn the_limit_is_told_and_that_it_is_a_guess() {
+        let limit = Limit::guess("v".into(), 100 << 30);
+        assert_eq!((limit.bytes, limit.guessed), (5 << 30, true));
+        assert!(limit.text().contains("5.0 GB로 추정"));
+        assert_eq!(takes(3 << 29).text(), "한도 1.5 GB");
+    }
+
+    /// The bin holds the last ones, and lets the first ones go for them.
+    #[test]
+    fn all_that_goes_at_once_has_to_fit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let on = |name: &str| tmp.path().join(name);
+        for (name, size) in [("a", 60), ("b", 60), ("c", 30), ("d", 60), ("e", 10)] {
+            std::fs::write(on(name), vec![0; size]).unwrap();
+        }
+        let paths = ["a", "b", "c", "d", "e"].map(on);
+        // `d` lies on another volume
+        let limit = |path: &Path| match path.ends_with("d") {
+            true => Ok(Limit::guess("w".into(), 2000)),
+            false => Ok(takes(100)),
+        };
+        let shell = |got: &[PathBuf]| {
+            assert_eq!(got, ["a", "c", "d"].map(on));
+            vec![Ok(()); 3]
+        };
+        let done = what_fits(&paths, |path| Ok(path.into()), limit, shell);
+        let ok: Vec<bool> = done.iter().map(|(_, result)| result.is_ok()).collect();
+        // (with `e` it would be just the limit)
+        assert_eq!(ok, [true, false, true, true, false]);
+        assert!(done[1].1.as_ref().unwrap_err().contains("함께 지우는"));
+        // no limit at all: nothing goes
+        let none = |_: &Path| Err("not known".to_string());
+        let shell = |got: &[PathBuf]| vec![Ok(()); got.len()];
+        let done = what_fits(&paths, |path| Ok(path.into()), none, shell);
+        assert!(done.iter().all(|(_, result)| result.is_err()));
     }
 
     /// The Shell must not even see it: it would say yes.
@@ -609,7 +751,7 @@ mod tests {
             assert_eq!(got, ["a", "b", "used"].map(on));
             vec![Ok(()), Ok(()), Err("in use".into())]
         };
-        let done = what_fits(&paths, exact, |_| Some(100), shell);
+        let done = what_fits(&paths, exact, |_| Ok(takes(100)), shell);
         assert!(done.iter().map(|(path, _)| path).eq(&paths));
         let of = |i: usize| done[i].1.as_ref().map_err(String::as_str);
         assert_eq!((of(0), of(3)), (Ok(&()), Ok(&())));
@@ -627,7 +769,7 @@ mod tests {
         for to in ["../a", ".."] {
             std::os::unix::fs::symlink(to, dir.join(format!("to{}", to.len()))).unwrap();
         }
-        assert_eq!(size_until(&dir, u64::MAX), 0);
+        assert_eq!(size_until(&dir, u64::MAX), Ok(0));
     }
 
     #[cfg(windows)]
@@ -645,21 +787,84 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        assert_eq!(size_until(&all, u64::MAX), 0);
+        assert_eq!(size_until(&all, u64::MAX), Ok(0));
     }
 
     /// The name is the one under which Windows keeps the limit. (Whether it
     /// has one here is not asked: a new user has no bin.)
     #[cfg(windows)]
     #[test]
-    fn a_folder_has_a_volume() {
+    fn a_folder_has_a_volume_and_a_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let plain = win::volume(tmp.path()).unwrap();
+        let of = |path: &Path| win::root(path).and_then(|root| win::volume(&root));
+        let plain = of(tmp.path()).unwrap();
         assert!(plain.starts_with('{') && plain.ends_with('}'), "{plain}");
         assert_eq!(plain.len(), 38);
         let exact = tmp.path().canonicalize().unwrap();
-        assert_eq!(win::volume(&exact), Some(plain));
-        assert_eq!(win::volume(Path::new(r"\\?\UNC\no.invalid\x")), None);
+        assert_eq!(of(&exact), Some(plain.clone()));
+        let (free, total) = win::space(&win::root(&exact).unwrap()).unwrap();
+        assert!(0 < free && free < total);
+        let limit = win::limit(&exact.join("a")).unwrap();
+        assert_eq!(limit.volume, plain);
+        assert!(0 < limit.bytes && limit.bytes <= total, "{limit:?}");
+        // there is no such place
+        assert!(win::limit(Path::new(r"\\?\UNC\no.invalid\x\a")).is_err());
+    }
+
+    /// Not a test: what does Windows do with a file larger than the bin?
+    /// It may empty the bin for it. So it runs only when asked for by name
+    /// and with `HDIR_MEASURE_BIN=1`, and only with an empty bin.
+    ///
+    /// `cargo test --lib measure_a_file_larger_than_the_bin -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "may empty the real Recycle Bin"]
+    fn measure_a_file_larger_than_the_bin() {
+        if std::env::var_os("HDIR_MEASURE_BIN").is_none_or(|v| v != "1") {
+            println!("not run: HDIR_MEASURE_BIN is not 1");
+            return;
+        }
+        let store = crate::trash::system_store();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let limit = win::limit(&dir.join("a")).unwrap();
+        assert!(!limit.guessed, "the limit is not known: {limit:?}");
+        println!("{limit:?}");
+        let size = limit.bytes + (1 << 20);
+        for sparse in [true, false] {
+            let held = store.list().unwrap();
+            assert!(held.is_empty(), "the bin holds {} items", held.len());
+            let (free, _) = win::space(&win::root(&dir).unwrap()).unwrap();
+            if !sparse && free < size.saturating_mul(2) {
+                println!("not sparse: not run, only {free} bytes are free");
+                continue;
+            }
+            let file = dir.join(format!("hdir-measure-{}-{sparse}", std::process::id()));
+            std::fs::write(&file, "").unwrap();
+            if sparse {
+                let made = std::process::Command::new("fsutil")
+                    .args(["sparse", "setflag"])
+                    .arg(for_the_shell(&file.to_string_lossy()))
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "{made:?}");
+            }
+            let open = std::fs::File::options().write(true).open(&file).unwrap();
+            open.set_len(size).unwrap();
+            drop(open);
+            let said = win::recycle_exact(std::slice::from_ref(&file));
+            let now = store.list().unwrap();
+            println!("sparse {sparse}, {size} bytes: {said:?}");
+            println!("  still there: {}", file.symlink_metadata().is_ok());
+            println!("  in the bin: {}", now.len());
+            // (it was empty: this is the file)
+            let ours = |e: &&crate::trash::TrashEntry| {
+                e.original_path()
+                    .is_some_and(|p| p.file_name() == file.file_name())
+            };
+            let ours: Vec<_> = now.iter().filter(ours).cloned().collect();
+            store.purge(&ours).unwrap();
+        }
     }
 
     /// A shell for which `flags` and `ends` say what happens to each path.

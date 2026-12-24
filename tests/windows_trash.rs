@@ -167,7 +167,7 @@ fn the_limit_of_the_bin_is_known() {
             .is_ok()
     );
     let limit = hdir::recycle::limit(&file).expect("a limit");
-    assert!(limit > 1 << 20, "{limit}");
+    assert!(!limit.guessed && limit.bytes > 1 << 20, "{limit:?}");
 }
 
 /// The Shell hides the extension of shortcuts; they come back with it, and
