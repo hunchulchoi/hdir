@@ -1264,10 +1264,11 @@ impl App {
             Some(End::Discarded(done)) => {
                 let title = t("버린 뒤", "After discarding");
                 let well = done.kept.is_none() && done.missing.is_empty();
-                match self.quit_ill(title, discarded(&done), done.ill) {
+                let text = discarded(&done);
+                match self.quit_ill(title, text.clone(), done.ill) {
                     Some(text) => text,
                     None if well => return true,
-                    None => discarded(&done),
+                    None => text,
                 }
             }
             Some(End::Stashed(done)) => {
