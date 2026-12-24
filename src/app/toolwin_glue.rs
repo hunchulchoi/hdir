@@ -3,7 +3,7 @@
 //! keys until it is closed.
 
 use super::*;
-use crate::toolwin::{self, Kind, MODAL_MIN_WIDTH};
+use crate::toolwin::{self, Kind, MODAL_MIN_HEIGHT, MODAL_MIN_WIDTH};
 use unicode_width::UnicodeWidthStr;
 
 impl App {
@@ -77,7 +77,12 @@ impl App {
             Some(Kind::Git) => self.git.as_ref().is_some_and(|p| p.full),
             None => return false,
         };
-        asked || self.term_width < MODAL_MIN_WIDTH
+        asked || self.no_room_around()
+    }
+
+    /// The screen is too narrow or too low for a window with room around it.
+    fn no_room_around(&self) -> bool {
+        self.term_width < MODAL_MIN_WIDTH || self.term_height < MODAL_MIN_HEIGHT
     }
 
     /// After a key: keep the size the window is in now for the next time. On
@@ -86,7 +91,7 @@ impl App {
         let Some(kind) = self.tool_window() else {
             return;
         };
-        let narrow = self.term_width < MODAL_MIN_WIDTH;
+        let narrow = self.no_room_around();
         let kept = self.tool_sizes.full(kind);
         let Some(size) = self.tool_pane_size(kind) else {
             return;

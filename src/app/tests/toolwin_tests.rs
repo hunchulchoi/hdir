@@ -8,8 +8,11 @@ use crate::docker_run::fake::Fake as FakeDocker;
 use crate::git_run::testrepo::{commit_all, reader, repo, write};
 use crate::i18n::{Lang, with_lang};
 use crate::monitor_view::Tab as MonitorTab;
+use crate::platform::same_dir;
 use crate::services_run::fake::Fake as FakeSystemd;
 use crate::toolwin::Kind;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const AFTER: u64 = 500;
 
@@ -140,7 +143,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::Git => draw_text(&mut e.app, 120, 40).contains("Esc 위로"),
         Kind::DiskUsage => {
             let top = src_dir(e);
-            e.app.du.as_ref().is_some_and(|p| p.root != top)
+            e.app.du.as_ref().is_some_and(|p| !same_dir(&p.root, &top))
         }
         Kind::Cron => e.app.cron_form.is_some(),
         Kind::Monitor => false,
@@ -597,19 +600,22 @@ fn src_dir(e: &Env) -> PathBuf {
 fn du_in_sub() -> Env {
     let mut e = open_at(Kind::DiskUsage, 120, 40);
     let sub = src_dir(&e).join("sub");
-    let selected = |e: &Env| e.app.du.as_ref().and_then(DuPane::selected_path);
+    let on_sub = |e: &Env| {
+        let at = e.app.du.as_ref().and_then(DuPane::selected_path);
+        at.is_some_and(|p| same_dir(&p, &sub))
+    };
     let rows = e.app.du.as_ref().map_or(0, |p| p.rows().len());
     press(&mut e.app, KeyCode::Home);
     for _ in 1..rows {
-        if selected(&e).as_ref() == Some(&sub) {
+        if on_sub(&e) {
             break;
         }
         press(&mut e.app, KeyCode::Down);
     }
-    assert_eq!(selected(&e), Some(sub.clone()), "no row for sub");
+    assert!(on_sub(&e), "no row for sub");
     press(&mut e.app, KeyCode::Enter);
     settle(&mut e.app);
-    assert_eq!(e.app.du.as_ref().map(|p| p.root.clone()), Some(sub));
+    assert!(e.app.du.as_ref().is_some_and(|p| same_dir(&p.root, &sub)));
     e
 }
 
@@ -623,7 +629,7 @@ fn toolwin_disk_usage_closes_once_the_panel_has_moved() {
         let mut e = du_in_sub();
         press(&mut e.app, KeyCode::Char('o'));
         panel_loaded(&mut e.app);
-        assert_eq!(e.app.panels[0].cwd, src_dir(&e).join("sub"));
+        assert!(same_dir(&e.app.panels[0].cwd, &src_dir(&e).join("sub")));
         assert_eq!(e.app.tool_window(), None);
     });
 }
@@ -635,7 +641,7 @@ fn toolwin_disk_usage_stays_and_says_why_when_the_move_is_refused() {
         fs::remove_dir_all(e.src.path().join("sub")).unwrap();
         press(&mut e.app, KeyCode::Char('o'));
         panel_loaded(&mut e.app);
-        assert_eq!(e.app.panels[0].cwd, src_dir(&e));
+        assert!(same_dir(&e.app.panels[0].cwd, &src_dir(&e)));
         assert_eq!(e.app.tool_window(), Some(Kind::DiskUsage));
         let why = e.app.status.clone().expect("a reason");
         let text = draw_text(&mut e.app, 120, 40);
@@ -1310,5 +1316,151 @@ fn toolwin_disk_usage_closed_by_hand_forgets_the_jump() {
         press(&mut e.app, KeyCode::Esc);
         assert_eq!(e.app.tool_window(), None);
         assert!(e.app.window_jump.is_none());
+    });
+}
+
+/// Keys that would act on the panel if they got to it.
+const PANEL_KEYS: [KeyCode; 7] = [
+    KeyCode::Tab,
+    KeyCode::F(8),
+    KeyCode::F(5),
+    KeyCode::F(6),
+    KeyCode::Delete,
+    KeyCode::Enter,
+    KeyCode::Tab,
+];
+
+#[test]
+fn toolwin_a_log_keeps_every_key_from_the_panel() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::Docker, Kind::Services] {
+            for ending in ["live", "ended", "gone"] {
+                let gone = Arc::new(AtomicBool::new(false));
+                let mut e = env();
+                let there = Arc::clone(&gone);
+                e.docker = FakeDocker::new(move |a| {
+                    let ps = a.first().is_some_and(|a| a == "ps");
+                    crate::testutil::ok(&if ps && !there.load(Ordering::SeqCst) {
+                        format!(
+                            "{{\"ID\":\"{}\",\"Names\":\"web\",\"State\":\"running\"}}\n",
+                            "a".repeat(12)
+                        )
+                    } else {
+                        String::new()
+                    })
+                });
+                e.app.docker_local = Some(e.docker.clone());
+                draw_text(&mut e.app, 120, 40);
+                let at = e.app.panels[0]
+                    .entries
+                    .iter()
+                    .position(|x| x.name == "a.txt")
+                    .unwrap();
+                e.app.panels[0].cursor = at;
+                e.app.panel_action(action(kind));
+                settle(&mut e.app);
+                let child = match kind {
+                    Kind::Docker => e.docker.streams.child(),
+                    _ => e.services.streams.child(),
+                };
+                press(&mut e.app, KeyCode::Enter);
+                assert!(e.app.follow.is_some(), "{kind:?}");
+                let hint = crate::follow_view::hint(&e.app.settings.keymap, 200, true);
+                assert!(!hint.contains("패널"), "{hint}");
+                if ending != "live" {
+                    gone.store(ending == "gone", Ordering::SeqCst);
+                    child.end(Some(i32::from(ending == "gone")));
+                }
+                for _ in 0..20 {
+                    e.app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let here = (
+                    e.app.active,
+                    e.app.panels[0].cursor,
+                    e.app.panels[0].cwd.clone(),
+                );
+                for key in PANEL_KEYS {
+                    press(&mut e.app, key);
+                    let what = format!("{kind:?} {ending} {key:?}");
+                    assert!(e.app.follow.is_some(), "{what}");
+                    assert!(e.app.follow_takes_keys(), "{what}");
+                    assert!(e.app.dialog.is_none(), "{what}");
+                    let now = (
+                        e.app.active,
+                        e.app.panels[0].cursor,
+                        e.app.panels[0].cwd.clone(),
+                    );
+                    assert_eq!(now, here, "{what}");
+                }
+                assert!(e.src.path().join("a.txt").exists());
+                // Enter made the log full: Esc still goes back to the list
+                press(&mut e.app, KeyCode::Esc);
+                assert!(e.app.follow.is_none(), "{kind:?} {ending}");
+                assert_eq!(e.app.tool_window(), Some(kind), "{ending}");
+                std::mem::forget(child);
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_nothing_opens_over_the_trust_screen() {
+    with_lang(Lang::Ko, || {
+        let mut e = env();
+        draw_text(&mut e.app, 120, 40);
+        let gate = copying(&mut e);
+        crate::gitstat::testgit::git(e.src.path(), &["config", "strange.key", "1"]);
+        e.app.panel_action(Action::Git);
+        settle(&mut e.app);
+        assert!(e.app.git.as_ref().is_some_and(GitPane::asks));
+        advance(AFTER * 4);
+        e.app.tick();
+        assert_eq!(e.app.job_window(), None);
+        press(&mut e.app, KeyCode::Down);
+        gate.release();
+        tick_until(&mut e.app, "asks or waits", |a| {
+            a.pending_conflict.is_some() || asks(a)
+        });
+        advance(1001);
+        e.app.tick();
+        assert!(!asks(&e.app));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("덮어쓸지"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        advance(1001);
+        e.app.tick();
+        assert!(asks(&e.app), "it opens once the screen is closed");
+    });
+}
+
+#[test]
+fn toolwin_a_small_screen_gives_it_the_whole() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            for (w, h) in [(40, 15), (20, 5), (120, 8), (120, 19)] {
+                let mut e = open_at(kind, w, h);
+                assert!(e.app.tool_full(), "{kind:?} {w}x{h}");
+                let open = draw_text(&mut e.app, w, h);
+                press(&mut e.app, KeyCode::Esc);
+                assert_eq!(e.app.tool_window(), None, "{kind:?} {w}x{h}");
+                assert_ne!(open, draw_text(&mut e.app, w, h), "{kind:?} {w}x{h}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_resize_changes_the_size_shown_and_not_the_one_kept() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::DiskUsage, Kind::Monitor, Kind::Services] {
+            let mut e = open_at(kind, 120, 40);
+            assert!(!e.app.tool_full(), "{kind:?}");
+            draw_text(&mut e.app, 120, 8);
+            assert!(e.app.tool_full(), "{kind:?}: too low for a window");
+            press(&mut e.app, KeyCode::Char('f'));
+            draw_text(&mut e.app, 120, 40);
+            assert!(!e.app.tool_full(), "{kind:?}: the size stays");
+        }
     });
 }

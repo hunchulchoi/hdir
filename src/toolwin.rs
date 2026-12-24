@@ -6,6 +6,8 @@ use ratatui::layout::Rect;
 
 /// Narrower than this a tool window is always the whole screen.
 pub const MODAL_MIN_WIDTH: u16 = 80;
+/// Lower than this, too: a window of it would show a few rows or none.
+pub const MODAL_MIN_HEIGHT: u16 = 20;
 /// Past this a row's first and last column are too far apart to read across.
 pub const MODAL_MAX_WIDTH: u16 = 160;
 /// A list longer than this is scrolled anyway: on a tall screen the panels

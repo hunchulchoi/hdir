@@ -1022,6 +1022,11 @@ fn view_name(windows: u32) -> Option<&'static str> {
 /// follow, and in a tool window.
 const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
 
+/// The bit of `windows_in_the_way` for the Git window's trust screen: its
+/// Enter is an answer, so no question and no job window opens over it. It is
+/// no typing, so the terminal is not held for it.
+const TRUST_BIT: u32 = 1 << 29;
+
 /// An upload of an edited remote file running on a worker.
 struct Upload {
     rx: Receiver<UploadDone>,
@@ -8952,7 +8957,9 @@ impl App {
     /// A login waits for the terminal. It gets it only when no window is
     /// open: what is being typed there must not become a password.
     pub fn has_pending_master(&self) -> bool {
-        !self.pending_master.is_empty() && self.terminal_free() && self.calm()
+        !self.pending_master.is_empty()
+            && self.terminal_free()
+            && self.windows_over_the_terminal() == 0
     }
 
     /// The login, editor or program that waits for the windows to close,
@@ -9012,6 +9019,10 @@ impl App {
         let Some((ticket, what)) = self.what_waits() else {
             return false;
         };
+        // only the sudoedit question waits for the trust screen
+        if windows == TRUST_BIT && !matches!(ticket, Ticket::Ask(_)) {
+            return false;
+        }
         if self.waiting_said == Some((ticket, windows)) {
             return false;
         }
@@ -10299,8 +10310,9 @@ impl App {
     }
 
     /// An editor wants the terminal: at once for one a key asked for; the
-    /// one for a downloaded copy only once no window is open, so that it does
-    /// not get what is typed there.
+    /// one for a downloaded copy only once nothing is open that would take
+    /// what is typed (an idle tool window over the panels does not count), so
+    /// that the editor does not get it.
     pub fn has_pending_edit(&self) -> bool {
         (self.pending_edit.is_some() && self.terminal_free()) || self.edit_is_late()
     }
@@ -10324,7 +10336,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|v| v.path == w.ctx.remote && v.input.is_none());
         let allowed = if asked_here { VIEWER_WINDOW } else { 0 };
-        self.windows_in_the_way() & !allowed == 0
+        self.windows_over_the_terminal() & !allowed == 0
     }
 
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
@@ -11872,16 +11884,28 @@ impl App {
     }
 
     fn handle_follow_key(&mut self, key: KeyEvent) {
+        // The logs of a tool window's row are a view inside the window: the
+        // focus never leaves them (the panel under them would get the keys
+        // while the window is out of sight), and Esc goes back to the list.
+        let inside = self.docker.is_some() || self.services.is_some();
         let Some(pane) = self.follow.as_mut() else {
             return;
         };
-        match pane.key(key, &self.settings.keymap) {
+        let back = inside
+            && !pane.typing()
+            && self.settings.keymap.lookup(Context::Follow, &key) == Some(Action::Cancel);
+        let out = if back {
+            follow_view::Outcome::Close
+        } else {
+            pane.key(key, &self.settings.keymap)
+        };
+        match out {
             follow_view::Outcome::Close => self.close_follow(),
-            follow_view::Outcome::Unfocus => {
+            follow_view::Outcome::Unfocus if !inside => {
                 pane.focused = false;
                 pane.full = false;
             }
-            follow_view::Outcome::None => {}
+            follow_view::Outcome::Unfocus | follow_view::Outcome::None => {}
         }
     }
 
@@ -12947,7 +12971,7 @@ impl App {
         self.pending_run.is_none()
             && self.waiting_run.is_some()
             && self.terminal_free()
-            && self.calm()
+            && self.windows_over_the_terminal() == 0
     }
 
     /// Run the queued association program: `suspend` leaves the TUI, calls the
@@ -15384,6 +15408,11 @@ impl App {
 
     /// Nothing else has the keyboard: no dialog, prompt, command line, page
     /// or menu a question could take keys from, nor one about to come back.
+    /// The windows that keep what takes the terminal waiting.
+    fn windows_over_the_terminal(&self) -> u32 {
+        self.windows_in_the_way() & !TRUST_BIT
+    }
+
     fn calm(&self) -> bool {
         self.windows_in_the_way() == 0
     }
@@ -15422,6 +15451,11 @@ impl App {
         .iter()
         .rev()
         .fold(0, |bits, &open| (bits << 1) | u32::from(open))
+            | if self.git.as_ref().is_some_and(GitPane::asks) {
+                TRUST_BIT
+            } else {
+                0
+            }
             | if self.jobwin.is_open() || self.quit_block.is_open() {
                 jobwin_glue::WINDOW_BIT
             } else {

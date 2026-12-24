@@ -11,8 +11,6 @@ use crate::services_run::fake::Fake as FakeSystemd;
 use crate::testutil::{FakeCmd, FakeStreamCmd, fail, ok, session};
 use std::sync::Mutex;
 
-const ALT: KeyModifiers = KeyModifiers::ALT;
-
 /// foo (failed), ssh (running).
 fn sample() -> String {
     [
@@ -569,8 +567,8 @@ fn another_pane_replaces_the_hidden_services_pane() {
     let _child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
     assert!(app.follow.is_some() && app.services.is_some());
-    press(&mut app, KeyCode::Tab);
-    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    // (the logs keep every key: only the action gets another pane up)
+    app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.services.is_none() && app.follow.is_none());
     // the action while the journal shows closes both
     let (fake, _t, mut app) = env();

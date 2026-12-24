@@ -334,10 +334,14 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
         (Action::SwitchPanel, t("패널", "panel")),
         (Action::Quit, t("닫기", "close")),
     ]
+    .into_iter()
+    // inside a tool window there is no panel to go to
+    .filter(|(a, _)| !(inside && *a == Action::SwitchPanel))
     .map(|(a, what)| match a {
         Action::Quit if inside => ("Esc".to_string(), t("위로", "up")),
         _ => (key(a), what),
-    });
+    })
+    .collect::<Vec<_>>();
     let long = items
         .iter()
         .map(|(k, what)| format!("{k} {what}"))

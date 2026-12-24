@@ -570,7 +570,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 여섯 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 로그 따라가기와 빠른 보기는 지금도 패널 옆에 있습니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
 - **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다.
@@ -585,7 +585,7 @@ Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage) lie ov
 - **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, and the Git lists. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards.
-- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor and disk usage open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns all are full screen and `f` changes nothing.
+- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor and disk usage open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
 - **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
@@ -596,7 +596,7 @@ Docker 창(리더 키 `\ x k`, 명령 팔레트 `Docker 컨테이너`, `[keys.bi
 
 - 줄마다 ID(12자), 이름, 이미지, 상태, 포트가 나옵니다. 실행 중은 테마의 실행 파일 색, 일시정지·재시작 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `unhealthy`는 오류 색입니다. 기본 정렬은 실행 중인 것이 위입니다.
 - 키: ↑↓·PageUp/PageDown·Home·End 이동, `/`(또는 `r`·`f`가 아닌 글자, `q` 포함)를 치면 이름·이미지·ID·포트·상태 필터(Enter 확정, Esc 지움), `< > =` 정렬 기준(상태·이름·이미지·생성)과 방향, `r` 새로고침, `f` 전체 화면 전환, Esc는 필터 지우기 다음 닫기.
-- **Enter 로그**: `docker logs -f --tail 500`을 로그 따라가기 창에 엽니다(서버는 ssh로). 로그 창을 닫으면 목록으로 돌아옵니다.
+- **Enter 로그**: `docker logs -f --tail 500`을 로그 따라가기 창에 엽니다(서버는 ssh로). 로그 창이 열린 동안에는 그 창이 모든 키를 받고(Tab으로 패널에 가지 않음), Esc나 `q`로 닫으면 목록으로 돌아옵니다.
 - **F2 시작 · F4 중지 · F5 재시작**: 먼저 확인을 묻고(중지·재시작은 빨간 두 버튼이고 Enter만 누르면 취소) 작업 스레드에서 실행한 뒤 결과를 상태줄에 보이고 목록을 다시 읽습니다.
 - **F8·Delete 삭제**: 컨테이너 이름과 이미지를 보여 주는 확인을 거쳐 `docker rm`을 실행합니다. 실행 중(일시정지·재시작 중 포함)인 컨테이너는 "강제 삭제"를 눌러야만 `docker rm -f`로 지웁니다.
 - **F6 셸**: hdir를 잠시 멈추고(F4 편집과 같습니다) `docker exec -it`로 컨테이너 안에서 bash를, 없으면 sh를 엽니다. 서버는 `ssh -t`로 엽니다. 실행 중인 컨테이너에서만 됩니다.
@@ -615,7 +615,7 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
 
 - A row has the ID (12 characters), name, image, status and ports. Running rows use the theme's executable colour, paused and restarting ones the symlink colour, stopped ones the hidden-file colour and `unhealthy` the error colour. The default sort puts running containers first.
 - Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter (`q` included, `r` and `f` excepted) filters by name, image, ID, ports or status (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, image, created) and direction; `r` refreshes; `f` switches the size; Esc clears the filter, then closes.
-- **Enter, logs**: `docker logs -f --tail 500` in the log follow pane (over ssh on a server). Closing the log brings the list back.
+- **Enter, logs**: `docker logs -f --tail 500` in the log follow pane (over ssh on a server). While the log is open it takes every key (Tab does not go to a panel); Esc or `q` closes it and brings the list back.
 - **F2 start, F4 stop, F5 restart**: a question first (stop and restart are red two-button questions where a bare Enter cancels), then a worker runs it, the result shows in the status line and the list is read again.
 - **F8 or Delete, remove**: a question naming the container and its image, then `docker rm`. A container that is running (or paused, or restarting) is only removed after you choose "Force remove", which runs `docker rm -f`.
 - **F6, shell**: suspends hdir (as F4 edit does) and runs `docker exec -it` with bash, or sh when there is no bash; over `ssh -t` on a server. Running containers only.
@@ -776,7 +776,7 @@ For a folder the properties window (Alt+I) also shows the total size of the file
 
 - `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
 - 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
-- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기는 한 패널일 때 전체 화면이 됩니다. 도구 창은 창 너비 80칸 미만에서만 항상 전체 화면입니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기는 한 패널일 때 전체 화면이 됩니다. 도구 창은 창 너비 80칸 미만이거나 높이 20줄 미만일 때만 항상 전체 화면입니다.
 - 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업·Git 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
 
 ### One panel (narrow terminals)
