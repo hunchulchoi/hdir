@@ -59,19 +59,27 @@ impl Fate {
 /// until it is `enough`. Links are not followed. What cannot be read is not
 /// counted.
 fn size_until(path: &Path, enough: u64) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return if meta.is_file() { meta.len() } else { 0 };
+    }
     let (mut size, mut left) = (0u64, vec![path.to_path_buf()]);
-    while let Some(at) = left.pop() {
-        let Ok(meta) = at.symlink_metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            let inside = std::fs::read_dir(&at).into_iter().flatten().flatten();
-            left.extend(inside.map(|entry| entry.path()));
-        } else if meta.is_file() {
-            size = size.saturating_add(meta.len());
-        }
-        if size >= enough {
-            break;
+    while let Some(folder) = left.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            // (Windows gives this with the list: no call for each file)
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                left.push(entry.path());
+            } else if meta.is_file() {
+                size = size.saturating_add(meta.len());
+            }
+            if size >= enough {
+                return size;
+            }
         }
     }
     size
@@ -80,17 +88,39 @@ fn size_until(path: &Path, enough: u64) -> u64 {
 /// Does the item at `path` go into a bin that takes `limit` bytes? With no
 /// limit known the Shell is asked, as before.
 ///
-/// How Windows counts is not known, so this is the size that a program reads,
-/// which is not less than what a sparse or compressed file takes on the disk.
+/// How Windows counts is not known. This is the size that a program reads: a
+/// sparse or compressed file that would go in may be refused.
 fn fits(path: &Path, limit: Option<u64>) -> Result<(), String> {
     match limit {
         Some(limit) if size_until(path, limit) >= limit => Err(crate::tr!(
-            "휴지통 한도({:.1} GB)보다 커서 그대로 둠",
-            "Left as it was: larger than the trash takes ({:.1} GB)",
+            "휴지통에 넣기에는 너무 커서 그대로 둠(한도 {:.1} GB)",
+            "Too large for the trash, and left as it was (limit {:.1} GB)",
             limit as f64 / f64::from(1 << 30)
         )),
         _ => Ok(()),
     }
+}
+
+/// Give `shell` those of `paths` that are fit for it, by their `exact` names
+/// and with the `limit` of the bin there. An answer for each.
+fn what_fits(
+    paths: &[PathBuf],
+    exact: impl Fn(&Path) -> Result<PathBuf, String>,
+    limit: impl Fn(&Path) -> Option<u64>,
+    shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
+) -> Vec<(PathBuf, Result<(), String>)> {
+    let checked = paths.iter().map(|path| {
+        let path = exact(path)?;
+        fits(&path, limit(&path))?;
+        Ok(path)
+    });
+    let checked: Vec<Result<PathBuf, String>> = checked.collect();
+    let good: Vec<PathBuf> = checked.iter().flatten().cloned().collect();
+    let mut done = shell(&good).into_iter();
+    let answers = checked
+        .into_iter()
+        .map(|path| path.and_then(|_| done.next().expect("one for each")));
+    paths.iter().cloned().zip(answers).collect()
 }
 
 /// Is the Shell going to move the item to the bin? (`dwFlags` of
@@ -240,7 +270,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Watch, all, fits, for_the_shell, no_device};
+    use super::{Fate, Watch, all, for_the_shell, no_device, what_fits};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
@@ -394,25 +424,12 @@ mod win {
     /// Move each of `paths` to the Recycle Bin. What cannot go there is not
     /// deleted. Blocking.
     pub fn recycle(paths: &[PathBuf]) -> Vec<(PathBuf, std::result::Result<(), String>)> {
-        let exact: Vec<_> = paths
-            .iter()
-            .map(|path| {
-                let path = exact(path)?;
-                fits(&path, limit(&path)).map(|()| path)
-            })
-            .collect();
-        let good: Vec<PathBuf> = exact.iter().flatten().cloned().collect();
-        let mut done = recycle_exact(&good).into_iter();
-        let result = |exact| match exact {
-            Ok(_) => done.next().expect("one for each"),
-            Err(why) => Err(why),
-        };
-        let results: Vec<_> = exact.into_iter().map(result).collect();
-        paths.iter().cloned().zip(results).collect()
+        what_fits(paths, exact, limit, recycle_exact)
     }
 
     /// How many bytes the bin for `path` takes, if the user has one there
-    /// already: Windows notes the limit when it makes the bin.
+    /// already: Windows notes the limit when it makes the bin. Also none
+    /// where it cannot be read, or the volume has no name (a share).
     pub fn limit(path: &Path) -> Option<u64> {
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
@@ -575,6 +592,31 @@ mod tests {
         assert!(said.contains("0.0 GB"), "{said}");
     }
 
+    /// The Shell must not even see it: it would say yes.
+    #[test]
+    fn the_shell_does_not_get_what_is_too_large() {
+        let tmp = tempfile::tempdir().unwrap();
+        let on = |name: &str| tmp.path().join(name);
+        for (name, size) in [("a", 10), ("large", 100), ("b", 10), ("used", 10)] {
+            std::fs::write(on(name), vec![0; size]).unwrap();
+        }
+        let paths = ["a", "large", "odd", "b", "used"].map(on);
+        let exact = |path: &Path| match path.ends_with("odd") {
+            true => Err("odd".to_string()),
+            false => Ok(path.to_path_buf()),
+        };
+        let shell = |got: &[PathBuf]| {
+            assert_eq!(got, ["a", "b", "used"].map(on));
+            vec![Ok(()), Ok(()), Err("in use".into())]
+        };
+        let done = what_fits(&paths, exact, |_| Some(100), shell);
+        assert!(done.iter().map(|(path, _)| path).eq(&paths));
+        let of = |i: usize| done[i].1.as_ref().map_err(String::as_str);
+        assert_eq!((of(0), of(3)), (Ok(&()), Ok(&())));
+        assert!(of(1).unwrap_err().contains("너무 커서"));
+        assert_eq!((of(2), of(4)), (Err("odd"), Err("in use")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn what_a_link_leads_to_is_not_counted() {
@@ -618,7 +660,6 @@ mod tests {
         let exact = tmp.path().canonicalize().unwrap();
         assert_eq!(win::volume(&exact), Some(plain));
         assert_eq!(win::volume(Path::new(r"\\?\UNC\no.invalid\x")), None);
-        let _ = win::limit(&exact.join("a"));
     }
 
     /// A shell for which `flags` and `ends` say what happens to each path.
