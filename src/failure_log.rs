@@ -855,6 +855,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_folder_above_is_asked_for() {
         let asked = std::cell::RefCell::new(Vec::new());
