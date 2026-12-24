@@ -828,7 +828,7 @@ mod tests {
             .map(|e| (e.summary, e.details.join("|")))
             .collect();
         let want = [
-            ("대상: 계획 문서 = 1.txt", "계획 문서 = 1.txt: no"),
+            ("대상: 계획 문서 = 1.txt", "no"),
             ("대상: tool", "no"),
             ("대상: ?", "?: no"),
             ("대상: sshpass", "no such file"),

@@ -137,10 +137,14 @@ impl App {
                 "The failure log was not changed: {why}"
             ));
         }
-        if self.faillog.as_mut().is_some_and(FailPane::take_stale) {
+        let again = self
+            .faillog
+            .as_mut()
+            .is_some_and(|p| p.take_stale() || p.waits_for_a_worker());
+        if again {
             self.load_faillog(Change::None);
         }
-        changed
+        changed || again
     }
 
     pub(super) fn faillog_takes_keys(&self) -> bool {

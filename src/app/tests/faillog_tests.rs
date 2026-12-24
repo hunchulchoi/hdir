@@ -533,3 +533,50 @@ fn faillog_a_failed_copy_names_the_item_in_the_box_and_in_the_log() {
         }
     });
 }
+
+#[test]
+fn faillog_not_read_for_want_of_a_worker_is_not_said_to_be_empty() {
+    use std::sync::atomic::Ordering::SeqCst;
+    with_lang(Lang::Ko, || {
+        let mut e = env_with(&three());
+        draw_text(&mut e.app, 120, 40);
+        e.app
+            .faillog_threads
+            .store(crate::fail_view::MAX_THREADS, SeqCst);
+        e.app.panel_action(Action::FailureLog);
+        e.app.tick();
+        let text = screen(&mut e).replace(' ', "");
+        assert!(text.contains("아직읽지못함"), "{text}");
+        assert!(!text.contains("기록된실패가없음"), "{text}");
+        e.app.faillog_threads.store(0, SeqCst);
+        tick_until(&mut e.app, "read once a worker is free", |a| {
+            a.faillog.as_ref().is_some_and(|p| p.current().is_some())
+        });
+    });
+}
+
+#[test]
+fn faillog_a_slow_removal_is_still_awaited_after_a_read_again() {
+    use crate::fail_view::{Change, FailPane, SLOW_AFTER};
+    let cfg = tempfile::tempdir().unwrap();
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let hang = {
+        let gate = gate.clone();
+        move || drop(gate.lock())
+    };
+    let t0 = Instant::now();
+    let mut pane = FailPane::new(Some(cfg.path().to_path_buf()), Default::default());
+    let gone = Box::new(entry(1, "복사 실패", "x"));
+    assert!(pane.load(Change::Remove(gone), hang, t0));
+    assert!(pane.load(Change::None, || {}, t0 + SLOW_AFTER));
+    while pane.tick().is_none() {
+        std::thread::yield_now();
+    }
+    assert!(pane.loading(), "the removal is not over");
+    drop(held);
+    while pane.tick().is_none() {
+        std::thread::yield_now();
+    }
+    assert!(!pane.loading());
+}

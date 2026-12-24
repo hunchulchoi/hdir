@@ -60,6 +60,26 @@ struct Done {
     failed: Option<String>,
 }
 
+/// What the worker in `slot` sent, if it did: the slot is free then.
+fn received(slot: &mut Option<(Receiver<Done>, Instant)>) -> Option<Done> {
+    let done = match slot.as_ref()?.0.try_recv() {
+        Ok(done) => done,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => {
+            let why: String = t("읽기 중단", "Reading stopped").into();
+            Done {
+                report: Report {
+                    problem: Some(why.clone()),
+                    ..Report::default()
+                },
+                failed: Some(why),
+            }
+        }
+    };
+    *slot = None;
+    Some(done)
+}
+
 #[derive(Default)]
 pub struct FailPane {
     dir: Option<PathBuf>,
@@ -70,8 +90,6 @@ pub struct FailPane {
     shown: Vec<usize>,
     /// Workers alive, of all panes.
     threads: Arc<AtomicUsize>,
-    /// When the worker awaited was started.
-    since: Option<Instant>,
     told_slow: bool,
     /// A position among the entries shown.
     cursor: usize,
@@ -82,9 +100,14 @@ pub struct FailPane {
     /// The entry under the cursor is shown in full.
     inside: bool,
     scroll: usize,
-    rx: Option<Receiver<Done>>,
-    /// A change is on its way: no other until it is done.
-    writing: bool,
+    /// The read awaited, and when it was started.
+    rx: Option<(Receiver<Done>, Instant)>,
+    /// The change awaited: no other until it is done or slow.
+    write: Option<(Receiver<Done>, Instant)>,
+    /// The file was read.
+    read: bool,
+    /// Nothing was read yet: no worker was free.
+    refused: bool,
     /// More was written while reading.
     stale: bool,
     pub full: bool,
@@ -118,7 +141,7 @@ impl FailPane {
         };
         let writes = !matches!(change, Change::None);
         let slow = self.slow(now);
-        if self.writing && !slow {
+        if self.write.is_some() && !slow {
             self.stale = true;
             return !writes;
         }
@@ -127,6 +150,7 @@ impl FailPane {
             return true;
         }
         if self.threads.load(Ordering::SeqCst) >= MAX_THREADS {
+            self.refused = !self.read;
             return false;
         }
         let (send, receive) = mpsc::channel();
@@ -161,9 +185,14 @@ impl FailPane {
             .spawn(work)
         {
             Ok(_) => {
-                self.rx = Some(receive);
-                self.writing = writes;
-                self.since = Some(now);
+                if writes {
+                    // (a read under way would tell of what was before)
+                    self.write = Some((receive, now));
+                    self.rx = None;
+                } else {
+                    self.rx = Some((receive, now));
+                }
+                self.refused = false;
                 self.told_slow = false;
             }
             Err(e) => self.report.problem = Some(e.to_string()),
@@ -172,15 +201,20 @@ impl FailPane {
     }
 
     pub fn loading(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.write.is_some()
     }
 
-    /// Is the worker awaited for longer than it should take?
+    /// Is a worker awaited for longer than it should take?
     fn slow(&self, now: Instant) -> bool {
-        self.rx.is_some()
-            && self
-                .since
-                .is_some_and(|at| now.saturating_duration_since(at) >= SLOW_AFTER)
+        [&self.rx, &self.write]
+            .into_iter()
+            .flatten()
+            .any(|(_, since)| now.saturating_duration_since(*since) >= SLOW_AFTER)
+    }
+
+    /// Nothing was read yet for want of a worker, and one is free now.
+    pub fn waits_for_a_worker(&self) -> bool {
+        self.refused && self.threads.load(Ordering::SeqCst) < MAX_THREADS
     }
 
     /// `true` once, when a worker becomes slow: the screen changes.
@@ -192,24 +226,23 @@ impl FailPane {
 
     /// Something was written since the last read began.
     pub fn take_stale(&mut self) -> bool {
-        self.rx.is_none() && std::mem::take(&mut self.stale)
+        !self.loading() && std::mem::take(&mut self.stale)
     }
 
     /// Take what the worker sent: `None` nothing yet, else why a change
     /// failed, if it did.
     pub fn tick(&mut self) -> Option<Option<String>> {
-        let done = match self.rx.as_ref()?.try_recv() {
-            Ok(done) => done,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Done {
-                report: Report::default(),
-                failed: Some(t("읽기 중단", "Reading stopped").into()),
-            },
+        let done = match received(&mut self.write) {
+            Some(done) => {
+                // (begun before the write ended)
+                self.rx = None;
+                done
+            }
+            None => received(&mut self.rx)?,
         };
-        self.rx = None;
-        self.writing = false;
         // the cursor stays on its entry
         let on = self.current().cloned();
+        self.read = done.report.problem.is_none();
         self.report = done.report;
         self.texts = self
             .report
@@ -239,7 +272,7 @@ impl FailPane {
             .collect();
     }
 
-    fn current(&self) -> Option<&Entry> {
+    pub(crate) fn current(&self) -> Option<&Entry> {
         self.shown
             .get(self.cursor)
             .map(|&i| &self.report.entries[i])
@@ -612,6 +645,11 @@ pub fn render(
         if shown == 0 {
             let empty = if pane.loading() {
                 t("읽는 중…", "Loading…")
+            } else if !pane.read {
+                t(
+                    "아직 읽지 못함 (r: 다시 읽기)",
+                    "Not read yet (r: read again)",
+                )
             } else if !pane.filter.is_empty() {
                 t("일치하는 항목 없음", "Nothing matches")
             } else {
