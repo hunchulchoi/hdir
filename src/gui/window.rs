@@ -360,9 +360,9 @@ impl Gui<'_> {
                 self.gate_ime();
                 self.feed(input::modifier_events(old, input::GuiMods::default()));
             }
-            WindowEvent::Focused(true) => {
+            back @ WindowEvent::Focused(true) => {
                 if let Some(app) = self.session.app() {
-                    app.note_return();
+                    window_returned(&back, app);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -747,6 +747,13 @@ impl ApplicationHandler for Gui<'_> {
     }
 }
 
+/// The window has the focus again.
+fn window_returned(event: &WindowEvent, app: &mut crate::app::App) {
+    if matches!(event, WindowEvent::Focused(true)) {
+        app.note_return();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::fakefont::FakeFont;
@@ -768,6 +775,16 @@ mod tests {
         let mut out = Vec::new();
         super::note_to(&mut out, "글꼴 'x'");
         assert_eq!(out, "hdir-gui: 글꼴 'x'\n".as_bytes());
+    }
+
+    #[test]
+    fn the_focus_coming_back_is_one_return_and_leaving_is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = crate::app::App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        window_returned(&WindowEvent::Focused(false), &mut app);
+        assert_eq!(app.returns, 0);
+        window_returned(&WindowEvent::Focused(true), &mut app);
+        assert_eq!(app.returns, 1);
     }
 
     #[test]

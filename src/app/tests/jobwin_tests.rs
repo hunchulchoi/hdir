@@ -170,20 +170,176 @@ fn esc_hides_the_window_and_the_job_goes_on() {
     );
 }
 
+/// The status row: the last but one.
+fn status_row(app: &mut App) -> String {
+    let text = draw_text(app, 80, 24);
+    let rows: Vec<&str> = text.lines().collect();
+    rows[rows.len() - 2].to_string()
+}
+
 #[test]
-fn a_second_esc_right_after_does_not_cancel() {
+fn after_hiding_no_later_esc_cancels_the_job_and_the_status_says_how_to_look() {
     let (_t, mut app, gate) = held();
     settled(&mut app);
     press(&mut app, KeyCode::Esc);
-    for _ in 0..5 {
-        advance(GUARD - 1);
+    for wait in [500, 2000, 60_000] {
+        advance(wait);
         press(&mut app, KeyCode::Esc);
-        assert!(!cancelling(&app));
+        assert!(!cancelling(&app), "after {wait} ms");
+        let row = status_row(&mut app);
+        assert!(row.contains("Esc") && row.contains("\\ w"), "{row}");
     }
+    // a held key too
+    for _ in 0..20 {
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        advance(30);
+    }
+    assert!(!cancelling(&app));
+    end(&mut app, &gate);
+}
+
+#[test]
+fn the_hint_outlasts_a_progress_line_and_then_goes() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    app.status = Some("복사 중 0/1".into());
+    assert!(status_row(&mut app).contains("\\ w"));
+    advance(5000);
+    app.tick();
+    assert!(status_row(&mut app).contains("복사 중 0/1"));
+    end(&mut app, &gate);
+}
+
+#[test]
+fn another_key_takes_the_hint_away_and_a_cancel_says_its_own() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(status_row(&mut app).contains("\\ w"));
+    leader_w(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(cancelling(&app));
+    let row = status_row(&mut app);
+    assert!(row.contains("취소 중"), "{row}");
+    end(&mut app, &gate);
+}
+
+#[test]
+fn esc_stops_at_a_spared_archive_and_leaves_what_runs_beside_it() {
+    let (tmp, mut app) = timed();
+    app.start_pack(
+        vec![tmp.path().join("src/a.txt")],
+        tmp.path().join("out.zip"),
+        crate::archive::Kind::Zip,
+        false,
+    );
+    advance(AFTER);
+    app.tick_job_window();
     advance(GUARD + 1);
     press(&mut app, KeyCode::Esc);
-    assert!(cancelling(&app), "a later Esc on the panel still cancels");
+    press(&mut app, KeyCode::Down);
+    app.start_checksum_single();
+    let checksum = app.checksum.as_ref().expect("started").cancel.clone();
+    press(&mut app, KeyCode::Esc);
+    assert!(!checksum.load(Ordering::SeqCst));
+    assert!(status_row(&mut app).contains("\\ w"));
+}
+
+#[test]
+fn a_job_that_never_had_a_window_still_cancels_on_esc() {
+    for config in ["", "job_window = false\n"] {
+        let (_t, mut app, gate) = held();
+        let cfg = config_with(config);
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        if !config.is_empty() {
+            advance(AFTER * 4);
+            app.tick();
+        }
+        assert_eq!(app.job_window(), None);
+        press(&mut app, KeyCode::Esc);
+        assert!(cancelling(&app), "{config:?}");
+        end(&mut app, &gate);
+    }
+}
+
+#[test]
+fn a_window_opened_by_hand_also_keeps_esc_off_the_job() {
+    let (_t, mut app, gate) = held();
+    leader_w(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.job_window(), Some(1));
+    press(&mut app, KeyCode::Esc);
+    advance(GUARD * 3);
+    press(&mut app, KeyCode::Esc);
+    assert!(!cancelling(&app));
     end(&mut app, &gate);
+}
+
+#[test]
+fn an_archive_with_a_window_is_not_cancelled_by_esc() {
+    let (tmp, mut app) = timed();
+    app.start_pack(
+        vec![tmp.path().join("src/a.txt")],
+        tmp.path().join("out.zip"),
+        crate::archive::Kind::Zip,
+        false,
+    );
+    advance(AFTER);
+    app.tick_job_window();
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    advance(GUARD * 3);
+    press(&mut app, KeyCode::Esc);
+    let pack = app.pack.as_ref().expect("its end is not looked at yet");
+    assert!(!pack.cancel.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_held_esc_over_the_end_of_a_hidden_job_does_not_cancel_the_next() {
+    let (_t, mut app) = timed();
+    let open = [
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ];
+    let [first, second] = open.clone();
+    app.copy_hook = Some(Arc::new(move |p| {
+        let gate = if p.ends_with("a.txt") {
+            &first
+        } else {
+            &second
+        };
+        while !gate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    let gates = open.map(|open| Gate {
+        open,
+        reached: Arc::default(),
+    });
+    copy(&mut app, "a.txt");
+    app.tick();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    copy(&mut app, "b.txt");
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    gates[0].release();
+    tick_until(&mut app, "job 2", |a| {
+        a.job.as_ref().is_some_and(|j| j.id == 2)
+    });
+    advance(30);
+    press(&mut app, KeyCode::Esc);
+    assert!(!cancelling(&app), "the key was still down");
+    gates[1].release();
+    wait_idle(&mut app);
 }
 
 #[test]
@@ -435,7 +591,13 @@ fn a_permanent_delete_opens_it_and_lists_what_went() {
         let (tmp, mut app) = timed();
         let open = Arc::new(AtomicBool::new(false));
         let gate = open.clone();
+        // the line of a.txt is in once the worker is at b.txt
+        let at_b = Arc::new(AtomicBool::new(false));
+        let reached = at_b.clone();
         app.perm_delete_hook = Some(Arc::new(move |p| {
+            if p.ends_with("b.txt") {
+                reached.store(true, Ordering::SeqCst);
+            }
             while p.ends_with("b.txt") && !gate.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -455,9 +617,7 @@ fn a_permanent_delete_opens_it_and_lists_what_went() {
         assert!(app.job.is_some(), "it started at once, through the line");
         app.tick();
         advance(AFTER);
-        tick_until(&mut app, "a.txt gone", |_| {
-            !tmp.path().join("src/a.txt").exists()
-        });
+        tick_until(&mut app, "at b.txt", |_| at_b.load(Ordering::SeqCst));
         advance(200);
         app.tick();
         assert!(app.job_window().is_some());
@@ -632,4 +792,11 @@ fn a_failed_line_pushed_out_of_the_window_is_still_in_the_failure_window() {
         listed.iter().any(|d| d.starts_with("gone '한 글'.txt")),
         "{listed:?}"
     );
+}
+
+#[test]
+fn a_program_giving_the_terminal_back_is_one_return() {
+    let (_t, mut app) = fixture_job();
+    app.terminal_returned();
+    assert_eq!(app.returns, 1);
 }

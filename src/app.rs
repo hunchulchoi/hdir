@@ -2022,6 +2022,9 @@ pub struct App {
     pub job_window_after: Option<Duration>,
     /// The job window and the lines of the jobs (`app/jobwin_glue.rs`).
     jobwin: jobwin_glue::State,
+    /// How often [`App::note_return`] was called.
+    #[cfg(test)]
+    pub(crate) returns: usize,
     /// Test hook: called after every chunk a local copy writes.
     #[cfg(test)]
     copy_hook: Option<crate::job::ChunkHook>,
@@ -2668,6 +2671,8 @@ impl App {
             ask_guard: Duration::ZERO,
             job_window_after: None,
             jobwin: Default::default(),
+            #[cfg(test)]
+            returns: 0,
             #[cfg(test)]
             copy_hook: None,
             ask_ignore_until: None,
@@ -9235,6 +9240,12 @@ impl App {
                 if let Some(d) = &self.cleanup_delete {
                     d.cancel();
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if self
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| self.panel_esc_spares(j.id))
+                {
+                    self.say_esc_spares();
                 } else if let Some(job) = self.job.as_mut() {
                     job.handle.cancel();
                     job.cancelling = true;
@@ -9247,8 +9258,15 @@ impl App {
                         ));
                     }
                     self.status = Some(told);
-                } else if let Some(id) = self.beside().first().map(|b| b.id) {
+                } else if let Some(id) = self
+                    .beside()
+                    .iter()
+                    .map(|b| b.id)
+                    .find(|id| !self.panel_esc_spares(*id))
+                {
                     self.cancel_beside(id);
+                } else if !self.beside().is_empty() {
+                    self.say_esc_spares();
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -15284,7 +15302,19 @@ impl App {
     /// The user is back (the window has the focus again, a program gave the
     /// terminal back): the wait before a question starts over.
     pub fn note_return(&mut self) {
+        #[cfg(test)]
+        {
+            self.returns += 1;
+        }
         self.last_input = Some((self.mono)());
+    }
+
+    /// A program (editor, shell, ssh login) has given the terminal back.
+    pub fn terminal_returned(&mut self) {
+        // a modifier let go while the program had the terminal was never
+        // reported
+        self.release_modifiers();
+        self.note_return();
     }
 
     /// The running job gets the answer to the question on screen, and only
@@ -16975,7 +17005,8 @@ impl App {
             PreviewView { title, body }
         });
         let notice = self.ask_notice();
-        let status_text = self.status_with_notice(self.status.as_deref());
+        let spared = self.esc_hint();
+        let status_text = self.status_with_notice(spared.as_deref().or(self.status.as_deref()));
         let status_view = status_text.clone().or_else(|| self.leader_status_hint());
         let jump_preview = if self.jump.is_some() && quick {
             preview_view.clone()

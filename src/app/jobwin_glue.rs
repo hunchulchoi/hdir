@@ -8,6 +8,9 @@ use std::collections::HashMap;
 /// over it, except the question of a job.
 pub(super) const WINDOW_BIT: u32 = 1 << 30;
 
+/// How long the status line says why Esc did nothing.
+const HINT: Duration = Duration::from_secs(3);
+
 /// Least time between two batches of lines.
 const BATCH: Duration = Duration::from_millis(100);
 
@@ -24,6 +27,8 @@ struct Watched {
     dismissed: bool,
     /// A failure has brought the window back once.
     reopened: bool,
+    /// It has had a window: the panel's Esc is not for it any more.
+    windowed: bool,
 }
 
 impl Watched {
@@ -36,6 +41,7 @@ impl Watched {
             lines,
             dismissed: false,
             reopened: false,
+            windowed: false,
         }
     }
 }
@@ -48,6 +54,8 @@ pub(super) struct State {
     guard: Option<Instant>,
     drained: Option<Instant>,
     ticked: Option<Instant>,
+    /// Until then the status line says why Esc did nothing.
+    hint_until: Option<Instant>,
 }
 
 impl State {
@@ -127,8 +135,36 @@ impl App {
                 || self.ask_open.is_some())
     }
 
-    /// Keys on their way must not reach the job behind a window that just
-    /// went, nor the one that comes after it.
+    /// Does the panel's Esc leave job `id` alone? Such a job is cancelled
+    /// in its window or in the job list only.
+    pub(super) fn panel_esc_spares(&self, id: JobId) -> bool {
+        self.jobwin.jobs.get(&id).is_some_and(|w| w.windowed)
+    }
+
+    /// Say why Esc did nothing, for a while: progress lines would take the
+    /// status at once.
+    pub(super) fn say_esc_spares(&mut self) {
+        self.jobwin.hint_until = Some((self.mono)() + HINT);
+        self.status = Some(self.esc_spares_msg());
+    }
+
+    fn esc_spares_msg(&self) -> String {
+        let keys = self.jobs_keys();
+        crate::tr!(
+            "Esc는 이 작업을 취소하지 않음 · {keys} 창 열기",
+            "Esc does not cancel this job · {keys} opens its window"
+        )
+    }
+
+    /// The hint, while it is due.
+    pub(super) fn esc_hint(&self) -> Option<String> {
+        self.jobwin
+            .hint_until
+            .filter(|until| (self.mono)() < *until)
+            .map(|_| self.esc_spares_msg())
+    }
+
+    /// A key that was for a job that just ended must not cancel the next.
     fn guard_esc(&mut self) {
         if !self.ask_guard.is_zero() {
             self.esc_guard = Some((self.mono)() + self.ask_guard);
@@ -150,7 +186,17 @@ impl App {
         if self.jobwin.open.is_some_and(|id| !live.contains(&id)) {
             self.jobwin.open = None;
             self.jobwin.guard = None;
+            changed = true;
+        }
+        // hidden or not: a held Esc goes on to whatever starts next
+        let over = |(id, w): (&JobId, &Watched)| w.windowed && !live.contains(id);
+        if self.jobwin.jobs.iter().any(over) {
             self.guard_esc();
+            self.jobwin.hint_until = None;
+            changed = true;
+        }
+        if self.jobwin.hint_until.is_some_and(|until| now >= until) {
+            self.jobwin.hint_until = None;
             changed = true;
         }
         self.jobwin.jobs.retain(|id, _| live.contains(id));
@@ -218,11 +264,12 @@ impl App {
         let Some(id) = due else {
             return false;
         };
-        if let Some(w) = self.jobwin.jobs.get_mut(&id)
-            && w.dismissed
-        {
-            w.dismissed = false;
-            w.reopened = true;
+        if let Some(w) = self.jobwin.jobs.get_mut(&id) {
+            w.windowed = true;
+            if w.dismissed {
+                w.dismissed = false;
+                w.reopened = true;
+            }
         }
         self.jobwin.open = Some(id);
         self.jobwin.guard = (!self.ask_guard.is_zero()).then(|| now + self.ask_guard);
@@ -240,11 +287,13 @@ impl App {
             .as_ref()
             .filter(|j| j.id == id)
             .map(|j| j.handle.lines());
-        self.jobwin
+        let w = self
+            .jobwin
             .jobs
             .entry(id)
-            .or_insert_with(|| Watched::new(now, lines))
-            .dismissed = false;
+            .or_insert_with(|| Watched::new(now, lines));
+        w.dismissed = false;
+        w.windowed = true;
         self.jobwin.open = Some(id);
         self.jobwin.guard = None;
         self.status = None;
@@ -296,7 +345,6 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.put_window_away();
-                self.guard_esc();
                 return;
             }
             KeyCode::Char('q') if plain => {

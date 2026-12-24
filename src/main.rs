@@ -213,10 +213,7 @@ fn run(
             dirty = true;
         }
         if suspended {
-            // a modifier let go while a program had the terminal was never
-            // reported
-            app.release_modifiers();
-            app.note_return();
+            app.terminal_returned();
         }
         dirty |= app.tick();
     }
