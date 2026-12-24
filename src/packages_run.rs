@@ -1167,7 +1167,6 @@ mod tests {
         use super::*;
         use crate::session::{Cmd, Stream, SystemCmd};
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
         struct Sh {
@@ -1183,9 +1182,7 @@ mod tests {
             fn program(&self, sub: &str, name: &str, body: &str) {
                 let d = self.dir.path().join(sub);
                 std::fs::create_dir_all(&d).unwrap();
-                let p = d.join(name);
-                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                crate::testutil::write_script(&d.join(name), &format!("#!/bin/sh\n{body}\n"));
             }
         }
 
