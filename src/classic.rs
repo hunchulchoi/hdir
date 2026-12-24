@@ -183,22 +183,30 @@ pub fn row_icons(
     icons: bool,
     local: impl Fn(SystemTime) -> Option<LocalTime>,
 ) -> String {
-    row_icons_marked(e, false, width, icons, local).0
+    row_icons_marked(e, false, false, width, icons, local).0
+}
+
+/// What goes before a name: the favorite mark, then the icon.
+fn lead_text(e: &Entry, favorite: bool, icons: bool) -> String {
+    let mark = if favorite { crate::favmark::MARK } else { "" };
+    let icon = if icons {
+        crate::icons::icon_for(&e.kind, &e.name, e.mode)
+    } else {
+        ""
+    };
+    format!("{mark}{icon}")
 }
 
 fn row_icons_marked(
     e: &Entry,
     selected: bool,
+    favorite: bool,
     width: usize,
     icons: bool,
     local: impl Fn(SystemTime) -> Option<LocalTime>,
 ) -> (String, Option<usize>) {
     let c = cols(width);
-    let lead = if icons {
-        crate::icons::icon_for(&e.kind, &e.name, e.mode)
-    } else {
-        ""
-    };
+    let lead = &lead_text(e, favorite, icons);
     let mut out = String::new();
     match c.ext {
         Some(ext_w) => {
@@ -439,15 +447,25 @@ pub fn row_cols_marked(
     cols: &Columns,
     local: impl Fn(SystemTime) -> Option<LocalTime>,
 ) -> (String, Option<usize>) {
+    row_cols_starred(e, selected, false, width, icons, cols, local)
+}
+
+/// [`row_cols_marked`] with the favorite mark before the name; the name
+/// column gives it its cells.
+pub fn row_cols_starred(
+    e: &Entry,
+    selected: bool,
+    favorite: bool,
+    width: usize,
+    icons: bool,
+    cols: &Columns,
+    local: impl Fn(SystemTime) -> Option<LocalTime>,
+) -> (String, Option<usize>) {
     if cols.is_default() {
-        return row_icons_marked(e, selected, width, icons, local);
+        return row_icons_marked(e, selected, favorite, width, icons, local);
     }
     let lay = layout(cols, width);
-    let lead = if icons {
-        crate::icons::icon_for(&e.kind, &e.name, e.mode)
-    } else {
-        ""
-    };
+    let lead = &lead_text(e, favorite, icons);
     let has_ext = lay.iter().any(|c| c.0 == Column::Ext);
     let when = (e.kind != EntryKind::Parent)
         .then_some(e.modified)

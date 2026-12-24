@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::assoc::AssocTable;
 use crate::classic::Columns;
 use crate::config::Mode;
+use crate::favmark::{FavMarks, MARK};
 use crate::gitstat::Badge;
 use crate::host_name::{Host, Owners};
 use crate::keymap::{Action, Context, Keymap};
@@ -72,6 +73,8 @@ pub struct View<'a> {
     pub icons: bool,
     /// The Classic column set each panel shows.
     pub columns: [&'a Columns; 2],
+    /// The favorite folders, to mark them; `None` marks nothing.
+    pub favorites: Option<&'a FavMarks>,
     /// The info column right of the panels (HDIR-246); decided by the app.
     pub third: Option<ThirdView<'a>>,
 }
@@ -396,10 +399,41 @@ fn has_rule(e: &Entry, assoc: &AssocTable) -> bool {
     e.kind == EntryKind::File && assoc.find(std::ffi::OsStr::new(&e.name)).is_some()
 }
 
-fn entry_style(e: &Entry, selected: bool, has_rule: bool, theme: &Theme) -> Style {
+/// Whether the folder the panel is in is a favorite. Only this computer's
+/// folders are: a server's `/etc` is not the local one.
+fn in_favorite(panel: &Panel, favorites: Option<&FavMarks>) -> bool {
+    matches!(panel.location, Location::Local) && favorites.is_some_and(|f| f.contains(&panel.cwd))
+}
+
+/// Whether the row is a favorite folder. A list of found files is of this
+/// computer too.
+fn favorite_row(panel: &Panel, e: &Entry, favorites: Option<&FavMarks>) -> bool {
+    matches!(panel.location, Location::Local | Location::List(_))
+        && is_dirlike(e)
+        && favorites.is_some_and(|f| f.contains(&panel.cwd.join(&e.os_name)))
+}
+
+/// `★ ` before the path of a favorite folder.
+fn path_mark(favorite: bool) -> String {
+    if favorite {
+        format!("{MARK} ")
+    } else {
+        String::new()
+    }
+}
+
+fn entry_style(e: &Entry, selected: bool, favorite: bool, has_rule: bool, theme: &Theme) -> Style {
     let base = Style::default().bg(theme.bg);
     if selected {
         return base.fg(theme.selected);
+    }
+    if favorite {
+        let style = base.fg(theme.favorite);
+        return if theme.dir_bold {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
     }
     if is_dirlike(e) || e.kind == EntryKind::Parent {
         let style = base.fg(theme.dir);
@@ -428,7 +462,7 @@ fn entry_style(e: &Entry, selected: bool, has_rule: bool, theme: &Theme) -> Styl
     base.fg(theme.color_for_ext(&e.name).unwrap_or(plain))
 }
 
-fn row_text(e: &Entry, selected: bool, width: usize, icons: bool) -> String {
+fn row_text(e: &Entry, selected: bool, favorite: bool, width: usize, icons: bool) -> String {
     let right = if e.kind == EntryKind::Parent {
         "<UP-DIR>".to_string()
     } else if is_dirlike(e) {
@@ -441,7 +475,14 @@ fn row_text(e: &Entry, selected: bool, width: usize, icons: bool) -> String {
     } else {
         ""
     };
-    let name = format!("{}{lead}{}", if selected { "*" } else { " " }, e.name);
+    // the mark takes the blank before the name, so the columns stay
+    let before = match (selected, favorite) {
+        (true, true) => format!("*{MARK}"),
+        (true, false) => "*".to_string(),
+        (false, true) => MARK.to_string(),
+        (false, false) => " ".to_string(),
+    };
+    let name = format!("{before}{lead}{}", e.name);
     if width < 10 {
         return fit_width(&name, width);
     }
@@ -458,8 +499,10 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
         theme.border
     };
     let mark = side.map_or_else(String::new, |s| format!(" {s} "));
-    let room = (area.width as usize).saturating_sub(4 + mark.width());
-    let title = format!("{mark}{}", title_for(panel, room));
+    // the star is in front of the path, which is cut from the left
+    let star = path_mark(in_favorite(panel, view.favorites));
+    let room = (area.width as usize).saturating_sub(4 + mark.width() + star.width());
+    let title = format!("{mark}{star}{}", title_for(panel, room));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border).bg(theme.bg))
@@ -467,7 +510,12 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = panel_lines(panel, active, assoc, theme, inner, None, icons);
+    let look = RowLook {
+        favorites: view.favorites,
+        classic: None,
+        icons,
+    };
+    let lines = panel_lines(panel, active, assoc, theme, inner, look);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -529,6 +577,14 @@ fn styled_row_line(
     Line::from(spans)
 }
 
+/// How [`panel_lines`] draws its rows.
+struct RowLook<'a> {
+    favorites: Option<&'a FavMarks>,
+    /// Mdir columns, else name + size.
+    classic: Option<&'a Columns>,
+    icons: bool,
+}
+
 /// The visible entry rows of `panel` in `area`, plus its error on the last
 /// row. `classic`: Mdir columns, else name + size; selected rows prefix a red `*`.
 fn panel_lines(
@@ -537,9 +593,13 @@ fn panel_lines(
     assoc: &AssocTable,
     theme: &Theme,
     area: Rect,
-    classic: Option<&Columns>,
-    icons: bool,
+    look: RowLook,
 ) -> Vec<Line<'static>> {
+    let RowLook {
+        favorites,
+        classic,
+        icons,
+    } = look;
     let w = area.width as usize;
     // in a git work tree the last column is the badge column (and only
     // there: elsewhere every row is laid out as before)
@@ -560,13 +620,8 @@ fn panel_lines(
         .map(|(i, e)| {
             let sel = panel.selected.contains(&e.os_name);
             let has_rule = has_rule(e, assoc);
-            let mut style = entry_style(e, sel, has_rule, theme);
-            if classic.is_some() && sel {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            if active && i == panel.cursor {
-                style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
-            }
+            let fav = favorite_row(panel, e, favorites);
+            let entry = e;
             // a list shows each entry's folder after its name, to tell same
             // names apart; the Classic name and extension columns would cut
             // or split that text, so there the status row says the path
@@ -581,11 +636,23 @@ fn panel_lines(
                 e
             };
             let (text, mark_pos) = match classic {
-                Some(cols) => crate::classic::row_cols_marked(e, sel, row_w, icons, cols, |t| {
-                    crate::clock::local(crate::clock::unix_secs(t))
-                }),
-                None => (row_text(e, sel, row_w, icons), sel.then_some(0)),
+                Some(cols) => {
+                    crate::classic::row_cols_starred(e, sel, fav, row_w, icons, cols, |t| {
+                        crate::clock::local(crate::clock::unix_secs(t))
+                    })
+                }
+                None => (row_text(e, sel, fav, row_w, icons), sel.then_some(0)),
             };
+            // never the color alone: a column too narrow for the star
+            // leaves the row as it was
+            let marked = fav && text.contains(MARK);
+            let mut style = entry_style(entry, sel, marked, has_rule, theme);
+            if classic.is_some() && sel {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if active && i == panel.cursor {
+                style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
+            }
             let mut line = styled_row_line(text, mark_pos, style, theme);
             if badges {
                 line.spans.push(badge_span(
@@ -1561,7 +1628,12 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             crate::i18n::t("경로 ", "Path ")
         };
         let side = side_mark(path.label().filter(|_| i == view.active));
-        let room = (r.width as usize).saturating_sub(side.width() + label.width() + 1);
+        // fixed in front: the path after it is cut from the left
+        let star = path_mark(
+            !covered && view.trash[i].is_none() && in_favorite(view.panels[i], view.favorites),
+        );
+        let room =
+            (r.width as usize).saturating_sub(side.width() + label.width() + star.width() + 1);
         let place = match view.trash[i] {
             // the half the preview covers has no path to show
             _ if covered => {
@@ -1582,7 +1654,7 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
         }
         frame.render_widget(
             Paragraph::new(fit_width(
-                &format!(" {side}{label}{place}"),
+                &format!(" {side}{label}{star}{place}"),
                 r.width as usize,
             ))
             .style(style),
@@ -1634,8 +1706,11 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
                         view.assoc,
                         pt,
                         list,
-                        Some(view.columns[i]),
-                        view.icons,
+                        RowLook {
+                            favorites: view.favorites,
+                            classic: Some(view.columns[i]),
+                            icons: view.icons,
+                        },
                     ),
                     p.entries.len(),
                     p.cursor,
@@ -1945,6 +2020,7 @@ mod tests {
         let view = View {
             columns,
             third: None,
+            favorites: None,
             panels: [a, b],
             active,
             status,
@@ -1982,6 +2058,7 @@ mod tests {
         let view = View {
             columns: [&d, &d],
             third: None,
+            favorites: None,
             panels: [a, b],
             active,
             status: None,
@@ -2020,6 +2097,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2456,7 +2534,12 @@ mod tests {
             for classic in [None, Some(&cols)] {
                 for icons in [false, true] {
                     let area = Rect::new(0, 0, w, 8);
-                    let lines = panel_lines(&pa, true, &assoc, &theme, area, classic, icons);
+                    let look = RowLook {
+                        favorites: None,
+                        classic,
+                        icons,
+                    };
+                    let lines = panel_lines(&pa, true, &assoc, &theme, area, look);
                     for l in &lines {
                         let width: usize = l.spans.iter().map(|s| s.content.width()).sum();
                         assert!(width <= w as usize, "w={w}: {width}");
@@ -2851,6 +2934,7 @@ mod tests {
                 &View {
                     columns: [&Columns::default_set(), &Columns::default_set()],
                     third: None,
+                    favorites: None,
                     panels: [&pa, &pb],
                     active: 0,
                     status: None,
@@ -2909,6 +2993,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [a, b],
             active,
             status: None,
@@ -2974,6 +3059,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [a, b],
             active: 0,
             status: None,
@@ -3248,6 +3334,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -3404,6 +3491,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [&a, &b],
             active,
             status: None,
@@ -3617,6 +3705,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -3655,6 +3744,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             quick,
             rule: Rule::TWO,
             panels: [&pa, &pb],
@@ -3913,6 +4003,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             panels: [a, b],
             active: 0,
             status: None,
@@ -4205,6 +4296,7 @@ mod tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third: None,
+            favorites: None,
             quick: false,
             rule: Rule::TWO,
             preview: Some(pv),
@@ -4578,6 +4670,7 @@ mod third_tests {
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
             third,
+            favorites: None,
             quick,
             rule: Rule::TWO,
             panels: [&pa, &pb],
@@ -4763,3 +4856,7 @@ mod third_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ui_fav_tests.rs"]
+mod fav_tests;

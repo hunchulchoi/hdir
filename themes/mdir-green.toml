@@ -2,6 +2,7 @@ name = "mdir-green"
 base = "mdir"
 
 [colors]
+favorite = "#0000AA"
 dir = "#FFFFFF"
 dir_bold = true
 bg = "#00AA00"

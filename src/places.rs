@@ -3,8 +3,11 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
+
+use crate::favmark::FavMarks;
 
 /// How many visited folders the history keeps.
 pub const HISTORY_CAP: usize = 50;
@@ -128,7 +131,21 @@ pub const HOT_NUMBERS: usize = 9;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hotlist {
     entries: Vec<HotEntry>,
+    marks: MarksCache,
 }
+
+/// [`Hotlist::marks`] once built; emptied when the folders change. It is
+/// derived from the entries, so it takes no part in comparing lists.
+#[derive(Debug, Clone, Default)]
+struct MarksCache(OnceLock<Arc<FavMarks>>);
+
+impl PartialEq for MarksCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MarksCache {}
 
 impl Hotlist {
     /// Keeps the order; a folder listed twice stays at its first place.
@@ -174,6 +191,15 @@ impl Hotlist {
         tracked.unwrap_or(track).min(last)
     }
 
+    /// The folders to mark in lists (see [`crate::favmark`]).
+    pub fn marks(&self) -> Arc<FavMarks> {
+        let built = self
+            .marks
+            .0
+            .get_or_init(|| Arc::new(FavMarks::build(&self.entries)));
+        Arc::clone(built)
+    }
+
     pub fn entries(&self) -> &[HotEntry] {
         &self.entries
     }
@@ -203,6 +229,7 @@ impl Hotlist {
             return false;
         }
         self.entries.push(HotEntry::pair(left, right, label));
+        self.marks = Default::default();
         true
     }
 
@@ -217,6 +244,7 @@ impl Hotlist {
             return false;
         }
         self.entries.push(HotEntry::dir(path, label));
+        self.marks = Default::default();
         true
     }
 
@@ -237,6 +265,7 @@ impl Hotlist {
             return None;
         }
         let e = self.entries.remove(index);
+        self.marks = Default::default();
         self.normalize(0);
         Some(e)
     }
@@ -1366,6 +1395,26 @@ mod tests {
             "[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"1\"\n\n[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"2\"\n",
         );
         assert!(w.len() == 1 && !w[0].contains('\n'), "{w:?}");
+    }
+
+    #[test]
+    fn marks_are_built_once_until_the_favorites_change() {
+        let has = |l: &Hotlist, p: &str| l.marks().contains(Path::new(p));
+        let mut l = Hotlist::from_entries(vec![HotEntry::dir("/a", None)]);
+        let first = l.marks();
+        assert!(std::sync::Arc::ptr_eq(&first, &l.marks()));
+        assert!(has(&l, "/a"));
+        // a label and a separator do not change which folders there are
+        l.set_label(0, Some("x"));
+        assert!(std::sync::Arc::ptr_eq(&first, &l.marks()));
+        assert!(l.add(Path::new("/b"), None) && has(&l, "/b"));
+        assert!(l.add_pair(Path::new("/c"), Path::new("/d"), None));
+        assert!(has(&l, "/c") && has(&l, "/d"));
+        l.remove(0);
+        assert!(!has(&l, "/a") && has(&l, "/b"));
+        // the cache is no part of what makes two lists equal
+        let fresh = Hotlist::from_entries(l.entries().to_vec());
+        assert_eq!(fresh, l);
     }
 }
 
