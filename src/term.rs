@@ -771,6 +771,66 @@ fn flush_input(fd: std::os::fd::RawFd) {
     unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
 }
 
+/// Run a program that does its own job control (a shell) and take the
+/// terminal back after it: such a shell makes its own process group the
+/// terminal's foreground one, and one that is killed leaves it so. hdir would
+/// then be stopped (`SIGTTOU`) as it sets the terminal up again. A Ctrl+\ to
+/// a shell without job control, which shares hdir's group, does not end hdir.
+#[cfg(unix)]
+pub fn keeping_the_terminal<R>(f: impl FnOnce() -> R) -> R {
+    use std::os::fd::AsRawFd;
+    extern "C" fn nothing(_: libc::c_int) {}
+    let tty = std::fs::File::open("/dev/tty").ok();
+    let held = tty.as_ref().is_some_and(|t| {
+        // SAFETY: only ask about this process and a descriptor
+        unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() }
+    });
+    // a handler, not `SIG_IGN`: the program gets the default back at `exec`
+    // SAFETY: a zeroed sigaction with a handler that does nothing
+    let quit = unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut act.sa_mask);
+        act.sa_flags = libc::SA_RESTART;
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGQUIT, &act, &mut old);
+        old
+    };
+    let out = f();
+    put_back(libc::SIGQUIT, &quit);
+    if held && let Some(tty) = tty {
+        take_foreground(tty.as_raw_fd());
+    }
+    out
+}
+
+/// Windows: a Ctrl+C in the console reaches every program of it, and would
+/// end hdir with the shell's command.
+#[cfg(not(unix))]
+pub fn keeping_the_terminal<R>(f: impl FnOnce() -> R) -> R {
+    let _held = ChildInterrupts::hold();
+    f()
+}
+
+/// Make hdir's process group the foreground one of the terminal `fd`.
+#[cfg(unix)]
+fn take_foreground(fd: std::os::fd::RawFd) {
+    // SAFETY: `SIGTTOU` is blocked on this thread around the call, which
+    // would otherwise stop a background process; the mask is put back
+    unsafe {
+        if libc::tcgetpgrp(fd) == libc::getpgrp() {
+            return;
+        }
+        let mut ttou: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut ttou);
+        libc::sigaddset(&mut ttou, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut before);
+        libc::tcsetpgrp(fd, libc::getpgrp());
+        libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+    }
+}
+
 /// Temporarily leave the TUI, run `f` (e.g. `$EDITOR`), then re-enter and clear.
 pub fn suspend<T>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,

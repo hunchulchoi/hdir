@@ -1297,3 +1297,122 @@ fn a_config_folder_that_does_not_answer_does_not_keep_hdir_from_starting() {
     let all = std::fs::read_dir(home.path(".config/hdir")).unwrap();
     assert_eq!(all.count(), 4, "nothing else was written");
 }
+
+// ---- HDIR-349: a shell that has the terminal for a while ----
+
+/// `\ !`: hdir with `shell` as the person's shell, the shell opened.
+fn open_shell(home: &Home, shell: &Path, ignore_hup: bool) -> Pty {
+    let mut cmd = home.hdir("cwd");
+    cmd.env("SHELL", shell);
+    let mut p = spawn(cmd, ignore_hup).drawn();
+    p.send(b"\\");
+    p.drain(Duration::from_millis(600));
+    p.send(b"!");
+    p
+}
+
+/// Back on hdir's screen, alive and answering: then quit.
+fn quits_after_the_shell(p: &mut Pty, home: &Home) {
+    p.drain(Duration::from_secs(1));
+    assert!(p.running(), "ended with the shell");
+    p.send(b"q");
+    p.ended_cleanly(home);
+}
+
+#[test]
+fn a_shell_gets_the_folder_and_its_mark_and_hdir_comes_back() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "printf '%s|%s' \"$HDIR_SUBSHELL\" \"$(pwd)\" > '{}'; exit 3",
+            home.path("told").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    p.wait_for("the shell", |_| home.path("told").exists());
+    quits_after_the_shell(&mut p, &home);
+    let told = std::fs::read_to_string(home.path("told")).unwrap();
+    assert!(told.starts_with("1|"), "{told}");
+    assert!(told.ends_with("/work"), "{told}");
+}
+
+/// An interactive shell makes itself the foreground group; one that is killed
+/// leaves it so, and hdir must take the terminal back.
+#[test]
+fn a_shell_that_is_killed_leaves_the_terminal_to_hdir() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "exec /bin/bash --norc --noprofile -i -c ': > \"{}\"; kill -9 $$'",
+            home.path("killed").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    p.wait_for("the shell", |_| home.path("killed").exists());
+    quits_after_the_shell(&mut p, &home);
+}
+
+#[test]
+fn ctrl_c_and_ctrl_z_belong_to_the_shell() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    for rc in [".bash_profile", ".bashrc"] {
+        std::fs::write(home.path(rc), "PS1='sub$ '\n").unwrap();
+    }
+    let mut p = open_shell(&home, Path::new("/bin/bash"), false);
+    p.wait_text("sub$ ");
+    let mut mark = 0;
+    // waits for the output, not for the echo of what was typed
+    let mut ran = |p: &mut Pty, before: &[u8]| {
+        p.send(before);
+        mark += 1;
+        p.send(format!("echo do''ne{mark}\r").as_bytes());
+        p.wait_text(&format!("done{mark}"));
+    };
+    for key in [b"\x03", b"\x1a"] {
+        p.send(b"sleep 100\r");
+        p.drain(Duration::from_millis(800));
+        ran(&mut p, key);
+        assert!(p.running(), "hdir ended by {key:?}");
+    }
+    // Ctrl+\, then the stopped one comes back and is ended
+    p.send(b"fg\r");
+    p.drain(Duration::from_millis(800));
+    ran(&mut p, b"\x1c");
+    p.send(b"exit\r");
+    quits_after_the_shell(&mut p, &home);
+}
+
+#[test]
+fn a_sigterm_during_a_shell_ends_hdir_after_it() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "printf shell-is-on; sleep 3; : > '{}'",
+            home.path("shell-ended").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    p.wait_text("shell-is-on");
+    p.signal(libc::SIGTERM);
+    p.ended_cleanly(&home);
+    assert!(home.path("shell-ended").exists(), "the shell was cut short");
+}
+
+#[test]
+fn a_terminal_closed_under_a_shell_ends_hdir_after_it() {
+    let home = Home::new();
+    let shell = home.script("shell-here", "trap '' HUP; printf shell-is-on; sleep 3");
+    let mut p = open_shell(&home, &shell, true);
+    p.wait_text("shell-is-on");
+    p.close();
+    p.ended_cleanly(&home);
+}

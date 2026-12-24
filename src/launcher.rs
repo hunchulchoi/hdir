@@ -301,6 +301,12 @@ pub trait Launcher: Send + Sync {
         self.run_shell(argv, cwd)
     }
 
+    /// Print one line on the terminal a program is about to take over.
+    fn say(&self, line: &str) {
+        // `writeln!`, not `println!`: the terminal can be gone
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+
     /// Show `[exit code N]` plus the key prompt and wait for a key.
     fn wait_key_after(&self, _code: i32) {
         self.wait_key();

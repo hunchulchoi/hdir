@@ -428,6 +428,24 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
     tty_argv(t, cwd, cmd.as_bytes(), b" && {\n")
 }
 
+/// The exit status of [`remote_login_shell_argv`] for a folder that is gone.
+pub const NO_FOLDER_EXIT: i32 = 97;
+
+/// `ssh -t` argv that opens the user's own login shell on the host, in `cwd`
+/// (HDIR-349). Without the folder no shell starts.
+pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
+    let script = cat(&[
+        b"cd -- ",
+        &sh_quote(cwd),
+        format!(" || exit {NO_FOLDER_EXIT}; ").as_bytes(),
+        crate::subshell::ENV.as_bytes(),
+        b"=1; export ",
+        crate::subshell::ENV.as_bytes(),
+        b"; exec \"${SHELL:-/bin/sh}\" -l",
+    ]);
+    tty_login_argv(t, &script)
+}
+
 /// Like [`remote_shell_argv`], but a `cwd` that is gone does not stop the
 /// command: it runs from the login folder (a monitor has no use for the
 /// folder).
@@ -442,6 +460,12 @@ pub fn remote_tty_argv_bytes(t: &SshTarget, cwd: &[u8], cmd: &[u8]) -> Vec<OsStr
 }
 
 fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &[u8], join: &[u8]) -> Vec<OsString> {
+    let script = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd, b"\n}"]);
+    tty_login_argv(t, &script)
+}
+
+/// `ssh -t` argv that has the host's `sh` run `script` on a terminal.
+fn tty_login_argv(t: &SshTarget, script: &[u8]) -> Vec<OsString> {
     let mut v = vec![os("ssh")];
     control_args(t, &mut v);
     net_opts(&mut v);
@@ -449,8 +473,7 @@ fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &[u8], join: &[u8]) -> Vec<OsString>
     v.push(os("-t"));
     v.push(os("--"));
     v.push(os(&t.host));
-    let remote = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd, b"\n}"]);
-    v.push(os_from_bytes(login_safe(&remote)));
+    v.push(os_from_bytes(login_safe(script)));
     v
 }
 
@@ -3454,5 +3477,55 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
             .unwrap();
         assert!(!st.success());
         assert!(!dir.join("f.sh").exists());
+    }
+}
+
+#[cfg(test)]
+mod login_shell_tests {
+    use super::*;
+
+    fn target() -> SshTarget {
+        SshTarget {
+            host: "u@h".into(),
+            port: Some(2222),
+            control_path: PathBuf::from("/c/cm-1"),
+        }
+    }
+
+    /// The command as the server's `sh` gets it.
+    fn script(cwd: &[u8]) -> Vec<u8> {
+        let argv = remote_login_shell_argv(&target(), cwd);
+        login_unwrap(argv.last().unwrap().as_encoded_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_users_login_shell_runs_on_a_tty_in_the_folder() {
+        let argv = remote_login_shell_argv(&target(), b"/srv");
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.iter().any(|a| a == "-t"));
+        assert!(!argv.iter().any(|a| a == "BatchMode=yes"));
+        let n = argv.len();
+        assert_eq!(argv[n - 3], "--");
+        assert_eq!(argv[n - 2], "u@h");
+        assert_eq!(
+            String::from_utf8(script(b"/srv")).unwrap(),
+            "cd -- '/srv' || exit 97; HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
+        );
+    }
+
+    #[test]
+    fn an_odd_folder_name_stays_one_word() {
+        for name in [
+            &b"/a b"[..],
+            "/한글".as_bytes(),
+            b"/it's \"x\"",
+            b"/new\nline",
+            b"-dash",
+            b"/$(touch x)`y`;z",
+        ] {
+            let s = script(name);
+            let want = [b"cd -- ".as_slice(), &sh_quote(name), b" || exit 97;"].concat();
+            assert!(s.starts_with(&want), "{:?}", String::from_utf8_lossy(&s));
+        }
     }
 }

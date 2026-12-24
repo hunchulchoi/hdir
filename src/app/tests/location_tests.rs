@@ -95,8 +95,17 @@ fn the_leader_opens_the_list_for_the_active_panel() {
 fn the_f9_menu_and_the_palette_open_it_too() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(9));
+    // the last but one: "open a shell here" is below it
     press(&mut app, KeyCode::End);
-    assert!(items(&app).last().unwrap().contains("드라이브·서버"));
+    press(&mut app, KeyCode::Up);
+    assert!(
+        items(&app)
+            .iter()
+            .rev()
+            .nth(1)
+            .unwrap()
+            .contains("드라이브·서버")
+    );
     press(&mut app, KeyCode::Enter);
     assert!(title(&app).starts_with("왼쪽"));
     press(&mut app, KeyCode::Esc);
