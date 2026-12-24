@@ -7,8 +7,12 @@
 //! go to the bin, and stops when the sink says no.
 //!
 //! Not known this way: an item larger than the bin takes. The Shell says of
-//! one, too, that it can go there. So it is measured before, against the
-//! limit that Windows keeps for the user and the volume.
+//! one, too, that it can go there. Then it asks in a window of its own whether
+//! to delete it for good, and hdir would wait for that (without
+//! `FOF_WANTNUKEWARNING` it does not even ask). And of items that are too much
+//! together the last push the first ones out of the bin, silently. So all are
+//! measured before, against the limit that Windows keeps for the user and the
+//! volume. (Measured on Windows Server 2025 with a limit of 100 MB.)
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -60,8 +64,8 @@ impl Fate {
 /// until it is `enough`. Links are not followed. What cannot be read in a
 /// folder is not counted.
 ///
-/// How Windows counts is not known. This is the size that a program reads: a
-/// sparse or compressed file that would go in may be refused.
+/// Windows counts the same way: all files of a folder, and a sparse one with
+/// the size that a program reads (measured).
 fn size_until(path: &Path, enough: u64) -> Result<u64, String> {
     let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
     if !meta.is_dir() {
@@ -97,7 +101,8 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// The least that Windows gives a bin by itself, of `total` bytes.
+    /// The least that Windows gives a bin by itself, of `total` bytes: it is
+    /// 10% of the first 40 GB and 5% of the rest (seen on three volumes).
     fn guess(volume: String, total: u64) -> Limit {
         Limit {
             volume,
@@ -494,7 +499,7 @@ mod win {
             });
         }
         match (root, space) {
-            (Some(root), Some((_, total))) => {
+            (Some(root), Some(total)) => {
                 let name = name.unwrap_or_else(|| String::from_utf16_lossy(&root));
                 Ok(Limit::guess(name, total))
             }
@@ -560,17 +565,21 @@ mod win {
         Some(name.trim_end_matches('\\').into())
     }
 
-    /// Free and all bytes of the volume at `root`.
-    pub(super) fn space(root: &[u16]) -> Option<(u64, u64)> {
+    /// All bytes of the volume at `root`.
+    pub(super) fn space(root: &[u16]) -> Option<u64> {
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
         debug_assert_eq!(root.last(), Some(&0));
-        let (mut free, mut total) = (0u64, 0u64);
-        // SAFETY: `root` ends in a NUL, and both numbers are written before
-        // the call is over.
+        let mut total = 0u64;
+        // SAFETY: `root` ends in a NUL, and only `total` is written.
         let found = unsafe {
-            GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+            GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                &mut total,
+                std::ptr::null_mut(),
+            )
         };
-        (found != 0 && total > 0).then_some((free, total))
+        (found != 0 && total > 0).then_some(total)
     }
 
     /// Where `path` is. The folder is followed, the item itself is not: it
@@ -831,69 +840,12 @@ mod tests {
         assert_eq!(plain.len(), 38);
         let exact = tmp.path().canonicalize().unwrap();
         assert_eq!(of(&exact), Some(plain.clone()));
-        let (free, total) = win::space(&win::root(&exact).unwrap()).unwrap();
-        assert!(0 < free && free < total);
+        let total = win::space(&win::root(&exact).unwrap()).unwrap();
         let limit = win::limit(&exact.join("a")).unwrap();
         assert_eq!(limit.volume, plain);
         assert!(0 < limit.bytes && limit.bytes <= total, "{limit:?}");
         // there is no such place
         assert!(win::limit(Path::new(r"\\?\UNC\no.invalid\x\a")).is_err());
-    }
-
-    /// Not a test: what does Windows do with a file larger than the bin?
-    /// It may empty the bin for it. So it runs only when asked for by name
-    /// and with `HDIR_MEASURE_BIN=1`, and only with an empty bin.
-    ///
-    /// `cargo test --lib measure_a_file_larger_than_the_bin -- --ignored --nocapture`
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "may empty the real Recycle Bin"]
-    fn measure_a_file_larger_than_the_bin() {
-        if std::env::var_os("HDIR_MEASURE_BIN").is_none_or(|v| v != "1") {
-            println!("not run: HDIR_MEASURE_BIN is not 1");
-            return;
-        }
-        let store = crate::trash::system_store();
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
-        let limit = win::limit(&dir.join("a")).unwrap();
-        assert!(!limit.guessed, "the limit is not known: {limit:?}");
-        println!("{limit:?}");
-        let size = limit.bytes + (1 << 20);
-        for sparse in [true, false] {
-            let held = store.list().unwrap();
-            assert!(held.is_empty(), "the bin holds {} items", held.len());
-            let (free, _) = win::space(&win::root(&dir).unwrap()).unwrap();
-            if !sparse && free < size.saturating_mul(2) {
-                println!("not sparse: not run, only {free} bytes are free");
-                continue;
-            }
-            let file = dir.join(format!("hdir-measure-{}-{sparse}", std::process::id()));
-            std::fs::write(&file, "").unwrap();
-            if sparse {
-                let made = std::process::Command::new("fsutil")
-                    .args(["sparse", "setflag"])
-                    .arg(for_the_shell(&file.to_string_lossy()))
-                    .output()
-                    .unwrap();
-                assert!(made.status.success(), "{made:?}");
-            }
-            let open = std::fs::File::options().write(true).open(&file).unwrap();
-            open.set_len(size).unwrap();
-            drop(open);
-            let said = win::recycle_exact(std::slice::from_ref(&file));
-            let now = store.list().unwrap();
-            println!("sparse {sparse}, {size} bytes: {said:?}");
-            println!("  still there: {}", file.symlink_metadata().is_ok());
-            println!("  in the bin: {}", now.len());
-            // (it was empty: this is the file)
-            let ours = |e: &&crate::trash::TrashEntry| {
-                e.original_path()
-                    .is_some_and(|p| p.file_name() == file.file_name())
-            };
-            let ours: Vec<_> = now.iter().filter(ours).cloned().collect();
-            store.purge(&ours).unwrap();
-        }
     }
 
     /// A shell for which `flags` and `ends` say what happens to each path.

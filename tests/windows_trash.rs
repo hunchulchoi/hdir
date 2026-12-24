@@ -153,7 +153,7 @@ fn a_junction_goes_and_what_it_leads_to_stays() {
 }
 
 /// Once a bin was used, Windows has noted how much it takes. (Nothing that is
-/// too large is tried here: Windows might empty the bin to make room.)
+/// too large is tried here: Windows would ask in a window, and wait.)
 #[test]
 #[ignore = "uses the real Recycle Bin"]
 fn the_limit_of_the_bin_is_known() {
