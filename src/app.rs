@@ -463,6 +463,27 @@ struct ConnectJob {
     socket: Option<Option<PathBuf>>,
     /// Set when the attempt is given up: its worker stops waiting.
     cancel: Arc<AtomicBool>,
+    /// Why this connection shares nothing, when hdir's socket cannot be used.
+    unshared: Option<String>,
+}
+
+impl ConnectJob {
+    /// Go on as the login left it. A session that is there keeps its socket,
+    /// so only a new one can do without.
+    fn take_sharing(&mut self, sharing: session::Sharing) -> Result<(), String> {
+        let session::Sharing::Without(why) = sharing else {
+            return Ok(());
+        };
+        if matches!(self.kind, ConnectKind::Reconnect(_)) {
+            return Err(crate::tr!(
+                "{why}. 서버를 다시 선택해 연결하세요",
+                "{why}. Pick the server again to connect"
+            ));
+        }
+        self.target = self.target.without_sharing();
+        self.unshared = Some(why);
+        Ok(())
+    }
 }
 
 /// Whether another hdir was starting the master of `job`, and has made it
@@ -495,6 +516,8 @@ enum ConnectMsg {
         idx: usize,
         attempt: u64,
         result: Result<ConnectDone, String>,
+        /// Said with the connection: it shares nothing, and why.
+        note: Option<String>,
     },
 }
 
@@ -8428,6 +8451,7 @@ impl App {
             target,
             socket: None,
             cancel: Arc::clone(&self.connect_cancel[idx]),
+            unshared: None,
         };
         self.connecting[idx] = Some(job.attempt);
         self.connect_host[idx] = job.target.host.clone();
@@ -8451,12 +8475,15 @@ impl App {
         std::thread::spawn(move || {
             let (idx, attempt) = (job.idx, job.attempt);
             if !authed {
-                if let Err(e) = session::ensure_control_dir(&job.target.control_path) {
+                if remote::uses_master(&job.target)
+                    && let Err(e) = session::ensure_control_dir(&job.target.control_path)
+                {
                     let result = Err(crate::tr!("소켓 디렉터리: {e}", "Socket directory: {e}"));
                     let _ = tx.send(ConnectMsg::Done {
                         idx,
                         attempt,
                         result,
+                        note: None,
                     });
                     return;
                 }
@@ -8468,12 +8495,14 @@ impl App {
                         }
                     } else if let Err(e) =
                         session::start_master_without_a_terminal(&*cmd, &job.target, &job.cancel)
+                            .and_then(|sharing| job.take_sharing(sharing))
                     {
                         let result = Err(e);
                         let _ = tx.send(ConnectMsg::Done {
                             idx,
                             attempt,
                             result,
+                            note: None,
                         });
                         return;
                     }
@@ -8495,7 +8524,12 @@ impl App {
             // Without a master every command logs in again on its own, which
             // only works with keys: say so when that is what failed.
             let result = result.map_err(|e| {
-                if remote::uses_master(&job.target) {
+                if let Some(why) = &job.unshared {
+                    crate::tr!(
+                        "{e} · 연결 공유를 쓸 수 없어 키 인증(ssh-agent)이 필요함: {why}",
+                        "{e} · key auth (ssh-agent) is required without connection sharing: {why}"
+                    )
+                } else if !job.target.control_path.as_os_str().is_empty() {
                     e
                 } else {
                     crate::tr!(
@@ -8503,10 +8537,12 @@ impl App {
                     )
                 }
             });
+            let note = job.unshared.filter(|_| result.is_ok());
             let _ = tx.send(ConnectMsg::Done {
                 idx,
                 attempt,
                 result,
+                note,
             });
         });
     }
@@ -8614,16 +8650,21 @@ impl App {
             } // else superseded
         };
         let cmd = Arc::clone(&self.cmd);
+        let mut job = job;
         let mut result: EditResult = Err(crate::i18n::t("실행되지 않음", "Not run").into());
         let discard = Arc::clone(&self.discard_input);
+        // (see `ConnectJob::take_sharing`)
+        let alone = matches!(job.kind, ConnectKind::New { .. });
         let outcome = suspend(&mut || {
             discard();
             result = session::start_master_at(
                 &*cmd,
                 &job.target,
                 job.socket.clone(),
+                alone,
                 &mut std::io::stderr(),
-            );
+            )
+            .and_then(|sharing| job.take_sharing(sharing));
             result.clone()
         });
         match (outcome, result) {
@@ -8674,6 +8715,7 @@ impl App {
                     idx,
                     attempt,
                     result,
+                    note,
                 } => {
                     if self.connecting[idx] != Some(attempt) {
                         continue;
@@ -8692,6 +8734,14 @@ impl App {
                             self.status =
                                 Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"))
                         }
+                    }
+                    if let Some(why) = note {
+                        let why = crate::search_view::clean(&why);
+                        let so_far = self.status.take().unwrap_or_default();
+                        self.status = Some(crate::tr!(
+                            "{so_far} · 연결 공유 안 함: {why}",
+                            "{so_far} · not shared: {why}"
+                        ));
                     }
                 }
             }
@@ -18203,6 +18253,7 @@ mod tests {
         app.connecting[1] = Some(7);
         app.pending_master.push_back(ConnectJob {
             cancel: Default::default(),
+            unshared: None,
             socket: None,
             idx: 1,
             attempt: 7,
@@ -19843,6 +19894,7 @@ mod tests {
             }));
             app.pending_master.push_back(ConnectJob {
                 cancel: Default::default(),
+                unshared: None,
                 socket: None,
                 idx: 0,
                 attempt: 0,
@@ -34707,13 +34759,129 @@ mod tests {
             alt(&mut app, 2);
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
-            std::thread::sleep(Duration::from_secs(1));
+            crate::ssh_socket::until_waited_for(&sock);
             app.tick();
             assert!(app.is_connecting() && !app.has_pending_master());
             f.master_up.store(true, Ordering::SeqCst);
             drop(other);
             wait_remote(&mut app);
             assert!(app.panels[1].location.is_remote(), "{:?}", app.status);
+            assert!(f.interactive.lock().unwrap().is_empty());
+        }
+
+        /// A regular file sits where the socket is to be.
+        #[cfg(unix)]
+        fn blocked_socket(app: &mut App, f: &FakeSsh) -> (TempDir, PathBuf) {
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            app.control_path = dir.path().join("cm-%C");
+            let sock = dir.path().join("cm-0a");
+            std::fs::write(&sock, "x").unwrap();
+            *f.socket.lock().unwrap() = Some(sock.clone());
+            (dir, sock)
+        }
+
+        /// Every command after the login turns sharing off, and the status
+        /// says so.
+        #[cfg(unix)]
+        fn assert_connected_alone(app: &App, f: &FakeSsh) {
+            assert!(app.panels[1].location.is_remote(), "{:?}", app.status);
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains("cm-0a") && !said.contains('\n'), "{said}");
+            let calls = f.calls.lock().unwrap();
+            let none = "ControlPath=none".to_string();
+            assert!(calls.iter().all(|a| a.contains(&none)), "{calls:?}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_blocked_socket_connects_without_sharing_after_a_terminal_login() {
+            let (_t, mut app, f) = env_with(false);
+            let (_d, _sock) = blocked_socket(&mut app, &f);
+            connect_prod(&mut app);
+            assert!(app.has_pending_master(), "{:?}", app.status);
+            run_master_ok(&mut app);
+            wait_remote(&mut app);
+            assert_eq!(f.interactive.lock().unwrap().len(), 1);
+            assert_connected_alone(&app, &f);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_blocked_socket_connects_without_sharing_without_a_terminal() {
+            let (_t, mut app, f) = env_with(false);
+            let (_d, _sock) = blocked_socket(&mut app, &f);
+            app.log_in_without_a_terminal();
+            // (with keys the check of a session that shares nothing works, too)
+            connect_prod(&mut app);
+            assert!(f.interactive.lock().unwrap().is_empty());
+            assert_connected_alone(&app, &f);
+        }
+
+        /// Keys are needed then: a login that worked with a password does not
+        /// help the commands after it.
+        #[cfg(unix)]
+        #[test]
+        fn without_sharing_and_without_keys_the_failure_says_both() {
+            let (_t, mut app, f) = env_with(false);
+            let (_d, _sock) = blocked_socket(&mut app, &f);
+            script(&f, |a| {
+                a.iter().any(|x| x == "uname -s").then(|| CmdOutput {
+                    code: Some(255),
+                    stdout: Vec::new(),
+                    stderr: b"Permission denied (password).\n".to_vec(),
+                })
+            });
+            connect_prod(&mut app);
+            run_master_ok(&mut app);
+            wait_remote(&mut app);
+            assert!(!app.panels[1].location.is_remote());
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains("cm-0a"), "{said}");
+            assert!(
+                !said.contains("ssh on this OS") && !said.contains("이 OS"),
+                "{said}"
+            );
+        }
+
+        /// It has no socket whose folder would have to be made.
+        #[cfg(unix)]
+        #[test]
+        fn a_session_without_sharing_reconnects() {
+            let (_t, mut app, f) = env_with(false);
+            let (_d, _sock) = blocked_socket(&mut app, &f);
+            app.log_in_without_a_terminal();
+            connect_prod(&mut app);
+            f.down.store(true, Ordering::SeqCst);
+            app.reload_panel(1, None);
+            wait_remote(&mut app);
+            f.down.store(false, Ordering::SeqCst);
+            f.master_up.store(false, Ordering::SeqCst);
+            press(&mut app, KeyCode::Enter);
+            wait_remote(&mut app);
+            assert!(app.panels[1].error.is_none(), "{:?}", app.status);
+        }
+
+        /// The session holds its socket: it is not swapped for one without.
+        #[cfg(unix)]
+        #[test]
+        fn a_reconnect_with_a_blocked_socket_says_to_connect_again() {
+            let (_t, mut app, f) = env();
+            let (_d, sock) = blocked_socket(&mut app, &f);
+            std::fs::remove_file(&sock).unwrap();
+            connect_prod(&mut app);
+            f.down.store(true, Ordering::SeqCst);
+            app.reload_panel(1, None);
+            wait_remote(&mut app);
+            f.down.store(false, Ordering::SeqCst);
+            f.master_up.store(false, Ordering::SeqCst);
+            std::fs::write(&sock, "x").unwrap();
+            press(&mut app, KeyCode::Enter);
+            wait_remote(&mut app);
+            run_master_ok(&mut app);
+            wait_remote(&mut app);
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains("cm-0a"), "{said}");
+            assert!(said.contains("다시") || said.contains("again"), "{said}");
             assert!(f.interactive.lock().unwrap().is_empty());
         }
 

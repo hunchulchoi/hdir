@@ -1268,6 +1268,35 @@ pub fn master_alive(cmd: &dyn Cmd, t: &SshTarget) -> bool {
     cmd.run(&check_argv(t)).code == Some(0)
 }
 
+/// How a login that worked left the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Over a master (or as this OS always does it).
+    Shared,
+    /// hdir's socket cannot be used: go on without one. Why, in one line.
+    Without(String),
+}
+
+/// A start that is to do without sharing, for `why`: with no `login` made
+/// yet, that of a connection of its own.
+#[cfg(unix)]
+fn without_sharing(
+    why: String,
+    logged_in: bool,
+    login: impl FnOnce() -> Result<Sharing, String>,
+) -> Result<Sharing, String> {
+    if !logged_in {
+        login().map_err(|e| {
+            if e == cancelled_msg() {
+                e
+            } else {
+                format!("{e}\n{why}")
+            }
+        })?;
+    }
+    Ok(Sharing::Without(why))
+}
+
 /// Start the master where nothing can be typed (the window): keys only. ssh
 /// fails at once instead of asking for a password or a host key. For a
 /// worker: another hdir that starts the same master is waited for, until
@@ -1276,7 +1305,7 @@ pub fn start_master_without_a_terminal(
     cmd: &dyn Cmd,
     t: &SshTarget,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Sharing, String> {
     let mut argv = master_argv(t);
     // ssh takes the first value of an option: ahead of everything else
     argv.splice(1..1, ["-o", "BatchMode=yes"].map(OsString::from));
@@ -1286,9 +1315,18 @@ pub fn start_master_without_a_terminal(
         let terms = crate::ssh_socket::Terms {
             wait,
             socket: None,
-            first_check: CMD_TIMEOUT,
+            check: CMD_TIMEOUT,
         };
-        crate::ssh_socket::guarded_start(cmd, t, argv, terms, cancel, |a| cmd.run_detaching(a))?
+        match crate::ssh_socket::guarded_start(cmd, t, argv, terms, cancel, |a| {
+            cmd.run_detaching(a)
+        })? {
+            crate::ssh_socket::Start::Ran(out) => out,
+            crate::ssh_socket::Start::Unshared { why, logged_in } => {
+                return without_sharing(why, logged_in, || {
+                    start_master_without_a_terminal(cmd, &t.without_sharing(), cancel)
+                });
+            }
+        }
     } else {
         cmd.run_detaching(&argv)
     };
@@ -1298,7 +1336,7 @@ pub fn start_master_without_a_terminal(
         cmd.run_detaching(&argv)
     };
     match out.code {
-        Some(0) => Ok(()),
+        Some(0) => Ok(Sharing::Shared),
         code => Err(batch_login_error(code, &out.stderr, &t.host)),
     }
 }
@@ -1345,18 +1383,21 @@ pub const QUICK_CHECK: Duration = Duration::from_secs(3);
 
 /// Start the master on the real terminal (auth prompts). Ok when ssh exits 0;
 /// else why, with the last lines that ssh said.
-pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
-    start_master_at(cmd, t, None, &mut std::io::stderr())
+pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<Sharing, String> {
+    start_master_at(cmd, t, None, true, &mut std::io::stderr())
 }
 
 /// [`start_master`] with the socket that `ssh -G` named already (`None`: not
-/// asked yet), saying on `say` what may take a moment.
+/// asked yet), saying on `say` what may take a moment. Unless `alone`, no
+/// login is made for a connection without sharing (the caller has no use for
+/// one, and it might ask for a password).
 pub fn start_master_at(
     cmd: &dyn Cmd,
     t: &SshTarget,
     socket: Option<Option<PathBuf>>,
+    alone: bool,
     say: &mut dyn std::io::Write,
-) -> Result<(), String> {
+) -> Result<Sharing, String> {
     #[cfg(unix)]
     let out = if crate::remote::uses_master(t) {
         let _ = writeln!(
@@ -1372,7 +1413,7 @@ pub fn start_master_at(
         let terms = crate::ssh_socket::Terms {
             wait: Duration::ZERO,
             socket,
-            first_check: QUICK_CHECK,
+            check: QUICK_CHECK,
         };
         let login = |argv: &[OsString]| {
             let out = cmd.run_interactive(argv);
@@ -1385,17 +1426,24 @@ pub fn start_master_at(
             out
         };
         let go = AtomicBool::new(false);
-        crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)?
+        match crate::ssh_socket::guarded_start(cmd, t, master_argv(t), terms, &go, login)? {
+            crate::ssh_socket::Start::Ran(out) => out,
+            crate::ssh_socket::Start::Unshared { why, logged_in } => {
+                return without_sharing(why, logged_in || !alone, || {
+                    start_master_at(cmd, &t.without_sharing(), None, alone, say)
+                });
+            }
+        }
     } else {
         cmd.run_logged(&master_argv(t))
     };
     #[cfg(not(unix))]
     let out = {
-        let _ = (socket, say);
+        let _ = (socket, alone, say);
         cmd.run_logged(&master_argv(t))
     };
     match out.code {
-        Some(0) => Ok(()),
+        Some(0) => Ok(Sharing::Shared),
         // ssh that caught the Ctrl+C itself
         Some(130) => Err(cancelled_msg().to_string()),
         // the same on Windows: STATUS_CONTROL_C_EXIT
@@ -2470,13 +2518,51 @@ mod tests {
         };
         let sock = Some(Some(PathBuf::from("/nonexistent/hdir/cm-0a")));
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
-            start_master_at(&cmd, &t, sock, &mut Said(said.clone()))
+            start_master_at(&cmd, &t, sock, true, &mut Said(said.clone()))
         })
         .unwrap();
         // the socket was not asked for again, and the check was a quick one
         assert_eq!(*cmd.1.lock().unwrap(), [("-O".to_string(), true)]);
+
         let said = String::from_utf8(said.lock().unwrap().clone()).unwrap();
         assert_eq!(said, "checking the existing connection…\n");
+    }
+
+    /// After a login on the terminal too, neither the check of the master nor
+    /// the `pkill` may hold the screen for long.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_and_the_kill_after_a_terminal_login_are_quick_ones() {
+        struct Limits(Mutex<Vec<(String, Option<Duration>)>>);
+        impl Cmd for Limits {
+            fn run(&self, a: &[OsString]) -> CmdOutput {
+                let what = strs(a)[..2].join(" ");
+                self.0.lock().unwrap().push((what, None));
+                out(255, "")
+            }
+            fn run_within(&self, a: &[OsString], limit: Duration) -> CmdOutput {
+                let what = strs(a)[..2].join(" ");
+                self.0.lock().unwrap().push((what, Some(limit)));
+                out(255, "")
+            }
+            fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+                // ssh says it in its log
+                std::fs::write(&a[2], "disabling multiplexing\n").unwrap();
+                out(0, "")
+            }
+        }
+        let cmd = Limits(Mutex::new(Vec::new()));
+        let t = SshTarget {
+            control_path: PathBuf::from("/nonexistent/hdir/cm-%C"),
+            ..target()
+        };
+        let sock = Some(Some(PathBuf::from("/nonexistent/hdir/cm-0a")));
+        let _ = start_master_at(&cmd, &t, sock, true, &mut Vec::new());
+        let ran = cmd.0.lock().unwrap();
+        let quick = Some(Duration::from_secs(3));
+        assert_eq!(ran.len(), 3, "{ran:?}");
+        assert!(ran.iter().all(|(_, limit)| *limit == quick), "{ran:?}");
+        assert!(ran[2].0.starts_with("pkill"), "{ran:?}");
     }
 
     #[cfg(unix)]
@@ -2495,7 +2581,7 @@ mod tests {
                 control_path: dir.path().join("cm-%C"),
                 ..target()
             };
-            for (t, sock, fails) in [
+            for (t, sock, locked) in [
                 (&held, Some(dir.path().join("cm-0a")), true),
                 (&t, sock.clone(), false),
             ] {
@@ -2505,11 +2591,69 @@ mod tests {
                 } else {
                     start_master(&*f, t)
                 };
-                assert_eq!(got.is_err(), fails, "batch {batch}: {got:?}");
+                if locked {
+                    assert!(got.is_err(), "batch {batch}: {got:?}");
+                } else {
+                    assert!(matches!(got, Ok(Sharing::Without(_))), "{got:?}");
+                }
                 let log = f.log.lock().unwrap();
                 assert!(log.iter().any(|a| a[0] == "pkill"), "{log:?}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn something_else_at_the_socket_is_a_login_without_sharing() {
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let t = SshTarget {
+            control_path: dir.path().join("cm-%C"),
+            ..target()
+        };
+        let sock = dir.path().join("cm-0a");
+        std::fs::write(&sock, "x").unwrap();
+        for batch in [false, true] {
+            let f = master_fake(Some(sock.clone()), "");
+            let got = if batch {
+                start_master_without_a_terminal(&*f, &t, &AtomicBool::new(false))
+            } else {
+                start_master(&*f, &t)
+            };
+            assert!(
+                matches!(&got, Ok(Sharing::Without(why)) if why.contains("cm-0a")),
+                "batch {batch}: {got:?}"
+            );
+            let ran = if batch { &f.log } else { &f.interactive };
+            let ran = ran.lock().unwrap();
+            let login = ran.last().unwrap();
+            assert_eq!(login.last().unwrap(), "exit 0", "{login:?}");
+            assert!(login.contains(&"ControlPath=none".to_string()), "{login:?}");
+            assert!(!login.iter().any(|a| a == "-fN"), "{login:?}");
+            assert_eq!(login.contains(&"BatchMode=yes".to_string()), batch);
+        }
+        assert_eq!(std::fs::read(&sock).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_login_without_sharing_says_why_there_is_none() {
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let t = SshTarget {
+            control_path: dir.path().join("cm-%C"),
+            ..target()
+        };
+        let sock = dir.path().join("cm-0a");
+        std::fs::write(&sock, "x").unwrap();
+        let line = format!("controlpath {}\n", sock.display());
+        let f = Fake::new(move |a| {
+            if a.iter().any(|x| x == "-G") {
+                out(0, &line)
+            } else {
+                out(255, "")
+            }
+        });
+        let e = start_master_without_a_terminal(&*f, &t, &AtomicBool::new(false)).unwrap_err();
+        assert!(e.contains("cm-0a"), "{e}");
     }
 
     #[test]

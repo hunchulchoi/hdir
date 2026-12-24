@@ -54,8 +54,17 @@ pub struct Terms {
     pub wait: Duration,
     /// The socket, when `ssh -G` was asked already (`None`: not yet).
     pub socket: Option<Option<PathBuf>>,
-    /// The time the check ahead of the login may take.
-    pub first_check: Duration,
+    /// The time a check of the master (and the `pkill`) may take.
+    pub check: Duration,
+}
+
+/// What a start came to.
+#[derive(Debug)]
+pub enum Start {
+    /// ssh ran (or the master was there already): how it ended.
+    Ran(CmdOutput),
+    /// No master for this connection: go on without one.
+    Unshared { why: String, logged_in: bool },
 }
 
 /// Why the lock of a socket was not had.
@@ -212,6 +221,20 @@ pub fn clear_stale_with(
 
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
+/// The sockets whose lock somebody was found waiting for.
+#[cfg(test)]
+static WAITED_FOR: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Return once somebody waits for the lock of `path`.
+#[cfg(test)]
+pub(crate) fn until_waited_for(path: &Path) {
+    let begun = Instant::now();
+    while !WAITED_FOR.lock().unwrap().iter().any(|p| p == path) {
+        assert!(begun.elapsed() < Duration::from_secs(30), "nobody waits");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Take `<path>.lock` for the socket `path`, waiting `wait` at most. The file
 /// stays: removing it would let two lock different files. It is opened with
 /// `O_CLOEXEC` (as std does), so no ssh that runs on keeps the lock.
@@ -235,7 +258,13 @@ pub fn lock_socket(path: &Path, wait: Duration, cancel: &AtomicBool) -> Result<S
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(SocketLock { file, waited }),
-            Err(TryLockError::WouldBlock) => waited = true,
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if !waited && !wait.is_zero() {
+                    WAITED_FOR.lock().unwrap().push(path.to_path_buf());
+                }
+                waited = true;
+            }
             Err(TryLockError::Error(_)) => return Err(NoLock::Unavailable),
         }
         if begun.elapsed() >= wait || cancel.load(Ordering::Relaxed) {
@@ -255,12 +284,14 @@ fn socket_of(cmd: &dyn Cmd, t: &SshTarget) -> Option<PathBuf> {
 /// logged added to the stderr of the result.
 ///
 /// Under the lock of the socket: a master that answers is enough; a socket
-/// that refuses is removed; nothing is started where something that is no
-/// socket of ours sits. A start after which no master answers is an error.
+/// that refuses is removed; where something that is no socket of ours sits,
+/// nothing is started and the connection is to do without sharing. A start
+/// after which no master answers is an error.
 /// Without the lock (another holds it for long, or the file system has none),
 /// or with a socket that could not be told dead or not be removed, nothing is
-/// removed and the login is as without all this. An ssh that says it shares
-/// nothing is killed in every case.
+/// removed and ssh logs in all the same; if it then says it shares nothing and
+/// no master answers, the connection is to do without sharing. An ssh that
+/// says it shares nothing is killed in every case.
 pub fn guarded_start(
     cmd: &dyn Cmd,
     t: &SshTarget,
@@ -268,7 +299,7 @@ pub fn guarded_start(
     terms: Terms,
     cancel: &AtomicBool,
     login: impl FnOnce(&[OsString]) -> CmdOutput,
-) -> Result<CmdOutput, String> {
+) -> Result<Start, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     let socket = terms.socket.unwrap_or_else(|| socket_of(cmd, t));
@@ -278,11 +309,11 @@ pub fn guarded_start(
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled_msg().to_string());
     }
-    if cmd.run_within(&check_argv(t), terms.first_check).code == Some(0) {
-        return Ok(CmdOutput {
+    if cmd.run_within(&check_argv(t), terms.check).code == Some(0) {
+        return Ok(Start::Ran(CmdOutput {
             code: Some(0),
             ..CmdOutput::default()
-        });
+        }));
     }
     // whether a master has to answer after the start
     let mut held = matches!(lock, Some(Ok(_)));
@@ -291,11 +322,14 @@ pub fn guarded_start(
             Ok(Found::Nothing | Found::Removed) => {}
             Ok(Found::Live) | Err(_) => held = false,
             Ok(Found::Taken) => {
-                return Err(crate::tr!(
-                    "연결 소켓 자리에 다른 것이 있음. 지우고 다시 연결하세요: {}",
-                    "Something else is at the connection socket. Remove it and connect again: {}",
-                    path.display()
-                ));
+                return Ok(Start::Unshared {
+                    why: crate::tr!(
+                        "연결 소켓 자리에 다른 것이 있음: {}",
+                        "something else is at the connection socket: {}",
+                        path.display()
+                    ),
+                    logged_in: false,
+                });
             }
         }
     }
@@ -313,16 +347,16 @@ pub fn guarded_start(
         out.stderr.extend(log_tail(log));
     }
     if out.code != Some(0) {
-        return Ok(out);
+        return Ok(Start::Ran(out));
     }
     let refused = multiplexing_refused(&out.stderr);
     // (another's master may serve beside an ssh that was refused)
-    let alive = master_alive(cmd, t);
+    let alive = cmd.run_within(&check_argv(t), terms.check).code == Some(0);
     let failed = held && !alive;
     if (refused || failed)
         && let Some(kill) = log.as_deref().and_then(|l| stray_kill_argv(uid, l))
     {
-        cmd.run(&kill);
+        cmd.run_within(&kill, terms.check);
     }
     if failed {
         return Err(crate::tr!(
@@ -331,7 +365,18 @@ pub fn guarded_start(
             t.control_path.display()
         ));
     }
-    Ok(out)
+    // (without the lock: nobody can tell whose doing it is, so no error)
+    if refused && !alive {
+        return Ok(Start::Unshared {
+            why: crate::tr!(
+                "ssh가 연결 소켓을 쓰지 못함: {}",
+                "ssh cannot use the connection socket: {}",
+                socket.as_deref().unwrap_or(&t.control_path).display()
+            ),
+            logged_in: true,
+        });
+    }
+    Ok(Start::Ran(out))
 }
 
 /// For a worker, ahead of a login on the terminal (which must not wait): when
@@ -430,7 +475,7 @@ mod tests {
         Terms {
             wait: Duration::from_millis(100),
             socket: None,
-            first_check: Duration::from_secs(3),
+            check: Duration::from_secs(3),
         }
     }
 
@@ -444,7 +489,27 @@ mod tests {
         login: impl FnOnce(&[OsString]) -> CmdOutput,
     ) -> Result<CmdOutput, String> {
         let go = AtomicBool::new(false);
-        guarded_start(cmd, t, argv(), terms(), &go, login)
+        guarded_start(cmd, t, argv(), terms(), &go, login).map(ran)
+    }
+
+    fn ran(s: Start) -> CmdOutput {
+        match s {
+            Start::Ran(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The reason and whether ssh logged in, of a start that shares nothing.
+    fn unshared(
+        cmd: &FakeCmd,
+        t: &SshTarget,
+        login: impl FnOnce(&[OsString]) -> CmdOutput,
+    ) -> (String, bool) {
+        let go = AtomicBool::new(false);
+        match guarded_start(cmd, t, argv(), terms(), &go, login) {
+            Ok(Start::Unshared { why, logged_in }) => (why, logged_in),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn pkills(f: &FakeCmd) -> Vec<Vec<String>> {
@@ -614,6 +679,21 @@ mod tests {
         assert!(p.exists());
     }
 
+    /// The lock of `p`, which nobody holds any more. A program that another
+    /// test is starting has it until its exec, so it is asked for again.
+    fn take(p: &Path) -> SocketLock {
+        let go = AtomicBool::new(false);
+        let begun = Instant::now();
+        loop {
+            // (no wait: `until_waited_for` is not to see this one)
+            if let Ok(lock) = lock_socket(p, Duration::ZERO, &go) {
+                return lock;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "still held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_second_starter_waits_for_the_first() {
         let d = dir();
@@ -628,8 +708,8 @@ mod tests {
             tx.send(()).unwrap();
             lock_socket(&p2, Duration::from_secs(20), &go).map(|l| l.waited)
         });
-        rx.recv().unwrap();
-        std::thread::sleep(Duration::from_secs(1));
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        until_waited_for(&p);
         assert!(!second.is_finished());
         drop(first);
         assert!(second.join().unwrap().unwrap());
@@ -737,7 +817,7 @@ mod tests {
         });
         assert_eq!(out.map(|o| o.code), Ok(Some(0)));
         assert_eq!(*asked.lock().unwrap(), [true, true]);
-        assert!(!busy(&p), "let go at the end");
+        drop(take(&p)); // let go at the end
     }
 
     #[test]
@@ -750,13 +830,15 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_started_where_something_else_sits() {
+    fn something_else_at_the_socket_means_no_sharing_and_no_master() {
         let d = dir();
         let p = d.path().join("cm-a");
         std::fs::write(&p, "x").unwrap();
-        let e = start(&ssh(p.clone()), &target(d.path()), |_| panic!("no start"));
-        assert!(e.unwrap_err().contains("cm-a"));
-        assert!(p.exists());
+        let f = ssh(p.clone());
+        let (why, logged_in) = unshared(&f, &target(d.path()), |_| panic!("no start"));
+        assert!(why.contains("cm-a") && !logged_in, "{why}");
+        assert!(pkills(&f).is_empty());
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
     }
 
     #[test]
@@ -800,20 +882,38 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_that_listens_but_does_not_answer_does_not_stop_the_login() {
+    fn refused_without_the_lock_beside_an_answering_master_is_shared() {
         let d = dir();
         let p = d.path().join("cm-a");
-        let _up = UnixListener::bind(&p).unwrap();
-        let f = unanswering(p.clone());
-        let mut started = false;
+        std::fs::create_dir(d.path().join("cm-a.lock")).unwrap();
+        let f = ssh(p.clone());
+        let mut other = None;
         let out = start(&f, &target(d.path()), |_| {
-            started = true;
+            other = Some(UnixListener::bind(&p).unwrap());
             fail(
                 0,
                 "ControlSocket x already exists, disabling multiplexing\n",
             )
         });
         assert_eq!(out.map(|o| o.code), Ok(Some(0)));
+        assert_eq!(pkills(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_socket_that_listens_but_does_not_answer_does_not_stop_the_login() {
+        let d = dir();
+        let p = d.path().join("cm-a");
+        let _up = UnixListener::bind(&p).unwrap();
+        let f = unanswering(p.clone());
+        let mut started = false;
+        let (why, logged_in) = unshared(&f, &target(d.path()), |_| {
+            started = true;
+            fail(
+                0,
+                "ControlSocket x already exists, disabling multiplexing\n",
+            )
+        });
+        assert!(why.contains("cm-a") && logged_in, "{why}");
         assert!(started && UnixStream::connect(&p).is_ok());
     }
 
@@ -866,11 +966,11 @@ mod tests {
         let go = AtomicBool::new(false);
         let _held = lock_socket(&p, Duration::ZERO, &go).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (f, c) = (ssh(p), cancel.clone());
+        let (f, c) = (ssh(p.clone()), cancel.clone());
         let begun = Instant::now();
         let waiter =
             std::thread::spawn(move || another_made_one(&*f, &t, Duration::from_secs(60), &c).0);
-        std::thread::sleep(Duration::from_millis(500));
+        until_waited_for(&p);
         assert!(!waiter.is_finished());
         cancel.store(true, Ordering::Relaxed);
         assert!(!waiter.join().unwrap());
@@ -920,14 +1020,14 @@ mod tests {
             };
             let f = ssh(p.clone());
             let mut started = false;
-            let out = start(&f, &target(d.path()), |_| {
+            let (_, logged_in) = unshared(&f, &target(d.path()), |_| {
                 started = true;
                 fail(
                     0,
                     "ControlSocket x already exists, disabling multiplexing\n",
                 )
             });
-            assert_eq!(out.map(|o| o.code), Ok(Some(0)), "busy {busy}");
+            assert!(logged_in, "busy {busy}");
             assert!(started && p.exists());
             assert_eq!(pkills(&f).len(), 1);
         }
@@ -972,20 +1072,22 @@ mod tests {
             another_made_one(&*f, &t, Duration::from_secs(20), &go),
             (false, Some(p.clone()))
         );
-        let held = lock_socket(&p, Duration::ZERO, &go).unwrap();
+        let held = take(&p);
         let (f2, t2) = (f.clone(), t.clone());
         let waiter = std::thread::spawn(move || {
             let go = AtomicBool::new(false);
             another_made_one(&*f2, &t2, Duration::from_secs(20), &go)
         });
-        std::thread::sleep(Duration::from_secs(1));
+        until_waited_for(&p);
         assert!(!waiter.is_finished());
         let _up = UnixListener::bind(&p).unwrap();
         drop(held);
         assert!(waiter.join().unwrap().0);
     }
 
-    /// The real `pkill`: it takes the marked process and no other.
+    /// The real `pkill`: it takes the marked process and no other. Where
+    /// there is none, that is said (the argv and when it is run are tested
+    /// above without it).
     #[test]
     fn the_kill_takes_the_marked_process_only() {
         let spawn = |mark: &str| {
@@ -998,21 +1100,33 @@ mod tests {
             .prefix("hdir-ssh-")
             .tempfile()
             .unwrap();
+        let argv = stray_kill_argv(me(), log.path()).unwrap();
+        if let Err(e) = std::process::Command::new(&argv[0]).arg("-V").output() {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            // (not `eprintln!`: the test runner keeps that to itself)
+            let _ = io::Write::write_all(
+                &mut io::stderr(),
+                b"\nSKIPPED the_kill_takes_the_marked_process_only: no pkill here\n",
+            );
+            return;
+        }
         let mark = log.path().to_str().unwrap();
         let mut marked = spawn(mark);
         let mut other = spawn("hdir-ssh-other");
-        std::thread::sleep(Duration::from_millis(200));
-        let argv = stray_kill_argv(me(), log.path()).unwrap();
-        let out = SystemCmd.run(&argv);
-        let none_here = out.code.is_none();
-        if !none_here {
-            assert_eq!(out.code, Some(0), "{out:?}");
-            assert!(!marked.wait().unwrap().success());
-            assert!(other.try_wait().unwrap().is_none());
-        }
-        for c in [&mut marked, &mut other] {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let begun = Instant::now();
+            while !done() {
+                assert!(begun.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("pkill finds it", &mut || {
+            SystemCmd.run(&argv).code == Some(0)
+        });
+        until("it ends", &mut || marked.try_wait().unwrap().is_some());
+        assert!(!marked.wait().unwrap().success());
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 }
