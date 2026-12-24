@@ -175,8 +175,9 @@ pub fn mask(text: &str) -> String {
     out
 }
 
-/// `scheme://user:password@host`: all up to the last `@` before a blank or the
-/// quote that closes the URL. A password may hold `#`, `?`, `/` and quotes.
+/// `scheme://user:password@host`: all up to the `@`, in an address that ends at
+/// a blank or the quote that closes it. A password may hold `#`, `?`, `/` and
+/// quotes; an `@` in the path of `https://host/@scope` is none of this.
 fn url_users(text: &str, hidden: &mut Vec<(usize, usize)>) {
     let mut from = 0;
     while let Some(at) = text[from..].find("://") {
@@ -199,7 +200,15 @@ fn url_users(text: &str, hidden: &mut Vec<(usize, usize)>) {
             .map(|(i, c)| (start + i, c))
             .find(|&(i, c)| c.is_whitespace() || closes(i, c))
             .map_or(text.len(), |(i, _)| i);
-        if let Some(user) = text[start..end].rfind('@') {
+        let address = &text[start..end];
+        let host = &address[..address.find(['/', '?', '#']).unwrap_or(address.len())];
+        let user = host.rfind('@').or_else(|| {
+            // what follows the colon is no port: a password goes on there
+            let (_, port) = host.split_once(':')?;
+            let password = !host.starts_with('[') && !port.bytes().all(|b| b.is_ascii_digit());
+            address.rfind('@').filter(|_| password)
+        });
+        if let Some(user) = user.filter(|&u| u > 0) {
             hidden.push((start, start + user));
         }
         from = end;
@@ -244,6 +253,10 @@ fn secret_after(
     let tail = &text[after + usize::from(closing.is_some())..];
     let mut rest = tail.trim_start_matches(' ');
     let colon = rest.starts_with(':');
+    let name = &text[begin..after];
+    if colon && ["pass", "pwd"].iter().any(|short| ends_a_word(name, short)) {
+        return None;
+    }
     if colon && !rest.starts_with("::") || rest.starts_with('=') {
         rest = rest[1..].trim_start_matches(' ');
     } else {
@@ -278,6 +291,14 @@ fn secret_after(
     (end > start).then_some((start, end))
 }
 
+/// Is `short` only the end of a longer word: `bypass`, `compass`?
+fn ends_a_word(name: &str, short: &str) -> bool {
+    let at = name.len().saturating_sub(short.len());
+    name.is_char_boundary(at)
+        && name[at..].eq_ignore_ascii_case(short)
+        && name[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
 /// Does the word that `before` ends in hold a path separator?
 fn in_a_path(before: &str) -> bool {
     before
@@ -289,6 +310,7 @@ fn in_a_path(before: &str) -> bool {
 }
 
 /// Is the quote `q` open in `before` that of a key, as in `{"password": 1}`?
+/// (Or in a line of its own of such a text.)
 fn a_key_of_an_object(before: &str, q: char) -> bool {
     let opened = before
         .chars()
@@ -297,7 +319,7 @@ fn a_key_of_an_object(before: &str, q: char) -> bool {
         .skip_while(|&c| c != q)
         .skip(1)
         .find(|c| !c.is_whitespace());
-    matches!(opened, Some('{' | ','))
+    matches!(opened, Some('{' | ',')) || (opened.is_none() && q == '"')
 }
 
 /// Is `value` the system's reason itself: `Permission denied (os error 13)`?
@@ -1702,6 +1724,21 @@ mod tests {
             // ssh and rsync
             ("SSHPASS=s3cret rsync -a a b", "SSHPASS=*** rsync -a a b"),
             ("--secret-key s3cret failed", "--secret-key *** failed"),
+            // a line of a JSON text
+            ("  \"password\": \"hunter2\",", "  \"password\": \"***\","),
+            ("DBPASS=s3cret", "DBPASS=***"),
+            ("db_pass: s3cret", "db_pass: ***"),
+            ("https://u:p@host/@scope/x", "https://***@host/@scope/x"),
+            // an `@` further on in an address
+            (
+                "404 https://registry.npmjs.org/@scope/pkg",
+                "404 https://registry.npmjs.org/@scope/pkg",
+            ),
+            ("http://host:8080/a@b", "http://host:8080/a@b"),
+            ("http://[::1]:80/a@b", "http://[::1]:80/a@b"),
+            ("https://@host/x", "https://@host/x"),
+            ("bypass: Permission denied", "bypass: Permission denied"),
+            ("한글 compass: 없음", "한글 compass: 없음"),
             (
                 "password: s3cret, open failed (os error 5)",
                 "password: ***, open failed (os error 5)",
