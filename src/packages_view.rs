@@ -267,8 +267,8 @@ impl PackagesPane {
             return;
         };
         self.said.clear();
-        // the rows may be those of before
-        if verb != Verb::Refresh && self.reading.is_some() {
+        // the rows may be those of before, and a reading dnf may hold the lock
+        if self.reading.is_some() {
             self.said = vec![
                 t(
                     "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
@@ -375,6 +375,9 @@ impl PackagesPane {
 
     /// Read again, unless a reading is on its way.
     fn reload(&mut self) {
+        // what waits to be asked was made from the list that goes
+        self.working = None;
+        self.ready = None;
         self.said.clear();
         if self.reading.is_none() {
             self.start();

@@ -167,18 +167,25 @@ impl App {
         let (title, yes) = words_of(ask.verb);
         // a window has no terminal: the commands are only shown
         if self.batch_login {
-            let mut text = vec![
-                t(
-                    "여기서는 실행할 수 없음. 터미널에서 실행하세요:",
-                    "It cannot run from here. Run it in a terminal:",
-                )
-                .to_string(),
-            ];
+            let heading = t("터미널에서 실행하세요:", "Run it in a terminal:");
+            let mut text = vec![heading.to_string()];
             text.extend(whole_lines(&ask));
-            self.dialog = Some((
-                Dialog::confirm(title, text).wrapped(),
-                PendingAction::Notice,
-            ));
+            // to paste: the commands alone
+            let commands: Vec<String> = ask
+                .steps
+                .commands
+                .iter()
+                .flat_map(|c| shown_lines(std::slice::from_ref(c), None))
+                .map(|l| l.strip_prefix("$ ").unwrap_or(&l).to_string())
+                .collect();
+            let buttons = vec![
+                t("명령 복사(y)", "Copy (y)").to_string(),
+                t("닫기", "Close").to_string(),
+            ];
+            // (a low screen cuts the text, never the buttons)
+            let dialog = Dialog::choice_with_default(title, text, buttons, 1).cut_lines(vec![0]);
+            self.status = None;
+            self.dialog = Some((dialog, PendingAction::PackagesCopy(commands.join("\n"))));
             return;
         }
         // the terminal is taken from what runs
@@ -191,11 +198,14 @@ impl App {
         let size = (self.term_width, self.term_height);
         let (message, fits) = question(&ask, size);
         let cancel = t("취소", "Cancel");
+        // it opens by itself, later than its key: Cancel is chosen
         let mut dialog = if ask.verb == Verb::Remove {
             Dialog::danger_choice(title, message, yes, cancel)
         } else {
             let buttons = vec![yes.to_string(), cancel.to_string()];
-            Dialog::choice(title, message, buttons).guarded(dialog::ALIAS_SETTLE_MS)
+            Dialog::choice_with_default(title, message, buttons, 1)
+                .yes_by_y()
+                .guarded(dialog::SETTLE_MS)
         };
         // it opens by itself: a key held or on its way is no answer
         dialog.note_key(self.mono_ms());
@@ -208,6 +218,12 @@ impl App {
             fits,
         };
         self.dialog = Some((dialog, PendingAction::Packages(Box::new(job))));
+    }
+
+    /// The commands of the box of a front end without a terminal.
+    pub(super) fn copy_packages(&mut self, commands: &str) {
+        let done = t("명령을 복사함", "Commands copied").to_string();
+        self.copy_raw_text(commands, done);
     }
 
     /// The question goes with its window, and is made again for a screen of
@@ -271,18 +287,20 @@ impl App {
             shown_lines(std::slice::from_ref(&job.ask.steps.commands[i]), host)
         };
         let launcher = Arc::clone(&self.launcher);
+        let discard = Arc::clone(&self.discard_input);
         let mut said = Vec::new();
+        let mut started = false;
         let outcome = suspend(&mut || {
+            started = true;
             for (i, argv) in job.ask.argv.iter().enumerate() {
                 for line in typed(i, job.ask.host.as_deref()) {
                     println!("\r\n{line}");
                 }
+                // an Enter on its way is no answer to the manager's question
+                discard();
                 let (code, why) = match launcher.run_shell(argv, &home) {
                     Ok(0) => continue,
-                    Ok(code) => (
-                        Some(code),
-                        crate::tr!("종료 코드 {code}", "Exit code {code}"),
-                    ),
+                    Ok(code) => ended(code, job.ask.host.is_some()),
                     Err(e) => (None, e),
                 };
                 let line = typed(i, None).concat();
@@ -300,27 +318,54 @@ impl App {
                 }
                 return Err(why);
             }
-            launcher.wait_key();
-            Ok(())
-        });
-        match outcome {
-            Ok(Ok(())) => said.push(
+            said.push(
                 t(
                     "명령을 마침 (종료 코드 0)",
                     "The commands ran (exit code 0)",
                 )
                 .into(),
-            ),
-            Ok(Err(_)) => {}
-            Err(e) => said.push(crate::tr!(
-                "터미널 복귀 실패: {e}",
-                "Terminal restore failed: {e}"
-            )),
+            );
+            launcher.wait_key();
+            Ok(())
+        });
+        if let Err(e) = outcome {
+            said.push(if started {
+                crate::tr!(
+                    "터미널 복귀 실패 (명령은 실행됨): {e}",
+                    "Terminal restore failed (the commands were run): {e}"
+                )
+            } else {
+                crate::tr!(
+                    "터미널 전환 실패, 명령은 실행하지 않음: {e}",
+                    "Could not switch the terminal, nothing was run: {e}"
+                )
+            });
         }
         match self.packages.as_mut().filter(|p| p.serial() == job.serial) {
             Some(pane) => pane.after_run(said),
             None => self.status = Some(said.join(" · ")),
         }
+    }
+}
+
+/// How a command that did not succeed ended: the status to show at the wait
+/// for a key (`None`: none worth showing), and what to say.
+fn ended(code: i32, server: bool) -> (Option<i32>, String) {
+    match code {
+        // no status (a signal), or the shell's way to say Ctrl-C
+        -1 | 130 => (None, t("중단됨", "Stopped").into()),
+        255 if server => (
+            Some(code),
+            t(
+                "종료 코드 255: 서버 연결이 끊겼을 수 있고 명령이 일부만 실행됐을 수 있음",
+                "Exit code 255: the connection may be lost, and the command may have run in part",
+            )
+            .into(),
+        ),
+        _ => (
+            Some(code),
+            crate::tr!("종료 코드 {code}", "Exit code {code}"),
+        ),
     }
 }
 

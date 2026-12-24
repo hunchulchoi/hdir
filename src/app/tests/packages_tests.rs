@@ -307,6 +307,7 @@ fn packages_quitting_stops_a_reader_still_at_work() {
 
 use crate::launcher::Launcher;
 use crate::packages_run::fake::out;
+use crate::packages_view::PackagesPane;
 
 /// The terminal: what was run, and where. Nothing is.
 #[derive(Default)]
@@ -523,10 +524,12 @@ fn packages_a_dry_run_that_tells_nothing_is_said_to_be_unknown() {
 
 #[test]
 fn packages_a_held_or_quick_enter_does_not_answer_the_new_question() {
-    for key in ['u', 'R'] {
+    for key in ['u', 'U', 'd', 'R'] {
         let (_f, shell, _t, mut app) = changing();
         ask(&mut app, key);
-        // the Enter that was on its way, and its repeats
+        // the dialog's own guard (the palette's is off here): a choice made
+        // at once is not taken by an Enter that comes with it
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Enter);
         app.handle_key(KeyEvent::new_with_kind(
             KeyCode::Enter,
@@ -534,16 +537,224 @@ fn packages_a_held_or_quick_enter_does_not_answer_the_new_question() {
             KeyEventKind::Repeat,
         ));
         assert!(asking(&app) && !app.has_pending_run(), "{key}");
-        // the palette's guard alone, as the app has it
-        app.palette_settle = Duration::from_secs(60);
-        press(&mut app, KeyCode::Esc);
-        ask(&mut app, key);
-        later();
-        press(&mut app, KeyCode::Enter);
-        assert!(asking(&app) && !app.has_pending_run(), "{key}");
         run(&mut app);
         assert!(shell.log().is_empty());
     }
+}
+
+#[test]
+fn packages_enter_alone_cancels_every_change() {
+    for key in ['u', 'U', 'd', 'R'] {
+        let (_f, shell, _t, mut app) = changing();
+        ask(&mut app, key);
+        let red = matches!(app.dialog, Some((Dialog::Choice { danger: true, .. }, _)));
+        assert_eq!(red, key == 'd', "{key}");
+        later();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && !app.has_pending_run(), "{key}");
+        run(&mut app);
+        assert!(shell.log().is_empty());
+    }
+}
+
+#[test]
+fn packages_y_is_the_only_letter_that_chooses_yes() {
+    for lang in [Lang::Ko, Lang::En] {
+        with_lang(lang, || {
+            for key in ['u', 'U', 'd', 'R'] {
+                let (_f, _s, _t, mut app) = changing();
+                ask(&mut app, key);
+                for c in ['u', 'U', 'd', 'R', 'r'] {
+                    later();
+                    press(&mut app, KeyCode::Char(c));
+                    assert!(asking(&app) && !app.has_pending_run(), "{key} {c}");
+                }
+                // and Y only chooses: Enter answers
+                later();
+                press(&mut app, KeyCode::Char('y'));
+                assert!(asking(&app) && !app.has_pending_run(), "{key}");
+                later();
+                press(&mut app, KeyCode::Enter);
+                assert!(app.has_pending_run(), "{key}");
+            }
+        });
+    }
+}
+
+#[test]
+fn packages_the_question_waits_for_the_filter_to_be_closed() {
+    let (fake, shell, _t, mut app) = changing();
+    fake.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    press(&mut app, KeyCode::Char('d'));
+    press(&mut app, KeyCode::Char('/'));
+    fake.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_for(&mut app, "the check", |a| {
+        a.packages.as_ref().is_some_and(|p| !p.checking())
+    });
+    for _ in 0..5 {
+        app.tick();
+    }
+    assert!(app.dialog.is_none());
+    // the Enter that closes the filter, and nothing after it, answers
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the question", asking);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.has_pending_run());
+    assert!(shell.log().is_empty());
+}
+
+#[test]
+fn packages_typed_input_is_thrown_away_before_each_command() {
+    let (_f, shell, _t, mut app) = changing_with(two_kinds());
+    let log = Arc::clone(&shell);
+    app.discard_input = Arc::new(move || log.log.lock().unwrap().push("discard".into()));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    ask(&mut app, 'u');
+    yes(&mut app);
+    run(&mut app);
+    assert_eq!(
+        shell.log(),
+        [
+            "discard".to_string(),
+            format!("{FAKE} upgrade --formula -- jq"),
+            "discard".into(),
+            format!("{FAKE} upgrade --cask -- zed"),
+            "key".into()
+        ]
+    );
+}
+
+#[test]
+fn packages_nothing_is_asked_while_the_list_is_read() {
+    with_lang(Lang::Ko, || {
+        for key in ['u', 'U', 'd', 'R'] {
+            let (fake, _s, _t, mut app) = changing();
+            fake.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+            press(&mut app, KeyCode::Char('r'));
+            press(&mut app, KeyCode::Char(key));
+            assert!(!app.packages.as_ref().unwrap().checking(), "{key}");
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("목록을 읽는 중"), "{key}\n{text}");
+            fake.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+#[test]
+fn packages_a_waiting_question_goes_when_the_list_is_read_again() {
+    let (_f, _s, _t, mut app) = changing();
+    press(&mut app, KeyCode::Char('d'));
+    // a menu over the window keeps the question waiting
+    press(&mut app, KeyCode::Char('\\'));
+    wait_for(&mut app, "the check", |a| {
+        a.packages.as_ref().is_some_and(PackagesPane::has_ask)
+    });
+    assert!(app.dialog.is_none());
+    press(&mut app, KeyCode::Char('r'));
+    read(&mut app);
+    for _ in 0..5 {
+        app.tick();
+    }
+    assert!(app.dialog.is_none());
+    assert!(!app.packages.as_ref().unwrap().has_ask());
+}
+
+/// The answer yes to `u`, then `run_pending` with this terminal; what the
+/// window says after it.
+fn after(
+    fake: Arc<FakeBrew>,
+    code: i32,
+    suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+) -> String {
+    let (_f, shell, _t, mut app) = changing_with(fake);
+    *shell.code.lock().unwrap() = code;
+    ask(&mut app, 'u');
+    yes(&mut app);
+    app.run_pending(suspend);
+    read(&mut app);
+    draw_text(&mut app, 120, 30)
+}
+
+fn one() -> Arc<FakeBrew> {
+    FakeBrew::brew(&[("jq", "1")], &[])
+}
+
+fn on_web() -> Arc<FakeBrew> {
+    let mut fake = one();
+    Arc::get_mut(&mut fake).unwrap().host = Some("web".into());
+    fake
+}
+
+#[test]
+fn packages_a_command_stopped_by_a_signal_or_a_lost_server_is_said_so() {
+    with_lang(Lang::Ko, || {
+        for code in [-1, 130] {
+            let text = after(one(), code, |f| Ok(f()));
+            assert!(text.contains("중단됨"), "{code}\n{text}");
+            assert!(!text.contains("종료 코드 -1"), "{text}");
+        }
+        let text = after(on_web(), 255, |f| Ok(f()));
+        assert!(text.contains("연결이 끊겼을 수 있"), "{text}");
+        assert!(text.contains("일부만 실행"), "{text}");
+        // 255 of a command here is a plain status
+        let text = after(one(), 255, |f| Ok(f()));
+        assert!(text.contains("종료 코드 255"), "{text}");
+        assert!(!text.contains("연결"), "{text}");
+    });
+}
+
+#[test]
+fn packages_a_failed_terminal_restore_says_whether_the_commands_ran() {
+    with_lang(Lang::Ko, || {
+        let gone = || std::io::Error::other("tty gone");
+        let text = after(one(), 0, |_| Err(gone()));
+        assert!(text.contains("tty gone"), "{text}");
+        assert!(text.contains("실행하지 않"), "{text}");
+        let text = after(one(), 0, |f| {
+            let _ = f();
+            Err(gone())
+        });
+        assert!(text.contains("tty gone"), "{text}");
+        assert!(text.contains("명령은 실행됨"), "{text}");
+        assert!(text.contains("종료 코드 0"), "{text}");
+    });
+}
+
+fn two_kinds() -> Arc<FakeBrew> {
+    let fake = FakeBrew::brew(&[], &[]);
+    let installed = serde_json::json!({
+        "formulae": [{"name": "jq", "full_name": "jq", "linked_keg": "1"}],
+        "casks": [{"token": "zed", "full_token": "zed", "installed": "1"}],
+    });
+    *fake.installed.lock().unwrap() = out(0, &installed.to_string(), "");
+    fake
+}
+
+#[test]
+fn packages_the_box_without_a_terminal_copies_the_whole_commands_with_y() {
+    with_lang(Lang::Ko, || {
+        let (_f, shell, _t, mut app) = changing_with(two_kinds());
+        app.clip_env = crate::clipboard::ClipEnv {
+            ssh: true,
+            tmux: false,
+            os: None,
+        };
+        app.log_in_without_a_terminal();
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('u'));
+        wait_for(&mut app, "the box", |a| a.dialog.is_some());
+        let text = draw_text(&mut app, 40, 12);
+        assert!(text.contains("(y)"), "{text}");
+        later();
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.dialog.is_none() && !app.has_pending_run());
+        let want = "brew upgrade --formula -- jq\nbrew upgrade --cask -- zed";
+        let want = crate::clipboard::emit(want.as_bytes(), crate::clipboard::Wrap::Plain).unwrap();
+        assert_eq!(app.osc_out.back(), Some(&want));
+        assert!(shell.log().is_empty());
+    });
 }
 
 #[test]
@@ -602,13 +813,7 @@ fn packages_a_question_goes_with_its_window_and_manager() {
 #[test]
 fn packages_the_first_command_that_fails_ends_it_and_the_rest_is_named() {
     with_lang(Lang::Ko, || {
-        let fake = FakeBrew::brew(&[], &[]);
-        let installed = serde_json::json!({
-            "formulae": [{"name": "jq", "full_name": "jq", "linked_keg": "1"}],
-            "casks": [{"token": "zed", "full_token": "zed", "installed": "1"}],
-        });
-        *fake.installed.lock().unwrap() = out(0, &installed.to_string(), "");
-        let (_f, shell, _t, mut app) = changing_with(fake);
+        let (_f, shell, _t, mut app) = changing_with(two_kinds());
         *shell.code.lock().unwrap() = 1;
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char(' '));
@@ -690,9 +895,7 @@ fn packages_the_window_without_a_terminal_only_shows_the_command() {
         let (_f, shell, _t, mut app) = changing();
         app.log_in_without_a_terminal();
         press(&mut app, KeyCode::Char('u'));
-        wait_for(&mut app, "the notice", |a| {
-            matches!(a.dialog, Some((_, PendingAction::Notice)))
-        });
+        wait_for(&mut app, "the notice", |a| a.dialog.is_some());
         let text = draw_text(&mut app, 80, 24);
         assert!(text.contains("$ brew upgrade --formula -- zsh"), "{text}");
         assert!(text.contains("터미널에서 실행하세요"), "{text}");
@@ -783,4 +986,14 @@ fn packages_a_yes_for_another_screen_size_is_not_taken() {
     draw_text(&mut app, 40, 12);
     yes(&mut app);
     assert!(asking(&app) && !app.has_pending_run());
+}
+
+/// An Enter that was held when the question opened does not even close it.
+#[test]
+fn packages_an_enter_on_its_way_does_not_close_the_new_question() {
+    let (_f, _s, _t, mut app) = changing();
+    app.palette_settle = Duration::from_secs(60);
+    ask(&mut app, 'u');
+    press(&mut app, KeyCode::Enter);
+    assert!(asking(&app));
 }

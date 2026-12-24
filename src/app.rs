@@ -306,6 +306,8 @@ pub enum PendingAction {
     Update(update_glue::UpdateJob),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
+    /// The commands a front end without a terminal shows: `y` copies them.
+    PackagesCopy(String),
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -17466,6 +17468,10 @@ impl App {
             }
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
+            (PendingAction::PackagesCopy(commands), DialogResult::Chosen(0)) => {
+                self.copy_packages(&commands)
+            }
+            (PendingAction::PackagesCopy(_), _) => {}
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
