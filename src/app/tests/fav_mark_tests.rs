@@ -21,7 +21,8 @@ fn the_app_marks_favorites_in_the_panel_the_path_line_and_the_tree() {
     let mut screen = String::new();
     while std::time::Instant::now() < end && !screen.contains("★adir") {
         app.tick();
-        screen = draw_text(&mut app, 100, 60);
+        // tall: the temp folder of a real computer has many neighbours
+        screen = draw_text(&mut app, 100, 600);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(screen.contains("★adir"), "{screen}");
