@@ -8,6 +8,7 @@ use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
+use crate::git_switch::{Switched, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::git_write::Consent;
 use crate::i18n::t;
@@ -112,7 +113,40 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Stage => t("stage하지 못함", "Not staged"),
         Verb::Unstage => t("stage에서 빼지 못함", "Not unstaged"),
         Verb::Commit => t("커밋하지 못함", "Not committed"),
+        Verb::Switch => t("전환하지 못함", "Not switched"),
     }
+}
+
+/// The part of the status line about the switch itself.
+fn switched(done: &Switched) -> String {
+    let name = &done.name;
+    let mut text = match done.made {
+        true => crate::tr!("새 브랜치로 전환함: {name}", "On the new branch: {name}"),
+        false => crate::tr!("전환함: {name}", "Switched to {name}"),
+    };
+    if let Some((oid, false)) = &done.left {
+        text += &crate::tr!(
+            " · 떠난 커밋 {}이(가) 어느 브랜치에 있는지 확인하지 못함",
+            " · not known whether a branch has the commit left, {}",
+            oid.short()
+        );
+    }
+    if let Some((oid, true)) = &done.left {
+        text += &crate::tr!(
+            " · 떠난 커밋 {}은(는) 어느 브랜치에도 없음 (git branch <이름> {0})",
+            " · no branch has the commit left, {} (git branch <name> {0})",
+            oid.short()
+        );
+    }
+    text
+}
+
+/// `text`, and what went wrong after the switch.
+fn after_it(text: &str, why: &str) -> String {
+    crate::tr!(
+        "{text} · 문제가 있음: {why}",
+        "{text} · not all is well: {why}"
+    )
 }
 
 impl App {
@@ -166,6 +200,11 @@ impl App {
             .yes
             .extend(order.run.iter().map(|r| r.1.clone()));
         let (yes, folder) = (self.git_write.yes.clone(), self.config_dir.clone());
+        let here = self
+            .panels
+            .iter()
+            .filter(|p| p.location.session().is_none());
+        let shown: Vec<PathBuf> = here.map(|p| p.cwd.clone()).collect();
         Some(move |order: &Order, progress: &crate::git_do::Progress| {
             // (not kept: it is asked again the next time hdir runs)
             if let (Some(folder), Some((own, seal))) = (&folder, &order.run) {
@@ -175,7 +214,14 @@ impl App {
                 let kept = |f: &PathBuf| git_trust::load(f, Kind::Write).contains(seal);
                 yes.contains(seal) || folder.as_ref().is_some_and(kept)
             };
-            writer.carry_out(&reader, &open, order, &allowed, progress)
+            let mut end = writer.carry_out(&reader, &open, order, &allowed, progress);
+            if let End::Switched(done) = &mut end {
+                let gone = shown
+                    .iter()
+                    .filter_map(|dir| crate::git_switch::missing(dir));
+                done.gone = gone.collect();
+            }
+            end
         })
     }
 
@@ -229,6 +275,7 @@ impl App {
                     t("커밋할 것을 보는 중", "looking at what is staged")
                 }
                 (_, Verb::Commit) => t("커밋하는 중", "committing"),
+                (_, Verb::Switch) => t("전환하는 중", "switching"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -366,6 +413,19 @@ impl App {
             }
             pane.reload();
         }
+        if order.verb == Verb::Switch
+            && matches!(
+                end,
+                End::Switched(_) | End::Failed { .. } | End::Stopped { .. }
+            )
+        {
+            // the files of the panels are others now, also when git gave up
+            // on the way
+            if let End::Switched(done) = &end {
+                self.follow_removed(None, &done.gone);
+            }
+            self.reload_both();
+        }
         let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
@@ -390,7 +450,7 @@ impl App {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage | Verb::Commit => {
+                    Verb::Unstage | Verb::Commit | Verb::Switch => {
                         crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
                     }
                 };
@@ -414,6 +474,33 @@ impl App {
                     "{title}: 폼을 연 뒤 바뀐 것이 있음. c로 다시 보세요: {}",
                     "{title}: changed since the form opened. Look again with c: {}",
                     files.join(", ")
+                ),
+                None,
+            ),
+            End::Switched(done) => {
+                title = t("전환한 뒤", "After the switch");
+                let text = switched(&done);
+                match done.ill {
+                    None => (text, None),
+                    Some(End::Failed { why, said, record }) => {
+                        kept = Some(format!("{title}: {record}"));
+                        (after_it(&text, &why), Some(said))
+                    }
+                    Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => (
+                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
+                        Some(vec![left_behind(&lock)]),
+                    ),
+                    Some(_) => (
+                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
+                        None,
+                    ),
+                }
+            }
+            End::Moved(names) if order.verb == Verb::Switch => (
+                crate::tr!(
+                    "{title}: 목록을 읽은 뒤 브랜치가 바뀌어 다시 읽음. 보고 다시 누르세요: {}",
+                    "{title}: the branch changed since the list was read, which is read again. Look, and press again: {}",
+                    names.join(", ")
                 ),
                 None,
             ),
@@ -652,6 +739,33 @@ impl App {
         }
     }
 
+    pub(super) fn ask_git_branch(&mut self, from: &str) {
+        let Some(top) = self.git.as_ref().and_then(GitPane::top).cloned() else {
+            return;
+        };
+        let from = crate::dialog::middle(&crate::compare_view::sanitize(from), 24);
+        let dialog = Dialog::input(
+            t("새 브랜치", "New branch"),
+            &crate::tr!("이름 ({from}에서 시작):", "Name (starts at {from}):"),
+            "",
+        );
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitBranch(top)));
+    }
+
+    pub(super) fn make_git_branch(&mut self, top: &Path, name: String) {
+        if self
+            .git
+            .as_ref()
+            .and_then(GitPane::top)
+            .map(PathBuf::as_path)
+            != Some(top)
+        {
+            return;
+        }
+        self.start_git_write(Order::switch(To::New(name)));
+    }
+
     /// Before the first write that would run something of the repository.
     fn ask_git_run(&mut self, mut order: Order, consent: Consent) {
         let room = self.question_width();
@@ -660,19 +774,42 @@ impl App {
             "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
             "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
         ));
-        message.extend(wrapped(t(
-            "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
-            "It is not asked again until one of these changes. What they call in turn is not looked at.",
-        )));
+        if consent.with.is_none() {
+            message.extend(wrapped(t(
+                "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
+                "It is not asked again until one of these changes. What they call in turn is not looked at.",
+            )));
+        }
+        if let Some(with) = &consent.with {
+            let commit = &with.commit;
+            message.extend(wrapped(&crate::tr!(
+                "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
+                "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
+            )));
+            if with.hooks.is_empty() {
+                message.extend(wrapped(t(
+                    "그 커밋에 어떤 훅이 있는지는 미리 알 수 없습니다.",
+                    "Which hooks that commit has is not known before.",
+                )));
+            } else {
+                message.extend(wrapped(&crate::tr!(
+                    "{commit}의 훅 폴더에 있는 파일 {}개:",
+                    "Files in the hooks folder of {commit} ({}):",
+                    with.hooks.len()
+                )));
+                push_names(&mut message, &[with.hooks.join(", ")], room, 2);
+            }
+        }
         // (a low screen gives up the last lines first)
         if !consent.hooks.is_empty() {
             let at = crate::compare_view::sanitize(&consent.hooks_at.to_string_lossy());
-            message.extend(wrapped(&crate::tr!(
-                "훅 {}개: {}",
-                "Hooks ({}): {}",
-                consent.hooks.len(),
-                crate::dialog::middle(&at, room.saturating_sub(12).max(8))
-            )));
+            let n = consent.hooks.len();
+            let at = crate::dialog::middle(&at, room.saturating_sub(16).max(8));
+            // (with the files of another commit there may be others)
+            message.extend(wrapped(&match consent.with {
+                Some(_) => crate::tr!("지금 훅 {n}개: {at}", "Hooks now ({n}): {at}"),
+                None => crate::tr!("훅 {n}개: {at}", "Hooks ({n}): {at}"),
+            }));
             let all = [consent.hooks.join(", ")];
             push_names(&mut message, &all, room, 2);
             if order.verb == Verb::Commit {
@@ -702,7 +839,10 @@ impl App {
             t("실행 허용", "Allow"),
             t("취소", "Cancel"),
         );
-        order.run = Some((consent.own, consent.seal));
+        match consent.with {
+            Some(_) => order.once = Some(consent.seal),
+            None => order.run = Some((consent.own, consent.seal)),
+        }
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -810,6 +950,18 @@ impl App {
             }
             // (also when it did not come to git: the text is gone with hdir)
             Some(_) if job.order.commit.is_some() => not_made().into(),
+            Some(End::Switched(done)) => match &done.ill {
+                None => return true,
+                Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
+                    format!("{}. {}", switched(&done), left_behind(lock))
+                }
+                Some(End::Failed { why, record, .. }) => {
+                    let title = t("전환한 뒤", "After the switch");
+                    self.record_failure(&to_keep(title, format!("{title}: {record}")));
+                    after_it(&switched(&done), why)
+                }
+                Some(_) => switched(&done),
+            },
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None if job.order.commit.is_some() => t(

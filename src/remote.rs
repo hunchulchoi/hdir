@@ -428,6 +428,30 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
     tty_argv(t, cwd, cmd.as_bytes(), b" && {\n")
 }
 
+/// `ssh -t` argv that opens the user's own login shell on the host, in `cwd`
+/// (HDIR-349). A folder that is gone is said there and the shell starts in
+/// the login folder: an exit status could not tell it from an `exit` typed in
+/// the shell.
+pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
+    let shown = crate::compare_view::sanitize(&String::from_utf8_lossy(cwd));
+    let gone = crate::tr!(
+        "서버에서 폴더를 열 수 없음: {shown}. 로그인 폴더에서 엽니다",
+        "Cannot open the folder on the server: {shown}. Opening in the login folder"
+    );
+    let script = cat(&[
+        b"cd -- ",
+        &sh_quote(cwd),
+        b" || { printf '%s\\n' ",
+        &sh_quote(gone.as_bytes()),
+        b"; cd; }; ",
+        crate::subshell::ENV.as_bytes(),
+        b"=1; export ",
+        crate::subshell::ENV.as_bytes(),
+        b"; exec \"${SHELL:-/bin/sh}\" -l",
+    ]);
+    tty_login_argv(t, &script)
+}
+
 /// Like [`remote_shell_argv`], but a `cwd` that is gone does not stop the
 /// command: it runs from the login folder (a monitor has no use for the
 /// folder).
@@ -442,6 +466,12 @@ pub fn remote_tty_argv_bytes(t: &SshTarget, cwd: &[u8], cmd: &[u8]) -> Vec<OsStr
 }
 
 fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &[u8], join: &[u8]) -> Vec<OsString> {
+    let script = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd, b"\n}"]);
+    tty_login_argv(t, &script)
+}
+
+/// `ssh -t` argv that has the host's `sh` run `script` on a terminal.
+fn tty_login_argv(t: &SshTarget, script: &[u8]) -> Vec<OsString> {
     let mut v = vec![os("ssh")];
     control_args(t, &mut v);
     net_opts(&mut v);
@@ -449,8 +479,7 @@ fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &[u8], join: &[u8]) -> Vec<OsString>
     v.push(os("-t"));
     v.push(os("--"));
     v.push(os(&t.host));
-    let remote = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd, b"\n}"]);
-    v.push(os_from_bytes(login_safe(&remote)));
+    v.push(os_from_bytes(login_safe(script)));
     v
 }
 
@@ -3454,5 +3483,114 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
             .unwrap();
         assert!(!st.success());
         assert!(!dir.join("f.sh").exists());
+    }
+}
+
+#[cfg(test)]
+mod login_shell_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt as _;
+
+    fn target() -> SshTarget {
+        SshTarget {
+            host: "u@h".into(),
+            port: Some(2222),
+            control_path: PathBuf::from("/c/cm-1"),
+        }
+    }
+
+    /// The command as the server's `sh` gets it.
+    fn script(cwd: &[u8]) -> Vec<u8> {
+        let argv = remote_login_shell_argv(&target(), cwd);
+        login_unwrap(argv.last().unwrap().as_encoded_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_users_login_shell_runs_on_a_tty_in_the_folder() {
+        let argv = remote_login_shell_argv(&target(), b"/srv");
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.iter().any(|a| a == "-t"));
+        assert!(!argv.iter().any(|a| a == "BatchMode=yes"));
+        let n = argv.len();
+        assert_eq!(argv[n - 3], "--");
+        assert_eq!(argv[n - 2], "u@h");
+        assert_eq!(
+            String::from_utf8(script(b"/srv")).unwrap(),
+            "cd -- '/srv' || { printf '%s\\n' '서버에서 폴더를 열 수 없음: /srv. 로그인 폴더에서 엽니다'; cd; }; \
+HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
+        );
+    }
+
+    #[test]
+    fn an_odd_folder_name_stays_one_word() {
+        for name in [
+            &b"/a b"[..],
+            "/한글".as_bytes(),
+            b"/it's \"x\"",
+            b"/new\nline",
+            b"-dash",
+            b"/$(touch x)`y`;z",
+        ] {
+            let s = script(name);
+            let want = [b"cd -- ".as_slice(), &sh_quote(name), b" || {"].concat();
+            assert!(s.starts_with(&want), "{:?}", String::from_utf8_lossy(&s));
+        }
+    }
+
+    /// The script run by a real `sh`, with a fake shell of the user's.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_is_said_and_the_shell_starts_in_the_login_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let shell = home.join("shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\necho \"at=$(pwd) mark=$HDIR_SUBSHELL args=$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // the control character is one a terminal would act on
+        let gone = "/no such/it's $(x) `y` \x1b[2J 한글";
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&script(gone.as_bytes())))
+            .env("HOME", &home)
+            .env("SHELL", &shell)
+            .current_dir("/")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            said,
+            format!(
+                "서버에서 폴더를 열 수 없음: /no such/it's $(x) `y` ?[2J 한글. 로그인 폴더에서 엽니다\n\
+                 at={} mark=1 args=-l\n",
+                home.display()
+            )
+        );
+        assert!(out.status.success());
+    }
+
+    /// Without a HOME the shell stays where `ssh` started it, which the same
+    /// words name.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_without_a_home_stays_in_the_login_folder() {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&script(b"/no such")))
+            .env_remove("HOME")
+            .env("SHELL", "/bin/pwd")
+            .current_dir("/usr")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.starts_with("서버에서 폴더를 열 수 없음: /no such. 로그인 폴더에서 엽니다\n"),
+            "{said}"
+        );
     }
 }
