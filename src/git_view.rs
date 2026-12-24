@@ -36,6 +36,8 @@ pub enum Outcome {
     /// Show this file in the panel.
     GoTo(PathBuf),
     Edit(PathBuf),
+    /// Ask first: this link leads out of the repository's files, to there.
+    EditAway(PathBuf, PathBuf),
     /// Ask whether to open the repository all the same.
     AskTrust(Refused),
 }
@@ -56,9 +58,8 @@ struct Opener {
     reader: Arc<Reader>,
     /// The folder the pane was opened on, then the top of its repository.
     dir: PathBuf,
-    /// git's folder of the repository the pane is about, once it was read;
-    /// `dir` is its top from then on.
-    known: Option<PathBuf>,
+    /// `dir` is the top of the repository the pane is about: it was read.
+    known: bool,
     /// The folder of `git-trust.toml`; `None`: a yes is for this pane only.
     trust: Option<PathBuf>,
     /// What the user said yes to in this pane.
@@ -78,18 +79,15 @@ impl Opener {
         let got = self.reader.open(&self.dir, &trusted, stop);
         // another one around it is not shown, nor asked about, when the
         // pane's own is gone
-        let found = match &got {
-            Ok(repo) => Some(&repo.own),
-            Err(Trouble::Settings(Refused { ask, .. })) => ask.as_ref().map(|(own, _)| own),
-            Err(_) => None,
+        let top = match &got {
+            Ok(repo) => &repo.top,
+            Err(Trouble::Settings(refused)) => &refused.top,
+            Err(_) => return got,
         };
-        match (&self.known, found) {
-            (Some(known), Some(found)) if known != found => Err(Trouble::Gone(match got {
-                Ok(repo) => repo.top,
-                Err(_) => found.parent().unwrap_or(found).to_path_buf(),
-            })),
-            _ => got,
+        if self.known && *top != self.dir {
+            return Err(Trouble::Gone(top.clone()));
         }
+        got
     }
 
     fn look(&self, stop: &AtomicBool) -> Result<Shown, Trouble> {
@@ -149,6 +147,10 @@ pub struct GitPane {
     filter: String,
     /// Keys go into the filter.
     typing: bool,
+    /// The first line shown of why there is no list, and the last one that
+    /// can be.
+    why_top: usize,
+    why_end: usize,
     pub full: bool,
     pub focused: bool,
 }
@@ -159,7 +161,7 @@ impl GitPane {
             opener: Opener {
                 reader,
                 dir,
-                known: None,
+                known: false,
                 trust,
                 yes: None,
             },
@@ -174,6 +176,8 @@ impl GitPane {
             page: 10,
             filter: String::new(),
             typing: false,
+            why_top: 0,
+            why_end: 0,
             full: false,
             focused: false,
         };
@@ -243,6 +247,7 @@ impl GitPane {
             },
         };
         self.job = None;
+        self.why_top = 0;
         if answer.unsaved.is_some() {
             self.unsaved = answer.unsaved;
         }
@@ -251,7 +256,7 @@ impl GitPane {
                 let here = self.selected().map(place);
                 self.trouble = None;
                 self.opener.dir.clone_from(&shown.repo.top);
-                self.opener.known = Some(shown.repo.own.clone());
+                self.opener.known = true;
                 self.shown = Some(shown);
                 self.build(here);
             }
@@ -355,6 +360,12 @@ impl GitPane {
     }
 
     fn move_by(&mut self, d: isize) {
+        // a reason longer than its room is read first, then the list
+        let to = self.why_top.saturating_add_signed(d).min(self.why_end);
+        if to != self.why_top {
+            self.why_top = to;
+            return;
+        }
         let at: Vec<usize> = (0..self.rows.len())
             .filter(|&i| matches!(self.rows[i], Row::Item(_)))
             .collect();
@@ -432,7 +443,11 @@ impl GitPane {
         } else if item.change.new == Side::None || self.gone_since(item) {
             Outcome::Notice(t("지워진 파일", "The file is deleted").into())
         } else {
-            Outcome::Edit(path)
+            let repo = &self.shown.as_ref().expect("the item is of it").repo;
+            match leads_away(repo, &path) {
+                Some(to) => Outcome::EditAway(path, to),
+                None => Outcome::Edit(path),
+            }
         }
     }
 
@@ -546,6 +561,23 @@ impl GitPane {
     }
 }
 
+/// Where the link `path` leads, when that is none of the repository's files
+/// (git's own are not). On the UI thread, as the check of the editor that
+/// follows.
+fn leads_away(repo: &Repo, path: &std::path::Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    if std::fs::canonicalize(path).is_err() {
+        // to nothing, or to where only its own words tell
+        return Some(std::fs::read_link(path).unwrap_or_default());
+    }
+    let real = crate::cloud::resolved(path);
+    let inside = real.starts_with(crate::cloud::resolved(&repo.top))
+        && !real.starts_with(crate::cloud::resolved(&repo.own));
+    (!inside).then_some(real)
+}
+
 /// Which line of the list `item` is.
 fn place(item: &Item) -> (Section, OsString) {
     (item.section, item.change.path.clone())
@@ -642,6 +674,14 @@ impl GitPane {
 
     /// The line under the list: the file under the cursor.
     fn detail(&self, width: usize) -> String {
+        if self.why_end > 0 {
+            return crate::tr!(
+                "↑↓ 까닭 모두 보기 ({}/{})",
+                "↑↓ read all of the reason ({}/{})",
+                self.why_top + 1,
+                self.why_end + 1
+            );
+        }
         let Some(item) = self.selected() else {
             return String::new();
         };
@@ -724,7 +764,7 @@ pub fn hint(width: usize, menu: Option<char>, asks: bool) -> String {
         if asks {
             format!("Enter {}", t("믿고 열기", "open anyway"))
         } else {
-            "Enter diff".into()
+            format!("Enter {}", t("차이 보기", "diff"))
         },
         format!("o {}", t("패널에서 보기", "show in panel")),
         format!("e {}", t("편집", "edit")),
@@ -744,7 +784,7 @@ pub fn hint(width: usize, menu: Option<char>, asks: bool) -> String {
             return text;
         }
     }
-    fit_width(&items[0], width)
+    items.swap_remove(0)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, hint: &str) {
@@ -777,13 +817,24 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
         return;
     }
     let w = usize::from(inner.width);
-    // under the list: a line, the file, the keys
-    let room = usize::from(inner.height).saturating_sub(3);
-    // (a line of the list is left on a low screen: the keys are about it)
-    let above = room.saturating_sub(usize::from(!pane.rows.is_empty()));
-    let mut lines: Vec<Line> = pane
-        .told(w)
+    // on a low screen the keys stay, a file, the first line above the
+    // list; then the line of the file, and the rule
+    let height = usize::from(inner.height);
+    let told = pane.told(w);
+    let listed = usize::from(!pane.rows.is_empty());
+    let must = 1 + listed + told.len().min(1);
+    let (detail, rule) = (height > must, height > must + 1);
+    let room = height.saturating_sub(1 + usize::from(detail) + usize::from(rule));
+    let above = room.saturating_sub(listed);
+    // (what is no trouble is short, and not worth the keys of the list)
+    pane.why_end = match pane.trouble {
+        Some(_) if above > 0 => told.len().saturating_sub(above),
+        _ => 0,
+    };
+    pane.why_top = pane.why_top.min(pane.why_end);
+    let mut lines: Vec<Line> = told
         .iter()
+        .skip(pane.why_top)
         .take(above)
         .map(|(bad, l)| {
             let colour = if *bad { theme.error } else { theme.symlink };
@@ -827,9 +878,13 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
     }
     lines.truncate(room);
     lines.resize(room, Line::styled(" ".repeat(w), base));
-    lines.push(Line::styled("─".repeat(w), base));
-    let detail = pane.detail(w.saturating_sub(1));
-    lines.push(Line::styled(fit_width(&format!(" {detail}"), w), base));
+    if rule {
+        lines.push(Line::styled("─".repeat(w), base));
+    }
+    if detail {
+        let detail = pane.detail(w.saturating_sub(1));
+        lines.push(Line::styled(fit_width(&format!(" {detail}"), w), base));
+    }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
         let keys = t("Enter 끝 · Esc 지움", "Enter done · Esc clear");

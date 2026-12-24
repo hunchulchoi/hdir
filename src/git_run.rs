@@ -102,6 +102,10 @@ pub struct Refused {
     /// (what the settings are is not known, or a filter cannot be switched
     /// off).
     pub ask: Option<(PathBuf, Seal)>,
+    /// The top of its work tree.
+    pub top: PathBuf,
+    /// There were more settings than were read.
+    pub cut: bool,
 }
 
 impl Trouble {
@@ -128,11 +132,20 @@ impl Trouble {
                 "Not opened: the repository has too many settings to look at them all",
             )
             .into(),
-            Trouble::Settings(refused) => crate::tr!(
-                "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
-                "Not opened: the repository's settings have keys hdir does not know: {}",
-                refused.keys.join(", ")
-            ),
+            Trouble::Settings(refused) => {
+                let mut text = crate::tr!(
+                    "저장소 설정에 모르는 키가 있어 열지 않습니다: {}",
+                    "Not opened: the repository's settings have keys hdir does not know: {}",
+                    refused.keys.join(", ")
+                );
+                if refused.cut {
+                    text += t(
+                        " (더 있음: 설정이 많아 일부만 읽음)",
+                        " (there are more: too many settings, some read)",
+                    );
+                }
+                text
+            }
             Trouble::Elsewhere(top) => crate::tr!(
                 "저장소의 설정이 다른 폴더를 작업 폴더로 가리켜 열지 않습니다: {}",
                 "Not opened: the repository's settings name another folder as its work tree: {}",
@@ -367,7 +380,12 @@ impl Reader {
             if settings.truncated || !trusted(&seal) {
                 let ask = (!settings.truncated).then_some((own, seal));
                 let keys = shown_keys(&refused);
-                return Err(Trouble::Settings(Refused { keys, ask }));
+                return Err(Trouble::Settings(Refused {
+                    keys,
+                    ask,
+                    top,
+                    cut: settings.truncated,
+                }));
             }
         }
         let filters = (self.run)(&gitstat::filters_args(&top), PLAIN, stop)?;
@@ -380,7 +398,12 @@ impl Reader {
         // a name that cannot be switched off
         let filters = names.ok_or_else(|| {
             let keys = vec!["filter.*".into()];
-            Trouble::Settings(Refused { keys, ask: None })
+            Trouble::Settings(Refused {
+                keys,
+                ask: None,
+                top: top.clone(),
+                cut: false,
+            })
         })?;
         Ok(Repo {
             top,
@@ -1024,7 +1047,7 @@ mod tests {
         );
         git(tmp.path(), &["config", "core.sshCommand", "secret-value"]);
         let refused = r.open(tmp.path(), NEVER).unwrap_err();
-        let Trouble::Settings(Refused { keys, ask }) = &refused else {
+        let Trouble::Settings(Refused { keys, ask, .. }) = &refused else {
             panic!("{refused:?}")
         };
         assert_eq!(*keys, ["core.sshcommand"]);
@@ -1072,7 +1095,7 @@ mod tests {
         write(d, "f", "2\n");
         let r = reader();
         let asked = |trusted: &dyn Fn(&Seal) -> bool| match r.reader.open(d, trusted, NEVER) {
-            Err(Trouble::Settings(Refused { keys, ask })) => (keys, ask.unwrap().1),
+            Err(Trouble::Settings(Refused { keys, ask, .. })) => (keys, ask.unwrap().1),
             other => panic!("{other:?}"),
         };
         let (keys, seal) = asked(&|_| false);
@@ -1140,11 +1163,18 @@ mod tests {
 
     #[test]
     fn settings_that_are_cut_say_so() {
-        let none = Refused {
-            keys: Vec::new(),
+        let refused = |keys: &[&str]| Refused {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
             ask: None,
+            top: PathBuf::new(),
+            cut: true,
         };
-        let text = Trouble::Settings(none).text();
+        let some = Trouble::Settings(refused(&["odd.key"])).text();
+        assert!(
+            some.contains("odd.key") && some.contains("더 있음"),
+            "{some}"
+        );
+        let text = Trouble::Settings(refused(&[])).text();
         assert!(!text.ends_with(": ") && text.contains("많"), "{text}");
     }
 

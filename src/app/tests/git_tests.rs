@@ -169,7 +169,7 @@ fn the_changes_show_at_every_width() {
         assert_eq!(app.git_full(), width < 80, "{width}");
     }
     let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("main") && shown.contains("Enter diff"));
+    assert!(shown.contains("main") && shown.contains("Enter 차이 보기"));
     // the cursor starts on a file, and its line says what it is
     assert!(shown.contains("stage됨 (그 뒤 또 바뀜)"), "{shown}");
     stand_on(&mut app, "바뀜 (stage한 뒤 또 바뀜)");
@@ -464,7 +464,7 @@ fn the_question_is_read_whole_at_every_size() {
         app.panel_action(Action::Git);
         loaded(&mut app);
         let shown = screen(&mut app, width, height);
-        assert!(shown.contains("Enter 믿고 열기") && !shown.contains("Enter diff"));
+        assert!(shown.contains("Enter 믿고 열기") && !shown.contains("Enter 차이 보기"));
         press(&mut app, KeyCode::Enter);
         let shown = screen(&mut app, width, height);
         (inside(&shown, "┌ 모르는 설정이"), shown)
@@ -490,6 +490,138 @@ fn the_question_is_read_whole_at_every_size() {
             assert!(text.contains(want), "{width}: {want}\n{shown}");
         }
     }
+}
+
+#[test]
+fn every_unknown_key_can_be_read_in_the_pane() {
+    let Some(tmp) = odd() else { return };
+    for i in 0..40 {
+        git(tmp.path(), &["config", &format!("odd{i:02}.key"), "1"]);
+    }
+    let mut app = app_at(tmp.path());
+    screen(&mut app, 60, 14);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    let shown = screen(&mut app, 60, 14);
+    assert!(
+        !shown.contains("odd39.key") && shown.contains("↑↓"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::End);
+    let shown = screen(&mut app, 60, 14);
+    assert!(shown.contains("odd39.key"), "{shown}");
+    press(&mut app, KeyCode::Home);
+    let shown = screen(&mut app, 60, 14);
+    assert!(shown.contains("저장소 설정에 모르는"), "{shown}");
+    // the question says where the rest is
+    press(&mut app, KeyCode::Enter);
+    let shown = screen(&mut app, 80, 24);
+    assert!(
+        shown.contains("외 ") && shown.contains("창에서 ↑↓"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_very_low_window_keeps_the_reason_and_a_file() {
+    let Some(tmp) = odd() else { return };
+    git(tmp.path(), &["config", "--unset", "strange.key"]);
+    let mut app = open(tmp.path());
+    git(tmp.path(), &["config", "strange.key", "1"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    for height in [5, 6, 8] {
+        let shown = screen(&mut app, 60, height);
+        for want in ["저장소 설정에", "M  src/a.rs"] {
+            assert!(shown.contains(want), "{height}: {want}\n{shown}");
+        }
+    }
+}
+
+#[test]
+fn tab_on_a_screen_of_one_panel_says_how_to_get_there() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    screen(&mut app, 60, 20);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.git_takes_keys());
+    let shown = screen(&mut app, 60, 20);
+    assert!(shown.contains("한 패널 화면"), "{shown}");
+}
+
+/// Full screen covers the status bar, so what it says is in the pane; the
+/// way out is there all the same.
+#[test]
+fn a_long_status_leaves_the_way_out_in_the_hint() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    for width in [40, 60, 79] {
+        app.status = Some("아주 긴 상태 글 ".repeat(12));
+        let shown = screen(&mut app, width, 20);
+        assert!(shown.contains("Esc 닫기"), "{width}\n{shown}");
+        assert!(shown.contains("아주 긴 상태"), "{width}\n{shown}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leaves_the_repository_is_asked_about_before_it_is_edited() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    let away = tempfile::tempdir().unwrap();
+    write(away.path(), "secret", "1\n");
+    let link = |to: &std::path::Path, name: &str| {
+        std::os::unix::fs::symlink(to, d.join(name)).unwrap();
+    };
+    link(&away.path().join("secret"), "z-away");
+    link(&d.join(".git/config"), "z-config");
+    link(std::path::Path::new("../no/such"), "z-dangling");
+    link(std::path::Path::new("src/a.rs"), "z-inside");
+    let mut app = open(d);
+    app.editor_vars = (None, Some("vim".into()));
+    for (name, want) in [
+        ("z-away", "secret"),
+        ("z-config", ".git/config"),
+        ("z-dangling", "../no/such"),
+    ] {
+        stand_on(&mut app, &format!("{name} · 추적 안 함"));
+        press(&mut app, KeyCode::Char('e'));
+        assert!(!app.has_pending_edit(), "{name}");
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains(want), "{want}\n{shown}");
+        // a bare Enter opens nothing
+        later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && !app.has_pending_edit(), "{name}");
+    }
+    stand_on(&mut app, "z-inside · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.dialog.is_none() && app.has_pending_edit());
+    app.pending_edit = None;
+    stand_on(&mut app, "z-away · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.has_pending_edit());
+}
+
+/// It is the same repository when only git's folder moved.
+#[test]
+fn a_moved_git_folder_is_no_other_repository() {
+    let Some(tmp) = changed() else { return };
+    let away = tempfile::tempdir().unwrap();
+    let mut app = open(tmp.path());
+    let to = away.path().join("moved");
+    git(
+        tmp.path(),
+        &["init", "-q", "--separate-git-dir", to.to_str().unwrap()],
+    );
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 120, 24);
+    assert!(!shown.contains("없어졌") && shown.contains("D  gone.txt"));
 }
 
 /// The list is longer than the pane: what it lacks is said where it is seen.
@@ -549,6 +681,24 @@ fn the_pane_stays_with_its_repository() {
     assert!(shown.contains("저장소가 없어졌습니다"), "{shown}");
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
+
+    // the one around it is named by its folder, also as a linked work tree
+    let tree = d.join("tree");
+    git(d, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    let inner = tree.join("inner");
+    write(&inner, "x", "1\n");
+    git(&inner, &["init", "-q"]);
+    git(d, &["config", "--unset", "strange.key"]);
+    let mut app = open(&inner);
+    std::fs::rename(inner.join(".git"), inner.join("moved")).unwrap();
+    git(d, &["config", "strange.key", "1"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    let shown = screen(&mut app, 200, 24);
+    assert!(
+        shown.contains("없어졌") && !shown.contains("worktrees"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -636,7 +786,7 @@ fn a_yes_that_cannot_be_kept_opens_this_once() {
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
     assert!(
-        screen(&mut app, 120, 24).contains("Enter diff"),
+        screen(&mut app, 120, 24).contains("Enter 차이 보기"),
         "still open"
     );
     assert_eq!(app.git.as_ref().unwrap().rows_for_test(), 5);
