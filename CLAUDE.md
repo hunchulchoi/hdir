@@ -53,7 +53,7 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 ## 6. Linux 테스트
 - 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 컴퓨터에서 검증한다.
 - 기본: 맥북의 리눅스 컨테이너 두 대(Ubuntu 24.04, Rocky 9, arm64). 접속 정보는 `.env`의 `TEST_UBUNTU_*`, `TEST_ROCKY_*`에 있다. 일반 사용자 `hdir`의 `~/hdir`에서 아래 stage와 같은 순서로 실행한다(root로 돌리면 권한 테스트가 틀린다).
-- x86_64는 Ubuntu 컴퓨터에서 개발하는 세션이 PR 전에 확인한다. 서버로도 쓰는 컴퓨터라 코어 2개까지만 쓴다(`taskset -c 0,1 nice -n 10`).
+- x86_64는 GitHub Actions(`.github/workflows/linux.yml`)가 PR·main push마다 `ubuntu-24.04`에서 확인한다. PR의 `linux-x86_64` 체크가 초록이어야 merge.
 - 예비: stage 서버. 컨테이너를 쓸 수 없을 때만 쓴다(2026-12-19 유선 랜 끊김이 잦았음). 실제 ssh 테스트의 접속 상대는 계속 stage다.
   - `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone)
   ```sh
@@ -65,7 +65,7 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 - 서버 작업 디렉터리에서는 테스트만 한다. 서버에서 커밋·push 금지, 리포 밖 파일 수정 금지.
 
 ### Windows / PowerShell 테스트
-- **기본 게이트: GitHub Actions** (`.github/workflows/windows.yml`). PR·main push마다 `windows-latest`에서 fmt·clippy(stable)·`test --features gui`가 자동으로 돈다(약 5~6분). PR의 `windows` 체크가 초록이어야 merge.
+- **기본 게이트: GitHub Actions** (`.github/workflows/windows.yml`). PR·main push마다 `windows-latest`에서 fmt·clippy(stable)·`test --features gui`가 자동으로 돈다(약 5~6분). PR의 `gate` 체크(windows workflow)가 초록이어야 merge.
   - 결과 확인: `gh pr checks <N>`, 실패 로그 `gh run view <run-id> --log-failed`.
   - 러너는 Windows Server·관리자·`%TEMP%`가 8.3 짧은 경로(`RUNNER~1`)다. 경로 비교는 `==` 대신 `platform::same_dir`.
   - 러너에서만 다르게 도는 테스트는 `HDIR_HOSTED_WINDOWS_RUNNER`로 건너뛰고 이슈를 남긴다.
