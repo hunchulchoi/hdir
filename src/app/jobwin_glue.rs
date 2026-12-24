@@ -56,6 +56,8 @@ pub(super) struct State {
     ticked: Option<Instant>,
     /// Until then the status line says why Esc did nothing.
     hint_until: Option<Instant>,
+    /// A due window a tool window's focus holds back.
+    held: Option<JobId>,
 }
 
 impl State {
@@ -135,10 +137,21 @@ impl App {
                 || self.ask_open.is_some())
     }
 
-    /// Does the panel's Esc leave job `id` alone? Such a job is cancelled
-    /// in its window or in the job list only.
+    /// Job `id` has asked and waits, its question on screen or not.
+    pub(super) fn waits_for_answer(&self, id: JobId) -> bool {
+        self.queue.get(id).is_some_and(|j| j.asking)
+    }
+
+    /// Does the panel's cancel (Esc, the palette) leave job `id` alone? One
+    /// whose window has opened, or that waits for an answer, is cancelled
+    /// only in its window, the job list or its question.
     pub(super) fn panel_esc_spares(&self, id: JobId) -> bool {
-        self.jobwin.jobs.get(&id).is_some_and(|w| w.windowed)
+        self.waits_for_answer(id) || self.jobwin.jobs.get(&id).is_some_and(|w| w.windowed)
+    }
+
+    /// Another key: what it says has the status line.
+    pub(super) fn drop_esc_hint(&mut self) {
+        self.jobwin.hint_until = None;
     }
 
     /// Say why Esc did nothing, for a while: progress lines would take the
@@ -236,33 +249,33 @@ impl App {
     }
 
     /// Open the window of a job that has taken long enough, when nothing else
-    /// is in the way and no key is coming.
+    /// is in the way and no key is coming. A tool window with the focus keeps
+    /// the screen: the status line says how to look instead.
     fn open_due_window(&mut self, now: Instant, after: Duration, live: &[JobId]) -> bool {
-        let quiet = self
-            .last_input
-            .is_none_or(|at| now.saturating_duration_since(at) >= self.ask_guard);
-        if self.jobwin.open.is_some()
+        let blocked = self.jobwin.open.is_some()
             || !self.settings.job_window
-            || !quiet
             || !self.calm()
             || self.is_connecting()
             || self.leader.is_some()
             || self.hangul_notice.is_some()
             || self.splash.is_some()
-            || !self.fail_box.is_empty()
-        {
-            return false;
-        }
+            || !self.fail_box.is_empty();
         let due = live.iter().copied().find(|id| {
             // a job that asks has its question for a window
-            !self.job_asking(*id)
+            !blocked
+                && !self.job_asking(*id)
                 && self.jobwin.jobs.get(id).is_some_and(|w| {
                     now.saturating_duration_since(w.born) >= after
                         && (!w.dismissed || (w.log.failed > 0 && !w.reopened))
                 })
         });
-        let Some(id) = due else {
-            return false;
+        let held = due.filter(|_| self.tool_takes_keys());
+        let changed = std::mem::replace(&mut self.jobwin.held, held) != held;
+        let quiet = self
+            .last_input
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.ask_guard);
+        let Some(id) = due.filter(|_| quiet && held.is_none()) else {
+            return changed;
         };
         if let Some(w) = self.jobwin.jobs.get_mut(&id) {
             w.windowed = true;
@@ -274,6 +287,16 @@ impl App {
         self.jobwin.open = Some(id);
         self.jobwin.guard = (!self.ask_guard.is_zero()).then(|| now + self.ask_guard);
         true
+    }
+
+    /// The status line's word for a window that is held back.
+    pub(super) fn held_window_notice(&self) -> Option<String> {
+        let id = self.jobwin.held?;
+        let keys = self.answer_keys();
+        Some(crate::tr!(
+            "작업 #{id} 진행 중: {keys}",
+            "Job #{id} is running: {keys}"
+        ))
     }
 
     /// Open the window because the user asked for it.
@@ -325,7 +348,8 @@ impl App {
         let Some(id) = self.jobwin.open else {
             return;
         };
-        if matches!(key.code, KeyCode::Modifier(_)) {
+        // a key still held since it put a question away (or answered one)
+        if matches!(key.code, KeyCode::Modifier(_)) || self.ask_repeat {
             return;
         }
         let now = (self.mono)();

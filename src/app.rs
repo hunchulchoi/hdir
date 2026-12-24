@@ -6722,6 +6722,9 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
             self.last_input = Some((self.mono)());
+            if key.code != KeyCode::Esc {
+                self.drop_esc_hint();
+            }
         }
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
@@ -9300,16 +9303,18 @@ impl App {
                 if let Some(d) = &self.cleanup_delete {
                     d.cancel();
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
-                } else if self.job_waits_for_answer() {
-                    // only its Cancel button or the job list cancel it; the
-                    // line goes back to saying how to get there
-                    self.status = None;
-                } else if self
+                } else if let Some(id) = self
                     .job
                     .as_ref()
-                    .is_some_and(|j| self.panel_esc_spares(j.id))
+                    .map(|j| j.id)
+                    .filter(|&id| self.panel_esc_spares(id))
                 {
-                    self.say_esc_spares();
+                    if self.waits_for_answer(id) {
+                        // the line goes back to saying how to answer
+                        self.status = None;
+                    } else {
+                        self.say_esc_spares();
+                    }
                 } else if let Some(job) = self.job.as_mut() {
                     job.handle.cancel();
                     job.cancelling = true;
@@ -9322,15 +9327,12 @@ impl App {
                         ));
                     }
                     self.status = Some(told);
-                } else if let Some(id) = self
-                    .beside()
-                    .iter()
-                    .map(|b| b.id)
-                    .find(|id| !self.panel_esc_spares(*id))
-                {
-                    self.cancel_beside(id);
-                } else if !self.beside().is_empty() {
-                    self.say_esc_spares();
+                } else if let Some(id) = self.beside().first().map(|b| b.id) {
+                    if self.panel_esc_spares(id) {
+                        self.say_esc_spares();
+                    } else {
+                        self.cancel_beside(id);
+                    }
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -13620,7 +13622,7 @@ impl App {
     /// both do not fit); with no message the notice stands alone.
     fn status_with_notice(&self, status: Option<&str>) -> Option<String> {
         use unicode_width::UnicodeWidthStr;
-        let Some(notice) = self.ask_notice() else {
+        let Some(notice) = self.ask_notice().or_else(|| self.held_window_notice()) else {
             return status.map(str::to_string);
         };
         let Some(msg) = status.filter(|m| !m.is_empty()) else {
@@ -15351,6 +15353,17 @@ impl App {
         }
     }
 
+    /// A tool window beside the panel has the focus.
+    fn tool_takes_keys(&self) -> bool {
+        self.follow_takes_keys()
+            || self.du_takes_keys()
+            || self.monitor_takes_keys()
+            || self.docker_takes_keys()
+            || self.services_takes_keys()
+            || self.cron_takes_keys()
+            || self.git_takes_keys()
+    }
+
     /// May a question nobody asked for open now: one waits, nothing at all
     /// is on top of the panels, and no key has come for [`App::ask_idle`].
     fn paused_for_a_question(&self) -> bool {
@@ -15365,13 +15378,7 @@ impl App {
             && self.splash.is_none()
             && self.fail_box.is_empty()
             // a tool window with the focus keeps its keys
-            && !(self.follow_takes_keys()
-                || self.du_takes_keys()
-                || self.monitor_takes_keys()
-                || self.docker_takes_keys()
-                || self.services_takes_keys()
-                || self.cron_takes_keys()
-                || self.git_takes_keys())
+            && !self.tool_takes_keys()
             && self
                 .last_input
                 .is_none_or(|at| (self.mono)().saturating_duration_since(at) >= wait)
@@ -15393,14 +15400,6 @@ impl App {
         // reported
         self.release_modifiers();
         self.note_return();
-    }
-
-    /// The running job has asked and waits, on screen or not.
-    fn job_waits_for_answer(&self) -> bool {
-        self.job
-            .as_ref()
-            .and_then(|j| self.queue.get(j.id))
-            .is_some_and(|j| j.asking)
     }
 
     /// The running job gets the answer to the question on screen, and only
@@ -16097,7 +16096,17 @@ impl App {
                     let now = (self.mono)();
                     self.ask_put_aside = self.ask_ignore_until.is_none_or(|u| now >= u);
                     self.question_back_to_waiting();
-                    self.handle_key_inner(key);
+                    if self.jobwin.is_open() {
+                        // never on into the window under it, where Del
+                        // cancels; nor do the repeats of a key held down
+                        self.ask_held = Some(HeldAnswer {
+                            code: key.code,
+                            last: now,
+                            repeating: false,
+                        });
+                    } else {
+                        self.handle_key_inner(key);
+                    }
                     return;
                 }
                 QuestionKey::Dialog => {}

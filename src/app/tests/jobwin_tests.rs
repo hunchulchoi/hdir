@@ -144,6 +144,26 @@ fn the_window_opens_after_half_a_second_and_not_before() {
 }
 
 #[test]
+fn the_app_draws_it_on_a_very_small_screen() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    let text = draw_text(&mut app, 40, 15);
+    println!("--- app 40x15\n{text}");
+    for want in [
+        // what (the route is what → where) and where to
+        "a.txt",
+        "/dst",
+        "x·Del 취소",
+        "Esc 숨기기",
+        "G·End 따라가기",
+        "w 작업 목록",
+    ] {
+        assert!(text.contains(want), "no {want:?}\n{text}");
+    }
+    end(&mut app, &gate);
+}
+
+#[test]
 fn a_quick_job_never_opens_it() {
     let (_t, mut app) = timed();
     copy(&mut app, "a.txt");
@@ -227,8 +247,10 @@ fn another_key_takes_the_hint_away_and_a_cancel_says_its_own() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Char('x'));
     assert!(cancelling(&app));
-    let row = status_row(&mut app);
-    assert!(row.contains("취소 중"), "{row}");
+    // the window covers the status row: what that row is given
+    assert_eq!(app.esc_hint(), None, "the hint is gone");
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("취소 중"), "{status}");
     end(&mut app, &gate);
 }
 
@@ -340,6 +362,66 @@ fn a_held_esc_over_the_end_of_a_hidden_job_does_not_cancel_the_next() {
     assert!(!cancelling(&app), "the key was still down");
     gates[1].release();
     wait_idle(&mut app);
+}
+
+/// A copy of a.txt that has asked whether to overwrite, never windowed.
+fn asking() -> (TempDir, App) {
+    let (tmp, mut app) = timed();
+    fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    copy(&mut app, "a.txt");
+    tick_until(&mut app, "asks", |a| {
+        matches!(a.dialog, Some((_, PendingAction::Conflict)))
+    });
+    (tmp, app)
+}
+
+fn palette_cancel(app: &mut App) {
+    press_mods(app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert!(app.palette.is_some());
+    type_text(app, "cancel_job");
+    press(app, KeyCode::Enter);
+    assert!(app.palette.is_none());
+}
+
+#[test]
+fn one_rule_keeps_the_panels_cancel_off_a_windowed_job_and_an_asking_one() {
+    // an ordinary job: neither, so the palette's cancel takes it
+    let (_t, mut app, gate) = held();
+    assert!(!app.panel_esc_spares(1));
+    palette_cancel(&mut app);
+    assert!(cancelling(&app), "an ordinary job");
+    end(&mut app, &gate);
+
+    // its window has opened
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    advance(GUARD + 1);
+    assert!(app.panel_esc_spares(1));
+    palette_cancel(&mut app);
+    assert!(!cancelling(&app), "windowed");
+    end(&mut app, &gate);
+
+    // it waits for an answer, put aside, and has had no window
+    let (tmp, mut app) = asking();
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    assert!(app.panel_esc_spares(1), "asking");
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    palette_cancel(&mut app);
+    assert!(!cancelling(&app), "asking");
+    // the job list still cancels it
+    leader_w(&mut app);
+    press(&mut app, KeyCode::Delete);
+    assert!(cancelling(&app));
+    wait_idle(&mut app);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+        "OLD"
+    );
 }
 
 #[test]
@@ -544,6 +626,115 @@ fn the_jobs_question_opens_over_the_window() {
     wait_idle(&mut app);
     app.tick();
     assert_eq!(app.job_window(), None);
+}
+
+/// A copy of a.txt and b.txt with its window up, long past the window's own
+/// guard, and then b.txt's question over it.
+fn asking_over_the_window() -> (TempDir, App, Gate) {
+    let (tmp, mut app) = timed();
+    fs::write(tmp.path().join("dst/b.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    let gate = Gate::hook(&mut app);
+    for name in ["a.txt", "b.txt"] {
+        let i = app.panels[0]
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        app.panels[0].cursor = i;
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "held", |_| gate.reached.load(Ordering::SeqCst));
+    settled(&mut app);
+    gate.release();
+    tick_until(&mut app, "asks", |a| {
+        matches!(a.dialog, Some((_, PendingAction::Conflict)))
+    });
+    assert!(app.job_window().is_some(), "still open underneath");
+    (tmp, app, gate)
+}
+
+#[test]
+fn del_and_x_on_a_question_never_reach_the_window_under_it() {
+    for key in [KeyCode::Delete, KeyCode::Char('x')] {
+        // at once, and once the question has been read
+        for wait in [0, GUARD + 1] {
+            let (tmp, mut app, _gate) = asking_over_the_window();
+            advance(wait);
+            press(&mut app, key);
+            assert!(!cancelling(&app), "{key:?} after {wait} ms");
+            assert!(app.job_window().is_some(), "{key:?} after {wait} ms");
+            // the question is still to be answered
+            assert!(app.dialog.is_some() || app.pending_conflict.is_some());
+            app.job.as_ref().unwrap().handle.cancel();
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLD"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_held_del_that_put_the_question_away_does_not_go_on_to_cancel() {
+    let (_t, mut app, _gate) = asking_over_the_window();
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Delete);
+    assert!(app.dialog.is_none());
+    // the key stays down: the first repeat is late, the others quick
+    for wait in [600, 100, 100] {
+        advance(wait);
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Delete,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(!cancelling(&app), "after {wait} ms");
+    }
+    // let go and pressed again, it is for the window
+    advance(2000);
+    press(&mut app, KeyCode::Delete);
+    assert!(cancelling(&app));
+    wait_idle(&mut app);
+}
+
+#[test]
+fn a_tool_window_with_the_keys_is_not_covered_and_the_status_says_how_to_look() {
+    for open in [Action::DiskUsage, Action::Monitor, Action::FollowLog] {
+        let (_t, mut app, gate) = held();
+        let i = app.panels[0]
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .unwrap();
+        app.panels[0].cursor = i;
+        app.panel_action(open);
+        let focused =
+            |a: &App| a.du_takes_keys() || a.monitor_takes_keys() || a.follow_takes_keys();
+        if !focused(&app) {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(focused(&app), "{open:?} has no focus");
+        advance(AFTER * 4);
+        assert!(app.tick(), "{open:?}: the hint is drawn");
+        assert_eq!(app.job_window(), None, "{open:?}");
+        let text = draw_text(&mut app, 120, 30);
+        assert!(
+            text.contains("작업 #1 진행 중: ") && text.contains("\\ w"),
+            "{open:?}\n{text}"
+        );
+        // back on the panel it opens, and the hint goes
+        press(&mut app, KeyCode::Tab);
+        assert!(!focused(&app));
+        advance(GUARD);
+        app.tick();
+        assert!(app.job_window().is_some(), "{open:?}");
+        assert!(!draw_text(&mut app, 120, 30).contains("진행 중: "));
+        end(&mut app, &gate);
+    }
 }
 
 #[test]

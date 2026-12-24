@@ -211,14 +211,15 @@ pub fn render(frame: &mut Frame, area: Rect, face: &Face, log: &mut Log, theme: 
     let w = usize::from(text.width);
     let rows = usize::from(text.height);
 
-    // the pinned bottom, the hint last; the waiting jobs give way first
+    // the pinned bottom, the keys last; the waiting jobs give way first
     let mut pinned = bottom(face, log, w);
+    let keys = key_lines(face, w);
     let waiting = waiting_lines(face, w);
     let keep_for_log = 3;
-    let room = rows.saturating_sub(pinned.len() + keep_for_log);
+    let room = rows.saturating_sub(pinned.len() + keys.len() + keep_for_log);
     let shown = waiting.len().min(room);
-    let at = pinned.len().saturating_sub(1);
-    pinned.splice(at..at, waiting.into_iter().take(shown));
+    pinned.extend(waiting.into_iter().take(shown));
+    pinned.extend(keys);
     // on a very low window the upper rows of the bottom go
     let over = pinned.len().saturating_sub(rows.saturating_sub(2));
     pinned.drain(..over);
@@ -287,8 +288,60 @@ fn waiting_lines(face: &Face, width: usize) -> Vec<String> {
     lines.iter().map(|l| fit_width(l, width)).collect()
 }
 
-/// Route, progress, speed and failures, current file, keys. A value nobody
-/// knows leaves its place empty.
+/// `items` with ` · ` between them, going on to another row where one is
+/// full: none is cut off.
+fn wrap(items: &[String], width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for item in items {
+        match rows.last_mut() {
+            Some(row)
+                if UnicodeWidthStr::width(row.as_str())
+                    + 3
+                    + UnicodeWidthStr::width(item.as_str())
+                    <= width =>
+            {
+                row.push_str(" · ");
+                row.push_str(item);
+            }
+            _ => rows.push(item.clone()),
+        }
+    }
+    rows
+}
+
+/// The keys the window has.
+fn key_lines(face: &Face, width: usize) -> Vec<String> {
+    let t = crate::i18n::t;
+    let mut keys = Vec::new();
+    if face.cancelling {
+        keys.push(t("취소 중…", "Cancelling…"));
+    } else if !face.fixed {
+        keys.push(t("x·Del 취소", "x/Del cancel"));
+    }
+    keys.extend([
+        t("Esc 숨기기", "Esc hide"),
+        t("G·End 따라가기", "G/End follow"),
+        t("w 작업 목록", "w jobs"),
+    ]);
+    let keys: Vec<String> = keys.into_iter().map(String::from).collect();
+    wrap(&keys, width)
+}
+
+/// `from → to` on one row, or on two when it does not fit: each side keeps
+/// its end.
+fn route_lines(route: &str, width: usize) -> Vec<String> {
+    let route = clean(route);
+    match route.split_once(" → ") {
+        Some((from, to)) if UnicodeWidthStr::width(route.as_str()) > width => vec![
+            tail_width(from, width),
+            format!("→ {}", tail_width(to, width.saturating_sub(2))),
+        ],
+        _ => vec![tail_width(&route, width)],
+    }
+}
+
+/// Route, progress, speed and failures (more rows when narrow), current
+/// file. A value nobody knows leaves its place empty.
 fn bottom(face: &Face, log: &Log, width: usize) -> Vec<String> {
     let mut progress = String::new();
     if let Some(p) = face.percent {
@@ -319,26 +372,15 @@ fn bottom(face: &Face, log: &Log, width: usize) -> Vec<String> {
         .map_or_else(String::new, |c| {
             tail_width(&clean(c), width.saturating_sub(2))
         });
-    let cancel = if face.cancelling {
-        crate::tr!("취소 중… · ", "Cancelling… · ")
-    } else if face.fixed {
-        String::new()
-    } else {
-        crate::tr!("x·Del 취소 · ", "x/Del cancel · ")
-    };
-    let rest = crate::tr!(
-        "Esc 숨기기 · G·End 따라가기 · w 작업 목록",
-        "Esc hide · G/End follow · w jobs"
-    );
-    let hint = format!("{cancel}{rest}");
-    [
-        tail_width(&clean(&face.route), width),
-        progress,
-        rates.join(" · "),
-        current,
-        fit_width(&hint, width),
-    ]
-    .into()
+    let mut rows = route_lines(&face.route, width);
+    rows.push(progress);
+    let mut rates = wrap(&rates, width);
+    if rates.is_empty() {
+        rates.push(String::new());
+    }
+    rows.append(&mut rates);
+    rows.push(current);
+    rows
 }
 
 fn human(bytes: u64) -> String {
@@ -605,6 +647,91 @@ mod tests {
                 assert!(hint.contains("x·Del 취소"), "{hint}");
                 if h >= 24 {
                     row_of(&rows, "#4 이동 a.txt → /dst");
+                }
+            }
+        });
+    }
+
+    /// Every field and key is on screen at a wide, a plain and a very narrow
+    /// size; what does not fit on one row goes on the next.
+    #[test]
+    fn fields_and_keys_are_readable_at_163x49_80x24_and_40x15() {
+        const NAME: &str = "새 폴더/한글 '따옴표' \"큰\" 파일.txt";
+        for (lang, fields, keys) in [
+            (
+                Lang::Ko,
+                ["2.0 MB/s", "남은 시간 1:15", "실패 1", "#4"],
+                ["x·Del 취소", "Esc 숨기기", "G·End 따라가기", "w 작업 목록"],
+            ),
+            (
+                Lang::En,
+                ["2.0 MB/s", "1:15 left", "1 failed", "#4"],
+                ["x/Del cancel", "Esc hide", "G/End follow", "w jobs"],
+            ),
+        ] {
+            with_lang(lang, || {
+                for (w, h) in [(163, 49), (80, 24), (40, 15)] {
+                    let mut log = Log::default();
+                    log.append(batch(0, 60));
+                    let sink = Sink::default();
+                    sink.push(Mark::Failed, Path::new(NAME));
+                    log.append(sink.take());
+                    let face = Face {
+                        current: Some(NAME.into()),
+                        ..face()
+                    };
+                    let rows = shot(w, h, &face, &mut log);
+                    let text = rows.join("\n");
+                    println!("--- {lang:?} {w}x{h}\n{text}");
+                    for want in fields
+                        .iter()
+                        .chain(&keys)
+                        .chain(&["30%", "12/40", "파일.txt"])
+                    {
+                        assert!(text.contains(want), "{w}x{h} no {want:?}\n{text}");
+                    }
+                    // the frame is whole and the log still has rows
+                    assert!(text.contains('┌') && text.contains('┘'), "{text}");
+                    assert!(text.contains("f0059"), "{text}");
+                }
+            });
+        }
+    }
+
+    /// A route too long for one row is given two: where from, then where to.
+    /// Large numbers go on to another row and lose nothing.
+    #[test]
+    fn a_long_route_and_large_numbers_stay_readable_when_narrow() {
+        let face = Face {
+            route: "…/Users/choi/내 사진 모음/여행 2026 → /Volumes/백업 디스크/보관 '폴더'/올해"
+                .into(),
+            count: Some((123_456, 999_999)),
+            percent: Some(100),
+            speed: Some(1023 * 1024 * 1024),
+            left: Some(99 * 3600 + 59 * 60 + 59),
+            ..face()
+        };
+        with_lang(Lang::Ko, || {
+            for (w, h) in [(163, 49), (80, 24), (40, 15)] {
+                let mut log = Log::default();
+                log.append(batch(0, 30));
+                log.failed = 12_345;
+                let text = shot(w, h, &face, &mut log).join("\n");
+                println!("--- long {w}x{h}\n{text}");
+                for want in [
+                    "여행 2026",
+                    "→ ",
+                    "보관 '폴더'/올해",
+                    "100%",
+                    "123456/999999",
+                    "1023.0 MB/s",
+                    "남은 시간 99:59:59",
+                    "실패 12345",
+                    "x·Del 취소",
+                    "w 작업 목록",
+                    "f0029",
+                ] {
+                    assert!(text.contains(want), "{w}x{h} no {want:?}\n{text}");
                 }
             }
         });
