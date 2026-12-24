@@ -266,14 +266,9 @@ impl App {
             self.status = Some(restart_msg());
             return;
         }
-        let known = u.known;
-        if self.quit_cuts_short() {
-            return self.refuse_update();
-        }
-        let Some(u) = self.update.as_mut() else {
-            return;
-        };
-        match known {
+        // a job is no reason to refuse here: a check, or commands that are
+        // only shown, replace nothing (`ask_update` looks)
+        match u.known {
             Some((v, how)) => self.ask_update(v, how),
             None => {
                 u.asked = Some(keys);
@@ -285,10 +280,6 @@ impl App {
     }
 
     fn ask_update(&mut self, version: Version, how: Installed) {
-        // (the answer of a check comes here too)
-        if self.quit_cuts_short() {
-            return self.refuse_update();
-        }
         let Some(u) = &self.update else {
             return;
         };
@@ -337,6 +328,10 @@ impl App {
                 return self.update_notice(title, lines);
             }
         };
+        // these replace the program (the answer of a check comes here too)
+        if self.quit_cuts_short() {
+            return self.refuse_update();
+        }
         lines.push(
             crate::i18n::t(
                 "다음 명령으로 업데이트할까요?",

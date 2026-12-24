@@ -7273,14 +7273,28 @@ impl App {
     }
 
     /// Rebuild the open quit question from what runs now (same `cd`), so its
-    /// warning is true when it is answered.
+    /// warning is true when it is answered. An unchanged one keeps the button
+    /// the person moved to.
     fn refresh_quit_question(&mut self) -> bool {
         let Some((_, PendingAction::Quit { cd, ctx })) = self.dialog else {
             return false;
         };
         let fresh = self.quit_dialog(cd, ctx);
-        if self.dialog.as_ref().map(|d| &d.0) == Some(&fresh.0) {
+        let text = |d: &Dialog| match d {
+            Dialog::Confirm { message, .. } => Some((false, message.clone())),
+            Dialog::Choice { message, .. } => Some((true, message.clone())),
+            Dialog::Input { .. } => None,
+        };
+        let old = self.dialog.as_ref().and_then(|d| text(&d.0));
+        let new = text(&fresh.0);
+        if old == new {
             return false;
+        }
+        // the red one's Enter cancels, the plain one's quits: no key on its
+        // way may answer the new one
+        let turned_plain = old.is_some_and(|o| o.0) && new.is_some_and(|n| !n.0);
+        if turned_plain && !self.ask_guard.is_zero() {
+            self.quit_guard = Some((self.mono)() + self.ask_guard);
         }
         self.dialog = Some(fresh);
         true
@@ -7308,24 +7322,31 @@ impl App {
         !self.blockers().is_empty()
     }
 
-    /// "Quit hdir?"; red and naming what is still running when quitting
-    /// would cut something short. The wording follows what really happens:
+    /// "Quit hdir?"; where quitting would cut something short (it is only
+    /// reached once that hangs, HDIR-337) a red "end by force?" that names
+    /// it, Cancel chosen. The wording follows what really happens:
     /// a job is cancelled and `main` waits up to 5 s for it to clean up;
-    /// uploads get up to 120 s and the edited copy of what did not arrive is
+    /// uploads get up to 10 s and the edited copy of what did not arrive is
     /// kept; a task that changes something is not waited for. A listing or a
     /// reload loses nothing and is not mentioned.
     fn quit_dialog(&self, cd: bool, ctx: Context) -> (Dialog, PendingAction) {
+        let t = crate::i18n::t;
         let cut = self.cut_short_lines();
-        let danger = !cut.is_empty();
-        let mut lines = vec![crate::i18n::t("hdir를 끝낼까요?", "Quit hdir?").to_string()];
-        lines.extend(cut);
-        let title = crate::i18n::t("종료", "Quit");
-        let dialog = if danger {
-            Dialog::danger(title, lines)
+        let title = t("종료", "Quit");
+        let dialog = if cut.is_empty() {
+            Dialog::confirm(title, vec![t("hdir를 끝낼까요?", "Quit hdir?").to_string()]).wrapped()
         } else {
-            Dialog::confirm(title, lines)
+            let question = t(
+                "작업이 멈추지 않습니다. hdir를 강제로 끝낼까요?",
+                "A job has not stopped. End hdir by force?",
+            );
+            // wrapped here: a red question cuts a long line in the middle
+            let room = self.question_width();
+            let mut lines = vec![question.to_string()];
+            lines.extend(cut.iter().flat_map(|l| crate::dialog::wrap_line(l, room)));
+            Dialog::danger_choice(title, lines, t("강제 종료", "Force"), t("취소", "Cancel"))
         };
-        (dialog.wrapped(), PendingAction::Quit { cd, ctx })
+        (dialog, PendingAction::Quit { cd, ctx })
     }
 
     /// What quitting now would cut short, one line each; empty when nothing.
@@ -7445,8 +7466,8 @@ impl App {
         if self.has_uploads() {
             lines.push(
                 crate::i18n::t(
-                    "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 2분 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
-                    "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.",
+                    "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 10초 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
+                    "Edited remote files are uploading. Quitting waits up to 10 seconds and keeps the edited copy of any that did not arrive.",
                 )
                 .into(),
             );
@@ -8163,11 +8184,16 @@ impl App {
     pub fn request_quit(&mut self) {
         self.splash = None;
         self.close_hangul_notice();
-        if let Some((_, PendingAction::Quit { cd, .. })) = &self.dialog {
-            let (cd, ctx) = (*cd, self.close_context());
-            self.dialog = None;
-            self.quit_unless_refused(cd, ctx);
-            return;
+        match &self.dialog {
+            Some((Dialog::Confirm { .. }, PendingAction::Quit { cd, .. })) => {
+                let (cd, ctx) = (*cd, self.close_context());
+                self.dialog = None;
+                self.quit_unless_refused(cd, ctx);
+                return;
+            }
+            // "end by force?" takes its button, not another close
+            Some((_, PendingAction::Quit { .. })) => return,
+            _ => {}
         }
         if self.quit_refused() {
             self.close_again_quits = None;
@@ -9364,12 +9390,9 @@ impl App {
         }
         match action {
             Action::CancelJob => {
-                if let Some(id) = self.cleanup_delete.as_ref().map(|d| d.id()) {
-                    if self.panel_esc_spares(id) {
-                        self.say_esc_spares();
-                    } else {
-                        self.cancel_cleanup(id);
-                    }
+                // a cleanup's move is cancelled in its window or the list only
+                if self.cleanup_delete.is_some() {
+                    self.say_esc_spares();
                 } else if let Some(id) = self
                     .job
                     .as_ref()
@@ -12291,6 +12314,12 @@ impl App {
         until: &mut dyn FnMut() -> Option<Instant>,
         err: &mut dyn std::io::Write,
     ) -> bool {
+        // ended by force: what hangs does not keep hdir alive
+        let timeout = if self.quit_block.forced() {
+            timeout.min(crate::startup::UNASKED_WAIT)
+        } else {
+            timeout
+        };
         if self.has_uploads() {
             let secs = timeout.as_millis().div_ceil(1000);
             let _ = writeln!(
@@ -16375,7 +16404,8 @@ impl App {
     }
 
     fn quit_key_answers_yes(&mut self, key: &KeyEvent) -> bool {
-        let Some((_, PendingAction::Quit { ctx, .. })) = self.dialog else {
+        // (never "end by force?": only its button answers that)
+        let Some((Dialog::Confirm { .. }, PendingAction::Quit { ctx, .. })) = self.dialog else {
             return false;
         };
         if key.kind != KeyEventKind::Press
@@ -16480,7 +16510,7 @@ impl App {
             }
         }
         if matches!(action, PendingAction::Quit { .. })
-            && result != DialogResult::Confirmed
+            && !matches!(result, DialogResult::Confirmed | DialogResult::Chosen(0))
             && !self.ask_guard.is_zero()
             && (self.queue.running().is_some() || self.under_quit.is_some())
         {
@@ -16947,6 +16977,11 @@ impl App {
                 self.start_job(kind, sources, &input);
             }
             (PendingAction::Quit { cd, ctx }, DialogResult::Confirmed) => {
+                self.quit_unless_refused(cd, ctx);
+            }
+            // "end by force"
+            (PendingAction::Quit { cd, ctx }, DialogResult::Chosen(0)) => {
+                self.quit_block.force();
                 self.quit_unless_refused(cd, ctx);
             }
             (PendingAction::CancelAllQuit { cd, ctx }, DialogResult::Chosen(0)) => {
@@ -18078,6 +18113,25 @@ mod tests {
 
     // ---- HDIR-19: keymap-driven dispatch ----
 
+    /// Choose "end by force" on the red question (the moves to it and its
+    /// settle time are tested in `quit_tests.rs`).
+    #[track_caller]
+    fn end_by_force(app: &mut App) {
+        app.quit_guard = None;
+        match &mut app.dialog {
+            Some((
+                Dialog::Choice {
+                    selected,
+                    last_key_ms,
+                    ..
+                },
+                PendingAction::Quit { .. },
+            )) => (*selected, *last_key_ms) = (0, None),
+            other => panic!("no question about ending by force: {other:?}"),
+        }
+        press(app, KeyCode::Enter);
+    }
+
     fn press_mods(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         app.handle_key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press));
     }
@@ -19073,6 +19127,12 @@ mod tests {
                     },
                     PendingAction::Quit { cd, .. },
                 )) => Some((*cd, *danger, message.join("\n"))),
+                Some((
+                    Dialog::Choice {
+                        message, danger, ..
+                    },
+                    PendingAction::Quit { cd, .. },
+                )) => Some((*cd, *danger, message.join(" "))),
                 _ => None,
             }
         }
@@ -19175,8 +19235,8 @@ mod tests {
                 assert!(app.running, "{k:?}: asks, does not stop");
                 let (_, danger, _) = asked(&app).expect("the quit question");
                 assert!(danger, "{k:?}: red, something is cut short");
-                press(&mut app, KeyCode::Enter);
-                assert!(!app.running, "{k:?}: yes still quits");
+                end_by_force(&mut app);
+                assert!(!app.running, "{k:?}: the way out");
             }
         }
 
@@ -19206,7 +19266,9 @@ mod tests {
                 assert!(app.running, "upload={upload}: asks first");
                 assert!(asked(&app).is_some_and(|a| a.1), "upload={upload}");
                 app.request_quit();
-                assert!(!app.running, "upload={upload}: a second close quits");
+                assert!(app.running, "upload={upload}: nor does a second close");
+                end_by_force(&mut app);
+                assert!(!app.running, "upload={upload}");
             }
         }
 
@@ -19277,7 +19339,7 @@ mod tests {
             app.give_up_on_jobs();
             app.request_quit();
             assert!(app.running && asked(&app).is_some());
-            app.request_quit();
+            end_by_force(&mut app);
             assert!(!app.running && cancel.load(Ordering::Relaxed));
         }
 
@@ -19604,7 +19666,7 @@ mod tests {
                 hit(&mut app, F10);
                 let (_, danger, text) = asked(&app).unwrap();
                 assert!(danger);
-                assert!(text.contains("Quit hdir?"), "{text}");
+                assert!(text.contains("End hdir by force?"), "{text}");
                 assert!(text.contains("background task"), "{text}");
             });
         }
@@ -19651,7 +19713,7 @@ mod tests {
             assert!(text.contains("올리는 중"), "{text}");
             // finish_uploads: waits (startup::finish gives it 120 s) and keeps
             // the edited copy of what did not arrive
-            assert!(text.contains("2분"), "{text}");
+            assert!(text.contains("10초"), "{text}");
             assert!(text.contains("복사본"), "{text}");
             assert!(
                 !text.contains("파일 작업") && !text.contains("백그라운드"),
@@ -19874,11 +19936,14 @@ mod tests {
             assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
             assert!(app.running);
             // the job is not cut off unasked: the red quit question comes in
-            // its place, and a third close quits
+            // its place, and only its button ends by force
             app.request_quit();
             assert!(app.running);
             assert!(matches!(app.dialog, Some((_, PendingAction::Quit { .. }))));
+            // nor does a third close end by force
             app.request_quit();
+            assert!(app.running);
+            end_by_force(&mut app);
             assert!(!app.running);
         }
 
@@ -20181,8 +20246,12 @@ mod tests {
                             let _tx = upload.then(|| running_upload(&mut app));
                             app.give_up_on_jobs();
                             hit(&mut app, F10);
+                            // its lines are wrapped for the screen it is on
+                            question_box(&mut app, w, h);
+                            app.tick();
                             let text = asked(&app).unwrap().2;
-                            let (body, hint) = question_box(&mut app, w, h);
+                            let (body, _) = question_box(&mut app, w, h);
+                            let hint = body.contains("Esc");
                             assert!(hint, "{lang:?} {w}x{h}: no hint\n{body}");
                             for line in text.lines() {
                                 let want: String = line.chars().filter(|c| *c != ' ').collect();
@@ -20234,7 +20303,7 @@ mod tests {
             tick_until(&mut app, "no conflict event", |a| {
                 a.pending_conflict.is_some()
             });
-            press(&mut app, KeyCode::Enter);
+            end_by_force(&mut app);
             assert!(!app.running);
             assert!(app.job.as_ref().unwrap().cancelling, "cancel was requested");
             assert!(
@@ -41982,10 +42051,17 @@ mod tests {
             app.request_quit();
             assert!(app.running);
             let (d, _) = app.dialog.as_ref().expect("the quit question");
-            let Dialog::Confirm { danger: true, .. } = d else {
+            let Dialog::Choice {
+                danger: true,
+                selected: 1,
+                ..
+            } = d
+            else {
                 panic!("not the red question: {d:?}");
             };
             app.request_quit();
+            assert!(app.running);
+            end_by_force(&mut app);
             assert!(!app.running);
         }
 
@@ -42015,6 +42091,8 @@ mod tests {
                 app.request_quit();
                 assert!(app.running && quit_text(&app).is_some(), "{open}");
                 app.request_quit();
+                assert!(app.running, "{open}");
+                end_by_force(&mut app);
                 assert!(!app.running, "{open}");
             }
         }
@@ -43026,8 +43104,8 @@ mod tests {
             press(&mut app, KeyCode::F(10));
             assert!(app.running, "asks first");
             match &app.dialog.as_ref().unwrap().0 {
-                Dialog::Confirm { message, .. } => {
-                    let text = message.join("\n");
+                Dialog::Choice { message, .. } => {
+                    let text = message.join(" ");
                     assert!(text.contains("실행 중 1개, 대기 1개"), "{text}");
                     assert!(text.contains("대기 중인 작업은"), "{text}");
                 }
@@ -43039,7 +43117,7 @@ mod tests {
                 "Esc keeps everything"
             );
             press(&mut app, KeyCode::F(10));
-            press(&mut app, KeyCode::Enter);
+            end_by_force(&mut app);
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0);
             assert!(
@@ -43205,13 +43283,9 @@ mod tests {
             app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             match &app.dialog.as_ref().unwrap().0 {
-                Dialog::Confirm { message, .. } => {
-                    assert!(
-                        message
-                            .iter()
-                            .any(|m| m.contains("삭제는 중간에 멈출 수 없어")),
-                        "{message:?}"
-                    );
+                Dialog::Choice { message, .. } => {
+                    let text = message.join(" ");
+                    assert!(text.contains("삭제는 중간에 멈출 수 없어"), "{message:?}");
                 }
                 d => panic!("{d:?}"),
             }
@@ -44742,7 +44816,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
-            press(&mut app, KeyCode::Enter);
+            end_by_force(&mut app);
             assert!(!app.running);
             // the delete is stuck: the wait ends at the limit and says so
             assert!(!app.finish_jobs(Duration::from_millis(50)));
@@ -45563,6 +45637,12 @@ mod tests {
                     },
                     PendingAction::Quit { cd, .. },
                 )) => Some((*cd, *danger, message.join("\n"))),
+                Some((
+                    Dialog::Choice {
+                        message, danger, ..
+                    },
+                    PendingAction::Quit { cd, .. },
+                )) => Some((*cd, *danger, message.join(" "))),
                 _ => None,
             }
         }
@@ -45585,7 +45665,7 @@ mod tests {
             assert!(app.running, "asks first");
             let (cd, danger, text) = quit_text(&app).expect("the quit question");
             assert!(cd && danger, "{text}");
-            assert!(text.contains("hdir를 끝낼까요?"), "{text}");
+            assert!(text.contains("hdir를 강제로 끝낼까요?"), "{text}");
             assert!(text.contains("실행 중 1개, 대기 1개"), "{text}");
             assert!(text.contains("대기 중인 작업은"), "{text}");
             assert!(text.contains("5초"), "{text}");
@@ -45611,7 +45691,7 @@ mod tests {
             }
             assert_eq!(app.queue.waiting(), 1, "cancelling keeps every job");
             press(&mut app, KeyCode::F(10));
-            press(&mut app, KeyCode::F(10)); // the second quit key confirms
+            end_by_force(&mut app);
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0, "the waiting job is dropped");
         }
@@ -45672,7 +45752,7 @@ mod tests {
             // the red question: only once the jobs hang (HDIR-337)
             app.give_up_on_jobs();
             press(&mut app, KeyCode::Char('q'));
-            press(&mut app, KeyCode::Enter);
+            end_by_force(&mut app);
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0);
             let mut out = Vec::new();
@@ -45691,7 +45771,7 @@ mod tests {
             assert!(app.queue.waiting() >= 1);
             app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
-            press(&mut app, KeyCode::F(10));
+            end_by_force(&mut app);
             assert!(!app.running);
             let waiting_ids: Vec<_> = app.queue.rows().iter().map(|j| j.id).collect();
             release(&mut app); // the running job can end now
@@ -45975,8 +46055,9 @@ mod tests {
         }
 
         #[test]
-        fn typing_q_y_fast_with_hung_jobs_does_not_quit_and_f10_f10_still_does() {
-            for second in ['y', 'q'] {
+        fn typing_q_y_fast_with_hung_jobs_does_not_quit_nor_does_f10_f10() {
+            {
+                let second = 'y';
                 let (_tmp, mut app) = running_with_guard();
                 // the red question: only once the jobs hang (HDIR-337)
                 app.give_up_on_jobs();
@@ -45986,6 +46067,9 @@ mod tests {
                 assert!(app.running, "{second}: typed too fast to be an answer");
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Char(second));
+                assert!(app.running, "{second}: it only moves to the button");
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Enter);
                 assert!(!app.running, "{second}: after a pause it answers");
                 app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
             }
@@ -45995,7 +46079,8 @@ mod tests {
             press(&mut app, KeyCode::F(10));
             advance(10);
             press(&mut app, KeyCode::F(10));
-            assert!(!app.running);
+            assert!(app.running, "nor does F10 twice");
+            end_by_force(&mut app);
             app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
             // nothing to lose: `q` `y` is as fast as ever
             let (_tmp, mut app) = fixture_job();
@@ -46092,7 +46177,7 @@ mod tests {
         }
 
         #[test]
-        fn a_quit_key_sends_a_waiting_question_back_and_a_second_one_quits() {
+        fn a_quit_key_sends_a_waiting_question_back_and_only_its_button_quits() {
             let key = KeyCode::F(10);
             let (_tmp, mut app) = question_at_t0();
             // the red question: only once the jobs hang (HDIR-337)
@@ -46102,6 +46187,8 @@ mod tests {
             assert!(quit_text(&app).is_some(), "the quit question is open");
             assert!(app.pending_conflict.is_some(), "the question waits");
             press(&mut app, key);
+            assert!(app.running, "a second quit key does not end by force");
+            end_by_force(&mut app);
             assert!(!app.running);
             let mut out = Vec::new();
             app.quit_jobs(Duration::from_secs(5), &mut out);
@@ -46124,10 +46211,13 @@ mod tests {
                     press(&mut app, next);
                     assert!(app.running, "{next:?}: typing never quits");
                 }
-                // after a real pause the user answers: y quits
+                // after a real pause the user answers: y picks, Enter ends
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Char('y'));
-                assert!(!app.running, "{next:?}: a deliberate y quits");
+                assert!(app.running, "{next:?}: y only moves to the button");
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Enter);
+                assert!(!app.running, "{next:?}: a deliberate answer quits");
                 let mut out = Vec::new();
                 app.quit_jobs(Duration::from_secs(5), &mut out);
             }
@@ -46149,8 +46239,8 @@ mod tests {
         }
 
         #[test]
-        fn a_quit_key_that_is_no_typing_has_no_guard() {
-            // F10 is deliberate: a double tap quits at once
+        fn a_double_tap_of_the_quit_key_does_not_end_by_force() {
+            // not even F10, F10: ending by force takes its button
             let (_tmp, mut app) = question_at_t0();
             // the red question: only once the jobs hang (HDIR-337)
             app.give_up_on_jobs();
@@ -46158,6 +46248,8 @@ mod tests {
             press(&mut app, KeyCode::F(10));
             advance(10);
             press(&mut app, KeyCode::F(10));
+            assert!(app.running && quit_text(&app).is_some());
+            end_by_force(&mut app);
             assert!(!app.running);
             let mut out = Vec::new();
             app.quit_jobs(Duration::from_secs(5), &mut out);

@@ -34,6 +34,8 @@ pub(super) struct Blocker {
     cancellable: bool,
     cancelling: bool,
     asking: bool,
+    /// The job list has it too.
+    listed: bool,
 }
 
 /// What was refused.
@@ -55,6 +57,11 @@ pub(super) struct State {
     stops: HashMap<BlockId, Instant>,
     /// The rows last looked at, to tell when to redraw.
     rows: Vec<String>,
+    /// The cancel keys do nothing until then: they were typed before the
+    /// window was there, or are held since.
+    guard: Option<Instant>,
+    /// "End by force" was chosen.
+    forced: bool,
 }
 
 impl State {
@@ -64,6 +71,14 @@ impl State {
 
     pub(super) fn close(&mut self) {
         self.refused = None;
+    }
+
+    pub(super) fn force(&mut self) {
+        self.forced = true;
+    }
+
+    pub(super) fn forced(&self) -> bool {
+        self.forced
     }
 }
 
@@ -94,7 +109,8 @@ impl App {
     pub(super) fn blockers(&self) -> Vec<Blocker> {
         use tasks::State as Is;
         let t = crate::i18n::t;
-        let row = |id, name: String| Blocker {
+        let row = |id: BlockId, name: String| Blocker {
+            listed: matches!(id, BlockId::Queue(_) | BlockId::Pack(_) | BlockId::Perm(_)),
             id,
             name,
             waiting: false,
@@ -220,12 +236,25 @@ impl App {
                 ..
             })
         );
+        self.quit_block.forced = false;
+        if !self.quit_block.is_open() {
+            self.guard_cancel_keys();
+        }
         self.quit_block.refused = Some(Refused::Quit {
             cd,
             ctx,
             cancel_all,
         });
         self.show_blocking_question();
+    }
+
+    fn guard_cancel_keys(&mut self) {
+        self.quit_block.guard = (!self.ask_guard.is_zero()).then(|| (self.mono)() + self.ask_guard);
+    }
+
+    /// Is one of these in the job list?
+    fn any_listed(&self) -> bool {
+        self.blockers().iter().any(|b| b.listed)
     }
 
     pub(super) fn refuse_update(&mut self) {
@@ -274,7 +303,8 @@ impl App {
         let dialog = Dialog::danger_choice(
             t("모두 취소", "Cancel all"),
             lines,
-            t("모두 취소하고 끝내기", "Cancel all and quit"),
+            // (both fit a 40 column screen; the question says "and quit")
+            t("모두 취소", "Cancel all"),
             t("계속하기", "Keep going"),
         );
         self.dialog = Some((dialog, PendingAction::CancelAllQuit { cd, ctx }));
@@ -409,9 +439,13 @@ impl App {
             Refused::Quit { ctx, .. } => ctx,
             Refused::Update => self.close_context(),
         };
+        // (an empty list is not opened)
         if self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList) {
-            self.quit_block.close();
-            return self.open_job_list();
+            if self.any_listed() {
+                self.quit_block.close();
+                self.open_job_list();
+            }
+            return;
         }
         if let Some(a @ (Action::Quit | Action::QuitNoCd)) = self.settings.keymap.lookup(ctx, &key)
         {
@@ -420,14 +454,9 @@ impl App {
             }
             return;
         }
-        // the window's letters, typed with the Korean input source on; there
-        // is no capital jamo, and `x` alone does nothing here
+        // the window's letters, typed with the Korean input source on
         let code = match key.code {
-            KeyCode::Char(c) if plain => match jobwin_glue::window_letter(c) {
-                Some('x') => KeyCode::Char('X'),
-                Some(l) => KeyCode::Char(l),
-                None => key.code,
-            },
+            KeyCode::Char(c) if plain => KeyCode::Char(jobwin_glue::window_letter(c).unwrap_or(c)),
             code => code,
         };
         match code {
@@ -435,12 +464,17 @@ impl App {
                 self.quit_block.close();
                 self.guard_esc();
             }
-            KeyCode::Char('w') if plain => {
+            KeyCode::Char('w') if plain && self.any_listed() => {
                 self.quit_block.close();
                 self.open_job_list();
             }
-            KeyCode::Char('X') if plain => {
-                if let Refused::Quit { cd, ctx, .. } = refused {
+            // either case (the Hangul layout has no capital): nothing else
+            // here uses the letter
+            KeyCode::Char('x' | 'X') if plain && key.kind == KeyEventKind::Press => {
+                let now = (self.mono)();
+                if self.quit_block.guard.is_some_and(|until| now < until) {
+                    self.guard_cancel_keys();
+                } else if let Refused::Quit { cd, ctx, .. } = refused {
                     self.ask_cancel_all(cd, ctx);
                 }
             }
@@ -478,8 +512,16 @@ impl App {
                 Vec::new(),
             ),
         };
+        keys.push(t("Esc 닫기", "Esc close"));
+        if self.any_listed() {
+            keys.push(t("w 작업 목록", "w jobs"));
+        } else {
+            head.push(t(
+                "이 작업은 기다리면 저절로 끝납니다",
+                "Wait: this finishes by itself",
+            ));
+        }
         head.push("");
-        keys.extend([t("Esc 닫기", "Esc close"), t("w 작업 목록", "w jobs")]);
         let rows: Vec<String> = self.blockers().iter().map(blocker_line).collect();
         job_window::render_blockers(frame, frame.area(), title, &head, &rows, &keys, &self.theme);
         true

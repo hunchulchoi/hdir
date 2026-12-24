@@ -655,8 +655,8 @@ impl CleanupView {
         if let Some(d) = deleting {
             let (done, total) = (d.done, d.total);
             notes.push(crate::tr!(
-                "휴지통으로 옮기는 중 {done}/{total} · Esc 중지",
-                "Moving to the trash {done}/{total} · Esc stops"
+                "휴지통으로 옮기는 중 {done}/{total} · Esc 닫기 (옮기기는 계속)",
+                "Moving to the trash {done}/{total} · Esc closes (the move goes on)"
             ));
         }
         if self.scan.is_some() {

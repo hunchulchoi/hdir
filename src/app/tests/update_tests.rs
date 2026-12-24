@@ -512,6 +512,44 @@ fn update_is_refused_just_before_it_would_run() {
     });
 }
 
+/// Commands that are only shown replace nothing: a job is no reason to
+/// refuse.
+#[test]
+fn an_update_that_only_shows_commands_is_not_refused() {
+    with_lang(Lang::Ko, || {
+        let brew = formula("0.1.3");
+        for (exe, body, terminal) in [(BREW, brew.as_str(), false), (PLAIN, "0.1.3", true)] {
+            let mut t = setup_with(exe, Fake::answering(body), "", |e| {
+                e.terminal = terminal;
+            });
+            settle(&mut t.app);
+            let _hold = busy(&mut t.app);
+            ask(&mut t.app);
+            assert!(
+                matches!(t.app.dialog, Some((_, PendingAction::Notice))),
+                "{exe} {terminal}: {}",
+                screen(&mut t.app, 100, 30)
+            );
+            assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+        }
+    });
+}
+
+#[test]
+fn a_check_for_a_new_version_is_not_refused() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.1"));
+        settle(&mut t.app);
+        let _hold = busy(&mut t.app);
+        press(&mut t.app, '\\');
+        press(&mut t.app, 'U');
+        assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+        settle(&mut t.app);
+        assert!(status(&t.app).contains("최신"), "{}", status(&t.app));
+        assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
+    });
+}
+
 #[test]
 fn the_mark_for_a_new_version_stays_while_a_job_runs() {
     let mut t = setup(BREW, &formula("0.1.3"));

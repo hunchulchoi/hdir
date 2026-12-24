@@ -420,6 +420,26 @@ fn slow_with(wait: &str) -> Option<(TempDir, App)> {
 
 #[cfg(unix)]
 #[test]
+fn a_git_that_changes_the_repository_refuses_the_quit_and_x_stops_it() {
+    let Some((tmp, mut app)) = slow() else { return };
+    super::git_pane::later(&mut app);
+    app.settings.confirm_quit = false;
+    // (F10 closes the pane that has the focus)
+    app.panel_action(Action::Quit);
+    let shot = screen(&mut app, 100, 30);
+    assert!(app.running && shot.contains("git 저장소 바꾸기"), "{shot}");
+    assert!(!shot.contains("w 작업 목록"), "{shot}");
+    press(&mut app, KeyCode::Char('X'));
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Left);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the quit", |a| !a.running);
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_slow_one_shows_what_it_says_and_esc_asks_to_stop_it() {
     let Some((tmp, mut app)) = slow() else { return };
     super::git_pane::later(&mut app);
