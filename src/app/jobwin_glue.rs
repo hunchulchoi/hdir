@@ -1,7 +1,7 @@
 //! The job window in the app: when it opens, its keys, what it shows.
 
 use super::*;
-use crate::job_window::{self, Face, Log, Sink};
+use crate::job_window::{self, Face, Log, Pace, Sink};
 use std::collections::HashMap;
 
 /// The bit of [`App::windows_in_the_way`] for the window: nothing else pops
@@ -31,6 +31,8 @@ struct Watched {
     windowed: bool,
     /// A cancel was asked of a job that has none.
     refused: bool,
+    /// How fast it has been going.
+    pace: Pace,
 }
 
 impl Watched {
@@ -45,6 +47,7 @@ impl Watched {
             reopened: false,
             windowed: false,
             refused: false,
+            pace: Pace::default(),
         }
     }
 }
@@ -595,12 +598,19 @@ impl App {
             let busy = w
                 .began
                 .map(|b| now.saturating_duration_since(b).saturating_sub(w.asked));
-            if let Some(busy) = busy.filter(|b| b.as_secs() >= 1 && v.bytes_done > 0) {
+            if v.flushing {
+                face.current = Some(crate::job::writing_to_disk().to_string());
+            } else if let Some(busy) = busy.filter(|b| b.as_secs() >= 1) {
                 let speed = (u128::from(v.bytes_done) * 1000 / busy.as_millis()) as u64;
-                if speed > 0 {
-                    face.speed = Some(speed);
-                    face.left = (v.bytes_total > v.bytes_done)
-                        .then(|| (v.bytes_total - v.bytes_done).div_ceil(speed));
+                face.speed = (speed > 0).then_some(speed);
+                // a move on one disk has no bytes and no guess
+                if v.bytes_total > 0 {
+                    let done = (v.bytes_done, v.files_done);
+                    let left = (
+                        v.bytes_total.saturating_sub(v.bytes_done),
+                        v.files_total.saturating_sub(v.files_done),
+                    );
+                    face.left = w.pace.left(busy, done, left);
                 }
             }
         }
@@ -638,6 +648,12 @@ impl App {
         let Some(mut w) = self.jobwin.jobs.remove(&id) else {
             return;
         };
+        if let Some(job) = self.job.as_ref().filter(|j| j.id == id)
+            && let Some(began) = w.began
+        {
+            let busy = now.saturating_duration_since(began).saturating_sub(w.asked);
+            w.pace.note(busy, job.view.bytes_done, job.view.files_done);
+        }
         let face = self.window_face(id, &w, now);
         job_window::render(frame, frame.area(), &face, &mut w.log, &self.theme);
         self.jobwin.jobs.insert(id, w);

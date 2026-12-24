@@ -912,9 +912,10 @@ fn restore_with(
             .and_then(|x| x.downcast_ref::<crate::fs_ops::CleanupFailed>())
         {
             Some(c) => Restore::Dirty(crate::tr!(
-                "되돌림: 복사는 됐지만 원래 위치 정리 실패: {}",
-                "Undone: copied back, but cleaning up the old location failed: {}",
-                crate::platform::shown(&c.0)
+                "되돌림: 복사는 됐지만 원래 위치 정리 실패: {} (남음 {})",
+                "Undone: copied back, but cleaning up the old location failed: {} (left {})",
+                crate::platform::shown(&c.0),
+                c.1
             )),
             None => fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         }

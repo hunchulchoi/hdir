@@ -1,11 +1,15 @@
 //! Pure filesystem operations (copy / move / mkdir / rename / trash). No UI.
 
+use crate::durable::{self, Disk, Unflushed};
 use crate::job_window::Mark;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 #[cfg(unix)]
 use crate::platform::open_src_dir;
@@ -31,6 +35,8 @@ pub trait OpControl {
     /// A line of the job window that `on_file_done` does not give: a skip, a
     /// failure, a rename that moved a whole item.
     fn on_line(&mut self, _mark: Mark, _path: &Path) {}
+    /// What was copied is being made permanent (`true`), or is (`false`).
+    fn on_flushing(&mut self, _on: bool) {}
     fn is_cancelled(&self) -> bool;
     fn on_conflict(&mut self, dest: &Path) -> ConflictAction;
 }
@@ -72,6 +78,8 @@ pub struct OpReport {
     pub warnings: Vec<String>,
     /// Top-level sources that were fully copied / moved (not skipped, not partial).
     pub done_sources: Vec<PathBuf>,
+    /// A flush failed or was given up: what was copied may not be on the disk.
+    pub not_on_disk: bool,
     /// Rows a folder compare skipped because they changed after it ran.
     pub changed: usize,
     /// Items left undone that no warning names, one line each.
@@ -93,6 +101,7 @@ impl OpReport {
             done_sources: vec![],
             changed: 0,
             unfinished: vec![],
+            not_on_disk: false,
         }
     }
 }
@@ -120,6 +129,357 @@ struct Acc {
     unfinished: Vec<String>,
     /// The top item being worked on.
     top: Option<PathBuf>,
+    disk: DiskRef,
+    /// Written and not yet known to be on the disk.
+    unflushed: Unflushed,
+    /// Sources of a move to another disk, copied, to delete after a flush.
+    pending: Vec<Pending>,
+    /// Top items with a source that stayed after its copy.
+    left: HashSet<PathBuf>,
+    /// The entries copied, while a move copies.
+    manifest: Option<Vec<Copied>>,
+    /// Copies a flush could not reach.
+    missed: HashSet<PathBuf>,
+    /// See [`OpReport::not_on_disk`].
+    not_on_disk: bool,
+}
+
+struct DiskRef(Arc<dyn Disk>);
+
+impl Default for DiskRef {
+    fn default() -> Self {
+        DiskRef(durable::disk())
+    }
+}
+
+struct Pending {
+    src: PathBuf,
+    dest: PathBuf,
+    top: PathBuf,
+    /// What was copied, a folder after what is in it: only that is deleted.
+    copied: Vec<Copied>,
+}
+
+/// One entry a move copied.
+struct Copied {
+    src: PathBuf,
+    dest: PathBuf,
+    was: Was,
+}
+
+/// What the source was when it was copied.
+#[derive(PartialEq, Eq)]
+enum Was {
+    File(Stamp),
+    Link(Stamp),
+    Dir(FileId),
+}
+
+/// Which file it is (unix).
+type FileId = Option<(u64, u64)>;
+
+/// No change time: deleting one of two hard links changes the other's.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    id: FileId,
+}
+
+fn file_id(m: &fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    Stamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        id: file_id(m),
+    }
+}
+
+/// Every folder from `root` down to the one holding `path` is a real folder,
+/// not a link that took its place.
+fn folders_real(root: &Path, path: &Path) -> bool {
+    // Windows: below a folder a name such as `a.` is spelled `\\?\…`
+    let exact_root = crate::platform::exact(root);
+    let at_root = |p: &Path| p == root || cfg!(windows) && crate::platform::exact(p) == exact_root;
+    let mut p = path;
+    while !at_root(p) {
+        let Some(up) = p.parent() else {
+            return false;
+        };
+        if !is_real_dir(up) {
+            return false;
+        }
+        p = up;
+    }
+    true
+}
+
+/// `path` from the folder `base` it is in, however each is spelled.
+fn below(base: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = path.strip_prefix(base) {
+        return Some(rest.to_path_buf());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let (base, path) = (
+        crate::platform::shown_path(base),
+        crate::platform::shown_path(path),
+    );
+    path.strip_prefix(base).ok().map(Path::to_path_buf)
+}
+
+/// `path`, noted below `from`, as named below `to`.
+fn renamed(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match below(from, path) {
+        Some(rest) if !rest.as_os_str().is_empty() => crate::platform::exact(&to.join(rest)),
+        _ => to.to_path_buf(),
+    }
+}
+
+/// What stayed of a source after [`delete_copied`].
+struct Stayed {
+    /// Entries (folders only when empty), and the first of their names.
+    count: usize,
+    names: Vec<String>,
+    /// A delete failed (not: was refused because the entry is new or changed).
+    failed: bool,
+}
+
+impl Stayed {
+    fn said(&self) -> String {
+        let more = if self.count > self.names.len() {
+            ", …"
+        } else {
+            ""
+        };
+        crate::tr!(
+            "{}개: {}{more}",
+            "{} item(s): {}{more}",
+            self.count,
+            self.names.join(", ")
+        )
+    }
+}
+
+fn count_left(path: &Path, root: &Path, left: &mut Stayed) {
+    if is_real_dir(path)
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        let mut entries = (entries.flatten())
+            .map(|e| crate::platform::join_exact(path, &e.file_name()))
+            .collect::<Vec<_>>();
+        if !entries.is_empty() {
+            entries.sort();
+            for e in entries {
+                count_left(&e, root, left);
+            }
+            return;
+        }
+    }
+    left.count += 1;
+    if left.names.len() < 3 {
+        let base = root.parent().unwrap_or(root);
+        let shown = below(base, path).unwrap_or_else(|| path.to_path_buf());
+        left.names.push(crate::platform::shown(&shown));
+    }
+}
+
+/// Delete the source `src` of a move, entry by entry: only what was copied,
+/// is still what it was, and has its copy at `dest` as it was written.
+/// Folders go by `remove_dir`, which refuses one that is not empty, so what
+/// came in or changed meanwhile stays. `Ok`: nothing of `src` stayed.
+fn delete_copied(
+    src: &Path,
+    dest: &Path,
+    copied: &[Copied],
+    missed: &HashSet<PathBuf>,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), Stayed> {
+    let (mut kept, mut failed) = (false, false);
+    for c in copied {
+        // never through a link that took the place of a folder
+        if !folders_real(src, &c.src) {
+            kept = true;
+            continue;
+        }
+        let now = match fs::symlink_metadata(&c.src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                kept = true;
+                continue;
+            }
+        };
+        let kind = now.file_type();
+        let same = match &c.was {
+            Was::File(s) => kind.is_file() && stamp(&now) == *s,
+            Was::Link(s) => kind.is_symlink() && stamp(&now) == *s,
+            Was::Dir(id) => kind.is_dir() && file_id(&now) == *id,
+        };
+        let copy_there = || {
+            folders_real(dest, &c.dest)
+                && !missed.contains(&c.dest)
+                && fs::symlink_metadata(&c.dest).is_ok_and(|m| match &c.was {
+                    Was::File(s) => m.file_type().is_file() && m.len() == s.len,
+                    Was::Link(_) => m.file_type().is_symlink(),
+                    Was::Dir(_) => m.is_dir(),
+                })
+        };
+        if !same || !copy_there() {
+            kept = true;
+            continue;
+        }
+        match remove(&c.src) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => kept = true,
+            Err(_) => failed = true,
+        }
+    }
+    if !kept && !failed {
+        return Ok(());
+    }
+    let mut left = Stayed {
+        count: 0,
+        names: Vec::new(),
+        failed,
+    };
+    if exists(src) {
+        count_left(src, src, &mut left);
+    }
+    Err(left)
+}
+
+impl Acc {
+    fn batch_is_full(&self) -> bool {
+        let (files, bytes) = self.disk.0.batch();
+        !self.pending.is_empty()
+            && (self.unflushed.files.len().max(self.pending.len()) >= files
+                || self.unflushed.bytes >= bytes)
+    }
+
+    /// Note what was copied, when a move will delete it.
+    fn copied(&mut self, src: &Path, dest: &Path, was: impl FnOnce() -> Was) {
+        if let Some(list) = &mut self.manifest {
+            list.push(Copied {
+                src: src.to_path_buf(),
+                dest: dest.to_path_buf(),
+                was: was(),
+            });
+        }
+    }
+
+    /// The source of `p` stays, `why`; its copy stays too.
+    fn keep_source(&mut self, p: Pending, why: &str) {
+        self.warnings
+            .push(format!("{}: {why}", crate::platform::shown(&p.src)));
+        self.left.insert(p.top);
+    }
+}
+
+/// Make everything written so far permanent. `Ok(false)`: a cancel during it.
+/// Unless it is `Ok(true)`, no source waiting for it is deleted.
+fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
+    if acc.unflushed.is_empty() {
+        return Ok(true);
+    }
+    let set = std::mem::take(&mut acc.unflushed);
+    let folder = set.dirs.first().cloned();
+    ctl.on_flushing(true);
+    let done = durable::settle(Arc::clone(&acc.disk.0), set, &|| ctl.is_cancelled());
+    ctl.on_flushing(false);
+    let done = match done {
+        Ok(Some(missed)) => {
+            note_missed(acc, missed);
+            return Ok(true);
+        }
+        Ok(None) => Ok(false),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            crate::tr!(
+                "디스크에 쓰지 못함: {e}",
+                "Could not write to the disk: {e}"
+            ),
+        )),
+    };
+    acc.not_on_disk = true;
+    if let Some(folder) = folder {
+        ctl.on_line(Mark::Unsure, &folder);
+    }
+    let why = crate::i18n::t(
+        "복사본이 디스크에 다 써졌는지 몰라 원본을 지우지 않음",
+        "source kept, the copy may not be on the disk yet",
+    );
+    for p in std::mem::take(&mut acc.pending) {
+        ctl.on_line(Mark::Failed, &p.src);
+        acc.keep_source(p, why);
+    }
+    done
+}
+
+/// What a flush could not reach. Gone (rolled back) is nothing to tell; a
+/// file that is there, or cannot even be looked at, may not be on the disk.
+fn note_missed(acc: &mut Acc, missed: Vec<PathBuf>) {
+    let there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    });
+    let count = there.count();
+    if count > 0 {
+        acc.not_on_disk = true;
+        acc.warnings.push(crate::tr!(
+            "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함",
+            "{count} copies could not be opened to be written to the disk"
+        ));
+    }
+    acc.missed.extend(missed);
+}
+
+/// Flush, then delete the sources that were waiting for it.
+fn settle_moves(ctl: &mut dyn OpControl, r: &Renamer, acc: &mut Acc) -> io::Result<bool> {
+    // also with nothing to delete: a partial folder, a cancel
+    if !flush(ctl, acc)? {
+        return Ok(false);
+    }
+    for p in std::mem::take(&mut acc.pending) {
+        match delete_copied(&p.src, &p.dest, &p.copied, &acc.missed, r.remove) {
+            Ok(()) => acc.moved(&p.src, &p.dest),
+            // Source cleanup has started: the destination copy may be the only
+            // complete one, so it is kept and the leftovers stay. No undo
+            // pair is recorded: the source is no longer whole.
+            Err(left) => {
+                ctl.on_line(Mark::Failed, &p.src);
+                let src = crate::platform::shown(&p.src);
+                let what = left.said();
+                acc.warnings.push(if left.failed {
+                    crate::tr!(
+                        "원본 일부 정리 실패: {src} (남음 {what})",
+                        "Could not clean up all of {src} (left {what})"
+                    )
+                } else {
+                    crate::tr!(
+                        "{src}: 복사 뒤에 생기거나 바뀌어 원본에 남김, {what}",
+                        "{src}: new or changed since the copy, left in the source, {what}"
+                    )
+                });
+                acc.left.insert(p.top);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Items [`OpReport::unfinished`] names.
@@ -139,11 +499,12 @@ impl Acc {
         }
     }
 
-    /// The top item `src` was only partly done.
-    fn partly(&mut self, src: &Path, named_before: usize) {
+    /// The top item `src` was only partly done; `named`: a line of
+    /// [`OpReport::unfinished`] says what inside it was not.
+    fn partly(&mut self, src: &Path, named: bool) {
         self.partial += 1;
         // unless something inside it was named already
-        if self.unfinished.len() == named_before {
+        if !named {
             let name = src.file_name().unwrap_or_default().to_string_lossy();
             let why = crate::i18n::t("일부만 처리됨", "only partly done");
             self.undone(format!("{name}: {why}"));
@@ -171,6 +532,7 @@ impl Acc {
             done_sources: self.done_sources,
             unfinished: self.unfinished,
             changed: 0,
+            not_on_disk: self.not_on_disk,
         }
     }
 }
@@ -423,6 +785,7 @@ fn copy_file_in(
         return skip_changed(src, ctl, acc);
     };
     let meta = &input.metadata()?;
+    let mut written = 0u64;
     if !meta.is_file() {
         return skip_changed(src, ctl, acc);
     }
@@ -441,6 +804,7 @@ fn copy_file_in(
                 break;
             }
             out.write_all(&buf[..n])?;
+            written += n as u64;
             ctl.on_progress(n as u64, src);
         }
         // Before the mode: a read-only copy could not take them afterwards.
@@ -452,26 +816,46 @@ fn copy_file_in(
         }
         out.set_permissions(kept_permissions(meta, meta_copy.acl_lost))?;
         out.set_modified(meta.modified()?)?;
-        out.sync_all()?;
+        acc.disk.0.written(&out, dest)?;
         Ok(true)
     })();
-    drop(out);
+    // Windows renames it closed, as ever; it was flushed when written
+    let held = if cfg!(windows) {
+        drop(out);
+        None
+    } else {
+        Some(out)
+    };
     match res {
         Ok(true) => {
             note_meta(dest, &meta_copy, acc);
-            let step = place(&tmp, dest, approved, ctl, acc)?;
+            let step = place(&tmp, dest, approved, held.as_ref(), ctl, acc)?;
             if step == Step::Done {
+                acc.unflushed.file(dest, held.as_ref(), meta.len());
+                // a file that grew or shrank under the copy no longer matches
+                acc.copied(src, dest, || {
+                    Was::File(Stamp {
+                        len: written,
+                        ..stamp(meta)
+                    })
+                });
                 ctl.on_file_done(dest);
+                // one huge folder: the list does not grow without end
+                if acc.unflushed.files.len() >= acc.disk.0.within() && !flush(ctl, acc)? {
+                    return Ok(Step::Cancelled);
+                }
             } else if step == Step::Skipped {
                 ctl.on_line(Mark::Skipped, src);
             }
             Ok(step)
         }
         Ok(false) => {
+            drop(held);
             let _ = fs::remove_file(&tmp);
             Ok(Step::Cancelled)
         }
         Err(e) => {
+            drop(held);
             let _ = fs::remove_file(&tmp);
             Err(e)
         }
@@ -532,24 +916,57 @@ fn skip_changed(src: &Path, ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Resul
     Ok(Step::Skipped)
 }
 
+/// The rename of an approved overwrite. `over` flushes and replaces; where
+/// nothing is `there`, `noreplace` is tried first, so what appeared meanwhile
+/// is not replaced without the flush. The flag: something was replaced.
+fn replace_approved(
+    there: bool,
+    noreplace: impl FnOnce() -> io::Result<()>,
+    over: impl FnOnce() -> io::Result<()>,
+) -> (bool, io::Result<()>) {
+    if !there {
+        match noreplace() {
+            Ok(()) => return (false, Ok(())),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return (true, over()),
+            // no such rename here: as before, after the flush
+            Err(_) => {}
+        }
+    }
+    (there, over())
+}
+
 /// Move the finished `tmp` to `dest`. Without `approved`, an existing `dest` is
 /// never replaced silently: the user is asked (again). `tmp` is always consumed.
+/// `data`: the file written, flushed before it replaces anything.
 fn place(
     tmp: &Path,
     dest: &Path,
     approved: bool,
+    data: Option<&fs::File>,
     ctl: &mut dyn OpControl,
     acc: &mut Acc,
 ) -> io::Result<Step> {
     let mut replaced = approved && exists(dest);
-    let res = if approved {
+    let disk = Arc::clone(&acc.disk.0);
+    // or a power cut could leave neither the old file nor the new one
+    let over = || {
+        if let Some(f) = data {
+            disk.before_replace(f, dest)?;
+        }
         rename_replace(tmp, dest)
+    };
+    let res = if approved && data.is_none() {
+        rename_replace(tmp, dest)
+    } else if approved {
+        let (did, res) = replace_approved(replaced, || rename_noreplace(tmp, dest), over);
+        replaced = did;
+        res
     } else {
         match rename_noreplace(tmp, dest) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match ctl.on_conflict(dest) {
                 ConflictAction::Overwrite => {
                     replaced = true;
-                    rename_replace(tmp, dest)
+                    over()
                 }
                 ConflictAction::Skip => {
                     let _ = remove_link(tmp);
@@ -605,6 +1022,7 @@ fn copy_symlink_with(
     create: &dyn Fn(&Path, &Path, &Path) -> io::Result<()>,
 ) -> io::Result<Step> {
     let tmp = temp_sibling(dest);
+    let seen = fs::symlink_metadata(src).ok().map(|m| stamp(&m));
     if let Err(e) = create(&read(src)?, &tmp, src) {
         if is_symlink_privilege_error(&e) {
             acc.skipped += 1;
@@ -618,8 +1036,12 @@ fn copy_symlink_with(
         }
         return Err(e);
     }
-    let step = place(&tmp, dest, approved, ctl, acc)?;
+    let step = place(&tmp, dest, approved, None, ctl, acc)?;
     if step == Step::Done {
+        acc.unflushed.entry(dest);
+        if let Some(seen) = seen {
+            acc.copied(src, dest, || Was::Link(seen));
+        }
         ctl.on_file_done(dest);
     } else if step == Step::Skipped {
         ctl.on_line(Mark::Skipped, src);
@@ -683,6 +1105,7 @@ fn copy_dir(
         match create_private_dir(dest) {
             Ok(()) => {
                 acc.created.push(dest.to_path_buf());
+                acc.unflushed.folder(dest);
                 created = true;
                 break;
             }
@@ -751,6 +1174,13 @@ fn copy_dir(
         Ok(Step::Done)
     };
     let mut res = run();
+    if matches!(res, Ok(Step::Done)) {
+        // again: a flush on the way came before its times and mode
+        if created {
+            acc.unflushed.dirs.insert(dest.to_path_buf());
+        }
+        acc.copied(src, dest, || Was::Dir(file_id(meta)));
+    }
     note_meta(dest, &meta_copy, acc);
     if let Some(b) = backup {
         if matches!(res, Ok(Step::Done)) && acc.skipped != skipped_before {
@@ -766,8 +1196,17 @@ fn copy_dir(
             ));
             res = Ok(Step::Partial);
         } else if matches!(res, Ok(Step::Done)) {
-            acc.overwritten += 1;
-            let _ = fs::remove_file(&b);
+            // the old file goes only when the folder is on the disk
+            match flush(ctl, acc) {
+                Ok(true) => {
+                    acc.overwritten += 1;
+                    let _ = fs::remove_file(&b);
+                }
+                not => {
+                    restore_backup(&b, dest, acc)?;
+                    res = not.map(|_| Step::Cancelled);
+                }
+            }
         } else {
             restore_backup(&b, dest, acc)?;
         }
@@ -893,12 +1332,60 @@ fn copy_one(
 }
 
 pub fn copy_items(sources: &[PathBuf], dest_dir: &Path, ctl: &mut dyn OpControl) -> OpReport {
-    let mut acc = Acc::default();
-    let outcome = match copy_loop(sources, dest_dir, ctl, &mut acc) {
-        Ok(o) => o,
-        Err(e) => OpOutcome::Failed(e.to_string()),
-    };
-    acc.into_report(outcome)
+    let mut run = CopyRun::default();
+    let mut report = run.copy(sources, dest_dir, ctl);
+    run.finish(&mut report, ctl);
+    report
+}
+
+/// Several copies flushed once, at the end of them all.
+#[derive(Default)]
+pub struct CopyRun {
+    unflushed: Unflushed,
+}
+
+impl CopyRun {
+    /// [`copy_items`] without the flush: [`CopyRun::finish`] has to follow.
+    pub fn copy(
+        &mut self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        ctl: &mut dyn OpControl,
+    ) -> OpReport {
+        let mut acc = Acc {
+            unflushed: std::mem::take(&mut self.unflushed),
+            ..Acc::default()
+        };
+        let outcome = match copy_loop(sources, dest_dir, ctl, &mut acc) {
+            Ok(o) => o,
+            Err(e) => OpOutcome::Failed(e.to_string()),
+        };
+        self.unflushed = std::mem::take(&mut acc.unflushed);
+        acc.into_report(outcome)
+    }
+
+    /// Put what was copied onto the disk, however the copies ended, and say
+    /// in `report` when that did not happen.
+    pub fn finish(self, report: &mut OpReport, ctl: &mut dyn OpControl) {
+        let mut acc = Acc {
+            unflushed: self.unflushed,
+            ..Acc::default()
+        };
+        match flush(ctl, &mut acc) {
+            Ok(true) => {}
+            Ok(false) => {
+                if report.outcome == OpOutcome::Done {
+                    report.outcome = OpOutcome::Cancelled;
+                }
+            }
+            Err(e) => match report.outcome {
+                OpOutcome::Failed(_) => report.warnings.push(e.to_string()),
+                _ => report.outcome = OpOutcome::Failed(e.to_string()),
+            },
+        }
+        report.not_on_disk |= acc.not_on_disk;
+        report.warnings.append(&mut acc.warnings);
+    }
 }
 
 fn copy_loop(
@@ -920,15 +1407,16 @@ fn copy_loop(
                 return Ok(OpOutcome::Failed(why));
             }
         };
+        let named = acc.unfinished.len() != named_before;
         match step {
             Step::Cancelled => return Ok(OpOutcome::Cancelled),
             // A directory whose children were skipped is incomplete.
-            Step::Done if acc.skipped != skipped_before => acc.partly(src, named_before),
+            Step::Done if acc.skipped != skipped_before => acc.partly(src, named),
             Step::Done => {
                 acc.copied += 1;
                 acc.done_sources.push(src.clone());
             }
-            Step::Partial => acc.partly(src, named_before),
+            Step::Partial => acc.partly(src, named),
             Step::Skipped | Step::SourceLeft => {}
         }
         ctl.on_item_done(src);
@@ -940,9 +1428,40 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path, ctl: &mut dyn OpControl)
     let r = Renamer {
         replace: &rename_replace,
         noreplace: &rename_noreplace,
-        remove: &remove_source,
+        remove: &remove_entry,
     };
     move_items_impl(sources, dest_dir, ctl, &r)
+}
+
+/// Delete one entry of a moved source; a folder only when it is empty.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+fn remove_entry(p: &Path) -> io::Result<()> {
+    let remove = || {
+        if is_real_dir(p) {
+            fs::remove_dir(p)
+        } else {
+            remove_link(p)
+        }
+    };
+    let done = remove();
+    // Windows refuses a read-only one (as `remove_dir_all` did not)
+    #[cfg(windows)]
+    if done
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        && let Ok(m) = fs::symlink_metadata(p)
+        && !m.file_type().is_symlink()
+        && m.permissions().readonly()
+    {
+        let mut perms = m.permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(p, perms)?;
+        // (one that stays all the same is left as it was)
+        return remove().inspect_err(|_| {
+            let _ = fs::set_permissions(p, m.permissions());
+        });
+    }
+    done
 }
 
 fn remove_source(src: &Path) -> io::Result<()> {
@@ -960,7 +1479,7 @@ type RenameFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 struct Renamer<'a> {
     replace: RenameFn<'a>,
     noreplace: RenameFn<'a>,
-    /// Deletes a source after a cross-device copy.
+    /// Deletes one entry of a source after a cross-device copy.
     remove: &'a dyn Fn(&Path) -> io::Result<()>,
 }
 
@@ -975,7 +1494,7 @@ fn move_items_with(
     let r = Renamer {
         replace: rename_fn,
         noreplace: rename_fn,
-        remove: &remove_source,
+        remove: &remove_entry,
     };
     move_items_impl(sources, dest_dir, ctl, &r)
 }
@@ -1019,6 +1538,9 @@ fn move_loop(
     acc: &mut Acc,
 ) -> io::Result<OpOutcome> {
     let dests = check_all(sources, dest_dir)?;
+    // counted once their sources are gone
+    let mut ran: Vec<(&PathBuf, Step, bool)> = Vec::new();
+    let mut outcome = OpOutcome::Done;
     for (src, dest) in sources.iter().zip(&dests) {
         let named_before = acc.unfinished.len();
         acc.top = Some(src.clone());
@@ -1027,21 +1549,54 @@ fn move_loop(
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
                 let why = failed_why(&e, acc.failed_at.as_deref(), src, sources.len());
-                return Ok(OpOutcome::Failed(why));
+                outcome = OpOutcome::Failed(why);
+                break;
             }
         };
+        if step == Step::Cancelled {
+            outcome = OpOutcome::Cancelled;
+            break;
+        }
+        ran.push((src, step, acc.unfinished.len() != named_before));
+        ctl.on_item_done(src);
+        if acc.batch_is_full() {
+            match settle_moves(ctl, r, acc) {
+                Ok(true) => {}
+                Ok(false) => {
+                    outcome = OpOutcome::Cancelled;
+                    break;
+                }
+                Err(e) => {
+                    outcome = OpOutcome::Failed(e.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    // what was copied before a cancel or a failure is moved all the same
+    match settle_moves(ctl, r, acc) {
+        Ok(true) => {}
+        Ok(false) => outcome = OpOutcome::Cancelled,
+        Err(e) => match outcome {
+            OpOutcome::Failed(_) => acc.warnings.push(e.to_string()),
+            _ => outcome = OpOutcome::Failed(e.to_string()),
+        },
+    }
+    for (src, step, named) in ran {
+        if acc.left.contains(src) {
+            acc.partly(src, named);
+            continue;
+        }
         match step {
-            Step::Cancelled => return Ok(OpOutcome::Cancelled),
             Step::Done => {
                 acc.copied += 1;
                 acc.done_sources.push(src.clone());
             }
-            Step::Partial | Step::SourceLeft => acc.partly(src, named_before),
-            Step::Skipped => {}
+            Step::Partial | Step::SourceLeft => acc.partly(src, named),
+            Step::Skipped | Step::Cancelled => {}
         }
-        ctl.on_item_done(src);
     }
-    Ok(OpOutcome::Done)
+    Ok(outcome)
 }
 
 fn move_entry(
@@ -1099,9 +1654,15 @@ fn move_one(
                     Step::Done => {}
                     Step::Skipped | Step::Partial | Step::SourceLeft => complete = false,
                 }
+                if acc.batch_is_full() && !settle_moves(ctl, r, acc)? {
+                    return Ok(Step::Cancelled);
+                }
+            }
+            if !settle_moves(ctl, r, acc)? {
+                return Ok(Step::Cancelled);
             }
             // Leftovers (skipped entries) keep the source directory in place.
-            if !complete {
+            if !complete || acc.top.as_ref().is_some_and(|t| acc.left.contains(t)) {
                 return Ok(Step::Partial);
             }
             return Ok(match fs::remove_dir(src) {
@@ -1136,6 +1697,18 @@ fn move_one(
     let res = relocate(src, dest, ctl, r, acc, replaced && backup.is_none());
     let Some(b) = backup else {
         return res;
+    };
+    // the replaced file goes only when what replaces it is on the disk
+    let res = match res {
+        Ok(Step::Done) => match settle_moves(ctl, r, acc) {
+            Ok(true) if acc.top.as_ref().is_some_and(|t| acc.left.contains(t)) => {
+                Ok(Step::SourceLeft)
+            }
+            Ok(true) => Ok(Step::Done),
+            Ok(false) => Ok(Step::Cancelled),
+            Err(e) => Err(e),
+        },
+        other => other,
     };
     match res {
         Ok(Step::Done) => {
@@ -1175,7 +1748,10 @@ fn relocate(
         Ok(()) => {}
         Err(e) if is_cross_device(&e) => {
             let (skipped_before, lossy_before) = (acc.skipped, acc.lossy);
-            match copy_entry(src, dest, ctl, false, replaced, acc)? {
+            acc.manifest = Some(Vec::new());
+            let step = copy_entry(src, dest, ctl, false, replaced, acc);
+            let copied = acc.manifest.take().unwrap_or_default();
+            match step? {
                 Step::Cancelled => return Ok(Step::Cancelled),
                 Step::Skipped | Step::Partial | Step::SourceLeft => return Ok(Step::Skipped),
                 Step::Done => {
@@ -1194,17 +1770,12 @@ fn relocate(
                         return Ok(Step::Partial);
                     }
                     // copy_entry already counted the replaced file.
-                    if (r.remove)(src).is_err() {
-                        // Source cleanup has started: the destination copy may be the
-                        // only complete one, so it is kept and the leftovers stay.
-                        // No undo pair is recorded: the source is no longer whole.
-                        acc.warnings.push(format!(
-                            "원본 일부 정리 실패: {}",
-                            crate::platform::shown(src)
-                        ));
-                        return Ok(Step::SourceLeft);
-                    }
-                    acc.moved(src, dest);
+                    acc.pending.push(Pending {
+                        src: src.to_path_buf(),
+                        dest: dest.to_path_buf(),
+                        top: acc.top.clone().unwrap_or_else(|| src.to_path_buf()),
+                        copied,
+                    });
                     return Ok(Step::Done);
                 }
             }
@@ -1227,7 +1798,7 @@ pub fn move_path_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
         dest,
         &rename_noreplace,
         &rename_noreplace,
-        &remove_source,
+        &remove_entry,
     )
 }
 
@@ -1261,21 +1832,34 @@ fn move_path_with(
             // Copy into a private temp sibling and finalize with a no-replace
             // rename, so a `dest` that appeared meanwhile is never touched.
             let tmp = temp_sibling(dest);
-            let mut acc = Acc::default();
+            let mut acc = Acc {
+                manifest: Some(Vec::new()),
+                ..Acc::default()
+            };
             let res = copy_entry(src, &tmp, &mut Quiet, false, false, &mut acc);
             match res {
                 // a copy without all its attributes or ACLs never replaces
                 // the original either
                 Ok(Step::Done) if acc.skipped == 0 && acc.lossy == 0 => {
-                    if let Err(e) = finalize_fn(&tmp, dest) {
+                    let ready = flush(&mut Quiet, &mut acc).and_then(|_| finalize_fn(&tmp, dest));
+                    if let Err(e) = ready {
                         // `tmp` is ours; `dest` (if any) belongs to someone else.
                         let _ = remove_source(&tmp);
                         return Err(e);
                     }
-                    remove_fn(src).map_err(|_| {
+                    // the new name too, before the source goes
+                    acc.unflushed.entry(dest);
+                    flush(&mut Quiet, &mut acc)?;
+                    let mut copied = acc.manifest.take().unwrap_or_default();
+                    for c in &mut copied {
+                        // under its final name now
+                        c.dest = renamed(&c.dest, &tmp, dest);
+                    }
+                    let missed = missed_as(&acc.missed, &tmp, dest);
+                    delete_copied(src, dest, &copied, &missed, remove_fn).map_err(|left| {
                         // The copy at `dest` is complete; deleting it would risk the
                         // only full copy. Keep both.
-                        io::Error::other(CleanupFailed(src.to_path_buf()))
+                        io::Error::other(CleanupFailed(src.to_path_buf(), left.said()))
                     })
                 }
                 other => {
@@ -1294,14 +1878,24 @@ fn move_path_with(
     }
 }
 
+/// `missed`, noted under `tmp`, as named under `dest`.
+fn missed_as(missed: &HashSet<PathBuf>, tmp: &Path, dest: &Path) -> HashSet<PathBuf> {
+    missed.iter().map(|p| renamed(p, tmp, dest)).collect()
+}
+
 /// The data was restored/copied to the new place but the old place could not be
 /// fully removed; both copies are kept.
 #[derive(Debug)]
-pub struct CleanupFailed(pub PathBuf);
+pub struct CleanupFailed(pub PathBuf, pub String);
 
 impl std::fmt::Display for CleanupFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "copied, but could not clean up {}", self.0.display())
+        let Self(path, left) = self;
+        write!(
+            f,
+            "copied, but could not clean up {} ({left})",
+            path.display()
+        )
     }
 }
 
@@ -2352,7 +2946,7 @@ mod tests {
         // a name cannot write over the screen
         assert!(why(&full, "x\u{1b}[2J\ny", 2).starts_with("x?[2J?y: "));
         // this one says the path itself
-        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x")));
+        let left = io::Error::other(CleanupFailed(PathBuf::from("d/x"), String::new()));
         assert_eq!(why(&left, "x", 2), left.to_string());
     }
 
@@ -4585,3 +5179,7 @@ mod tests {
         assert_eq!(late.1, [(Mark::Skipped, s.join("a b.txt"))]);
     }
 }
+
+#[cfg(test)]
+#[path = "fs_ops_flush_tests.rs"]
+mod flush_tests;

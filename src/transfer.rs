@@ -3871,6 +3871,7 @@ fn try_rsync_with_bin(
             warnings: Vec::new(),
             done_sources,
             changed: 0,
+            not_on_disk: false,
         }),
         RunOutcome::Vanished { message, .. } => Some(OpReport {
             outcome: OpOutcome::Done,
@@ -3885,6 +3886,7 @@ fn try_rsync_with_bin(
             warnings: vec![message],
             done_sources,
             changed: 0,
+            not_on_disk: false,
         }),
         RunOutcome::Partial { message, .. } => Some(OpReport {
             outcome: OpOutcome::Done,
@@ -3899,6 +3901,7 @@ fn try_rsync_with_bin(
             warnings: vec![message],
             done_sources,
             changed: 0,
+            not_on_disk: false,
         }),
         RunOutcome::Cancelled => Some(OpReport {
             outcome: OpOutcome::Cancelled,
@@ -3919,6 +3922,7 @@ fn try_rsync_with_bin(
             ],
             done_sources,
             changed: 0,
+            not_on_disk: false,
         }),
         // (--partial leaves a file that was cut off under its final name)
         RunOutcome::Failed { message, .. } if began && spec.rsync.partial => {
