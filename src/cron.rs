@@ -41,7 +41,8 @@ pub struct Entry {
     pub schedule: String,
     pub command: Vec<u8>,
     pub enabled: bool,
-    /// The comment line just above.
+    /// The words of the comment line naming the job
+    /// ([`Crontab::name_comment`]).
     pub comment: Option<String>,
     /// The `CRON_TZ` in force at this line.
     pub cron_tz: Option<String>,
@@ -62,7 +63,8 @@ impl std::fmt::Debug for Entry {
 pub struct Draft {
     pub schedule: String,
     pub command: Vec<u8>,
-    /// Written above a new job; empty for none.
+    /// Written above a new job; empty for none. An edit changes it with
+    /// [`Crontab::set_comment`].
     pub comment: String,
 }
 
@@ -73,6 +75,8 @@ pub enum EditError {
     EmptyCommand,
     BadCommand,
     BadComment,
+    /// The comment would be taken for a job or a setting switched off.
+    CommentReadsAsJob,
     /// The line would not read back as this job (`@daily =x` is a setting).
     NotReadAsJob,
 }
@@ -197,8 +201,15 @@ impl EditError {
                 "cron이 이 줄을 작업으로 읽지 않음 (명령이 '='로 시작하면 설정으로 읽힘)",
                 "cron would not read this line as the job (a command starting with '=' makes it a setting)"
             ),
+            EditError::CommentReadsAsJob => crate::tr!(
+                "이 글은 꺼 둔 작업(또는 설정)으로 읽힘. 앞에 글자를 붙이세요",
+                "This reads as a disabled job (or a setting); put some text in front"
+            ),
             EditError::BadComment => {
-                crate::tr!("주석은 한 줄이어야 함", "A comment is a single line")
+                crate::tr!(
+                    "주석은 한 줄이어야 하고 제어·보이지 않는 문자를 넣을 수 없음",
+                    "A comment is a single line without control or invisible characters"
+                )
             }
         }
     }
@@ -228,15 +239,23 @@ fn is_commented_out(comment: &str) -> bool {
 }
 
 /// By shape, for the schedules hdir cannot read but cron runs (`1~5`, `5-1`,
-/// `-5`): `@word`, or a first word of digits and `*/,-~` with five more.
+/// `-5`): `@word`, or five words that are each a schedule field, and a sixth.
 fn looks_like_a_job(text: &str) -> bool {
-    let mut words = text.split_whitespace();
-    words.next().is_some_and(|first| {
-        first.starts_with('@')
-            || (first
-                .chars()
-                .all(|c| c.is_ascii_digit() || "*/,-~".contains(c))
-                && words.nth(4).is_some())
+    let words: Vec<&str> = text.split_whitespace().take(6).collect();
+    words.first().is_some_and(|w| w.starts_with('@'))
+        || words.len() == 6 && words[..5].iter().all(|w| is_schedule_field(w))
+}
+
+/// Numbers, `*` and month or day names, joined by `,` `-` `/` `~`.
+fn is_schedule_field(word: &str) -> bool {
+    const NAMES: [&str; 19] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun",
+        "mon", "tue", "wed", "thu", "fri", "sat",
+    ];
+    word.split([',', '-', '/', '~']).all(|part| {
+        part == "*"
+            || part.chars().all(|c| c.is_ascii_digit())
+            || NAMES.iter().any(|n| part.eq_ignore_ascii_case(n))
     })
 }
 
@@ -338,11 +357,30 @@ fn checked(draft: &Draft) -> Result<String, EditError> {
     if c.iter().any(|c| matches!(c, b'\n' | b'\r' | 0)) {
         return Err(EditError::BadCommand);
     }
-    if draft.comment.contains(['\n', '\r', '\0']) {
-        return Err(EditError::BadComment);
-    }
+    comment_line(&draft.comment)?;
     let words: Vec<&str> = draft.schedule.split_whitespace().collect();
     Ok(words.join(" "))
+}
+
+/// The `# text` of what was typed, without an ending; `None` when it is
+/// empty. One that would not be read back above a job as its comment (a job
+/// or a setting switched off) is refused.
+fn comment_line(typed: &str) -> Result<Option<Vec<u8>>, EditError> {
+    if typed.chars().any(crate::search_view::is_unsafe) {
+        return Err(EditError::BadComment);
+    }
+    let text = typed.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let line = format!("# {text}").into_bytes();
+    let probe = Crontab {
+        lines: vec![[&line[..], b"\n"].concat(), b"@daily x\n".to_vec()],
+    };
+    match probe.name_comment(1) {
+        Some(_) => Ok(Some(line)),
+        None => Err(EditError::CommentReadsAsJob),
+    }
 }
 
 /// The lines, each with its own ending.
@@ -396,7 +434,6 @@ impl Crontab {
 
     pub fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
-        let mut comment = None;
         let mut cron_tz = None;
         for line in 0..self.lines.len() {
             let Some(body) = self.body(line) else {
@@ -414,7 +451,7 @@ impl Crontab {
                     schedule: p.schedule.to_string(),
                     command: p.command.to_vec(),
                     enabled: kind == Kind::Job,
-                    comment: comment.clone(),
+                    comment: self.name_comment(line).map(|(_, text)| text),
                     cron_tz: cron_tz.clone(),
                 });
             }
@@ -424,10 +461,6 @@ impl Crontab {
             {
                 cron_tz = (!value.is_empty()).then_some(value);
             }
-            comment = (kind == Kind::Comment)
-                .then(|| comment_text(body))
-                .flatten()
-                .filter(|c| !is_column_header(c));
         }
         out
     }
@@ -438,14 +471,14 @@ impl Crontab {
         let command = &draft.command[blanks(&draft.command)..];
         let job = [schedule.as_bytes(), b" ", command].concat();
         reads_back(&job, Kind::Job, command)?;
+        let comment = comment_line(&draft.comment)?;
         if let Some(last) = self.lines.last_mut()
             && !last.ends_with(b"\n")
         {
             last.push(b'\n');
         }
-        if !draft.comment.trim().is_empty() {
-            let text = format!("# {}", draft.comment.trim());
-            self.lines.push([text.as_bytes(), b"\n"].concat());
+        if let Some(text) = comment {
+            self.lines.push([&text[..], b"\n"].concat());
         }
         self.lines.push([&job[..], b"\n"].concat());
         Ok(self.lines.len() - 1)
@@ -492,6 +525,44 @@ impl Crontab {
         reads_back(without_ending(&new), want, command)?;
         self.lines[line] = new;
         Ok(())
+    }
+
+    /// Make `typed` the comment of job `line`: only the line naming it is
+    /// rewritten or removed, or one is put just above the job. The same words
+    /// leave the bytes as they are. The job's line afterwards.
+    pub fn set_comment(&mut self, line: usize, typed: &str) -> Result<usize, EditError> {
+        self.job(line)?;
+        let name = self.name_comment(line);
+        if typed == name.as_ref().map_or("", |(_, text)| text) {
+            return Ok(line);
+        }
+        let new = comment_line(typed)?;
+        // nor does a stray blank around the same words
+        if name.as_ref().is_some_and(|(_, text)| typed.trim() == text) {
+            return Ok(line);
+        }
+        match (name, new) {
+            (Some((above, _)), Some(text)) => {
+                let old = &self.lines[above];
+                let end = &old[without_ending(old).len()..];
+                self.lines[above] = [&text[..], end].concat();
+            }
+            (Some((above, _)), None) => {
+                self.lines.remove(above);
+                return Ok(above);
+            }
+            (None, Some(text)) => {
+                let end: &[u8] = if self.lines[line].ends_with(b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                self.lines.insert(line, [&text[..], end].concat());
+                return Ok(line + 1);
+            }
+            (None, None) => {}
+        }
+        Ok(line)
     }
 
     /// Switch a job off (the mark) or on.
@@ -1113,5 +1184,180 @@ junk line\n";
             };
             assert_eq!(c.to_bytes(), kept.as_bytes(), "{above}");
         }
+    }
+
+    fn commented(text: &[u8], line: usize, comment: &str) -> (Vec<u8>, usize) {
+        let mut c = tab(text);
+        let at = c.set_comment(line, comment).unwrap();
+        (c.to_bytes(), at)
+    }
+
+    #[test]
+    fn set_comment_adds_changes_and_removes_only_the_line_above() {
+        // added above the first line; the job moves down
+        let got = commented(b"1 * * * * a", 0, "  백업 'x' \"y\" ");
+        assert_eq!(got, ("# 백업 'x' \"y\"\n1 * * * * a".into(), 1));
+        let two = b"# keep\n# old\n1 * * * * a%b \xff\n";
+        let got = commented(two, 2, "new");
+        assert_eq!(got, (b"# keep\n# new\n1 * * * * a%b \xff\n".to_vec(), 2));
+        // the lines further up are not touched
+        let got = commented(two, 2, "  ");
+        assert_eq!(got, (b"# keep\n1 * * * * a%b \xff\n".to_vec(), 1));
+        // the line keeps its ending, and a disabled job takes one too
+        let got = commented(b"# old\r\n#hdir-off# 1 * * * * a\n", 1, "new");
+        assert_eq!(got.0, b"# new\r\n#hdir-off# 1 * * * * a\n");
+        assert_eq!(tab(b"A=1\n").set_comment(0, "x"), Err(EditError::NotAJob));
+    }
+
+    #[test]
+    fn a_new_comment_goes_between_the_job_and_a_line_that_is_not_its_comment() {
+        for above in [
+            "# 0 * * * * cmd",
+            "# @daily rm x",
+            "# A=1",
+            "B=2",
+            "#hdir-off# 1 * * * * off",
+            "# m h  dom mon dow   command",
+            "#",
+            "",
+            "# about the file\n",
+        ] {
+            let text = format!("{above}\n5 * * * * x\n");
+            let line = tab(text.as_bytes()).len() - 1;
+            let got = commented(text.as_bytes(), line, "new");
+            let want = format!("{above}\n# new\n5 * * * * x\n");
+            assert_eq!(got, (want.into_bytes(), line + 1), "{above:?}");
+            // emptied: there was none, so nothing goes
+            let got = commented(text.as_bytes(), line, "");
+            assert_eq!(got, (text.clone().into_bytes(), line), "{above:?}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_comment_keeps_its_bytes() {
+        for text in [
+            &b"##no space  \n1 * * * * a\n"[..],
+            b"   #\tindented\n1 * * * * a\n",
+            b"# a\tb \x1b[31m\n1 * * * * a\n",
+            b"# \xff\xfe\n1 * * * * a\n",
+        ] {
+            let name = tab(text).name_comment(1).unwrap().1;
+            assert_eq!(commented(text, 1, &name), (text.to_vec(), 1));
+            // a stray blank in the field changes nothing
+            if !name.contains(char::is_control) {
+                let spaced = format!(" {name} ");
+                assert_eq!(commented(text, 1, &spaced), (text.to_vec(), 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_with_a_line_break_or_control_character_is_refused() {
+        let text = b"# old\n1 * * * * a\n";
+        for bad in ["a\n* * * * * evil", "a\r", "a\0", "a\x1b[2J", "a\tb", "x\n"] {
+            let mut c = tab(text);
+            assert_eq!(c.set_comment(1, bad), Err(EditError::BadComment), "{bad:?}");
+            assert_eq!(c.to_bytes(), text);
+            let d = Draft {
+                comment: bad.into(),
+                ..draft("@daily", "a")
+            };
+            assert_eq!(c.add(&d), Err(EditError::BadComment), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_comment_that_would_read_as_a_job_or_a_setting_is_refused() {
+        let text = b"# old\n5 * * * * a\n";
+        for typed in [
+            "0 * * * * rm x",
+            "  @reboot rm x",
+            "hdir-off# 1 * * * * rm x",
+            "#hdir-off# 1 * * * * rm x",
+            "## @daily x",
+            "PATH=/tmp",
+            "1~5 * * * * x",
+        ] {
+            let mut c = tab(text);
+            let want = Err(EditError::CommentReadsAsJob);
+            assert_eq!(c.set_comment(1, typed), want, "{typed}");
+            let d = Draft {
+                comment: typed.into(),
+                ..draft("@daily", "b")
+            };
+            assert_eq!(c.add(&d), Err(EditError::CommentReadsAsJob), "{typed}");
+            assert_eq!(c.to_bytes(), text, "{typed}");
+        }
+        for typed in ["backup at 3", "run: 0 * * * *", "- PATH=/tmp", ""] {
+            assert!(tab(text).set_comment(1, typed).is_ok(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn prose_that_starts_with_a_number_is_a_comment() {
+        for prose in [
+            "5 apples and 3 pears today",
+            "3 times a day sync all mailboxes",
+            "2 * 3 is six, see the note",
+        ] {
+            let text = format!("# {prose}\n1 * * * * a\n");
+            let got = tab(text.as_bytes()).name_comment(1);
+            assert_eq!(got, Some((0, prose.to_string())));
+            // and can be typed
+            assert!(
+                tab(b"1 * * * * a\n").set_comment(0, prose).is_ok(),
+                "{prose}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_switched_off_by_hand_is_still_no_comment() {
+        for off in [
+            "@reboot x",
+            "0 9 * * mon-fri x",
+            "0 0 1 jan,feb sun x",
+            "*/5 9-17 1,15 JAN-MAR MON x",
+            // cron may run these; hdir cannot read them
+            "1~5 * * * * x",
+            "5-1 * * * * x",
+            "-5 9 * * mon x",
+            "5/10 * * * * x",
+        ] {
+            let text = format!("# {off}\n1 * * * * a\n");
+            assert_eq!(tab(text.as_bytes()).name_comment(1), None, "{off}");
+        }
+        // hdir's own mark: a row of the list, to be switched on
+        let e = tab(b"#hdir-off# @reboot x\n#hdir-off# 0 9 * jan mon-fri y\n").entries();
+        assert_eq!(e.iter().filter(|e| !e.enabled).count(), 2);
+    }
+
+    #[test]
+    fn a_new_comment_ends_as_its_job_s_line_does() {
+        let got = commented(b"A=1\r\n1 * * * * a\r\n", 1, "new");
+        assert_eq!(got.0, b"A=1\r\n# new\r\n1 * * * * a\r\n");
+    }
+
+    #[test]
+    fn a_comment_with_a_character_that_hides_or_reorders_text_is_refused() {
+        for bad in [
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{202e}x",
+            "x\u{2066}",
+            "\u{feff}x",
+            "a\u{200d}b",
+        ] {
+            let mut c = tab(b"1 * * * * a\n");
+            assert_eq!(c.set_comment(0, bad), Err(EditError::BadComment), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_comment_that_names_a_job_is_its_entry_s_comment() {
+        let text =
+            b"# 0 1 * * * x SECRET\n1 * * * * a\n# A=SECRET\n2 * * * * b\n# real\n\n3 * * * * c\n";
+        let comments: Vec<_> = tab(text).entries().into_iter().map(|e| e.comment).collect();
+        assert_eq!(comments, [None, None, None]);
     }
 }
