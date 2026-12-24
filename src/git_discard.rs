@@ -131,6 +131,19 @@ fn args(repo: &Repo, sparse: bool, paths: &[OsString]) -> Vec<OsString> {
     args
 }
 
+/// What to give git again after it failed for `paths`, the last list first.
+/// The first one that is still gone may be the bad one, or a good one that
+/// git did not come to: alone it tells. (The lists get shorter: this ends.)
+fn again(paths: Vec<OsString>, gone: impl Fn(&OsString) -> bool) -> Vec<Vec<OsString>> {
+    if paths.len() < 2 {
+        return Vec::new();
+    }
+    let mut first: Vec<OsString> = paths.into_iter().filter(gone).collect();
+    let others = first.split_off(first.len().min(1));
+    let lists = [others, first].into_iter();
+    lists.filter(|list| !list.is_empty()).collect()
+}
+
 impl Writer {
     /// Have git write `paths`, which are not there. One that it cannot write
     /// may end it before the others (measured; which are left out depends on
@@ -177,13 +190,7 @@ impl Writer {
                 continue;
             }
             ill.get_or_insert(end);
-            // the first may be the bad one, or a good one that git did not
-            // come to: alone it tells (and the lists get shorter: this ends)
-            if paths.len() > 1 {
-                let mut rest: Vec<OsString> = paths.into_iter().filter(gone).collect();
-                let others = rest.split_off(rest.len().min(1));
-                left.extend([others, rest].into_iter().filter(|p| !p.is_empty()));
-            }
+            left.extend(again(paths, gone));
         }
         (Vec::new(), ill)
     }
@@ -504,6 +511,43 @@ mod tests {
         );
         assert!(done.missing.is_empty() && done.ill.is_none(), "{done:?}");
         assert_eq!(read(d, "a"), "1");
+    }
+
+    /// Each version of git leaves out others when it cannot write one: all
+    /// after it, none, or all of the list.
+    #[test]
+    fn no_good_file_is_given_up_with_a_bad_one() {
+        let names = |s: &str| -> Vec<OsString> { s.split(' ').map(OsString::from).collect() };
+        for bad in ["b", "a", "d", "a b", "c d", "a b c d"] {
+            for ends in ["at the bad one", "after the others", "before all"] {
+                let bad = names(bad);
+                let mut there: Vec<OsString> = Vec::new();
+                let (mut left, mut runs) = (vec![names("a b c d")], 0);
+                while let Some(list) = left.pop() {
+                    runs += 1;
+                    assert!(runs < 10, "it does not end");
+                    let is_bad = |p: &&OsString| bad.contains(*p);
+                    if !list.iter().any(|p| is_bad(&p)) {
+                        there.extend(list);
+                        continue;
+                    }
+                    match ends {
+                        "at the bad one" => {
+                            there.extend(list.iter().take_while(|p| !is_bad(p)).cloned())
+                        }
+                        "after the others" => {
+                            there.extend(list.iter().filter(|p| !is_bad(p)).cloned())
+                        }
+                        _ => {}
+                    }
+                    left.extend(again(list, |p| !there.contains(p)));
+                }
+                there.sort();
+                let mut good = names("a b c d");
+                good.retain(|p| !bad.contains(p));
+                assert_eq!(there, good, "{bad:?}, git ends {ends}");
+            }
+        }
     }
 
     /// git gives up when a filter fails for one file.
