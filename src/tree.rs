@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::favmark::MARK;
+
 /// One subfolder in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sub {
@@ -131,6 +133,8 @@ pub struct TreeView {
     /// The cursor is on `places[i]` instead of in the tree.
     on_place: Option<usize>,
     pub scroll: usize,
+    /// The favorite folders, to mark them (set before drawing).
+    pub favorites: std::sync::Arc<crate::favmark::FavMarks>,
     /// Folders the user closed while an expand-all walk ran: what the walk
     /// reads at or under them is dropped. `None` when no walk runs.
     walk_skip: Option<HashSet<PathBuf>>,
@@ -202,6 +206,7 @@ impl TreeView {
             places: Vec::new(),
             on_place: None,
             scroll: 0,
+            favorites: Default::default(),
             walk_skip: None,
             search: None,
             scope: Scope::default(),
@@ -2330,6 +2335,11 @@ fn folder_mark(expanded: bool, link: bool, empty: bool, icons: bool) -> &'static
 /// The text of a row: branch lines, the mark (see [`folder_mark`]), then
 /// the name.
 pub fn row_text(row: &Row, icons: bool) -> String {
+    starred_row_text(row, icons, false)
+}
+
+/// [`row_text`] with the favorite mark before a folder's name.
+fn starred_row_text(row: &Row, icons: bool, favorite: bool) -> String {
     let mark = match &row.kind {
         RowKind::Folder {
             expanded,
@@ -2349,7 +2359,8 @@ pub fn row_text(row: &Row, icons: bool) -> String {
         RowKind::Heading(t) => return t.clone(),
         RowKind::Place => return format!("  {}", row.name),
     };
-    format!("{}{mark}{}", prefix(row), row.name)
+    let star = if favorite { MARK } else { "" };
+    format!("{}{mark}{star}{}", prefix(row), row.name)
 }
 
 /// A place row in `w` columns: a plain path keeps its end (which tells
@@ -2581,6 +2592,7 @@ fn render_hits(
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, Paragraph};
+    use unicode_width::UnicodeWidthStr;
     let base = Style::default().fg(theme.fg).bg(theme.bg);
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -2611,7 +2623,10 @@ fn render_hits(
             lines.push(Line::raw(""));
             continue;
         }
-        let (name, dir) = hit_line(path, home.as_deref(), w);
+        let favorite = tree.favorites.contains(path);
+        let mark = if favorite { MARK } else { "" };
+        let (name, dir) = hit_line(path, home.as_deref(), w.saturating_sub(mark.width()));
+        let name = format!("{mark}{name}");
         if win.current == Some(win.top + k) {
             let text = if dir.is_empty() {
                 name
@@ -2623,7 +2638,8 @@ fn render_hits(
                 Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg),
             ));
         } else {
-            let mut spans = vec![Span::styled(name, base.fg(theme.dir))];
+            let color = if favorite { theme.favorite } else { theme.dir };
+            let mut spans = vec![Span::styled(name, base.fg(color))];
             if !dir.is_empty() {
                 spans.push(Span::styled(format!("  {dir}"), base.fg(theme.hidden)));
             }
@@ -2720,8 +2736,26 @@ pub fn render(
         .skip(tree.scroll)
         .take(h)
         .map(|(i, r)| {
+            let folder = matches!(r.kind, RowKind::Folder { .. } | RowKind::Place);
+            let favorite = folder && tree.favorites.contains(&r.path);
+            // a place keeps the end of its path, which tells them apart
+            let text = match r.kind {
+                // the mark takes the indent of a place
+                RowKind::Place => {
+                    let indent = if favorite {
+                        format!("{MARK} ")
+                    } else {
+                        "  ".to_string()
+                    };
+                    format!("{indent}{}", place_text(r, w.saturating_sub(2)))
+                }
+                _ => starred_row_text(r, icons, favorite),
+            };
+            let text = crate::ui::fit_width(&text, w);
             let style = if i == cur {
                 Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+            } else if favorite && text.contains(MARK) {
+                base.fg(theme.favorite)
             } else {
                 match r.kind {
                     RowKind::Folder { link: true, .. } => base.fg(theme.symlink),
@@ -2735,12 +2769,7 @@ pub fn render(
                     RowKind::Place => base.fg(theme.dir),
                 }
             };
-            // a place keeps the end of its path, which tells them apart
-            let text = match r.kind {
-                RowKind::Place => format!("  {}", place_text(r, w.saturating_sub(2))),
-                _ => row_text(r, icons),
-            };
-            Line::styled(crate::ui::fit_width(&text, w), style)
+            Line::styled(text, style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -6520,6 +6549,118 @@ mod tests {
 }
 
 /// The list of matches beside the tree, and Backspace to the parent.
+#[cfg(test)]
+mod fav_mark_tests {
+    use super::*;
+    use crate::places::{HotEntry, Hotlist};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    fn theme() -> crate::theme::Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    fn sub(parent: &str, name: &str) -> Sub {
+        Sub {
+            name: name.into(),
+            path: Path::new(parent).join(name),
+            link: false,
+        }
+    }
+
+    /// `/r` holding `fav` and `plain`, the cursor on `/r`.
+    fn tree() -> TreeView {
+        let mut t = TreeView::new(Path::new("/r"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "r")]));
+        t.loaded(
+            Path::new("/r"),
+            Ok(vec![sub("/r", "fav"), sub("/r", "plain")]),
+        );
+        let favs = Hotlist::from_entries(vec![HotEntry::dir("/r/fav", None)]);
+        t.set_places(&favs.places(), &[PathBuf::from("/r/plain")]);
+        t.favorites = favs.marks();
+        t
+    }
+
+    fn draw(t: &mut TreeView, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, t, &theme(), "Esc", false, &Footer::default()))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn lines(b: &Buffer) -> Vec<String> {
+        (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn cell_of(b: &Buffer, needle: &str) -> (u16, u16) {
+        for (y, l) in lines(b).iter().enumerate() {
+            if let Some(i) = l.find(needle) {
+                return (l[..i].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen:\n{}", lines(b).join("\n"));
+    }
+
+    #[test]
+    fn the_tree_marks_favorite_folders_and_favorite_places() {
+        let b = draw(&mut tree(), 40, 14);
+        let all = lines(&b).join("\n");
+        let at = cell_of(&b, "[+] ★fav");
+        assert_eq!(b[(at.0 + 4, at.1)].fg, theme().favorite, "star");
+        assert_eq!(b[(at.0 + 5, at.1)].fg, theme().favorite, "name");
+        assert!(all.contains("[+] plain"), "{all}");
+        // the row under the favorites heading, and no other place row
+        let fav_path = crate::ui::tilde_path(Path::new("/r/fav"));
+        assert!(all.contains(&format!("│★ {fav_path}")), "{all}");
+        let plain = crate::ui::tilde_path(Path::new("/r/plain"));
+        assert!(all.contains(&format!("│  {plain}")), "{all}");
+    }
+
+    #[test]
+    fn the_cursor_colors_win_in_the_tree() {
+        let mut t = tree();
+        t.cursor = PathBuf::from("/r/fav");
+        let b = draw(&mut t, 40, 14);
+        let at = cell_of(&b, "[+] ★fav");
+        assert_eq!(b[(at.0 + 5, at.1)].fg, theme().cursor_fg);
+        assert_eq!(b[(at.0 + 5, at.1)].bg, theme().cursor_bg);
+    }
+
+    #[test]
+    fn a_folder_has_the_favorite_color_only_with_its_star() {
+        for w in 8..24u16 {
+            let b = draw(&mut tree(), w, 14);
+            for (y, line) in lines(&b).iter().enumerate() {
+                let colored = (0..w).any(|x| b[(x, y as u16)].fg == theme().favorite);
+                assert!(!colored || line.contains('★'), "{w}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_matches_beside_the_tree_are_marked() {
+        let mut t = tree();
+        t.search_open();
+        t.search_edit(|s, c| {
+            s.push('a');
+            *c = 1;
+        });
+        let b = draw(&mut t, 80, 14);
+        let all = lines(&b).join("\n");
+        let right: String = lines(&b)
+            .iter()
+            .map(|l| l.chars().skip(40).collect::<String>() + "\n")
+            .collect();
+        assert!(right.contains("★fav"), "{all}");
+        assert!(!right.contains("★plain"), "{all}");
+    }
+}
+
 #[cfg(test)]
 mod split_tests {
     use super::*;
