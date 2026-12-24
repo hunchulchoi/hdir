@@ -440,25 +440,59 @@ pub(super) fn wait_entered(app: &mut App, entered: &mpsc::Receiver<()>) {
 }
 
 #[test]
-fn esc_while_deleting_leaves_what_is_not_yet_moved() {
-    let (d, mut app, fake, entered, release) = gated(false);
+fn esc_while_deleting_only_closes_the_view_and_the_move_goes_on() {
+    let (_d, mut app, fake, entered, release) = gated(false);
     start_delete_of_two(&mut app);
     wait_entered(&mut app, &entered);
+    let shot = screen_at(&mut app, 100, 30);
+    assert!(shot.contains("Esc 닫기 (옮기기는 계속)"), "{shot}");
     press(&mut app, KeyCode::Esc);
-    assert!(app.cleanup.is_some(), "Esc stops the delete, not the view");
+    assert!(app.cleanup.is_none() && app.cleanup_deleting());
+    let status = app.status.clone().unwrap();
+    assert!(
+        status.contains("계속") && status.contains("x·Del"),
+        "{status}"
+    );
+    // nor does the panel's Esc, or the palette's cancel
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::CancelJob);
     release.send(()).unwrap();
     release.send(()).unwrap();
     settle_delete(&mut app);
-    assert_eq!(fake.count(), 1);
-    assert_eq!(
-        [DMG, OLD]
-            .iter()
-            .filter(|n| d.path().join(n).exists())
-            .count(),
-        1
-    );
-    let status = app.status.clone().unwrap();
-    assert!(status.contains("취소"), "{status}");
+    assert_eq!(fake.count(), 2, "both went");
+}
+
+#[test]
+fn the_help_says_that_esc_leaves_the_move_going() {
+    for (lang, want) in [(Lang::Ko, "옮기기는 계속"), (Lang::En, "move goes on")] {
+        with_lang(lang, || {
+            let text = format!("{:?}", crate::screen::cleanup_section().rows);
+            assert!(text.contains(want), "{text}");
+        });
+    }
+}
+
+#[test]
+fn the_job_list_cancels_a_cleanup_whose_view_is_closed() {
+    for cancel in [KeyCode::Char('x'), KeyCode::Delete] {
+        let (d, mut app, fake, entered, release) = gated(false);
+        start_delete_of_two(&mut app);
+        wait_entered(&mut app, &entered);
+        press(&mut app, KeyCode::Esc);
+        app.panel_action(Action::JobList);
+        press(&mut app, cancel);
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        settle_delete(&mut app);
+        assert_eq!(fake.count(), 1, "{cancel:?}");
+        assert_eq!(
+            [DMG, OLD]
+                .iter()
+                .filter(|n| d.path().join(n).exists())
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -958,16 +992,17 @@ fn help_opens_over_the_view_and_returns_to_it() {
 }
 
 #[test]
-fn esc_in_the_panel_stops_a_delete_whose_view_was_closed() {
+fn esc_in_the_panel_leaves_a_delete_whose_view_was_closed_going() {
     let (_d, mut app, fake, entered, release) = gated(false);
     start_delete_of_two(&mut app);
     wait_entered(&mut app, &entered);
     press(&mut app, KeyCode::Char('q'));
     press(&mut app, KeyCode::Esc);
+    assert!(app.status.clone().unwrap().contains("Esc"), "it says why");
     release.send(()).unwrap();
     release.send(()).unwrap();
     settle_delete(&mut app);
-    assert_eq!(fake.count(), 1);
+    assert_eq!(fake.count(), 2);
 }
 
 /// macOS: Ctrl+Z only opens the Finder trash, so the result must not
@@ -1275,4 +1310,28 @@ fn the_cleanup_question_lists_every_job_and_lifts_them_all() {
     settle_delete(&mut app);
     assert_eq!(fake.names().len(), 2, "{:?}", app.status);
     assert!(!d.path().join(DMG).exists());
+}
+
+/// HDIR-337: a cleanup's delete can be stopped, so cancelling all does.
+#[test]
+fn cancel_all_stops_a_cleanup_delete() {
+    let (_d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::F(10));
+    assert!(app.running);
+    let shot = screen_at(&mut app, 100, 30);
+    assert!(!shot.contains("취소할 수 없음"), "{shot}");
+    app.cancel_all_and_quit(true, Context::Panel);
+    let shot = screen_at(&mut app, 100, 30);
+    assert!(shot.contains("취소 중"), "{shot}");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let start = Instant::now();
+    while app.running {
+        assert!(start.elapsed() < Duration::from_secs(30), "never quit");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fake.count(), 1);
 }

@@ -618,12 +618,15 @@ fn quitting_waits_for_an_included_file_to_be_put_back() {
 }
 
 #[test]
-fn quitting_during_a_save_is_asked_about() {
+fn quitting_during_a_save_is_refused() {
     let mut h = home("");
     h.app.settings.confirm_quit = false;
     let answer = saving(&mut h);
     h.app.request_quit();
-    assert!(h.app.running, "asked first");
+    assert!(h.app.running, "refused");
+    let kept = h.app.blockers();
+    assert_eq!(kept.len(), 1, "the save is what blocks, and it is named");
+    assert!(h.app.dialog.is_none(), "no quit question");
     drop(answer);
 }
 

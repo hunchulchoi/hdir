@@ -2,7 +2,7 @@
 
 use super::git_pane::{app_at, changed, loaded, screen, shows, stand_on, wait_for};
 use super::*;
-use crate::git_do::Writer;
+use crate::git_do::{Order, Writer};
 use crate::git_run::testrepo::{commit_all, repo, write};
 use crate::gitstat::testgit::{alone, git};
 use std::path::Path;
@@ -15,7 +15,8 @@ fn open(dir: &Path) -> App {
 fn open_with(dir: &Path, reader: crate::git_run::Reader) -> App {
     let mut app = app_at(dir);
     app.git_reader = Some(Arc::new(reader));
-    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+    // no test waits for what comes after this time
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(3600))));
     screen(&mut app, 120, 24);
     app.panel_action(Action::Git);
     loaded(&mut app);
@@ -420,6 +421,26 @@ fn slow_with(wait: &str) -> Option<(TempDir, App)> {
 
 #[cfg(unix)]
 #[test]
+fn a_git_that_changes_the_repository_refuses_the_quit_and_x_stops_it() {
+    let Some((tmp, mut app)) = slow() else { return };
+    super::git_pane::later(&mut app);
+    app.settings.confirm_quit = false;
+    // (F10 closes the pane that has the focus)
+    app.panel_action(Action::Quit);
+    let shot = screen(&mut app, 100, 30);
+    assert!(app.running && shot.contains("git 저장소 바꾸기"), "{shot}");
+    assert!(!shot.contains("w 작업 목록"), "{shot}");
+    press(&mut app, KeyCode::Char('X'));
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Left);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the quit", |a| !a.running);
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_slow_one_shows_what_it_says_and_esc_asks_to_stop_it() {
     let Some((tmp, mut app)) = slow() else { return };
     super::git_pane::later(&mut app);
@@ -564,6 +585,7 @@ fn quitting_ends_a_filter_that_does_not_listen() {
         return;
     };
     let mut said = Vec::new();
+    // (long before git's own time is up, see [`open_with`])
     app.quit_jobs(Duration::from_secs(1), &mut said);
     let alive = || std::fs::read(tmp.path().join(".git/alive")).unwrap().len();
     // (the kill may take a moment longer than hdir waits)
@@ -647,26 +669,34 @@ fn what_a_hook_writes_is_shown_and_not_kept_on_the_disk() {
 #[test]
 fn what_git_itself_says_is_kept_where_nothing_else_runs() {
     use std::os::unix::fs::PermissionsExt;
-    let Some(tmp) = three() else { return };
-    let d = tmp.path();
-    let objects = d.join(".git/objects");
-    let all: Vec<_> = (std::fs::read_dir(&objects).unwrap())
-        .map(|e| e.unwrap().path())
-        .chain([objects.clone()])
-        .collect();
-    let set = |mode| {
-        for dir in &all {
-            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+    // its words begin with `error:` for the one, with `fatal:` for the other
+    for (folder, below, says) in [
+        (".git/objects", true, "insufficient permission"),
+        (".git", false, "Unable to create"),
+    ] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        let folder = d.join(folder);
+        let mut all = vec![folder.clone()];
+        if below {
+            // (not the lock that git's maintenance holds for a moment)
+            let inside = (std::fs::read_dir(&folder).unwrap()).map(|e| e.unwrap().path());
+            all.extend(inside.filter(|p| p.is_dir()));
         }
-    };
-    set(0o555);
-    // (root may write all the same)
-    let root = std::fs::write(objects.join("x"), "").is_ok();
-    let told = (!root).then(|| failed(d));
-    set(0o755);
-    if let Some((shown, kept)) = told {
-        assert!(shown.contains("permission"), "{shown}");
-        assert!(kept.contains("permission"), "{kept}");
+        let set = |mode| {
+            for dir in &all {
+                std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+            }
+        };
+        set(0o555);
+        // (root may write all the same)
+        let root = std::fs::write(folder.join("x"), "").is_ok();
+        let told = (!root).then(|| failed(d));
+        set(0o755);
+        if let Some((shown, kept)) = told {
+            assert!(shown.contains(says), "{shown}");
+            assert!(kept.contains(says), "{kept}");
+        }
     }
 }
 
@@ -685,6 +715,7 @@ fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
         folders: Vec::new(),
         downloads: 0,
         run: None,
+        commit: None,
     };
     let work = |_: &Order, _: &crate::git_do::Progress| End::Failed {
         why: "TOKEN=abc".into(),
@@ -701,4 +732,329 @@ fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
     let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
     let kept = std::fs::read_to_string(kept).unwrap();
     assert!(kept.contains("code 9") && !kept.contains("TOKEN"), "{kept}");
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+/// `a` of [`three`] staged, somebody to commit as, and the pane open.
+fn to_commit() -> Option<(TempDir, App)> {
+    let tmp = three()?;
+    let d = tmp.path();
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@t"]);
+    git(d, &["add", "a"]);
+    let app = open(d);
+    Some((tmp, app))
+}
+
+fn subjects(dir: &Path) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir);
+    let out = cmd.args(["log", "--format=%s"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `c`, and the form that comes.
+fn form(app: &mut App) {
+    press(app, KeyCode::Char('c'));
+    wait_for(app, "the form", |a| a.git_write.form.is_some());
+}
+
+#[test]
+fn c_opens_a_form_and_its_button_commits() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    let shown = screen(&mut app, 80, 24);
+    assert!(shown.contains("파일 1개 · main"), "{shown}");
+    // (from here on the clock stands still)
+    super::git_pane::later(&mut app);
+    // letters are text here, Hangul too, and open no menu
+    typed(&mut app, "한글 x\\q");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    // too soon after the key before
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_some());
+    super::git_pane::later(&mut app);
+    // nor one of several that were read at once
+    app.burst = true;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_some());
+    app.burst = false;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_none() && app.git_write.running());
+    done(&mut app);
+    assert!(says(&app).contains("커밋함: "), "{}", says(&app));
+    assert!(says(&app).contains("파일 1개"), "{}", says(&app));
+    assert_eq!(subjects(tmp.path()), "한글 x\\q\none\n");
+    assert_eq!(short(tmp.path()), [" M b", " M c"]);
+    // the text went with it
+    git(tmp.path(), &["add", "b"]);
+    form(&mut app);
+    assert!(!screen(&mut app, 80, 24).contains("한글 x"));
+}
+
+#[test]
+fn what_was_typed_is_there_again_after_escape_and_after_a_hook_said_no() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    let hook = tmp.path().join(".git/hooks/pre-commit");
+    write(
+        tmp.path(),
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\necho 'not so' >&2\nexit 1\n",
+    );
+    may_run(&hook);
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("훅: pre-commit"));
+    typed(&mut app, "first try");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.git_write.form.is_none() && app.git.is_some());
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("first try"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    // the hook is asked about
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("not so"), "{}", says(&app));
+    assert!(!app.fail_box.is_empty());
+    assert_eq!(subjects(tmp.path()), "one\n");
+    app.fail_box.clear();
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("first try"));
+}
+
+#[test]
+fn with_nothing_staged_there_is_no_form_but_the_reason() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    hit(&mut app, 'c');
+    assert!(app.git_write.form.is_none());
+    assert!(says(&app).contains("stage된 파일이 없음"), "{}", says(&app));
+}
+
+#[test]
+fn a_tab_in_a_paste_is_text_and_leaves_the_field_no_more() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "x");
+    press(&mut app, KeyCode::Enter);
+    app.burst = true;
+    typed(&mut app, "if a {");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    typed(&mut app, "b");
+    app.burst = false;
+    let open = app.git_write.form.as_ref().unwrap();
+    assert_eq!(open.form.draft().body, "if a {\n        b");
+}
+
+#[test]
+fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    press(&mut app, KeyCode::Char('c'));
+    app.git.as_mut().unwrap().focused = false;
+    assert!(!app.git_takes_keys());
+    wait_for(&mut app, "git", |a| !a.git_write.running());
+    for _ in 0..3 {
+        app.tick_git_write();
+        assert!(app.git_write.form.is_none());
+    }
+    app.git.as_mut().unwrap().focused = true;
+    wait_for(&mut app, "the form", |a| a.git_write.form.is_some());
+    // it counts as a window: nothing else opens over it
+    assert!(app.windows_but_git() > 0);
+    press(&mut app, KeyCode::F(10));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none() && app.dialog.is_none());
+    assert!(app.git_write.form.is_some());
+}
+
+/// The pane is all of a screen this narrow. In it Hangul is no command, and
+/// is told; in the form it is text, also a letter that is not whole.
+#[test]
+fn on_a_narrow_screen_hangul_is_told_in_the_pane_and_is_text_in_the_form() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    screen(&mut app, 60, 20);
+    press(&mut app, KeyCode::Char('ㅊ'));
+    assert!(app.hangul_notice.is_some());
+    assert!(!app.git_write.running() && app.git_write.form.is_none());
+    app.hangul_notice = None;
+    form(&mut app);
+    for c in "ㅊ커밋".chars() {
+        press(&mut app, KeyCode::Char(c));
+        assert!(app.hangul_notice.is_none(), "{c}");
+    }
+    let shown = screen(&mut app, 60, 20);
+    assert!(
+        shown.contains("ㅊ커밋") && shown.contains("[ 커밋 ]"),
+        "{shown}"
+    );
+}
+
+/// `c`, a title, and the button; git is not waited for.
+fn commit_now(app: &mut App) {
+    form(app);
+    typed(app, "mine");
+    press(app, KeyCode::Tab);
+    press(app, KeyCode::Tab);
+    super::git_pane::later(app);
+    press(app, KeyCode::Enter);
+    assert!(app.git_write.running());
+}
+
+#[test]
+fn quitting_tells_whether_the_commit_was_made() {
+    let quit = |app: &mut App| {
+        let mut said = Vec::new();
+        let end = Instant::now() + Duration::from_secs(60);
+        let ok = app.quit_git_write(end, &mut said);
+        (ok, String::from_utf8(said).unwrap())
+    };
+    // stopped or done, as it happens: what is told is what is so
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    commit_now(&mut app);
+    let (_, said) = quit(&mut app);
+    let made = subjects(tmp.path()) != "one\n";
+    assert_eq!(said.contains("커밋하지 않음"), !made, "{said}");
+    assert!(!said.is_empty());
+
+    // it changed since the form opened: this one never comes to git
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    git(tmp.path(), &["reset", "-q"]);
+    typed(&mut app, "mine");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let (ok, said) = quit(&mut app);
+    assert!(!ok && said.contains("커밋하지 않음"), "{said}");
+
+    // nothing was to be committed yet
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(quit(&mut app), (true, String::new()));
+}
+
+/// One that gives no answer at all, whatever it is asked.
+#[test]
+fn quitting_without_an_answer_says_that_there_may_be_a_commit() {
+    use crate::git_commit::{Commit, Seen};
+    use crate::git_do::{End, Job};
+    let (tmp, mut app) = fixture();
+    let seen = Seen {
+        branch: None,
+        head: None,
+        staged: Vec::new(),
+    };
+    let draft = Default::default();
+    for (commit, told) in [(Some(Commit { seen, draft }), true), (None, false)] {
+        let (free, held) = std::sync::mpsc::channel::<()>();
+        let work = move |_: &Order, _: &crate::git_do::Progress| {
+            let _ = held.recv();
+            End::Stopped { lock: None }
+        };
+        let top = tmp.path().to_path_buf();
+        let job = Job::start(Order::commit(commit), top, Instant::now(), work);
+        app.git_write.job = Some(job);
+        let mut said = Vec::new();
+        let ok = app.quit_git_write(Instant::now(), &mut said);
+        drop(free);
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(ok, !told, "{said}");
+        assert_eq!(said.contains("커밋이 생겼을 수"), told, "{said}");
+        assert_eq!(said.is_empty(), !told, "{said}");
+    }
+}
+
+/// git's own `error:` line, where no hook or setting runs anything.
+#[cfg(unix)]
+#[test]
+fn what_git_says_of_a_commit_that_failed_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    let conf = tempfile::tempdir().unwrap();
+    app.config_dir = Some(conf.path().to_path_buf());
+    let objects = tmp.path().join(".git/objects");
+    let mut all = vec![objects.clone()];
+    // (not the lock that git's maintenance after a commit holds for a moment)
+    let inside = (std::fs::read_dir(&objects).unwrap()).map(|e| e.unwrap().path());
+    all.extend(inside.filter(|p| p.is_dir()));
+    let set = |mode| {
+        for dir in &all {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o555);
+    // (root may write all the same)
+    let root = std::fs::write(objects.join("x"), "").is_ok();
+    if !root {
+        commit_now(&mut app);
+        wait_for(&mut app, "git", |a| !a.git_write.running());
+    }
+    set(0o755);
+    if root {
+        return;
+    }
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains("insufficient permission"), "{kept}");
+    // (what was typed is not)
+    assert!(!kept.contains("mine"), "{kept}");
+}
+
+#[test]
+fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
+    use crate::git_commit::{Commit, Made, Seen};
+    let seen = Seen {
+        branch: Some("main".into()),
+        head: None,
+        staged: Vec::new(),
+    };
+    let draft = Default::default();
+    let order = Order::commit(Some(Commit { seen, draft }));
+    let mut made = Made {
+        hash: Some("abcdef0".into()),
+        files: Some(2),
+        branch: Some("other".into()),
+        clean: true,
+        ours: true,
+        lock: None,
+    };
+    let tell = |made: &Made| crate::app::git_write_glue::committed(made, &order);
+    let said = tell(&made);
+    assert!(said.starts_with("커밋함: abcdef0"), "{said}");
+    assert!(said.contains("폼에서는 0개") && said.contains("브랜치: other"));
+    made.clean = false;
+    assert!(tell(&made).contains("정상으로 끝나지 않음"));
+    made.hash = None;
+    assert!(tell(&made).contains("알 수 없음"));
 }

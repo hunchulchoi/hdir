@@ -5,11 +5,13 @@
 use super::docker_glue::no_docker_by_env;
 use super::git_glue::push_names;
 use super::*;
+use crate::git_commit::{Commit, Made, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
+use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_trust::{self, Kind, Seal};
 use crate::git_write::Consent;
 use crate::i18n::t;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// As [`super::git_glue::default_reader`].
 pub(super) fn default_writer() -> Option<Arc<Writer>> {
@@ -25,13 +27,30 @@ pub(super) struct Writing {
     pub(super) job: Option<Job>,
     /// It ended, and there is something to ask once nothing else is open.
     asks: Option<(Job, End)>,
+    /// The commit form, over the pane.
+    pub(super) form: Option<Open>,
+    /// What was typed for a commit that is not made yet, by the top of the
+    /// repository. Kept while hdir runs, never written to the disk.
+    drafts: HashMap<PathBuf, Draft>,
     /// What was said yes to since hdir started: the file may not take it.
     yes: HashSet<Seal>,
+}
+
+/// An open commit form, and what it was opened on.
+pub(super) struct Open {
+    pub(super) form: CommitForm,
+    seen: Seen,
+    top: PathBuf,
 }
 
 impl Writing {
     pub(super) fn running(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// `None`: no git runs; else whether it was asked to stop.
+    pub(super) fn stopping(&self) -> Option<bool> {
+        self.job.as_ref().map(Job::stopping)
     }
 }
 
@@ -69,6 +88,7 @@ fn failed_title(verb: Verb) -> &'static str {
     match verb {
         Verb::Stage => t("stage하지 못함", "Not staged"),
         Verb::Unstage => t("stage에서 빼지 못함", "Not unstaged"),
+        Verb::Commit => t("커밋하지 못함", "Not committed"),
     }
 }
 
@@ -166,6 +186,7 @@ impl App {
                 (true, _) => t("멈추는 중", "stopping"),
                 (_, Verb::Stage) => t("stage하는 중", "staging"),
                 (_, Verb::Unstage) => t("stage에서 빼는 중", "unstaging"),
+                (_, Verb::Commit) => t("커밋하는 중", "committing"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -177,7 +198,18 @@ impl App {
             pane.writing = says;
             changed = true;
         }
-        if self.git_write.asks.is_some() && self.windows_but_git() == 0 && self.leader.is_none() {
+        // the form takes every key: it waits until the pane has them again
+        let elsewhere = match &self.git_write.asks {
+            Some((job, End::Form(_))) => {
+                !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(&job.top)
+            }
+            _ => false,
+        };
+        if self.git_write.asks.is_some()
+            && !elsewhere
+            && self.windows_but_git() == 0
+            && self.leader.is_none()
+        {
             let (job, end) = self.git_write.asks.take().expect("it is there");
             let order = job.order;
             match end {
@@ -194,6 +226,7 @@ impl App {
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
+                End::Form(ready) => self.open_commit_form(job.top, *ready),
                 _ => {}
             }
             let asked_by = self.git.as_ref().and_then(|p| p.asked_by);
@@ -206,7 +239,7 @@ impl App {
     fn git_write_ended(&mut self, job: Job, end: End) {
         if matches!(
             end,
-            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_)
+            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_)
         ) {
             self.git_write.asks = Some((job, end));
             return;
@@ -220,16 +253,26 @@ impl App {
             }
             pane.reload();
         }
-        let title = failed_title(order.verb);
+        let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
         let (status, said) = match end {
-            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) => return,
+            End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) => return,
+            End::Committed(made) => {
+                if made.clean || made.ours {
+                    self.git_write.drafts.remove(&job.top);
+                }
+                let lock = made.lock.as_ref().map(|lock| vec![left_behind(lock)]);
+                title = t("커밋한 뒤", "After the commit");
+                (committed(&made, order), lock)
+            }
             End::Done(files) => {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage => crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}"),
+                    Verb::Unstage | Verb::Commit => {
+                        crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
+                    }
                 };
                 if order.skipped > 0 {
                     text += &crate::tr!(
@@ -246,6 +289,14 @@ impl App {
                 }
                 (text, None)
             }
+            End::Moved(files) if order.verb == Verb::Commit => (
+                crate::tr!(
+                    "{title}: 폼을 연 뒤 바뀐 것이 있음. c로 다시 보세요: {}",
+                    "{title}: changed since the form opened. Look again with c: {}",
+                    files.join(", ")
+                ),
+                None,
+            ),
             End::Moved(files) => (
                 crate::tr!(
                     "{title}: 목록을 읽은 뒤 바뀐 파일이 있어 다시 읽음. 보고 다시 누르세요: {}",
@@ -271,6 +322,9 @@ impl App {
                 kept = Some(format!("{title}: {record}"));
                 (format!("{title}: {why}"), Some(said))
             }
+            End::Stopped { lock } if order.verb == Verb::Commit => {
+                (not_made().into(), lock.map(|lock| vec![left_behind(&lock)]))
+            }
             End::Stopped { lock } => (
                 // (stopped in the last hook, the change is made already)
                 t(
@@ -290,7 +344,79 @@ impl App {
                 None => self.tell_failure(failure),
             }
         }
-        self.status = Some(crate::compare_view::sanitize(&status));
+        let mut status = crate::compare_view::sanitize(&status);
+        if self.git_write.drafts.contains_key(&job.top) && order.commit.is_some() {
+            status += t(" · 쓴 글은 c에 남아 있음", " · c has the text you typed");
+        }
+        self.status = Some(status);
+    }
+
+    fn open_commit_form(&mut self, top: PathBuf, ready: Ready) {
+        let Ready { seen, hooks } = ready;
+        let draft = self.git_write.drafts.get(&top).cloned();
+        let branch = match (&seen.branch, &seen.head) {
+            (Some(branch), _) => branch.clone(),
+            (None, Some(oid)) => {
+                crate::tr!("브랜치 없음 (HEAD {})", "no branch (HEAD {})", oid.short())
+            }
+            (None, None) => "HEAD".into(),
+        };
+        let form = CommitForm::new(
+            draft.unwrap_or_default(),
+            branch,
+            seen.staged.len(),
+            hooks,
+            self.mono_ms(),
+        );
+        self.status = None;
+        self.git_write.form = Some(Open { form, seen, top });
+    }
+
+    pub(super) fn handle_commit_form_key(&mut self, key: KeyEvent) {
+        let now = self.mono_ms();
+        let burst = self.burst;
+        let Some(open) = self.git_write.form.as_mut() else {
+            return;
+        };
+        // keys that queued up, or were pasted: this Enter was not meant for it
+        let on_text = matches!(open.form.field(), Field::Title | Field::Body);
+        if burst && key.code == KeyCode::Enter && !on_text {
+            return;
+        }
+        // a tab in a paste comes as the key: it is text
+        if burst && key.code == KeyCode::Tab && on_text {
+            let blanks = if open.form.field() == Field::Body {
+                4
+            } else {
+                1
+            };
+            for _ in 0..blanks {
+                open.form.key(KeyCode::Char(' ').into(), now);
+            }
+            return;
+        }
+        let event = open.form.key(key, now);
+        if event == FormEvent::None {
+            return;
+        }
+        let Some(Open { form, seen, top }) = self.git_write.form.take() else {
+            return;
+        };
+        let draft = form.draft();
+        if draft == Draft::default() {
+            self.git_write.drafts.remove(&top);
+        } else {
+            self.git_write.drafts.insert(top.clone(), draft.clone());
+        }
+        if event == FormEvent::Commit {
+            self.start_git_write(Order::commit(Some(Commit { seen, draft })));
+        } else if self.git_write.drafts.contains_key(&top) {
+            let kept = t(
+                "커밋하지 않음 · 쓴 글은 c에 남아 있음",
+                "Not committed · c has the text you typed",
+            );
+            self.status = Some(kept.into());
+        }
     }
 
     /// Before the first write that would run something of the repository.
@@ -414,8 +540,32 @@ impl App {
                 self.record_failure(&to_keep(title, format!("{title}: {record}")));
                 format!("{title}: {why}")
             }
+            // (only the form was to come)
+            _ if job.order.verb == Verb::Commit && job.order.commit.is_none() => return true,
+            Some(End::Committed(made)) => {
+                if made.clean {
+                    let text = crate::compare_view::sanitize(&committed(&made, &job.order));
+                    let _ = writeln!(err, "hdir: {text}");
+                    return true;
+                }
+                let text = committed(&made, &job.order);
+                match &made.lock {
+                    Some(lock) => format!("{text}. {}", left_behind(lock)),
+                    None => text,
+                }
+            }
+            Some(End::Stopped { lock: Some(lock) }) if job.order.commit.is_some() => {
+                format!("{}. {}", not_made(), left_behind(&lock))
+            }
+            // (also when it did not come to git: the text is gone with hdir)
+            Some(_) if job.order.commit.is_some() => not_made().into(),
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
+            None if job.order.commit.is_some() => t(
+                "git이 제시간에 멈추지 않음: 커밋이 생겼을 수 있으니 git log로 확인하세요. 저장소에 index.lock이 남을 수 있음",
+                "git did not stop in time: there may be a commit, look with git log. An index.lock may be left in the repository",
+            )
+            .into(),
             None => t(
                 "git이 제시간에 멈추지 않음: 저장소에 index.lock이 남을 수 있음",
                 "git did not stop in time: an index.lock may be left in the repository",
@@ -425,6 +575,46 @@ impl App {
         let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(&lock));
         false
     }
+}
+
+fn not_made() -> &'static str {
+    t("멈춤: 커밋하지 않음", "Stopped: nothing was committed")
+}
+
+/// What to say of a commit that is there now, and where it is not what the
+/// form showed.
+pub(super) fn committed(made: &Made, order: &Order) -> String {
+    if !made.clean && made.hash.is_none() {
+        return t(
+            "멈춤: 커밋이 생겼는지 알 수 없음. git log로 확인하세요",
+            "Stopped: it is not known whether there is a commit. Look with git log",
+        )
+        .into();
+    }
+    let unread = || t("(해시는 모름)", "(its hash is not known)").to_string();
+    let hash = made.hash.clone().unwrap_or_else(unread);
+    let mut text = if made.clean {
+        crate::tr!("커밋함: {hash}", "Committed: {hash}")
+    } else {
+        crate::tr!(
+            "새 커밋 {hash}이(가) 있지만 git이 정상으로 끝나지 않음. git log로 확인하세요",
+            "There is a new commit {hash}, but git did not end well. Look with git log"
+        )
+    };
+    if let Some(files) = made.files {
+        text += &crate::tr!(" · 파일 {files}개", " · {files} files");
+        let shown = order.commit.as_ref().map(|c| c.seen.staged.len());
+        if let Some(shown) = shown.filter(|n| *n != files) {
+            text += &crate::tr!(" (폼에서는 {shown}개)", " (the form showed {shown})");
+        }
+    }
+    if let Some(branch) = &made.branch {
+        text += &crate::tr!(
+            " · 폼과 다른 브랜치: {branch}",
+            " · not the branch of the form: {branch}"
+        );
+    }
+    text
 }
 
 /// hdir deletes no lock: another git may be at work.

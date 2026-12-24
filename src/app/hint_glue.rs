@@ -19,6 +19,7 @@ impl App {
             || self.alias_view.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.props.open.is_some()
             || self.tree.is_some()
             || self.screen.is_some()
@@ -61,6 +62,7 @@ impl App {
             || self.alias_view.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.props.open.is_some()
         {
             return None;
@@ -141,6 +143,7 @@ impl App {
             || self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.git_typing()
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::git::{self, Item, Section, Status};
+use crate::git_commit;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_trust::Seal;
 use crate::git_write::{self, Consent};
@@ -22,6 +23,8 @@ use crate::platform::{os_bytes, os_from_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
+    /// See [`Order::commit`]; it has no items.
+    Commit,
     Stage,
     Unstage,
 }
@@ -71,14 +74,35 @@ pub struct Order {
     /// What the user said yes to run just now, to be written down: git's
     /// folder, and the seal.
     pub run: Option<(PathBuf, Seal)>,
+    /// What to commit; with [`Verb::Commit`] and without this, what the form
+    /// is to show is read.
+    pub commit: Option<git_commit::Commit>,
 }
 
-/// How it ended. Nothing was written unless it is `Done`, `Failed` or
-/// `Stopped`.
+impl Order {
+    pub fn commit(commit: Option<git_commit::Commit>) -> Order {
+        Order {
+            verb: Verb::Commit,
+            items: Vec::new(),
+            skipped: 0,
+            partial: false,
+            folders: Vec::new(),
+            downloads: 0,
+            run: None,
+            commit,
+        }
+    }
+}
+
+/// How it ended. Nothing was written unless it is `Done`, `Committed`,
+/// `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
     Done(usize),
+    /// The form for a commit may open, with this.
+    Form(Box<git_commit::Ready>),
+    Committed(Box<git_commit::Made>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -197,6 +221,9 @@ impl Writer {
         stop: Stop,
     ) -> Result<End, Trouble> {
         let repo = open(stop)?;
+        if order.verb == Verb::Commit {
+            return self.try_commit(reader, &repo, order, allowed, progress, stop);
+        }
         let (status, left_out) = reader.status(&repo, stop)?;
         let moved = moved(order, &status, &repo.top);
         if !moved.is_empty() {
@@ -228,13 +255,12 @@ impl Writer {
         let away = match order.verb {
             Verb::Stage => reader.away(&repo, &paths, stop)?,
             // it reads every file whose time changed, not only these
-            Verb::Unstage => left_out,
+            Verb::Unstage | Verb::Commit => left_out,
         };
         if away > order.downloads {
             return Ok(End::AskDownload(away));
         }
-        let consent = git_write::needs(reader, &repo, stop)?;
-        let asks = consent.is_some();
+        let (consent, commands) = git_write::judge(reader, &repo, stop)?;
         if let Some(consent) = consent
             && !allowed(&consent.seal)
         {
@@ -250,42 +276,15 @@ impl Writer {
         let ran = self.run(&args, progress)?;
         Ok(if ran.code == Some(0) {
             End::Done(paths.len())
-        } else if ran.stopped {
-            let left = lock.symlink_metadata().is_ok();
-            End::Stopped {
-                lock: left.then_some(lock),
-            }
-        } else if let Some(end) = locked(&lock) {
-            end
         } else {
-            let text = String::from_utf8_lossy(&ran.said);
-            match git_write::without_commands(reader, &repo, &text, &|| false) {
-                Ok((text, only_git)) => {
-                    let own = crate::git_run::told_in(&text).filter(|_| only_git && !asks);
-                    End::Failed {
-                        why: crate::git_run::reason_in(text.as_bytes(), ran.code),
-                        said: said(text.as_bytes()),
-                        record: own.unwrap_or_else(|| crate::git_run::reason_in(b"", ran.code)),
-                    }
-                }
-                // it is not known what to hide
-                Err(why) => End::Failed {
-                    why: crate::git_run::reason_in(b"", ran.code),
-                    said: vec![crate::tr!(
-                        "git의 출력은 비밀이 있을 수 있어 숨김: {}",
-                        "What git said is hidden, it may hold a secret: {}",
-                        why.text()
-                    )],
-                    record: crate::git_run::reason_in(b"", ran.code),
-                },
-            }
+            not_done(&lock, ran, &commands)
         })
     }
 
     /// Run git until it ends, or is asked to stop: then it may tidy up (kill
     /// it and `index.lock` stays) for a while. There is no other limit, a
     /// hook may run tests.
-    fn run(&self, args: &[OsString], progress: &Progress) -> Result<Ran, RunError> {
+    pub(crate) fn run(&self, args: &[OsString], progress: &Progress) -> Result<Ran, RunError> {
         use std::process::{Command, Stdio};
         let git = self
             .program
@@ -396,11 +395,45 @@ impl Writer {
     }
 }
 
-struct Ran {
-    code: Option<i32>,
+/// How a git ended that did not do what it was to.
+pub(crate) fn not_done(lock: &Path, ran: Ran, commands: &git_write::Commands) -> End {
+    if ran.stopped {
+        let left = lock.symlink_metadata().is_ok();
+        return End::Stopped {
+            lock: left.then(|| lock.to_path_buf()),
+        };
+    }
+    if let Some(end) = locked(lock) {
+        return end;
+    }
+    let code = crate::git_run::reason_in(b"", ran.code);
+    match commands.hidden_in(&String::from_utf8_lossy(&ran.said)) {
+        Ok(text) => {
+            let own = crate::git_run::told_in(&text).filter(|_| commands.only_git);
+            End::Failed {
+                why: crate::git_run::reason_in(text.as_bytes(), ran.code),
+                said: said(text.as_bytes()),
+                record: own.unwrap_or(code),
+            }
+        }
+        // it is not known what to hide
+        Err(why) => End::Failed {
+            why: code.clone(),
+            said: vec![crate::tr!(
+                "git의 출력은 비밀이 있을 수 있어 숨김: {}",
+                "What git said is hidden, it may hold a secret: {}",
+                why.text()
+            )],
+            record: code,
+        },
+    }
+}
+
+pub(crate) struct Ran {
+    pub(crate) code: Option<i32>,
     /// The end of what it wrote.
     said: Vec<u8>,
-    stopped: bool,
+    pub(crate) stopped: bool,
 }
 
 #[cfg(unix)]
@@ -488,7 +521,7 @@ fn said_last(bytes: &[u8]) -> Option<String> {
 }
 
 /// The lock of another git, or one left behind. hdir never deletes it.
-fn locked(lock: &Path) -> Option<End> {
+pub(crate) fn locked(lock: &Path) -> Option<End> {
     let meta = lock.symlink_metadata().ok()?;
     let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
     Some(End::Locked(lock.to_path_buf(), age))
@@ -502,7 +535,8 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
     let mut args = vec!["-C".into(), top.into()];
     match verb {
         Verb::Stage => args.push("add".into()),
-        Verb::Unstage => args.extend(["reset", "-q"].map(OsString::from)),
+        // (a commit has arguments of its own)
+        Verb::Unstage | Verb::Commit => args.extend(["reset", "-q"].map(OsString::from)),
     }
     args.extend([from, "--pathspec-file-nul".into()]);
     args
@@ -549,7 +583,7 @@ fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let section = match order.verb {
         Verb::Stage => Section::Changed,
-        Verb::Unstage => Section::Staged,
+        Verb::Unstage | Verb::Commit => Section::Staged,
     };
     let of = |i: &&Item| i.section == section;
     let chosen = order.items.iter().map(|(i, _)| i).filter(of);
@@ -762,6 +796,7 @@ mod tests {
             folders: Vec::new(),
             downloads: 0,
             run: None,
+            commit: None,
         }
     }
 
@@ -1218,6 +1253,42 @@ mod tests {
             let told = "'./no-such-tool (이 저장소 안) (앞의 변수는 숨김)'";
             assert_eq!(all.contains(told), named, "{all}");
         }
+    }
+
+    /// It is the user's own, which nobody asks about, and gone when git ends.
+    #[test]
+    fn a_filter_that_takes_itself_out_of_the_settings_is_not_taken_for_git() {
+        let Some(tmp) = repo() else { return };
+        let d = &tmp.path().join("r");
+        std::fs::create_dir(d).unwrap();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "b", "1\n");
+        commit_all(d, "one");
+        let config = tmp.path().join("own");
+        let text = "[filter \"no\"]\n\tclean = sh ../f.sh\n\trequired = true\n";
+        std::fs::write(&config, text).unwrap();
+        let script = "rm \"$GIT_CONFIG_GLOBAL\"\necho 'error: TOKEN=abc' >&2\nexit 1\n";
+        write(tmp.path(), "f.sh", script);
+        write(d, ".git/info/attributes", "a filter=no\n");
+        write(d, "a", "1\n");
+        let o = order(d, Verb::Stage, Section::Untracked, &["a"]);
+        let r = crate::git_run::testrepo::reader_with(&config);
+        let mut writer = Writer::alone(Duration::from_secs(20));
+        writer
+            .envs
+            .push(("GIT_CONFIG_GLOBAL".into(), config.clone().into()));
+        let end = writer.carry_out(
+            &r,
+            &|stop| r.open(d, &|_| true, stop),
+            &o,
+            &|_| panic!("nothing of the repository runs"),
+            &Progress::default(),
+        );
+        let End::Failed { why, record, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert!(!config.exists() && why.contains("TOKEN"), "{why}");
+        assert!(!record.contains("TOKEN"), "{record}");
     }
 
     /// git is asked first, and tidies up: the next one works.

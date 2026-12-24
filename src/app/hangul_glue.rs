@@ -147,7 +147,7 @@ impl App {
             return !matches!(dlg, Dialog::Input { .. });
         }
         // the job window reads its own letters as typed
-        if self.jobwin.is_open()
+        if (self.jobwin.is_open() || self.quit_block.is_open())
             && let KeyCode::Char(c) = key.code
             && super::jobwin_glue::window_letter(c).is_some()
         {
@@ -159,7 +159,10 @@ impl App {
         if self.job_list.is_some() {
             return true;
         }
-        if self.server_ui.form.is_some() || self.cron_form.is_some() {
+        if self.server_ui.form.is_some()
+            || self.cron_form.is_some()
+            || self.git_write.form.is_some()
+        {
             return false;
         }
         if let Some(v) = &self.alias_view {

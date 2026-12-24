@@ -929,8 +929,8 @@ pub(crate) fn cleanup_section() -> Section {
         (
             "Esc, q",
             t(
-                "Esc: 검사·삭제 중지, 아니면 닫기",
-                "Esc: stop scan or delete, else close",
+                "Esc: 검사 중지·닫기 (옮기기는 계속)",
+                "Esc: stop scan, close (move goes on)",
             ),
         ),
     ];
