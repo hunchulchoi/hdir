@@ -424,6 +424,10 @@ pub enum PendingAction {
     GitEdit(PathBuf),
     /// To stage or unstage with what was asked about: the order has the yes.
     GitWrite(Box<crate::git_do::Order>),
+    /// Push this; the question was made for a screen of this size.
+    GitPush(Box<crate::git_do::Order>, (u16, u16)),
+    /// Push to one of these remotes: it is asked about next.
+    GitPushTo(Vec<String>),
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -16942,6 +16946,17 @@ impl App {
         {
             result = DialogResult::Pending;
         }
+        // nor a push, on a screen that may no longer show where to
+        if result == DialogResult::Chosen(0)
+            && let Some((_, PendingAction::GitPush(_, size))) = &self.dialog
+            && (self.term_width < size.0 || self.term_height < size.1)
+        {
+            result = DialogResult::Pending;
+            self.status = Some(crate::tr!(
+                "터미널이 너무 작아 확인할 수 없음: 창을 키우세요",
+                "Terminal too small to confirm: make the window bigger"
+            ));
+        }
         if result == DialogResult::Pending {
             return;
         }
@@ -17343,6 +17358,21 @@ impl App {
             (PendingAction::GitEdit(_), _) => {}
             (PendingAction::GitWrite(order), DialogResult::Chosen(0)) => {
                 self.start_git_write(*order)
+            }
+            (PendingAction::GitPush(order, _), DialogResult::Chosen(0)) => {
+                self.start_git_write(*order)
+            }
+            (PendingAction::GitPushTo(names), DialogResult::Chosen(i)) if i < names.len() => {
+                let remote = names.into_iter().nth(i);
+                let push = crate::git_push::Push {
+                    remote,
+                    ..Default::default()
+                };
+                self.start_git_write(crate::git_do::Order::push(push));
+            }
+            (PendingAction::GitPush(..) | PendingAction::GitPushTo(_), _) => {
+                self.status =
+                    Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
             }
             (PendingAction::GitWrite(_), _) => {
                 self.status =
@@ -52055,6 +52085,8 @@ mod tests {
     mod git_pane;
     #[path = "git_list_tests.rs"]
     mod git_pane_lists;
+    #[path = "git_push_tests.rs"]
+    mod git_pane_push;
     #[path = "git_write_tests.rs"]
     mod git_pane_writes;
 

@@ -263,6 +263,22 @@ pub fn log_args(top: &Path, tip: &Oid, skip: usize, count: usize) -> Vec<OsStrin
     a
 }
 
+/// The first `count` commits of `tip` that `beyond` (arguments) leaves.
+pub fn log_beyond_args(top: &Path, tip: &Oid, beyond: &[String], count: usize) -> Vec<OsString> {
+    let mut a = log_args(top, tip, 0, count);
+    let end = a.pop();
+    a.extend(beyond.iter().map(OsString::from));
+    a.extend(end);
+    a
+}
+
+/// `ask`, as a command that only reads.
+pub fn ask_args(top: &Path, ask: &[&str]) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(ask.iter().map(OsString::from));
+    a
+}
+
 /// The files `commit` changed, against `parent` (`None`: it has none). The
 /// repository's `.gitmodules` may ask to hide a submodule: not here (only
 /// two trees are compared, nothing in the submodule is looked at).

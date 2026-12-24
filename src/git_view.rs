@@ -954,6 +954,14 @@ impl GitPane {
         self.order(&changed, true)
     }
 
+    /// `m`: read what a push would send, and where to, to ask about it.
+    fn push(&self) -> Outcome {
+        match self.not_now() {
+            Some(why) => why,
+            None => Outcome::Write(Box::new(Order::push(Default::default()))),
+        }
+    }
+
     /// `c`: read what a commit would hold, for its form.
     fn commit(&self) -> Outcome {
         match self.not_now() {
@@ -1282,6 +1290,7 @@ impl GitPane {
             KeyCode::Char('u') => self.switch(),
             KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
             KeyCode::Char('c') => self.commit(),
+            KeyCode::Char('m') => self.push(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
@@ -1571,6 +1580,9 @@ impl GitPane {
             items.insert(1, format!("u {}", t("꺼내기", "take out")));
             items.insert(2, format!("a {}", t("넣기", "stash")));
             items.insert(3, format!("d {}", t("버리기", "drop")));
+        }
+        if matches!(what, What::Changes | What::History | What::Branches) {
+            items.push("m push".into());
         }
         items.extend([
             format!("/ {}", t("거르기", "filter")),

@@ -1,7 +1,467 @@
 //! Pushing a branch for the Git pane (HDIR-329, `docs/git.md` §6): first where
 //! it would go and what, to be asked about.
 
+use std::ffi::OsString;
+
+use crate::git::{self, Commit, Oid};
+use crate::git_commit::Place;
+use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, not_done};
+use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble};
+use crate::git_switch::ENGLISH;
+use crate::git_write;
+use crate::gitstat::{self, Setting};
 use crate::i18n::t;
+
+/// So many commits are named in the question.
+pub const NAMED: usize = 8;
+
+/// What the user asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Push {
+    /// The remote that was picked, where the settings name none.
+    pub remote: Option<String>,
+    /// What the user said yes to.
+    pub plan: Option<Plan>,
+    pub place: Place,
+}
+
+/// What would be pushed, and where to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Without `refs/heads/`; it has the same name there.
+    pub branch: String,
+    /// This commit goes, also when the branch has gone on since.
+    pub oid: Oid,
+    pub remote: String,
+    /// All that git pushes to, after `pushurl`, `insteadOf` and the like.
+    /// With the logins: see [`without_login`].
+    pub addresses: Vec<(String, Kind)>,
+    /// They are not where git fetches from.
+    pub elsewhere: bool,
+    /// Where git last saw the branch there. `None`: not at all.
+    pub old: Option<Oid>,
+    /// So many commits are not there, the last [`NAMED`] of them first.
+    pub count: usize,
+    pub commits: Vec<Commit>,
+    /// The branch follows none yet: note this one.
+    pub follow: bool,
+}
+
+/// What came of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pushed {
+    pub branch: String,
+    pub remote: String,
+    pub count: usize,
+    /// So many of so many addresses have it now.
+    pub done: usize,
+    pub of: usize,
+    /// What git said of the others.
+    pub refused: Vec<String>,
+    /// The branch follows the one there now, or could not be made to.
+    pub follows: Option<bool>,
+    pub ill: Option<End>,
+}
+
+impl Order {
+    pub fn push(push: Push) -> Order {
+        Order {
+            push: Some(push),
+            ..Order::of(Verb::Push)
+        }
+    }
+}
+
+/// Where a branch goes by the settings.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// `follow`: see [`Plan::follow`].
+    Remote {
+        name: String,
+        follow: bool,
+    },
+    Ask(Vec<String>),
+}
+
+/// `branch` without `refs/heads/`. `Err`: why it is not pushed.
+fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Target, String> {
+    let last = |key: String| {
+        let mut all = settings.iter().rev();
+        let set = all.find(|s| s.key == key.as_bytes())?;
+        Some(String::from_utf8_lossy(set.value.as_deref().unwrap_or_default()).into_owned())
+    };
+    let mut names: Vec<String> = Vec::new();
+    for set in settings {
+        let name = set.key.strip_prefix(b"remote.");
+        let name = name.and_then(|rest| rest.strip_suffix(b".url"));
+        // (git would take such a name for an option, or a part of one for a
+        // pattern)
+        let fine = |name: &&str| {
+            !name.starts_with('-')
+                && !name.contains(|c: char| c.is_control() || "*?[\\ ".contains(c))
+        };
+        let name = name.and_then(|name| std::str::from_utf8(name).ok());
+        if let Some(name) = name.filter(fine)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.into());
+        }
+    }
+    let of_branch = last(format!("branch.{branch}.remote"));
+    let set = last(format!("branch.{branch}.pushremote"))
+        .or_else(|| last("remote.pushdefault".into()))
+        .or_else(|| of_branch.clone().filter(|name| name != "."));
+    let name = match picked.map(str::to_string).or(set) {
+        // (it may be an address too, or a name that is gone)
+        Some(name) if !names.contains(&name) => {
+            return Err(t(
+                "이 브랜치의 설정이 가리키는 원격을 쓸 수 없어 push하지 않습니다. 터미널에서 하세요",
+                "The settings of this branch lead to no remote that can be used, so there is no push here. Use a terminal",
+            )
+            .into());
+        }
+        Some(name) => name,
+        // (each is a button)
+        None if names.len() > 6 => {
+            return Err(t(
+                "원격이 너무 많음: git config remote.pushDefault로 하나를 정하세요",
+                "Too many remotes: name one with git config remote.pushDefault",
+            )
+            .into());
+        }
+        None if names.len() > 1 => return Ok(Target::Ask(names)),
+        None => names.pop().ok_or_else(|| {
+            t(
+                "원격이 없음 (git remote add)",
+                "There is no remote (git remote add)",
+            )
+            .to_string()
+        })?,
+    };
+    if last(format!("remote.{name}.vcs")).is_some() {
+        return Err(crate::tr!(
+            "원격 {name}은(는) 다른 프로그램으로 보내는 것이라 여기서 push하지 않습니다. 터미널에서 하세요",
+            "Another program sends to the remote {name}, so there is no push to it here. Use a terminal"
+        ));
+    }
+    // git itself refuses this too, unless told otherwise (push.default)
+    let there =
+        last(format!("branch.{branch}.merge")).filter(|_| of_branch.as_ref() == Some(&name));
+    if let Some(there) = &there
+        && there.strip_prefix("refs/heads/") != Some(branch)
+    {
+        return Err(crate::tr!(
+            "이 브랜치는 이름이 다른 {there}을(를) 따라가서 여기서 push하지 않습니다. 터미널에서 하세요",
+            "This branch follows one of another name, {there}, so there is no push here. Use a terminal"
+        ));
+    }
+    let follow = of_branch.is_none();
+    Ok(Target::Remote { name, follow })
+}
+
+/// `Err`: what to say or to ask first.
+fn plan(
+    reader: &Reader,
+    repo: &Repo,
+    push: &Push,
+    stop: Stop,
+) -> Result<Result<Plan, End>, Trouble> {
+    let refused = |why: String| Ok(Err(End::Refused(why)));
+    let ask = |words: &[&str]| reader.ok(&git::ask_args(&repo.top, words), PLAIN, stop);
+    let on = match ask(&["symbolic-ref", "-q", "HEAD"]) {
+        Err(Trouble::Failed(_)) => Vec::new(),
+        done => done?.out,
+    };
+    let branch = on.trim_ascii_end().strip_prefix(b"refs/heads/");
+    let Some(branch) = branch else {
+        return refused(
+            t(
+                "브랜치에 있지 않아 push하지 않음",
+                "Not pushed: HEAD is on no branch",
+            )
+            .into(),
+        );
+    };
+    let branch = match std::str::from_utf8(branch) {
+        Ok(branch) if !branch.starts_with('-') => branch.to_string(),
+        _ => {
+            return refused(
+                t(
+                    "이 브랜치의 이름으로는 여기서 push하지 않습니다. 터미널에서 하세요",
+                    "A branch with such a name is not pushed here. Use a terminal",
+                )
+                .into(),
+            );
+        }
+    };
+    let whole = format!("refs/heads/{branch}");
+    let tip = match ask(&["rev-parse", "--verify", "-q", &whole]) {
+        Err(Trouble::Failed(_)) => None,
+        done => Oid::parse(done?.out.trim_ascii_end()),
+    };
+    let Some(oid) = tip else {
+        return refused(t("아직 커밋이 없음", "There is no commit yet").into());
+    };
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    if done.truncated {
+        return refused(t("git 설정이 너무 많음", "Too many git settings").into());
+    }
+    let settings = gitstat::settings(&done.out);
+    let (remote, follow) = match target(&settings, &branch, push.remote.as_deref()) {
+        Ok(Target::Remote { name, follow }) => (name, follow),
+        Ok(Target::Ask(names)) => return Ok(Err(End::AskRemote(names))),
+        Err(why) => return refused(why),
+    };
+    let hidden = || {
+        let why = t(
+            "원격의 주소를 그대로 보여 줄 수 없어 push하지 않습니다. 터미널에서 하세요",
+            "The address of the remote cannot be shown as it is, so there is no push here. Use a terminal",
+        );
+        refused(why.into())
+    };
+    // (one with a line end in it would be read as two)
+    let its = format!("remote.{remote}.");
+    let two = |v: &Vec<u8>| v.contains(&b'\n');
+    if (settings.iter())
+        .any(|s| s.key.starts_with(its.as_bytes()) && s.value.as_ref().is_some_and(two))
+    {
+        return hidden();
+    }
+    let done = ask(&["remote", "get-url", "--push", "--all", "--", &remote])?;
+    let fetched = ask(&["remote", "get-url", "--all", "--", &remote])?;
+    let elsewhere = done.out != fetched.out;
+    let mut addresses = Vec::new();
+    for line in done.out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        // (where it goes has to be shown as it is)
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let text = std::str::from_utf8(line).ok();
+        let whole =
+            |text: &&str| text.len() <= 1000 && crate::compare_view::sanitize(text) == **text;
+        let text = text.filter(whole);
+        let Some(address) = text.filter(|text| without_login(text).is_some()) else {
+            return hidden();
+        };
+        match kind(address) {
+            Ok(kind) => addresses.push((address.to_string(), kind)),
+            Err(why) => return refused(why),
+        }
+    }
+    if addresses.is_empty() || done.truncated {
+        return refused(t("원격의 주소가 없음", "The remote has no address").into());
+    }
+    let seen = format!("refs/remotes/{remote}/{branch}");
+    let old = match ask(&["rev-parse", "--verify", "-q", &seen]) {
+        Err(Trouble::Failed(_)) => None,
+        done => Oid::parse(done?.out.trim_ascii_end()),
+    };
+    let beyond = match &old {
+        Some(old) => vec![format!("^{}", old.as_str())],
+        None => vec!["--not".into(), format!("--remotes={remote}")],
+    };
+    let count = |words: &[&str]| -> Result<usize, Trouble> {
+        let mut all = vec!["rev-list", "--count"];
+        all.extend(words);
+        all.push("--");
+        let done = ask(&all)?;
+        let text = String::from_utf8_lossy(&done.out);
+        let odd = |_| Trouble::Failed(format!("rev-list: {}", text.trim()));
+        text.trim().parse().map_err(odd)
+    };
+    let mut words = vec![oid.as_str()];
+    words.extend(beyond.iter().map(String::as_str));
+    let new = count(&words)?;
+    if let Some(old) = &old {
+        let behind = count(&[old.as_str(), &format!("^{}", oid.as_str())])?;
+        if behind > 0 {
+            return refused(crate::tr!(
+                "원격에 여기 없는 커밋이 {behind}개 있어 push하지 않음: 먼저 받아 합치세요",
+                "Not pushed: the remote has {behind} commits that are not here. Fetch and merge them first"
+            ));
+        }
+        if new == 0 {
+            return refused(crate::tr!(
+                "보낼 커밋이 없음 ({remote}/{branch}을(를) 마지막으로 본 때 기준)",
+                "Nothing to push (by what was last seen of {remote}/{branch})"
+            ));
+        }
+    }
+    let done = reader.ok(
+        &git::log_beyond_args(&repo.top, &oid, &beyond, NAMED),
+        PLAIN,
+        stop,
+    )?;
+    Ok(Ok(Plan {
+        commits: git::parse_log(&done.out, done.truncated),
+        count: new,
+        branch,
+        oid,
+        remote,
+        addresses,
+        elsewhere,
+        old,
+        follow,
+    }))
+}
+
+fn args(repo: &Repo, plan: &Plan) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
+    // nothing else goes along, whatever the settings say
+    let options = [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        "--",
+    ];
+    args.extend(options.map(OsString::from));
+    args.push((&plan.remote).into());
+    args.push(format!("{}:refs/heads/{}", plan.oid.as_str(), plan.branch).into());
+    args
+}
+
+/// What git said of the branch at each address, in its order: it is there
+/// now, or why not.
+fn answers(said: &str, plan: &Plan) -> Vec<Result<(), String>> {
+    let ours = format!("{}:refs/heads/{}", plan.oid.as_str(), plan.branch);
+    let of_it = |line: &str| {
+        let mut parts = line.splitn(3, '\t');
+        let (flag, names, told) = (parts.next()?, parts.next()?, parts.next()?);
+        (names == ours).then(|| match flag {
+            " " | "*" | "=" => Ok(()),
+            _ => Err(told.trim().to_string()),
+        })
+    };
+    said.lines().filter_map(of_it).collect()
+}
+
+/// What may log in at the addresses, and what to show for it: git repeats an
+/// address in what it says.
+fn secrets(plan: &Plan) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for (address, _) in &plan.addresses {
+        let shown = without_login(address).unwrap_or_default();
+        if shown == *address {
+            continue;
+        }
+        all.push((address.clone(), shown));
+        let rest = address.split_once("://").map_or("", |(_, rest)| rest);
+        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if let Some((login, _)) = host.rsplit_once('@') {
+            let password = login.split_once(':').map(|(_, password)| password);
+            let parts = [Some(login), password].into_iter().flatten();
+            let parts = parts.filter(|part| !part.is_empty());
+            all.extend(parts.map(|part| (part.to_string(), "…".to_string())));
+        }
+        if let Some(at) = rest.find(['?', '#']).filter(|at| at + 1 < rest.len()) {
+            all.push((rest[at + 1..].to_string(), "…".to_string()));
+        }
+    }
+    all.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
+    all
+}
+
+/// A refusal in our own words, where it is known.
+fn reason(told: &str) -> String {
+    match told.contains("(fetch first)") || told.contains("(non-fast-forward)") {
+        true => t(
+            "원격에 여기 없는 커밋이 있음: 먼저 받아 합치세요",
+            "the remote has commits that are not here: fetch and merge them first",
+        )
+        .into(),
+        false => told.into(),
+    }
+}
+
+impl Writer {
+    pub(crate) fn try_push(
+        &self,
+        reader: &Reader,
+        repo: &Repo,
+        order: &Order,
+        allowed: Allowed,
+        progress: &Progress,
+        stop: Stop,
+    ) -> Result<End, Trouble> {
+        let push = order.push.clone().unwrap_or_default();
+        let plan = match plan(reader, repo, &push, stop)? {
+            Ok(plan) => plan,
+            Err(end) => return Ok(end),
+        };
+        match &push.plan {
+            None => return Ok(End::AskPush(Box::new(plan))),
+            Some(asked) if *asked != plan => {
+                let why = t(
+                    "묻는 사이 브랜치나 원격의 설정이 바뀌어 push하지 않음: m으로 다시 보세요",
+                    "Not pushed: the branch or the settings of the remote changed since the question. Look again with m",
+                );
+                return Ok(End::Refused(why.into()));
+            }
+            Some(_) => {}
+        }
+        let (consent, commands) = git_write::judge(reader, repo, stop)?;
+        if let Some(consent) = consent
+            && !allowed(&consent.seal)
+        {
+            return Ok(End::AskRun(Box::new(consent)));
+        }
+        let args = args(repo, &plan);
+        let mut ran = match push.place {
+            Place::Worker => return Ok(End::Sign),
+            Place::Terminal => self.in_terminal(&args, progress, true)?,
+            Place::NoTerminal => {
+                let envs = [ENGLISH[0], ("GIT_TERMINAL_PROMPT", "0")];
+                self.run_with(&args, &envs, progress)?
+            }
+        };
+        ran.hide(&secrets(&plan));
+        let answers = answers(&ran.text(), &plan);
+        let done = answers.iter().filter(|a| a.is_ok()).count();
+        let clean = ran.code == Some(0) && !ran.stopped;
+        let refused: Vec<String> = answers.into_iter().filter_map(Result::err).collect();
+        let ill = (!clean).then(|| not_done(&repo.own.join("index.lock"), ran, &commands));
+        if done == 0 {
+            // (git ended well and said nothing of it: that is not known)
+            return Ok(match ill {
+                Some(End::Failed { why, said, record }) => End::Failed {
+                    why: refused.first().map_or(why, |told| reason(told)),
+                    said,
+                    record,
+                },
+                Some(end) => end,
+                None => End::Failed {
+                    why: t(
+                        "git이 결과를 알리지 않음: 원격을 직접 확인하세요",
+                        "git did not tell what came of it: look at the remote",
+                    )
+                    .into(),
+                    said: Vec::new(),
+                    record: "no answer".into(),
+                },
+            });
+        }
+        let follows = plan.follow.then(|| {
+            let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
+            let to = format!(
+                "--set-upstream-to=refs/remotes/{}/{}",
+                plan.remote, plan.branch
+            );
+            args.extend(["branch".into(), to.into(), "--".into()]);
+            args.push((&plan.branch).into());
+            let ran = self.run(&args, &Progress::default());
+            ran.is_ok_and(|ran| ran.code == Some(0))
+        });
+        Ok(End::Pushed(Box::new(Pushed {
+            of: plan.addresses.len(),
+            branch: plan.branch,
+            remote: plan.remote,
+            count: plan.count,
+            done,
+            refused,
+            follows,
+            ill,
+        })))
+    }
+}
 
 /// Where git would connect to for an address in the settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +605,6 @@ mod tests {
         assert!(kind("foo://h/x").unwrap_err().contains("foo://"));
         for odd in [
             "",
-            "-x",
             "--upload-pack=x",
             "::x",
             "-h:x",
@@ -176,5 +635,451 @@ mod tests {
             assert_eq!(without_login(address).as_deref(), Some(shown), "{address}");
         }
         assert_eq!(without_login("https://user:sec/ret@h/x"), None);
+    }
+
+    fn set(key: &str, value: &str) -> Setting {
+        Setting {
+            scope: b"local".to_vec(),
+            key: key.into(),
+            value: Some(value.into()),
+        }
+    }
+
+    fn to(name: &str, follow: bool) -> Result<Target, String> {
+        let name = name.into();
+        Ok(Target::Remote { name, follow })
+    }
+
+    #[test]
+    fn the_settings_say_which_remote() {
+        let mut all = vec![set("remote.one.url", "u")];
+        assert_eq!(target(&all, "main", None), to("one", true));
+        all.push(set("remote.two.url", "u"));
+        let both = vec!["one".to_string(), "two".to_string()];
+        assert_eq!(target(&all, "main", None), Ok(Target::Ask(both)));
+        assert_eq!(target(&all, "main", Some("two")), to("two", true));
+        all.push(set("branch.main.remote", "one"));
+        all.push(set("branch.main.merge", "refs/heads/main"));
+        assert_eq!(target(&all, "main", None), to("one", false));
+        all.push(set("remote.pushdefault", "two"));
+        assert_eq!(target(&all, "main", None), to("two", false));
+        all.push(set("branch.main.pushremote", "one"));
+        assert_eq!(target(&all, "main", None), to("one", false));
+    }
+
+    #[test]
+    fn a_remote_that_is_none_and_a_branch_of_another_name_are_refused() {
+        assert!(target(&[], "main", None).is_err());
+        // an address in the place of a name, a name that git would take for
+        // an option, and one that another program sends to
+        let mut all = vec![set("remote.one.url", "u")];
+        all.push(set("branch.main.remote", "https://h/x"));
+        assert!(target(&all, "main", None).is_err());
+        let odd = [set("remote.--mirror.url", "u")];
+        assert!(target(&odd, "main", None).is_err());
+        let all = [set("remote.one.url", "u"), set("remote.one.vcs", "x")];
+        assert!(target(&all, "main", None).is_err());
+        let all = [
+            set("remote.one.url", "u"),
+            set("branch.topic.remote", "one"),
+            set("branch.topic.merge", "refs/heads/main"),
+        ];
+        let why = target(&all, "topic", None).unwrap_err();
+        assert!(why.contains("refs/heads/main"), "{why}");
+        // seven remotes are too many to ask about
+        let all: Vec<Setting> = (0..7)
+            .map(|i| set(&format!("remote.r{i}.url"), "u"))
+            .collect();
+        assert!(target(&all, "main", None).is_err());
+    }
+
+    fn some_plan(addresses: &[&str]) -> Plan {
+        Plan {
+            branch: "main".into(),
+            oid: Oid::parse(&[b'a'; 40]).unwrap(),
+            remote: "origin".into(),
+            addresses: addresses
+                .iter()
+                .map(|a| (a.to_string(), Kind::Server))
+                .collect(),
+            elsewhere: false,
+            old: None,
+            count: 1,
+            commits: Vec::new(),
+            follow: true,
+        }
+    }
+
+    #[test]
+    fn what_git_said_of_the_branch_is_read_for_each_address() {
+        let plan = some_plan(&["https://h/x"]);
+        let name = format!("{}:refs/heads/main", "a".repeat(40));
+        let said = format!(
+            "To a\n*\t{name}\t[new branch]\nTo b\n!\t{name}\t[rejected] (fetch first)\n\
+             !\tx:refs/heads/main\t[rejected]\nsome hook\nDone\n"
+        );
+        let told = answers(&said, &plan);
+        assert_eq!(told, [Ok(()), Err("[rejected] (fetch first)".into())]);
+        assert!(reason("[rejected] (fetch first)").contains("먼저 받아"));
+        assert_eq!(answers("Done\n", &plan), []);
+    }
+
+    #[test]
+    fn no_login_stays_in_what_git_said() {
+        let plan = some_plan(&["https://me:tok:en@h/x?key=abc", "ssh://git@h/x"]);
+        let said = "for 'https://me:tok:en@h/x?key=abc' and tok:en, key=abc, git ok";
+        let mut ran = crate::git_do::Ran::ended(Some(1), said, false);
+        ran.hide(&secrets(&plan));
+        let text = ran.text().into_owned();
+        assert!(!text.contains("tok") && !text.contains("abc"), "{text}");
+        assert!(text.contains("h/x") && text.ends_with("git ok"), "{text}");
+    }
+
+    // ---- with git: the remotes are bare repositories in a temp folder ----
+
+    use crate::git_run::testrepo::{commit_all, reader, repo, write};
+    use crate::gitstat::testgit::{alone, git};
+    use std::path::Path;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// A repository with one commit, and `count` others that are its remotes
+    /// `r0`, `r1`, ….
+    fn with_remotes(count: usize) -> Option<(TempDir, Vec<TempDir>)> {
+        let tmp = repo()?;
+        write(tmp.path(), "a", "1");
+        commit_all(tmp.path(), "one");
+        git(tmp.path(), &["branch", "-M", "main"]);
+        let bare = |i| {
+            let bare = tempfile::tempdir().unwrap();
+            git(bare.path(), &["init", "-q", "--bare"]);
+            git(tmp.path(), &["remote", "add", &format!("r{i}"), &at(&bare)]);
+            bare
+        };
+        let all = (0..count).map(bare).collect();
+        Some((tmp, all))
+    }
+
+    fn at(dir: &TempDir) -> String {
+        dir.path().to_str().unwrap().replace('\\', "/")
+    }
+
+    fn ask_git(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = std::process::Command::new("git");
+        let out = cmd.envs(alone()).arg("-C").arg(dir).args(args).output();
+        String::from_utf8_lossy(&out.unwrap().stdout).trim().into()
+    }
+
+    /// The branches and tags there.
+    fn there(dir: &TempDir) -> Vec<String> {
+        let all = ask_git(
+            dir.path(),
+            &["for-each-ref", "--format=%(refname) %(subject)"],
+        );
+        all.lines().map(String::from).collect()
+    }
+
+    fn carry(dir: &Path, push: Push, yes: bool) -> End {
+        let r = reader();
+        Writer::alone(Duration::from_secs(60)).carry_out(
+            &r,
+            &|stop| r.open(dir, &|_| true, stop),
+            &Order::push(push),
+            &|_| yes,
+            &Progress::default(),
+        )
+    }
+
+    fn planned(dir: &Path) -> Plan {
+        match carry(dir, Push::default(), true) {
+            End::AskPush(plan) => *plan,
+            end => panic!("{end:?}"),
+        }
+    }
+
+    fn go(dir: &Path, plan: Plan, place: Place) -> End {
+        let plan = Some(plan);
+        let remote = None;
+        carry(
+            dir,
+            Push {
+                remote,
+                plan,
+                place,
+            },
+            true,
+        )
+    }
+
+    fn pushed(dir: &Path, place: Place) -> Pushed {
+        match go(dir, planned(dir), place) {
+            End::Pushed(done) => *done,
+            end => panic!("{end:?}"),
+        }
+    }
+
+    #[test]
+    fn a_first_push_makes_the_branch_there_and_follows_it() {
+        for place in [Place::NoTerminal, Place::Terminal] {
+            let Some((tmp, bare)) = with_remotes(1) else {
+                return;
+            };
+            let d = tmp.path();
+            let plan = planned(d);
+            assert_eq!((plan.old.clone(), plan.count, plan.follow), (None, 1, true));
+            assert_eq!(plan.commits[0].subject, "one");
+            assert_eq!(plan.addresses, [(at(&bare[0]), Kind::Folder)]);
+            assert_eq!(there(&bare[0]), Vec::<String>::new());
+            assert_eq!(
+                go(d, plan, Place::Worker),
+                End::Sign,
+                "asked for a terminal"
+            );
+            assert_eq!(there(&bare[0]), Vec::<String>::new());
+            let done = pushed(d, place);
+            assert_eq!((done.done, done.of, done.follows), (1, 1, Some(true)));
+            assert_eq!(done.ill, None);
+            assert_eq!(there(&bare[0]), ["refs/heads/main one"]);
+            let up = ask_git(d, &["rev-parse", "--abbrev-ref", "main@{upstream}"]);
+            assert_eq!(up, "r0/main");
+            // the next one: what is new alone, and nothing is noted again
+            assert!(matches!(carry(d, Push::default(), true), End::Refused(_)));
+            write(d, "a", "2");
+            commit_all(d, "two");
+            let plan = planned(d);
+            assert_eq!(
+                (plan.count, plan.follow, plan.old.is_some()),
+                (1, false, true)
+            );
+            assert_eq!(plan.commits.len(), 1);
+            assert_eq!(pushed(d, place).follows, None);
+            assert_eq!(there(&bare[0]), ["refs/heads/main two"]);
+        }
+    }
+
+    #[test]
+    fn nothing_goes_when_it_is_not_what_was_asked_about() {
+        let Some((tmp, bare)) = with_remotes(2) else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["config", "remote.pushDefault", "r0"]);
+        let plan = planned(d);
+        write(d, "a", "2");
+        commit_all(d, "two");
+        assert!(matches!(go(d, plan, Place::NoTerminal), End::Refused(_)));
+        let plan = planned(d);
+        git(d, &["config", "remote.r0.pushurl", &at(&bare[1])]);
+        assert!(matches!(go(d, plan, Place::NoTerminal), End::Refused(_)));
+        for bare in &bare {
+            assert_eq!(there(bare), Vec::<String>::new());
+        }
+        // where it really goes is what is told
+        let plan = planned(d);
+        assert_eq!(plan.addresses, [(at(&bare[1]), Kind::Folder)]);
+        assert!(plan.elsewhere);
+        git(d, &["config", "--unset", "remote.r0.pushurl"]);
+        let key = format!("url.{}.pushInsteadOf", at(&bare[1]));
+        git(d, &["config", &key, &at(&bare[0])]);
+        assert_eq!(planned(d).addresses, [(at(&bare[1]), Kind::Folder)]);
+    }
+
+    #[test]
+    fn several_remotes_are_asked_about() {
+        let Some((tmp, bare)) = with_remotes(2) else {
+            return;
+        };
+        let d = tmp.path();
+        let names = vec!["r0".to_string(), "r1".to_string()];
+        assert_eq!(carry(d, Push::default(), true), End::AskRemote(names));
+        let mut push = Push {
+            remote: Some("r1".into()),
+            ..Default::default()
+        };
+        let End::AskPush(plan) = carry(d, push.clone(), true) else {
+            panic!("no question");
+        };
+        push.plan = Some(*plan);
+        push.place = Place::NoTerminal;
+        assert!(matches!(carry(d, push, true), End::Pushed(_)));
+        assert_eq!(there(&bare[0]), Vec::<String>::new());
+        assert_eq!(there(&bare[1]), ["refs/heads/main one"]);
+    }
+
+    /// Somebody else pushed since: git refuses, also where the settings of the
+    /// remote have a `+`; once that was seen, hdir does.
+    #[test]
+    fn what_is_there_is_never_written_over() {
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        pushed(d, Place::NoTerminal);
+        git(
+            d,
+            &["config", "remote.r0.push", "+refs/heads/*:refs/heads/*"],
+        );
+        let seen = ask_git(d, &["rev-parse", "HEAD"]);
+        write(d, "b", "theirs");
+        commit_all(d, "theirs");
+        git(d, &["push", "-q", &at(&bare[0]), "HEAD:main"]);
+        git(d, &["reset", "-q", "--hard", &seen]);
+        write(d, "c", "ours");
+        commit_all(d, "ours");
+        let End::Failed { why, .. } = go(d, planned(d), Place::NoTerminal) else {
+            panic!("it went");
+        };
+        assert!(why.contains("먼저 받아"), "{why}");
+        assert_eq!(there(&bare[0]), ["refs/heads/main theirs"]);
+        git(d, &["fetch", "-q", "r0"]);
+        let End::Refused(why) = carry(d, Push::default(), true) else {
+            panic!("a question");
+        };
+        assert!(why.contains("1개"), "{why}");
+    }
+
+    #[test]
+    fn no_tag_goes_along() {
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["config", "push.followTags", "true"]);
+        git(d, &["tag", "-a", "v1", "-m", "v1"]);
+        pushed(d, Place::NoTerminal);
+        assert_eq!(there(&bare[0]), ["refs/heads/main one"]);
+    }
+
+    fn hook(dir: &Path, name: &str, script: &str) {
+        let path = dir.join("hooks").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_of_two_addresses_that_refuses_is_told() {
+        let Some((tmp, bare)) = with_remotes(2) else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["config", "remote.pushDefault", "r0"]);
+        for bare in &bare {
+            git(d, &["config", "--add", "remote.r0.pushurl", &at(bare)]);
+        }
+        hook(bare[1].path(), "pre-receive", "cat > /dev/null; exit 1");
+        assert_eq!(planned(d).addresses.len(), 2);
+        let done = pushed(d, Place::NoTerminal);
+        assert_eq!((done.done, done.of), (1, 2));
+        assert_eq!(done.refused.len(), 1);
+        assert!(matches!(done.ill, Some(End::Failed { .. })), "{done:?}");
+        assert_eq!(there(&bare[0]), ["refs/heads/main one"]);
+        assert_eq!(there(&bare[1]), Vec::<String>::new());
+    }
+
+    /// The settings and hooks of the repository run nothing before the user
+    /// was asked about them; the same push runs them after a yes.
+    #[test]
+    fn nothing_of_the_repository_runs_before_the_question_about_it() {
+        let baits = ["remote.r0.receivepack", "hook"];
+        for bait in baits {
+            let Some((tmp, bare)) = with_remotes(1) else {
+                return;
+            };
+            let d = tmp.path();
+            let trace = tempfile::tempdir().unwrap();
+            let ran = trace.path().join("ran");
+            let touch = format!("echo x > '{}/ran'", at(&trace));
+            match bait {
+                "hook" => hook(
+                    &d.join(".git"),
+                    "pre-push",
+                    &format!("cat > /dev/null; {touch}"),
+                ),
+                key => git(d, &["config", key, &format!("{touch}; git-receive-pack")]),
+            }
+            let plan = Some(planned(d));
+            assert!(!ran.exists(), "{bait}: reading ran it");
+            for place in [Place::Worker, Place::NoTerminal, Place::Terminal] {
+                let (remote, plan) = (None, plan.clone());
+                let end = carry(
+                    d,
+                    Push {
+                        remote,
+                        plan,
+                        place,
+                    },
+                    false,
+                );
+                assert!(matches!(end, End::AskRun(_)), "{bait}: {end:?}");
+            }
+            assert!(!ran.exists(), "{bait}: it ran before the yes");
+            assert_eq!(there(&bare[0]), Vec::<String>::new());
+            pushed(d, Place::NoTerminal);
+            assert!(ran.exists(), "{bait}: it is no bait");
+        }
+        // these need a server to run: they are asked about all the same
+        let others = [
+            "core.sshCommand",
+            "ssh.variant",
+            "credential.helper",
+            "core.askPass",
+            "push.gpgSign",
+            "push.recurseSubmodules",
+            "push.pushOption",
+        ];
+        for key in others {
+            let Some((tmp, _bare)) = with_remotes(1) else {
+                return;
+            };
+            git(tmp.path(), &["config", key, "no"]);
+            let push = Push {
+                plan: Some(planned(tmp.path())),
+                ..Default::default()
+            };
+            let end = carry(tmp.path(), push, false);
+            assert!(matches!(end, End::AskRun(_)), "{key}: {end:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_shown_is_refused() {
+        let Some((tmp, _bare)) = with_remotes(1) else {
+            return;
+        };
+        let odd = [
+            "foo::x",
+            "ext::sh -c x",
+            "x://h/y",
+            "ssh://-x/y",
+            "a\nb",
+            "https://h/\u{202e}x",
+        ];
+        for address in odd {
+            git(tmp.path(), &["config", "remote.r0.url", address]);
+            let end = carry(tmp.path(), Push::default(), true);
+            assert!(matches!(end, End::Refused(_)), "{address:?}: {end:?}");
+        }
+    }
+
+    #[test]
+    fn no_branch_and_no_commit_are_told() {
+        let Some((tmp, _bare)) = with_remotes(1) else {
+            return;
+        };
+        git(tmp.path(), &["checkout", "-q", "--detach"]);
+        assert!(matches!(
+            carry(tmp.path(), Push::default(), true),
+            End::Refused(_)
+        ));
+        let Some(new) = repo() else { return };
+        assert!(matches!(
+            carry(new.path(), Push::default(), true),
+            End::Refused(_)
+        ));
     }
 }

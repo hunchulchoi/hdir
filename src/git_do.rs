@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::git::{self, Item, Section, Status};
 use crate::git_commit;
 use crate::git_discard;
+use crate::git_push;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_stash;
 use crate::git_switch;
@@ -38,6 +39,8 @@ pub enum Verb {
     /// Put files back as they are in the index: what is there goes to the
     /// trash.
     Discard,
+    /// See [`Order::push`]; it has no items.
+    Push,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -96,6 +99,8 @@ pub struct Order {
     pub stash: Option<git_stash::Act>,
     /// What the user said may go, for [`Verb::Discard`].
     pub discard: Option<git_discard::Plan>,
+    /// Where to, and what the user said may go, with [`Verb::Push`].
+    pub push: Option<git_push::Push>,
 }
 
 impl Order {
@@ -121,19 +126,21 @@ impl Order {
             to: None,
             stash: None,
             discard: None,
+            push: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Switched`, `Stashed`, `Discarded`, `Failed` or `Stopped`.
+/// `Switched`, `Stashed`, `Discarded`, `Pushed`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
     Done(usize),
     /// The form for a commit may open, with this.
     Form(Box<git_commit::Ready>),
-    /// The commit gets a signature, and may be made in the terminal.
+    /// The commit gets a signature, and may be made in the terminal; or a
+    /// push, which may ask for a password.
     Sign,
     Committed(Box<git_commit::Made>),
     Switched(Box<git_switch::Switched>),
@@ -141,6 +148,11 @@ pub enum End {
     Discarded(Box<git_discard::Discarded>),
     /// Ask whether all of this may go to the trash.
     AskDiscard(Box<git_discard::Plan>),
+    /// Ask which of these remotes.
+    AskRemote(Vec<String>),
+    /// Ask whether this may be pushed.
+    AskPush(Box<git_push::Plan>),
+    Pushed(Box<git_push::Pushed>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -289,6 +301,9 @@ impl Writer {
             Verb::Discard => {
                 return self.try_discard(reader, &repo, order, allowed, progress, stop);
             }
+            Verb::Push => {
+                return self.try_push(reader, &repo, order, allowed, progress, stop);
+            }
             Verb::Stage | Verb::Unstage => {}
         }
         let (status, left_out) = reader.status(&repo, stop)?;
@@ -322,7 +337,7 @@ impl Writer {
         let away = match order.verb {
             Verb::Stage => reader.away(&repo, &paths, stop)?,
             // it reads every file whose time changed, not only these
-            Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => left_out,
+            _ => left_out,
         };
         if away > order.downloads {
             return Ok(End::AskDownload(away));
@@ -355,6 +370,17 @@ impl Writer {
         args: &[OsString],
         progress: &Progress,
     ) -> Result<Ran, RunError> {
+        self.in_terminal(args, progress, false)
+    }
+
+    /// [`Writer::run_in_terminal`]; `keep` what it writes to its standard
+    /// output, which is not seen then.
+    pub(crate) fn in_terminal(
+        &self,
+        args: &[OsString],
+        progress: &Progress,
+        keep: bool,
+    ) -> Result<Ran, RunError> {
         let git = (self.program.and_then(|find| find())).ok_or(RunError::Missing)?;
         let mut cmd = std::process::Command::new(git);
         cmd.args(args).envs(self.envs.iter().map(|(k, v)| (k, v)));
@@ -368,13 +394,43 @@ impl Writer {
                 stopped: true,
             });
         }
-        let ended = cmd.status().map_err(|e| match e.kind() {
+        if keep {
+            cmd.stdout(std::process::Stdio::piped());
+        }
+        let not_started = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::NotFound => RunError::Missing,
             _ => RunError::NotStarted(e.to_string()),
-        })?;
+        };
+        let mut child = cmd.spawn().map_err(not_started)?;
+        let (tx, rx) = mpsc::sync_channel(16);
+        if let Some(out) = child.stdout.take() {
+            listen(out, tx);
+        } else {
+            drop(tx);
+        }
+        let mut said = Vec::new();
+        let ended = loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(chunk) => self::keep(&mut said, &chunk),
+                Err(RecvTimeoutError::Disconnected) => break child.wait().map_err(not_started)?,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(ended) = child.try_wait().map_err(not_started)? {
+                // (what a hook left running may hold the pipe for good)
+                let end = Instant::now() + Duration::from_secs(5);
+                while let left @ 1.. = end.saturating_duration_since(Instant::now()).as_millis() {
+                    let left = Duration::from_millis(left as u64);
+                    let Ok(chunk) = rx.recv_timeout(left) else {
+                        break;
+                    };
+                    self::keep(&mut said, &chunk);
+                }
+                break ended;
+            }
+        };
         Ok(Ran {
             code: ended.code(),
-            said: Vec::new(),
+            said,
             // (Ctrl-C there; the last is what Windows says)
             stopped: matches!(ended.code(), None | Some(130 | -1_073_741_510)),
         })
@@ -570,6 +626,15 @@ impl Ran {
         String::from_utf8_lossy(&self.said)
     }
 
+    /// Put the second of each in place of the first.
+    pub(crate) fn hide(&mut self, secrets: &[(String, String)]) {
+        let mut text = self.text().into_owned();
+        for (secret, instead) in secrets {
+            text = text.replace(secret, instead);
+        }
+        self.said = text.into_bytes();
+    }
+
     /// Leave out the lines with `what` in them.
     pub(crate) fn forget(&mut self, what: &str) {
         let text = self.text().into_owned();
@@ -688,9 +753,7 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
     match verb {
         Verb::Stage => args.push("add".into()),
         // (the others have arguments of their own)
-        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => {
-            args.extend(["reset", "-q"].map(OsString::from))
-        }
+        _ => args.extend(["reset", "-q"].map(OsString::from)),
     }
     args.extend([from, "--pathspec-file-nul".into()]);
     args
@@ -745,7 +808,7 @@ fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(crate) fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let section = match order.verb {
         Verb::Stage | Verb::Discard => Section::Changed,
-        Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => Section::Staged,
+        _ => Section::Staged,
     };
     let of = |i: &&Item| i.section == section;
     let chosen = order.items.iter().map(|(i, _)| i).filter(of);
