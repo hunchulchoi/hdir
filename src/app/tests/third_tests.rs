@@ -83,10 +83,11 @@ fn the_toggle_says_what_it_did_and_when_the_window_is_too_narrow() {
         app.panel_action(Action::ThirdColumn);
         let said = app.status.clone().unwrap();
         assert!(said.contains("on") && said.contains("hidden"), "{said}");
-        // wide enough but a side pane covers the panels: not drawn either
+        // wide enough but a window covers the panels: not drawn either
         draw_text(&mut app, 200, 30);
         app.third_override = Some(false);
         app.toggle_monitor();
+        press(&mut app, KeyCode::Char('f'));
         app.panel_action(Action::ThirdColumn);
         let said = app.status.clone().unwrap();
         assert!(said.contains("hidden"), "{said}");

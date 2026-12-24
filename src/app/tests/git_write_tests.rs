@@ -869,17 +869,18 @@ fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
         return;
     };
     press(&mut app, KeyCode::Char('c'));
-    app.git.as_mut().unwrap().focused = false;
-    assert!(!app.git_takes_keys());
+    // the job list over the window has the keys
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(app.job_list.is_some());
     wait_for(&mut app, "git", |a| !a.git_write.running());
     for _ in 0..3 {
         app.tick_git_write();
         assert!(app.git_write.form.is_none());
     }
-    app.git.as_mut().unwrap().focused = true;
+    press(&mut app, KeyCode::Esc);
     wait_for(&mut app, "the form", |a| a.git_write.form.is_some());
     // it counts as a window: nothing else opens over it
-    assert!(app.windows_but_git() > 0);
+    assert!(!app.calm());
     press(&mut app, KeyCode::F(10));
     press(&mut app, KeyCode::Char('\\'));
     assert!(app.leader.is_none() && app.dialog.is_none());
@@ -1504,4 +1505,27 @@ fn is_signed(dir: &Path) -> bool {
     cmd.envs(alone()).arg("-C").arg(dir);
     let out = cmd.args(["cat-file", "commit", "HEAD"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains("\ngpgsig fake-signature")
+}
+
+/// Esc that came in one batch with the key of the button.
+#[test]
+fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "one");
+    app.editor_vars = (None, Some("ed --wait".into()));
+    super::git_pane::later(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Tab);
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.has_pending_edit());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.git_write.form.is_none());
+    assert!(!app.has_pending_edit() && app.git_write.editing.is_none());
+    form(&mut app);
+    assert_eq!(text_of(&app).0, "one", "the text is kept");
 }
