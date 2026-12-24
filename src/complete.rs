@@ -50,6 +50,28 @@ impl Dialect {
             _ => '\\',
         }
     }
+
+    /// The kind of quote `c` opens or closes, as `'` or `"`. PowerShell
+    /// takes the curly quotes for quotes, any of a kind for any other.
+    fn quote_of(self, c: char) -> Option<char> {
+        let ps = self == Dialect::PowerShell;
+        match c {
+            '"' => Some('"'),
+            '\u{201C}'..='\u{201E}' if ps => Some('"'),
+            '\'' if self != Dialect::Cmd => Some('\''),
+            '\u{2018}'..='\u{201B}' if ps => Some('\''),
+            _ => None,
+        }
+    }
+
+    /// The character that takes the next one as it is inside the quote `q`.
+    fn escape_in(self, q: char) -> Option<char> {
+        match (self, q) {
+            (Dialect::Sh | Dialect::Ansi | Dialect::Fish, '"') | (Dialect::Fish, _) => Some('\\'),
+            (Dialect::PowerShell, '"') => Some('`'),
+            _ => None,
+        }
+    }
 }
 
 /// What the word under the cursor is.
@@ -72,12 +94,15 @@ pub struct Word {
     pub end: usize,
     /// The text before the cursor as the shell would read it.
     pub value: String,
-    /// The quote the person began the word with.
+    /// The quote open at the cursor, else the first one of the word.
     pub quote: Option<char>,
     pub place: Place,
     /// It begins with an unquoted `~`.
     pub tilde: bool,
-    /// Only the shell knows what it says (`$X`, a glob): nothing is offered.
+    /// The quote open at the cursor goes on after it: it is left open.
+    pub inside: bool,
+    /// Only the shell knows what it says (`$X`, a glob), or where the
+    /// cursor is cannot be told for sure: nothing is offered.
     pub opaque: bool,
     /// The word goes on after the cursor.
     pub continues: bool,
@@ -182,42 +207,82 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
     let mut word = Scan::default();
     // the quote that is open
     let mut open: Option<char> = None;
+    // the line is read otherwise than the shell reads it, or may be
+    let mut lost = false;
     let mut i = 0;
-    while i < cursor {
+    while i < cursor && !lost {
         let c = chars[i];
-        let next = chars.get(i + 1).copied().filter(|_| i + 1 < cursor);
+        let after = chars.get(i + 1).copied();
+        let next = after.filter(|_| i + 1 < cursor);
         if let Some(q) = open {
-            let escaped = match (d, q) {
-                (Dialect::Sh | Dialect::Ansi, '"') => {
-                    c == '\\' && matches!(next, Some('"' | '\\' | '$' | '`'))
-                }
-                (Dialect::Fish, '"') => c == '\\' && matches!(next, Some('"' | '\\' | '$')),
-                (Dialect::Fish, _) => c == '\\' && matches!(next, Some('\'' | '\\')),
-                (Dialect::PowerShell, '"') => {
-                    (c == '`' || c == '"') && next.is_some() && { c == '`' || next == Some('"') }
-                }
-                (Dialect::PowerShell, _) => c == '\'' && next == Some('\''),
-                _ => false,
-            };
-            if escaped {
+            let escape = d.escape_in(q) == Some(c);
+            let closes = d.quote_of(c) == Some(q);
+            // two quotes in a row are one, in PowerShell
+            let pair = closes
+                && d == Dialect::PowerShell
+                && next.is_some_and(|n| d.quote_of(n) == Some(q));
+            let taken = escape
+                && next.is_some_and(|n| match (d, q) {
+                    (Dialect::PowerShell, _) => true,
+                    (Dialect::Fish, '\'') => matches!(n, '\'' | '\\'),
+                    (Dialect::Fish, _) => matches!(n, '"' | '\\' | '$'),
+                    _ => matches!(n, '"' | '\\' | '$' | '`'),
+                });
+            if taken || pair {
                 word.value.extend(next);
                 i += 1;
-            } else if c == q {
+            } else if closes {
                 open = None;
             } else {
-                let expands = q == '"'
-                    && match d {
-                        Dialect::Cmd => c == '%',
-                        Dialect::Fish | Dialect::PowerShell => c == '$',
-                        _ => c == '$' || c == '`',
-                    };
-                word.opaque |= expands || (d == Dialect::Cmd && c == '%');
+                // the cursor stands between an escape and what it takes
+                lost |= escape && next.is_none() && after.is_some();
+                if q == '"' && d != Dialect::Cmd {
+                    // a command inside quotes has quotes of its own
+                    let ticks = matches!(d, Dialect::Sh | Dialect::Ansi);
+                    lost |= (c == '$' && matches!(after, Some('(' | '{'))) || (c == '`' && ticks);
+                    word.opaque |= c == '$' || (c == '`' && ticks);
+                }
                 word.value.push(c);
             }
             i += 1;
             continue;
         }
-        let quote = c == '"' || (c == '\'' && d != Dialect::Cmd);
+        // (`%X%` puts in what may hold a quote)
+        lost |= d == Dialect::Cmd && c == '%';
+        if d == Dialect::PowerShell {
+            // here-strings and `--%` are read by other rules
+            lost |= c == '@' && after.is_some_and(|n| d.quote_of(n).is_some());
+            lost |= word.start.is_none() && chars[i..cursor].starts_with(&['-', '-', '%']);
+        }
+        if c == '$' && after == Some('{') && d != Dialect::Cmd {
+            // `${name}` alone is read for sure
+            let name = chars[i + 2..]
+                .iter()
+                .take_while(|c| c.is_alphanumeric() || **c == '_')
+                .count();
+            let close = i + 2 + name;
+            if chars.get(close) == Some(&'}') && close < cursor {
+                word.start.get_or_insert(i);
+                word.opaque = true;
+                i = close + 1;
+                continue;
+            }
+            lost = true;
+        }
+        if c == '$' && after == Some('\'') && matches!(d, Dialect::Sh | Dialect::Ansi) {
+            // `$'…'`: only bash and its like are known to read it so
+            let mut j = i + 2;
+            while j < cursor && chars[j] != '\'' {
+                j += if chars[j] == '\\' { 2 } else { 1 };
+            }
+            if d == Dialect::Sh || j >= cursor {
+                lost = true;
+            }
+            word.start.get_or_insert(i);
+            word.opaque = true;
+            i = j + 1;
+            continue;
+        }
         match c {
             ' ' | '\t' => at.end_word(&mut word),
             // the rest is a comment
@@ -249,29 +314,32 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
             '$' if next == Some('(') => {
                 word = Scan::default();
             }
+            '`' if matches!(d, Dialect::Sh | Dialect::Ansi) => lost = true,
             _ => {
                 if word.start.is_none() {
                     word.start = Some(i);
                     word.tilde = c == '~' && d != Dialect::Cmd;
                 }
-                if quote {
-                    open = Some(c);
-                    word.quote.get_or_insert(c);
+                if let Some(q) = d.quote_of(c) {
+                    open = Some(q);
+                    word.quote.get_or_insert(q);
                 } else if c == d.escape() {
                     if let Some(n) = next {
                         word.value.push(n);
                         i += 1;
+                    } else {
+                        lost |= after.is_some();
                     }
                 } else {
                     word.opaque |= match d {
-                        Dialect::Cmd => matches!(c, '%' | '*' | '?'),
+                        Dialect::Cmd => matches!(c, '*' | '?'),
                         Dialect::PowerShell => matches!(c, '$' | '*' | '?' | '['),
                         Dialect::Fish => matches!(c, '$' | '*' | '?'),
-                        _ => matches!(c, '$' | '`' | '*' | '?' | '[' | '{'),
+                        _ => matches!(c, '$' | '*' | '?' | '[' | '{'),
                         // (a `{` on its own groups commands)
                     } && !(c == '{'
                         && word.value.is_empty()
-                        && matches!(chars.get(i + 1), None | Some(' ' | '\t')));
+                        && matches!(after, None | Some(' ' | '\t')));
                     word.value.push(c);
                 }
             }
@@ -281,13 +349,28 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
 
     let start = word.start.unwrap_or(cursor);
     let mut end = cursor;
-    // the quote the cursor stands before is part of what is replaced
-    if open.is_some() && chars.get(end) == open.as_ref() {
-        end += 1;
+    let mut inside = false;
+    let here = chars.get(cursor).and_then(|c| d.quote_of(*c));
+    let twice = d == Dialect::PowerShell
+        && here.is_some()
+        && chars.get(cursor + 1).and_then(|c| d.quote_of(*c)) == here;
+    if let Some(q) = open {
+        word.quote = Some(q);
+        if here == Some(q) && !twice {
+            // the quote the cursor stands before is part of what is replaced
+            end += 1;
+        } else {
+            inside = cursor < chars.len();
+        }
+    } else if d == Dialect::PowerShell && cursor > 0 {
+        // between the two quotes that stand for one
+        let before = d.quote_of(chars[cursor - 1]);
+        lost |= before.is_some() && before == here;
     }
-    let continues = chars
-        .get(end)
-        .is_some_and(|c| !matches!(c, ' ' | '\t' | '|' | '&' | ';' | '<' | '>' | ')'));
+    let continues = inside
+        || chars
+            .get(end)
+            .is_some_and(|c| !matches!(c, ' ' | '\t' | '|' | '&' | ';' | '<' | '>' | ')'));
     Word {
         start,
         end,
@@ -295,7 +378,8 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
         value: word.value,
         quote: word.quote,
         tilde: word.tilde,
-        opaque: word.opaque,
+        inside,
+        opaque: word.opaque || lost,
         continues,
         called: at.called,
         previous: at.previous,
@@ -312,8 +396,12 @@ pub fn split_path(value: &str, windows: bool) -> (&str, &str) {
 }
 
 /// The separator a folder put in ends with: the one typed last.
-pub fn folder_separator(dir: &str) -> char {
-    if dir.ends_with('\\') { '\\' } else { '/' }
+pub fn folder_separator(dir: &str, d: Dialect) -> char {
+    if dir.ends_with('\\') || (d == Dialect::Cmd && !dir.ends_with('/')) {
+        '\\'
+    } else {
+        '/'
+    }
 }
 
 /// Words that are no command name without quotes.
@@ -385,8 +473,8 @@ fn escapes(run: &str, d: Dialect) -> Option<String> {
 fn quote(text: &str, d: Dialect, style: Option<char>, command: bool, open: bool) -> Option<String> {
     let unsafe_chars = text.chars().any(is_unsafe);
     if d == Dialect::Cmd {
-        // (`%X%` is expanded inside quotes too)
-        if unsafe_chars || text.contains(['%', '"']) {
+        // (`%X%` is expanded inside quotes too, `!X!` with delayed expansion)
+        if unsafe_chars || text.contains(['%', '!', '"']) {
             return None;
         }
     }
@@ -446,10 +534,12 @@ pub struct Put<'a> {
 
 impl Put<'_> {
     /// The word for `value` (folder typed and name), `None` when it cannot
-    /// be written safely. `open` leaves the quote open for more typing.
+    /// be written safely. `open` leaves the quote open for more typing; it is
+    /// left open anyway where it goes on after the cursor.
     pub fn text(&self, value: &str, open: bool) -> Option<String> {
         let d = self.dialect;
         let w = self.word;
+        let open = open || w.inside;
         let command = matches!(w.place, Place::Command { .. });
         if d == Dialect::PowerShell
             && value.contains(['[', ']', '*', '?'])
@@ -473,7 +563,16 @@ impl Put<'_> {
         if rest.is_empty() {
             return Some(head.to_string());
         }
-        let body = quote(&rest, d, w.quote, command && head.is_empty(), open)?;
+        // cmd's programs read `\"` as a quote: the last `\` goes after it
+        let tail = match rest.strip_suffix('\\') {
+            Some(stem) if d == Dialect::Cmd && !open && !stem.is_empty() => {
+                rest.truncate(stem.len());
+                "\\"
+            }
+            _ => "",
+        };
+        let mut body = quote(&rest, d, w.quote, command && head.is_empty(), open)?;
+        body.push_str(tail);
         let call =
             d == Dialect::PowerShell && command && !w.called && body.starts_with(['\'', '"']);
         Some(format!("{}{head}{body}", if call { "& " } else { "" }))

@@ -2,8 +2,8 @@
 //! the answer is put in the line and several names are shown in a list above
 //! it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::collections::HashSet;
+use std::sync::{Mutex, mpsc};
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -11,12 +11,15 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::*;
-use crate::complete::{self, Cand, Fold, Matches, Place, Put, Word};
+use crate::complete::{self, Cand, Dialect, Fold, Matches, Place, Put, Word};
 use crate::complete_run;
 use crate::search_view::clean;
 
-/// Readers that have not come back at once, at most.
-const READERS: usize = 4;
+/// Readers that have not come back, at most: a thread stays with a folder
+/// that does not answer.
+const READERS: usize = 32;
+/// An Enter so soon after one that took a choice is that key held down.
+const TOOK_GUARD: Duration = Duration::from_millis(300);
 /// Names shown at a time.
 const ROWS: u16 = 8;
 
@@ -26,6 +29,19 @@ struct Line {
     value: String,
     cursor: usize,
 }
+
+/// What the list lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Nothing,
+    /// The folder has more than is read.
+    Folder,
+    /// A `PATH` folder has not answered.
+    Path,
+}
+
+/// A folder being read: its server (0: here) and its path.
+type Reading = Arc<Mutex<HashSet<(usize, PathBuf)>>>;
 
 /// One Tab, waiting to be answered.
 struct Request {
@@ -48,8 +64,7 @@ struct Open {
     /// What the line holds now.
     shown: Line,
     matches: Matches,
-    /// More was there than was read.
-    partial: bool,
+    cut: Cut,
     selected: Option<usize>,
 }
 
@@ -65,10 +80,10 @@ pub struct Completion {
     open: Option<Open>,
     /// A word about the last Tab, for this line.
     note: Option<(Line, String)>,
-    /// Folder readers still running.
-    readers: Arc<AtomicUsize>,
-    /// A held Enter that took a choice must not run the line.
-    took_enter: bool,
+    /// Folders whose readers are still running.
+    reading: Reading,
+    /// When an Enter took a choice: that key held down must not run the line.
+    took_enter: Option<Instant>,
 }
 
 impl Completion {
@@ -81,11 +96,22 @@ impl Completion {
     }
 }
 
+#[cfg(test)]
+impl Completion {
+    pub(super) fn hold_path_folder(&mut self, dir: PathBuf) {
+        self.programs.hold(dir);
+    }
+}
+
+fn lock(reading: &Reading) -> std::sync::MutexGuard<'_, HashSet<(usize, PathBuf)>> {
+    reading.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The value a candidate stands for, after the folder typed.
-fn value_of(dir: &str, cand: &Cand) -> String {
+fn value_of(dir: &str, cand: &Cand, d: Dialect) -> String {
     let mut v = format!("{dir}{}", cand.name);
     if cand.dir {
-        v.push(complete::folder_separator(dir));
+        v.push(complete::folder_separator(dir, d));
     }
     v
 }
@@ -98,7 +124,13 @@ fn matching(names: Vec<Cand>, req: &Request, fold: Fold) -> Matches {
     };
     let names = names
         .into_iter()
-        .filter(|c| put.text(&value_of(&req.dir, c), false).is_some())
+        .filter(|c| {
+            // a cmdlet reads `\` in a name as a separator, on unix too
+            !(req.dialect == Dialect::PowerShell && c.name.contains('\\'))
+                && put
+                    .text(&value_of(&req.dir, c, req.dialect), false)
+                    .is_some()
+        })
         .collect();
     complete::matching(names, &req.typed, fold)
 }
@@ -141,15 +173,23 @@ impl App {
     /// A key of the command line; true when completion has used it.
     pub(super) fn complete_key(&mut self, key: KeyEvent) -> bool {
         let now = self.command_line();
+        let time = (self.mono)();
+        // a window over the line has the list's place
+        if self.tool_window().is_some() {
+            self.complete.open = None;
+            self.complete.waiting = None;
+            return false;
+        }
         let c = &mut self.complete;
         if matches!(key.code, KeyCode::Modifier(_)) {
             return c.open.is_some();
         }
-        if std::mem::take(&mut c.took_enter)
+        if let Some(took) = c.took_enter.take()
             && key.code == KeyCode::Enter
-            && key.kind == KeyEventKind::Repeat
+            && (key.kind == KeyEventKind::Repeat
+                || time.saturating_duration_since(took) < TOOK_GUARD)
         {
-            c.took_enter = true;
+            c.took_enter = Some(time);
             return true;
         }
         c.note = None;
@@ -196,7 +236,7 @@ impl App {
                     );
                     self.set_command_line(&Line { value, cursor });
                 }
-                self.complete.took_enter = true;
+                self.complete.took_enter = Some(time);
                 true
             }
             // the choice shown stays, and the key does what it does
@@ -216,7 +256,8 @@ impl App {
             (Some(i), false) => (i + 1) % n,
             (Some(i), true) => (i + n - 1) % n,
         };
-        let value = value_of(&open.req.dir, &open.matches.items[next]);
+        let cand = &open.matches.items[next];
+        let value = value_of(&open.req.dir, cand, open.req.dialect);
         let Some(text) = open.req.put().text(&value, false) else {
             return;
         };
@@ -263,7 +304,7 @@ impl App {
                     dir: true,
                 };
                 let m = matching(vec![home], &req, Fold::default());
-                self.answer(req, m, false);
+                self.answer(req, m, Cut::Nothing);
             }
             return;
         }
@@ -319,14 +360,29 @@ impl App {
         } else {
             base.join(&req.dir)
         };
-        if self.complete.readers.load(Ordering::SeqCst) >= READERS {
-            let note = crate::i18n::t("폴더가 응답하지 않음", "The folders do not answer");
+        let place = (
+            session.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize),
+            folder.clone(),
+        );
+        let reading = Arc::clone(&self.complete.reading);
+        let refused = {
+            let mut busy = lock(&reading);
+            if busy.contains(&place) || busy.len() >= READERS {
+                true
+            } else {
+                busy.insert(place.clone());
+                false
+            }
+        };
+        if refused {
+            let note = crate::i18n::t(
+                "폴더가 아직 응답하지 않음",
+                "The folder does not answer yet",
+            );
             self.say(req.line, note);
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let readers = Arc::clone(&self.complete.readers);
-        readers.fetch_add(1, Ordering::SeqCst);
         let job = Request {
             line: req.line.clone(),
             word: req.word.clone(),
@@ -334,6 +390,7 @@ impl App {
             dir: req.dir.clone(),
             typed: req.typed.clone(),
         };
+        let mine = place.clone();
         let spawned = std::thread::Builder::new()
             .name("complete".into())
             .spawn(move || {
@@ -349,13 +406,13 @@ impl App {
                     }
                     (matching(names, &job, Fold::here(session.is_some())), more)
                 });
-                readers.fetch_sub(1, Ordering::SeqCst);
+                lock(&reading).remove(&place);
                 let _ = tx.send(answer);
             });
         match spawned {
             Ok(_) => self.complete.waiting = Some((req, Waiting::Folder(rx))),
             Err(e) => {
-                self.complete.readers.fetch_sub(1, Ordering::SeqCst);
+                lock(&self.complete.reading).remove(&mine);
                 self.say(req.line, &e.to_string());
             }
         }
@@ -400,15 +457,26 @@ impl App {
         }
         match waiting {
             Waiting::Programs(until) => {
-                if !self.complete.programs.complete() && (self.mono)() < until {
-                    self.complete.waiting = Some((req, Waiting::Programs(until)));
-                    return false;
+                if !self.complete.programs.settled() {
+                    if (self.mono)() < until {
+                        self.complete.waiting = Some((req, Waiting::Programs(until)));
+                        return false;
+                    }
+                    self.complete.programs.give_up();
                 }
+                let cut = if self.complete.programs.complete() {
+                    Cut::Nothing
+                } else {
+                    Cut::Path
+                };
                 let m = self.command_names(&req);
-                self.answer(req, m, false);
+                self.answer(req, m, cut);
             }
             Waiting::Folder(rx) => match rx.try_recv() {
-                Ok(Ok((m, partial))) => self.answer(req, m, partial),
+                Ok(Ok((m, more))) => {
+                    let cut = if more { Cut::Folder } else { Cut::Nothing };
+                    self.answer(req, m, cut);
+                }
                 Ok(Err(why)) => self.say(req.line, &why),
                 Err(mpsc::TryRecvError::Empty) => {
                     self.complete.waiting = Some((req, Waiting::Folder(rx)));
@@ -433,15 +501,22 @@ impl App {
         self.poll_completion() || stale
     }
 
-    fn answer(&mut self, req: Request, matches: Matches, partial: bool) {
+    fn answer(&mut self, req: Request, matches: Matches, cut: Cut) {
         if matches.total == 0 {
-            let note = crate::i18n::t("완성할 이름 없음", "No match");
+            let note = match cut {
+                Cut::Path => crate::i18n::t(
+                    "완성할 이름 없음 (PATH 폴더 일부가 응답 없음)",
+                    "No match (a PATH folder did not answer)",
+                ),
+                _ => crate::i18n::t("완성할 이름 없음", "No match"),
+            };
             self.say(req.line, note);
             return;
         }
-        if matches.total == 1 && !partial {
+        if matches.total == 1 && cut == Cut::Nothing {
             let cand = &matches.items[0];
-            if let Some(text) = req.put().text(&value_of(&req.dir, cand), false) {
+            let value = value_of(&req.dir, cand, req.dialect);
+            if let Some(text) = req.put().text(&value, false) {
                 let line = req.spliced(&text, !cand.dir && !req.word.continues);
                 self.set_command_line(&line);
             }
@@ -449,9 +524,13 @@ impl App {
         }
         let mut shown = req.line.clone();
         let fold = Fold::here(self.active_panel().location.is_remote());
-        if !partial && complete::longer(&matches.common, &req.typed, fold) {
+        // (the names a folder did not give may begin otherwise; a `PATH`
+        // folder that is silent is no reason to hold the others back)
+        if cut != Cut::Folder && complete::longer(&matches.common, &req.typed, fold) {
             let value = format!("{}{}", req.dir, matches.common);
-            if let Some(text) = req.put().text(&value, true) {
+            // what follows must not end up inside a quote left open here
+            let last = req.word.end >= req.line.value.chars().count();
+            if let Some(text) = req.put().text(&value, last) {
                 shown = req.spliced(&text, false);
                 self.set_command_line(&shown);
             }
@@ -460,7 +539,7 @@ impl App {
             req,
             shown,
             matches,
-            partial,
+            cut,
             selected: None,
         });
     }
@@ -470,7 +549,7 @@ impl App {
         let Some(now) = self.command_line() else {
             return;
         };
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.tool_window().is_some() {
             return;
         }
         let area = frame.area();
@@ -483,7 +562,8 @@ impl App {
         };
         // (the header keeps its row)
         let room = input.y.saturating_sub(1);
-        if room == 0 {
+        // (a blank before the text)
+        if room == 0 || input.width < 2 {
             return;
         }
         let mut rows: Vec<(String, bool)> = Vec::new();
@@ -491,7 +571,7 @@ impl App {
         if let Some(open) = c.open.as_ref().filter(|o| o.shown == now) {
             let all = &open.matches.items;
             let mut take = all.len().min(usize::from(ROWS.min(room)));
-            let more = open.partial || open.matches.total > take;
+            let more = open.cut != Cut::Nothing || open.matches.total > take;
             if more && take == usize::from(room) {
                 take -= 1;
             }
@@ -508,10 +588,10 @@ impl App {
             }
             if more {
                 let left = open.matches.total - take;
-                let cut = if open.partial {
-                    crate::i18n::t(" (일부만 읽음)", " (partly read)")
-                } else {
-                    ""
+                let cut = match open.cut {
+                    Cut::Nothing => "",
+                    Cut::Folder => crate::i18n::t(" (일부만 읽음)", " (partly read)"),
+                    Cut::Path => crate::i18n::t(" (PATH 일부 응답 없음)", " (PATH: partly read)"),
                 };
                 rows.push((
                     crate::tr!("… 외 {left}개{cut}", "… {left} more{cut}"),
@@ -559,6 +639,12 @@ impl App {
         }
     }
 
+    /// A folder whose reader never comes back.
+    #[cfg(test)]
+    pub(super) fn completion_hang(&mut self, folder: PathBuf) {
+        lock(&self.complete.reading).insert((0, folder));
+    }
+
     #[cfg(test)]
     pub(super) fn completion_waiting(&self) -> bool {
         self.complete.waiting.is_some()
@@ -566,7 +652,7 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn completion_busy(&self) -> bool {
-        self.complete.readers.load(Ordering::SeqCst) > 0
+        !lock(&self.complete.reading).is_empty()
     }
 
     #[cfg(test)]

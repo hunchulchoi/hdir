@@ -130,6 +130,8 @@ pub struct Programs {
     found: HashMap<PathBuf, Vec<String>>,
     /// Folders still being read.
     waiting: Vec<PathBuf>,
+    /// Those of them that are waited for no longer.
+    given_up: Vec<PathBuf>,
     answers: Option<Channel>,
     read_at: Option<Instant>,
 }
@@ -180,12 +182,31 @@ impl Programs {
         };
         while let Ok((dir, names)) = rx.try_recv() {
             self.waiting.retain(|d| d != &dir);
+            self.given_up.retain(|d| d != &dir);
             self.found.insert(dir, names);
         }
     }
 
+    /// Every folder has been read.
     pub fn complete(&self) -> bool {
         self.waiting.is_empty()
+    }
+
+    /// Nothing is left that is worth waiting for.
+    pub fn settled(&self) -> bool {
+        self.waiting.iter().all(|d| self.given_up.contains(d))
+    }
+
+    /// The folders that have not answered are not waited for again. One
+    /// is read anew only after it came back (and the list grew old).
+    pub fn give_up(&mut self) {
+        self.given_up = self.waiting.clone();
+    }
+
+    /// A folder whose reader never comes back.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self, dir: PathBuf) {
+        self.waiting.push(dir);
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

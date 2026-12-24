@@ -330,6 +330,35 @@ fn command(argv: &[OsString], cwd: &Path) -> Result<Command, String> {
     Ok(c)
 }
 
+/// What cmd.exe is given after its name for `[cmd, /C, line]`. It reads its
+/// command line itself and knows no `\"`, which is how std would pass the
+/// quotes of `line`: it is handed over as it is, between quotes that `/S`
+/// takes off again.
+pub fn cmd_tail(argv: &[OsString]) -> Option<OsString> {
+    let [shell, flag, line] = argv else {
+        return None;
+    };
+    if crate::cmdline::shell_kind(shell) != crate::cmdline::ShellKind::Cmd || flag != "/C" {
+        return None;
+    }
+    let mut tail = OsString::from("/S /C \"");
+    tail.push(line);
+    tail.push("\"");
+    Some(tail)
+}
+
+/// The process of a command line, as [`SystemLauncher`] starts it.
+pub(crate) fn shell_command(argv: &[OsString], cwd: &Path) -> Result<Command, String> {
+    #[cfg(windows)]
+    if let Some(tail) = cmd_tail(argv) {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new(&argv[0]);
+        c.raw_arg(tail).current_dir(cwd);
+        return Ok(c);
+    }
+    command(argv, cwd)
+}
+
 impl Launcher for SystemLauncher {
     fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
         let status = command(argv, cwd)?.status().map_err(|e| e.to_string())?;
@@ -367,7 +396,9 @@ impl Launcher for SystemLauncher {
     }
 
     fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
-        let status = command(argv, cwd)?.status().map_err(|e| e.to_string())?;
+        let status = shell_command(argv, cwd)?
+            .status()
+            .map_err(|e| e.to_string())?;
         Ok(status.code().unwrap_or(-1))
     }
 
@@ -445,6 +476,18 @@ mod tests {
             SystemLauncher.run(&sh("exit 3"), t.path()),
             Err("종료 코드 3".to_string())
         );
+    }
+
+    #[test]
+    fn cmd_gets_its_line_between_quotes_as_it_is() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            cmd_tail(&v(&["C:\\x\\cmd.exe", "/C", "type \"a b\""])),
+            Some(OsString::from("/S /C \"type \"a b\"\""))
+        );
+        assert_eq!(cmd_tail(&v(&["pwsh", "/C", "x"])), None);
+        assert_eq!(cmd_tail(&v(&["cmd", "/K", "x"])), None);
+        assert_eq!(cmd_tail(&v(&["cmd", "/C", "x", "y"])), None);
     }
 
     #[test]

@@ -156,24 +156,24 @@ source /path/to/hdir/shell/hdir.fish
 
 `:` 명령줄에서 Tab을 누르면 커서 왼쪽의 단어를 완성합니다. Alt·Ctrl·F키는 필요 없습니다.
 
-- 첫 단어는 별칭, `cd`·`ssh`·`local`, `PATH`의 실행 파일입니다(`|`·`;`·`&&`·`||`·`(`, `sudo`·`env`·`VAR=x` 뒤도 명령 자리이며, 별칭은 줄의 첫 단어에서만). `/`가 들어 있으면 경로입니다.
+- 첫 단어는 별칭, `cd`·`ssh`·`local`, `PATH`의 실행 파일입니다(`|`·`;`·`&&`·`||`·`(`, `sudo`·`env`·`VAR=x` 뒤도 명령 자리이며, 별칭은 줄의 첫 단어에서만). `/`가 들어 있으면 경로입니다. `PATH`의 빈 항목과 상대 경로 항목은 건너뜁니다.
 - 그 밖의 단어와 `<`·`>` 뒤는 활성 패널의 실제 폴더를 기준으로 파일·폴더를 찾습니다(`~/`는 홈). `cd`에는 폴더만 나옵니다. 숨김 파일은 `.`으로 시작할 때만 나옵니다. `$HOME` 같은 변수나 `*`가 든 단어는 완성하지 않습니다.
-- 하나면 바로 넣고 빈칸을 붙입니다(폴더는 `/`만). 여럿이면 공통 부분까지 넣고 목록을 띄웁니다. Tab·Shift+Tab으로 고르고, Enter는 보이는 이름을 고릅니다(그때는 실행하지 않음). Esc는 치던 대로 되돌리고, 다른 키는 고른 채로 이어서 칩니다.
-- 공백·따옴표·`$`·`-`로 시작하는 이름은 셸에 맞게 감싸서 넣고, 치기 시작한 따옴표를 유지합니다. 안전하게 쓸 수 없는 이름은 내놓지 않습니다: 제어 문자가 든 이름은 bash·zsh·fish·PowerShell에서만, `%`가 든 이름은 cmd에서 제외, PowerShell의 `[ ]` 이름은 `-LiteralPath` 뒤에서만, UTF-8이 아닌 이름은 항상 제외.
+- 하나면 바로 넣고 빈칸을 붙입니다(폴더는 `/`만). 여럿이면 공통 부분까지 넣고 목록을 띄웁니다. Tab·Shift+Tab으로 고르고, Enter는 보이는 이름을 고릅니다(그때는 실행하지 않음). Esc는 치던 대로 되돌리고, 다른 키는 고른 채로 이어서 칩니다. 따옴표 안 중간에서 Tab을 누르면 따옴표를 연 채로 뒷부분을 둡니다. 커서가 어떤 상태인지 확실하지 않으면(따옴표 안의 `$(`, `--%` 등) 아무것도 내놓지 않습니다.
+- 공백·따옴표·`$` 등이 든 이름은 셸에 맞게 감싸서 넣고, `-`로 시작하는 이름은 앞에 `./`를 붙이며, 치기 시작한 따옴표를 유지합니다. 안전하게 쓸 수 없는 이름은 내놓지 않습니다: 제어 문자가 든 이름은 bash·zsh·fish·PowerShell에서만, `%`·`!`가 든 이름은 cmd에서 제외, PowerShell의 `[ ]` 이름은 `-LiteralPath` 뒤에서만, UTF-8이 아닌 이름은 항상 제외.
 - macOS·Windows는 정확히 맞는 이름이 없으면 대소문자를 무시합니다. macOS에서는 입력한 한글이 분리형(NFD) 파일 이름과도 맞습니다.
-- 읽기는 뒤에서 하며(`찾는 중…`), 이름만 읽고 파일 내용은 열지 않습니다. `PATH` 목록은 1분 동안 보관합니다. 폴더 하나에서 20,000개까지만 읽습니다.
+- 읽기는 뒤에서 하며(`찾는 중…`), 이름만 읽고 파일 내용은 열지 않습니다. `PATH` 목록은 1분 동안 보관합니다. 1.5초 안에 답이 없는 `PATH` 폴더는 빼고 보여 주며(공통 부분만 넣고 빈칸은 붙이지 않음) 다시 기다리지 않습니다. 폴더 하나에서 20,000개까지만 읽습니다.
 - 서버 패널에서는 서버의 경로만 완성합니다(명령 이름과 `~`는 제외). 압축 파일 안에서는 명령줄 자체를 쓸 수 없습니다.
 
 ### Tab completion in the command line
 
 In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F keys are needed.
 
-- The first word is an alias, `cd`, `ssh`, `local` or a program in `PATH` (a command also begins after `|`, `;`, `&&`, `||`, `(`, `sudo`, `env`, `VAR=x`; aliases only at the start of the line). With a `/` it is a path.
+- The first word is an alias, `cd`, `ssh`, `local` or a program in `PATH` (a command also begins after `|`, `;`, `&&`, `||`, `(`, `sudo`, `env`, `VAR=x`; aliases only at the start of the line). With a `/` it is a path. Empty and relative `PATH` entries are skipped.
 - Other words, and the word after `<` or `>`, are files and folders from the active panel's real folder (`~/` is home). `cd` gets folders only. Hidden names appear only after a `.`. Words with variables such as `$HOME` or a `*` are not completed.
-- One match is put in with a blank after it (a folder gets `/` only). With several, the common beginning is put in and a list opens: Tab and Shift+Tab walk it, Enter takes the name shown (without running the line), Esc gives back what you typed, any other key keeps the choice and goes on typing.
-- Names with blanks, quotes, `$` or a leading `-` are quoted for the shell in use, keeping the quote you began with. A name that cannot be written safely is not offered: control characters only in bash, zsh, fish and PowerShell; no `%` in cmd; `[ ]` in PowerShell only after `-LiteralPath`; never names that are not UTF-8.
+- One match is put in with a blank after it (a folder gets `/` only). With several, the common beginning is put in and a list opens: Tab and Shift+Tab walk it, Enter takes the name shown (without running the line), Esc gives back what you typed, any other key keeps the choice and goes on typing. Inside a quoted word the quote stays open and the rest is kept. Where the state at the cursor is not certain (`$(` inside quotes, `--%` and the like) nothing is offered.
+- Names with blanks, quotes, `$` and the like are quoted for the shell in use, a name with a leading `-` gets `./` before it, keeping the quote you began with. A name that cannot be written safely is not offered: control characters only in bash, zsh, fish and PowerShell; no `%` or `!` in cmd; `[ ]` in PowerShell only after `-LiteralPath`; never names that are not UTF-8.
 - On macOS and Windows, case is ignored when nothing matches exactly. On macOS, typed Hangul also matches decomposed (NFD) file names.
-- Reading happens in the background (`Looking…`), names only, never file content. The `PATH` list is kept for a minute. At most 20,000 entries of a folder are read.
+- Reading happens in the background (`Looking…`), names only, never file content. The `PATH` list is kept for a minute. A `PATH` folder that does not answer within 1.5 s is left out (only the common beginning is put in, with no blank) and is not waited for again. At most 20,000 entries of a folder are read.
 - On a server panel only paths on the server are completed (no command names, no `~`). There is no command line inside archives.
 
 ## 기본 키 (`mdir` 프리셋)

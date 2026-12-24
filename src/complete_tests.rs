@@ -103,8 +103,8 @@ fn paths_split_at_the_last_separator() {
     assert_eq!(split_path("abc", false), ("", "abc"));
     assert_eq!(split_path("a\\b", false), ("", "a\\b"));
     assert_eq!(split_path("a\\b", true), ("a\\", "b"));
-    assert_eq!(folder_separator("a\\"), '\\');
-    assert_eq!(folder_separator(""), '/');
+    assert_eq!(folder_separator("a\\", Dialect::Sh), '\\');
+    assert_eq!(folder_separator("", Dialect::Sh), '/');
 }
 
 fn put(line: &str, value: &str, d: Dialect) -> Option<String> {
@@ -362,6 +362,186 @@ fn a_real_shell_reads_the_name_back() {
                     let out = run(&format!("printf %s {cmd}")).unwrap();
                     assert_eq!(String::from_utf8_lossy(&out.stdout), name, "{shell}: {cmd}");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn powershell_takes_curly_quotes_for_quotes() {
+    let d = Dialect::PowerShell;
+    for (line, value, quote) in [
+        ("echo \u{201C}hi ‸", "hi ", Some('"')),
+        ("echo \u{201E}hi ‸", "hi ", Some('"')),
+        ("echo \u{2018}a b‸", "a b", Some('\'')),
+        ("echo \u{201A}a\u{2019}/b‸", "a/b", Some('\'')),
+        ("echo \u{201C}a\u{201D}/\"b‸", "a/b", Some('"')),
+        ("echo \u{201C}a\u{201D}\"b‸", "a\"b", Some('"')),
+        ("echo 'a\u{2019}\u{2019}b‸", "a\u{2019}b", Some('\'')),
+    ] {
+        let w = at(line, d);
+        assert_eq!(
+            (w.value.as_str(), w.quote, w.start),
+            (value, quote, 5),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        put("echo \u{201C}hi ‸", "hi $(id)", d).as_deref(),
+        Some("\"hi `$(id)\"")
+    );
+    // elsewhere they are plain characters
+    assert_eq!(at("echo \u{201C}a b‸", Dialect::Sh).value, "b");
+}
+
+#[test]
+fn when_the_shell_state_is_unsure_nothing_is_offered() {
+    use Dialect::*;
+    for (line, d) in [
+        ("echo \"$(x \"a‸", Sh),
+        ("echo \"$(x)\" a‸", Ansi),
+        ("echo \"${x}\" a‸", Sh),
+        ("echo \"`x`\" a‸", Sh),
+        ("echo `x` a‸", Ansi),
+        ("echo ${x:-\"y z\"} a‸", Sh),
+        ("echo $'a b‸", Ansi),
+        ("echo $'a' b‸", Sh),
+        ("echo \"$(x \"a‸", Fish),
+        ("echo \"$(x)\" a‸", PowerShell),
+        ("echo ${a'b} a‸", PowerShell),
+        ("x --% a‸", PowerShell),
+        ("echo @' a‸", PowerShell),
+        ("echo @\u{201C} a‸", PowerShell),
+        ("echo 'a'‸'b'", PowerShell),
+        ("echo %X% a‸", Cmd),
+        ("echo a\\‸ b", Sh),
+        ("echo \"a\\‸\"b\"", Sh),
+        ("echo a`‸ b", PowerShell),
+        ("type a^‸&b", Cmd),
+    ] {
+        assert!(at(line, d).opaque, "{line} {d:?}");
+    }
+    // `$'…'` read as bash reads it: the quote inside does not open one
+    let w = at("echo $'\\'' x‸", Ansi);
+    assert_eq!((w.value.as_str(), w.quote, w.opaque), ("x", None, false));
+    assert!(!at("echo ${HOME} x‸", Sh).opaque);
+    assert!(!at("echo a\\‸", Sh).opaque);
+}
+
+#[test]
+fn inside_a_quote_the_quote_stays_open() {
+    for (line, d, want) in [
+        ("cat \"ab‸cd\"", Dialect::Sh, "\"abzz"),
+        ("cat 'ab‸cd'", Dialect::Sh, "'abzz"),
+        ("cat \"a\"'b‸c'", Dialect::Sh, "'abzz"),
+        ("cat 'ab‸''c'", Dialect::PowerShell, "'abzz"),
+        ("cat \"ab‸\"\"c\"", Dialect::PowerShell, "\"abzz"),
+        // before the closing quote it is part of what is replaced
+        ("cat \"ab‸\"", Dialect::Sh, "\"abzz\""),
+    ] {
+        assert_eq!(put(line, "abzz", d).as_deref(), Some(want), "{line}");
+    }
+}
+
+#[test]
+fn cmd_leaves_out_bangs_and_ends_no_quote_with_a_backslash() {
+    let d = Dialect::Cmd;
+    assert_eq!(put("type ‸", "a!b", d), None);
+    assert_eq!(put("cd ‸", "My Dir\\", d).as_deref(), Some("\"My Dir\"\\"));
+    assert_eq!(put("cd \"‸", "a\\", d).as_deref(), Some("\"a\"\\"));
+    assert_eq!(put("cd ‸", "a\\", d).as_deref(), Some("a\\"));
+    assert_eq!(folder_separator("", d), '\\');
+    assert_eq!(folder_separator("a/", d), '/');
+    assert_eq!(folder_separator("", Dialect::Sh), '/');
+}
+
+/// The word put in names a file for the shell hdir starts, the way hdir
+/// starts it. A shell that is missing is named on stderr.
+#[test]
+fn a_started_shell_reads_the_file_named() {
+    use std::io::Write;
+    let names = [
+        "a b",
+        "it's",
+        "a&b",
+        "%PATH%",
+        "a^b",
+        "a!b",
+        "$x",
+        "$(id)",
+        "a`b",
+        "\u{2019}q\u{2019}",
+        "\u{201C}d\u{201D}",
+        "a;b",
+        "(x)",
+        "한글 파일",
+        "-rf",
+        "My Dir",
+    ];
+    let shells: &[&str] = if cfg!(windows) {
+        &["powershell", "pwsh", "cmd"]
+    } else {
+        &["pwsh", "fish"]
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, name) in names.iter().enumerate() {
+        if *name == "My Dir" {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+            std::fs::write(tmp.path().join(name).join("in"), format!("MARK{i}")).unwrap();
+        } else {
+            std::fs::write(tmp.path().join(name), format!("MARK{i}")).unwrap();
+        }
+    }
+    for shell in shells {
+        let d = dialect(OsStr::new(shell), false);
+        let read = match d {
+            Dialect::PowerShell => "Get-Content -LiteralPath",
+            Dialect::Cmd => "type",
+            _ => "cat",
+        };
+        let run = |line: &str| {
+            let argv = crate::cmdline::shell_argv(OsStr::new(shell), line);
+            crate::launcher::shell_command(&argv, tmp.path())
+                .unwrap()
+                .output()
+        };
+        if run("echo ok").is_err() {
+            let _ = writeln!(std::io::stderr(), "{shell} is not installed: skipped");
+            continue;
+        }
+        for (i, name) in names.iter().enumerate() {
+            for style in ["", "'", "\""] {
+                if d == Dialect::Cmd && style == "'" {
+                    continue;
+                }
+                let line = format!("{read} {style}");
+                let w = word_at(&line, line.chars().count(), d);
+                let folder = *name == "My Dir";
+                let value = if folder {
+                    format!("{name}{}", folder_separator("", d))
+                } else {
+                    name.to_string()
+                };
+                let put = Put {
+                    word: &w,
+                    dialect: d,
+                };
+                let Some(text) = put.text(&value, false) else {
+                    assert!(
+                        d == Dialect::Cmd && name.contains(['%', '!']),
+                        "{shell}: {name:?}"
+                    );
+                    continue;
+                };
+                // (a folder is named with its file after it)
+                let tail = if folder { "in" } else { "" };
+                let out = run(&format!("{read} {text}{tail}")).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    format!("MARK{i}"),
+                    "{shell}: {name:?} as {text:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
         }
     }

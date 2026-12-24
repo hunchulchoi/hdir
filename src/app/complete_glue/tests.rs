@@ -17,7 +17,7 @@ fn type_str(app: &mut App, s: &str) {
 
 /// `bin` is the only PATH folder; `work` is what both panels show.
 struct Env {
-    _tmp: TempDir,
+    tmp: TempDir,
     app: App,
 }
 
@@ -56,7 +56,7 @@ fn env() -> Env {
     app.home_dir = Some(root.join("home"));
     app.complete.path_var = Some(root.join("bin").into_os_string());
     app.complete.path_wait = Duration::from_secs(60);
-    Env { _tmp: tmp, app }
+    Env { tmp, app }
 }
 
 fn program(path: &Path) {
@@ -207,12 +207,14 @@ fn several_show_a_list_that_tab_walks_and_esc_gives_back() {
 #[test]
 fn enter_takes_the_choice_without_running_and_other_keys_go_on() {
     let mut e = env();
+    e.app.mono = clock;
     complete(&mut e.app, "cat al");
     tab(&mut e.app);
     press(&mut e.app, KeyCode::Enter);
     assert_eq!(line(&e.app), "cat alpha.txt ");
     assert!(!e.app.has_pending_shell());
     assert!(!shows(&mut e.app, "alps.txt"));
+    LATER.set(1000);
     press(&mut e.app, KeyCode::Enter);
     assert!(e.app.has_pending_shell());
 
@@ -329,4 +331,143 @@ fn control_characters_in_names_are_not_shown_raw() {
     complete(&mut e.app, "cat z");
     let text = screen(&mut e.app, 80, 24).join("\n");
     assert!(!text.contains('\u{1b}') && text.contains("zz?a"), "{text}");
+}
+
+/// Open the line with `marked` in it, the cursor at the mark, and press Tab.
+fn complete_at(app: &mut App, marked: &str) -> (String, usize) {
+    let cursor = marked.chars().position(|c| c == '\u{2038}').unwrap();
+    app.cmdline = None;
+    press(app, KeyCode::Char(':'));
+    let line = marked.replace('\u{2038}', "");
+    app.cmdline.as_mut().unwrap().set(line, cursor);
+    tab(app);
+    let c = app.cmdline.as_ref().unwrap();
+    (c.value.clone(), c.cursor)
+}
+
+#[test]
+fn the_cursor_inside_a_quoted_word_keeps_the_rest_whole() {
+    let mut e = env();
+    assert_eq!(
+        complete_at(&mut e.app, "cat \"be\u{2038}cd\""),
+        ("cat \"betacd\"".into(), 9)
+    );
+    assert_eq!(
+        complete_at(&mut e.app, "cat \"al\u{2038}cd\""),
+        ("cat \"alpcd\"".into(), 8)
+    );
+    tab(&mut e.app);
+    assert_eq!(line(&e.app), "cat \"alpha.txtcd\"");
+}
+
+#[test]
+fn a_shared_beginning_before_more_text_closes_its_quote() {
+    let mut e = env();
+    let work = e.app.panels[0].cwd.clone();
+    fs::write(work.join("sp ace1"), "").unwrap();
+    fs::write(work.join("sp ace2"), "").unwrap();
+    assert_eq!(
+        complete_at(&mut e.app, "cat sp\u{2038} ';x'").0,
+        "cat 'sp ace' ';x'"
+    );
+}
+
+#[test]
+fn a_folder_that_does_not_answer_blocks_only_itself() {
+    let mut e = env();
+    let work = e.app.panels[0].cwd.clone();
+    for i in 0..8 {
+        e.app.completion_hang(PathBuf::from(format!("/hung{i}")));
+    }
+    assert_eq!(complete(&mut e.app, "cat be"), "cat beta ");
+    e.app.completion_hang(work);
+    assert_eq!(complete(&mut e.app, "cat be"), "cat be");
+    assert!(shows(&mut e.app, "answer") || shows(&mut e.app, "응답"));
+    // and the threads have an end
+    let mut e = env();
+    for i in 0..32 {
+        e.app.completion_hang(PathBuf::from(format!("/hung{i}")));
+    }
+    assert_eq!(complete(&mut e.app, "cat be"), "cat be");
+}
+
+#[test]
+fn a_path_folder_that_does_not_answer_makes_the_answer_partial() {
+    let mut e = env();
+    let hung = e.tmp.path().join("hung");
+    let bin = e.app.complete.path_var.clone().unwrap();
+    let both = std::env::join_paths([PathBuf::from(bin), hung.clone()]).unwrap();
+    // the folder that answers has been read before
+    complete(&mut e.app, "so");
+    e.app.complete.path_var = Some(both);
+    e.app.complete.hold_path_folder(hung);
+    e.app.complete.path_wait = Duration::ZERO;
+    assert_eq!(complete(&mut e.app, "hdirtoo"), "hdirtool");
+    assert!(shows(&mut e.app, "PATH"));
+    assert_eq!(complete(&mut e.app, "hdirt"), "hdirt");
+    // no second wait for the same folder
+    e.app.complete.path_wait = Duration::from_secs(3600);
+    assert_eq!(complete(&mut e.app, "so"), "solo");
+    assert!(!e.app.completion_waiting());
+}
+
+thread_local! {
+    static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn clock() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now) + Duration::from_millis(LATER.get())
+}
+
+#[test]
+fn an_enter_right_after_taking_a_choice_does_not_run() {
+    let mut e = env();
+    e.app.mono = clock;
+    complete(&mut e.app, "cat al");
+    tab(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    for ms in [100, 250, 500] {
+        LATER.set(ms);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(!e.app.has_pending_shell(), "{ms}");
+    }
+    LATER.set(900);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.has_pending_shell());
+}
+
+#[test]
+fn a_screen_of_no_width_draws_no_list() {
+    let mut e = env();
+    complete(&mut e.app, "cat al");
+    for (w, h) in [(0, 24), (1, 24), (2, 3), (80, 2)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| e.app.draw_completion(f)).unwrap();
+    }
+}
+
+#[test]
+fn under_a_tool_window_tab_does_nothing() {
+    let mut e = env();
+    e.app.panel_action(Action::DiskUsage);
+    assert!(e.app.tool_window().is_some());
+    e.app.cmdline = Some(CmdLine::with_text("cat al".into()));
+    tab(&mut e.app);
+    assert_eq!(line(&e.app), "cat al");
+    assert!(e.app.completion_names().is_empty());
+    assert!(!shows(&mut e.app, "alps.txt  "));
+}
+
+/// A cmdlet reads `\` as a separator everywhere: `a\b` would name `a/b`.
+#[cfg(unix)]
+#[test]
+fn powershell_is_not_offered_a_name_with_a_backslash() {
+    let mut e = env();
+    let work = e.app.panels[0].cwd.clone();
+    fs::write(work.join("back\\slash"), "").unwrap();
+    e.app.shell_path = "pwsh".into();
+    assert_eq!(complete(&mut e.app, "cat back"), "cat back");
+    e.app.shell_path = "/bin/sh".into();
+    assert_eq!(complete(&mut e.app, "cat back"), "cat 'back\\slash' ");
 }
