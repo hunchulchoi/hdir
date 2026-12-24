@@ -433,6 +433,7 @@ fn clock(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::fs_ops::OpOutcome;
     use crate::i18n::{Lang, with_lang};
     use crate::job::{ConflictAnswer, JobEvent, JobHandle, JobKind, JobSpec};
