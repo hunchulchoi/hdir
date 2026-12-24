@@ -275,9 +275,11 @@ impl Palette {
         p
     }
 
-    /// The keymap changed: show its keys. The query and the cursor stay.
+    /// The settings were read again: show their keys and language. The query
+    /// and the cursor stay.
     pub fn rekey(&mut self, keymap: &Keymap) {
         for e in &mut self.entries {
+            e.label = crate::i18n::t(e.ko, e.en);
             e.keys = keys_text(keymap, e.action);
         }
     }

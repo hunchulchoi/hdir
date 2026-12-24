@@ -160,16 +160,19 @@ impl TextScreen {
         });
     }
 
-    /// Put new tables into an open page. The search stays, and the scroll as
-    /// far as the new page goes.
+    /// Put new tables into an open page. The search stays, and so does what
+    /// is in view, as far as the new page goes.
     pub fn renew(&mut self, title: &str, sections: Vec<Section>) {
+        let rows = self.source_rows();
         self.title = title.to_string();
         self.lines = help_table::to_lines(&sections);
         self.sections = sections;
         self.filter();
         if let Some(width) = self.width {
-            self.page = self.laid_out(width);
-            self.scroll = self.scroll.min(self.max_scroll());
+            let new = self.laid_out(width);
+            let page = std::mem::replace(&mut self.page, new);
+            let at = self.anchored(&rows, &page).unwrap_or(self.scroll);
+            self.scroll = at.min(self.max_scroll());
         }
     }
 
@@ -207,6 +210,40 @@ impl TextScreen {
         for action in std::mem::take(&mut self.pending) {
             self.scroll_by(action);
         }
+    }
+
+    /// The first line of the page with text of `row` on it.
+    fn line_of(&self, row: usize) -> Option<usize> {
+        self.page.iter().position(|l| l.rows.contains(&row))
+    }
+
+    /// The source rows on offer, in the order `Drawn::rows` counts them.
+    fn source_rows(&self) -> Vec<Row> {
+        let sections = self
+            .filtered
+            .as_ref()
+            .map_or(&self.sections, |f| &f.sections);
+        sections.iter().flat_map(|s| s.rows.clone()).collect()
+    }
+
+    /// Where the view goes after the tables changed from `rows` drawn as
+    /// `page`: the first row in view that is still there as it was keeps its
+    /// place on the screen. Rows are told apart by what they say, not by
+    /// number: a rebound action moves to another place in the list.
+    fn anchored(&self, rows: &[Row], page: &[Drawn]) -> Option<usize> {
+        if self.scroll == 0 {
+            return None;
+        }
+        let new = self.source_rows();
+        let below = page.iter().skip(self.scroll);
+        below.flat_map(|l| &l.rows).find_map(|&at| {
+            let row = &rows[at];
+            let nth = rows[..at].iter().filter(|r| *r == row).count();
+            let same = new.iter().enumerate().filter(|(_, r)| *r == row);
+            let now = self.line_of(same.map(|(i, _)| i).nth(nth)?)?;
+            let was = page.iter().position(|l| l.rows.contains(&at))?;
+            Some((now + self.scroll).saturating_sub(was))
+        })
     }
 
     /// Lines of the page as drawn.

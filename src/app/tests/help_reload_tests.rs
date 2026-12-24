@@ -82,15 +82,21 @@ fn hreload_the_help_keeps_its_scroll_and_search() {
     }
     shot(&mut app, 80, 14);
     press(&mut app, KeyCode::Down);
-    assert!(!shot(&mut app, 80, 14).contains("Ctrl+J"));
+    let before = shot(&mut app, 80, 14);
+    assert!(!before.contains("Ctrl+J"));
     assert_eq!(page(&app).scroll, 1);
     let matches = page(&app).match_count();
     land(&mut app, &cfg, tx, REBOUND);
     assert_eq!(page(&app).query, "복사");
-    assert_eq!(page(&app).scroll, 1);
     assert_eq!(page(&app).match_count(), matches);
+    // the row under the rebound one stays where it was on the screen
     let seen = shot(&mut app, 80, 14);
-    assert!(seen.contains("Ctrl+J"), "{seen}");
+    assert_eq!(seen.lines().nth(2), before.lines().nth(2), "{seen}");
+    // and the box draws the new key where the action is listed now
+    assert!((0..200).any(|_| {
+        press(&mut app, KeyCode::Down);
+        shot(&mut app, 80, 14).contains("Ctrl+J")
+    }));
     // the rows left out by the search stay out, and come back when it ends
     press(&mut app, KeyCode::Esc);
     assert!(page(&app).shown().join("\n").contains("Ctrl+J"));
@@ -121,6 +127,11 @@ fn hreload_a_broken_config_shows_the_defaults_now_in_force() {
     assert!(page(&app).lines.join("\n").contains("Ctrl+J"));
     land(&mut app, &cfg, tx, "[keys\n");
     assert!(!page(&app).lines.join("\n").contains("Ctrl+J"));
+    let copy = page(&app)
+        .lines
+        .iter()
+        .find(|l| l.contains("복사") && l.contains("F5"));
+    assert!(copy.is_some(), "the default key: {:?}", page(&app).lines);
 }
 
 #[test]
@@ -223,4 +234,163 @@ fn hreload_an_open_leader_submenu_that_is_gone_goes_back_to_the_top() {
     land(&mut app, &cfg, tx, "[keys.leader]\nx = \"none\"\n");
     let (_, nav) = app.leader.as_ref().expect("still open");
     assert!(nav.path.is_empty(), "{:?}", nav.path);
+}
+
+#[test]
+fn hreload_turning_the_leader_key_off_closes_the_open_menu() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_some());
+    land(&mut app, &cfg, tx, "[keys]\nleader_key = \"none\"\n");
+    assert!(app.leader.is_none(), "an unseen menu takes no keys");
+    // `p` in that menu is the command palette
+    press(&mut app, KeyCode::Char('p'));
+    assert!(app.palette.is_none(), "nothing ran");
+}
+
+#[test]
+fn hreload_a_new_language_reaches_the_whole_main_menu() {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        let (_t, cfg, mut app) = app_with_dir("");
+        let tx = start_reload(&mut app);
+        app.open_main_menu();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        land(&mut app, &cfg, tx, "lang = \"en\"\n");
+        let open = app.menu.as_ref().expect("still open");
+        assert_eq!(open.menu.title, "Menu");
+        assert_eq!(open.menu.items[MENU_THEME], "Choose theme");
+        assert_eq!(open.menu.cursor, 2);
+        assert!(app.status.is_some(), "the reload still says so");
+    });
+}
+
+#[test]
+fn hreload_a_new_language_reaches_the_palette_labels() {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        let (_t, cfg, mut app) = app_with_dir("");
+        app.palette_paste_gap = Duration::ZERO;
+        let tx = start_reload(&mut app);
+        press_mods(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        for c in "copy".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Down);
+        land(&mut app, &cfg, tx, "lang = \"en\"\n");
+        let palette = app.palette.as_ref().expect("still open");
+        assert_eq!((palette.query.as_str(), palette.cursor), ("copy", 1));
+        let copy = palette
+            .rows_shown()
+            .into_iter()
+            .find(|e| e.action == Action::Copy)
+            .expect("listed");
+        assert_eq!(copy.label, "Copy");
+    });
+}
+
+/// The first line inside the help box, its words only.
+fn top_line(app: &mut App) -> String {
+    let seen = shot(app, 80, 14);
+    let line = seen.lines().nth(1).expect("a body line");
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Page down `pages` times in the help, then rebind copy to so many keys that
+/// its row takes many lines: the top line and the scroll, before and after.
+fn wrap_more_after(pages: usize) -> [(String, usize); 2] {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::F(1));
+    shot(&mut app, 80, 14);
+    for _ in 0..pages {
+        press(&mut app, KeyCode::PageDown);
+    }
+    let before = (top_line(&mut app), page(&app).scroll);
+    let keys: Vec<String> = (1..=12)
+        .map(|n| format!("\"Ctrl+Alt+Shift+F{n}\""))
+        .collect();
+    let text = format!("[keys.bind]\ncopy = [{}]\n", keys.join(", "));
+    land(&mut app, &cfg, tx, &text);
+    [before, (top_line(&mut app), page(&app).scroll)]
+}
+
+#[test]
+fn hreload_rows_that_wrap_more_leave_the_same_row_on_top() {
+    // just under the place copy had
+    let [before, after] = wrap_more_after(5);
+    assert_eq!(after.0, before.0);
+    // in a later section, with all of copy's new lines above
+    let [before, after] = wrap_more_after(35);
+    assert_eq!(after.0, before.0);
+    assert!(after.1 > before.1 + 5, "{} {}", after.1, before.1);
+}
+
+#[test]
+fn hreload_a_shorter_page_clamps_the_scroll() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::F(1));
+    shot(&mut app, 80, 14);
+    press(&mut app, KeyCode::End);
+    let end = page(&app).scroll;
+    // without a leader key the help has no sections about its menus
+    land(&mut app, &cfg, tx, "[keys]\nleader_key = \"none\"\n");
+    let at = page(&app).scroll;
+    assert!(at < end, "{at} {end}");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(page(&app).scroll, at, "at the end of the new page");
+}
+
+#[test]
+fn hreload_a_search_that_finds_nothing_any_more_says_so() {
+    let (_t, cfg, mut app) = app_with_dir(REBOUND);
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::F(1));
+    for c in "Ctrl+J".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    shot(&mut app, 80, 14);
+    assert_ne!(page(&app).match_count(), Some(0));
+    land(&mut app, &cfg, tx, "");
+    assert_eq!(page(&app).match_count(), Some(0));
+    assert_eq!(
+        (page(&app).query.as_str(), page(&app).scroll),
+        ("Ctrl+J", 0)
+    );
+    let seen = shot(&mut app, 80, 14);
+    assert!(seen.contains("일치하는 항목 없음"), "{seen}");
+}
+
+#[test]
+fn hreload_a_key_pressed_before_the_first_draw_still_counts() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::F(1));
+    press(&mut app, KeyCode::PageDown);
+    land(&mut app, &cfg, tx, REBOUND);
+    assert_eq!(page(&app).scroll, 0, "no size yet");
+    shot(&mut app, 80, 14);
+    assert!(page(&app).scroll > 0);
+}
+
+/// A rebound action moves to another place in the help: the view does not go
+/// with it.
+#[test]
+fn hreload_the_rebound_row_on_top_does_not_drag_the_view_along() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    press(&mut app, KeyCode::F(1));
+    shot(&mut app, 80, 14);
+    for _ in 0..200 {
+        if top_line(&mut app).contains("F5, Alt+5") {
+            break;
+        }
+        press(&mut app, KeyCode::Down);
+    }
+    assert!(top_line(&mut app).contains("F5, Alt+5"));
+    let second = shot(&mut app, 80, 14).lines().nth(2).unwrap().to_string();
+    land(&mut app, &cfg, tx, REBOUND);
+    let seen = shot(&mut app, 80, 14);
+    assert_eq!(seen.lines().nth(2), Some(second.as_str()), "{seen}");
 }

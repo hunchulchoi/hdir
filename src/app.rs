@@ -3250,42 +3250,37 @@ impl App {
         if let Some(palette) = self.palette.as_mut() {
             palette.rekey(&self.settings.keymap);
         }
-        // the open leader menu names the keys that led into it
-        if let Some((ctx, nav)) = self.leader.as_mut()
-            && let Some(root) = self.settings.leader.menu_for(*ctx)
-            && root.at(&nav.path).is_none()
+        // an open leader menu: without a leader key or a menu for this screen
+        // it is not drawn, so it must not take the next key either
+        if let Some((ctx, mut nav)) = self.leader.take()
+            && !self.settings.leader.keys.is_empty()
+            && let Some(root) = self.leader_group(ctx)
         {
-            *nav = Default::default();
-        }
-        let jobs = self.jobs_item();
-        let failures = self.failures_item();
-        let favorites = self.favorites_hint();
-        if let Some(open) = self.menu.as_mut() {
-            match open.kind {
-                MenuKind::Main => {
-                    for (at, item) in [(MENU_JOBS, jobs), (MENU_FAILURES, failures)] {
-                        if let Some(old) = open.menu.items.get_mut(at) {
-                            *old = item;
-                        }
-                    }
-                }
-                MenuKind::Favorites => open.menu.hint = favorites,
-                _ => {}
+            // (its title names the keys that led into it)
+            if root.at(&nav.path).is_none() {
+                nav = Default::default();
             }
+            self.leader = Some((ctx, nav));
         }
-    }
-
-    /// The F9 menu's line for the job list, with its keys.
-    fn jobs_item(&self) -> String {
-        let keys = self.jobs_keys();
-        crate::tr!("작업 목록 ({keys})", "Job list ({keys})")
-    }
-
-    /// The F9 menu's line for the failure log, with its keys.
-    fn failures_item(&self) -> String {
-        match self.faillog_keys() {
-            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
-            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
+        let favorites = self.favorites_hint();
+        match self
+            .menu
+            .as_ref()
+            .map(|open| (&open.kind, open.menu.cursor))
+        {
+            // built again as a whole: its lines name keys, in one language
+            Some((MenuKind::Main, cursor)) => {
+                self.open_main_menu();
+                if let Some(open) = self.menu.as_mut() {
+                    open.menu.cursor = cursor;
+                }
+            }
+            Some((MenuKind::Favorites, _)) => {
+                if let Some(open) = self.menu.as_mut() {
+                    open.menu.hint = favorites;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3334,8 +3329,12 @@ impl App {
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
-        items.push(self.jobs_item());
-        items.push(self.failures_item());
+        let keys = self.jobs_keys();
+        items.push(crate::tr!("작업 목록 ({keys})", "Job list ({keys})"));
+        items.push(match self.faillog_keys() {
+            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
+            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
+        });
         items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         items.push(
