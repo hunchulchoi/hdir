@@ -442,7 +442,7 @@ fn run_line(app: &mut App, line: &str) {
 }
 
 fn job(app: &mut App) -> Option<String> {
-    app.pending_shell.take().map(|j| j.cmd)
+    app.pending_shell.take().and_then(|j| j.cmd)
 }
 
 /// What `send -v` stands for now, quoted as the product quotes for this
