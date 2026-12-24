@@ -587,7 +587,7 @@ pub fn apply_steps(
 }
 
 /// Longest part of the parked name kept in its temporary name (bytes).
-const TEMP_KEEP: usize = 120;
+const TEMP_KEEP: usize = 100;
 
 /// A name in the same folder for `orig` while it waits: it holds the original
 /// name, so whoever finds it after a crash knows what to rename it back to.
