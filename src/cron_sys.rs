@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 
-use crate::cron::{Crontab, Kind, env_setting, is_column_header, kind, split_job};
+use crate::cron::{Crontab, Kind, env_setting, kind, split_job};
 use crate::docker::clip;
 use crate::services::MISSING_CODE;
 use crate::session::CmdOutput;
@@ -346,16 +346,15 @@ impl std::fmt::Debug for SystemJob {
 pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
     let tab = Crontab::parse(bytes);
     let mut out = Vec::new();
-    let mut comment = None;
     let mut cron_tz = None;
-    for body in (0..tab.len()).filter_map(|i| tab.body(i)) {
+    for (line, body) in (0..tab.len()).filter_map(|i| tab.body(i).map(|b| (i, b))) {
         if let Some(p) = split_job(body, true) {
             out.push(SystemJob {
                 source: source.to_string(),
                 schedule: p.schedule.to_string(),
                 user: p.user.unwrap_or_default().to_string(),
                 command: p.command.to_vec(),
-                comment: comment.take(),
+                comment: tab.name_comment(line).map(|(_, text)| clip(&text, 200)),
                 cron_tz: cron_tz.clone(),
             });
         }
@@ -365,14 +364,6 @@ pub fn parse_system_crontab(source: &str, bytes: &[u8]) -> Vec<SystemJob> {
         {
             cron_tz = (!value.is_empty()).then_some(value);
         }
-        comment = match kind(body) {
-            Kind::Comment => {
-                let text = String::from_utf8_lossy(body);
-                let text = text.trim().trim_start_matches('#').trim();
-                (!text.is_empty() && !is_column_header(text)).then(|| clip(text, 200))
-            }
-            _ => None,
-        };
     }
     out
 }
@@ -1403,5 +1394,15 @@ See crontab(1) for more information\n";
             read(Some(1), "", &pam),
             Read::Failed(ReadError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_commented_out_system_line_is_no_job_s_comment() {
+        let j = parse_system_crontab(
+            "/etc/cron.d/a",
+            b"# 0 1 * * * root mysqldump -pSECRET\n2 * * * * root a\n# TOKEN=SECRET\n3 * * * * root b\n# real\n4 * * * * root c\n",
+        );
+        let comments: Vec<_> = j.iter().map(|j| j.comment.as_deref()).collect();
+        assert_eq!(comments, [None, None, Some("real")]);
     }
 }
