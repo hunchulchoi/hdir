@@ -6760,6 +6760,9 @@ impl App {
             return;
         }
         self.note_held(key.code);
+        if self.window_key_still_down(key.code) {
+            return;
+        }
         self.keys_seen += 1;
         self.settle_splash();
         if self.splash.is_some() {
@@ -8061,9 +8064,19 @@ impl App {
         self.cancel_job_by_id(id);
     }
 
+    /// Cancel the cleanup's delete when `id` is its job; false when not.
+    fn cancel_cleanup(&mut self, id: JobId) -> bool {
+        let Some(d) = self.cleanup_delete.as_ref().filter(|d| d.id() == id) else {
+            return false;
+        };
+        d.cancel();
+        self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+        true
+    }
+
     /// Cancel the job with this id, waiting or running.
     fn cancel_job_by_id(&mut self, id: JobId) {
-        if self.cancel_beside(id) {
+        if self.cancel_beside(id) || self.cancel_cleanup(id) {
             return;
         }
         match self.queue.cancel(id) {
@@ -9300,9 +9313,12 @@ impl App {
         }
         match action {
             Action::CancelJob => {
-                if let Some(d) = &self.cleanup_delete {
-                    d.cancel();
-                    self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                if let Some(id) = self.cleanup_delete.as_ref().map(|d| d.id()) {
+                    if self.panel_esc_spares(id) {
+                        self.say_esc_spares();
+                    } else {
+                        self.cancel_cleanup(id);
+                    }
                 } else if let Some(id) = self
                     .job
                     .as_ref()

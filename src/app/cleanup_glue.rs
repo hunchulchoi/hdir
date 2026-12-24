@@ -137,6 +137,15 @@ impl CleanupDelete {
     pub(super) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    /// Its job in the line.
+    pub(super) fn id(&self) -> JobId {
+        self.id
+    }
+
+    pub(super) fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// "moved, left alone and why, failed". `undo`: Ctrl+Z puts the items back;

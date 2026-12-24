@@ -1189,8 +1189,8 @@ pub fn extract(
         ));
     }
     let mut x = Extractor::new(dest, path, ctl, limits, plan);
-    for why in &plan.refused {
-        x.ctl.on_line(Mark::Skipped, Path::new(why));
+    for (rel, why) in &plan.refused {
+        x.ctl.on_line(Mark::Skipped, rel);
         x.skipped += 1;
         x.warnings.push(why.clone());
     }
@@ -2007,7 +2007,7 @@ mod tests {
             let idx = read_index(&arc, kind, false, 1000).unwrap();
             let names = ["docs".to_string(), "top 파일.txt".to_string()];
             let mut plan = plan_extract(&idx, &[], &names, false);
-            plan.refused.push("not taken".into());
+            plan.refused.push(("not taken".into(), "not taken".into()));
             let mut ctl = Merging(Ctl::default());
             extract(&arc, kind, &plan, &dest, &mut ctl, &Limits::default());
             let lines = ctl.0.lines;
@@ -2022,6 +2022,28 @@ mod tests {
                     "{kind:?} {end}: {lines:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_refused_entry_is_a_line_with_its_path_and_keeps_its_reason() {
+        for (kind, name) in KINDS {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join(name);
+            make(kind, &p, &[Item::File("a:b 한글.txt", b"x")]);
+            let dest = t.path().join("out");
+            std::fs::create_dir(&dest).unwrap();
+            let idx = read_index(&p, kind, false, 1000).unwrap();
+            let names = ["a:b 한글.txt".to_string()];
+            let plan = plan_extract(&idx, &[], &names, true);
+            let mut ctl = Merging(Ctl::default());
+            let report = extract(&p, kind, &plan, &dest, &mut ctl, &Limits::default());
+            assert_eq!(
+                ctl.0.lines,
+                [(Mark::Skipped, PathBuf::from("a:b 한글.txt"))],
+                "{kind:?}"
+            );
+            assert!(report.warnings[0].contains("Windows"), "{report:?}");
         }
     }
 

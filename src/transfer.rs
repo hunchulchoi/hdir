@@ -3740,11 +3740,21 @@ fn try_rsync_with_bin(
     let mut seen = Seen::new(&spec.names);
     // whatever rsync said, also what is not understood
     let mut began = false;
+    // the items whose line is out already
+    let mut told = std::collections::HashSet::new();
     let outcome = rsync::run_program_polling(local_bin, &argv, |ev| {
         began |= ev.is_some();
         match ev {
             Some(RsyncEvent::Item(rel)) => {
+                let before = seen.copying.clone();
                 if seen.line(&rel) {
+                    // rsync is on the next item: the one before is through
+                    if let Some(done) = before.filter(|b| Some(b) != seen.copying.as_ref())
+                        && let Some(i) = spec.names.iter().position(|n| *n == done)
+                        && told.insert(done)
+                    {
+                        ctl.on_line(Mark::Done, &sources[i]);
+                    }
                     prev_file_bytes = 0;
                     current = spec.src_dir.join(&rel);
                 }
@@ -3803,9 +3813,18 @@ fn try_rsync_with_bin(
         .filter(|(n, _)| completed.contains(*n))
         .map(|(_, s)| s.clone())
         .collect();
-    for s in &done_sources {
-        ctl.on_line(Mark::Done, s);
-        ctl.on_item_done(s);
+    for (n, s) in spec.names.iter().zip(&sources) {
+        if completed.contains(n) {
+            if !told.contains(n) {
+                ctl.on_line(Mark::Done, s);
+            }
+            ctl.on_item_done(s);
+        } else if matches!(
+            outcome,
+            RunOutcome::Partial { .. } | RunOutcome::Failed { .. }
+        ) {
+            ctl.on_line(Mark::Failed, s);
+        }
     }
     match outcome {
         RunOutcome::Done { .. } => Some(OpReport {
@@ -10550,6 +10569,106 @@ mod rsync_transfer_tests {
         assert!(args.contains(&"--partial"), "{args:?}");
         assert!(args.contains(&"--exclude=*.log"), "{args:?}");
         assert!(args.contains(&"stage:/srv/proj/keep.txt"), "{args:?}");
+    }
+
+    /// Records lines and progress in the order they came.
+    #[derive(Default)]
+    struct Log(Vec<String>, AtomicBool);
+
+    impl OpControl for Log {
+        fn on_progress(&mut self, _: u64, path: &Path) {
+            self.0.push(format!("bytes {}", path.display()));
+        }
+        fn on_line(&mut self, mark: Mark, path: &Path) {
+            self.0.push(format!("{mark:?} {}", path.display()));
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Skip
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl TransferCtl for Log {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.1
+        }
+    }
+
+    /// An rsync that names and sends a.txt and b.txt, then exits `code`.
+    fn two_files_rsync(code: i32) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let line = "printf '  100 100%%  1.00MB/s  0:00:00\\n'\n";
+        let bin = write_script(
+            tmp.path(),
+            "fake-rsync",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\nprintf 'sending incremental file list\\n'\nprintf 'a.txt\\n'\n{line}printf 'b.txt\\n'\n{line}exit {code}\n"
+            ),
+        );
+        let cmd = FakeCmd::new(|argv| CmdOutput {
+            code: Some(0),
+            stdout: if argv.join(" ").contains("rsync --version") {
+                b"rsync  version 3.2.7  protocol version 31\n".to_vec()
+            } else {
+                b"1:2\n".to_vec()
+            },
+            stderr: Vec::new(),
+        });
+        let spec = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(fake_session(cmd)),
+            src_dir: PathBuf::from("/srv/proj"),
+            names: vec![OsString::from("a.txt"), OsString::from("b.txt")],
+            dst: Side::Local,
+            dest_dir: dst,
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                compress: true,
+                partial: true,
+                respect_gitignore: false,
+                exclude: Vec::new(),
+            },
+        };
+        let mut log = Log::default();
+        let r = route(&spec).unwrap();
+        try_rsync_with_bin(&spec, &r, &mut log, bin.as_os_str(), false)
+            .unwrap_or_else(|| panic!("{code}: {:?}", log.0));
+        log.0
+    }
+
+    #[test]
+    fn rsync_gives_a_line_as_each_item_completes() {
+        assert_eq!(
+            two_files_rsync(0),
+            [
+                "bytes /srv/proj/a.txt",
+                "Done /srv/proj/a.txt",
+                "bytes /srv/proj/b.txt",
+                "Done /srv/proj/b.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn rsync_that_did_not_end_well_gives_a_failed_line_for_each_unfinished_source() {
+        // 23: part of it; 12: the run failed
+        for code in [23, 12] {
+            let log = two_files_rsync(code);
+            for name in ["a.txt", "b.txt"] {
+                let line = format!("Failed /srv/proj/{name}");
+                assert_eq!(
+                    log.iter().filter(|l| **l == line).count(),
+                    1,
+                    "{code} {name}: {log:?}"
+                );
+            }
+        }
     }
 
     #[test]

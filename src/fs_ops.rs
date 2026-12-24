@@ -462,6 +462,8 @@ fn copy_file_in(
             let step = place(&tmp, dest, approved, ctl, acc)?;
             if step == Step::Done {
                 ctl.on_file_done(dest);
+            } else if step == Step::Skipped {
+                ctl.on_line(Mark::Skipped, src);
             }
             Ok(step)
         }
@@ -552,7 +554,6 @@ fn place(
                 ConflictAction::Skip => {
                     let _ = remove_link(tmp);
                     acc.skipped += 1;
-                    ctl.on_line(Mark::Skipped, dest);
                     return Ok(Step::Skipped);
                 }
                 ConflictAction::Cancel => {
@@ -620,6 +621,8 @@ fn copy_symlink_with(
     let step = place(&tmp, dest, approved, ctl, acc)?;
     if step == Step::Done {
         ctl.on_file_done(dest);
+    } else if step == Step::Skipped {
+        ctl.on_line(Mark::Skipped, src);
     }
     Ok(step)
 }
@@ -687,7 +690,7 @@ fn copy_dir(
                 match ctl.on_conflict(dest) {
                     ConflictAction::Skip => {
                         acc.skipped += 1;
-                        ctl.on_line(Mark::Skipped, dest);
+                        ctl.on_line(Mark::Skipped, src);
                         return Ok(Step::Skipped);
                     }
                     ConflictAction::Cancel => return Ok(Step::Cancelled),
@@ -4554,5 +4557,31 @@ mod tests {
         let r = copy_items(&[src.join("p q")], &dst, &mut Go);
         assert_eq!(r.partial, 1);
         assert_eq!(r.unfinished, vec!["p q/한 '1': 특수 파일이라 건너뜀"]);
+    }
+
+    /// A skip line names what was being copied, also when the question only
+    /// came up as the copy was put in place.
+    #[test]
+    fn a_skip_decided_at_the_last_step_names_the_source() {
+        struct Late(PathBuf, Vec<(Mark, PathBuf)>);
+        impl OpControl for Late {
+            fn on_progress(&mut self, _: u64, _: &Path) {
+                fs::write(&self.0, "came meanwhile").unwrap();
+            }
+            fn on_line(&mut self, mark: Mark, path: &Path) {
+                self.1.push((mark, path.to_path_buf()));
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+                ConflictAction::Skip
+            }
+        }
+        let (_t, s, d) = two_dirs();
+        fs::write(s.join("a b.txt"), "new").unwrap();
+        let mut late = Late(d.join("a b.txt"), Vec::new());
+        copy_items(&[s.join("a b.txt")], &d, &mut late);
+        assert_eq!(late.1, [(Mark::Skipped, s.join("a b.txt"))]);
     }
 }

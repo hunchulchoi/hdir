@@ -170,6 +170,10 @@ pub struct Face {
     pub notice: Option<String>,
     /// It cannot be cancelled once started: no key is offered for it.
     pub fixed: bool,
+    /// The answer to a key that could not do what it does.
+    pub note: Option<String>,
+    /// What waits until the window is gone.
+    pub behind: Vec<String>,
 }
 
 /// Widest the window gets.
@@ -213,7 +217,8 @@ pub fn render(frame: &mut Frame, area: Rect, face: &Face, log: &mut Log, theme: 
 
     // the pinned bottom, the keys last; the waiting jobs give way first
     let mut pinned = bottom(face, log, w);
-    let keys = key_lines(face, w);
+    let mut keys = key_lines(face, w);
+    keys.splice(0..0, note_lines(face, w));
     let waiting = waiting_lines(face, w);
     let keep_for_log = 3;
     let room = rows.saturating_sub(pinned.len() + keys.len() + keep_for_log);
@@ -305,6 +310,25 @@ fn wrap(items: &[String], width: usize) -> Vec<String> {
             }
             _ => rows.push(item.clone()),
         }
+    }
+    rows
+}
+
+/// The window's own word: why a key did nothing, what waits behind it.
+fn note_lines(face: &Face, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some(note) = &face.note {
+        rows.extend(crate::dialog::wrap(&clean(note), width));
+    }
+    if !face.behind.is_empty() {
+        let what = face.behind.join(", ");
+        let waits = crate::tr!("창 뒤에서 기다림: {what}", "Waiting behind: {what}");
+        let how = crate::i18n::t("Esc로 숨기면 보임", "Esc to hide");
+        let mut waits = crate::dialog::wrap(&clean(&waits), width);
+        // what to press is never broken in two
+        let last = waits.pop().unwrap_or_default();
+        rows.append(&mut waits);
+        rows.extend(wrap(&[last, how.to_string()], width));
     }
     rows
 }
@@ -590,6 +614,8 @@ mod tests {
             cancelling: false,
             notice: None,
             fixed: false,
+            note: None,
+            behind: Vec::new(),
         }
     }
 

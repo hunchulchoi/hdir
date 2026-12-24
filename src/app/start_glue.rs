@@ -11,8 +11,8 @@ use crate::start_files::{Files, Job, Part, Reads};
 #[derive(Default)]
 pub(super) struct Start {
     /// Where the late parts come from, as long as some are missing.
-    config: Option<Receiver<Part>>,
-    home: Option<Receiver<Part>>,
+    pub(super) config: Option<Receiver<Part>>,
+    pub(super) home: Option<Receiver<Part>>,
     /// Not read yet.
     pub(super) settings: bool,
     favorites: bool,

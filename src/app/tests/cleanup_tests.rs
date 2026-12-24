@@ -56,7 +56,7 @@ fn settle_scan(app: &mut App) {
 }
 
 /// Until the delete is over, its result is told and the folder read again.
-fn settle_delete(app: &mut App) {
+pub(super) fn settle_delete(app: &mut App) {
     let start = Instant::now();
     while app.cleanup_deleting() || app.task.is_some() {
         assert!(
@@ -397,7 +397,7 @@ impl TrashBackend for Gated {
     }
 }
 
-fn gated_as(
+pub(super) fn gated_as(
     panic: bool,
     forget: Option<&str>,
 ) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -422,7 +422,7 @@ fn gated(panic: bool) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<(
     gated_as(panic, None)
 }
 
-fn start_delete_of_two(app: &mut App) {
+pub(super) fn start_delete_of_two(app: &mut App) {
     mark(app, DMG);
     mark(app, OLD);
     press(app, KeyCode::F(8));
@@ -430,7 +430,7 @@ fn start_delete_of_two(app: &mut App) {
     assert!(app.cleanup_deleting());
 }
 
-fn wait_entered(app: &mut App, entered: &mpsc::Receiver<()>) {
+pub(super) fn wait_entered(app: &mut App, entered: &mpsc::Receiver<()>) {
     let start = Instant::now();
     while entered.try_recv().is_err() {
         assert!(start.elapsed() < Duration::from_secs(20), "never started");

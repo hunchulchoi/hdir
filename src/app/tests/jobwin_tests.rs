@@ -552,8 +552,10 @@ fn it_closes_by_itself_when_all_went_well_and_the_status_keeps_the_result() {
     assert_eq!(app.job_window(), None);
     assert!(app.fail_box.is_empty());
     let status = app.status.clone().unwrap();
-    assert!(status.contains('1'), "{status}");
-    // an Esc meant for the window that just went
+    assert_eq!(status, "복사 완료: 1개", "{status}");
+    // an Esc meant for the window that just went does nothing; other keys do
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some(status.as_str()));
     press(&mut app, KeyCode::Char('\\'));
     assert!(app.leader.is_some());
 }
@@ -566,6 +568,9 @@ fn a_failure_closes_it_and_the_failure_window_lists_it() {
     settled(&mut app);
     let dst = tmp.path().join("dst");
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(dst.join("probe"), "").is_ok() {
+        return; // root: nothing is refused
+    }
     end(&mut app, &gate);
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(app.job_window(), None);
@@ -990,4 +995,170 @@ fn a_program_giving_the_terminal_back_is_one_return() {
     let (_t, mut app) = fixture_job();
     app.terminal_returned();
     assert_eq!(app.returns, 1);
+}
+
+// --- review of PR #289
+
+use super::cleanup_view_app::{gated_as, settle_delete, start_delete_of_two, wait_entered};
+
+/// A cleanup's trash move held in the trash, with its view closed.
+fn cleaning() -> (TempDir, App, Fake, std::sync::mpsc::Sender<()>) {
+    let (d, mut app, fake, entered, release) = gated_as(false, None);
+    app.mono = fake_mono;
+    app.ask_guard = Duration::from_millis(GUARD);
+    app.job_window_after = Some(Duration::from_millis(AFTER));
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::Char('q'));
+    app.tick();
+    settled(&mut app);
+    (d, app, fake, release)
+}
+
+#[test]
+fn a_cleanup_with_a_window_is_not_cancelled_by_the_panels_esc_or_palette() {
+    let (_d, mut app, fake, release) = cleaning();
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.job_window(), None);
+    advance(GUARD * 3);
+    press(&mut app, KeyCode::Esc);
+    // the `cancel_job` key (the palette offers it for copy and move only)
+    app.panel_action(Action::CancelJob);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 2, "both went");
+}
+
+#[test]
+fn x_and_del_in_the_window_cancel_a_cleanup() {
+    for key in [KeyCode::Char('x'), KeyCode::Delete] {
+        let (_d, mut app, fake, release) = cleaning();
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("x·Del 취소"), "{text}");
+        press(&mut app, key);
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("취소 중"), "{key:?}\n{text}");
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        settle_delete(&mut app);
+        assert_eq!(fake.count(), 1, "{key:?}");
+    }
+}
+
+#[test]
+fn a_trash_move_says_in_its_window_that_it_cannot_be_cancelled() {
+    let (_d, mut app, _fake, entered, release) = gated_as(false, None);
+    app.mono = fake_mono;
+    app.ask_guard = Duration::from_millis(GUARD);
+    app.job_window_after = Some(Duration::from_millis(AFTER));
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::F(8));
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Enter);
+    wait_entered(&mut app, &entered);
+    settled(&mut app);
+    let before = draw_text(&mut app, 80, 24);
+    assert!(!before.contains("취소할 수 없음"), "{before}");
+    let status = app.status.clone();
+    for key in [KeyCode::Char('x'), KeyCode::Delete] {
+        press(&mut app, key);
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("취소할 수 없음"), "{key:?}\n{text}");
+        assert_eq!(app.status, status, "{key:?}");
+    }
+    release.send(()).unwrap();
+    wait_idle(&mut app);
+}
+
+#[test]
+fn del_held_across_the_close_of_the_window_opens_no_question() {
+    let (_t, mut app, gate) = held();
+    // Del on the panel is the user's binding, not a preset's
+    let cfg = config_with("[keys.bind]\ndelete = [\"F8\", \"Delete\"]\n");
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    settled(&mut app);
+    press(&mut app, KeyCode::Delete);
+    assert!(cancelling(&app));
+    gate.release();
+    // a plain terminal sends the repeats as presses
+    let mut wait = 600;
+    while app.job.is_some() {
+        advance(wait);
+        wait = 100;
+        app.tick();
+        press(&mut app, KeyCode::Delete);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..5 {
+        advance(100);
+        app.tick();
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.job_window(), None);
+        assert!(app.dialog.is_none(), "the file under the cursor is safe");
+    }
+    // let go and pressed again, it is a key like any other
+    advance(2000);
+    press(&mut app, KeyCode::Delete);
+    assert!(app.dialog.is_some());
+}
+
+#[test]
+fn what_waits_behind_the_window_is_named_in_it() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    let text = draw_text(&mut app, 80, 24);
+    assert!(!text.contains("창 뒤에서"), "{text}");
+    app.stranded_waiting
+        .push(("원인".into(), vec![("a".into(), "b".into())]));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.start.config = Some(rx);
+    let text = draw_text(&mut app, 80, 24);
+    for want in [
+        "창 뒤에서 기다림: ",
+        "이름 바꾸기 실패 알림",
+        "늦게 읽은 설정",
+        "Esc로 숨기면 보임",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    // hidden, it shows
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(app.stranded_waiting.is_empty());
+    end(&mut app, &gate);
+}
+
+#[test]
+fn hangul_jamo_are_the_windows_letters() {
+    let (_t, mut app, gate) = held();
+    app.settings.hangul_notice = true;
+    settled(&mut app);
+    let sink = app.job.as_ref().unwrap().handle.lines();
+    for i in 0..100 {
+        sink.push(
+            crate::job_window::Mark::Done,
+            Path::new(&format!("n{i:03}")),
+        );
+    }
+    advance(200);
+    app.tick();
+    press(&mut app, KeyCode::PageUp);
+    draw_text(&mut app, 80, 24);
+    press(&mut app, KeyCode::Char('ㅎ'));
+    assert!(app.hangul_notice.is_none());
+    assert!(draw_text(&mut app, 80, 24).contains("n099"), "G follows");
+    press(&mut app, KeyCode::Char('ㅂ'));
+    assert_eq!(app.job_window(), None, "q hides");
+    leader_w(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('ㅈ'));
+    assert!(app.job_list.is_some(), "w lists");
+    press(&mut app, KeyCode::Enter);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('ㅌ'));
+    assert!(cancelling(&app), "x cancels");
+    assert!(app.hangul_notice.is_none());
+    end(&mut app, &gate);
 }

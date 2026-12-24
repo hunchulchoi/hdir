@@ -29,6 +29,8 @@ struct Watched {
     reopened: bool,
     /// It has had a window: the panel's Esc is not for it any more.
     windowed: bool,
+    /// A cancel was asked of a job that has none.
+    refused: bool,
 }
 
 impl Watched {
@@ -42,6 +44,7 @@ impl Watched {
             dismissed: false,
             reopened: false,
             windowed: false,
+            refused: false,
         }
     }
 }
@@ -58,6 +61,9 @@ pub(super) struct State {
     hint_until: Option<Instant>,
     /// A due window a tool window's focus holds back.
     held: Option<JobId>,
+    /// A cancel key pressed in the window, while it is still down: its
+    /// repeats are nobody's, also once the window is gone.
+    cancel_key: Option<HeldAnswer>,
 }
 
 impl State {
@@ -67,6 +73,16 @@ impl State {
 
     pub(super) fn shows(&self, id: JobId) -> bool {
         self.open == Some(id)
+    }
+}
+
+/// The window's letter on the key of the jamo `c`. `G` has no jamo of its
+/// own: its key types the same one with or without Shift.
+pub(super) fn window_letter(c: char) -> Option<char> {
+    match crate::hangul::latin(c)? {
+        'g' => Some('G'),
+        l @ ('x' | 'w' | 'q' | 'j' | 'k') => Some(l),
+        _ => None,
     }
 }
 
@@ -147,6 +163,65 @@ impl App {
     /// only in its window, the job list or its question.
     pub(super) fn panel_esc_spares(&self, id: JobId) -> bool {
         self.waits_for_answer(id) || self.jobwin.jobs.get(&id).is_some_and(|w| w.windowed)
+    }
+
+    /// Is `code` a repeat of the cancel key last pressed in the window? A
+    /// plain terminal sends repeats as presses, so the timing tells.
+    pub(super) fn window_key_still_down(&mut self, code: KeyCode) -> bool {
+        let Some(held) = self.jobwin.cancel_key.take().filter(|h| h.code == code) else {
+            return false;
+        };
+        let now = (self.mono)();
+        let gap = if held.repeating {
+            REPEAT_GAP
+        } else {
+            REPEAT_DELAY
+        };
+        let still = !self.ask_guard.is_zero() && now.saturating_duration_since(held.last) < gap;
+        if still {
+            self.jobwin.cancel_key = Some(HeldAnswer {
+                code,
+                last: now,
+                repeating: true,
+            });
+        }
+        still
+    }
+
+    /// A move to the trash cannot be stopped, except a cleanup's, which
+    /// looks between its items.
+    fn cannot_cancel(&self, id: JobId) -> bool {
+        self.queue
+            .get(id)
+            .is_some_and(|j| j.meta.kind == tasks::Kind::Trash)
+            && self.cleanup_delete.as_ref().is_none_or(|d| d.id() != id)
+    }
+
+    /// What is held back until no window is open.
+    fn waiting_behind(&self) -> Vec<String> {
+        let t = crate::i18n::t;
+        [
+            (
+                self.waiting_ask.is_some(),
+                t("sudo 편집 질문", "sudo edit question"),
+            ),
+            (
+                !self.pending_master.is_empty(),
+                t("ssh 로그인", "ssh login"),
+            ),
+            (
+                !self.stranded_waiting.is_empty(),
+                t("이름 바꾸기 실패 알림", "rename failure notice"),
+            ),
+            (
+                self.start.config.is_some() || self.start.home.is_some(),
+                t("늦게 읽은 설정", "settings read late"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(waits, _)| *waits)
+        .map(|(_, what)| what.to_string())
+        .collect()
     }
 
     /// Another key: what it says has the status line.
@@ -353,14 +428,39 @@ impl App {
             return;
         }
         let now = (self.mono)();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let typed = key.code;
+        // the window's letters, typed with the Korean input source on
+        let key = match key.code {
+            KeyCode::Char(c) if plain => KeyEvent {
+                code: KeyCode::Char(window_letter(c).unwrap_or(c)),
+                ..key
+            },
+            _ => key,
+        };
+        let cancels = key.code == KeyCode::Delete || (plain && key.code == KeyCode::Char('x'));
+        if cancels {
+            self.jobwin.cancel_key = Some(HeldAnswer {
+                code: typed,
+                last: now,
+                repeating: false,
+            });
+        }
         if self.jobwin.guard.is_some_and(|until| now < until) {
             self.jobwin.guard = Some(now + self.ask_guard);
             return;
         }
         self.jobwin.guard = None;
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if cancels {
+            if !self.cannot_cancel(id) {
+                self.cancel_job_by_id(id);
+            } else if let Some(w) = self.jobwin.jobs.get_mut(&id) {
+                w.refused = true;
+            }
+            return;
+        }
         if self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList) {
             self.put_window_away();
             self.open_job_list();
@@ -378,14 +478,6 @@ impl App {
             KeyCode::Char('w') if plain => {
                 self.put_window_away();
                 self.open_job_list();
-                return;
-            }
-            KeyCode::Delete => {
-                self.cancel_job_by_id(id);
-                return;
-            }
-            KeyCode::Char('x') if plain => {
-                self.cancel_job_by_id(id);
                 return;
             }
             _ => {}
@@ -428,7 +520,15 @@ impl App {
         let mut face = Face {
             title: kind.label().to_string(),
             done_word: done_word.to_string(),
-            fixed: kind == tasks::Kind::Trash,
+            fixed: self.cannot_cancel(id),
+            note: w.refused.then(|| {
+                t(
+                    "휴지통 이동은 시작한 뒤에는 취소할 수 없음",
+                    "A move to the trash cannot be cancelled once it has started",
+                )
+                .to_string()
+            }),
+            behind: self.waiting_behind(),
             ..Face::default()
         };
         if let Some(j) = queued {
@@ -452,6 +552,9 @@ impl App {
                 .lines
                 .back()
                 .map(|l| l.path.to_string_lossy().into_owned());
+        }
+        if let Some(d) = self.cleanup_delete.as_ref().filter(|d| d.id() == id) {
+            face.cancelling = d.cancelling();
         }
         if let Some(job) = self.job.as_ref().filter(|j| j.id == id) {
             let v = &job.view;
