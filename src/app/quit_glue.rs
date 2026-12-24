@@ -20,6 +20,8 @@ pub(super) enum BlockId {
     Pack(JobId),
     Perm(JobId),
     Server,
+    /// A git that changes a repository (HDIR-329).
+    Git,
     Upload(PathBuf),
     Cron,
 }
@@ -163,6 +165,13 @@ impl App {
             b.cancelling = cancel.load(Ordering::Relaxed);
             out.push(b);
         }
+        if let Some(stopping) = self.git_write.stopping() {
+            let name = t("git 저장소 바꾸기", "git changing the repository");
+            let mut b = row(BlockId::Git, name.into());
+            b.cancellable = true;
+            b.cancelling = stopping;
+            out.push(b);
+        }
         if self.server_ui.saving() {
             let name = t("ssh 설정 저장", "Saving the ssh config");
             out.push(row(BlockId::Server, name.into()));
@@ -296,6 +305,7 @@ impl App {
         if let Some(d) = &self.cleanup_delete {
             d.cancel();
         }
+        self.stop_git_write();
         let left = self.blockers();
         if left.is_empty() {
             return self.quit(cd);

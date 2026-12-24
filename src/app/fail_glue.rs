@@ -5,10 +5,18 @@ use crate::fail_box::Failure;
 
 /// The bits of [`App::windows_in_the_way`] for screens that only show a list:
 /// the follow view, disk usage, monitor, Docker, services, tree, search
-/// results, both compares, cleanup, the job list, the aliases and the scheduled
-/// jobs pane (bit 28, the last one; its form is not a list).
-const LISTS: u32 =
-    0b11111 | 1 << 10 | 1 << 14 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 24 | 1 << 28;
+/// results, both compares, cleanup, the job list, the aliases, the scheduled
+/// jobs pane (bit 28; its form is not a list) and the Git pane.
+const LISTS: u32 = 0b11111
+    | 1 << 10
+    | 1 << 14
+    | 1 << 18
+    | 1 << 19
+    | 1 << 20
+    | 1 << 23
+    | 1 << 24
+    | 1 << 28
+    | 1 << GIT_WINDOW;
 
 /// Lines of one box printed at exit.
 pub(super) const EXIT_ITEMS: usize = 20;
@@ -17,7 +25,14 @@ impl App {
     /// Every failure that gets a box comes through here. The status line is
     /// the caller's, as before.
     pub(super) fn tell_failure(&mut self, failure: Failure) {
-        self.record_failure(&failure);
+        let record = failure.clone();
+        self.tell_failure_as(failure, &record);
+    }
+
+    /// The same, with `record` for the disk: the box shows what is not to be
+    /// kept.
+    pub(super) fn tell_failure_as(&mut self, failure: Failure, record: &Failure) {
+        self.record_failure(record);
         let now = (self.mono)();
         self.fail_box.push(failure, now);
     }

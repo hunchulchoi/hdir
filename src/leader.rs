@@ -315,7 +315,7 @@ impl Cmd {
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
                     )
             }
-            (Context::Git, Cmd::Key(n)) => *n == 5,
+            (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7),
             (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
@@ -948,10 +948,14 @@ fn services_menu() -> Group {
 fn git_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(2, "stage 넣기/빼기", "Stage/unstage"),
         f('3', A::View, "전체 화면", "Full screen"),
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
+        fk(7, "모두 stage", "Stage all"),
         f('0', A::Quit, "닫기", "Close"),
+        kk('t', 2, "stage 넣기/빼기", "Stage/unstage"),
+        kk('a', 7, "모두 stage", "Stage all"),
         letter('g', "변경", "Changes"),
         letter('h', "기록", "History"),
         letter('b', "브랜치", "Branches"),

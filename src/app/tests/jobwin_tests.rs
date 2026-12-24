@@ -30,6 +30,20 @@ fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
     }
 }
 
+/// Waits for the worker to get there, then ticks once: the app must have seen
+/// the job before the fake clock moves, or the job is born after it.
+fn wait_reached(app: &mut App, reached: &AtomicBool) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !reached.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < end,
+            "the worker never got there"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+}
+
 /// Holds the worker inside its first chunk until opened (or dropped).
 struct Gate {
     open: Arc<AtomicBool>,
@@ -89,15 +103,7 @@ fn held() -> (TempDir, App, Gate) {
     let (tmp, mut app) = timed();
     let gate = Gate::hook(&mut app);
     copy(&mut app, "a.txt");
-    let end = std::time::Instant::now() + Duration::from_secs(30);
-    while !gate.reached.load(Ordering::SeqCst) {
-        assert!(
-            std::time::Instant::now() < end,
-            "the worker never got there"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    app.tick();
+    wait_reached(&mut app, &gate.reached);
     (tmp, app, gate)
 }
 
@@ -616,7 +622,7 @@ fn the_jobs_question_opens_over_the_window() {
     }
     press(&mut app, KeyCode::F(5));
     press(&mut app, KeyCode::Enter);
-    tick_until(&mut app, "held", |_| gate.reached.load(Ordering::SeqCst));
+    wait_reached(&mut app, &gate.reached);
     settled(&mut app);
     gate.release();
     tick_until(&mut app, "asks", |a| {
@@ -651,7 +657,7 @@ fn asking_over_the_window() -> (TempDir, App, Gate) {
     }
     press(&mut app, KeyCode::F(5));
     press(&mut app, KeyCode::Enter);
-    tick_until(&mut app, "held", |_| gate.reached.load(Ordering::SeqCst));
+    wait_reached(&mut app, &gate.reached);
     settled(&mut app);
     gate.release();
     tick_until(&mut app, "asks", |a| {
@@ -921,12 +927,7 @@ fn a_copy_started_by_a_key_shows_its_speed() {
         reached: reached.clone(),
     };
     copy(&mut app, "big.bin");
-    let end_at = std::time::Instant::now() + Duration::from_secs(30);
-    while !reached.load(Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < end_at, "no second chunk");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    app.tick();
+    wait_reached(&mut app, &reached);
     advance(2000);
     app.tick();
     assert!(app.job_window().is_some());
@@ -963,7 +964,7 @@ fn a_failed_line_pushed_out_of_the_window_is_still_in_the_failure_window() {
         })
         .to_vec();
     app.run_permanent_delete(targets, &[]);
-    tick_until(&mut app, "at b.txt", |_| reached.load(Ordering::SeqCst));
+    wait_reached(&mut app, &reached);
     let sink = app.job.as_ref().unwrap().handle.lines();
     for i in 0..1500 {
         sink.push(
@@ -1058,6 +1059,7 @@ fn a_trash_move_says_in_its_window_that_it_cannot_be_cancelled() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Enter);
     wait_entered(&mut app, &entered);
+    app.tick();
     settled(&mut app);
     let before = draw_text(&mut app, 80, 24);
     assert!(!before.contains("취소할 수 없음"), "{before}");
@@ -1102,6 +1104,26 @@ fn del_held_across_the_close_of_the_window_opens_no_question() {
     advance(2000);
     press(&mut app, KeyCode::Delete);
     assert!(app.dialog.is_some());
+}
+
+#[test]
+fn del_let_go_where_releases_are_told_is_a_new_press_at_once() {
+    let (_t, mut app, gate) = held();
+    let cfg = config_with("[keys.bind]\ndelete = [\"F8\", \"Delete\"]\n");
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    settled(&mut app);
+    press(&mut app, KeyCode::Delete);
+    assert!(cancelling(&app));
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Delete,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )));
+    end(&mut app, &gate);
+    assert_eq!(app.job_window(), None);
+    advance(100);
+    press(&mut app, KeyCode::Delete);
+    assert!(app.dialog.is_some(), "not swallowed as a repeat");
 }
 
 #[test]

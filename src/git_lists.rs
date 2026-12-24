@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::git::{self, Branch, Change, Commit, Item, Oid, Section, Stash, Status};
+use crate::git_do::Stamp;
 use crate::git_run::{Listed, Reader, Repo, Trouble};
 use crate::i18n::t;
 use crate::ui::{fit_width, tail_width};
@@ -49,6 +50,8 @@ pub enum Data {
         status: Status,
         /// Files that are not downloaded, which the status leaves out.
         left_out: usize,
+        /// The files as they were then, a [`Stamp`] for each item.
+        stamps: Vec<Option<Stamp>>,
     },
     Log {
         tip: Option<Oid>,
@@ -89,7 +92,16 @@ pub fn read(
     Ok(match what {
         What::Changes => {
             let (status, left_out) = reader.status(repo, stop)?;
-            Data::Changes { status, left_out }
+            let stamps = status
+                .items
+                .iter()
+                .map(|i| Stamp::of(&repo.top, &i.change.path))
+                .collect();
+            Data::Changes {
+                status,
+                left_out,
+                stamps,
+            }
         }
         What::Log { tip: Some(tip), .. } => Data::Log {
             tip: Some(tip.clone()),

@@ -49,6 +49,13 @@ pub(super) fn screen(app: &mut App, w: u16, h: u16) -> String {
         .join("\n")
 }
 
+/// `text` is on the screen, which is printed when it is not.
+#[track_caller]
+pub(super) fn shows(app: &mut App, w: u16, h: u16, text: &str) {
+    let shown = screen(app, w, h);
+    assert!(shown.contains(text), "no {text:?} in\n{shown}");
+}
+
 pub(super) fn loaded(app: &mut App) {
     wait_for(app, "the repository", |a| {
         a.git.as_ref().is_some_and(|p| !p.loading())
@@ -191,7 +198,7 @@ fn a_small_window_does_not_break_it() {
 }
 
 #[test]
-fn nothing_in_the_pane_changes_the_repository() {
+fn nothing_else_in_the_pane_changes_the_repository() {
     let Some(tmp) = changed() else { return };
     let state = || {
         let out = std::process::Command::new("git")
@@ -206,13 +213,11 @@ fn nothing_in_the_pane_changes_the_repository() {
     let before = state();
     let mut app = open(tmp.path());
     let hint = screen(&mut app, 200, 24);
-    assert!(
-        !hint.contains("커밋") && !hint.contains("t stage"),
-        "{hint}"
-    );
+    assert!(!hint.contains("커밋") && hint.contains("t stage"), "{hint}");
     for list in ['g', 'h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
+        // (in the changes `t` and `a` do: here no git writes)
         for c in "tcadwm ".chars() {
             press(&mut app, KeyCode::Char(c));
             assert!(app.dialog.is_none() && app.compare.is_none(), "{list}{c}");
@@ -408,7 +413,7 @@ fn unknown_settings_are_asked_about_once() {
     // a bare Enter in the question cancels
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_some());
-    assert!(screen(&mut app, 120, 24).contains("strange.key"));
+    shows(&mut app, 120, 24, "strange.key");
     later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
@@ -424,7 +429,7 @@ fn unknown_settings_are_asked_about_once() {
         loaded(app);
     };
     yes(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
+    shows(&mut app, 120, 24, "D  gone.txt");
     let kept = std::fs::read_to_string(crate::git_trust::file(
         conf.path(),
         crate::git_trust::Kind::Look,
@@ -436,7 +441,7 @@ fn unknown_settings_are_asked_about_once() {
     app.git = None;
     app.panel_action(Action::Git);
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
+    shows(&mut app, 120, 24, "D  gone.txt");
 
     // another value: the old list stays, but nothing opens before a yes
     git(tmp.path(), &["config", "strange.key", "other"]);
@@ -556,7 +561,7 @@ fn a_very_low_window_keeps_the_reason_and_a_file() {
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
     // of two lines, one is the keys: the other says why
-    assert!(screen(&mut app, 60, 4).contains("저장소 설정에"));
+    shows(&mut app, 60, 4, "저장소 설정에");
     for height in [5, 6, 8] {
         let shown = screen(&mut app, 60, height);
         for want in ["저장소 설정에", "M  src/a.rs"] {
@@ -669,7 +674,9 @@ fn a_list_that_is_not_whole_says_so_at_the_top_and_in_the_title() {
     }
     // and on a low screen the file that the keys are about is still seen
     screen(&mut app, 40, 7);
-    for (key, want) in [(KeyCode::Home, "src/a.rs"), (KeyCode::End, "한글 이름.txt")] {
+    press(&mut app, KeyCode::Home);
+    shows(&mut app, 40, 7, "stage됨 1개 모두");
+    for (key, want) in [(KeyCode::Down, "src/a.rs"), (KeyCode::End, "한글 이름.txt")] {
         press(&mut app, key);
         let shown = screen(&mut app, 40, 7);
         assert!(shown.contains(&format!("  {want}")), "{shown}");
@@ -692,7 +699,7 @@ fn the_pane_stays_with_its_repository() {
     let inner = d.join("notes");
     git(&inner, &["init", "-q"]);
     let mut app = open(&inner);
-    assert!(screen(&mut app, 120, 24).contains("?  x"));
+    shows(&mut app, 120, 24, "?  x");
     std::fs::rename(inner.join(".git"), inner.join("moved")).unwrap();
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
@@ -845,7 +852,7 @@ fn settings_that_come_later_are_asked_about_before_anything_is_read() {
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("filter.late.clean"));
+    shows(&mut app, 120, 24, "filter.late.clean");
     press(&mut app, KeyCode::Enter);
     later(&mut app);
     press(&mut app, KeyCode::Left);
@@ -856,7 +863,7 @@ fn settings_that_come_later_are_asked_about_before_anything_is_read() {
     write(d, "gone.txt", "saw\n");
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("M  gone.txt"));
+    shows(&mut app, 120, 24, "M  gone.txt");
     assert!(!ran.exists());
     // the program does run when git is asked the plain way
     git(d, &["status"]);
@@ -919,7 +926,7 @@ fn a_reload_during_a_read_follows_it_and_the_pane_keeps_its_repository() {
     app.panels[0].cwd = other.path().to_path_buf();
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
+    shows(&mut app, 120, 24, "D  gone.txt");
 }
 
 #[test]

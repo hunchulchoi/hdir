@@ -367,6 +367,10 @@ pub enum PendingAction {
     GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),
     /// To edit what a link of the Git pane leads to, out of the repository.
     GitEdit(PathBuf),
+    /// To stage or unstage with what was asked about: the order has the yes.
+    GitWrite(Box<crate::git_do::Order>),
+    /// To stop the git that changes the repository.
+    GitStop,
     /// An action on a unit listed by the Services pane.
     ServiceOp {
         op: crate::services::Op,
@@ -2242,6 +2246,10 @@ pub struct App {
     pub git: Option<GitPane>,
     /// What it reads repositories with (`None`: the real git, not used yet).
     pub git_reader: Option<Arc<crate::git_run::Reader>>,
+    /// What it changes them with (`None`: likewise).
+    pub git_writer: Option<Arc<crate::git_do::Writer>>,
+    /// The change under way: the pane may be closed.
+    git_write: git_write_glue::Writing,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -2807,6 +2815,8 @@ impl App {
             cron_backups: cron_glue::default_backups(),
             git: None,
             git_reader: git_glue::default_reader(),
+            git_writer: git_write_glue::default_writer(),
+            git_write: git_write_glue::Writing::default(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -6709,7 +6719,8 @@ impl App {
                 self.cancel_cd_on_click()
             }
             // a key let go is activity too: a red question counts it
-            Event::Key(_) => {
+            Event::Key(key) => {
+                self.window_key_released(key.code);
                 self.note_release();
                 false
             }
@@ -7097,6 +7108,8 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
+        // (it tidies up while the others are waited for)
+        self.stop_git_write();
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
         if let Some(pk) = self.pack.take() {
@@ -7106,6 +7119,7 @@ impl App {
         let left = end.saturating_duration_since(Instant::now());
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
+        let clean = self.quit_git_write(end, err) && clean;
         let over = self.finish_jobs_by(end);
         // what else failed during the waits
         self.say_waiting_failures(err);
@@ -7317,6 +7331,15 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.git_write.running() {
+            lines.push(
+                crate::i18n::t(
+                    "git이 저장소를 바꾸는 중입니다. 끝내면 멈추고 최대 5초 기다립니다.",
+                    "git is changing the repository. Quitting stops it and waits up to 5 seconds.",
+                )
+                .into(),
+            );
+        }
         if self.cron_writing() {
             lines.push(
                 crate::i18n::t(
@@ -14175,6 +14198,7 @@ impl App {
             | self.tick_services()
             | self.tick_cron()
             | self.tick_git()
+            | self.tick_git_write()
             | self.tick_cleanup()
             | self.tick_update()
             | self.tick_hints()
@@ -16834,6 +16858,15 @@ impl App {
             (PendingAction::GitTrust(_), _) => {}
             (PendingAction::GitEdit(path), DialogResult::Chosen(0)) => self.edit_or_sudoedit(path),
             (PendingAction::GitEdit(_), _) => {}
+            (PendingAction::GitWrite(order), DialogResult::Chosen(0)) => {
+                self.start_git_write(*order)
+            }
+            (PendingAction::GitWrite(_), _) => {
+                self.status =
+                    Some(crate::i18n::t("취소: 바꾸지 않음", "Cancelled: not changed").into());
+            }
+            (PendingAction::GitStop, DialogResult::Chosen(0)) => self.stop_git_write(),
+            (PendingAction::GitStop, _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
@@ -17910,6 +17943,7 @@ use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
 mod cron_glue;
 mod git_glue;
+mod git_write_glue;
 mod hint_glue;
 mod leader_glue;
 mod location_glue;
@@ -51395,6 +51429,8 @@ mod tests {
     mod git_pane;
     #[path = "git_list_tests.rs"]
     mod git_pane_lists;
+    #[path = "git_write_tests.rs"]
+    mod git_pane_writes;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

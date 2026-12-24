@@ -165,6 +165,12 @@ impl App {
         self.waits_for_answer(id) || self.jobwin.jobs.get(&id).is_some_and(|w| w.windowed)
     }
 
+    /// A terminal that reports releases says the cancel key is up: the next
+    /// press of it is a new one.
+    pub(super) fn window_key_released(&mut self, code: KeyCode) {
+        self.jobwin.cancel_key.take_if(|h| h.code == code);
+    }
+
     /// Is `code` a repeat of the cancel key last pressed in the window? A
     /// plain terminal sends repeats as presses, so the timing tells.
     pub(super) fn window_key_still_down(&mut self, code: KeyCode) -> bool {

@@ -223,10 +223,11 @@ mod tests {
         );
         let text = std::fs::read_to_string(file(&dir, Kind::Look)).unwrap();
         assert!(!text.contains("secret") && !text.contains("sshcommand"));
+        remember(&dir, Kind::Write, own, &seal("secret")).unwrap();
         #[cfg(unix)]
-        {
+        for kind in [Kind::Look, Kind::Write] {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(file(&dir, Kind::Look))
+            let mode = std::fs::metadata(file(&dir, kind))
                 .unwrap()
                 .permissions()
                 .mode();
