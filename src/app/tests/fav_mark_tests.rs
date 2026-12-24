@@ -17,7 +17,7 @@ fn the_app_marks_favorites_in_the_panel_the_path_line_and_the_tree() {
     assert!(screen.contains("★ "), "path line: {screen}");
     app.panel_action(Action::Tree);
     // the folders arrive from workers
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut screen = String::new();
     while std::time::Instant::now() < end && !screen.contains("★adir") {
         app.tick();

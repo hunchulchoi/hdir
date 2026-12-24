@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::dircmp::NameRule;
 use crate::places::HotEntry;
 
 /// The mark of a favorite folder. Drawing uses its width as ratatui
@@ -35,10 +36,10 @@ pub fn normalize(text: &str, windows: bool) -> String {
 
 /// The key of a local `path`; `None` for a name that is not UTF-8 (the
 /// favorites file cannot hold one).
-fn key(path: &Path, windows: bool) -> Option<String> {
+fn key(path: &Path, windows: bool, names: NameRule) -> Option<String> {
     // Windows: a panel may spell a folder `\\?\C:\...`
     let path = crate::platform::shown_path(path);
-    Some(normalize(path.to_str()?, windows))
+    Some(names.fold(&normalize(path.to_str()?, windows)))
 }
 
 /// The favorite folders as a set.
@@ -46,6 +47,7 @@ fn key(path: &Path, windows: bool) -> Option<String> {
 pub struct FavMarks {
     keys: HashSet<String>,
     windows: bool,
+    names: NameRule,
     /// Test seam: how many paths were looked up.
     #[cfg(test)]
     pub lookups: std::sync::atomic::AtomicUsize,
@@ -54,10 +56,10 @@ pub struct FavMarks {
 impl FavMarks {
     /// Folders, and both sides of every left + right pair.
     pub fn build(entries: &[HotEntry]) -> Self {
-        Self::build_for(entries, cfg!(windows))
+        Self::build_for(entries, cfg!(windows), NameRule::platform())
     }
 
-    pub fn build_for(entries: &[HotEntry], windows: bool) -> Self {
+    pub fn build_for(entries: &[HotEntry], windows: bool, names: NameRule) -> Self {
         let keys = entries
             .iter()
             .flat_map(|e| {
@@ -65,11 +67,12 @@ impl FavMarks {
                 [e.path(), pair.map(|p| p.0), pair.map(|p| p.1)]
             })
             .flatten()
-            .filter_map(|p| key(p, windows))
+            .filter_map(|p| key(p, windows, names))
             .collect();
         Self {
             keys,
             windows,
+            names,
             #[cfg(test)]
             lookups: Default::default(),
         }
@@ -80,7 +83,8 @@ impl FavMarks {
         #[cfg(test)]
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        !self.keys.is_empty() && key(path, self.windows).is_some_and(|k| self.keys.contains(&k))
+        !self.keys.is_empty()
+            && key(path, self.windows, self.names).is_some_and(|k| self.keys.contains(&k))
     }
 }
 
@@ -90,7 +94,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn set(items: &[HotEntry], windows: bool) -> FavMarks {
-        FavMarks::build_for(items, windows)
+        FavMarks::build_for(items, windows, NameRule::EXACT)
     }
 
     #[test]
@@ -113,6 +117,25 @@ mod tests {
         assert!(!set(&items, false).contains(Path::new("/srv/web")));
         let items = [HotEntry::dir(r"C:\Srv\Web", None)];
         assert!(set(&items, true).contains(Path::new("c:/srv/web/")));
+    }
+
+    #[test]
+    fn a_name_matches_as_the_file_system_of_the_computer_compares_names() {
+        use unicode_normalization::UnicodeNormalization;
+        let composed = "/u/월간 보고서";
+        let decomposed: String = composed.nfd().collect();
+        assert_ne!(composed, decomposed);
+        let mac = cfg!(target_os = "macos");
+        for (fav, path) in [(composed, decomposed.as_str()), (&decomposed, composed)] {
+            let s = FavMarks::build(&[HotEntry::dir(fav, None)]);
+            assert_eq!(s.contains(Path::new(path)), mac, "{fav:?} {path:?}");
+            assert!(s.contains(Path::new(fav)));
+        }
+        let s = FavMarks::build(&[HotEntry::dir("/Users/me/Documents", None)]);
+        assert_eq!(
+            s.contains(Path::new("/users/me/documents")),
+            mac || cfg!(windows)
+        );
     }
 
     #[test]
