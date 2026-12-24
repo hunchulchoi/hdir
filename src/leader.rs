@@ -312,7 +312,19 @@ impl Cmd {
             (Context::Packages, Cmd::Letter(c)) => {
                 matches!(
                     c,
-                    '/' | 's' | '<' | '>' | '=' | 'm' | 'r' | 'y' | 'u' | 'U' | 'd' | 'R'
+                    '/' | 's'
+                        | '<'
+                        | '>'
+                        | '='
+                        | 'm'
+                        | 'r'
+                        | 'y'
+                        | 'u'
+                        | 'U'
+                        | 'd'
+                        | 'R'
+                        | 'i'
+                        | 'I'
                 )
             }
             (Context::Packages, Cmd::Action(a)) => {
@@ -977,6 +989,8 @@ fn packages_menu() -> Group {
         letter('U', "전부 업그레이드", "Upgrade all"),
         letter('d', "삭제", "Remove"),
         letter('R', "색인 새로 받기", "Refresh the index"),
+        letter('i', "검색", "Search"),
+        letter('I', "설치", "Install"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }

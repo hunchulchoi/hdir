@@ -952,7 +952,7 @@ pub(crate) fn log_filter_section() -> Section {
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
 pub(crate) fn pane_section() -> Section {
-    let rows: [(&str, &str); 6] = [
+    let rows: [(&str, &str); 7] = [
         (
             "Enter",
             t(
@@ -979,6 +979,13 @@ pub(crate) fn pane_section() -> Section {
             t(
                 "패키지: 업그레이드·전부·삭제·색인 (확인)",
                 "packages: upgrade, all, remove, index; asks",
+            ),
+        ),
+        (
+            "i I",
+            t(
+                "패키지: 검색, 결과에서 설치 (확인)",
+                "packages: search, install; asks",
             ),
         ),
         (
