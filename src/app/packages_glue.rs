@@ -1,9 +1,14 @@
 //! The packages window in the app (HDIR-340): opening it for the active
-//! panel's host, the keys it takes and its menu. The window is
-//! `packages_view`, the commands `packages`, running them `packages_run`.
+//! panel's host, the keys it takes, its menu, the question before a change
+//! and the change on the terminal. The window is `packages_view`, the
+//! commands `packages`, running them `packages_run`, the question's lines
+//! `packages_ask`.
 
 use super::docker_glue::no_docker_by_env;
 use super::*;
+use crate::i18n::t;
+use crate::packages_ask::{Ask, Verb, lines, whole_lines, words_of};
+use crate::packages_change::shown_lines;
 use crate::packages_run::{LocalRunner, RemoteRunner, Runner, Unavailable};
 use crate::packages_view::Outcome;
 use crate::toolwin::Kind;
@@ -20,6 +25,18 @@ pub(super) fn default_local() -> Option<Arc<dyn Runner>> {
     } else {
         None
     }
+}
+
+/// A change that was asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagesJob {
+    /// The window it was asked from.
+    serial: u64,
+    ask: Ask,
+    /// The screen the question was made for.
+    size: (u16, u16),
+    /// The question could be shown: without that there is no "yes".
+    fits: bool,
 }
 
 /// The longest quitting waits for the readers to stop.
@@ -112,8 +129,267 @@ impl App {
         }
     }
 
-    /// Take what the window's reader sent; true when something changed.
+    /// Take what the window's workers sent, and ask what was worked out;
+    /// true when something changed.
     pub(super) fn tick_packages(&mut self) -> bool {
-        self.packages.as_mut().is_some_and(PackagesPane::tick)
+        let mut changed = self.packages.as_mut().is_some_and(PackagesPane::tick);
+        changed |= self.keep_packages_question();
+        if self.packages.as_ref().is_some_and(PackagesPane::has_ask)
+            && self.packages_may_ask()
+            && let Some(ask) = self.packages.as_mut().and_then(PackagesPane::take_ask)
+        {
+            self.ask_packages(ask);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Whether the window that asked is still there, on the same manager.
+    fn packages_is(&self, job: &PackagesJob) -> bool {
+        self.packages
+            .as_ref()
+            .is_some_and(|p| p.serial() == job.serial && p.manager() == Some(job.ask.manager))
+    }
+
+    /// Nothing else is on top of the window or has the keys.
+    fn packages_may_ask(&self) -> bool {
+        self.packages_takes_keys()
+            && self.tool_has_the_keys()
+            && self.calm()
+            && !self.quit_asking()
+            && self.leader.is_none()
+            && self.tool_lead.is_none()
+            && self.hangul_notice.is_none()
+            && self.fail_box.is_empty()
+    }
+
+    fn ask_packages(&mut self, ask: Ask) {
+        let (title, yes) = words_of(ask.verb);
+        // a window has no terminal: the commands are only shown
+        if self.batch_login {
+            let heading = t("터미널에서 실행하세요:", "Run it in a terminal:");
+            let mut text = vec![heading.to_string()];
+            text.extend(whole_lines(&ask));
+            // to paste: the commands alone
+            let commands: Vec<String> = ask
+                .steps
+                .commands
+                .iter()
+                .flat_map(|c| shown_lines(std::slice::from_ref(c), None))
+                .map(|l| l.strip_prefix("$ ").unwrap_or(&l).to_string())
+                .collect();
+            let buttons = vec![
+                t("명령 복사(y)", "Copy (y)").to_string(),
+                t("닫기", "Close").to_string(),
+            ];
+            // (a low screen cuts the text, never the buttons)
+            let dialog = Dialog::choice_with_default(title, text, buttons, 1).cut_lines(vec![0]);
+            self.status = None;
+            self.dialog = Some((dialog, PendingAction::PackagesCopy(commands.join("\n"))));
+            return;
+        }
+        // the terminal is taken from what runs
+        if self.quit_cuts_short() {
+            return self.refuse_packages();
+        }
+        let Some(serial) = self.packages.as_ref().map(PackagesPane::serial) else {
+            return;
+        };
+        let size = (self.term_width, self.term_height);
+        let (message, fits) = question(&ask, size);
+        let cancel = t("취소", "Cancel");
+        // it opens by itself, later than its key: Cancel is chosen
+        let mut dialog = if ask.verb == Verb::Remove {
+            Dialog::danger_choice(title, message, yes, cancel)
+        } else {
+            let buttons = vec![yes.to_string(), cancel.to_string()];
+            Dialog::choice_with_default(title, message, buttons, 1)
+                .yes_by_y()
+                .guarded(dialog::SETTLE_MS)
+        };
+        // it opens by itself: a key held or on its way is no answer
+        dialog.note_key(self.mono_ms());
+        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+        self.status = None;
+        let job = PackagesJob {
+            serial,
+            ask,
+            size,
+            fits,
+        };
+        self.dialog = Some((dialog, PendingAction::Packages(Box::new(job))));
+    }
+
+    /// The commands of the box of a front end without a terminal.
+    pub(super) fn copy_packages(&mut self, commands: &str) {
+        let done = t("명령을 복사함", "Commands copied").to_string();
+        self.copy_raw_text(commands, done);
+    }
+
+    /// The question goes with its window, and is made again for a screen of
+    /// another size.
+    fn keep_packages_question(&mut self) -> bool {
+        let Some((_, PendingAction::Packages(job))) = &self.dialog else {
+            return false;
+        };
+        if !self.packages_is(job) {
+            self.dialog = None;
+            return true;
+        }
+        let size = (self.term_width, self.term_height);
+        if job.size == size {
+            return false;
+        }
+        if let Some((Dialog::Choice { message, .. }, PendingAction::Packages(job))) =
+            &mut self.dialog
+        {
+            (*message, job.fits) = question(&job.ask, size);
+            job.size = size;
+        }
+        true
+    }
+
+    /// A "yes" that may not be taken: the question on screen is not (all) of
+    /// what would run.
+    pub(super) fn packages_unseen(&self, job: &PackagesJob) -> bool {
+        !job.fits || job.size != (self.term_width, self.term_height)
+    }
+
+    /// The question was answered yes.
+    pub(super) fn confirm_packages(&mut self, job: PackagesJob) {
+        if !self.packages_is(&job) {
+            return;
+        }
+        if self.quit_cuts_short() {
+            return self.refuse_packages();
+        }
+        self.pending_packages = Some(job);
+    }
+
+    /// The confirmed commands on the terminal, one after the other; the
+    /// first that fails ends it. Their output stays until a key.
+    pub(super) fn run_packages(
+        &mut self,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        // a job may have started since the question was answered
+        if self.pending_packages.is_some() && self.quit_cuts_short() {
+            self.pending_packages = None;
+            return self.refuse_packages();
+        }
+        let Some(job) = self.pending_packages.take() else {
+            return;
+        };
+        // not the panel's folder: its files must not choose what runs
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let home = self.home_dir.clone().unwrap_or_else(|| root.into());
+        let typed = |i: usize, host: Option<&str>| {
+            shown_lines(std::slice::from_ref(&job.ask.steps.commands[i]), host)
+        };
+        let launcher = Arc::clone(&self.launcher);
+        let discard = Arc::clone(&self.discard_input);
+        let mut said = Vec::new();
+        let mut started = false;
+        let mut succeeded = false;
+        let outcome = suspend(&mut || {
+            started = true;
+            for (i, argv) in job.ask.argv.iter().enumerate() {
+                for line in typed(i, job.ask.host.as_deref()) {
+                    println!("\r\n{line}");
+                }
+                // an Enter on its way is no answer to the manager's question
+                discard();
+                let (code, why) = match launcher.run_shell(argv, &home) {
+                    Ok(0) => continue,
+                    Ok(code) => ended(code, job.ask.host.is_some()),
+                    Err(e) => (None, e),
+                };
+                let line = typed(i, None).concat();
+                said.push(crate::tr!("실패 ({why}): {line}", "Failed ({why}): {line}"));
+                for next in i + 1..job.ask.argv.len() {
+                    let line = typed(next, None).concat();
+                    said.push(crate::tr!("실행하지 않음: {line}", "Not run: {line}"));
+                }
+                for line in &said {
+                    println!("\r\n{}", crate::compare_view::sanitize(line));
+                }
+                match code {
+                    Some(code) => launcher.wait_key_after(code),
+                    None => launcher.wait_key(),
+                }
+                return Err(why);
+            }
+            succeeded = true;
+            launcher.wait_key();
+            Ok(())
+        });
+        let mut done = succeeded.then(|| {
+            t(
+                "명령을 마침 (종료 코드 0)",
+                "The commands ran (exit code 0)",
+            )
+            .to_string()
+        });
+        if let Err(e) = outcome {
+            // with the failure it is one of the lines of a warning
+            said.extend(done.take());
+            said.push(if started {
+                crate::tr!(
+                    "터미널 복귀 실패 (명령은 실행됨): {e}",
+                    "Terminal restore failed (the commands were run): {e}"
+                )
+            } else {
+                crate::tr!(
+                    "터미널 전환 실패, 명령은 실행하지 않음: {e}",
+                    "Could not switch the terminal, nothing was run: {e}"
+                )
+            });
+        }
+        match self.packages.as_mut().filter(|p| p.serial() == job.serial) {
+            Some(pane) => pane.after_run(said, done),
+            None => {
+                said.extend(done);
+                self.status = Some(said.join(" · "));
+            }
+        }
+    }
+}
+
+/// How a command that did not succeed ended: the status to show at the wait
+/// for a key (`None`: none worth showing), and what to say.
+fn ended(code: i32, server: bool) -> (Option<i32>, String) {
+    match code {
+        // no status (a signal), or the shell's way to say Ctrl-C
+        -1 | 130 => (None, t("중단됨", "Stopped").into()),
+        255 if server => (
+            Some(code),
+            t(
+                "종료 코드 255: 서버 연결이 끊겼을 수 있고 명령이 일부만 실행됐을 수 있음",
+                "Exit code 255: the connection may be lost, and the command may have run in part",
+            )
+            .into(),
+        ),
+        _ => (
+            Some(code),
+            crate::tr!("종료 코드 {code}", "Exit code {code}"),
+        ),
+    }
+}
+
+/// The question's lines for a screen of `size`, and whether they are all of
+/// it.
+fn question(ask: &Ask, size: (u16, u16)) -> (Vec<String>, bool) {
+    // the box, its margin, the buttons and the hint around the lines
+    let width = usize::from(size.0).saturating_sub(8).min(72);
+    let most = usize::from(size.1).saturating_sub(6);
+    match lines(ask, width, most) {
+        Some(lines) => (lines, true),
+        None => {
+            let small = t(
+                "터미널이 너무 작음: 창을 키우세요",
+                "Terminal too small: make it bigger",
+            );
+            (vec![small.to_string()], false)
+        }
     }
 }

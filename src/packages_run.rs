@@ -53,6 +53,10 @@ pub trait Runner: Send + Sync {
     fn host(&self) -> Option<String> {
         None
     }
+    /// What the terminal runs for `command`; `None`: nothing can be.
+    fn on_terminal(&self, _command: &[String]) -> Option<Vec<OsString>> {
+        None
+    }
 }
 
 /// Reaches nothing: what tests get, so that none of them can start the real
@@ -132,6 +136,10 @@ HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1; \
 export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; exec \"$@\"";
 
 impl Runner for LocalRunner {
+    fn on_terminal(&self, command: &[String]) -> Option<Vec<OsString>> {
+        Some(self.terminal_argv(command))
+    }
+
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
         Ok(managers(
             |p| self.find(p).is_some(),
@@ -287,6 +295,10 @@ impl Runner for RemoteRunner {
 
     fn lost(&self) -> bool {
         !self.session.is_alive()
+    }
+
+    fn on_terminal(&self, command: &[String]) -> Option<Vec<OsString>> {
+        Some(server_argv(&self.session.target, command))
     }
 
     fn host(&self) -> Option<String> {
@@ -861,6 +873,13 @@ pub(crate) mod fake {
 
         fn host(&self) -> Option<String> {
             self.host.clone()
+        }
+
+        /// A program that is nowhere: even a real launcher runs nothing.
+        fn on_terminal(&self, command: &[String]) -> Option<Vec<OsString>> {
+            let mut argv: Vec<OsString> = command.iter().map(OsString::from).collect();
+            argv[0] = format!("/nonexistent-hdir-test/{}", command[0]).into();
+            Some(argv)
         }
     }
 }
