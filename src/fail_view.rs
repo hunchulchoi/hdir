@@ -4,7 +4,10 @@
 //! file.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,11 +18,16 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
-use crate::failure_log::{self, Entry, Report};
+use crate::failure_log::{self, Entry, Report, Snapshot};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
+
+/// A read that takes this long is said to be slow, and `r` starts another.
+pub const SLOW_AFTER: Duration = Duration::from_secs(3);
+/// Workers on the file at once, hung ones included.
+pub const MAX_THREADS: usize = 3;
 
 /// What a key asks of the app.
 #[derive(Debug)]
@@ -28,8 +36,14 @@ pub enum Outcome {
     Close,
     /// Put this text on the clipboard.
     Copy(String),
-    /// Ask before these, all that were read, are thrown away.
-    AskClear(Vec<Entry>),
+    /// Ask before all that was read is thrown away.
+    AskClear {
+        seen: Snapshot,
+        total: usize,
+        damaged: usize,
+        /// A filter shows only some of them.
+        filtered: bool,
+    },
     AskRemove(Box<Entry>),
     Reload,
 }
@@ -38,7 +52,7 @@ pub enum Outcome {
 pub enum Change {
     None,
     Remove(Box<Entry>),
-    Clear(Vec<Entry>),
+    Clear(Snapshot),
 }
 
 struct Done {
@@ -50,6 +64,15 @@ struct Done {
 pub struct FailPane {
     dir: Option<PathBuf>,
     report: Report,
+    /// The text of each entry, lower case, to filter.
+    texts: Vec<String>,
+    /// The entries the filter lets through.
+    shown: Vec<usize>,
+    /// Workers alive, of all panes.
+    threads: Arc<AtomicUsize>,
+    /// When the worker awaited was started.
+    since: Option<Instant>,
+    told_slow: bool,
     /// A position among the entries shown.
     cursor: usize,
     top: usize,
@@ -69,9 +92,10 @@ pub struct FailPane {
 
 impl FailPane {
     /// A pane on the log of `config_dir`; [`Self::load`] reads it.
-    pub fn new(config_dir: Option<PathBuf>) -> Self {
+    pub fn new(config_dir: Option<PathBuf>, threads: Arc<AtomicUsize>) -> Self {
         let mut pane = FailPane {
             dir: config_dir,
+            threads,
             page: 10,
             ..FailPane::default()
         };
@@ -82,31 +106,54 @@ impl FailPane {
     }
 
     /// Change and read the file on a worker, after `wait` (what hdir itself
-    /// still has to write). `false`: a change is under way.
-    pub fn load(&mut self, change: Change, wait: impl FnOnce() + Send + 'static) -> bool {
+    /// still has to write). `false`: it was not started, another one is at it.
+    pub fn load(
+        &mut self,
+        change: Change,
+        wait: impl FnOnce() + Send + 'static,
+        now: Instant,
+    ) -> bool {
         let Some(dir) = self.dir.clone() else {
             return true;
         };
-        if self.writing {
-            self.stale = true;
-            return matches!(change, Change::None);
-        }
         let writes = !matches!(change, Change::None);
-        if self.rx.is_some() && !writes {
+        let slow = self.slow(now);
+        if self.writing && !slow {
+            self.stale = true;
+            return !writes;
+        }
+        if self.rx.is_some() && !writes && !slow {
             self.stale = true;
             return true;
         }
+        if self.threads.load(Ordering::SeqCst) >= MAX_THREADS {
+            return false;
+        }
         let (send, receive) = mpsc::channel();
+        let alive = Alive::new(&self.threads);
         let work = move || {
+            let _alive = alive;
             wait();
             let failed = match change {
                 Change::None => None,
-                Change::Remove(entry) => failure_log::remove(&dir, &entry).err(),
-                Change::Clear(seen) => failure_log::clear_seen(&dir, &seen).err(),
+                Change::Remove(entry) => failure_log::remove(&dir, &entry)
+                    .err()
+                    .map(|e| sanitize(&e.to_string())),
+                Change::Clear(seen) => match failure_log::clear_seen(&dir, &seen) {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        t(
+                            "그사이 파일이 다시 쓰임, 확인하고 다시 지우세요",
+                            "it was rewritten meanwhile, look and clear again",
+                        )
+                        .into(),
+                    ),
+                    Err(e) => Some(sanitize(&e.to_string())),
+                },
             };
             let _ = send.send(Done {
                 report: failure_log::read_report(&dir),
-                failed: failed.map(|e| sanitize(&e.to_string())),
+                failed,
             });
         };
         match std::thread::Builder::new()
@@ -116,6 +163,8 @@ impl FailPane {
             Ok(_) => {
                 self.rx = Some(receive);
                 self.writing = writes;
+                self.since = Some(now);
+                self.told_slow = false;
             }
             Err(e) => self.report.problem = Some(e.to_string()),
         }
@@ -124,6 +173,21 @@ impl FailPane {
 
     pub fn loading(&self) -> bool {
         self.rx.is_some()
+    }
+
+    /// Is the worker awaited for longer than it should take?
+    fn slow(&self, now: Instant) -> bool {
+        self.rx.is_some()
+            && self
+                .since
+                .is_some_and(|at| now.saturating_duration_since(at) >= SLOW_AFTER)
+    }
+
+    /// `true` once, when a worker becomes slow: the screen changes.
+    pub fn turned_slow(&mut self, now: Instant) -> bool {
+        let turned = self.slow(now) && !self.told_slow;
+        self.told_slow |= turned;
+        turned
     }
 
     /// Something was written since the last read began.
@@ -147,28 +211,38 @@ impl FailPane {
         // the cursor stays on its entry
         let on = self.current().cloned();
         self.report = done.report;
-        let shown = self.shown();
-        match on.and_then(|on| shown.iter().position(|e| **e == on)) {
+        self.texts = self
+            .report
+            .entries
+            .iter()
+            .map(|e| text(e).to_lowercase())
+            .collect();
+        self.refilter();
+        let at = on.and_then(|on| {
+            let entries = &self.report.entries;
+            self.shown.iter().position(|&i| entries[i] == on)
+        });
+        match at {
             Some(at) => self.cursor = at,
             None => {
-                self.cursor = self.cursor.min(shown.len().saturating_sub(1));
+                self.cursor = self.cursor.min(self.shown.len().saturating_sub(1));
                 self.inside = false;
             }
         }
         Some(done.failed)
     }
 
-    fn shown(&self) -> Vec<&Entry> {
+    fn refilter(&mut self) {
         let needle = self.filter.to_lowercase();
-        self.report
-            .entries
-            .iter()
-            .filter(|e| needle.is_empty() || text(e).to_lowercase().contains(&needle))
-            .collect()
+        self.shown = (0..self.texts.len())
+            .filter(|&i| needle.is_empty() || self.texts[i].contains(&needle))
+            .collect();
     }
 
     fn current(&self) -> Option<&Entry> {
-        self.shown().get(self.cursor).copied()
+        self.shown
+            .get(self.cursor)
+            .map(|&i| &self.report.entries[i])
     }
 
     pub fn filter(&self) -> &str {
@@ -185,6 +259,7 @@ impl FailPane {
 
     fn set_filter(&mut self, change: impl FnOnce(&mut String)) {
         change(&mut self.filter);
+        self.refilter();
         (self.cursor, self.top) = (0, 0);
     }
 
@@ -227,7 +302,7 @@ impl FailPane {
                 return Outcome::None;
             }
         } else if let Some(to) = step(self.cursor) {
-            self.cursor = to.min(self.shown().len().saturating_sub(1));
+            self.cursor = to.min(self.shown.len().saturating_sub(1));
             return Outcome::None;
         }
         match key.code {
@@ -236,7 +311,11 @@ impl FailPane {
                 None => Outcome::None,
             },
             KeyCode::Char('Y') if !chord => {
-                let all: Vec<String> = self.shown().into_iter().map(text).collect();
+                let all: Vec<String> = self
+                    .shown
+                    .iter()
+                    .map(|&i| text(&self.report.entries[i]))
+                    .collect();
                 if all.is_empty() {
                     Outcome::None
                 } else {
@@ -262,10 +341,15 @@ impl FailPane {
                 Outcome::None
             }
             KeyCode::Char('c') if !chord && !self.inside => {
-                if self.report.entries.is_empty() && self.report.damaged == 0 {
+                if self.report.total == 0 && self.report.damaged == 0 {
                     Outcome::None
                 } else {
-                    Outcome::AskClear(self.report.entries.clone())
+                    Outcome::AskClear {
+                        seen: self.report.seen,
+                        total: self.report.total,
+                        damaged: self.report.damaged,
+                        filtered: !self.filter.is_empty(),
+                    }
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::F(8) if !chord && !self.inside => {
@@ -309,7 +393,7 @@ pub fn text(e: &Entry) -> String {
 }
 
 /// `MM-DD HH:MM` of the time as it was written.
-fn short_time(at: &str) -> String {
+pub(crate) fn short_time(at: &str) -> String {
     match (at.get(5..10), at.get(11..16)) {
         (Some(day), Some(time)) => format!("{day} {time}"),
         _ => fit_width(at, 11),
@@ -338,8 +422,17 @@ fn row(e: &Entry, width: usize) -> String {
 }
 
 /// The lines above the list: what the user should know of the file.
-fn notices(pane: &FailPane, off: bool) -> Vec<String> {
+fn notices(pane: &FailPane, off: bool, now: Instant) -> Vec<String> {
     let mut out = Vec::new();
+    if pane.slow(now) {
+        out.push(
+            t(
+                "읽기가 오래 걸림 (r: 다시 읽기)",
+                "Reading takes long (r: again)",
+            )
+            .to_string(),
+        );
+    }
     if off {
         out.push(
             t(
@@ -410,6 +503,22 @@ pub fn hint(width: usize, inside: bool) -> String {
     }
 }
 
+/// Ends the count of a worker however it ends.
+struct Alive(Arc<AtomicUsize>);
+
+impl Alive {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Alive(Arc::clone(count))
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// `off`: the settings keep nothing new.
 pub fn render(
     frame: &mut Frame,
@@ -418,6 +527,7 @@ pub fn render(
     theme: &Theme,
     hint: &str,
     off: bool,
+    now: Instant,
 ) {
     let area = area.intersection(frame.area());
     if area.width == 0 || area.height == 0 {
@@ -428,10 +538,10 @@ pub fn render(
         .fg(theme.border_active)
         .bg(theme.preview_bg)
         .add_modifier(Modifier::BOLD);
-    let shown: Vec<Entry> = pane.shown().into_iter().cloned().collect();
+    let shown = pane.shown.len();
     let mut title = format!(" {}", t("실패 기록", "Failure log"));
-    if !shown.is_empty() {
-        title.push_str(&format!(" {}/{}", pane.cursor + 1, shown.len()));
+    if shown > 0 {
+        title.push_str(&format!(" {}/{shown}", pane.cursor + 1));
     }
     if !pane.filter.is_empty() {
         title.push_str(&format!(" /{}", sanitize(&pane.filter)));
@@ -453,7 +563,7 @@ pub fn render(
         .fg(theme.title)
         .bg(theme.preview_bg)
         .add_modifier(Modifier::BOLD);
-    let mut lines: Vec<Line> = notices(pane, off)
+    let mut lines: Vec<Line> = notices(pane, off, now)
         .iter()
         .flat_map(|n| crate::dialog::wrap(&sanitize(n), w.saturating_sub(2).max(2)))
         .map(|l| Line::styled(fit_width(&format!(" {l}"), w), warn))
@@ -463,7 +573,7 @@ pub fn render(
     let body = rows - lines.len();
     pane.page = body.max(1);
     if pane.inside
-        && let Some(e) = shown.get(pane.cursor)
+        && let Some(e) = pane.current()
     {
         let wrapped: Vec<String> = text(e)
             .split('\n')
@@ -475,21 +585,23 @@ pub fn render(
                 }
             })
             .collect();
-        pane.scroll = pane.scroll.min(wrapped.len().saturating_sub(body));
+        let scroll = pane.scroll.min(wrapped.len().saturating_sub(body));
         lines.extend(
             wrapped
                 .iter()
-                .skip(pane.scroll)
+                .skip(scroll)
                 .take(body)
                 .map(|l| Line::styled(fit_width(&format!(" {l}"), w), base)),
         );
+        pane.scroll = scroll;
     } else {
         if pane.cursor < pane.top {
             pane.top = pane.cursor;
         } else if body > 0 && pane.cursor >= pane.top + body {
             pane.top = pane.cursor + 1 - body;
         }
-        for (at, e) in shown.iter().enumerate().skip(pane.top).take(body) {
+        for (at, &i) in pane.shown.iter().enumerate().skip(pane.top).take(body) {
+            let e = &pane.report.entries[i];
             let style = if at == pane.cursor {
                 Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
             } else {
@@ -497,7 +609,7 @@ pub fn render(
             };
             lines.push(Line::styled(row(e, w), style));
         }
-        if shown.is_empty() {
+        if shown == 0 {
             let empty = if pane.loading() {
                 t("읽는 중…", "Loading…")
             } else if !pane.filter.is_empty() {

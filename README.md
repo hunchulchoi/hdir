@@ -863,16 +863,16 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 | `/` | 거르기 (모든 내용에서 찾음) |
 | `y` / `Y` | 커서의 한 건 / 보이는 전부를 일반 텍스트로 클립보드에 복사 (`clipboard` 설정을 따름. OSC 52는 한도를 넘으면 복사하지 않음) |
 | `d`, Delete, F8 | 커서의 한 건 지우기 (빨간 확인 창, 기본은 취소) |
-| `c` | 모두 지우기 (빨간 확인 창, 기본은 취소). 창이 읽은 뒤에 다른 hdir이 적은 것은 남습니다 |
+| `c` | 거르기와 상관없이 모두 지우기 (빨간 확인 창, 지워질 건수 표시, 기본은 취소). 창이 읽은 뒤에 적힌 것은 남고, 그사이 다른 hdir이 파일을 다시 썼으면 아무것도 지우지 않고 알립니다 |
 | `r` | 다시 읽기 |
 | `f` / Esc | 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
-기록이 꺼져 있으면 창이 켜는 법을 알리고, 이미 적은 것은 계속 볼 수 있습니다. 파일을 읽을 수 없거나 깨진 줄이 있으면 그렇게 알리고 읽을 수 있는 것을 보여 줍니다. 실패 창 아래에는 자리가 있으면 이 창을 여는 키가 함께 보입니다.
+기록이 꺼져 있으면 창이 켜는 법을 알리고, 이미 적은 것은 계속 볼 수 있습니다. 파일을 읽을 수 없거나 깨진 줄이 있으면 그렇게 알리고 읽을 수 있는 것을 보여 줍니다. 깨진 줄은 파일이 줄어들거나(크기 제한) 모두 지울 때까지 남습니다. 읽기가 3초 넘게 걸리면 알리고 `r`로 다시 읽을 수 있습니다(동시에 3개까지). 실패 창 아래에는 자리가 있으면 이 창을 여는 키가 함께 보입니다.
 
 - 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나입니다. 550건이나 2MB를 넘으면 최신 500건(1MB 이하)으로 줄입니다. 실패가 한꺼번에 몰려 다 적지 못하면 `N건 생략` 한 건을 남기고, 끝낼 때 2초 안에 다 쓰지 못한 것은 알리지 않고 버립니다.
-- 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
+- 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜, 그 폴더와 대상)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
 - 적지 않는 것: 비밀번호, 환경 변수, 명령의 본문. 시작하지 못한 프로그램은 인자 없이 프로그램 이름(경로 포함)만 적고, 가릴 수 없으면 `?`로 적습니다. 따옴표 없이 빈칸이 든 경로는 첫 빈칸에서 잘립니다(`C:\Program Files\...`는 `C:\Program`).
-- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 온 그대로 들어가므로, 거기 섞인 것은 걸러지지 않습니다.
+- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 들어갑니다. 적을 때와 읽을 때 URL의 사용자 부분(`scheme://***@host`), `password=`·`passwd=`·`token=`·`secret=`·`api_key=`·`Authorization:` 뒤의 값(`=`나 `:`), `Bearer ` 뒤의 12자 이상 토큰은 `***`로 가립니다. 이 형태가 아닌 비밀 값은 걸러지지 않습니다.
 - 홈이 네트워크 폴더이면 잠금이 듣지 않을 수 있어, 두 hdir이 동시에 쓸 때 한 건이 빠질 수 있습니다.
 - 파일은 사용자만 읽을 수 있습니다(macOS·Linux: 파일 0600, `log` 폴더 0700). 심볼릭 링크는 따라가지 않고, 쓰지 못해도 따로 알리지 않습니다.
 - 설정 폴더를 dotfiles 저장소나 동기화 폴더에 두었다면 `log/`는 빼 두세요(Windows의 `%APPDATA%`는 도메인 환경의 로밍 프로필에 포함될 수 있습니다).
@@ -892,16 +892,16 @@ What a failure box says is also kept in one file on this computer. It is never s
 | `/` | Filter (looks in all of the text) |
 | `y` / `Y` | Copy the entry under the cursor / all that is shown, as plain text (follows the `clipboard` setting; over the OSC 52 limit nothing is copied) |
 | `d`, Delete, F8 | Remove the entry under the cursor (a red question; Cancel is the default) |
-| `c` | Clear all (a red question; Cancel is the default). What another hdir wrote after the window read the file stays |
+| `c` | Clear all, whatever the filter shows (a red question with the number that will go; Cancel is the default). What was written after the window read the file stays; if another hdir rewrote the file meanwhile, nothing goes and it says so |
 | `r` | Read again |
 | `f` / Esc | Full screen on or off / clear the filter, leave the entry, close |
 
-With the log switched off the window says how to switch it on, and old entries stay readable. A file that cannot be read, or damaged lines in it, are said so and what can be read is shown. The failure box names the keys of this window when there is room.
+With the log switched off the window says how to switch it on, and old entries stay readable. A file that cannot be read, or damaged lines in it, are said so and what can be read is shown. Damaged lines stay until the file is cut back (its size limit) or cleared. A read that takes over 3 seconds is said to be slow and `r` starts another (at most 3 at once). The failure box names the keys of this window when there is room.
 
 - Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line. Past 550 entries or 2 MB it is cut to the newest 500 (at most 1 MB). When failures come faster than they can be written, one entry `N more not recorded` says how many; what is not written within 2 seconds at quit is dropped without a word.
-- Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
+- Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why, its folder and destination) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
 - Not written: passwords, environment variables, the text of a command. A program that did not start is named without its arguments (the folder is kept), or `?` when that cannot be told for sure. An unquoted path with spaces is cut at the first space (`C:\Program Files\...` gives `C:\Program`).
-- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded as they came: nothing in them is filtered.
+- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded too. When written and when read, the user part of a URL (`scheme://***@host`), the value after `=` or `:` of `password`, `passwd`, `token`, `secret`, `api_key` and `Authorization`, and a token of 12 characters or more after `Bearer ` are shown as `***`. A secret in another form is not filtered.
 - On a network home folder the lock may not work, and two hdir writing at once may lose an entry.
 - Only you can read it (macOS and Linux: file 0600, the `log` folder 0700). A symbolic link is not followed, and nothing is said when it cannot be written.
 - If the config folder is in a dotfiles repository or a synced folder, leave `log/` out (on Windows, `%APPDATA%` may be part of a roaming profile in a domain).

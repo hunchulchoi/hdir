@@ -31,6 +31,10 @@ pub struct Failure {
     /// The item of the box is this command line: the record names only its
     /// program.
     pub command: Option<String>,
+    /// The names of what it was about, for the record.
+    pub items: Vec<String>,
+    /// Their folder (and where to), for the record.
+    pub place: Option<String>,
 }
 
 impl Failure {
@@ -43,6 +47,8 @@ impl Failure {
             said_at_exit: false,
             server: None,
             command: None,
+            items: Vec::new(),
+            place: None,
         }
     }
 

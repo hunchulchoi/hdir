@@ -402,3 +402,134 @@ fn faillog_the_failure_box_names_the_window_when_there_is_room() {
         }
     });
 }
+
+fn question(e: &Env) -> String {
+    match &e.app.dialog {
+        Some((Dialog::Choice { message, .. }, _)) => message.join("\n"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn faillog_the_questions_say_what_will_go() {
+    with_lang(Lang::Ko, || {
+        let many: Vec<Entry> = (0..520).map(|n| entry(1, &format!("t{n}"), "x")).collect();
+        let mut e = env_with(&[]);
+        let text: String = many.iter().map(failure_log::line).collect();
+        fs::create_dir_all(failure_log::folder(e.cfg.path())).unwrap();
+        fs::write(failure_log::file(e.cfg.path()), text).unwrap();
+        e.app.panel_action(Action::FailureLog);
+        settle(&mut e.app);
+        press(&mut e.app, KeyCode::Char('c'));
+        assert!(question(&e).contains("520"), "{}", question(&e));
+        assert!(!question(&e).contains("거르기"));
+        press(&mut e.app, KeyCode::Esc);
+        type_text(&mut e.app, "/t1");
+        press(&mut e.app, KeyCode::Enter);
+        press(&mut e.app, KeyCode::Char('c'));
+        let q = question(&e);
+        assert!(
+            q.contains("거르기와 상관없이 모두") && q.contains("520"),
+            "{q}"
+        );
+        press(&mut e.app, KeyCode::Esc);
+        press(&mut e.app, KeyCode::F(8));
+        let q = question(&e);
+        assert!(q.contains("12-21 11:01"), "{q}");
+    });
+}
+
+fn draw_pane(pane: &mut crate::fail_view::FailPane, slow_after: Instant) -> String {
+    let theme = crate::theme::builtin("mdir").unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        crate::fail_view::render(f, area, pane, &theme, "", false, slow_after)
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    buf.content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>()
+        .replace(' ', "")
+}
+
+#[test]
+fn faillog_a_read_that_hangs_is_said_and_r_starts_only_a_few_more() {
+    use crate::fail_view::{Change, FailPane, MAX_THREADS, SLOW_AFTER};
+    with_lang(Lang::Ko, || {
+        let cfg = tempfile::tempdir().unwrap();
+        let threads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || threads.load(std::sync::atomic::Ordering::SeqCst);
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let hang = || {
+            let gate = gate.clone();
+            move || drop(gate.lock())
+        };
+        let t0 = Instant::now();
+        let mut pane = FailPane::new(Some(cfg.path().to_path_buf()), threads.clone());
+        pane.load(Change::None, hang(), t0);
+        assert!(!draw_pane(&mut pane, t0).contains("오래"));
+        let late = t0 + SLOW_AFTER;
+        assert!(draw_pane(&mut pane, late).contains("오래"));
+        for n in 1..10 {
+            let now = t0 + SLOW_AFTER * 2 * n;
+            pane.load(Change::None, hang(), now);
+        }
+        assert_eq!(count(), MAX_THREADS);
+        // another pane gets no more either
+        let mut other = FailPane::new(Some(cfg.path().to_path_buf()), threads.clone());
+        other.load(Change::None, hang(), t0);
+        assert_eq!(count(), MAX_THREADS);
+        drop(held);
+    });
+}
+
+#[cfg(unix)]
+fn fail_a_copy(dir: &Path, names: &[&str]) -> (Vec<String>, String) {
+    let cfg = tempfile::tempdir().unwrap();
+    let dst = dir.join("locked");
+    fs::create_dir_all(&dst).unwrap();
+    for n in names {
+        fs::write(dir.join(n), "x").unwrap();
+    }
+    let mut app = App::new(dir.to_path_buf(), dst.clone());
+    app.config_dir = Some(cfg.path().to_path_buf());
+    draw_text(&mut app, 120, 40);
+    for n in names {
+        let i = app.panels[0]
+            .entries
+            .iter()
+            .position(|x| x.name == *n)
+            .unwrap();
+        app.panels[0].cursor = i;
+        press(&mut app, KeyCode::Char(' '));
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o555)).unwrap();
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    let text = draw_text(&mut app, 120, 40);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(app.flush_failure_log(Duration::from_secs(600)));
+    let e = failure_log::read(cfg.path()).remove(0);
+    (e.details, text)
+}
+
+#[cfg(unix)]
+#[test]
+fn faillog_a_failed_copy_names_the_item_in_the_box_and_in_the_log() {
+    with_lang(Lang::Ko, || {
+        for names in [&["a b's 한글.pdf"][..], &["one.txt", "two.txt"]] {
+            let t = tempfile::tempdir().unwrap();
+            let (details, box_text) = fail_a_copy(t.path(), names);
+            let first = names[0];
+            assert!(details[0].starts_with(&format!("{first}: ")), "{details:?}");
+            assert!(box_text.contains(&format!("{first}: ")), "{box_text}");
+            assert!(details.last().unwrap().contains("locked"), "{details:?}");
+        }
+    });
+}

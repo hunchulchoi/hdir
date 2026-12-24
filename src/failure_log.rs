@@ -3,7 +3,11 @@
 //! it can be looked at later. It never leaves this computer.
 //!
 //! No password, environment or command text goes in: a program that did not
-//! start is named without its arguments ([`program_name`]).
+//! start is named without its arguments ([`program_name`]), and credentials in
+//! other text are masked ([`mask`]).
+//!
+//! Damaged lines are passed over and stay until the file is cut back or
+//! cleared.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -123,8 +127,94 @@ pub fn program_name(command: &str) -> String {
     }
 }
 
+const SECRET_KEYS: [&str; 6] = [
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "api_key",
+    "authorization",
+];
+const MASK: &str = "***";
+
+/// `text` without the credentials it shows: the user of a URL, what stands
+/// after `password=`, `token:` and the like, and a bearer token. A name that
+/// only holds such a word stays.
+pub fn mask(text: &str) -> String {
+    let mut out = text.to_string();
+    // scheme://user:password@host
+    let mut from = 0;
+    while let Some(at) = out[from..].find("://") {
+        let start = from + at + 3;
+        let end = out[start..]
+            .find(|c: char| c.is_whitespace() || "/?#\"'<>".contains(c))
+            .map_or(out.len(), |e| start + e);
+        if let Some(user) = out[start..end].rfind('@') {
+            out.replace_range(start..start + user, MASK);
+        }
+        from = start;
+    }
+    for key in SECRET_KEYS {
+        let mut from = 0;
+        // (ASCII lowercase: the places stay the same)
+        while let Some(at) = out.to_ascii_lowercase()[from..].find(key) {
+            let begin = from + at;
+            from = begin + key.len();
+            if let Some((start, end)) = secret_after(&out, begin, key) {
+                out.replace_range(start..end, MASK);
+            }
+        }
+    }
+    let mut from = 0;
+    while let Some(at) = out.to_ascii_lowercase()[from..].find("bearer ") {
+        let start = from + at + "bearer ".len();
+        let end = out[start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "._~+/=-".contains(c)))
+            .map_or(out.len(), |e| start + e);
+        // (shorter is a word or a file name)
+        if end - start >= 12 {
+            out.replace_range(start..end, MASK);
+        }
+        from = start;
+    }
+    out
+}
+
+/// The value given to the key at `begin`, if one is.
+fn secret_after(text: &str, begin: usize, key: &str) -> Option<(usize, usize)> {
+    let quote = ['"', '\''];
+    let mut rest = &text[begin + key.len()..];
+    // (`"token": …`)
+    rest = rest
+        .strip_prefix(quote)
+        .unwrap_or(rest)
+        .trim_start_matches(' ');
+    let separator = rest.chars().next().filter(|c| matches!(c, '=' | ':'))?;
+    // (`/a/token: no such file` is a path and what happened to it)
+    if separator == ':' && (text[..begin].ends_with(['/', '\\']) || text.contains("(os error ")) {
+        return None;
+    }
+    rest = rest[1..].trim_start_matches(' ');
+    let quoted = rest.chars().next().filter(|c| quote.contains(c));
+    if quoted.is_some() {
+        rest = &rest[1..];
+    }
+    let start = text.len() - rest.len();
+    let end = match quoted {
+        Some(q) => rest.find(q),
+        // the scheme and the credential
+        None if key == "authorization" => rest.find(quote),
+        None => rest.find(|c: char| c.is_whitespace() || "&;,\"'})".contains(c)),
+    };
+    let end = start + end.unwrap_or(rest.len());
+    (end > start).then_some((start, end))
+}
+
 /// `text` as one harmless line of at most `max` characters.
 fn tidy(text: &str, max: usize) -> String {
+    // (before the cut, which may take the `@` that tells a password)
+    let masked = mask(text);
+    let text = masked.as_str();
     let (kept, cut) = match text.char_indices().nth(max) {
         Some((at, _)) => (&text[..at], true),
         None => (text, false),
@@ -189,6 +279,7 @@ pub fn entry(failure: &Failure, program: &str, at: String) -> Entry {
         }
     }
     details.retain(|d| !d.is_empty());
+    name_items(failure, &summary, &mut details);
     let whole = Entry {
         at,
         version: crate::VERSION.to_string(),
@@ -200,6 +291,33 @@ pub fn entry(failure: &Failure, program: &str, at: String) -> Entry {
         server: failure.server.clone(),
     };
     tidied(whole, MAX_DETAILS, MAX_DETAIL_TOTAL)
+}
+
+/// Say in `details` what the failure was about, where they do not.
+fn name_items(failure: &Failure, summary: &str, details: &mut Vec<String>) {
+    let items = &failure.items;
+    if let Some(first) = items.first()
+        // (the server is shown with every entry that has one)
+        && failure.server.as_ref() != Some(first)
+        && !details
+            .first()
+            .is_some_and(|d| items.iter().any(|i| d.contains(i)))
+    {
+        let mut label = crate::dialog::middle(first, 60);
+        if items.len() > 1 {
+            let more = items.len() - 1;
+            label = crate::tr!("{label} 외 {more}개", "{label} and {more} more");
+        }
+        match details.first_mut() {
+            Some(d) => *d = format!("{label}: {d}"),
+            None if summary.contains(first.as_str()) => details.push(summary.to_string()),
+            None => details.push(format!("{label}: {summary}")),
+        }
+    }
+    if let Some(place) = &failure.place {
+        let place = crate::dialog::middle(place, 200);
+        details.push(crate::tr!("폴더: {place}", "Folder: {place}"));
+    }
 }
 
 /// The entry for `n` failures that had no room.
@@ -268,13 +386,72 @@ fn folder_to_write(config_dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// How much of the file a look took in, and how to tell that it is still the
+/// same file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Bytes up to the end of the last whole line.
+    len: u64,
+    head: u64,
+    tail: u64,
+    /// The inode (unix): a rewrite makes a new one.
+    id: u64,
+}
+
+/// The bytes a look at the beginning and the end compares.
+const PRINT: u64 = 64 * 1024;
+
+fn hash_at(file: &mut File, from: u64, len: u64) -> io::Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(len).read_to_end(&mut bytes)?;
+    let mut h = DefaultHasher::new();
+    h.write(&bytes);
+    Ok(h.finish())
+}
+
+/// The first `len` bytes of `file`.
+fn print_of(file: &mut File, len: u64) -> io::Result<Snapshot> {
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::ino(&file.metadata()?);
+    #[cfg(not(unix))]
+    let id = 0;
+    let part = len.min(PRINT);
+    Ok(Snapshot {
+        len,
+        head: hash_at(file, 0, part)?,
+        tail: hash_at(file, len - part, part)?,
+        id,
+    })
+}
+
+fn snapshot(file: &mut File) -> io::Result<Snapshot> {
+    let len = file.metadata()?.len();
+    let from = len.saturating_sub(PRINT);
+    file.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    file.take(len - from).read_to_end(&mut end)?;
+    let whole = match end.iter().rposition(|&b| b == b'\n') {
+        Some(at) => from + at as u64 + 1,
+        // one unfinished line, or one longer than this looks
+        None if from == 0 => 0,
+        None => len,
+    };
+    print_of(file, whole)
+}
+
 /// The record as it could be read.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// The newest first.
+    /// The newest first, at most [`MAX_ENTRIES`].
     pub entries: Vec<Entry>,
+    /// Entries in the file.
+    pub total: usize,
     /// Lines that are no entry.
     pub damaged: usize,
+    /// What a clear after this look may take.
+    pub seen: Snapshot,
     /// Why the file could not be read.
     pub problem: Option<String>,
 }
@@ -286,24 +463,29 @@ pub fn read(config_dir: &Path) -> Vec<Entry> {
 
 /// [`read`] with what was wrong with the file. Blocking.
 pub fn read_report(config_dir: &Path) -> Report {
-    let text = own_folder(config_dir)
+    let read = own_folder(config_dir)
         .and_then(|dir| crate::platform::open_source(&dir.join(FILE)))
         .and_then(|f| {
             let mut f = f.ok_or_else(|| io::Error::other("a link"))?;
             if !f.metadata()?.is_file() {
                 return Err(io::Error::other("not a file"));
             }
-            tail(&mut f)
+            // (first: what is written meanwhile must not count as seen)
+            let seen = snapshot(&mut f)?;
+            Ok((seen, tail(&mut f)?))
         });
-    match text {
-        Ok(text) => Report {
-            damaged: text
-                .lines()
-                .filter(|l| !l.trim().is_empty() && parse_line(l).is_none())
-                .count(),
-            entries: parse(&text),
-            problem: None,
-        },
+    match read {
+        Ok((seen, text)) => {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let total = lines.iter().filter(|l| parse_line(l).is_some()).count();
+            Report {
+                entries: parse(&text),
+                total,
+                damaged: lines.len() - total,
+                seen,
+                problem: None,
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Report::default(),
         Err(e) => Report {
             problem: Some(tidy(&e.to_string(), MAX_TITLE)),
@@ -312,11 +494,12 @@ pub fn read_report(config_dir: &Path) -> Report {
     }
 }
 
-/// Change the lines of the record with other hdir held off: `keep` gives the
-/// ones to stay, or `None` to leave the file as it is. Blocking.
+/// Change the record with other hdir held off: `change` gives the new text,
+/// or `None` to leave the file as it is. The file is never deleted (Windows
+/// keeps a deleted file that someone has open in the way). Blocking.
 fn rewrite(
     config_dir: &Path,
-    keep: impl FnOnce(Vec<&str>) -> Option<Vec<&str>>,
+    change: impl FnOnce(&mut File) -> io::Result<Option<String>>,
 ) -> io::Result<bool> {
     let dir = folder_to_write(config_dir)?;
     if !dir.is_dir() {
@@ -330,59 +513,55 @@ fn rewrite(
         Err(e) => return Err(e),
     }
     let mut file = open_own(&path, OpenOptions::new().read(true).write(true))?;
-    let text = tail(&mut file)?;
+    let text = change(&mut file)?;
     drop(file);
-    let Some(kept) = keep(text.lines().collect()) else {
+    let Some(text) = text else {
         return Ok(false);
     };
-    if kept.is_empty() {
-        std::fs::remove_file(&path)?;
-    } else {
-        let text: String = kept.iter().flat_map(|l| [l, "\n"]).collect();
-        crate::config::write_atomic(&path, &text).map_err(io::Error::other)?;
-    }
+    crate::config::write_atomic(&path, &text).map_err(io::Error::other)?;
     Ok(true)
 }
 
 /// Take one entry out; `false`: it was not there. Blocking.
 pub fn remove(config_dir: &Path, entry: &Entry) -> io::Result<bool> {
-    rewrite(config_dir, |mut lines| {
-        let at = lines
+    rewrite(config_dir, |file| {
+        // the whole file: what is not read for the list stays too
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.lines().collect();
+        let Some(at) = lines
             .iter()
-            .rposition(|l| parse_line(l).as_ref() == Some(entry))?;
+            .rposition(|l| parse_line(l).as_ref() == Some(entry))
+        else {
+            return Ok(None);
+        };
         lines.remove(at);
-        Some(lines)
+        Ok(Some(lines.iter().flat_map(|l| [l, "\n"]).collect()))
     })
 }
 
-/// Throw away what was `seen`, and what is older than it: an entry another
-/// hdir wrote since stays. Nothing seen: a file of damaged lines goes.
+/// Throw away what was in the file at the look `seen`; what was written since
+/// stays. `false`: the file was rewritten in between, so nothing is taken.
 /// Blocking.
-pub fn clear_seen(config_dir: &Path, seen: &[Entry]) -> io::Result<()> {
-    rewrite(config_dir, |mut lines| {
-        let last = lines
-            .iter()
-            .rposition(|l| parse_line(l).is_some_and(|e| seen.contains(&e)));
-        match last {
-            Some(at) => Some(lines.split_off(at + 1)),
-            None if lines.iter().all(|l| parse_line(l).is_none()) => Some(Vec::new()),
-            None => None,
+pub fn clear_seen(config_dir: &Path, seen: &Snapshot) -> io::Result<bool> {
+    let mut other = false;
+    rewrite(config_dir, |file| {
+        if file.metadata()?.len() < seen.len || print_of(file, seen.len)? != *seen {
+            other = true;
+            return Ok(None);
         }
-    })
-    .map(drop)
-}
-
-/// Throw the record away. Blocking.
-pub fn clear(config_dir: &Path) -> io::Result<()> {
-    let dir = folder_to_write(config_dir)?;
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let _lock = lock(&dir, LOCK_WAIT)?;
-    match std::fs::remove_file(dir.join(FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+        file.seek(SeekFrom::Start(seen.len))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut rest = String::from_utf8_lossy(&bytes).into_owned();
+        // what a crash left (nobody is writing: the lock is held)
+        if !rest.ends_with('\n') && !rest.contains('\n') && parse_line(&rest).is_none() {
+            rest.clear();
+        }
+        Ok(Some(rest))
+    })?;
+    Ok(!other)
 }
 
 /// Open a plain file of this user's alone, made if it is not there; a link
@@ -819,7 +998,6 @@ mod tests {
         let t = tempdir().unwrap();
         let cfg = t.path().join("설정 's'");
         assert_eq!(read(&cfg), []);
-        clear(&cfg).unwrap();
         for n in 1..=3 {
             append(&cfg, &sample(n)).unwrap();
         }
@@ -827,9 +1005,8 @@ mod tests {
             titles(&read(&cfg)),
             ["복사 실패 3", "복사 실패 2", "복사 실패 1"]
         );
-        clear(&cfg).unwrap();
+        clear_seen(&cfg, &read_report(&cfg).seen).unwrap();
         assert_eq!(read(&cfg), []);
-        assert!(!file(&cfg).exists());
     }
 
     #[test]
@@ -1125,28 +1302,198 @@ mod tests {
         }
     }
 
+    fn seen(dir: &Path) -> Snapshot {
+        read_report(dir).seen
+    }
+
     #[test]
     fn clearing_what_was_seen_keeps_what_came_after_it() {
         let t = tempdir().unwrap();
         for n in 1..=3 {
             append(t.path(), &sample(n)).unwrap();
         }
-        let seen = read(t.path());
+        let before = seen(t.path());
         append(t.path(), &sample(4)).unwrap();
-        clear_seen(t.path(), &seen).unwrap();
+        assert!(clear_seen(t.path(), &before).unwrap());
         assert_eq!(titles(&read(t.path())), ["복사 실패 4"]);
-        // nothing of what was seen is left: all of it is new
-        clear_seen(t.path(), &seen).unwrap();
+        // rewritten since: in doubt nothing goes
+        assert!(!clear_seen(t.path(), &before).unwrap());
         assert_eq!(titles(&read(t.path())), ["복사 실패 4"]);
-        clear_seen(t.path(), &read(t.path())).unwrap();
-        assert!(!file(t.path()).exists());
-        // a file of damaged lines only, nothing to have seen
+        assert!(clear_seen(t.path(), &seen(t.path())).unwrap());
+        // emptied, not deleted
+        assert_eq!(fs::read_to_string(file(t.path())).unwrap(), "");
+        // a file of damaged lines only
         fs::write(file(t.path()), "junk\n").unwrap();
-        clear_seen(t.path(), &[]).unwrap();
-        assert!(!file(t.path()).exists());
-        // but what another hdir wrote since an empty look stays
+        assert!(clear_seen(t.path(), &seen(t.path())).unwrap());
+        assert_eq!(read_report(t.path()).damaged, 0);
+        // nothing was seen: what came since stays
+        let none = seen(t.path());
         append(t.path(), &sample(5)).unwrap();
-        clear_seen(t.path(), &[]).unwrap();
+        clear_seen(t.path(), &none).unwrap();
         assert_eq!(titles(&read(t.path())), ["복사 실패 5"]);
+    }
+
+    #[test]
+    fn a_line_equal_to_a_seen_one_written_after_the_look_stays() {
+        let t = tempdir().unwrap();
+        for _ in 0..2 {
+            append(t.path(), &sample(1)).unwrap();
+        }
+        let before = seen(t.path());
+        append(t.path(), &sample(1)).unwrap();
+        assert!(clear_seen(t.path(), &before).unwrap());
+        assert_eq!(read(t.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_cut_by_another_hdir_in_between_keeps_everything() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        // equal lines: the cut file starts as the old one did
+        let old = line(&sample(1)).repeat(MAX_ENTRIES + SLACK);
+        fs::write(file(t.path()), old).unwrap();
+        let before = seen(t.path());
+        append(t.path(), &sample(1)).unwrap();
+        assert!(!clear_seen(t.path(), &before).unwrap());
+        assert_eq!(read(t.path()).len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_half_line_at_the_end_does_not_outlive_a_clear() {
+        let t = tempdir().unwrap();
+        append(t.path(), &sample(1)).unwrap();
+        let mut text = fs::read_to_string(file(t.path())).unwrap();
+        text.push_str("{\"at\":\"t\",\"ti");
+        fs::write(file(t.path()), text).unwrap();
+        assert!(clear_seen(t.path(), &seen(t.path())).unwrap());
+        assert_eq!(fs::read_to_string(file(t.path())).unwrap(), "");
+    }
+
+    #[test]
+    fn the_report_counts_every_entry_a_clear_would_take() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        let old: String = (0..MAX_ENTRIES + SLACK).map(|n| line(&sample(n))).collect();
+        fs::write(file(t.path()), old).unwrap();
+        let r = read_report(t.path());
+        assert_eq!(
+            (r.entries.len(), r.total),
+            (MAX_ENTRIES, MAX_ENTRIES + SLACK)
+        );
+    }
+
+    #[test]
+    fn removing_from_a_file_larger_than_is_read_keeps_its_head() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        let mut old = "x".repeat(MAX_READ as usize + 10);
+        old.push('\n');
+        old.push_str(&line(&sample(1)));
+        old.push_str(&line(&sample(2)));
+        fs::write(file(t.path()), &old).unwrap();
+        assert!(remove(t.path(), &sample(2)).unwrap());
+        let now = fs::read_to_string(file(t.path())).unwrap();
+        assert_eq!(now.len(), old.len() - line(&sample(2)).len());
+    }
+
+    #[test]
+    fn credentials_are_masked_when_written_and_when_read() {
+        let cases = [
+            ("https://u:s3cret@host/x", "https://***@host/x"),
+            (
+                "sftp://s3cret@host:22: refused",
+                "sftp://***@host:22: refused",
+            ),
+            (
+                "git clone https://a@b:s3cret@host/r.git",
+                "git clone https://***@host/r.git",
+            ),
+            ("?user=a&password=s3cret&x=1", "?user=a&password=***&x=1"),
+            ("PASSWD=s3cret; next", "PASSWD=***; next"),
+            ("access_token=s3cret, then", "access_token=***, then"),
+            (
+                "client_secret = \"s3 cret\" end",
+                "client_secret = \"***\" end",
+            ),
+            ("{\"api_key\": \"s3cret\"}", "{\"api_key\": \"***\"}"),
+            ("token: s3cret", "token: ***"),
+            ("Authorization: Basic s3cret==", "Authorization: ***"),
+            (
+                "-H 'authorization: token s3cret' x",
+                "-H 'authorization: ***' x",
+            ),
+            ("sent Bearer s3cret.abc.defghij ok", "sent Bearer *** ok"),
+            // file names stay as they are
+            (
+                "token.txt: Permission denied",
+                "token.txt: Permission denied",
+            ),
+            ("비밀번호.xlsx: busy", "비밀번호.xlsx: busy"),
+            (
+                "/a/secret: Permission denied",
+                "/a/secret: Permission denied",
+            ),
+            (
+                "password-list, secret_santa.doc",
+                "password-list, secret_santa.doc",
+            ),
+            ("Bearer bonds.pdf", "Bearer bonds.pdf"),
+            ("http://host/a@b", "http://host/a@b"),
+            ("password=", "password="),
+            // a file of that name and why it failed
+            (
+                "token: Permission denied (os error 13)",
+                "token: Permission denied (os error 13)",
+            ),
+        ];
+        for (raw, want) in cases {
+            let f = Failure::new(raw, raw, vec![raw.into()]).note(raw);
+            let e = entry(&f, "hdir", "t".into());
+            for got in [
+                &e.title,
+                &e.summary,
+                &e.details[0],
+                e.note.as_ref().unwrap(),
+            ] {
+                assert_eq!(got, want, "{raw}");
+            }
+            // a file written before this
+            let mut old = e.clone();
+            old.details = vec![raw.into()];
+            old.server = Some(raw.into());
+            let read = parse(&line(&old));
+            assert_eq!(read[0].details, [want], "{raw}");
+            assert_eq!(read[0].server.as_deref(), Some(want), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_entry_names_what_it_was_about() {
+        let about = |details: Vec<&str>, items: &[&str]| {
+            let mut f = Failure::new("t", "요약", details.into_iter().map(String::from).collect());
+            f.items = items.iter().map(|s| s.to_string()).collect();
+            entry(&f, "hdir", "t".into()).details
+        };
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            assert_eq!(about(vec!["no", "x"], &["a.pdf"]), ["a.pdf: no", "x"]);
+            assert_eq!(about(vec!["a.pdf: no"], &["a.pdf"]), ["a.pdf: no"]);
+            assert_eq!(about(vec!["no"], &["a", "b", "c"]), ["a 외 2개: no"]);
+            assert_eq!(about(vec![], &["a.pdf"]), ["a.pdf: 요약"]);
+            let long = "가".repeat(200) + ".pdf";
+            let got = about(vec!["no"], &[&long]);
+            assert!(
+                got[0].contains('…') && got[0].ends_with(".pdf: no"),
+                "{got:?}"
+            );
+            assert!(got[0].chars().count() < 80, "{got:?}");
+        });
+        let mut f = Failure::new("t", "s", vec!["no".into()]);
+        f.items = vec!["host".into()];
+        f.server = Some("host".into());
+        f.place = Some("/a → /b".into());
+        let got = entry(&f, "hdir", "t".into()).details;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], "no");
+        assert!(got[1].ends_with("/a → /b"), "{got:?}");
     }
 }

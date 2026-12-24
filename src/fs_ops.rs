@@ -1229,21 +1229,17 @@ fn copy_entry(
 }
 
 /// Why the top-level source `top` failed, with the item that did: one inside
-/// it, or `top` when it was `one_of` several. A single item is what was asked
-/// for, and is not named.
-fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path, one_of: usize) -> String {
+/// it, or `top` itself.
+fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
     let why = e.to_string();
     let at = failed_at.unwrap_or(top);
-    if at == top && one_of < 2 {
-        return why;
-    }
     let base = top.parent().unwrap_or(top);
     let inside = at.strip_prefix(base).unwrap_or(at);
     let says_it = |c: &(dyn std::error::Error + Send + Sync + 'static)| c.is::<CleanupFailed>();
     if e.get_ref().is_some_and(says_it) {
         return why;
     }
-    let inside = crate::dialog::clean(&inside.display().to_string());
+    let inside = crate::dialog::middle(&inside.display().to_string(), 80);
     format!("{inside}: {why}")
 }
 
@@ -1403,7 +1399,7 @@ fn copy_loop(
             Ok(step) => step,
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
-                let why = failed_why(&e, acc.failed_at.as_deref(), src, sources.len());
+                let why = failed_why(&e, acc.failed_at.as_deref(), src);
                 return Ok(OpOutcome::Failed(why));
             }
         };
@@ -1548,7 +1544,7 @@ fn move_loop(
             Ok(step) => step,
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
-                let why = failed_why(&e, acc.failed_at.as_deref(), src, sources.len());
+                let why = failed_why(&e, acc.failed_at.as_deref(), src);
                 outcome = OpOutcome::Failed(why);
                 break;
             }
@@ -2755,7 +2751,7 @@ mod tests {
             &mut ctl(),
             &denied,
         ));
-        assert_eq!(e, "permission denied");
+        assert_eq!(e, "f: permission denied");
         assert!(src.exists());
     }
 
@@ -2939,19 +2935,17 @@ mod tests {
     #[test]
     fn a_short_name_is_named_although_the_error_holds_the_same_letters() {
         let full = io::Error::other("No space left on device (os error 28)");
-        let why = |e: &io::Error, name: &str, n| failed_why(e, None, &Path::new("d").join(name), n);
-        assert_eq!(why(&full, "2", 3), format!("2: {full}"));
-        assert_eq!(why(&full, "a", 3), format!("a: {full}"));
-        assert_eq!(why(&full, "2", 1), full.to_string());
+        let why = |e: &io::Error, name: &str| failed_why(e, None, &Path::new("d").join(name));
+        assert_eq!(why(&full, "2"), format!("2: {full}"));
+        assert_eq!(why(&full, "a"), format!("a: {full}"));
         // a name cannot write over the screen
-        assert!(why(&full, "x\u{1b}[2J\ny", 2).starts_with("x?[2J?y: "));
+        assert!(why(&full, "x\u{1b}[2J\ny").starts_with("x?[2J?y: "));
         // this one says the path itself
         let left = io::Error::other(CleanupFailed(PathBuf::from("d/x"), String::new()));
-        assert_eq!(why(&left, "x", 2), left.to_string());
+        assert_eq!(why(&left, "x"), left.to_string());
     }
 
-    /// One item: the user knows which. Of several, the one that failed is
-    /// named.
+    /// The one that failed is named, also when it was the only one.
     #[cfg(unix)]
     #[test]
     fn of_several_items_the_one_that_failed_is_named() {
@@ -2973,7 +2967,7 @@ mod tests {
                 }
             };
             assert!(failed(&all).starts_with("b: "), "{}", failed(&all[1..]));
-            assert!(!failed(&all[1..2]).starts_with("b: "));
+            assert!(failed(&all[1..2]).starts_with("b: "));
         }
     }
 

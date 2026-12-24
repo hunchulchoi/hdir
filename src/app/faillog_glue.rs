@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::fail_view::{self, Change, FailPane, Outcome};
-use crate::failure_log::Entry;
+use crate::failure_log::{Entry, Snapshot};
 use crate::i18n::t;
 use crate::toolwin::Kind;
 
@@ -25,7 +25,7 @@ impl App {
         self.services = None;
         self.close_cron();
         self.git = None;
-        let mut pane = FailPane::new(self.config_dir.clone());
+        let mut pane = FailPane::new(self.config_dir.clone(), Arc::clone(&self.faillog_threads));
         pane.full = self.tool_sizes.full(Kind::FailureLog);
         self.faillog = Some(pane);
         self.load_faillog(Change::None);
@@ -35,13 +35,14 @@ impl App {
     /// open.
     pub(super) fn load_faillog(&mut self, change: Change) {
         let wait = self.failure_log.waiter(UNWRITTEN_WAIT);
+        let now = (self.mono)();
         if let Some(pane) = self.faillog.as_mut()
-            && !pane.load(change, wait)
+            && !pane.load(change, wait, now)
         {
             self.status = Some(
                 t(
-                    "앞의 지우기가 아직 끝나지 않음",
-                    "The last removal is still running",
+                    "앞의 읽기·지우기가 아직 끝나지 않음",
+                    "The last read or removal is still running",
                 )
                 .into(),
             );
@@ -62,19 +63,37 @@ impl App {
             Outcome::Copy(text) => {
                 self.copy_raw_text(&text, t("실패 기록 복사", "Failure log copied").into());
             }
-            Outcome::AskClear(seen) => {
-                let n = seen.len();
-                let message = crate::tr!(
-                    "실패 기록 {n}건을 모두 지움 (되돌릴 수 없음)",
-                    "Remove all {n} entries of the log (no undo)"
-                );
+            Outcome::AskClear {
+                seen,
+                total,
+                damaged,
+                filtered,
+            } => {
+                let what = if total == 0 {
+                    crate::tr!(
+                        "읽을 수 없는 줄 {damaged}개를 지움",
+                        "Remove {damaged} damaged line(s)"
+                    )
+                } else if filtered {
+                    crate::tr!(
+                        "거르기와 상관없이 모두 {total}건을 지움",
+                        "Remove all {total}, whatever the filter shows"
+                    )
+                } else {
+                    crate::tr!(
+                        "실패 기록 {total}건을 모두 지움",
+                        "Remove all {total} entries of the log"
+                    )
+                };
+                let message = crate::tr!("{what} (되돌릴 수 없음)", "{what} (no undo)");
                 self.ask_faillog(message, PendingAction::FailLogClear(seen), key.code);
             }
             Outcome::AskRemove(entry) => {
                 let title = crate::compare_view::sanitize(&entry.title);
+                let at = fail_view::short_time(&entry.at);
                 let message = crate::tr!(
-                    "기록 한 건을 지움: {title}",
-                    "Remove one entry of the log: {title}"
+                    "{at} {title} 기록 한 건을 지움",
+                    "Remove the entry of {at}: {title}"
                 );
                 self.ask_faillog(message, PendingAction::FailLogRemove(entry), key.code);
             }
@@ -101,7 +120,7 @@ impl App {
         self.load_faillog(Change::Remove(entry));
     }
 
-    pub(super) fn clear_failures(&mut self, seen: Vec<Entry>) {
+    pub(super) fn clear_failures(&mut self, seen: Snapshot) {
         self.load_faillog(Change::Clear(seen));
     }
 
@@ -109,8 +128,9 @@ impl App {
         let Some(pane) = self.faillog.as_mut() else {
             return false;
         };
+        let slow = pane.turned_slow((self.mono)());
         let done = pane.tick();
-        let changed = done.is_some();
+        let changed = done.is_some() || slow;
         if let Some(Some(why)) = done {
             self.status = Some(crate::tr!(
                 "실패 기록을 지우지 못함: {why}",
@@ -146,8 +166,9 @@ impl App {
         hint: &str,
     ) {
         let off = !self.settings.failure_log;
+        let now = (self.mono)();
         if let Some(p) = self.faillog.as_mut() {
-            fail_view::render(frame, area, p, &self.theme, hint, off);
+            fail_view::render(frame, area, p, &self.theme, hint, off, now);
         }
     }
 }

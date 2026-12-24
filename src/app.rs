@@ -410,7 +410,7 @@ pub enum PendingAction {
     },
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
-    FailLogClear(Vec<crate::failure_log::Entry>),
+    FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and
     /// which settings were shown.
@@ -2049,6 +2049,8 @@ pub struct App {
     hangul_notice: Option<HangulNotice>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
+    /// Workers on the failure log alive, also of closed windows.
+    faillog_threads: Arc<std::sync::atomic::AtomicUsize>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
     fail_box: crate::fail_box::FailBox,
     /// The undo that runs only answers that it cannot be done.
@@ -2757,6 +2759,7 @@ impl App {
             hangul_notice: None,
             fail_box: Default::default(),
             faillog: None,
+            faillog_threads: Default::default(),
             launch_failures: Default::default(),
             failure_log: Default::default(),
             undo_refused: false,
@@ -7266,7 +7269,8 @@ impl App {
         };
         let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(&text));
         if !clean {
-            self.record_failure(&Failure::new(pack_failed_title(), text, Vec::new()));
+            let failure = Failure::new(pack_failed_title(), text, Vec::new());
+            self.record_failure(&fail_glue::about(failure, &[pk.dest], ""));
         }
         clean
     }
@@ -10454,6 +10458,7 @@ impl App {
                 (tasks::State::Failed, m.into())
             }
         };
+        let what = row.what.clone();
         self.queue.record(
             row.id,
             tasks::Kind::Perm,
@@ -10477,7 +10482,11 @@ impl App {
             None => msg,
         };
         if matches!(state, tasks::State::Failed | tasks::State::Partial) {
+            let unnamed = details.is_empty();
             let mut failure = Failure::new(fail_glue::perm_failed_title(), msg.clone(), details);
+            if unnamed {
+                failure.items = vec![what];
+            }
             if state == tasks::State::Partial {
                 failure = failure.note(crate::i18n::t(
                     "일부만 처리되었을 수 있음",
@@ -10808,7 +10817,8 @@ impl App {
             }
             Err(e) => {
                 let msg = crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}");
-                self.tell_failure(Failure::new(pack_failed_title(), msg.clone(), Vec::new()));
+                let failure = Failure::new(pack_failed_title(), msg.clone(), Vec::new());
+                self.tell_failure(fail_glue::about(failure, &[dest], ""));
                 self.status = Some(msg);
             }
         }
@@ -10845,7 +10855,8 @@ impl App {
             left,
         );
         if matches!(state, tasks::State::Failed | tasks::State::Partial) {
-            self.tell_failure(Failure::new(pack_failed_title(), msg.clone(), Vec::new()));
+            let failure = Failure::new(pack_failed_title(), msg.clone(), Vec::new());
+            self.tell_failure(fail_glue::about(failure, &[dest], ""));
         }
         self.status = Some(msg);
         true
@@ -12291,6 +12302,7 @@ impl App {
                         details,
                     );
                     // the kept copy is named again at exit
+                    failure.items = vec![name.clone()];
                     failure.said_at_exit = d.kept.is_some();
                     failure.server = Some(session.name.clone());
                     failures.push(failure);
@@ -14819,7 +14831,7 @@ impl App {
                     let n = paths.len();
                     let mut details = vec![e.clone()];
                     details.extend(paths.iter().map(|p| p.display().to_string()));
-                    self.tell_failure(
+                    let failure = fail_glue::about(
                         Failure::new(
                             crate::i18n::t("원격 영구 삭제 실패", "Remote delete failed"),
                             crate::tr!("지우려던 항목 {n}개", "{n} items were to be deleted"),
@@ -14833,7 +14845,10 @@ impl App {
                             .location
                             .session()
                             .map(|s| s.name.clone())),
+                        &paths,
+                        "",
                     );
+                    self.tell_failure(failure);
                 }
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -15426,7 +15441,8 @@ impl App {
         self.reload_both();
         let label = self.queue.get(job.id).map_or("", |j| j.meta.kind.label());
         if let Some(failure) = fail_glue::job_failure(job.kind, label, &report, &status) {
-            self.tell_failure(failure.on(host));
+            let failure = self.about_job(job.id, failure.on(host));
+            self.tell_failure(failure);
         }
         self.status = Some(status);
         self.pump_queue();
