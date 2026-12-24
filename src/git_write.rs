@@ -38,7 +38,7 @@ pub struct Consent {
     /// name, and of a known kind of command what it starts (see [`told`]).
     /// Nothing else of a value, it may be a secret.
     pub settings: Vec<String>,
-    /// The commit that brings other hooks, in short.
+    /// The commit that may bring other hooks, in short: the yes is for once.
     pub with: Option<String>,
 }
 
@@ -52,8 +52,8 @@ pub struct Commands {
     /// No hook, filter or other command runs, as far as can be told: what is
     /// written then is git's own.
     pub only_git: bool,
-    /// The folder of the hooks; `None`: the user's own, for every repository.
-    pub hooks_at: Option<PathBuf>,
+    /// The folder of the hooks, also when they are the user's own.
+    pub hooks_at: PathBuf,
 }
 
 /// What git would run of the repository itself in a write (`None`: nothing),
@@ -86,6 +86,7 @@ pub fn judge(
         .iter()
         .rfind(|s| s.key.eq_ignore_ascii_case(b"core.hookspath"));
     let at = hooks_folder(&repo.top, &at.out, set)?;
+    commands.hooks_at.clone_from(&at);
     let hooks = if set.is_some_and(|set| is_the_users(set, &repo.top, &at)) {
         Vec::new()
     } else if on_another_server(&at, &repo.top) {
@@ -94,7 +95,6 @@ pub fn judge(
             "the hooks folder is on another computer",
         )));
     } else {
-        commands.hooks_at = Some(at.clone());
         hooks(&at, stop)?
     };
     if settings.is_empty() && hooks.is_empty() {
@@ -485,7 +485,7 @@ fn commands(settings: &[Setting], top: &Path) -> Commands {
         lines,
         top: top.to_path_buf(),
         only_git,
-        hooks_at: None,
+        hooks_at: PathBuf::new(),
     }
 }
 

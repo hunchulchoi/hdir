@@ -339,23 +339,19 @@ pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
     a
 }
 
-/// The paths that differ between two commits, in `first` (a file or folder
-/// at the top, in whatever case).
-pub fn between_args(top: &Path, old: &Oid, new: &Oid, first: &[u8]) -> Vec<OsString> {
+/// Says something when a branch or a tag has `commit`.
+pub fn holds_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
     a.extend(words([
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        "--no-renames",
-        "--ignore-submodules=none",
-        old.as_str(),
-        new.as_str(),
-        "--",
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        commit.as_str(),
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
     ]));
-    let spec = [b":(top,icase,literal)", first].concat();
-    a.push(crate::platform::os_from_bytes(spec));
     a
 }
 

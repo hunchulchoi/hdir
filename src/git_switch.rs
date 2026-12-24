@@ -4,7 +4,7 @@
 //! tree are those of the other branch when git runs them.
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::git::{self, Branch, Oid};
 use crate::git_do::{Allowed, End, Order, Progress, Ran, Verb, Writer, locked, not_done};
@@ -12,7 +12,7 @@ use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_trust::Seal;
 use crate::git_write::{self, Commands, Consent};
 use crate::i18n::t;
-use crate::platform::{os_bytes, os_from_bytes};
+use crate::platform::os_from_bytes;
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +29,10 @@ pub struct Switched {
     pub name: String,
     /// The branch was made for it.
     pub made: bool,
-    /// git did not end well all the same: a hook after it failed, or it was
-    /// stopped there.
+    /// The commit that was left, when no branch has it.
+    pub left: Option<Oid>,
+    /// Not all is well: a hook after it failed, git was stopped there, or it
+    /// said something (a file that it could not write).
     pub ill: Option<End>,
 }
 
@@ -38,7 +40,7 @@ pub struct Switched {
 struct Plan {
     /// The whole name HEAD is to have then.
     head: Vec<u8>,
-    /// The commit whose files come, when that is known to be another one.
+    /// The commit whose files come (a new branch here writes none).
     brings: Option<Oid>,
     args: Vec<OsString>,
 }
@@ -118,7 +120,15 @@ fn plan(reader: &Reader, repo: &Repo, to: &To, stop: Stop) -> Result<Result<Plan
     let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
     // With `-q` git does not look into the submodules for its report: their
     // own settings would run programs nobody was asked about (measured).
-    args.extend(["switch", "-q", "--no-guess", "--no-recurse-submodules"].map(OsString::from));
+    // (an ignored file may be the only copy: git would write over it)
+    let options = [
+        "switch",
+        "-q",
+        "--no-guess",
+        "--no-recurse-submodules",
+        "--no-overwrite-ignore",
+    ];
+    args.extend(options.map(OsString::from));
     let taken = |name: &[u8]| {
         End::Refused(crate::tr!(
             "같은 이름의 브랜치가 이미 있음: {}",
@@ -192,97 +202,90 @@ fn plan(reader: &Reader, repo: &Repo, to: &To, stop: Stop) -> Result<Result<Plan
     Ok(Ok(Plan { head, brings, args }))
 }
 
-/// `path` with its links followed, as far as it is there.
-fn real(path: &Path) -> PathBuf {
-    let there = path.ancestors().find_map(|p| p.canonicalize().ok());
-    there.unwrap_or_else(|| path.to_path_buf())
-}
-
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.is_symlink())
-}
-
-/// Where the hooks are in the work tree.
-#[derive(Debug, PartialEq, Eq)]
-enum Lies {
-    Outside,
-    /// In this folder, which no link leads to.
-    In(PathBuf),
-    /// Somewhere that a commit may change.
-    Somewhere,
-}
-
-fn lies(at: &Path, top: &Path) -> Lies {
-    // a link is the way into the work tree, or a file of it
-    let linked = std::fs::read_dir(at).is_ok_and(|all| all.flatten().any(|e| is_link(&e.path())));
-    if linked {
-        return Lies::Somewhere;
-    }
-    let Ok(rel) = at.strip_prefix(top) else {
-        return match real(at).starts_with(real(top)) {
-            true => Lies::Somewhere,
-            false => Lies::Outside,
-        };
+/// Does the way to `path` lead through the work tree, or to a file of it? A
+/// switch may put anything there, also what is not there yet: links are
+/// followed by hand, one to nothing too. What git writes is not worked out
+/// (replaced objects, a missing index and sparse rules all change that), so
+/// `true` when it cannot be told. git's own `.git` at the top is not of it.
+fn in_the_tree(path: &Path, top: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Ok(top) = top.canonicalize() else {
+        return true;
     };
-    let mut path = top.to_path_buf();
-    for part in rel.components() {
-        path.push(part);
-        if !matches!(part, Component::Normal(_)) || is_link(&path) {
-            return Lies::Somewhere;
+    let mut rest: Vec<PathBuf> = Vec::new();
+    let ahead = |rest: &mut Vec<PathBuf>, path: &Path| {
+        rest.extend(
+            path.components()
+                .rev()
+                .map(|c| PathBuf::from(c.as_os_str())),
+        );
+    };
+    ahead(&mut rest, path);
+    let (mut at, mut links) = (PathBuf::new(), 0);
+    while let Some(part) = rest.pop() {
+        if part.as_os_str() == ".." {
+            at.pop();
+        } else {
+            at.push(&part);
+        }
+        // (`C:` alone is the folder one is in there, not a place)
+        if !at.has_root() {
+            continue;
+        }
+        match at.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                // (the link itself is a file that git may write)
+                if below(&at, &top) {
+                    return true;
+                }
+                let Ok(to) = std::fs::read_link(&at) else {
+                    return true;
+                };
+                links += 1;
+                if links > 40 {
+                    return true;
+                }
+                at.pop();
+                ahead(&mut rest, &to);
+                continue;
+            }
+            // (one name for it: git knows the short ones of Windows, and
+            // other cases)
+            Ok(_) => match at.canonicalize() {
+                Ok(real) => at = real,
+                Err(_) => return true,
+            },
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+            Err(_) => return true,
+        }
+        if below(&at, &top) {
+            return true;
         }
     }
-    let mut parts = rel.components().map(|c| c.as_os_str());
-    // git puts nothing of a commit there
-    if parts.any(|c| c.eq_ignore_ascii_case(".git")) {
-        return Lies::Outside;
+    at == top
+}
+
+/// Is `at` a file or folder that a commit may have? (`top` is not.)
+fn below(at: &Path, top: &Path) -> bool {
+    let first = at.strip_prefix(top).map(|rel| rel.components().next());
+    matches!(first, Ok(Some(part)) if part.as_os_str() != ".git")
+}
+
+/// Can a switch change the hooks in the folder `at`?
+fn hooks_change(at: &Path, top: &Path) -> bool {
+    if in_the_tree(at, top) {
+        return true;
     }
-    // (another spelling of a name can be the same file: of ASCII only the
-    // case, which is not looked at)
-    match rel.to_str() {
-        Some(rel) if !rel.is_empty() && rel.is_ascii() => Lies::In(rel.into()),
-        _ => Lies::Somewhere,
+    match std::fs::read_dir(at) {
+        // (not there: nothing puts one there)
+        Err(_) => false,
+        Ok(mut all) => all.any(|e| e.map_or(true, |e| in_the_tree(&e.path(), top))),
     }
 }
 
-/// Would the hooks in the folder `at` be others with the files of `new`?
-fn other_hooks(
-    reader: &Reader,
-    repo: &Repo,
-    at: &Path,
-    new: &Oid,
-    stop: Stop,
-) -> Result<bool, Trouble> {
-    let folder = match lies(at, &repo.top) {
-        Lies::Outside => return Ok(false),
-        Lies::Somewhere => return Ok(true),
-        Lies::In(folder) => folder,
-    };
-    let old = match reader.ok(&git::head_args(&repo.top), PLAIN, stop) {
-        // (no commit yet)
-        Err(Trouble::Failed(_)) => return Ok(true),
-        done => Oid::parse(done?.out.split(|b| *b == b'\n').next().unwrap_or_default()),
-    };
-    let Some(old) = old else {
-        return Ok(true);
-    };
-    let parts = folder.components().map(|c| os_bytes(c.as_os_str()));
-    let parts: Vec<_> = parts.map(|p| p.to_ascii_lowercase()).collect();
-    let args = git::between_args(&repo.top, &old, new, &parts[0]);
-    let done = reader.ok(&args, PLAIN, stop)?;
-    // below the folder, or in place of one that it is in
-    let touches = |path: &[u8]| {
-        let path = path.to_ascii_lowercase();
-        path.split(|b| *b == b'/')
-            .zip(&parts)
-            .all(|(a, b)| a == &b[..])
-    };
-    let mut paths = done.out.split(|b| *b == 0).filter(|p| !p.is_empty());
-    Ok(done.truncated || paths.any(touches))
-}
-
-/// What to ask about, as [`git_write::judge`] says it. Hooks that come with
-/// the files of `new` cannot be shown before: the yes is for that commit,
-/// whose content never changes.
+/// What to ask about, as [`git_write::judge`] says it. Hooks that may come
+/// with the files of `new` cannot be shown before, and are not known the next
+/// time either: the yes is for this once ([`Order::once`]).
 fn judge(
     reader: &Reader,
     repo: &Repo,
@@ -290,12 +293,10 @@ fn judge(
     stop: Stop,
 ) -> Result<(Option<Consent>, Commands), Trouble> {
     let (consent, mut commands) = git_write::judge(reader, repo, stop)?;
-    let (Some(new), Some(at)) = (new, commands.hooks_at.clone()) else {
+    let at = commands.hooks_at.clone();
+    let Some(new) = new.filter(|_| hooks_change(&at, &repo.top)) else {
         return Ok((consent, commands));
     };
-    if !other_hooks(reader, repo, &at, new, stop)? {
-        return Ok((consent, commands));
-    }
     commands.only_git = false;
     let mut consent = consent.unwrap_or_else(|| Consent {
         own: repo.own.clone(),
@@ -308,6 +309,26 @@ fn judge(
     consent.seal = consent.seal.with(new.as_str());
     consent.with = Some(new.short().into());
     Ok((Some(consent), commands))
+}
+
+/// The commit HEAD is at, when it is on no branch and none has that commit
+/// (or that is not known): after a switch only the reflog does.
+fn alone(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Oid>, Trouble> {
+    if head(reader, repo).is_some() {
+        return Ok(None);
+    }
+    let oid = match reader.ok(&git::head_args(&repo.top), PLAIN, stop) {
+        Err(Trouble::Failed(_)) => None,
+        done => Oid::parse(done?.out.split(|b| *b == b'\n').next().unwrap_or_default()),
+    };
+    let Some(oid) = oid else {
+        return Ok(None);
+    };
+    match reader.ok(&git::holds_args(&repo.top, &oid), PLAIN, stop) {
+        Err(Trouble::Stopped) => Err(Trouble::Stopped),
+        Ok(done) if !done.out.is_empty() => Ok(None),
+        _ => Ok(Some(oid)),
+    }
 }
 
 impl Order {
@@ -352,7 +373,8 @@ impl Writer {
         }
         let (consent, commands) = judge(reader, repo, plan.brings.as_ref(), stop)?;
         if let Some(consent) = consent
-            && !allowed(&consent.seal)
+            && order.once.as_ref() != Some(&consent.seal)
+            && (consent.with.is_some() || !allowed(&consent.seal))
         {
             return Ok(End::AskRun(Box::new(consent)));
         }
@@ -360,35 +382,49 @@ impl Writer {
         if let Some(end) = locked(&lock) {
             return Ok(end);
         }
+        let left = match &plan.brings {
+            Some(_) => alone(reader, repo, stop)?,
+            None => None,
+        };
         let ran = self.run(&plan.args, progress)?;
-        Ok(after(reader, repo, &plan, to, ran, &commands))
+        Ok(match after(reader, repo, &plan, to, ran, &commands) {
+            End::Switched(done) => End::Switched(Box::new(Switched { left, ..*done })),
+            end => end,
+        })
     }
 }
 
 /// What came of it. The hook after a switch runs when it is done, and git
 /// ends as that does: only HEAD tells.
 fn after(reader: &Reader, repo: &Repo, plan: &Plan, to: &To, ran: Ran, commands: &Commands) -> End {
-    let clean = ran.code == Some(0) && !ran.stopped;
-    let there = clean || head(reader, repo).as_ref() == Some(&plan.head);
+    let done = ran.code == Some(0) && !ran.stopped;
+    // git ends well also when it could not write a file
+    let clean = done && !ran.tells(commands.only_git);
+    let there = done || head(reader, repo).as_ref() == Some(&plan.head);
     // git leaves all as it was then
     let kept = ran.code == Some(1) && !ran.stopped;
     let ill = (!clean).then(|| not_done(&repo.own.join("index.lock"), ran, commands));
     match ill {
         Some(mut end) if !there => {
-            if kept && let End::Failed { said, .. } = &mut end {
-                said.push(
-                    t(
-                        "바꾼 파일을 덮어쓰게 되면 git이 전환하지 않습니다. 먼저 커밋하거나 터미널에서 git stash 하세요.",
-                        "git does not switch when that would overwrite changed files. Commit them first, or use git stash in a terminal.",
-                    )
-                    .into(),
-                );
+            if let End::Failed { said, .. } = &mut end {
+                said.push(match kept {
+                    true => t(
+                        "바꾼 파일이나 git이 무시하는 파일을 덮어쓰게 되면 전환하지 않습니다. 먼저 커밋하거나 옮기거나, 터미널에서 git stash 하세요.",
+                        "There is no switch that would overwrite changed or ignored files. Commit or move them first, or use git stash in a terminal.",
+                    ),
+                    false => t(
+                        "파일은 이미 바뀌었을 수 있습니다. 변경 목록(g)을 보세요.",
+                        "Files may have changed already: look at the changes (g).",
+                    ),
+                }
+                .into());
             }
             end
         }
         ill => End::Switched(Box::new(Switched {
             name: String::from_utf8_lossy(short(&plan.head)).into_owned(),
             made: !matches!(to, To::Branch(branch) if !branch.remote),
+            left: None,
             ill,
         })),
     }
@@ -457,6 +493,7 @@ mod tests {
         End::Switched(Box::new(Switched {
             name: name.into(),
             made,
+            left: None,
             ill: None,
         }))
     }
@@ -642,93 +679,194 @@ mod tests {
         let d = tmp.path();
         git(d, &["config", "core.hooksPath", "tools/hk"]);
         let ran = d.join(".git/ran");
-        git(d, &["branch", "same"]);
         git(d, &["switch", "-q", "other"]);
         hook(&d.join("tools/hk"), "post-checkout", "echo x > .git/ran");
         commit_all(d, "hooks");
         git(d, &["update-index", "--chmod=+x", "tools/hk/post-checkout"]);
         git(d, &["commit", "-q", "--allow-empty", "-m", "may run"]);
-        git(d, &["branch", "-f", "same2", "other"]);
         git(d, &["-c", "core.hooksPath=/none", "switch", "-q", "main"]);
         let _ = std::fs::remove_file(&ran);
         // here there is none, and what `judge` sees asks for nothing
-        let asked = match carry(d, &to(d, "other"), false) {
-            End::AskRun(consent) => *consent,
-            end => panic!("{end:?}"),
-        };
-        assert!(asked.hooks.is_empty() && asked.with.is_some());
+        let order = to(d, "other");
+        for _ in 0..2 {
+            // (a yes that is kept does not count)
+            match carry(d, &order, true) {
+                End::AskRun(c) => assert!(c.hooks.is_empty() && c.with.is_some()),
+                end => panic!("{end:?}"),
+            }
+        }
         assert!(!ran.exists());
         assert_eq!(on(d), "refs/heads/main");
-        // the same files bring no others, nor does a new branch
-        assert_eq!(carry(d, &to(d, "same"), false), well("same", false));
-        // a yes is for that commit: it is not asked for ever
-        let r = reader();
-        let end = carry_with(&r, d, &to(d, "other"), &|seal| *seal == asked.seal);
-        assert_eq!(end, well("other", false));
+        // a new branch writes no file
+        assert_eq!(carry(d, &new("b"), false), well("b", true));
+        assert_eq!(
+            carry(d, &once(d, order, false), false),
+            well("other", false)
+        );
         assert!(ran.exists());
-        // now they are here, and are asked about as they are
-        match carry(d, &to(d, "same2"), false) {
-            End::AskRun(c) => assert!(c.with.is_none() && c.hooks == ["post-checkout"]),
+        // back again: they are here, and that commit may have others
+        let back = once(d, to(d, "main"), false);
+        assert_eq!(carry(d, &back, false), well("main", false));
+    }
+
+    /// `order` with the yes for this once.
+    fn once(d: &Path, order: Order, yes: bool) -> Order {
+        match carry(d, &order, yes) {
+            End::AskRun(c) => Order {
+                once: Some(c.seal),
+                ..order
+            },
             end => panic!("{end:?}"),
         }
-        // and going back takes them away
-        match carry(d, &to(d, "main"), false) {
+    }
+
+    /// What git writes is not what a comparison of the two commits says.
+    #[test]
+    fn hooks_that_a_comparison_does_not_show_are_asked_about() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        git(d, &["config", "core.hooksPath", "hk"]);
+        let asks = |name: &str| match carry(d, &to(d, name), true) {
             End::AskRun(c) => assert!(c.with.is_some()),
             end => panic!("{end:?}"),
-        }
+        };
+        // a commit that another one stands in for
+        git(
+            d,
+            &["-c", "core.hooksPath=/none", "switch", "-q", "-c", "evil"],
+        );
+        hook(&d.join("hk"), "post-checkout", "echo x > .git/ran");
+        commit_all(d, "hooks");
+        git(d, &["-c", "core.hooksPath=/none", "switch", "-q", "main"]);
+        git(d, &["replace", "other", "evil"]);
+        asks("other");
+        git(d, &["replace", "-d", "other"]);
+        // no index: git writes every file anew
+        git(d, &["branch", "same"]);
+        std::fs::remove_file(d.join(".git/index")).unwrap();
+        asks("same");
     }
 
     #[test]
     fn where_the_hooks_lie() {
         let tmp = tempfile::tempdir().unwrap();
-        let top = tmp.path().canonicalize().unwrap().join("r");
-        let other = top.parent().unwrap().join("hooks");
+        let base = tmp.path().canonicalize().unwrap();
+        // (as git writes it, without the `\\\\?\\` of Windows)
+        let base = PathBuf::from(crate::props::strip_verbatim(base.to_str().unwrap()));
+        let (top, other) = (base.join("r"), base.join("hooks"));
         for dir in [&top.join(".git/hooks"), &top.join("hk"), &other] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        assert_eq!(lies(&top.join(".git/hooks"), &top), Lies::Outside);
-        assert_eq!(lies(&other, &top), Lies::Outside);
-        assert_eq!(lies(&top.join("hk"), &top), Lies::In("hk".into()));
-        // (not there yet)
-        assert_eq!(lies(&top.join("x/y"), &top), Lies::In("x/y".into()));
-        assert_eq!(lies(&top, &top), Lies::Somewhere);
-        assert_eq!(lies(&top.join("훅"), &top), Lies::Somewhere);
+        write(&top, ".git/hooks/pre-commit", "x");
+        for no in [&top.join(".git/hooks"), &top.join(".git/new"), &other] {
+            assert!(!hooks_change(no, &top), "{no:?}");
+        }
+        assert!(!hooks_change(&base.join("new"), &top));
+        for yes in [
+            "hk",
+            "x/y",
+            "",
+            "x/../.git/hooks",
+            "sub/.git/hk",
+            "훅",
+            "hk/",
+        ] {
+            assert!(hooks_change(&top.join(yes), &top), "{yes}");
+        }
+        // (a short name of Windows, of a folder that is not there yet)
+        assert!(hooks_change(&top.join("toolsf~1"), &top));
+        #[cfg(windows)]
+        assert!(!hooks_change(&base.join("R/.GIT/hooks"), &top));
         #[cfg(unix)]
         {
-            assert_eq!(lies(&top.join("x/../hk"), &top), Lies::Somewhere);
             use std::os::unix::fs::symlink;
-            symlink(top.join("hk"), top.join(".git/linked")).unwrap();
-            assert_eq!(lies(&top.join(".git/linked"), &top), Lies::Somewhere);
-            symlink(&top, top.parent().unwrap().join("way")).unwrap();
-            let way = top.parent().unwrap().join("way/new");
-            assert_eq!(lies(&way, &top), Lies::Somewhere);
-            symlink("../../hk/pre-commit", top.join(".git/hooks/pre-commit")).unwrap();
-            assert_eq!(lies(&top.join(".git/hooks"), &top), Lies::Somewhere);
+            let git = top.join(".git");
+            // a link to a folder, to none, and through others
+            symlink(top.join("hk"), git.join("linked")).unwrap();
+            symlink("../later", git.join("dangling")).unwrap();
+            symlink("r/later", base.join("one")).unwrap();
+            symlink("one", base.join("two")).unwrap();
+            symlink("loop", base.join("loop")).unwrap();
+            for yes in [".git/linked", ".git/dangling"] {
+                assert!(hooks_change(&top.join(yes), &top), "{yes}");
+            }
+            for yes in ["two", "loop", "way/new"] {
+                let _ = symlink(&top, base.join("way"));
+                assert!(hooks_change(&base.join(yes), &top), "{yes}");
+            }
+            assert!(!hooks_change(&base.join("way/.git/hooks"), &top));
+            // out of the work tree again: the link is a file of it
+            symlink(&other, top.join("out")).unwrap();
+            assert!(hooks_change(&top.join("out"), &top));
+            // one hook alone, also one that is not there yet
+            symlink("../r/later", other.join("pre-commit")).unwrap();
+            assert!(hooks_change(&other, &top));
         }
     }
 
-    /// A file in place of a folder that the hooks are in changes them too.
+    /// Not only the files that git tracks are the user's.
     #[test]
-    fn a_folder_above_the_hooks_that_changes_counts() {
+    fn an_ignored_file_is_not_written_over() {
         let Some(tmp) = two() else { return };
         let d = tmp.path();
-        let commit = |file: &str| {
-            git(d, &["switch", "-q", "-C", "x", "main"]);
-            write(d, file, "1\n");
-            commit_all(d, "x");
-            let oid = Oid::parse(ask(d, &["rev-parse", "x"]).as_bytes()).unwrap();
-            git(d, &["switch", "-q", "main"]);
-            let r = reader();
-            let repo = r.open(d, &|_| true, NEVER).unwrap();
-            let at = repo.top.join("tools/hk");
-            other_hooks(&r, &repo, &at, &oid, NEVER).unwrap()
+        git(d, &["switch", "-q", "other"]);
+        write(d, ".env", "theirs\n");
+        commit_all(d, "env");
+        git(d, &["switch", "-q", "main"]);
+        write(d, ".git/info/exclude", ".env\n");
+        write(d, ".env", "mine\n");
+        assert!(matches!(
+            carry(d, &to(d, "other"), false),
+            End::Failed { .. }
+        ));
+        assert_eq!(on(d), "refs/heads/main");
+        assert_eq!(std::fs::read_to_string(d.join(".env")).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn a_commit_that_no_branch_has_is_told_when_it_is_left() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        let left = |end: End| match end {
+            End::Switched(done) => done.left.map(|oid| oid.as_str().to_string()),
+            end => panic!("{end:?}"),
         };
-        assert!(commit("tools"));
-        assert!(commit("tools/hk"));
-        assert!(commit("tools/hk/pre-commit"));
-        assert!(commit("Tools/HK/pre-commit"));
-        assert!(!commit("tools/b"));
-        assert!(!commit("tools2/hk/x"));
+        git(d, &["switch", "-q", "--detach"]);
+        assert_eq!(left(carry(d, &to(d, "other"), false)), None);
+        git(d, &["switch", "-q", "--detach"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", "lost"]);
+        let lost = ask(d, &["rev-parse", "HEAD"]);
+        assert_eq!(left(carry(d, &to(d, "main"), false)), Some(lost));
+    }
+
+    /// git ends well when it could not take a file away.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_git_could_not_write_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        write(d, "dir/f", "1\n");
+        commit_all(d, "f");
+        git(d, &["switch", "-q", "-c", "third"]);
+        write(d, "dir/f", "333\n");
+        commit_all(d, "f3");
+        git(d, &["switch", "-q", "main"]);
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(d.join("dir"), mode(0o555)).unwrap();
+        // (root may write all the same)
+        let root = std::fs::write(d.join("dir/probe"), "").is_ok();
+        let end = carry(d, &to(d, "third"), false);
+        std::fs::set_permissions(d.join("dir"), mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        match end {
+            End::Switched(done) => {
+                assert!(matches!(done.ill, Some(End::Failed { .. })), "{done:?}")
+            }
+            end => panic!("{end:?}"),
+        }
     }
 
     /// The settings of a submodule are its own, and nobody asked about them.

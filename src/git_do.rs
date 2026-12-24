@@ -77,6 +77,8 @@ pub struct Order {
     /// What the user said yes to run just now, to be written down: git's
     /// folder, and the seal.
     pub run: Option<(PathBuf, Seal)>,
+    /// What the user said yes to for this once.
+    pub once: Option<Seal>,
     /// What to commit; with [`Verb::Commit`] and without this, what the form
     /// is to show is read.
     pub commit: Option<git_commit::Commit>,
@@ -102,6 +104,7 @@ impl Order {
             folders: Vec::new(),
             downloads: 0,
             run: None,
+            once: None,
             commit: None,
             to: None,
         }
@@ -506,6 +509,17 @@ pub(crate) struct Ran {
     /// The end of what it wrote.
     said: Vec<u8>,
     pub(crate) stopped: bool,
+}
+
+impl Ran {
+    /// Did git say something that is no mere warning? `only_git`: nobody
+    /// else can have written it.
+    pub(crate) fn tells(&self, only_git: bool) -> bool {
+        let text = String::from_utf8_lossy(&self.said);
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        crate::git_run::told_in(&text).is_some()
+            || only_git && lines.any(|l| !l.starts_with("warning: "))
+    }
 }
 
 #[cfg(unix)]

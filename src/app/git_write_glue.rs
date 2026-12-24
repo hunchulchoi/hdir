@@ -120,10 +120,26 @@ fn failed_title(verb: Verb) -> &'static str {
 /// The part of the status line about the switch itself.
 fn switched(done: &Switched) -> String {
     let name = &done.name;
-    match done.made {
+    let mut text = match done.made {
         true => crate::tr!("새 브랜치로 전환함: {name}", "On the new branch: {name}"),
         false => crate::tr!("전환함: {name}", "Switched to {name}"),
+    };
+    if let Some(oid) = &done.left {
+        text += &crate::tr!(
+            " · 떠난 커밋 {}은(는) 어느 브랜치에도 없음 (git branch <이름> {0})",
+            " · no branch has the commit left, {} (git branch <name> {0})",
+            oid.short()
+        );
     }
+    text
+}
+
+/// `text`, and what went wrong after the switch.
+fn after_it(text: &str, why: &str) -> String {
+    crate::tr!(
+        "{text} · 문제가 있음: {why}",
+        "{text} · not all is well: {why}"
+    )
 }
 
 impl App {
@@ -378,6 +394,16 @@ impl App {
             }
             pane.reload();
         }
+        if order.verb == Verb::Switch
+            && matches!(
+                end,
+                End::Switched(_) | End::Failed { .. } | End::Stopped { .. }
+            )
+        {
+            // the files of the panels are others now, also when git gave up
+            // on the way
+            self.reload_both();
+        }
         let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
@@ -430,19 +456,13 @@ impl App {
                 None,
             ),
             End::Switched(done) => {
-                // the files of the panels are others now
-                self.reload_both();
                 title = t("전환한 뒤", "After the switch");
                 let text = switched(&done);
                 match done.ill {
                     None => (text, None),
                     Some(End::Failed { why, said, record }) => {
                         kept = Some(format!("{title}: {record}"));
-                        let why = crate::tr!(
-                            "{text} · 그 뒤 실패함: {why}",
-                            "{text} · failed after it: {why}"
-                        );
-                        (why, Some(said))
+                        (after_it(&text, &why), Some(said))
                     }
                     Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => (
                         crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
@@ -728,14 +748,16 @@ impl App {
             "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
             "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
         ));
-        message.extend(wrapped(t(
-            "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
-            "It is not asked again until one of these changes. What they call in turn is not looked at.",
-        )));
+        if consent.with.is_none() {
+            message.extend(wrapped(t(
+                "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
+                "It is not asked again until one of these changes. What they call in turn is not looked at.",
+            )));
+        }
         if let Some(commit) = &consent.with {
             message.extend(wrapped(&crate::tr!(
-                "훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 다른 커밋으로 갈 때는 다시 묻습니다.",
-                "The hooks are files of the work tree: those of commit {commit} may run right after the switch. For another commit it asks again."
+                "훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
+                "The hooks are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
             )));
         }
         // (a low screen gives up the last lines first)
@@ -776,7 +798,10 @@ impl App {
             t("실행 허용", "Allow"),
             t("취소", "Cancel"),
         );
-        order.run = Some((consent.own, consent.seal));
+        match consent.with {
+            Some(_) => order.once = Some(consent.seal),
+            None => order.run = Some((consent.own, consent.seal)),
+        }
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -888,6 +913,11 @@ impl App {
                 None => return true,
                 Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
                     format!("{}. {}", switched(&done), left_behind(lock))
+                }
+                Some(End::Failed { why, record, .. }) => {
+                    let title = t("전환한 뒤", "After the switch");
+                    self.record_failure(&to_keep(title, format!("{title}: {record}")));
+                    after_it(&switched(&done), why)
                 }
                 Some(_) => switched(&done),
             },
