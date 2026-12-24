@@ -205,6 +205,9 @@ impl App {
         if self.du_takes_keys() {
             return true;
         }
+        if self.faillog_takes_keys() {
+            return !self.faillog.as_ref().is_some_and(|p| p.typing());
+        }
         // A pane that filters by any letter: Hangul goes on filtering unless
         // the letter on its key is a command there.
         let latin = crate::hangul::as_latin(key);

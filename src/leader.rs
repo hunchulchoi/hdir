@@ -569,6 +569,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Services => ("서비스", "Services"),
         A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Git => ("Git", "Git"),
+        A::FailureLog => ("실패 기록", "Failure log"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
@@ -771,6 +772,7 @@ fn panel_menu() -> Group {
                 act('u', A::Services),
                 act('e', A::Cron),
                 act('g', A::Git),
+                act('h', A::FailureLog),
                 act('l', A::FollowLog),
                 act('c', A::CompareFiles),
                 act('r', A::CompareDirs),
@@ -2795,9 +2797,9 @@ mod tests {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         with_lang(Lang::Ko, || {
-            // 21 tools in two columns: the table, without row lines
+            // 23 tools in two columns: the table, without row lines
             let text = screen(&l, Context::Panel, "x", 60, 18);
-            assert_eq!(box_lines(&text), 11 + 2, "{text}");
+            assert_eq!(box_lines(&text), 12 + 2, "{text}");
             assert!(text.contains('\u{252c}'), "{text}");
             // the main menu is too long even so: the compact list
             let text = screen(&l, Context::Panel, "", 60, 18);
@@ -3089,6 +3091,12 @@ mod tests {
                     (A::DiskUsage, "closes the pane, as Esc does"),
                     (A::Edit, "`o`"),
                 ]
+            ),
+            screen!(
+                "fail_view.rs",
+                Context::Panel,
+                &[(8, "`d`")],
+                &[(A::FailureLog, "closes the window, as Esc does")]
             ),
             screen!("jump_view.rs", Context::Tree, &[(3, "Shift+Tab")], &[]),
             screen!("dirjump_view.rs", Context::Tree, &[(8, "Tab, then 8")], &[]),

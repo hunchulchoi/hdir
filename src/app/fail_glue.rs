@@ -35,6 +35,7 @@ impl App {
             && let Some(dir) = &self.config_dir
         {
             self.failure_log.record(dir, failure);
+            self.load_faillog(crate::fail_view::Change::None);
         }
     }
 
@@ -176,6 +177,8 @@ impl App {
     pub(super) fn draw_fail_box(&mut self, frame: &mut Frame) {
         if self.fail_box_visible() {
             let now = (self.mono)();
+            let kept = self.settings.failure_log && self.config_dir.is_some();
+            self.fail_box.record_keys = kept.then(|| self.faillog_keys()).flatten();
             self.fail_box.render(frame, &self.theme, now);
         } else {
             self.fail_box.hide();

@@ -99,6 +99,8 @@ fn body_rows(f: &Failure, extra: usize, text_w: usize) -> Vec<String> {
 
 #[derive(Default)]
 pub struct FailBox {
+    /// The keys to the failure log, for the hint.
+    pub record_keys: Option<String>,
     queue: VecDeque<Failure>,
     extra: usize,
     scroll: usize,
@@ -289,6 +291,13 @@ impl FailBox {
             }
             if below {
                 hint.push('▼');
+            }
+        }
+        // where to read it again, when it fits
+        if let Some(keys) = &self.record_keys {
+            let more = crate::tr!(" · 실패 기록 {keys}", " · log {keys}");
+            if hint.width() + more.width() + 3 <= usize::from(width) {
+                hint.push_str(&more);
             }
         }
         hint.push(' ');

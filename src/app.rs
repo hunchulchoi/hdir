@@ -410,6 +410,8 @@ pub enum PendingAction {
     },
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
+    FailLogClear(Vec<crate::failure_log::Entry>),
+    FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and
     /// which settings were shown.
     GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),
@@ -903,10 +905,11 @@ const MENU_COLUMNS: usize = 16;
 const MENU_JUMP: usize = 17;
 const MENU_DIRJUMP: usize = 18;
 const MENU_JOBS: usize = 19;
-const MENU_ALIASES: usize = 20;
-const MENU_PALETTE: usize = 21;
-const MENU_PURGE: usize = 22;
-const MENU_PLACES: usize = 23;
+const MENU_FAILURES: usize = 20;
+const MENU_ALIASES: usize = 21;
+const MENU_PALETTE: usize = 22;
+const MENU_PURGE: usize = 23;
+const MENU_PLACES: usize = 24;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -2044,6 +2047,8 @@ pub struct App {
     held_no: Option<KeyCode>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
+    /// The window of the failure log (`app/faillog_glue.rs`).
+    pub(crate) faillog: Option<crate::fail_view::FailPane>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
     fail_box: crate::fail_box::FailBox,
     /// The undo that runs only answers that it cannot be done.
@@ -2751,6 +2756,7 @@ impl App {
             held_no: None,
             hangul_notice: None,
             fail_box: Default::default(),
+            faillog: None,
             launch_failures: Default::default(),
             failure_log: Default::default(),
             undo_refused: false,
@@ -3223,6 +3229,10 @@ impl App {
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
         let keys = self.jobs_keys();
         items.push(crate::tr!("작업 목록 ({keys})", "Job list ({keys})"));
+        items.push(match self.faillog_keys() {
+            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
+            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
+        });
         items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         items.push(
@@ -6635,6 +6645,7 @@ impl App {
                     MENU_DIRJUMP => self.panel_action(Action::DirJump),
                     MENU_JOBS => self.open_job_list(),
                     MENU_ALIASES => self.panel_action(Action::Aliases),
+                    MENU_FAILURES => self.panel_action(Action::FailureLog),
                     MENU_PALETTE => {
                         self.panel_action(Action::CommandPalette);
                         // the Enter that chose it may be held: it must not
@@ -9495,6 +9506,14 @@ impl App {
 
     /// Run a panel-context action.
     fn panel_action(&mut self, action: Action) {
+        // another window takes its place
+        use Action as A;
+        if matches!(
+            action,
+            A::Git | A::Cron | A::Docker | A::Services | A::Monitor | A::DiskUsage | A::FollowLog
+        ) {
+            self.faillog = None;
+        }
         let page = self.page_height.max(1);
         if let Some(block) = archive_block(
             action,
@@ -9725,6 +9744,7 @@ impl App {
             Action::Docker => self.toggle_docker(),
             Action::Services => self.toggle_services(),
             Action::Cron => self.toggle_cron(),
+            Action::FailureLog => self.toggle_faillog(),
             Action::Git => self.toggle_git(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),
@@ -14313,6 +14333,7 @@ impl App {
             | self.tick_docker()
             | self.tick_services()
             | self.tick_cron()
+            | self.tick_faillog()
             | self.tick_git()
             | self.tick_git_write()
             | self.tick_cleanup()
@@ -15477,9 +15498,14 @@ impl App {
             }
     }
 
+    fn faillog_typing(&self) -> bool {
+        self.faillog_takes_keys() && self.faillog.as_ref().is_some_and(|p| p.typing())
+    }
+
     /// A filter is being typed in a tool window.
     fn pane_typing(&self) -> bool {
         self.git_typing()
+            || self.faillog_typing()
             || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
             || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
             || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
@@ -16957,6 +16983,14 @@ impl App {
                 self.run_cron_write(*change)
             }
             (PendingAction::CronDelete(_), _) => {}
+            (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
+                self.clear_failures(seen)
+            }
+            (PendingAction::FailLogClear(_), _) => {}
+            (PendingAction::FailLogRemove(entry), DialogResult::Chosen(0)) => {
+                self.remove_failure(entry)
+            }
+            (PendingAction::FailLogRemove(_), _) => {}
             (PendingAction::GitTrust(yes), DialogResult::Chosen(0)) => {
                 if let Some(pane) = self.git.as_mut() {
                     pane.trust(yes.0, yes.1);
@@ -18069,6 +18103,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
 mod cleanup_glue;
 mod docker_glue;
 mod fail_glue;
+mod faillog_glue;
 mod fetch_glue;
 mod goto_glue;
 mod hangul_glue;
@@ -18704,6 +18739,7 @@ mod tests {
                 "파일 점프 (Ctrl+P)",
                 "폴더 점프 (Alt+Z)",
                 "작업 목록 (\\ w)",
+                "실패 기록 (\\ x h)",
                 "별칭 관리 (Alt+A)",
                 "명령 팔레트 (Ctrl+E)",
                 "영구 삭제 (Shift+F8)",
@@ -51621,6 +51657,9 @@ mod tests {
 
     #[path = "toolwin_tests.rs"]
     mod toolwin_tests;
+
+    #[path = "faillog_tests.rs"]
+    mod faillog_tests;
 
     #[path = "jobwin_tests.rs"]
     mod job_window;

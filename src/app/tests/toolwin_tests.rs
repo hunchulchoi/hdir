@@ -1,4 +1,4 @@
-//! HDIR-335: the six tool windows are windows over both panels. One table of
+//! HDIR-335: the seven tool windows are windows over both panels. One table of
 //! them, and what each must do.
 
 use super::job_window::{Gate, advance, fake_mono, tick_until, wait_reached};
@@ -22,6 +22,8 @@ struct Env {
     src: TempDir,
     _dst: TempDir,
     _backups: TempDir,
+    /// The config folder, with a failure log in it.
+    _cfg: TempDir,
     docker: Arc<FakeDocker>,
     services: Arc<FakeSystemd>,
     app: App,
@@ -49,6 +51,13 @@ fn env() -> Env {
     app.cron_backups = Some(backups.path().to_path_buf());
     app.docker_local = Some(docker.clone());
     app.services_local = Some(services.clone());
+    let cfg = tempfile::tempdir().unwrap();
+    for title in ["copy a", "delete b"] {
+        let failure = crate::fail_box::Failure::new(title, "s", vec!["why".into()]);
+        let entry = crate::failure_log::entry(&failure, "hdir", "2026-12-24T10:20:30+09:00".into());
+        crate::failure_log::append(cfg.path(), &entry).unwrap();
+    }
+    app.config_dir = Some(cfg.path().to_path_buf());
     app.monitor_tab = MonitorTab::Processes;
     app.mono = fake_mono;
     app.ask_guard = Duration::from_millis(400);
@@ -58,6 +67,7 @@ fn env() -> Env {
         src,
         _dst: dst,
         _backups: backups,
+        _cfg: cfg,
         docker,
         services,
         app,
@@ -72,6 +82,7 @@ fn action(kind: Kind) -> Action {
         Kind::Services => Action::Services,
         Kind::Monitor => Action::Monitor,
         Kind::DiskUsage => Action::DiskUsage,
+        Kind::FailureLog => Action::FailureLog,
     }
 }
 
@@ -81,6 +92,7 @@ fn loading(app: &App) -> bool {
         || app.cron.as_ref().is_some_and(|p| p.loading())
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
+        || app.faillog.as_ref().is_some_and(|p| p.loading())
 }
 
 fn settle(app: &mut App) {
@@ -131,6 +143,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             settle(&mut e.app);
         }
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
+        Kind::FailureLog => press(&mut e.app, KeyCode::Enter),
         Kind::Monitor => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
@@ -146,6 +159,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
             e.app.du.as_ref().is_some_and(|p| !same_dir(&p.root, &top))
         }
         Kind::Cron => e.app.cron_form.is_some(),
+        Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Monitor => false,
     }
 }
@@ -156,6 +170,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Services => app.services.as_ref().unwrap().filter().to_string(),
         Kind::Monitor => app.monitor.as_ref().unwrap().filter().to_string(),
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
+        Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
         Kind::Cron | Kind::DiskUsage => String::new(),
     }
 }
@@ -726,6 +741,7 @@ fn toolwin_table_the_hint_says_slash_filters() {
                 (Kind::Services, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Ports),
+                (Kind::FailureLog, MonitorTab::Processes),
             ] {
                 for (w, h) in [(120, 40), (79, 30)] {
                     let mut e = env();
@@ -858,7 +874,9 @@ fn takes_the_terminal(app: &App) -> [bool; 4] {
 #[test]
 fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
     with_lang(Lang::Ko, || {
-        let cases: [(Kind, &str, KeyCode); 9] = [
+        let cases: [(Kind, &str, KeyCode); 11] = [
+            (Kind::FailureLog, "filter", KeyCode::Char('/')),
+            (Kind::FailureLog, "confirm", KeyCode::Char('c')),
             (Kind::Docker, "filter", KeyCode::Char('/')),
             (Kind::Services, "filter", KeyCode::Char('/')),
             (Kind::Monitor, "filter", KeyCode::Char('/')),
@@ -1075,12 +1093,13 @@ fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
 }
 
 /// The windows with a filter, and what to type so that rows stay.
-const FILTERS: [(Kind, MonitorTab, &str); 5] = [
+const FILTERS: [(Kind, MonitorTab, &str); 6] = [
     (Kind::Docker, MonitorTab::Processes, "w"),
     (Kind::Services, MonitorTab::Processes, "s"),
     (Kind::Monitor, MonitorTab::Processes, "a"),
     (Kind::Monitor, MonitorTab::Ports, "1"),
     (Kind::Git, MonitorTab::Processes, "a"),
+    (Kind::FailureLog, MonitorTab::Processes, "y"),
 ];
 
 fn filtering(kind: Kind, tab: MonitorTab, text: &str) -> Env {

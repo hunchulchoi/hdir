@@ -268,12 +268,108 @@ fn folder_to_write(config_dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The record as it could be read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The newest first.
+    pub entries: Vec<Entry>,
+    /// Lines that are no entry.
+    pub damaged: usize,
+    /// Why the file could not be read.
+    pub problem: Option<String>,
+}
+
 /// The record in `config_dir`, the newest first. Blocking.
 pub fn read(config_dir: &Path) -> Vec<Entry> {
+    read_report(config_dir).entries
+}
+
+/// [`read`] with what was wrong with the file. Blocking.
+pub fn read_report(config_dir: &Path) -> Report {
     let text = own_folder(config_dir)
         .and_then(|dir| crate::platform::open_source(&dir.join(FILE)))
-        .and_then(|f| f.map(|mut f| tail(&mut f)).transpose());
-    text.ok().flatten().map_or_else(Vec::new, |t| parse(&t))
+        .and_then(|f| {
+            let mut f = f.ok_or_else(|| io::Error::other("a link"))?;
+            if !f.metadata()?.is_file() {
+                return Err(io::Error::other("not a file"));
+            }
+            tail(&mut f)
+        });
+    match text {
+        Ok(text) => Report {
+            damaged: text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && parse_line(l).is_none())
+                .count(),
+            entries: parse(&text),
+            problem: None,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Report::default(),
+        Err(e) => Report {
+            problem: Some(tidy(&e.to_string(), MAX_TITLE)),
+            ..Report::default()
+        },
+    }
+}
+
+/// Change the lines of the record with other hdir held off: `keep` gives the
+/// ones to stay, or `None` to leave the file as it is. Blocking.
+fn rewrite(
+    config_dir: &Path,
+    keep: impl FnOnce(Vec<&str>) -> Option<Vec<&str>>,
+) -> io::Result<bool> {
+    let dir = folder_to_write(config_dir)?;
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let _lock = lock(&dir, LOCK_WAIT)?;
+    let path = dir.join(FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mut file = open_own(&path, OpenOptions::new().read(true).write(true))?;
+    let text = tail(&mut file)?;
+    drop(file);
+    let Some(kept) = keep(text.lines().collect()) else {
+        return Ok(false);
+    };
+    if kept.is_empty() {
+        std::fs::remove_file(&path)?;
+    } else {
+        let text: String = kept.iter().flat_map(|l| [l, "\n"]).collect();
+        crate::config::write_atomic(&path, &text).map_err(io::Error::other)?;
+    }
+    Ok(true)
+}
+
+/// Take one entry out; `false`: it was not there. Blocking.
+pub fn remove(config_dir: &Path, entry: &Entry) -> io::Result<bool> {
+    rewrite(config_dir, |mut lines| {
+        let at = lines
+            .iter()
+            .rposition(|l| parse_line(l).as_ref() == Some(entry))?;
+        lines.remove(at);
+        Some(lines)
+    })
+}
+
+/// Throw away what was `seen`, and what is older than it: an entry another
+/// hdir wrote since stays. Nothing seen: a file of damaged lines goes.
+/// Blocking.
+pub fn clear_seen(config_dir: &Path, seen: &[Entry]) -> io::Result<()> {
+    rewrite(config_dir, |mut lines| {
+        let last = lines
+            .iter()
+            .rposition(|l| parse_line(l).is_some_and(|e| seen.contains(&e)));
+        match last {
+            Some(at) => Some(lines.split_off(at + 1)),
+            None if lines.iter().all(|l| parse_line(l).is_none()) => Some(Vec::new()),
+            None => None,
+        }
+    })
+    .map(drop)
 }
 
 /// Throw the record away. Blocking.
@@ -563,15 +659,27 @@ impl Writer {
 
     /// Wait (at most `max`) for what was sent; `false`: not all of it.
     pub fn flush(&self, max: Duration) -> bool {
-        let begun = Instant::now();
-        while self.pending.load(Ordering::SeqCst) > 0 {
-            if begun.elapsed() >= max {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
+        wait_for(&self.pending, max)
     }
+
+    /// [`Self::flush`] for another thread to do.
+    pub fn waiter(&self, max: Duration) -> impl FnOnce() + Send + 'static {
+        let pending = Arc::clone(&self.pending);
+        move || {
+            wait_for(&pending, max);
+        }
+    }
+}
+
+fn wait_for(pending: &AtomicUsize, max: Duration) -> bool {
+    let begun = Instant::now();
+    while pending.load(Ordering::SeqCst) > 0 {
+        if begun.elapsed() >= max {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -977,5 +1085,68 @@ mod tests {
         fs::write(&block, "x").unwrap();
         w.record(&block, &f);
         assert!(w.flush(LONG));
+    }
+
+    #[test]
+    fn a_report_counts_damaged_lines_and_says_what_cannot_be_read() {
+        let t = tempdir().unwrap();
+        assert_eq!(read_report(t.path()), Report::default());
+        append(t.path(), &sample(1)).unwrap();
+        let mut text = fs::read_to_string(file(t.path())).unwrap();
+        text.push_str("not json\n\n{\"at\":\"t\",\"ti");
+        fs::write(file(t.path()), text).unwrap();
+        let r = read_report(t.path());
+        assert_eq!((titles(&r.entries), r.damaged), (vec!["복사 실패 1"], 2));
+        assert_eq!(r.problem, None);
+        fs::remove_file(file(t.path())).unwrap();
+        fs::create_dir(file(t.path())).unwrap();
+        let r = read_report(t.path());
+        assert!(r.entries.is_empty() && r.problem.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn one_entry_is_removed_and_the_rest_of_the_file_stays() {
+        let t = tempdir().unwrap();
+        for n in 1..=3 {
+            append(t.path(), &sample(n)).unwrap();
+        }
+        let mut text = fs::read_to_string(file(t.path())).unwrap();
+        text.push_str("junk\n");
+        fs::write(file(t.path()), text).unwrap();
+        assert!(remove(t.path(), &sample(2)).unwrap());
+        assert_eq!(titles(&read(t.path())), ["복사 실패 3", "복사 실패 1"]);
+        assert!(fs::read_to_string(file(t.path())).unwrap().contains("junk"));
+        assert!(!remove(t.path(), &sample(2)).unwrap(), "gone already");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(file(t.path())).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn clearing_what_was_seen_keeps_what_came_after_it() {
+        let t = tempdir().unwrap();
+        for n in 1..=3 {
+            append(t.path(), &sample(n)).unwrap();
+        }
+        let seen = read(t.path());
+        append(t.path(), &sample(4)).unwrap();
+        clear_seen(t.path(), &seen).unwrap();
+        assert_eq!(titles(&read(t.path())), ["복사 실패 4"]);
+        // nothing of what was seen is left: all of it is new
+        clear_seen(t.path(), &seen).unwrap();
+        assert_eq!(titles(&read(t.path())), ["복사 실패 4"]);
+        clear_seen(t.path(), &read(t.path())).unwrap();
+        assert!(!file(t.path()).exists());
+        // a file of damaged lines only, nothing to have seen
+        fs::write(file(t.path()), "junk\n").unwrap();
+        clear_seen(t.path(), &[]).unwrap();
+        assert!(!file(t.path()).exists());
+        // but what another hdir wrote since an empty look stays
+        append(t.path(), &sample(5)).unwrap();
+        clear_seen(t.path(), &[]).unwrap();
+        assert_eq!(titles(&read(t.path())), ["복사 실패 5"]);
     }
 }
