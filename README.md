@@ -357,7 +357,15 @@ The help box (F1, in the viewer too) draws framed tables: a table per section wi
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
+Windows에서 휴지통이 없는 곳(네트워크 공유 등)의 항목은 F8로 지우지 않습니다: Windows가 아주 지워 버리므로 그대로 두고 알립니다. 지우려면 Shift+F8을 쓰세요. 휴지통의 한도보다 큰 항목은 아직 미리 확인하지 못하며, Windows가 아주 지울 수도 있습니다.
+
+On Windows, F8 leaves items alone where there is no Recycle Bin (a network share, for example) and says so: Windows would delete them for good. Use Shift+F8 for that. An item larger than the bin takes is not checked for yet, and Windows may delete it for good.
+
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. 로컬 패널의 F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**
+
+macOS에서 휴지통이 없는 디스크(일부 네트워크 볼륨 등)의 F8은 아무것도 지우지 않고 실패로 알립니다. 꼭 지워야 하면 영구 삭제를 쓰세요. 홈과 다른 디스크의 항목은 휴지통에 들어가도 Finder의 "되돌려 놓기"가 안 나올 수 있습니다(휴지통에서 끌어내면 됩니다).
+
+On macOS, F8 on a disk that has no trash (some network volumes) deletes nothing and says that it failed; use the permanent delete if you must. For items of another disk than the home's, the Finder may not offer "Put Back" (drag them out of the trash).
 
 - **확인 창**: 빨간 창의 첫 줄이 "N개를 영구 삭제합니다 · 되돌릴 수 없습니다"(개수가 맨 앞)이고, 이어서 이름 5개까지(폴더는 `/`, 링크는 `(링크)`), `외 N개`, 폴더·링크 안내가 나옵니다. 첫 줄은 좁은 터미널에서도 잘리지 않고 줄바꿈으로 전부 보이며, 이름의 제어 문자·방향 문자·너비 없는 문자(U+200B 등, 한글 채움 문자)는 `?`로 바뀌고(결합 문자와 풀어쓴 한글은 그대로), 긴 이름은 가운데를 줄여 확장자와 끝 표시를 남깁니다. 터미널이 낮으면 뒤의 줄부터 줄이되 첫 줄과 이름 하나, 버튼, 안내는 남기며, 그것마저 들어가지 않으면(또는 너무 좁으면) 확인되지 않고 창을 키우라는 안내만 나옵니다. 원격 패널과 휴지통 보기의 영구 삭제(F8과 Shift+F8)도 같은 두 버튼 창(처음에는 `취소`)을 쓰며, 첫 줄은 "N개를 영구 삭제합니다 · 되돌릴 수 없습니다"입니다.
 - **키**: 버튼은 `삭제` / `취소`이고 처음에는 `취소`가 골라져 있어 Enter만 누르면 아무것도 지우지 않습니다. ←/→/Tab으로 옮기고 Enter가 골라진 버튼을 누릅니다. `y`는 `삭제`를 고르기만 하고 `n`과 Esc는 바로 취소하며, 그 밖의 글자·숫자·공백은 골라진 버튼을 `취소`로 되돌립니다. `삭제`가 골라진 상태에서는 마지막 키 입력 뒤 약 0.3초가 지나기 전의 Enter(와 `[keys.dialog]`로 바꾼 확인 키)를 무시하고(상태줄에 알림), 무시된 키도 그 대기를 다시 시작하며 아무것도 바꾸지 않습니다. 시간은 단조 시계(`Instant`)로 재므로 벽시계를 바꿔도 영향이 없습니다. 또 한 번에 읽힌 입력 묶음에서 첫 키 뒤에 오는 키와, 화면을 그리기 전에 이미 대기 중이던 키는 사람의 결정이 아니라 붙여넣기로 보아 Enter가 무시됩니다. 그래서 붙여넣은 글이 한꺼번에 키로 들어와도(`foo\t\n`, `copy\n` 등) 지워지지 않습니다. 브래킷 붙여넣기(bracketed paste)는 켜지 않았습니다(텍스트 입력 칸의 붙여넣기가 지금처럼 키 입력으로 동작해야 하므로). 터미널이 붙여넣기를 아주 느리게 흘려 보내 한 키씩 따로 읽히면 이 보호가 듣지 않을 수 있고, 붙여넣은 글 뒤에 사람이 0.3초 넘게 쉬었다가 Enter를 누르면 삭제됩니다. 키를 뗀 이벤트는 터미널이 보통 알려 주지 않고 앱도 받지 않으므로 대기는 누른 키만으로 정해집니다. 키를 꾹 눌러 생기는 반복 입력은 대기를 다시 시작하지 않고 답이 되지도 않습니다. Ctrl/Alt/Super를 함께 누른 키(예: Ctrl+Y 폴더 비교)는 답이 아닙니다. 키를 꾹 눌러 생기는 반복 입력은 답으로 치지 않지만, 터미널은 보통 반복 입력을 알려 주지 않으므로 이 보호는 반복을 알려 주는 화면에서만 의미가 있습니다. 대상의 확인 기록(아래)이 오기 전에는 `삭제`가 받아들여지지 않고 상태줄에 `대상 확인 중…`이 나오며, Esc와 `n`은 바로 취소됩니다. 로컬 패널의 F8(휴지통으로 이동) 확인 창만 그대로 Enter로 확정합니다. 원격 F8, 휴지통 보기의 F8(항목이 하나여도), F7(휴지통 비우기: 목록의 모든 항목을 영구 삭제)은 모두 이 두 버튼 창을 씁니다.
@@ -581,14 +589,14 @@ System monitor pane (Alt+M, command palette): opens a btop-style tool window. Th
 
 - 묶음: 미완료 다운로드(하루 넘게 변화 없음), 중복 파일(남길 파일을 함께 보여 주며 선택할 수 없음), 압축을 이미 푼 파일(이름·크기만 비교), 설치 파일, 90일 넘은 파일. 한 항목은 한 묶음에만 나옵니다.
 - **아무것도 자동으로 지우거나 미리 선택하지 않습니다.** Space 선택, `a`(Ctrl+A) 커서가 있는 묶음 선택/해제, Enter 패널에서 그 항목으로(창 닫음), F8·Delete 선택 항목을 휴지통으로, Ctrl+Z 되돌리기(macOS는 Finder 휴지통을 열어 주며 `되돌려 놓기`로 복원), Esc 검사 중지 또는 닫기. 휴지통으로 옮기는 중에 닫아도 옮기기는 계속되고 상태 줄이 알립니다. 취소는 작업 창이나 작업 목록의 `x`·Del입니다(패널의 Esc로는 취소되지 않음).
-- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다.
+- 휴지통으로 옮기기 직전에 항목마다 다시 검사합니다. 그 뒤에 바뀌었거나 남길 파일이 없어진 것 등은 건드리지 않고 이유를 알려 줍니다. 휴지통을 쓸 수 없으면 실패로 알리며 영구 삭제로 바꾸지 않습니다(Windows에서 휴지통 한도보다 큰 항목은 아직 예외).
 - `[클라우드]` 표시는 내용이 클라우드에만 있는 파일입니다. 지우면 클라우드 사본도 삭제되고 이 컴퓨터의 공간은 거의 늘지 않습니다(확인 창에 개수를 알립니다).
 
 Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; the palette entry `Clean up this folder` looks at the active panel's folder (local panels only). Only direct children are looked at, links are not followed, and the scan runs on a worker (Esc cancels).
 
 - Groups: unfinished downloads (unchanged for a day), duplicates (the kept file is shown and cannot be selected), archives already extracted (names and sizes compared only), installers, files older than 90 days. An item is in one group only.
 - **Nothing is deleted or preselected by itself.** Space selects, `a` (Ctrl+A) selects or clears the group under the cursor, Enter goes to the item in the panel (and leaves), F8 or Delete moves the selection to the trash, Ctrl+Z undoes (on macOS it opens the Finder trash; restore with Put Back), Esc stops the scan or closes. Closing while items are being moved to the trash leaves the move running, and the status line says so; cancel it with `x` or Del in the job window or the job list (the panel's Esc does not).
-- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good.
+- Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; there is no fallback to deleting for good (on Windows, an item larger than the bin takes is still an exception).
 - `[cloud]` marks a file whose content is only in the cloud: deleting it deletes the cloud copy too and frees little space here (the question says how many).
 
 ### 외부 시스템 모니터 (btop)

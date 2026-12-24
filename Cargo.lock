@@ -895,6 +895,8 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winit",
  "zip",

@@ -129,6 +129,7 @@ pub mod props_remote;
 pub mod props_view;
 pub mod props_xattr;
 pub mod pwalk;
+pub mod recycle;
 pub mod remote;
 pub mod remote_ops;
 pub mod rename;
