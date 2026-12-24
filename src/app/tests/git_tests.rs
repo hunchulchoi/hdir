@@ -226,7 +226,7 @@ fn nothing_else_in_the_pane_changes_the_repository() {
         // (`c` opens a form in the changes, `a` a question in the branches)
         let keys = match list {
             'g' => "tadwm ",
-            'b' => "tcdwm ",
+            'b' => "tcdum ",
             _ => "tcadwm ",
         };
         for c in keys.chars() {

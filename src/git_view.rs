@@ -967,7 +967,7 @@ impl GitPane {
         self.not_yet()
     }
 
-    /// `w`: check out the branch under the cursor.
+    /// `u`: check out the branch under the cursor.
     fn switch(&self) -> Outcome {
         if self.here().what != What::Branches {
             return notice(
@@ -1189,7 +1189,7 @@ impl GitPane {
                 What::Branches => self.new_branch(),
                 _ => self.stage_all(),
             },
-            KeyCode::Char('w') => self.switch(),
+            KeyCode::Char('u') => self.switch(),
             KeyCode::Char('c') => self.commit(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
