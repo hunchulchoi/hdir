@@ -642,10 +642,12 @@ __HDIR_END__"
         let pid = std::fs::read_to_string(&file).unwrap();
         let pid: libc::pid_t = pid.trim().parse().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
-        while !gone(pid) && Instant::now() < until {
+        // (asked once more after a yes, it may say no: a zombie that is reaped
+        // between the signal and the look into /proc)
+        while !gone(pid) {
+            assert!(Instant::now() < until, "{pid} is left running");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(gone(pid), "{pid} is left running");
         std::fs::remove_file(&file).unwrap();
         // nor is one that leaves a program holding its output
         let out = output_within(
