@@ -1,7 +1,7 @@
 //! The help page as framed tables (HDIR-346): a table a section, key and
 //! meaning in cells of their own, several pairs side by side on a wide box.
-//! [`parse`] and [`filter`] work on the data, [`layout`] turns it into drawn
-//! lines; `screen` paints them.
+//! [`filter`] works on the data, [`layout`] turns it into drawn lines;
+//! `screen` paints them.
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -43,12 +43,6 @@ pub struct Drawn {
     pub rows: Vec<usize>,
 }
 
-impl Drawn {
-    pub fn plain(&self) -> String {
-        self.spans.iter().map(|(s, _)| s.as_str()).collect()
-    }
-}
-
 /// Narrower than this there is no room for a table: the plain list is drawn.
 const MIN_TABLE: usize = 30;
 /// Most pairs side by side.
@@ -61,17 +55,10 @@ const KEY_ALONE: usize = 28;
 const TEXT_BESIDE: usize = 24;
 /// Columns of the key in a plain list line.
 pub(crate) const KEY_COL: usize = 26;
-/// Columns of the key in the leader menu's lines (see `leader::help_lines_for`).
-const LEADER_KEY_COL: usize = 14;
-
 /// A plain list line of a pair: the key padded to its column, always with a gap.
 pub fn pair_line(key: &str, text: &str) -> String {
     let pad = KEY_COL.saturating_sub(key.width()).max(1);
     format!("  {key}{}{text}", " ".repeat(pad))
-}
-
-fn is_header(l: &str) -> bool {
-    l.starts_with('[') && l.trim_end().ends_with(']')
 }
 
 fn pair(key: &str, text: &str) -> Row {
@@ -79,105 +66,6 @@ fn pair(key: &str, text: &str) -> Row {
         key: key.to_string(),
         text: text.to_string(),
     }
-}
-
-/// Where the strings of the leader menu's help come from.
-enum Source {
-    Other,
-    /// One entry a line, the keys from the leader key on.
-    Leader(char),
-    /// Entries run together with ` · `.
-    LeaderRun,
-}
-
-fn source_of(title: &str) -> Source {
-    let run = ["리더 키 메뉴:", "Leader key menu:"];
-    let one = ["리더 키 메뉴 (", "Leader key menu ("];
-    if run.iter().any(|p| title.starts_with(p)) {
-        return Source::LeaderRun;
-    }
-    match title.trim_end_matches(')').chars().last() {
-        Some(lead) if one.iter().any(|p| title.starts_with(p)) => Source::Leader(lead),
-        _ => Source::Other,
-    }
-}
-
-/// `s` cut after `width` display columns.
-fn split_at_width(s: &str, width: usize) -> (&str, &str) {
-    let mut used = 0;
-    for (at, g) in s.grapheme_indices(true) {
-        if used >= width {
-            return s.split_at(at);
-        }
-        used += g.width();
-    }
-    (s, "")
-}
-
-/// The rows of one plain line under a section of this source.
-fn parse_line(source: &Source, line: &str, out: &mut Vec<Row>) {
-    let note = || Row::Note(line.trim().to_string());
-    let Some(body) = line.strip_prefix("  ") else {
-        out.push(note());
-        return;
-    };
-    match source {
-        Source::Leader(lead) => {
-            if body.starts_with(&format!("{lead} ")) {
-                let (key, text) = split_at_width(body, LEADER_KEY_COL);
-                out.push(pair(key.trim_end(), text));
-            } else {
-                out.push(note());
-            }
-        }
-        Source::LeaderRun => {
-            let mut entries: Vec<(char, String)> = Vec::new();
-            for piece in body.split(" · ") {
-                let mut chars = piece.chars();
-                match (chars.next(), chars.next(), entries.last_mut()) {
-                    (Some(key), Some(' '), _) => entries.push((key, chars.collect())),
-                    // a ` · ` inside a label
-                    (_, _, Some((_, text))) => {
-                        text.push_str(" · ");
-                        text.push_str(piece);
-                    }
-                    _ => out.push(Row::Note(piece.to_string())),
-                }
-            }
-            out.extend(entries.iter().map(|(k, text)| pair(&k.to_string(), text)));
-        }
-        Source::Other => out.push(note()),
-    }
-}
-
-/// Sections from the leader menu's help lines: `[name]` headers, then the
-/// lines of each. A line of another kind is a note; the other pages give
-/// their pairs as data.
-pub fn parse(lines: &[String]) -> Vec<Section> {
-    let mut out: Vec<Section> = Vec::new();
-    let mut source = Source::Other;
-    for l in lines.iter().filter(|l| !l.trim().is_empty()) {
-        if is_header(l) {
-            let title = l.trim_end();
-            let title = &title[1..title.len() - 1];
-            source = source_of(title);
-            out.push(Section {
-                title: title.to_string(),
-                rows: Vec::new(),
-            });
-            continue;
-        }
-        if out.is_empty() {
-            out.push(Section {
-                title: String::new(),
-                rows: Vec::new(),
-            });
-        }
-        if let Some(section) = out.last_mut() {
-            parse_line(&source, l, &mut section.rows);
-        }
-    }
-    out
 }
 
 fn row_line(row: &Row) -> String {
@@ -474,33 +362,41 @@ fn cells(shape: &Shape, pairs: &[(usize, &str, &str)], query: &str, out: &mut Ve
 
 /// The plain list, cut to the width: for a box too narrow for a table.
 fn plain(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
+    let mut out = Vec::new();
+    let mut push = |line: &str, part: Part, rows: Vec<usize>| {
+        let fitted = fit_width(&clean(line), width);
+        let hits = match_ranges(fitted.trim_end(), query);
+        let mut spans = Vec::new();
+        marked(&mut spans, &fitted, (0, fitted.len()), &hits, part);
+        out.push(Drawn { spans, rows });
+    };
     let mut row = 0;
-    to_lines(sections)
-        .iter()
-        .map(|l| {
-            let fitted = fit_width(&clean(l), width);
-            let part = if is_header(l) {
-                Part::Title
-            } else {
-                Part::Text
-            };
-            let mut spans = Vec::new();
-            let hits = match_ranges(fitted.trim_end(), query);
-            marked(&mut spans, &fitted, (0, fitted.len()), &hits, part);
-            let rows = if is_header(l) || l.is_empty() {
-                Vec::new()
-            } else {
-                row += 1;
-                vec![row - 1]
-            };
-            Drawn { spans, rows }
-        })
-        .collect()
+    for (n, s) in sections.iter().enumerate() {
+        if n > 0 {
+            push("", Part::Text, Vec::new());
+        }
+        if !s.title.is_empty() {
+            push(&format!("[{}]", s.title), Part::Title, Vec::new());
+        }
+        for r in &s.rows {
+            push(&row_line(r), Part::Text, vec![row]);
+            row += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has laid a page out.
+    pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The page drawn `width` columns wide, the matches of `query` marked. Every
 /// line is exactly that wide.
 pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
+    #[cfg(test)]
+    LAYOUTS.with(|n| n.set(n.get() + 1));
     if width < MIN_TABLE {
         return plain(sections, width, query);
     }
@@ -546,12 +442,19 @@ pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
         let below = matches!(blocks.first(), Some(Block::Cells(_)));
         let title = if fits { s.title.as_str() } else { "" };
         out.push(rule(&shape, ends, above, below, title, query));
+        let mut before: Option<&Block> = None;
         for block in &blocks {
+            let is_cells = matches!(block, Block::Cells(_));
+            // the columns are closed or opened where notes and pairs meet
+            if before.is_some_and(|b| matches!(b, Block::Cells(_)) != is_cells) {
+                out.push(rule(&shape, ('├', '┤'), above, is_cells, "", query));
+            }
+            before = Some(block);
             match block {
                 Block::Wide(text, part, row) => wide(&shape, text, *part, *row, query, &mut out),
                 Block::Cells(run) => cells(&shape, run, query, &mut out),
             }
-            above = matches!(block, Block::Cells(_));
+            above = is_cells;
         }
     }
     if !out.is_empty() {
@@ -590,81 +493,166 @@ mod tests {
     }
 
     /// The whole page of F1, as the app puts it together.
-    fn whole_help() -> Vec<Section> {
-        let l = Leader::default();
-        let mut extra = vec![String::new()];
-        extra.extend(crate::leader::help_lines_for(&l, Context::Panel));
-        extra.extend(crate::leader::help_other_views(&l));
+    fn page_with(l: &Leader) -> Vec<Section> {
         let mut s = help_sections(&Keymap::preset("mdir").unwrap());
-        s.extend(parse(&extra));
+        s.extend(crate::leader::help_section(l, Context::Panel));
+        s.extend(crate::leader::help_other_sections(l));
         s
+    }
+
+    fn whole_help() -> Vec<Section> {
+        page_with(&Leader::default())
+    }
+
+    /// A menu whose names are hard on anything that reads them back.
+    fn users_menu() -> Leader {
+        let cfg: crate::keymap::KeysConfig = toml::from_str(
+            r#"
+            leader_key = ")"
+            [leader.Z]
+            title = "Copy · a b"
+            a = "undo"
+            [leader.Y]
+            title = "[x] (y)  two  blanks"
+            a = "undo"
+            [leader.W.b.c.d.e]
+            a = "undo"
+            [leader_docker.Z]
+            title = "Copy · a b"
+            a = "docker"
+            "#,
+        )
+        .unwrap();
+        let km = Keymap::preset("mdir").unwrap();
+        crate::leader::build(&cfg, &km).0
     }
 
     fn inner_width(w: u16, h: u16) -> usize {
         usize::from(help_rect(Rect::new(0, 0, w, h)).width - 2)
     }
 
+    fn text_of(line: &Drawn) -> String {
+        line.spans.iter().map(|(s, _)| s.as_str()).collect()
+    }
+
     fn texts(d: &[Drawn]) -> Vec<String> {
-        d.iter().map(Drawn::plain).collect()
+        d.iter().map(text_of).collect()
+    }
+
+    /// The cells of a line between borders, without blanks.
+    fn line_cells(line: &str) -> Vec<String> {
+        assert!(line.starts_with('│') && line.ends_with('│'), "{line:?}");
+        let inner = &line['│'.len_utf8()..line.len() - '│'.len_utf8()];
+        inner.split('│').map(squeeze).collect()
+    }
+
+    /// Takes wide lines from `at` on until they read `want`.
+    fn read_wide(lines: &[String], at: &mut usize, want: &str) {
+        let want = squeeze(want);
+        let mut got = String::new();
+        while got != want {
+            let cells = line_cells(&lines[*at]);
+            assert_eq!(cells.len(), 1, "{want:?}: {:?}", lines[*at]);
+            got.push_str(&cells[0]);
+            assert!(want.starts_with(&got), "{want:?} != {got:?}");
+            *at += 1;
+        }
+    }
+
+    /// Takes the rows of a run of pairs from `at` on: every pair whole, its
+    /// meaning beside its key, nothing else in the cells.
+    fn read_pairs(lines: &[String], at: &mut usize, pairs: &[(&str, &str)]) {
+        let across = line_cells(&lines[*at]).len() / 2;
+        assert!(across > 0, "{:?}", lines[*at]);
+        let (base, longer) = (pairs.len() / across, pairs.len() % across);
+        for y in 0..pairs.len().div_ceil(across) {
+            let start = *at;
+            let mut ends = vec![start; across];
+            for (x, end) in ends.iter_mut().enumerate() {
+                if y >= base + usize::from(x < longer) {
+                    continue;
+                }
+                let (key, text) = pairs[x * base + x.min(longer) + y];
+                let (key, text) = (squeeze(key), squeeze(text));
+                let (mut k, mut t) = (String::new(), String::new());
+                while k != key || t != text {
+                    let cells = line_cells(&lines[*end]);
+                    assert_eq!(cells.len(), across * 2, "{:?}", lines[*end]);
+                    if *end == start {
+                        assert!(!cells[x * 2].is_empty() && !cells[x * 2 + 1].is_empty());
+                    }
+                    k.push_str(&cells[x * 2]);
+                    t.push_str(&cells[x * 2 + 1]);
+                    let line = &lines[*end];
+                    assert!(key.starts_with(&k), "{key:?} != {k:?}: {line}");
+                    assert!(text.starts_with(&t), "{text:?} != {t:?}: {line}");
+                    *end += 1;
+                }
+            }
+            *at = ends.iter().copied().max().unwrap_or(start);
+            for (x, &end) in ends.iter().enumerate() {
+                for line in &lines[end..*at] {
+                    let cells = line_cells(line);
+                    assert!(cells[x * 2].is_empty() && cells[x * 2 + 1].is_empty());
+                }
+            }
+        }
+    }
+
+    /// Reads a drawn page of tables back and compares it with its source,
+    /// row by row.
+    fn read_back(src: &[Section], lines: &[String]) {
+        let is_rule = |l: &str| l.starts_with(['┌', '├']);
+        let mut at = 0;
+        for sec in src {
+            assert!(is_rule(&lines[at]), "{:?}", lines[at]);
+            let inset = lines[at].contains(&format!("─ {} ", sec.title));
+            at += 1;
+            // whether what was last read goes across the table
+            let mut wide = None;
+            if !inset && !sec.title.is_empty() {
+                read_wide(lines, &mut at, &sec.title);
+                wide = Some(true);
+            }
+            let note = |r: &Row| matches!(r, Row::Note(_));
+            for run in sec.rows.chunk_by(|a, b| note(a) == note(b)) {
+                if wide.is_some_and(|w| w != note(&run[0])) {
+                    assert!(is_rule(&lines[at]), "{}: {:?}", sec.title, lines[at]);
+                    let joint = if note(&run[0]) { '┴' } else { '┬' };
+                    assert!(lines[at].contains(joint), "{:?}", lines[at]);
+                    at += 1;
+                }
+                wide = Some(note(&run[0]));
+                let mut pairs = Vec::new();
+                for row in run {
+                    match row {
+                        Row::Note(n) => read_wide(lines, &mut at, n),
+                        Row::Pair { key, text } => pairs.push((key.as_str(), text.as_str())),
+                    }
+                }
+                if !pairs.is_empty() {
+                    read_pairs(lines, &mut at, &pairs);
+                }
+            }
+        }
+        assert!(lines[at].starts_with('└'), "{:?}", lines[at]);
+        assert_eq!(at + 1, lines.len());
     }
 
     fn squeeze(s: &str) -> String {
         s.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
-    /// What stands in each column of the page, top to bottom, without blanks:
-    /// a wrapped cell reads as one again. Lines with no inner border (notes,
-    /// long titles) read together as one more "column".
-    fn columns(lines: &[String]) -> Vec<String> {
-        let mut cols: Vec<String> = Vec::new();
-        let mut wide = String::new();
-        for l in lines {
-            if !l.starts_with('│') {
-                continue;
-            }
-            let cells: Vec<&str> = l.trim_matches('│').split('│').collect();
-            if cells.len() == 1 {
-                wide.push_str(&squeeze(cells[0]));
-                continue;
-            }
-            if cols.len() < cells.len() {
-                cols.resize(cells.len(), String::new());
-            }
-            for (i, c) in cells.iter().enumerate() {
-                cols[i].push_str(&squeeze(c));
-            }
-        }
-        cols.push(wide);
-        cols
-    }
-
     #[test]
     fn everything_of_the_whole_help_is_on_the_page_at_every_size() {
         for lang in LANGS {
             with_lang(lang, || {
-                let src = whole_help();
-                assert!(src.len() > 20 && src.iter().map(|s| s.rows.len()).sum::<usize>() > 200);
-                for (w, h) in SIZES {
-                    let lines = texts(&layout(&src, inner_width(w, h), ""));
-                    let cols = columns(&lines);
-                    let all = lines.join("\n");
-                    let has = |s: &str| cols.iter().any(|c| c.contains(&squeeze(s)));
-                    let at = format!("{lang:?} {w}x{h}");
-                    for sec in &src {
-                        assert!(
-                            all.contains(&format!("─ {} ", sec.title)) || has(&sec.title),
-                            "{at} title {}",
-                            sec.title
-                        );
-                        for row in &sec.rows {
-                            match row {
-                                Row::Pair { key, text } => {
-                                    assert!(has(key), "{at} key {key:?}\n{all}");
-                                    assert!(has(text), "{at} text {text:?}\n{all}");
-                                }
-                                Row::Note(n) => assert!(has(n), "{at} note {n:?}\n{all}"),
-                            }
-                        }
+                for l in [Leader::default(), users_menu()] {
+                    let src = page_with(&l);
+                    assert!(src.len() > 20);
+                    assert!(src.iter().map(|s| s.rows.len()).sum::<usize>() > 200);
+                    for (w, h) in SIZES {
+                        read_back(&src, &texts(&layout(&src, inner_width(w, h), "")));
                     }
                 }
             });
@@ -835,12 +823,30 @@ mod tests {
         )];
         let lines = texts(&layout(&src, 40, ""));
         assert!(lines.len() > 4, "{lines:#?}");
-        for l in &lines[1..lines.len() - 1] {
-            let cell = l.split('│').nth(2).unwrap().trim();
-            for word in cell.split_whitespace() {
-                assert!(text.split(' ').any(|w| w == word), "cut word {word:?}");
-            }
-        }
+        let words: Vec<&str> = lines[1..lines.len() - 1]
+            .iter()
+            .flat_map(|l| l.split('│').nth(2).unwrap().split_whitespace())
+            .collect();
+        assert_eq!(words, text.split_whitespace().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_rule_closes_the_columns_where_notes_and_pairs_meet() {
+        let note = || Row::Note("plain words".into());
+        let rows = vec![pair("a", "b"), pair("c", "d"), note(), pair("e", "f")];
+        let src = [section("T", rows)];
+        let lines = texts(&layout(&src, 40, ""));
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert!(
+            lines[2].starts_with('├') && lines[2].contains('┴'),
+            "{lines:#?}"
+        );
+        assert!(!lines[2].contains('┬') && !lines[2].contains('┼'));
+        assert!(
+            lines[4].starts_with('├') && lines[4].contains('┬'),
+            "{lines:#?}"
+        );
+        read_back(&src, &lines);
     }
 
     #[test]
@@ -857,16 +863,16 @@ mod tests {
         assert_eq!(lines[1].matches('│').count(), 2, "{lines:#?}");
         assert!(lines[1].contains("plain words"));
         assert!(!lines[0].contains('┬'), "nothing to join above a note");
-        assert_eq!(lines[2].matches('│').count(), 5);
-        assert!(lines[3].contains('┴'));
+        assert!(lines[2].contains('┬'), "{lines:#?}");
+        assert_eq!(lines[3].matches('│').count(), 5);
+        assert!(lines[4].contains('┴'));
     }
 
     #[test]
     fn a_title_too_long_for_the_border_is_still_whole() {
         let title = "a very long name of a section that no border holds";
         let src = [section(title, vec![pair("a", "b")])];
-        let cols = columns(&texts(&layout(&src, 38, "")));
-        assert!(cols.iter().any(|c| c.contains(&squeeze(title))));
+        read_back(&src, &texts(&layout(&src, 38, "")));
     }
 
     #[test]
@@ -917,63 +923,97 @@ mod tests {
         assert_eq!(filter(&src, "zzz"), (Vec::new(), 0));
     }
 
-    /// The leader writes strings: these are read back to the menu's entries.
+    fn entries(g: &crate::leader::Group, prefix: &str, deep: bool, out: &mut Vec<Row>) {
+        for it in &g.items {
+            let key = format!("{prefix}{}", it.key);
+            out.push(pair(&key, &it.text()));
+            if let Node::Group(sub) = &it.node
+                && deep
+            {
+                entries(sub, &format!("{key} "), deep, out);
+            }
+        }
+    }
+
+    const VIEWS: [Context; 9] = [
+        Context::Search,
+        Context::Cleanup,
+        Context::Docker,
+        Context::Services,
+        Context::Cron,
+        Context::Git,
+        Context::Favorites,
+        Context::Aliases,
+        Context::Locations,
+    ];
+
     #[test]
-    fn the_leader_lines_are_read_exactly() {
+    fn the_leader_rows_are_the_menus_entries() {
         for lang in LANGS {
             with_lang(lang, || {
-                let l = Leader::default();
-                let lead = l.keys[0];
-                for ctx in [Context::Panel, Context::Viewer] {
-                    let mut want = Vec::new();
-                    fn walk(g: &crate::leader::Group, prefix: &str, out: &mut Vec<Row>) {
-                        for it in &g.items {
-                            let keys = format!("{prefix} {}", it.key);
-                            out.push(pair(&keys, &it.text()));
-                            if let Node::Group(sub) = &it.node {
-                                walk(sub, &keys, out);
-                            }
-                        }
+                for l in [Leader::default(), users_menu()] {
+                    let lead = l.keys[0];
+                    for ctx in [Context::Panel, Context::Viewer] {
+                        let menu = l.menu_for(ctx).unwrap();
+                        let mut want = Vec::new();
+                        entries(menu, &format!("{lead} "), true, &mut want);
+                        let got = crate::leader::help_section(&l, ctx).unwrap();
+                        assert!(got.title.ends_with(&format!("({lead})")), "{}", got.title);
+                        let (notes, pairs): (Vec<_>, Vec<_>) = got
+                            .rows
+                            .into_iter()
+                            .partition(|r| matches!(r, Row::Note(_)));
+                        assert_eq!(pairs, want, "{lang:?} {ctx:?}");
+                        let fkeys = menu.items.iter().any(|i| i.fkey);
+                        assert_eq!(notes.len(), 2 + usize::from(fkeys), "{notes:?}");
                     }
-                    let menu = l.menu_for(ctx).unwrap();
-                    walk(menu, &lead.to_string(), &mut want);
-                    let got = parse(&crate::leader::help_lines_for(&l, ctx));
-                    assert_eq!(got.len(), 1);
-                    let (notes, pairs): (Vec<_>, Vec<_>) = got[0]
-                        .rows
+                    let want: Vec<Vec<Row>> = VIEWS
                         .iter()
-                        .cloned()
-                        .partition(|r| matches!(r, Row::Note(_)));
-                    assert_eq!(pairs, want, "{lang:?} {ctx:?}");
-                    let fkeys = menu.items.iter().any(|i| i.fkey);
-                    assert_eq!(notes.len(), 1 + usize::from(fkeys), "{notes:?}");
+                        .filter_map(|&c| l.menu_for(c).filter(|m| !m.items.is_empty()))
+                        .map(|m| {
+                            let mut rows = Vec::new();
+                            entries(m, "", false, &mut rows);
+                            rows
+                        })
+                        .collect();
+                    let got: Vec<Vec<Row>> = crate::leader::help_other_sections(&l)
+                        .into_iter()
+                        .map(|s| s.rows)
+                        .collect();
+                    assert_eq!(got, want, "{lang:?}");
                 }
-                let others = parse(&crate::leader::help_other_views(&l));
-                let views = [
-                    Context::Search,
-                    Context::Cleanup,
-                    Context::Docker,
-                    Context::Services,
-                    Context::Cron,
-                    Context::Git,
-                    Context::Favorites,
-                    Context::Aliases,
-                    Context::Locations,
-                ];
-                let want: Vec<Vec<Row>> = views
-                    .iter()
-                    .filter_map(|&c| l.menu_for(c).filter(|m| !m.items.is_empty()))
-                    .map(|m| {
-                        m.items
-                            .iter()
-                            .map(|it| pair(&it.key.to_string(), &it.text()))
-                            .collect()
-                    })
-                    .collect();
-                let got: Vec<Vec<Row>> = others.into_iter().map(|s| s.rows).collect();
-                assert_eq!(got, want, "{lang:?}");
             });
         }
+    }
+
+    #[test]
+    fn a_users_names_stay_as_written() {
+        with_lang(Lang::En, || {
+            let l = users_menu();
+            let panel = crate::leader::help_section(&l, Context::Panel).unwrap();
+            assert_eq!(panel.title, "Leader key menu ())");
+            let undo = crate::screen::action_label(crate::keymap::Action::Undo);
+            for (key, text) in [
+                (") Z", "Copy · a b ▸"),
+                (") Y", "[x] (y)  two  blanks ▸"),
+                (") Z a", undo),
+                (") W b c d e a", undo),
+            ] {
+                assert!(panel.rows.contains(&pair(key, text)), "{key} {text}");
+            }
+            let docker = crate::leader::help_other_sections(&l)
+                .into_iter()
+                .find(|s| s.title.contains("Docker"))
+                .unwrap();
+            assert!(docker.rows.contains(&pair("Z", "Copy · a b ▸")));
+            let made_up = |r: &Row| matches!(r, Row::Pair { key, .. } if key == "a" || key == "b");
+            let z = docker.rows.iter().filter(|r| made_up(r)).count();
+            let real = l.menu_for(Context::Docker).unwrap();
+            assert_eq!(
+                z,
+                real.items.iter().filter(|i| "ab".contains(i.key)).count()
+            );
+        });
     }
 
     /// The box drawn: its inner rows without the search line, and its bottom.

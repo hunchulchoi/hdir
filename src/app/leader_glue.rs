@@ -3,6 +3,7 @@
 //! `leader`; the popup look is `leader::render`.
 
 use super::*;
+use crate::help_table::{Row, Section};
 use crate::leader::{Cmd, Nav, NavKey, Step};
 
 /// The repeats of a held key come closer together than this.
@@ -284,21 +285,23 @@ impl App {
     }
 
     /// The leader keys section of the help page.
-    pub(super) fn add_leader_help(&self, lines: &mut Vec<String>, ctx: Context) {
-        let section = crate::leader::help_lines_for(&self.settings.leader, ctx);
-        if !section.is_empty() {
-            lines.push(String::new());
-            lines.extend(section);
-        }
+    pub(super) fn add_leader_help(&self, sections: &mut Vec<Section>, ctx: Context) {
+        sections.extend(crate::leader::help_section(&self.settings.leader, ctx));
         if self.settings.hangul_notice {
-            lines.push(String::new());
-            lines.push(
+            let note = Row::Note(
                 crate::i18n::t(
                     "명령 자리에 한글이 들어오면 안내 창이 뜸 (hangul_notice = false로 끔)",
                     "Hangul typed for a command opens a notice (hangul_notice = false: off)",
                 )
                 .into(),
             );
+            match sections.last_mut() {
+                Some(last) => last.rows.push(note),
+                None => sections.push(Section {
+                    title: String::new(),
+                    rows: vec![note],
+                }),
+            }
         }
     }
 }

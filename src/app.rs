@@ -3004,11 +3004,9 @@ impl App {
 
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
-        let mut leader = Vec::new();
-        self.add_leader_help(&mut leader, Context::Panel);
-        leader.extend(crate::leader::help_other_views(&self.settings.leader));
         let mut sections = screen::help_sections(&self.settings.keymap);
-        sections.extend(help_table::parse(&leader));
+        self.add_leader_help(&mut sections, Context::Panel);
+        sections.extend(crate::leader::help_other_sections(&self.settings.leader));
         self.open_help_box(crate::i18n::t("도움말", "Help"), sections);
     }
 
@@ -12751,7 +12749,7 @@ impl App {
     fn open_viewer_help(&mut self) {
         let mut leader = Vec::new();
         self.add_leader_help(&mut leader, Context::Viewer);
-        let sections = screen::viewer_help_sections(&self.settings.keymap, &leader);
+        let sections = screen::viewer_help_sections(&self.settings.keymap, leader);
         self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections);
     }
 
@@ -27448,7 +27446,9 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.rename.is_some());
             press(&mut app, KeyCode::Esc);
-            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            let help =
+                crate::help_table::to_lines(&crate::screen::help_sections(&app.settings.keymap))
+                    .join("\n");
             assert!(
                 help.contains("Ctrl+R") && help.contains("이름 일괄 변경"),
                 "{help}"
@@ -27751,7 +27751,9 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.compare.is_some(), "the F9 menu item opens it");
             press(&mut app, KeyCode::Esc);
-            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            let help =
+                crate::help_table::to_lines(&crate::screen::help_sections(&app.settings.keymap))
+                    .join("\n");
             assert!(
                 help.contains("Ctrl+K") && help.contains("Compare files"),
                 "{help}"
@@ -27893,7 +27895,9 @@ mod tests {
             assert!(app.dircmp.is_some(), "the F9 menu item opens it");
             press(&mut app, KeyCode::Esc);
             press(&mut app, KeyCode::Esc);
-            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            let help =
+                crate::help_table::to_lines(&crate::screen::help_sections(&app.settings.keymap))
+                    .join("\n");
             assert!(
                 help.contains("Ctrl+Y") && help.contains("Compare folders"),
                 "{help}"
@@ -30722,7 +30726,9 @@ mod tests {
         #[test]
         fn the_help_lists_the_extension_keys_and_the_rule_syntax() {
             let (_t, app) = rules_app();
-            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            let help =
+                crate::help_table::to_lines(&crate::screen::help_sections(&app.settings.keymap))
+                    .join("\n");
             assert!(help.contains("Alt+=") && help.contains("Alt+-"), "{help}");
             for needle in [">10M", "newer:7d", "ext:rs,toml", "kind:dir", "\\>"] {
                 assert!(help.contains(needle), "{needle}");
@@ -49480,7 +49486,9 @@ mod tests {
         #[test]
         fn help_lists_the_keys_and_the_action_can_be_remapped() {
             let (_t, app, _f) = fixture_trash();
-            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            let help =
+                crate::help_table::to_lines(&crate::screen::help_sections(&app.settings.keymap))
+                    .join("\n");
             assert!(help.contains("Shift+F8, Shift+Delete"), "{help}");
             assert!(help.contains("영구 삭제 (휴지통 안 거침)"), "{help}");
             let (_t2, mut remapped) = configured(
