@@ -239,6 +239,10 @@ impl App {
             let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
             return !typing && (refresh || size || leader || cursor);
         }
+        // no letter starts its filter: each is a key or nothing
+        if self.packages_takes_keys() {
+            return !self.packages.as_ref().is_some_and(PackagesPane::typing);
+        }
         !self.git_typing()
     }
 

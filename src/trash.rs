@@ -1,7 +1,8 @@
 //! Trash support built only on the operating system's own trash.
 //!
 //! hdir keeps no trash store of its own: F8 hands paths to the `trash` crate
-//! (macOS: Finder, so "Put Back" works), and on Linux the freedesktop trash is
+//! (macOS: the Finder, so "Put Back" works, but only on the home's disk: on one
+//! that can have no trash it deletes for good), and on Linux the freedesktop trash is
 //! listed / restored / purged through `trash::os_limited`. Everything sits
 //! behind [`TrashBackend`] so the app logic can be tested with a fake.
 
@@ -129,6 +130,16 @@ pub struct PurgeReport {
 pub trait TrashBackend: Send + Sync {
     /// Move `paths` to the OS trash; one result per path.
     fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)>;
+    /// The same for a run that deletes in several calls: `load` is what went
+    /// in the ones before, so that the last do not push the first ones out
+    /// (only the bin of Windows has a limit).
+    fn delete_after(
+        &self,
+        paths: &[PathBuf],
+        _load: &mut crate::recycle::Load,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        self.delete(paths)
+    }
     /// Newest first. Only meaningful when [`supports_view`](Self::supports_view).
     fn list(&self) -> Result<Vec<TrashEntry>, String>;
     /// Cheap identity listing (no per-entry metadata), for matching only.
@@ -534,8 +545,109 @@ fn name_in_info(info: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// The volume that holds a folder.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Volume {
+    /// Where it is mounted.
+    at: OsString,
+    /// A disk of this computer, of a kind that always takes a trash.
+    own: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn volume(path: &Path) -> Option<Volume> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: a terminated path and a buffer of the right type; it is read
+    // only after the call has filled it.
+    let st = unsafe {
+        if libc::statfs(path.as_ptr(), st.as_mut_ptr()) != 0 {
+            return None;
+        }
+        st.assume_init()
+    };
+    let text = |field: &[libc::c_char]| -> Vec<u8> {
+        let bytes = field.iter().map(|&c| c.cast_unsigned());
+        bytes.take_while(|&b| b != 0).collect()
+    };
+    let kind = text(&st.f_fstypename);
+    Some(Volume {
+        at: OsStr::from_bytes(&text(&st.f_mntonname)).into(),
+        own: st.f_flags & libc::MNT_LOCAL as u32 != 0 && (kind == b"apfs" || kind == b"hfs"),
+    })
+}
+
+/// May the Finder take an item from `folder`'s volume, with the home trash on
+/// `trash`'s? It gives "Put Back", but on a disk that can have no trash it
+/// deletes for good without a word.
+#[cfg(target_os = "macos")]
+fn by_finder(folder: Option<&Volume>, trash: Option<&Volume>, mounted_there: bool) -> bool {
+    !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
+}
+
+/// The volume of the trash in `home`: a real folder there. A link would vouch
+/// for a disk that has none.
+#[cfg(target_os = "macos")]
+fn home_trash(home: &Path) -> Option<Volume> {
+    let trash = home.join(".Trash");
+    let real = trash.symlink_metadata().is_ok_and(|m| m.is_dir());
+    volume(&trash).filter(|t| real && volume(home).as_ref() == Some(t))
+}
+
+/// `path` with its folder resolved, and whether the Finder may take it: what
+/// is decided for a path must hold for the one that is given to the call.
+#[cfg(target_os = "macos")]
+fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let folder = folder.canonicalize()?;
+    let path = folder.join(name);
+    // (the `trash` crate would write such a name as `%XX`, another file's)
+    if path.to_str().is_none() {
+        return Err(std::io::ErrorKind::InvalidFilename.into());
+    }
+    let mounted_there = path.symlink_metadata()?.dev() != folder.metadata()?.dev();
+    let trash = dirs::home_dir().and_then(|h| home_trash(&h));
+    let finder = by_finder(volume(&folder).as_ref(), trash.as_ref(), mounted_there);
+    Ok((path, finder))
+}
+
+#[cfg(target_os = "macos")]
+fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let (mut finder, mut system) = (Vec::new(), Vec::new());
+    for path in paths {
+        let (path, by_finder) = way_for(path).map_err(|e| e.to_string())?;
+        if by_finder { &mut finder } else { &mut system }.push(path);
+    }
+    let mut ctx = trash::TrashContext::default();
+    if !finder.is_empty() {
+        ctx.set_delete_method(DeleteMethod::Finder);
+        ctx.delete_all(finder).map_err(|e| e.to_string())?;
+    }
+    if !system.is_empty() {
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete_all(system).map_err(|e| {
+            crate::tr!(
+                "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
+                "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|e| e.to_string())
+}
 
 pub fn system_store() -> Arc<dyn TrashBackend> {
     Arc::new(SystemTrash)
@@ -543,11 +655,21 @@ pub fn system_store() -> Arc<dyn TrashBackend> {
 
 impl TrashBackend for SystemTrash {
     fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
-        delete_with(
-            paths,
-            |ps| trash::delete_all(ps).map_err(|e| e.to_string()),
-            |p| trash::delete(p).map_err(|e| e.to_string()),
-        )
+        // not by the `trash` crate: where there is no bin, the Shell deletes
+        // for good that way, and says that all went well
+        #[cfg(windows)]
+        return self.delete_after(paths, &mut Default::default());
+        #[cfg(not(windows))]
+        delete_with(paths, to_the_trash, |p| to_the_trash(&[p.to_path_buf()]))
+    }
+
+    #[cfg(windows)]
+    fn delete_after(
+        &self,
+        paths: &[PathBuf],
+        load: &mut crate::recycle::Load,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        crate::recycle::recycle(paths, load)
     }
 
     #[cfg(target_os = "linux")]
@@ -1228,6 +1350,156 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_disk_of_the_home_trash_is_left_to_the_finder() {
+        let volume = |at: &str, own| super::Volume { at: at.into(), own };
+        let (home, net) = (volume("/data", true), volume("/data", false));
+        let other = volume("/Volumes/x", true);
+        assert!(super::by_finder(Some(&home), Some(&home), false));
+        for (folder, trash, mounted_there) in [
+            (Some(&other), Some(&home), false),
+            // a disk mounted at the item itself
+            (Some(&home), Some(&home), true),
+            // a home on a server, with a `.Trash` in it
+            (Some(&net), Some(&net), false),
+            // not known
+            (None, Some(&home), false),
+            (Some(&home), None, false),
+            (None, None, false),
+        ] {
+            let finder = super::by_finder(folder, trash, mounted_there);
+            assert!(!finder, "{folder:?} {trash:?} {mounted_there}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_real_folder_in_the_home_is_its_trash() {
+        let disk = Disk::new();
+        let home = disk.tmp.path();
+        let trash = home.join(".Trash");
+        assert_eq!(super::home_trash(home), None);
+        std::fs::write(&trash, "x").unwrap();
+        assert_eq!(super::home_trash(home), None);
+        std::fs::remove_file(&trash).unwrap();
+        for to in [disk.at(), home.to_path_buf()] {
+            std::os::unix::fs::symlink(to, &trash).unwrap();
+            assert_eq!(super::home_trash(home), None);
+            std::fs::remove_file(&trash).unwrap();
+        }
+        std::fs::create_dir(&trash).unwrap();
+        assert_eq!(super::home_trash(home), super::volume(home));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_another_disk_is_resolved_before_the_way_is_chosen() {
+        let disk = Disk::new();
+        std::fs::write(disk.at().join("a"), "1").unwrap();
+        let link = disk.tmp.path().join("link");
+        std::os::unix::fs::symlink(disk.at(), &link).unwrap();
+        let (path, finder) = super::way_for(&link.join("a")).unwrap();
+        assert!(!finder);
+        assert_eq!(path, disk.at().canonicalize().unwrap().join("a"));
+        // the disk itself, mounted in a folder of the home's disk
+        assert!(!super::way_for(&disk.at()).unwrap().1);
+        assert!(super::way_for(&link.join("..")).is_err());
+        let (own, here) = (super::volume(&disk.at()), super::volume(disk.tmp.path()));
+        assert!(own.is_some() && own != here, "{own:?} {here:?}");
+    }
+
+    /// A disk of its own (an image), detached with the test's end.
+    #[cfg(target_os = "macos")]
+    struct Disk {
+        tmp: tempfile::TempDir,
+        /// One disk at a time.
+        _one: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Disk {
+        fn new() -> Self {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let tmp = tempfile::tempdir().unwrap();
+            let run = |cmd: &mut std::process::Command| {
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            let (image, at) = (tmp.path().join("d.dmg"), tmp.path().join("disk"));
+            std::fs::create_dir(&at).unwrap();
+            let tool = || std::process::Command::new("/usr/bin/hdiutil");
+            run(tool()
+                .args(["create", "-quiet", "-size", "10m", "-fs", "HFS+"])
+                .args(["-volname", "hdir-test"])
+                .arg(&image));
+            run(tool()
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .args([&at, &image]));
+            Self { tmp, _one: one }
+        }
+
+        fn at(&self) -> PathBuf {
+            self.tmp.path().join("disk")
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let end = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(self.at())
+                .status();
+            if !end.is_ok_and(|s| s.success()) {
+                eprintln!("still mounted: {}", self.at().display());
+            }
+        }
+    }
+
+    /// The Finder would delete for good there and say that all went well: the
+    /// way chosen must be the one that refuses.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disk_that_can_have_no_trash_keeps_its_files() {
+        use super::TrashBackend;
+        let disk = Disk::new();
+        // (a file where the folder of the trash would be)
+        std::fs::write(disk.at().join(".Trashes"), "x").unwrap();
+        let (a, b) = (disk.at().join("a"), disk.at().join("b"));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        for paths in [vec![a.clone()], vec![a.clone(), b.clone()]] {
+            let done = super::SystemTrash.delete(&paths);
+            assert_eq!(done.len(), paths.len());
+            for (path, end) in done {
+                let why = end.unwrap_err();
+                assert!(
+                    why.contains("휴지통이 없") || why.contains("no trash"),
+                    "{why}"
+                );
+                assert!(path.exists(), "{path:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_disk_with_a_trash_takes_files_in() {
+        use super::TrashBackend;
+        let disk = Disk::new();
+        let file = disk.at().join("a");
+        std::fs::write(&file, "1").unwrap();
+        let done = super::SystemTrash.delete(std::slice::from_ref(&file));
+        assert!(done[0].1.is_ok(), "{done:?}");
+        assert!(file.symlink_metadata().is_err());
+        // (its folder may not be listed, but a name in it may be asked for)
+        let uid = unsafe { libc::getuid() };
+        let kept = disk.at().join(format!(".Trashes/{uid}/a"));
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "1");
+    }
+
     #[test]
     fn select_all_in_the_trash_view_takes_every_item_and_again_clears() {
         let mut v = TrashView::new(PathBuf::from("/prev"));

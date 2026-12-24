@@ -224,11 +224,11 @@ fn nothing_else_in_the_pane_changes_the_repository() {
     for list in ['g', 'h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
-        // (in the changes `t` and `a` do: here no git writes)
+        // (in the changes `t` and `a` do: here no git writes; `d` asks there)
         // (`c` opens a form in the changes, `a` a question in the branches and
         // the stashes)
         let keys = match list {
-            'g' => "tadwm ",
+            'g' => "tawm ",
             'b' | 's' => "tcdum ",
             _ => "tcadwm ",
         };
@@ -238,7 +238,7 @@ fn nothing_else_in_the_pane_changes_the_repository() {
             assert!(app.git.is_some(), "{list}{c}");
         }
         for n in [2, 6, 7, 8] {
-            if n == 7 && matches!(list, 'b' | 's') {
+            if n == 7 && matches!(list, 'b' | 's') || n == 8 && list == 'g' {
                 continue;
             }
             press(&mut app, KeyCode::F(n));

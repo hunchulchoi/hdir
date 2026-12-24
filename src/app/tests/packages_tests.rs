@@ -1,0 +1,304 @@
+//! The packages window in the app (HDIR-340): the ways in, the panel's host,
+//! the copy and the menu. No package manager is run: a test build starts with
+//! one that reaches nothing, and these tests put fakes in its place.
+
+use super::*;
+use crate::i18n::{Lang, with_lang};
+use crate::packages_run::fake::Fake as FakeBrew;
+use crate::testutil::FakeStreamCmd;
+
+fn wait_for(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn read(app: &mut App) {
+    wait_for(app, "the list", |a| {
+        a.packages.as_ref().is_some_and(|p| !p.loading())
+    });
+}
+
+fn env() -> (Arc<FakeBrew>, TempDir, App) {
+    let fake = FakeBrew::brew(&[("wget", "1.0"), ("zsh", "5.9")], &[("zsh", "6.0")]);
+    let (t, mut app, _f) = fixture_trash();
+    app.packages_local = Some(fake.clone());
+    (fake, t, app)
+}
+
+fn open() -> (Arc<FakeBrew>, TempDir, App) {
+    let (fake, t, mut app) = env();
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    (fake, t, app)
+}
+
+fn keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+#[test]
+fn packages_a_test_build_reaches_no_package_manager() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app, _f) = fixture_trash();
+        assert!(app.packages_local.is_some(), "never the real one in a test");
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("패키지 관리자를 찾을 수 없음"), "{text}");
+    });
+}
+
+#[test]
+fn packages_open_from_the_menu_the_palette_and_a_bound_key() {
+    let (_fake, _t, mut app) = env();
+    keys(&mut app, "\\xa");
+    read(&mut app);
+    assert_eq!(app.packages.as_ref().unwrap().shown().len(), 2);
+    app.panel_action(Action::Packages);
+    assert!(app.packages.is_none());
+    assert_eq!(
+        crate::palette::offer(Action::Packages),
+        crate::palette::Offer::Yes
+    );
+    assert!(crate::palette::ORDER.contains(&Action::Packages));
+    assert_eq!(Action::from_name("packages"), Some(Action::Packages));
+    let cfg = tempfile::tempdir().unwrap();
+    fs::write(
+        cfg.path().join("config.toml"),
+        "[keys.bind]\npackages = \"Ctrl+F11\"\n",
+    )
+    .unwrap();
+    app.configure(Some(cfg.path().to_path_buf()), None);
+    assert_eq!(app.settings.warnings, Vec::<String>::new());
+    app.handle_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::CONTROL));
+    assert!(app.packages.is_some());
+    // the same key closes it
+    app.handle_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::CONTROL));
+    assert!(app.packages.is_none());
+}
+
+#[test]
+fn packages_one_tool_window_at_a_time() {
+    let (_fake, _t, mut app) = open();
+    app.panel_action(Action::Monitor);
+    assert!(app.monitor.is_some() && app.packages.is_none());
+    app.panel_action(Action::Packages);
+    assert!(app.monitor.is_none() && app.packages.is_some());
+    for other in [
+        Action::Docker,
+        Action::Services,
+        Action::Cron,
+        Action::Git,
+        Action::DiskUsage,
+        Action::FailureLog,
+    ] {
+        app.panel_action(Action::Packages);
+        if app.packages.is_none() {
+            app.panel_action(Action::Packages);
+        }
+        app.panel_action(other);
+        assert!(app.packages.is_none(), "{other:?}");
+    }
+}
+
+#[test]
+fn packages_the_menu_over_the_window_runs_its_letters() {
+    let (fake, _t, mut app) = open();
+    let asked = fake.asked();
+    keys(&mut app, "\\r");
+    read(&mut app);
+    assert!(fake.asked() > asked, "read again");
+    keys(&mut app, "\\/");
+    assert!(app.packages.as_ref().unwrap().typing());
+    keys(&mut app, "\\");
+    assert_eq!(app.packages.as_ref().unwrap().filter(), "\\");
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "\\l");
+    assert!(app.packages.as_ref().unwrap().details());
+    keys(&mut app, "\\x");
+    assert!(app.packages.is_none());
+}
+
+#[test]
+fn packages_y_copies_the_name_and_says_so() {
+    with_lang(Lang::En, || {
+        let (_fake, _t, mut app) = open();
+        app.clip_env = crate::clipboard::ClipEnv {
+            ssh: true,
+            tmux: false,
+            os: None,
+        };
+        keys(&mut app, "y");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("zsh"), "{said}");
+        assert!(!app.osc_out.is_empty());
+    });
+}
+
+#[test]
+fn packages_on_a_server_panel_are_that_servers_over_its_session() {
+    let (fake, _t, mut app) = env();
+    let streams = FakeStreamCmd::new();
+    let child = streams.child();
+    app.panels[0].location = Location::Remote(streams.session());
+    app.panel_action(Action::Packages);
+    child.stderr(b"ssh: connection reset\n");
+    child.end(Some(255));
+    read(&mut app);
+    let pane = app.packages.as_ref().unwrap();
+    assert_eq!(pane.host(), Some("prod"));
+    assert!(
+        pane.error().is_some_and(|e| e.contains("connection reset")),
+        "{:?}",
+        pane.error()
+    );
+    assert!(streams.remote_cmds()[0].contains("command -v"));
+    assert_eq!(fake.asked(), 0, "nothing on this computer");
+}
+
+#[test]
+fn packages_a_dead_server_session_does_not_open_the_window() {
+    let (fake, _t, mut app) = env();
+    let session = FakeStreamCmd::new().session();
+    session.set_alive(false);
+    app.panels[0].location = Location::Remote(session);
+    app.panel_action(Action::Packages);
+    assert!(app.packages.is_none());
+    assert!(app.status.is_some());
+    assert_eq!(fake.asked(), 0);
+}
+
+#[test]
+fn packages_korean_letters_are_no_keys_but_are_text_in_the_filter() {
+    let (_fake, _t, mut app) = open();
+    press(&mut app, KeyCode::Char('ㅊ'));
+    assert!(app.hangul_notice.is_some());
+    let (_fake, _t, mut app) = open();
+    keys(&mut app, "/ㅊ");
+    assert_eq!(app.packages.as_ref().unwrap().filter(), "ㅊ");
+}
+
+/// As the services window: the list of found files is this computer.
+#[test]
+fn packages_over_a_found_files_list_are_this_computers() {
+    let (fake, t, _app) = env();
+    fs::write(t.path().join("needle.txt"), "x").unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let mut app = App::new(t.path().to_path_buf(), dst.path().to_path_buf());
+    app.packages_local = Some(fake.clone());
+    settle(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::ALT));
+    keys(&mut app, "needle*");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the search", |a| {
+        a.search.as_ref().is_some_and(|s| !s.running())
+    });
+    press(&mut app, KeyCode::Tab);
+    settle(&mut app);
+    assert!(app.panels[0].is_list());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    let pane = app.packages.as_ref().unwrap();
+    assert_eq!((pane.host(), pane.shown().len()), (None, 2));
+    assert!(fake.asked() > 0);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.panels[0].is_list(), "the list is still there");
+}
+
+#[test]
+fn packages_in_an_archive_are_this_computers() {
+    let (fake, t, _app) = env();
+    let dir = t.path().join("arch");
+    fs::create_dir(&dir).unwrap();
+    super::archive_app::make_zip(&dir.join("a.zip"));
+    let mut app = App::new(dir.clone(), dir);
+    app.packages_local = Some(fake.clone());
+    cursor_to(&mut app, "a.zip");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert!(app.active_panel().location.is_archive());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    let pane = app.packages.as_ref().unwrap();
+    assert_eq!((pane.host(), pane.shown().len()), (None, 2));
+}
+
+/// The list of a server, then the server is lost.
+#[test]
+fn packages_a_server_s_list_arrives_and_a_lost_session_says_what_helps() {
+    with_lang(Lang::Ko, || {
+        let (fake, _t, mut app) = env();
+        let streams = FakeStreamCmd::new();
+        let list = crate::packages_run::fake::formulae(&[("nginx", "1.27"), ("jq", "1.7")]);
+        let newer = crate::packages_run::fake::newer(&[("jq", "1.8")]);
+        // the managers, the list, the newer versions, brew's folder
+        for answer in ["brew\nLinux\n", &list, &newer, ""] {
+            let child = streams.child();
+            child.stdout(answer.as_bytes());
+            child.stderr(b"\nhdir-end\n");
+            child.end(Some(0));
+        }
+        let session = streams.session();
+        app.panels[0].location = Location::Remote(Arc::clone(&session));
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        let pane = app.packages.as_ref().unwrap();
+        assert_eq!(pane.error(), None);
+        let names: Vec<_> = pane.shown().iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, ["jq", "nginx"]);
+        let text = draw_text(&mut app, 120, 30);
+        for part in ["prod", "1.8", "업데이트 1개"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        session.set_alive(false);
+        keys(&mut app, "r");
+        read(&mut app);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("SSH 연결이 끊김"), "{text}");
+        assert!(text.contains("패널에서"), "{text}");
+        assert!(!text.contains("Enter로 재연결"), "{text}");
+        assert!(!text.contains("r 다시 시도"), "{text}");
+        assert_eq!(fake.asked(), 0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_quitting_stops_a_reader_still_at_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let brew = bin.path().join("brew");
+    fs::write(
+        &brew,
+        "#!/bin/sh\nd=$(dirname \"$0\"); echo $$ > \"$d/part\"; mv \"$d/part\" \"$d/pid\"\n\
+         exec sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
+    // the window open at the quit, and one closed just before it
+    for close_first in [false, true] {
+        let (_fake, _t, mut app) = env();
+        let dirs = vec![bin.path().to_path_buf()];
+        app.packages_local = Some(Arc::new(crate::packages_run::LocalRunner::with_dirs(dirs)));
+        let pid = bin.path().join("pid");
+        let _ = fs::remove_file(&pid);
+        app.panel_action(Action::Packages);
+        wait_for(&mut app, "brew runs", |_| pid.exists());
+        let pid: i32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        if close_first {
+            app.panel_action(Action::Packages);
+        }
+        app.terminate();
+        app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+        // SAFETY: signal 0 only asks whether the process is there
+        let there = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!there, "brew outlives hdir (closed first: {close_first})");
+    }
+}

@@ -260,7 +260,7 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 
 - 방향키로 골라 Enter로 실행할 수도 있습니다. 처음에는 아무 항목도 고른 상태가 아니고(이때 Enter는 아무것도 하지 않습니다), 첫 방향키가 왼쪽 위 항목을 고릅니다. ←→는 같은 줄에서, ↑↓는 윗줄·아랫줄의 가장 가까운 항목으로 옮기고 끝에서는 멈춥니다. Home/End는 처음/끝입니다. Enter는 고른 명령을 실행하거나 `▸` 하위 메뉴를 열고(오른쪽에 항목이 없는 `▸`에서는 →도 엽니다), 이렇게 연 하위 메뉴는 첫 항목이 골라져 있습니다. 방향키를 쓰다가 위 메뉴로 돌아오면 나온 하위 메뉴가 골라져 있습니다. 글자로 연 하위 메뉴에는 고른 항목이 없고, 이때 ←는 이전 메뉴로 돌아갑니다. 누른 채 반복되는 Enter는 방금 열거나 실행한 것에 전달되지 않으며, 그래서 하위 메뉴를 연 뒤 0.7초 안에 누른 Enter는 무시합니다(다른 키를 누르면 바로 풀립니다).
 - 목록의 키를 누르면 그 동작을 실행하고 닫힙니다. `▸`가 붙은 항목은 하위 메뉴(그룹)로, 제목에 `\ s 정렬`처럼 지나온 키가 보입니다. 하위 메뉴에서는 Esc, Backspace, 그리고 ←(고른 항목의 왼쪽에 옮길 곳이 없을 때)가 한 단계 위로 돌아갑니다. 맨 위 메뉴에서는 Esc와 Backspace가 아무것도 하지 않고 닫고, `\` 한 번 더는 어느 단계에서든 닫습니다. 맨 위의 ←는 메뉴를 닫지 않습니다. 목록에 없는 키는 메뉴를 닫고 상태 줄에 "없는 키"만 보입니다(그 키의 평소 동작은 실행하지 않습니다).
-- 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
+- 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스·패키지의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
 - Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말 끝에 기본 리더 키 전체가 나옵니다.
 
 F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 메뉴가 방금 연 확인 창은, 붙여 넣었거나 한꺼번에 들어온 키가 대신 답하지 못합니다.
@@ -283,7 +283,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `!` | 셸 열기 | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
@@ -293,7 +293,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 #### 다른 화면의 메뉴
 
-아래 목록에서도 `\`로 메뉴가 열립니다. 숫자는 그 화면의 F키입니다. Docker·서비스·모니터 창은 `\`가 필터의 첫 글자로는 들어가지 않으므로, `\`를 필터에 넣으려면 `/`를 먼저 누릅니다.
+아래 목록에서도 `\`로 메뉴가 열립니다. 숫자는 그 화면의 F키입니다. Docker·서비스·모니터·패키지 창은 `\`가 필터의 첫 글자로는 들어가지 않으므로, `\`를 필터에 넣으려면 `/`를 먼저 누릅니다.
 
 | 화면 | 숫자(F키) | 글자 |
 |---|---|---|
@@ -301,8 +301,9 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 다운로드 정리 | `1` 도움말, `8` 휴지통으로, `0` 닫기 | `d` 휴지통으로, `u` 되돌리기, `a` 묶음 선택, `?` 도움말, `x` 닫기 |
 | Docker 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `e` 셸, `d` 삭제, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
+| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `y` 이름 복사, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
-| Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` stash 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `u` 전환/꺼내기, `d` stash 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
+| Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -341,7 +342,7 @@ a = "undo"
 [keys.leader_trash]       # 휴지통 보기 메뉴, 같은 문법
 [keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
 [keys.leader_search]      # 파일 찾기 결과. 그 밖에 leader_cleanup, leader_docker,
-                          # leader_services, leader_cron, leader_git, leader_favorites,
+                          # leader_services, leader_packages, leader_cron, leader_git, leader_favorites,
                           # leader_aliases, leader_locations
 [keys.leader_docker]
 z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적음
@@ -357,7 +358,15 @@ The help box (F1, in the viewer too) draws framed tables: a table per section wi
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
+Windows에서 휴지통이 없는 곳(네트워크 공유 등)의 항목은 F8로 지우지 않습니다: Windows가 아주 지워 버리므로 그대로 두고 알립니다. 지우려면 Shift+F8을 쓰세요. 휴지통의 한도보다 큰 항목도 그대로 둡니다(폴더는 안의 파일을 모두 더한 크기). 한꺼번에 지우는 것을 드라이브마다 합쳐 한도에 이르면 넘치는 항목은 그대로 둡니다. 휴지통에 전부터 있던 것은 세지 않습니다: 자리가 모자라면 Windows가 오래된 것부터 비웁니다. 한도는 Windows의 휴지통 속성에서 드라이브마다 정한 값이며, 그 드라이브에서 휴지통을 쓴 적이 없으면 Windows가 처음에 정하는 값(드라이브 크기의 40 GB까지 10%, 그 위로 5%)으로 추정하고, 그것도 알 수 없으면 지우지 않습니다. 읽을 수 없는 하위 폴더의 크기는 세지 못하므로, 이런 폴더가 한도보다 크면 Windows가 자기 창으로 아주 지울지 물을 수 있습니다.
+
+On Windows, F8 leaves items alone where there is no Recycle Bin (a network share, for example) and says so: Windows would delete them for good. Use Shift+F8 for that. An item larger than the bin takes is left alone too (for a folder, all of its files together). Of items deleted in one go, those that would bring the sum for a drive up to the limit stay. What was in the bin before is not counted: Windows drops the oldest when it runs out of room. The sum is not compared for items moved to a server (F6): their originals go to the bin one by one, each after its copy is in place, and the first ones may be dropped from the bin again. The limit is the one set for each drive in the properties of the Recycle Bin; where the bin of a drive was never used, it is taken as what Windows starts with (10% of the first 40 GB of the drive and 5% of the rest), and nothing is deleted if that is not known either. What is in a subfolder that cannot be read is not counted: if such a folder is too large after all, Windows may ask in a window of its own whether to delete it for good.
+
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. 로컬 패널의 F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**
+
+macOS에서 휴지통이 없는 디스크(일부 네트워크 볼륨 등)의 F8은 아무것도 지우지 않고 실패로 알립니다. 꼭 지워야 하면 영구 삭제를 쓰세요. 홈과 다른 디스크의 항목은 휴지통에 들어가도 Finder의 "되돌려 놓기"가 안 나올 수 있습니다(휴지통에서 끌어내면 됩니다).
+
+On macOS, F8 on a disk that has no trash (some network volumes) deletes nothing and says that it failed; use the permanent delete if you must. For items of another disk than the home's, the Finder may not offer "Put Back" (drag them out of the trash).
 
 - **확인 창**: 빨간 창의 첫 줄이 "N개를 영구 삭제합니다 · 되돌릴 수 없습니다"(개수가 맨 앞)이고, 이어서 이름 5개까지(폴더는 `/`, 링크는 `(링크)`), `외 N개`, 폴더·링크 안내가 나옵니다. 첫 줄은 좁은 터미널에서도 잘리지 않고 줄바꿈으로 전부 보이며, 이름의 제어 문자·방향 문자·너비 없는 문자(U+200B 등, 한글 채움 문자)는 `?`로 바뀌고(결합 문자와 풀어쓴 한글은 그대로), 긴 이름은 가운데를 줄여 확장자와 끝 표시를 남깁니다. 터미널이 낮으면 뒤의 줄부터 줄이되 첫 줄과 이름 하나, 버튼, 안내는 남기며, 그것마저 들어가지 않으면(또는 너무 좁으면) 확인되지 않고 창을 키우라는 안내만 나옵니다. 원격 패널과 휴지통 보기의 영구 삭제(F8과 Shift+F8)도 같은 두 버튼 창(처음에는 `취소`)을 쓰며, 첫 줄은 "N개를 영구 삭제합니다 · 되돌릴 수 없습니다"입니다.
 - **키**: 버튼은 `삭제` / `취소`이고 처음에는 `취소`가 골라져 있어 Enter만 누르면 아무것도 지우지 않습니다. ←/→/Tab으로 옮기고 Enter가 골라진 버튼을 누릅니다. `y`는 `삭제`를 고르기만 하고 `n`과 Esc는 바로 취소하며, 그 밖의 글자·숫자·공백은 골라진 버튼을 `취소`로 되돌립니다. `삭제`가 골라진 상태에서는 마지막 키 입력 뒤 약 0.3초가 지나기 전의 Enter(와 `[keys.dialog]`로 바꾼 확인 키)를 무시하고(상태줄에 알림), 무시된 키도 그 대기를 다시 시작하며 아무것도 바꾸지 않습니다. 시간은 단조 시계(`Instant`)로 재므로 벽시계를 바꿔도 영향이 없습니다. 또 한 번에 읽힌 입력 묶음에서 첫 키 뒤에 오는 키와, 화면을 그리기 전에 이미 대기 중이던 키는 사람의 결정이 아니라 붙여넣기로 보아 Enter가 무시됩니다. 그래서 붙여넣은 글이 한꺼번에 키로 들어와도(`foo\t\n`, `copy\n` 등) 지워지지 않습니다. 브래킷 붙여넣기(bracketed paste)는 켜지 않았습니다(텍스트 입력 칸의 붙여넣기가 지금처럼 키 입력으로 동작해야 하므로). 터미널이 붙여넣기를 아주 느리게 흘려 보내 한 키씩 따로 읽히면 이 보호가 듣지 않을 수 있고, 붙여넣은 글 뒤에 사람이 0.3초 넘게 쉬었다가 Enter를 누르면 삭제됩니다. 키를 뗀 이벤트는 터미널이 보통 알려 주지 않고 앱도 받지 않으므로 대기는 누른 키만으로 정해집니다. 키를 꾹 눌러 생기는 반복 입력은 대기를 다시 시작하지 않고 답이 되지도 않습니다. Ctrl/Alt/Super를 함께 누른 키(예: Ctrl+Y 폴더 비교)는 답이 아닙니다. 키를 꾹 눌러 생기는 반복 입력은 답으로 치지 않지만, 터미널은 보통 반복 입력을 알려 주지 않으므로 이 보호는 반복을 알려 주는 화면에서만 의미가 있습니다. 대상의 확인 기록(아래)이 오기 전에는 `삭제`가 받아들여지지 않고 상태줄에 `대상 확인 중…`이 나오며, Esc와 `n`은 바로 취소됩니다. 로컬 패널의 F8(휴지통으로 이동) 확인 창만 그대로 Enter로 확정합니다. 원격 F8, 휴지통 보기의 F8(항목이 하나여도), F7(휴지통 비우기: 목록의 모든 항목을 영구 삭제)은 모두 이 두 버튼 창을 씁니다.
@@ -615,27 +624,27 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·모니터·디스크 사용량·실패 기록)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·모니터·디스크 사용량·실패 기록)
 
-일곱 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
+여덟 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
-- **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
+- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·패키지·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
-- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
+- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용, 패키지의 자세히)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
 - **작업 목록**: 도구 창에서도 `\ w`와 Alt+J가 작업 목록(숨긴 작업 창이 있으면 그 창)을 도구 창 위에 엽니다. 닫으면 도구 창으로 돌아옵니다. 필터를 입력하는 동안에는 Alt+J만 되고, 예약 작업의 입력 창에서는 둘 다 안 됩니다.
 - **질문·작업 창**: 덮어쓰기 질문과 작업 창은 도구 창 위에 뜹니다. 필터나 입력 칸에 글자를 치는 동안에는 뜨지 않습니다. 질문이 쓰지 않는 키는 아래 창으로 넘어가지 않습니다.
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
 
-- **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
+- **Filtering** starts with `/` in Docker, services, packages, the monitor's processes and ports, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
-- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
+- **Size**: Git, scheduled jobs and Docker open full screen; services, packages, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
+- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
 
@@ -711,6 +720,24 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
   ```
 - Not there yet: enable / disable, socket and timer units.
 
+### 패키지 창
+
+패키지 창(리더 키 `\ x a`, 명령 팔레트 `설치된 패키지`, `[keys.bind]`의 `packages`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 설치된 패키지(brew, apt, dnf)를 보여 줍니다. **보기만 합니다**: 설치·업그레이드·삭제·검색은 아직 없습니다. 활성 패널이 서버(ssh) 패널이면 이미 열린 접속으로 그 서버의 것을, 아니면 이 컴퓨터의 것을 읽습니다. 창을 열 때와 `r`, `m`을 눌렀을 때만 작업 스레드에서 읽으며 저절로 다시 읽지 않습니다. 창을 닫으면 읽기도 멈춥니다.
+
+- 제목에 관리자, 컴퓨터(서버 이름), 개수, 업데이트 수가 나옵니다. 열은 이름, 설치됨, 새 버전, 종류이고 업데이트할 수 있는 것이 위에 옵니다. 새 버전을 다 확인하지 못하면 제목에 "업데이트 확인 안 됨"(또는 "N개 이상"), 새 버전 칸에 `?`, 목록 위에 그 이유가 나옵니다. 색인이 오래됨, 읽지 못한 저장소, 알아보지 못한 줄, 잠긴 패키지 같은 안내도 목록 위에 나옵니다.
+- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 거르기(이름·ID·설명, 이름이 맞는 것이 먼저, Enter 확정, Esc 지움), `s`(또는 `>` `<`) 정렬 기준(업데이트·이름·종류)과 `=` 방향, Space 선택(`*`, 필터·정렬·다시 읽기에도 유지), `m` 다음 관리자(둘 이상일 때), `r` 다시 읽기, `f` 창 크기, Enter 모든 정보를 아래에 보기, `y` 이름 복사, Esc 자세히 닫기 다음 필터 지우기 다음 닫기.
+- 관리자가 없거나 읽기에 실패하거나 접속이 끊기면 그 이유를 창 안에 보여 주고 `r`로 다시 시도합니다.
+- `HDIR_NO_PACKAGES`를 비어 있지 않은 값으로 두면 이 컴퓨터의 패키지 관리자를 실행하지 않습니다.
+
+### Packages window
+
+Packages window (leader `\ x a`, command palette `Installed packages`, bind `packages` under `[keys.bind]`; no default key): lists the installed packages (brew, apt, dnf) in a tool window. **It only looks**: there is no install, upgrade, remove or search yet. On a server (ssh) panel it reads that server over the connection already open, otherwise this computer. A worker thread reads when the window opens and on `r` and `m`, never by itself; closing the window stops it.
+
+- The title names the manager, the computer (the server's name), the count and the number of updates. The columns are name, installed, new and kind, those with an update first. When the newer versions could not all be read the title says "updates not checked" (or "at least N updates"), the new column shows `?` and the reason stands above the list; so do an old index, repositories not read, lines not understood and held packages.
+- Keys: arrows, PageUp/PageDown, Home/End move; `/` filters by name, ID or description, name matches first (Enter keeps it, Esc clears); `s` (or `>` `<`) changes the sort key (updates, name, kind) and `=` the direction; Space selects (`*`, kept across filter, sort and re-read); `m` goes to the next manager when there is more than one; `r` reads again; `f` switches the size; Enter shows every detail in the lower part; `y` copies the name; Esc closes the details, then clears the filter, then closes.
+- No manager, a failed read or a lost connection is said in the window with the reason, and `r` tries again.
+- With `HDIR_NO_PACKAGES` set to a non-empty value this computer's package manager is never run.
+
 ### 예약 작업 (crontab) 창
 
 예약 작업 창(리더 키 `\ x e`, 명령 팔레트 `예약 작업`, `[keys.bind]`의 `cron`으로 키를 정할 수 있고 기본 키는 없음): 도구 창에 내 crontab을 보여 줍니다. 열마다 켬/끔, 일정(말), 다음 실행, 명령이 있고, 작업에 주석이 있으면 명령 뒤에 흐린 색 `# 주석`이 붙습니다(좁으면 `…`로 자름). 아래에는 고른 작업의 주석과 원래 일정 표기가 보입니다. 그 아래에 `/etc/crontab`, `/etc/cron.d`, systemd 타이머(Linux)를 읽기 전용으로 보여 줍니다. macOS와 Linux에서 되고, Windows에서는 지원하지 않는다는 안내만 나옵니다.
@@ -770,7 +797,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 | `a`, F7 | "바뀜"의 파일 모두 stage. 추적 안 하는 파일은 넣지 않음. 브랜치 목록에서는 새 브랜치, stash 목록에서는 변경을 stash에 넣기 |
 | `c` | 커밋: stage된 것을 제목과 본문을 써서 커밋 (변경 목록에서만) |
 | `u` | 브랜치 목록에서는 커서의 브랜치로 전환, stash 목록에서는 꺼내기 |
-| `d`, F8 | stash 버리기 (stash 목록에서만, 먼저 물음) |
+| `d`, F8 | 변경 목록에서는 변경 버리기, stash 목록에서는 stash 버리기 (먼저 물음) |
 | `o` | 패널에서 그 파일로 가기 |
 | `e` | 편집기로 열기 (변경 목록에서만) |
 | `/` | 거르기: 경로, 커밋의 제목·작성자·해시, 이름 (읽어 둔 것 안에서. Enter 확정, Esc 지움) |
@@ -788,6 +815,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 - 커밋(`c`)은 브랜치, 파일 수, 작성자, 실행될 훅을 보이고 제목과 여러 줄 본문을 받습니다. Tab으로 `커밋` 버튼에 가서 Enter를 누릅니다. Esc로 닫거나 훅이 거절해도 쓴 글은 hdir를 끝낼 때까지 남고, `c`로 다시 엽니다. 폼을 연 뒤 stage한 것이나 브랜치가 바뀌었으면 커밋하지 않고 알립니다. 병합·rebase·cherry-pick·revert 중에는 터미널에서 하라고 알립니다. 폼에 없던 파일이 커밋에 들어갔으면(훅이 더했거나 다른 터미널에서 stage함) 이름을 알립니다.
 - `편집기로`를 누르면 `$VISUAL`이나 `$EDITOR`로 글을 씁니다. 첫 줄이 제목입니다. 바로 돌아오는 편집기에는 기다리는 옵션을 주세요(`code --wait`). 커밋에 서명하는 저장소(`commit.gpgsign`)에서는 hdir 화면을 잠시 내리고 터미널에서 커밋하므로 암호를 물어도 됩니다. `hdir-gui`에는 편집기 버튼이 없고, 서명은 터미널 없이 되는 경우(암호 창이 따로 뜨는 pinentry, ssh-agent)에만 됩니다.
 - 브랜치 전환(`u`)은 묻지 않고 바로 합니다. 커밋하지 않은 변경은 그대로 따라가고, 덮어쓰게 되면 git이 거절하며 걸린 파일을 보입니다(강제하지 않음). 원격 브랜치에서 누르면 같은 이름의 로컬 브랜치를 만들어 따라가게 합니다. 새 브랜치(`a`)는 지금 커밋에서 시작합니다. git이 무시하는 파일도 덮어쓰지 않습니다. 저장소가 훅 폴더를 정했거나(`core.hooksPath`, husky 등) 훅이 작업 폴더 안의 파일이면 옮겨 갈 커밋의 훅이 실행될 수 있어 전환할 때마다 묻습니다. 어느 브랜치에도 없는 커밋을 떠나면 그 해시를 알립니다. 병합·rebase 등의 중간에는 전환하지 않습니다.
+- 변경 버리기(`d`)는 지금 내용을 휴지통으로 옮긴 뒤 파일을 stage된(없으면 커밋된) 내용으로 되돌립니다. 추적 안 하는 파일과 폴더는 휴지통으로 가고, 폴더 안의 git이 무시하는 파일도 함께 가므로 따로 이름을 보여 줍니다. 휴지통에 넣지 못한 파일은 되돌리지 않습니다. stage한 변경, 충돌, 하위 저장소, Windows 네트워크 드라이브의 파일은 버리지 않습니다. 저장소의 훅은 실행하지 않습니다.
 - stash에 넣을 때(`a`) 메시지를 묻고, 추적 안 하는 파일이 있으면 그것도 넣을지 묻습니다. 꺼내기(`u`)는 잘 되면 목록에서 지우고, 충돌하거나 문제가 있으면 남겨 둡니다. 바뀐 파일의 stage 구분은 돌아오지 않고("바뀜"으로 나옴, 새 파일은 stage된 채 나옴), 따로 stage해 둔 내용이 파일의 내용과 다르면 stash를 목록에 남겨 둡니다. git이 말없이 지우거나 덮어쓰는 경우(커밋된 파일의 자리에 추적 안 하는 것이 있을 때, 꺼낼 파일의 자리에 git이 무시하는 파일이 있을 때, assume-unchanged 표시)에는 넣거나 꺼내지 않고 걸린 파일을 알립니다. 버린 stash의 해시는 상태 줄에 나오고 한동안 `git stash apply <해시>`로 되살릴 수 있습니다. 안에 있는 다른 저장소는 넣지 않고 몇 개인지 알립니다. 하위 저장소를 꺼내 둔 저장소에서는 넣지 않고 터미널에서 하라고 알립니다. 훅을 묻는 규칙은 전환과 같습니다.
 - 충돌한 파일과 하위 저장소는 stage하지 않고 이유를 알립니다. 다른 git이 쓰는 중이면(`index.lock`) 알리기만 하고 잠금 파일을 지우지 않습니다.
 - 오래 걸리면 걸린 시간과 마지막 출력을 보이고, Esc로 멈출지 묻습니다. 창을 닫아도 끝까지 갑니다. hdir를 끝내면 멈춥니다. Windows에서 멈추면 `index.lock`이 남을 수 있고, 그때는 경로를 알립니다.
@@ -799,7 +827,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 
 Git pane (leader `\ x g`, command palette `Git`, bind `git` under `[keys.bind]`; no default key): the changes, history, branches and stashes of the repository of the active panel's folder, in a tool window. Changes are grouped as conflicts, staged, changed and untracked. The title has the repository, the branch, how many commits it is ahead (↑) and behind (↓), and whether a merge or rebase is under way. Files can be staged and unstaged; staged changes can be committed; branches can be switched and made; changes can be stashed and taken out again.
 
-Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same letter again goes back to the start of that list), Enter the diff of a file, the files of a commit or stash, or the history of a branch (Esc comes back), `t`, Space or F2 stage or unstage (on a heading, all below it), `a` or F7 stage every file under Changed (never untracked ones) or make a new branch or stash in their lists, `u` switch to the branch, or take out the stash, under the cursor, `d` or F8 drop a stash (it asks), `c` commit what is staged, `o` go to the file in the panel, `e` edit (staging and `e` in the changes only), `/` filter what was read by path, subject, author, hash or name, `r` reload, `f` switches the size, `x` or Esc close (Esc first clears the filter, then goes back up a list, then closes). The same actions are in the `\` menu of the pane (`[keys.leader_git]`, where a letter of the pane is `"key_h"`); going in and the diff are Enter.
+Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same letter again goes back to the start of that list), Enter the diff of a file, the files of a commit or stash, or the history of a branch (Esc comes back), `t`, Space or F2 stage or unstage (on a heading, all below it), `a` or F7 stage every file under Changed (never untracked ones) or make a new branch or stash in their lists, `u` switch to the branch, or take out the stash, under the cursor, `d` or F8 discard the changes, or drop the stash, under the cursor (it asks), `c` commit what is staged, `o` go to the file in the panel, `e` edit (staging and `e` in the changes only), `/` filter what was read by path, subject, author, hash or name, `r` reload, `f` switches the size, `x` or Esc close (Esc first clears the filter, then goes back up a list, then closes). The same actions are in the `\` menu of the pane (`[keys.leader_git]`, where a letter of the pane is `"key_h"`); going in and the diff are Enter.
 
 - The history is read 200 commits at a time, the next as you go down. A merge is compared with its first parent. In the branches `*` is the one checked out and `+` one that another work tree uses.
 - `e` on a link that leads out of the repository shows where to and asks first, Cancel by default.
@@ -809,6 +837,7 @@ Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same lette
 - Files that changed after the list was read are not staged; the list is read again. With a filter only the files shown are staged. For an untracked folder the files in it are shown first.
 - A commit (`c`) shows the branch, the number of files, the author and the hooks that will run, and takes a title and a text of several lines. Tab goes to the `Commit` button, Enter presses it. After Esc, or when a hook says no, what you typed stays until hdir ends, and `c` opens it again. When what is staged or the branch changed since the form opened, nothing is committed and it says so. In the middle of a merge, rebase, cherry-pick or revert it asks you to use a terminal. Files in the commit that the form did not show (a hook added them, or another terminal staged them) are named after it.
 - `u` switches at once, without a question. Changes that are not committed come along; where they would be overwritten git refuses, and the files are shown (it is never forced). On a branch of a remote it makes a local one of the same name that follows it. A new branch (`a`) starts at the commit checked out. Ignored files are not overwritten either. When the repository says where the hooks are (`core.hooksPath`, husky and the like), or they are files of the work tree, it asks before every switch, as those of the other commit may run. When you leave a commit that no branch has, its hash is told. No switch in the middle of a merge, rebase or the like.
+- Discarding (`d`) moves what is there to the trash and puts the file back as it is staged (or committed). Untracked files and folders go to the trash, with the files that git ignores in a folder, which are named apart. What cannot go to the trash is not put back. Staged changes, conflicts, submodules and files on a Windows network drive are not discarded. No hook of the repository runs.
 - A new stash (`a`) asks for a message, and whether untracked files go too when there are any. `u` takes a stash out and drops it when all went well; with a conflict or a problem it stays. Changes that were staged come back as changed only (new files come back staged); where a staged version differs from the file, the stash stays in the list. Where git would delete or overwrite something without a word (something untracked in the place of a committed file, an ignored file in the place of a stashed one, files marked assume-unchanged) nothing is done, and the file is named. The hash of a dropped stash is in the status line: `git stash apply <hash>` brings it back for a while. Other repositories inside are left out and counted. With a submodule checked out nothing is stashed from here. Hooks are asked about as for a switch.
 - `Editor` opens the text in `$VISUAL` or `$EDITOR`; the first line is the title. Give an editor that comes back at once its option to wait (`code --wait`). Where commits are signed (`commit.gpgsign`) hdir leaves the screen for a moment and git commits in the terminal, so it can ask for a passphrase. `hdir-gui` has no editor button, and signs only where no terminal is needed (a pinentry with its own window, ssh-agent).
 - A file in conflict and a submodule are not staged, and it says why. When another git is at work (`index.lock`) it only says so and never deletes the lock.
@@ -910,7 +939,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|
@@ -1224,7 +1253,7 @@ Alt+F1(왼쪽) / Alt+F2(오른쪽), 또는 활성 패널은 `\` `g` `d`(F9 메�
   - 각 항목은 대상 폴더 안의 임시 폴더로 먼저 받고, 다 받은 뒤에 제자리로 옮깁니다. 그래서 Esc로 취소하거나 연결이 끊겨도 기존 파일은 그대로이고 부분 파일도 남지 않습니다.
   - 이미 있는 이름은 덮어쓰기를 묻습니다. 폴더끼리 겹치면 합치지 않고 건너뜁니다.
   - 심볼릭 링크는 링크 그대로 보냅니다. 링크가 가리키는 바깥 파일은 읽지 않습니다.
-  - 이동은 사본이 제자리에 있고 원본이 그동안 바뀌지 않았을 때만 원본을 지웁니다. 로컬 원본은 휴지통으로, 원격 원본은 영구 삭제합니다.
+  - 이동은 사본이 제자리에 있고 원본이 그동안 바뀌지 않았을 때만 원본을 지웁니다. 로컬 원본은 휴지통으로, 원격 원본은 영구 삭제합니다. 원본이 휴지통으로 갈 수 없으면(Windows에서 휴지통 한도보다 큰 항목 등) 원본을 남기고 알립니다. Windows에서 여러 항목을 옮길 때 원본의 합은 한도와 비교하지 않습니다: 합이 한도를 넘으면 Windows가 먼저 들어간 것부터 휴지통에서 비웁니다.
   - 다른 사용자가 바꿀 수 있는 대상 폴더에는 보내지 않습니다.
   - `[rsync]` (`enabled = true`, `compress`, `partial`, `respect_gitignore`, `exclude`): macOS·Linux의 로컬 ↔ 서버 복사(F5)에서 대상 폴더에 겹치는 이름이 없고 양쪽 모두 `rsync`가 있을 때 증분 동기화·이어받기·제외 패턴을 사용합니다. 겹치는 이름이 있거나 `rsync`가 없거나 Windows(드라이브 경로 `C:\`가 rsync `host:path` 구문과 충돌)에서는 자동으로 내장 tar 스트림 경로로 폴백합니다.
 

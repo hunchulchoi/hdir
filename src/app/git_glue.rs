@@ -81,6 +81,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.packages = None;
         self.close_cron();
         pane.full = self.tool_sizes.full(Kind::Git);
         self.git = Some(pane);

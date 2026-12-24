@@ -1849,3 +1849,83 @@ fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
     hit(&mut app, 'u');
     assert!(app.dialog.is_some());
 }
+
+#[test]
+fn d_asks_and_puts_the_change_in_the_trash() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(d, "new/k", "1\n");
+    write(d, ".git/info/exclude", ".env\n");
+    write(d, "new/.env", "1\n");
+    let mut app = open(d);
+    let trash = Arc::new(crate::trash::fake::FakeTrash::new());
+    app.trash = Arc::clone(&trash) as _;
+    // Hangul is told of, and does nothing
+    stand_on(&mut app, "a · 바뀜");
+    press(&mut app, KeyCode::Char('ㅇ'));
+    assert!(app.hangul_notice.is_some() && !app.git_write.running());
+    app.hangul_notice = None;
+    super::git_pane::later(&mut app);
+    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+        press(&mut app, key);
+        done(&mut app);
+        for (w, h) in [(40, 24), (80, 24), (120, 24), (40, 14)] {
+            shows(&mut app, w, h, "버릴까요");
+        }
+        super::git_pane::later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none(), "Cancel comes first");
+        assert_eq!(short(d).len(), 4);
+    }
+    hit(&mut app, 'd');
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("버림: 1개"), "{}", says(&app));
+    assert_eq!(short(d), [" M b", " M c", "?? new/"]);
+    assert_eq!(std::fs::read_to_string(d.join("a")).unwrap(), "1\n");
+    // on to the next file, as after `t`
+    shows(&mut app, 120, 24, "b · 바뀜");
+    // a folder: what git ignores in it is named
+    stand_on(&mut app, "new · 추적 안 함");
+    hit(&mut app, 'd');
+    let shown = screen(&mut app, 80, 24);
+    assert!(
+        shown.contains("무시하는 파일 1개를 버릴까요") && shown.contains("new/.env"),
+        "{shown}"
+    );
+    yes(&mut app);
+    done(&mut app);
+    assert!(!d.join("new").exists());
+    assert_eq!(trash.trashed.lock().unwrap().len(), 2);
+    // what is staged is not
+    git(d, &["add", "b"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    stand_on(&mut app, "b · stage됨");
+    press(&mut app, KeyCode::Char('d'));
+    assert!(says(&app).contains("먼저 t"), "{}", says(&app));
+}
+
+/// hdir ends while the files are on their way to the trash.
+#[test]
+fn quitting_in_the_middle_of_a_discard_tells_where_to_look() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    let trash = Arc::new(crate::trash::fake::FakeTrash::new());
+    let gate = Arc::new(AtomicBool::new(false));
+    *trash.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    app.trash = Arc::clone(&trash) as _;
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 'd');
+    yes(&mut app);
+    // (the trash is read right before; no stop is heard after that)
+    wait_for(&mut app, "the trash", |_| {
+        trash.item_list_calls.load(Ordering::SeqCst) > 0
+    });
+    let mut said = Vec::new();
+    assert!(!app.quit_git_write(Instant::now(), &mut said));
+    gate.store(true, Ordering::SeqCst);
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("git status와 휴지통"), "{said}");
+}

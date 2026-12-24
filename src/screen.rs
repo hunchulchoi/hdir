@@ -20,8 +20,24 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
+/// What a page was built from, so that a config reload can build it again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    /// Nothing that names a key, but for the footer.
+    #[default]
+    Text,
+    Help,
+    ViewerHelp,
+    KeySettings {
+        /// The config file was there when the page was opened (looked up
+        /// once: not again while the screen is in use).
+        file_exists: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextScreen {
+    pub page_kind: Page,
     pub title: String,
     pub lines: Vec<String>,
     pub scroll: usize,
@@ -83,6 +99,7 @@ pub fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
 impl TextScreen {
     pub fn new(title: &str, lines: Vec<String>, footer: String) -> Self {
         Self {
+            page_kind: Page::Text,
             title: title.to_string(),
             lines,
             scroll: 0,
@@ -124,6 +141,15 @@ impl TextScreen {
     }
 
     fn refilter(&mut self) {
+        self.filter();
+        self.scroll = 0;
+        self.pending.clear();
+        if let Some(width) = self.width {
+            self.page = self.laid_out(width);
+        }
+    }
+
+    fn filter(&mut self) {
         self.filtered = (!self.query.is_empty()).then(|| {
             let (sections, matches) = help_table::filter(&self.sections, &self.query);
             Filtered {
@@ -132,10 +158,21 @@ impl TextScreen {
                 matches,
             }
         });
-        self.scroll = 0;
-        self.pending.clear();
+    }
+
+    /// Put new tables into an open page. The search stays, and so does what
+    /// is in view, as far as the new page goes.
+    pub fn renew(&mut self, title: &str, sections: Vec<Section>) {
+        let rows = self.source_rows();
+        self.title = title.to_string();
+        self.lines = help_table::to_lines(&sections);
+        self.sections = sections;
+        self.filter();
         if let Some(width) = self.width {
-            self.page = self.laid_out(width);
+            let new = self.laid_out(width);
+            let page = std::mem::replace(&mut self.page, new);
+            let at = self.anchored(&rows, &page).unwrap_or(self.scroll);
+            self.scroll = at.min(self.max_scroll());
         }
     }
 
@@ -173,6 +210,40 @@ impl TextScreen {
         for action in std::mem::take(&mut self.pending) {
             self.scroll_by(action);
         }
+    }
+
+    /// The first line of the page with text of `row` on it.
+    fn line_of(&self, row: usize) -> Option<usize> {
+        self.page.iter().position(|l| l.rows.contains(&row))
+    }
+
+    /// The source rows on offer, in the order `Drawn::rows` counts them.
+    fn source_rows(&self) -> Vec<Row> {
+        let sections = self
+            .filtered
+            .as_ref()
+            .map_or(&self.sections, |f| &f.sections);
+        sections.iter().flat_map(|s| s.rows.clone()).collect()
+    }
+
+    /// Where the view goes after the tables changed from `rows` drawn as
+    /// `page`: the first row in view that is still there as it was keeps its
+    /// place on the screen. Rows are told apart by what they say, not by
+    /// number: a rebound action moves to another place in the list.
+    fn anchored(&self, rows: &[Row], page: &[Drawn]) -> Option<usize> {
+        if self.scroll == 0 {
+            return None;
+        }
+        let new = self.source_rows();
+        let below = page.iter().skip(self.scroll);
+        below.flat_map(|l| &l.rows).find_map(|&at| {
+            let row = &rows[at];
+            let nth = rows[..at].iter().filter(|r| *r == row).count();
+            let same = new.iter().enumerate().filter(|(_, r)| *r == row);
+            let now = self.line_of(same.map(|(i, _)| i).nth(nth)?)?;
+            let was = page.iter().position(|l| l.rows.contains(&at))?;
+            Some((now + self.scroll).saturating_sub(was))
+        })
     }
 
     /// Lines of the page as drawn.
@@ -560,6 +631,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "systemd 서비스 (목록·로그·시작·중지·재시작)",
             "systemd services (list, journal, start, stop, restart)",
         ),
+        Action::Packages => (
+            "설치된 패키지 (brew·apt·dnf 목록과 새 버전)",
+            "Installed packages (brew, apt, dnf: list and newer versions)",
+        ),
         Action::Cron => (
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",
             "Scheduled jobs (view, add, edit, switch crontab entries)",
@@ -693,6 +768,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Cleanup => t("다운로드 정리", "Cleanup"),
         Context::Docker => "Docker",
         Context::Services => t("서비스", "Services"),
+        Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Git => "Git",
         Context::Favorites => t("즐겨찾기", "Favorites"),

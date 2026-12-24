@@ -352,6 +352,65 @@ fn what_changed_between_the_scan_and_the_delete_stays() {
     assert!(status.contains("남길 파일이 없음 1"), "{status}");
 }
 
+/// A bin that takes less than `.1` bytes, as the one of Windows.
+struct Small(Fake, u64);
+
+impl TrashBackend for Small {
+    fn delete(&self, _: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+        panic!("the sum of the run is lost")
+    }
+    fn delete_after(
+        &self,
+        paths: &[PathBuf],
+        load: &mut crate::recycle::Load,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        let limit = crate::recycle::Limit {
+            volume: "v".into(),
+            bytes: self.1,
+            guessed: false,
+        };
+        let [path] = paths else { panic!("{paths:?}") };
+        match load.add(path, limit) {
+            Ok(()) => self.0.delete(paths),
+            Err(why) => vec![(path.clone(), Err(why))],
+        }
+    }
+    fn list(&self) -> Result<Vec<TrashEntry>, String> {
+        self.0.list()
+    }
+    fn restore(&self, items: &[TrashEntry]) -> RestoreResult {
+        self.0.restore(items)
+    }
+    fn purge(&self, items: &[TrashEntry]) -> Result<(), String> {
+        self.0.purge(items)
+    }
+    fn open_os_trash(&self) -> Result<(), String> {
+        self.0.open_os_trash()
+    }
+    fn supports_view(&self) -> bool {
+        true
+    }
+}
+
+/// They go one by one, but the bin has to hold all of them.
+#[test]
+fn a_run_does_not_put_more_in_the_bin_than_it_takes() {
+    let d = downloads();
+    let fake: Fake = Arc::new(FakeTrash::new());
+    let size = |name: &str| d.path().join(name).metadata().unwrap().len();
+    let trash = Arc::new(Small(fake.clone(), size(DMG) + size(OLD)));
+    let mut app = App::with_trash(d.path().to_path_buf(), d.path().to_path_buf(), trash);
+    app.panel_action(Action::CleanFolder);
+    settle_scan(&mut app);
+    start_delete_of_two(&mut app);
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 1);
+    let left = [DMG, OLD].map(|name| d.path().join(name).exists());
+    assert_eq!(left.iter().filter(|there| **there).count(), 1);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("함께 지우는"), "{status}");
+}
+
 /// A trash that waits inside `delete` until the test says so.
 struct Gated {
     inner: Fake,

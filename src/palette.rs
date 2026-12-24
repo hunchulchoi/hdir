@@ -47,11 +47,11 @@ pub fn offer(action: Action) -> Offer {
         | Aliases | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | PanelCount | FollowLog | DiskUsage | Monitor
-        | SystemMonitor | Docker | Services | Cron | Git | FailureLog | CycleColumns | CopyPath
-        | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList
-        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell | CopyPathMenu
-        | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
+        | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog | CycleColumns
+        | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties
+        | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell
+        | CopyPathMenu | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -149,6 +149,7 @@ pub const ORDER: &[Action] = &{
         SystemMonitor,
         Docker,
         Services,
+        Packages,
         Cron,
         Git,
         FailureLog,
@@ -199,6 +200,16 @@ pub enum Event {
     Run(Action),
 }
 
+/// The keys of `action` in the panels, as the palette lists them.
+fn keys_text(keymap: &Keymap, action: Action) -> String {
+    let keys: Vec<String> = keymap
+        .keys_for(Context::Panel, action)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    keys.join(", ")
+}
+
 pub struct Palette {
     entries: Vec<Entry>,
     recent: Vec<Action>,
@@ -240,18 +251,13 @@ impl Palette {
             .map(|action| {
                 // both languages are searched whatever the screen shows
                 let (ko, en) = crate::screen::action_texts(action);
-                let keys: Vec<String> = keymap
-                    .keys_for(Context::Panel, action)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
                 Entry {
                     action,
                     label: crate::i18n::t(ko, en),
                     ko,
                     en,
                     name: action.name(),
-                    keys: keys.join(", "),
+                    keys: keys_text(keymap, action),
                 }
             })
             .collect();
@@ -268,6 +274,15 @@ impl Palette {
         };
         p.refilter();
         p
+    }
+
+    /// The settings were read again: show their keys and language. The query
+    /// and the cursor stay.
+    pub fn rekey(&mut self, keymap: &Keymap) {
+        for e in &mut self.entries {
+            e.label = crate::i18n::t(e.ko, e.en);
+            e.keys = keys_text(keymap, e.action);
+        }
     }
 
     /// The listed rows, best first.
@@ -564,6 +579,7 @@ mod tests {
             SystemMonitor,
             Docker,
             Services,
+            Packages,
             Cron,
             Git,
             FailureLog,

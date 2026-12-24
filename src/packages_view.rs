@@ -1,0 +1,1473 @@
+//! The packages window (HDIR-340, `docs/packages.md`): the installed packages
+//! [`crate::packages_run::fetch`] reads, the filter, the sort, the selection,
+//! the details of one, and the drawing. Looking only: nothing is changed.
+//! The package manager is read on a worker thread, when the window opens, on
+//! `r` and on `m`; never by itself.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::compare_view::sanitize;
+use crate::i18n::t;
+use crate::keymap::{Action, Context, Keymap};
+use crate::packages::{Kind, Listing, Manager, Package, PackagesError};
+use crate::packages_run::{Runner, fetch};
+use crate::theme::Theme;
+use crate::ui::fit_width;
+
+/// What the rows are ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    /// Those with a newer version first, by name inside each group.
+    Update,
+    Name,
+    Kind,
+}
+
+/// What a key asks of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    None,
+    Close,
+    /// A message for the status line.
+    Notice(String),
+    /// Put this on the clipboard.
+    Copy(String),
+}
+
+enum Message {
+    Managers(Vec<Manager>),
+    Listing(Result<Listing, PackagesError>),
+}
+
+/// One reading on a worker. Dropped (the window closed, another manager
+/// asked) it is cancelled, and nothing it still sends is seen.
+struct Reading {
+    rx: Receiver<Message>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.cancel.store(true, AtOrd::SeqCst);
+    }
+}
+
+fn read_all(
+    runner: &dyn Runner,
+    manager: Option<Manager>,
+    cancel: &AtomicBool,
+    tx: &Sender<Message>,
+) -> Result<Listing, PackagesError> {
+    let manager = match manager {
+        Some(m) => m,
+        None => {
+            let found = runner.managers(cancel)?;
+            let first = found.first().copied().ok_or(PackagesError::Missing)?;
+            let _ = tx.send(Message::Managers(found));
+            first
+        }
+    };
+    fetch(runner, manager, cancel)
+}
+
+/// Which package: the manager's own name for it, and what it is.
+type Id = (Kind, String);
+
+fn id_of(p: &Package) -> Id {
+    (p.kind, p.id.clone())
+}
+
+pub struct PackagesPane {
+    runner: Arc<dyn Runner>,
+    /// A clone goes with each worker until it has ended.
+    readers: Arc<()>,
+    /// The server this is about, asked once (`None`: this computer).
+    host: Option<String>,
+    /// `Some` while a worker reads.
+    reading: Option<Reading>,
+    managers: Vec<Manager>,
+    manager: Option<Manager>,
+    rows: Vec<Package>,
+    notes: Vec<String>,
+    /// The newer versions were all read; without it nothing marked newer is
+    /// not "up to date".
+    checked: bool,
+    held_back: bool,
+    error: Option<String>,
+    /// Indexes into `rows` that pass the filter, in the order shown.
+    order: Vec<usize>,
+    cursor: usize,
+    top: usize,
+    /// Rows the last drawing showed (what PageUp / PageDown move by).
+    page: usize,
+    filter: String,
+    /// Keys go into the filter.
+    typing: bool,
+    sort: SortKey,
+    reverse: bool,
+    selected: HashSet<Id>,
+    /// The package under the cursor is shown in full in the lower part.
+    details: bool,
+    /// Full screen asked for (a narrow window shows it full anyway).
+    pub full: bool,
+}
+
+impl PackagesPane {
+    pub fn open(runner: Arc<dyn Runner>) -> Self {
+        Self::open_counted(runner, &Arc::default())
+    }
+
+    /// As [`open`](Self::open), `readers` counting the workers still alive:
+    /// its count beyond one. Quitting waits for them.
+    pub fn open_counted(runner: Arc<dyn Runner>, readers: &Arc<()>) -> Self {
+        let mut pane = Self {
+            readers: Arc::clone(readers),
+            host: runner.host(),
+            runner,
+            reading: None,
+            managers: Vec::new(),
+            manager: None,
+            rows: Vec::new(),
+            notes: Vec::new(),
+            checked: false,
+            held_back: false,
+            error: None,
+            order: Vec::new(),
+            cursor: 0,
+            top: 0,
+            page: 10,
+            filter: String::new(),
+            typing: false,
+            sort: SortKey::Update,
+            reverse: false,
+            selected: HashSet::new(),
+            details: false,
+            full: false,
+        };
+        pane.start();
+        pane
+    }
+
+    /// Read on a new worker; an earlier one is cancelled.
+    fn start(&mut self) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
+        let manager = self.manager;
+        let alive = Arc::clone(&self.readers);
+        self.error = None;
+        let started = std::thread::Builder::new()
+            .name("hdir-packages".into())
+            .spawn(move || {
+                // until the command has been stopped or has ended
+                let _alive = alive;
+                let result = read_all(&*runner, manager, &stop, &tx);
+                let _ = tx.send(Message::Listing(result));
+            });
+        match started {
+            Ok(_) => self.reading = Some(Reading { rx, cancel }),
+            Err(e) => {
+                self.reading = None;
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Take what the worker sent; true when something visible changed.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(reading) = &self.reading {
+            match reading.rx.try_recv() {
+                Ok(Message::Managers(found)) => {
+                    self.manager = found.first().copied();
+                    self.managers = found;
+                }
+                Ok(Message::Listing(result)) => {
+                    self.reading = None;
+                    self.apply(result);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.reading = None;
+                    let why = t("수집이 중단됨", "collection was interrupted");
+                    self.apply(Err(PackagesError::Other(why.into())));
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply(&mut self, result: Result<Listing, PackagesError>) {
+        let keep = self.cursor_key();
+        match result {
+            Ok(listing) => {
+                self.rows = listing.packages;
+                self.notes = listing.notes;
+                self.checked = listing.checked;
+                self.held_back = listing.held_back;
+                let there: HashSet<Id> = self.rows.iter().map(id_of).collect();
+                self.selected.retain(|id| there.contains(id));
+            }
+            // an old list is not shown as if it were this one; the selection
+            // waits for the next list
+            Err(e) => {
+                self.clear_list();
+                self.error = Some(e.message());
+            }
+        }
+        self.rebuild(keep);
+    }
+
+    fn clear_list(&mut self) {
+        self.rows.clear();
+        self.notes.clear();
+        self.checked = false;
+        self.held_back = false;
+    }
+
+    /// Read again, unless a reading is on its way.
+    fn reload(&mut self) {
+        if self.reading.is_none() {
+            self.start();
+        }
+    }
+
+    fn next_manager(&mut self) {
+        if !self.several() {
+            return;
+        }
+        let at = self.managers.iter().position(|&m| Some(m) == self.manager);
+        self.manager = Some(self.managers[(at.unwrap_or(0) + 1) % self.managers.len()]);
+        self.clear_list();
+        self.selected.clear();
+        self.details = false;
+        self.cursor = 0;
+        self.top = 0;
+        self.rebuild(None);
+        self.start();
+    }
+
+    pub fn loading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    pub fn details(&self) -> bool {
+        self.details
+    }
+
+    /// There is more than one manager to go through.
+    pub fn several(&self) -> bool {
+        self.managers.len() > 1
+    }
+
+    pub fn manager(&self) -> Option<Manager> {
+        self.manager
+    }
+
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Why there is no list.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn sort(&self) -> (SortKey, bool) {
+        (self.sort, self.reverse)
+    }
+
+    /// How many rows are marked: the selection is by id (what a command
+    /// names), and every installed version of an id is marked with it.
+    pub fn selected_count(&self) -> usize {
+        let marked = |p: &&Package| self.selected.contains(&id_of(p));
+        self.rows.iter().filter(marked).count()
+    }
+
+    pub fn current(&self) -> Option<&Package> {
+        self.order.get(self.cursor).map(|&i| &self.rows[i])
+    }
+
+    /// The packages that pass the filter, in order.
+    pub fn shown(&self) -> Vec<&Package> {
+        self.order.iter().map(|&i| &self.rows[i]).collect()
+    }
+
+    /// The row under the cursor, told apart from another version of itself.
+    fn cursor_key(&self) -> Option<(Id, String)> {
+        self.current().map(|p| (id_of(p), p.installed.clone()))
+    }
+
+    /// Order and filter the rows; the cursor stays on the package `keep`.
+    fn rebuild(&mut self, keep: Option<(Id, String)>) {
+        let needle = self.filter.to_lowercase();
+        let mut order: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| matches(&self.rows[i], &needle))
+            .collect();
+        order.sort_by(|&a, &b| compare(&self.rows[a], &self.rows[b], self.sort));
+        if self.reverse {
+            order.reverse();
+        }
+        // stable: inside each group the order stays
+        order.sort_by_key(|&i| !named(&self.rows[i], &needle));
+        self.order = order;
+        let at = keep.and_then(|(id, version)| {
+            let is = |i: &usize| id_of(&self.rows[*i]) == id;
+            let exact = |i: &usize| is(i) && self.rows[*i].installed == version;
+            let found = self.order.iter().position(exact);
+            found.or_else(|| self.order.iter().position(is))
+        });
+        self.cursor = at
+            .unwrap_or(self.cursor)
+            .min(self.order.len().saturating_sub(1));
+    }
+
+    pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if self.typing
+            && let Some(out) = self.typing_key(&key, plain)
+        {
+            return out;
+        }
+        if !self.typing
+            && plain
+            && let Some(out) = self.command_key(&key)
+        {
+            return out;
+        }
+        match km.lookup(Context::Panel, &key) {
+            Some(action) => self.act(action),
+            None => Outcome::None,
+        }
+    }
+
+    /// A panel-context action (a key's, or a leader menu entry's).
+    pub fn act(&mut self, action: Action) -> Outcome {
+        match Some(action) {
+            Some(Action::CursorUp) => self.move_by(-1),
+            Some(Action::CursorDown) => self.move_by(1),
+            Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
+            Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
+            Some(Action::Home) => self.cursor = 0,
+            Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
+            Some(Action::Enter) => self.details = !self.details && self.current().is_some(),
+            Some(Action::Quit | Action::Packages) => return Outcome::Close,
+            Some(Action::Cancel) => return self.back(),
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    /// The keys of the window itself (not typing).
+    fn command_key(&mut self, key: &KeyEvent) -> Option<Outcome> {
+        match key.code {
+            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('r') => self.reload(),
+            KeyCode::Char('m') => self.next_manager(),
+            KeyCode::Char('s' | '>') => self.step_sort(1),
+            KeyCode::Char('<') => self.step_sort(-1),
+            KeyCode::Char('=') => self.reverse_sort(),
+            KeyCode::Char('f') => self.full = !self.full,
+            KeyCode::Char(' ') => return Some(self.toggle_selected()),
+            KeyCode::Char('y') => {
+                return Some(match self.current() {
+                    Some(p) => Outcome::Copy(sanitize(&p.name)),
+                    None => Outcome::None,
+                });
+            }
+            KeyCode::Esc => return Some(self.back()),
+            _ => return None,
+        }
+        Some(Outcome::None)
+    }
+
+    /// Esc: the details, then the filter, then the window.
+    fn back(&mut self) -> Outcome {
+        if self.details {
+            self.details = false;
+        } else if !self.filter.is_empty() {
+            self.set_filter(String::new());
+        } else {
+            return Outcome::Close;
+        }
+        Outcome::None
+    }
+
+    fn toggle_selected(&mut self) -> Outcome {
+        let Some(p) = self.current() else {
+            return Outcome::None;
+        };
+        if !p.usable {
+            return Outcome::Notice(
+                t(
+                    "이름을 명령에 쓸 수 없어 고를 수 없음",
+                    "Its name cannot go into a command: not selectable",
+                )
+                .into(),
+            );
+        }
+        let id = id_of(p);
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+        self.move_by(1);
+        Outcome::None
+    }
+
+    /// Keys while the filter is being typed; `None`: not a key of the input.
+    fn typing_key(&mut self, key: &KeyEvent, plain: bool) -> Option<Outcome> {
+        let mut filter = self.filter.clone();
+        match key.code {
+            KeyCode::Esc => {
+                self.typing = false;
+                filter.clear();
+            }
+            KeyCode::Enter => self.typing = false,
+            KeyCode::Backspace => {
+                if filter.pop().is_none() {
+                    self.typing = false;
+                }
+            }
+            KeyCode::Char(c) if plain && !c.is_control() => filter.push(c),
+            code => {
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
+            }
+        }
+        self.set_filter(filter);
+        Some(Outcome::None)
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        let keep = self.cursor_key();
+        self.filter = filter;
+        self.rebuild(keep);
+    }
+
+    fn move_by(&mut self, d: isize) {
+        let last = self.order.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(d).min(last);
+    }
+
+    /// The next or the previous sort key, in its own natural order.
+    fn step_sort(&mut self, by: isize) {
+        const KEYS: [SortKey; 3] = [SortKey::Update, SortKey::Name, SortKey::Kind];
+        let at = KEYS.iter().position(|&k| k == self.sort).unwrap_or(0) as isize;
+        let keep = self.cursor_key();
+        self.sort = KEYS[(at + by).rem_euclid(KEYS.len() as isize) as usize];
+        self.reverse = false;
+        self.rebuild(keep);
+    }
+
+    fn reverse_sort(&mut self) {
+        let keep = self.cursor_key();
+        self.reverse = !self.reverse;
+        self.rebuild(keep);
+    }
+}
+
+fn compare(a: &Package, b: &Package, key: SortKey) -> Ordering {
+    let name = |p: &Package| (p.name.to_lowercase(), p.kind);
+    match key {
+        SortKey::Update => (a.available.is_none(), name(a)).cmp(&(b.available.is_none(), name(b))),
+        SortKey::Name => name(a).cmp(&name(b)),
+        SortKey::Kind => (a.kind, name(a)).cmp(&(b.kind, name(b))),
+    }
+}
+
+/// Whether the name or the id contains `needle` (lowercase).
+fn named(p: &Package, needle: &str) -> bool {
+    needle.is_empty()
+        || [&p.name, &p.id]
+            .iter()
+            .any(|f| f.to_lowercase().contains(needle))
+}
+
+/// Whether the package shows for the filter: by name or by description.
+fn matches(p: &Package, needle: &str) -> bool {
+    named(p, needle) || p.description.to_lowercase().contains(needle)
+}
+
+fn kind_label(k: Kind) -> &'static str {
+    match k {
+        Kind::Formula => "formula",
+        Kind::Cask => "cask",
+        Kind::System => t("시스템", "system"),
+    }
+}
+
+/// How many packages have a newer version, never "none" when that was not
+/// read.
+fn update_text(p: &PackagesPane) -> String {
+    let n = p.rows.iter().filter(|r| r.available.is_some()).count();
+    if !p.checked {
+        return match n {
+            0 => t("업데이트 확인 안 됨", "updates not checked").into(),
+            _ => crate::tr!("업데이트 {n}개 이상", "at least {n} updates"),
+        };
+    }
+    let count = crate::tr!("업데이트 {n}개", "{n} updates");
+    if p.held_back {
+        format!("{count} {}", t("(잠긴 것 제외)", "(held ones aside)"))
+    } else {
+        count
+    }
+}
+
+fn sort_label(k: SortKey) -> &'static str {
+    match k {
+        SortKey::Update => t("업데이트", "updates"),
+        SortKey::Name => t("이름", "name"),
+        SortKey::Kind => t("종류", "kind"),
+    }
+}
+
+/// The title: manager, computer, counts, and what narrows or orders the list.
+pub fn title_text(p: &PackagesPane, width: usize) -> String {
+    let mut parts = vec![t("패키지", "Packages").to_string()];
+    parts.extend(p.manager.map(|m| m.name().to_string()));
+    parts.push(match &p.host {
+        Some(h) => sanitize(h),
+        None => t("이 컴퓨터", "this computer").into(),
+    });
+    if p.error.is_none() && !(p.loading() && p.rows.is_empty()) {
+        let all = p.rows.len();
+        let count = if p.filter.is_empty() {
+            all.to_string()
+        } else {
+            format!("{}/{all}", p.order.len())
+        };
+        parts.push(crate::tr!("{count}개", "{count} packages"));
+        parts.push(update_text(p));
+    }
+    let n = p.selected_count();
+    if n > 0 {
+        parts.push(crate::tr!("선택 {n}", "{n} selected"));
+    }
+    if !p.filter.is_empty() {
+        parts.push(format!("/{}", sanitize(&p.filter)));
+    }
+    if (p.sort, p.reverse) != (SortKey::Update, false) {
+        let arrow = if p.reverse { "↑" } else { "↓" };
+        parts.push(format!("{arrow}{}", sort_label(p.sort)));
+    }
+    if p.loading() {
+        parts.push(t("읽는 중", "loading").into());
+    }
+    fit_width(&format!(" {} ", parts.join(" · ")), width)
+}
+
+/// The key hint for the footer. `inside`: the details are open; `several`:
+/// there is another manager to go to; `menu`: the leader key.
+pub fn hint(width: usize, menu: Option<char>, inside: bool, several: bool) -> String {
+    let out = if inside {
+        t("위로", "up")
+    } else {
+        t("닫기", "close")
+    };
+    // most important first
+    let mut items: Vec<(String, &str)> = vec![
+        ("Esc".into(), out),
+        ("Enter".into(), t("자세히", "details")),
+        ("f".into(), t("전체", "full")),
+        ("/".into(), t("거르기", "filter")),
+        ("r".into(), t("다시 읽기", "reload")),
+        ("Space".into(), t("선택", "select")),
+        ("s".into(), t("정렬", "sort")),
+        ("y".into(), t("이름 복사", "copy name")),
+    ];
+    if several {
+        items.insert(4, ("m".into(), t("관리자", "manager")));
+    }
+    if let Some(c) = menu {
+        items.insert(2, (c.to_string(), t("메뉴", "menu")));
+    }
+    let join = |n: usize, sep: &str, glue: &str| {
+        let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
+        // leaving comes last on the screen
+        shown.sort_by_key(|(k, _)| k == "Esc");
+        shown
+            .iter()
+            .map(|(k, what)| format!("{k}{glue}{what}"))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    for n in (1..=items.len()).rev() {
+        let long = join(n, " · ", " ");
+        if long.width() <= width {
+            return long;
+        }
+        let short = join(n, " ", ":");
+        if short.width() <= width {
+            return short;
+        }
+    }
+    fit_width(&join(1, " ", ":"), width)
+}
+
+/// The widths of the name, the installed and the newer version; the kind's
+/// column is [`KIND_WIDTH`].
+fn cols_for(width: usize) -> (usize, usize, usize) {
+    // the marker, the kind and the gaps are fixed
+    let rest = width.saturating_sub(6 + KIND_WIDTH);
+    let name = rest * 46 / 100;
+    let installed = (rest - name) / 2;
+    (name, installed, rest - name - installed)
+}
+
+const KIND_WIDTH: usize = 7;
+
+fn line_of(mark: char, cells: [&str; 4], width: usize) -> String {
+    let (nw, iw, aw) = cols_for(width);
+    let text = format!(
+        " {mark} {} {} {} {}",
+        fit_width(&sanitize(cells[0]), nw),
+        fit_width(&sanitize(cells[1]), iw),
+        fit_width(&sanitize(cells[2]), aw),
+        sanitize(cells[3]),
+    );
+    fit_width(&text, width)
+}
+
+/// `known`: a blank new version means there is none. Where the column has no
+/// room, the mark says that it is not known.
+fn row_text(p: &Package, selected: bool, known: bool, width: usize) -> String {
+    let unknown = if known { "" } else { "?" };
+    let newer = p.available.as_deref().unwrap_or(unknown);
+    let mark = if p.available.is_none() && !known && cols_for(width).2 == 0 {
+        '?'
+    } else if selected {
+        '*'
+    } else {
+        ' '
+    };
+    let cells = [p.name.as_str(), &p.installed, newer, kind_label(p.kind)];
+    line_of(mark, cells, width)
+}
+
+/// `text` in lines of at most `width` columns, broken at spaces where it can.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_word_bounds() {
+        if !line.is_empty() && line.width() + word.width() > width {
+            lines.push(line.trim_end().to_string());
+            line = String::new();
+        }
+        if line.is_empty() && word.trim().is_empty() {
+            continue;
+        }
+        if word.width() <= width {
+            line.push_str(word);
+            continue;
+        }
+        for g in word.graphemes(true) {
+            if line.width() + g.width() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.push_str(g);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// What is to be said about the list: it stands above the rows.
+fn note_lines(p: &PackagesPane, width: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !p.checked && !p.rows.is_empty() {
+        notes.push(
+            t(
+                "새 버전을 다 확인하지 못함 (?: 알 수 없음)",
+                "Newer versions not all checked (?: unknown)",
+            )
+            .to_string(),
+        );
+    }
+    notes.extend(p.notes.iter().cloned());
+    let wrapped = |n: &String| wrap(&format!("! {}", sanitize(n)), width.saturating_sub(1));
+    notes.iter().flat_map(wrapped).collect()
+}
+
+/// Every field of a package.
+fn detail_lines(p: &Package, checked: bool, held_back: bool, width: usize) -> Vec<String> {
+    let yes = |b: bool| {
+        if b {
+            t("예", "yes")
+        } else {
+            t("아니오", "no")
+        }
+    };
+    let newer = match &p.available {
+        Some(v) => sanitize(v),
+        None if checked && !held_back => t("없음", "none").into(),
+        None => t("알 수 없음", "unknown").into(),
+    };
+    let text = [
+        format!("{}: {}", t("이름", "Name"), sanitize(&p.name)),
+        format!("ID: {} · {}", sanitize(&p.id), kind_label(p.kind)),
+        format!(
+            "{}: {} · {}: {newer}",
+            t("설치됨", "Installed"),
+            sanitize(&p.installed),
+            t("새 버전", "New"),
+        ),
+        format!(
+            "{}: {} · {}: {} · {}: {}",
+            t("고정", "Pinned"),
+            yes(p.pinned),
+            t("명령에 사용", "Usable in commands"),
+            yes(p.usable),
+            t("같은 ID", "Same ID"),
+            p.versions_of_id,
+        ),
+        sanitize(&p.description),
+    ];
+    text.iter()
+        .flat_map(|l| wrap(l, width.saturating_sub(1)))
+        .collect()
+}
+
+pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Theme, hint: &str) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let border_style = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
+    let title = title_text(pane, usize::from(area.width).saturating_sub(2));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title.trim_end().to_string())
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let text_line = |s: &str, style: Style| Line::styled(fit_width(&format!(" {s}"), w), style);
+    // the hint is below
+    let room = height.saturating_sub(1);
+    let mut notes = note_lines(pane, w);
+    let most = (room / 2).max(1);
+    // the first line, that not all was checked, stays however low it is
+    if notes.len() > most && most == 1 {
+        notes.truncate(1);
+    } else if notes.len() > most {
+        let more = notes.len() - (most - 1);
+        notes.truncate(most - 1);
+        notes.push(crate::tr!("! … {more}줄 더", "! … {more} more lines"));
+    }
+    let warning = base.fg(theme.error);
+    let mut lines: Vec<Line> = notes.iter().map(|n| text_line(n, warning)).collect();
+    let header = [
+        t("이름", "Name"),
+        t("설치됨", "Installed"),
+        t("새 버전", "New"),
+        t("종류", "Kind"),
+    ];
+    lines.push(Line::styled(
+        line_of(' ', header, w),
+        base.add_modifier(Modifier::BOLD),
+    ));
+    let mut body = room.saturating_sub(lines.len());
+    let details = match pane.current() {
+        Some(p) if pane.details => {
+            let mut d = detail_lines(p, pane.checked, pane.held_back, w);
+            // at least a few rows of the list stay
+            d.truncate(body.saturating_sub(4));
+            d
+        }
+        _ => Vec::new(),
+    };
+    if !details.is_empty() {
+        body -= details.len() + 1;
+    }
+    pane.page = body.max(1);
+    pane.top = pane.top.min(pane.order.len().saturating_sub(body.max(1)));
+    if pane.cursor < pane.top {
+        pane.top = pane.cursor;
+    } else if body > 0 && pane.cursor >= pane.top + body {
+        pane.top = pane.cursor + 1 - body;
+    }
+    let end = lines.len() + body;
+    for pos in pane.top..(pane.top + body).min(pane.order.len()) {
+        let p = &pane.rows[pane.order[pos]];
+        let selected = pane.selected.contains(&id_of(p));
+        let style = if pos == pane.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else if selected {
+            base.fg(theme.selected)
+        } else if !p.usable {
+            base.fg(theme.hidden)
+        } else if p.available.is_some() {
+            base.fg(theme.exec)
+        } else {
+            base
+        };
+        lines.push(Line::styled(
+            row_text(p, selected, pane.checked && !pane.held_back, w),
+            style,
+        ));
+    }
+    if pane.order.is_empty() {
+        let message = if let Some(e) = &pane.error {
+            if pane.runner.lost() {
+                sanitize(e)
+            } else {
+                format!("{} · r {}", sanitize(e), t("다시 시도", "try again"))
+            }
+        } else if pane.loading() {
+            t("읽는 중…", "Loading…").into()
+        } else if !pane.filter.is_empty() {
+            t("일치하는 항목 없음", "Nothing matches").into()
+        } else {
+            t("설치된 패키지가 없음", "No packages installed").into()
+        };
+        for m in wrap(&message, w.saturating_sub(1)).iter().take(body) {
+            lines.push(text_line(m, base));
+        }
+    }
+    while lines.len() < end {
+        lines.push(Line::styled(" ".repeat(w), base));
+    }
+    if !details.is_empty() {
+        let rule = format!("─ {} ", t("자세히", "Details"));
+        let rest = "─".repeat(w.saturating_sub(rule.width()));
+        lines.push(Line::styled(fit_width(&(rule + &rest), w), border_style));
+        lines.extend(details.iter().map(|d| text_line(d, base)));
+    }
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    let foot = if pane.typing {
+        format!(
+            " /{}_ · Enter {} · Esc {}",
+            sanitize(&pane.filter),
+            t("확인", "ok"),
+            t("지우기", "clear")
+        )
+    } else {
+        format!(" {hint}")
+    };
+    lines.truncate(room);
+    lines.push(Line::styled(fit_width(&foot, w), bar));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, with_lang};
+    use crate::packages_run::Unavailable;
+    use crate::packages_run::fake::{Fake, out};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::sync::atomic::Ordering as AtOrd;
+    use std::time::{Duration, Instant};
+
+    fn km() -> Keymap {
+        Keymap::preset("mdir").unwrap()
+    }
+
+    fn th() -> Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn press(p: &mut PackagesPane, code: KeyCode) -> Outcome {
+        p.key(key(code), &km())
+    }
+
+    fn ch(p: &mut PackagesPane, c: char) -> Outcome {
+        press(p, KeyCode::Char(c))
+    }
+
+    fn wait(p: &mut PackagesPane, what: &str, ok: impl Fn(&PackagesPane) -> bool) {
+        let start = Instant::now();
+        while !ok(p) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            p.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn read(p: &mut PackagesPane) {
+        wait(p, "the list", |p| !p.loading());
+    }
+
+    fn open(f: &Arc<Fake>) -> PackagesPane {
+        let mut p = PackagesPane::open(f.clone());
+        read(&mut p);
+        p
+    }
+
+    const INSTALLED: [(&str, &str); 4] = [
+        ("ripgrep", "15.1.0"),
+        ("freetds", "1.6.5"),
+        ("zulu", "8.0.504"),
+        ("한글이름이아주긴패키지입니다정말로", "1.0"),
+    ];
+
+    fn fake() -> Arc<Fake> {
+        Fake::brew(&INSTALLED, &[("zulu", "8.0.514"), ("freetds", "1.6.6")])
+    }
+
+    fn names(p: &PackagesPane) -> Vec<String> {
+        p.shown().iter().map(|p| p.name.clone()).collect()
+    }
+
+    fn draw(p: &mut PackagesPane, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| {
+            let hint = hint(usize::from(w) - 3, Some('\\'), p.details(), p.several());
+            render(f, f.area(), p, &th(), &hint);
+        })
+        .unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += if unicode_width::UnicodeWidthStr::width(sym) > 1 {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                row + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packages_with_an_update_come_first() {
+        let p = open(&fake());
+        assert_eq!(names(&p)[..2], ["freetds", "zulu"]);
+        assert_eq!(p.error(), None);
+    }
+
+    #[test]
+    fn packages_title_says_manager_computer_and_counts() {
+        with_lang(Lang::Ko, || {
+            let p = open(&fake());
+            assert_eq!(
+                title_text(&p, 200).trim(),
+                "패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개"
+            );
+        });
+        with_lang(Lang::En, || {
+            let mut f = fake();
+            Arc::get_mut(&mut f).unwrap().host = Some("web\u{202e}1".into());
+            let p = open(&f);
+            assert_eq!(
+                title_text(&p, 200).trim(),
+                "Packages · brew · web?1 · 4 packages · 2 updates"
+            );
+        });
+    }
+
+    #[test]
+    fn packages_unread_newer_versions_never_read_as_no_updates() {
+        with_lang(Lang::Ko, || {
+            let f = fake();
+            *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
+            let mut p = open(&f);
+            let title = title_text(&p, 200);
+            assert!(title.contains("업데이트 확인 안 됨"), "{title}");
+            assert!(!title.contains("업데이트 0"), "{title}");
+            for (w, h) in [(80, 24), (50, 24)] {
+                let text = draw(&mut p, w, h);
+                assert!(text.contains("확인하지 못함"), "{text}");
+                assert!(text.contains("offline"), "{text}");
+                let row = text.lines().find(|l| l.contains("ripgrep")).unwrap();
+                assert!(row.contains(" ? "), "{row}");
+            }
+        });
+    }
+
+    #[test]
+    fn packages_snapshot_80x24_120x40_and_narrow() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&fake());
+            ch(&mut p, ' ');
+            for (w, h) in [(80, 24), (120, 40), (50, 20)] {
+                let text = draw(&mut p, w, h);
+                for l in text.lines() {
+                    assert_eq!(l.width(), usize::from(w), "{w}: {l}");
+                }
+                assert!(text.contains("패키지 · brew"), "{text}");
+                for head in ["이름", "설치됨", "새 버전", "종류"] {
+                    assert!(text.contains(head), "{w} {head}\n{text}");
+                }
+                let row = text.lines().find(|l| l.contains("freetds")).unwrap();
+                assert!(
+                    row.contains("*") && row.contains("1.6.5") && row.contains("1.6.6"),
+                    "{row}"
+                );
+                assert!(row.contains("formula"), "{row}");
+                // a long Hangul name is cut by width
+                assert!(
+                    text.contains("한글") && text.contains('…') == (w < 100),
+                    "{text}"
+                );
+                assert!(text.contains("f 전체") || text.contains("f:전체"), "{text}");
+                for later in ["업그레이드", "삭제", "설치 "] {
+                    assert!(!text.lines().last().unwrap().contains(later), "{text}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn packages_filter_sort_and_selection_by_id() {
+        let f = fake();
+        let mut p = open(&f);
+        // zulu
+        press(&mut p, KeyCode::Down);
+        ch(&mut p, ' ');
+        assert_eq!(p.selected_count(), 1);
+        ch(&mut p, '/');
+        for c in "rip".chars() {
+            ch(&mut p, c);
+        }
+        assert_eq!(names(&p), ["ripgrep"]);
+        assert_eq!(p.selected_count(), 1, "kept under the filter");
+        press(&mut p, KeyCode::Enter);
+        assert!(!p.typing());
+        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::None);
+        assert_eq!(names(&p).len(), 4);
+        ch(&mut p, 's');
+        assert_eq!(p.sort(), (SortKey::Name, false));
+        assert_eq!(names(&p)[..3], ["freetds", "ripgrep", "zulu"]);
+        ch(&mut p, '=');
+        assert_eq!(names(&p)[3], "freetds");
+        ch(&mut p, '>');
+        assert_eq!(p.sort(), (SortKey::Kind, false));
+        ch(&mut p, '<');
+        ch(&mut p, '<');
+        assert_eq!(p.sort(), (SortKey::Update, false));
+        ch(&mut p, 'r');
+        read(&mut p);
+        assert_eq!(p.selected_count(), 1, "kept across the re-read");
+        // gone from the list: no longer selected
+        *f.installed.lock().unwrap() = out(
+            0,
+            &crate::packages_run::fake::formulae(&[("ripgrep", "1")]),
+            "",
+        );
+        ch(&mut p, 'r');
+        read(&mut p);
+        assert_eq!(p.selected_count(), 0);
+        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
+    }
+
+    #[test]
+    fn packages_other_letters_are_neither_filter_nor_command() {
+        let f = fake();
+        let mut p = open(&f);
+        let asked = f.asked();
+        for c in ['u', 'U', 'd', 'i', 'R', 'x'] {
+            assert_eq!(ch(&mut p, c), Outcome::None, "{c}");
+        }
+        assert_eq!(p.filter(), "");
+        assert!(!p.loading() && f.asked() == asked);
+    }
+
+    #[test]
+    fn packages_enter_shows_every_field_and_esc_leaves_it_first() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&fake());
+            press(&mut p, KeyCode::Enter);
+            assert!(p.details());
+            for (w, h) in [(80, 24), (50, 24)] {
+                let text = draw(&mut p, w, h);
+                for part in [
+                    "ID",
+                    "freetds",
+                    "formula",
+                    "1.6.5",
+                    "1.6.6",
+                    "the freetds package",
+                    "고정",
+                    "명령",
+                    "같은 ID",
+                    "Esc 위로",
+                ] {
+                    assert!(
+                        text.contains(part) || text.contains(&part.replace(' ', ":")),
+                        "{w} {part}\n{text}"
+                    );
+                }
+            }
+            // it follows the cursor
+            press(&mut p, KeyCode::Down);
+            assert!(draw(&mut p, 80, 24).contains("the zulu package"));
+            assert_eq!(press(&mut p, KeyCode::Esc), Outcome::None);
+            assert!(!p.details());
+        });
+    }
+
+    #[test]
+    fn packages_y_copies_the_name() {
+        let mut p = open(&fake());
+        assert_eq!(ch(&mut p, 'y'), Outcome::Copy("freetds".into()));
+    }
+
+    #[test]
+    fn packages_no_manager_and_a_failed_read_say_why_and_r_tries_again() {
+        with_lang(Lang::Ko, || {
+            let mut p = PackagesPane::open(Arc::new(Unavailable));
+            read(&mut p);
+            let text = draw(&mut p, 80, 24);
+            assert!(text.contains("패키지 관리자를 찾을 수 없음"), "{text}");
+            assert!(!text.contains("업데이트 0"), "{text}");
+
+            let f = fake();
+            *f.managers.lock().unwrap() =
+                Err(PackagesError::Other("SSH 연결이 끊김: reset".into()));
+            let mut p = open(&f);
+            assert!(draw(&mut p, 80, 24).contains("SSH 연결이 끊김: reset"));
+            *f.managers.lock().unwrap() = Ok(vec![Manager::Brew]);
+            ch(&mut p, 'r');
+            read(&mut p);
+            assert_eq!(names(&p).len(), 4);
+            *f.installed.lock().unwrap() = out(1, "", "Error: broken");
+            ch(&mut p, 'r');
+            read(&mut p);
+            assert!(names(&p).is_empty());
+            let text = draw(&mut p, 80, 24);
+            assert!(text.contains("Error: broken"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_m_goes_to_the_next_manager_and_drops_the_late_answer() {
+        let f = fake();
+        *f.managers.lock().unwrap() = Ok(vec![Manager::Brew, Manager::Apt]);
+        *f.apt.lock().unwrap() = "installed\tinstall\tbash\tamd64\t5.2\tshell\n".into();
+        f.hold.store(true, AtOrd::SeqCst);
+        let mut p = PackagesPane::open(f.clone());
+        wait(&mut p, "brew is asked", |p| p.several() && f.asked() == 1);
+        ch(&mut p, 'm');
+        wait(&mut p, "brew's reader stops", |_| {
+            f.stopped.load(AtOrd::SeqCst) == 1
+        });
+        read(&mut p);
+        assert_eq!(p.manager(), Some(Manager::Apt));
+        assert_eq!(p.shown().len(), 1);
+        assert_eq!(p.error(), None);
+        assert!(p.several());
+    }
+
+    #[test]
+    fn packages_a_closed_window_stops_its_reader() {
+        let f = fake();
+        f.hold.store(true, AtOrd::SeqCst);
+        let mut p = PackagesPane::open(f.clone());
+        wait(&mut p, "brew is asked", |_| f.asked() == 1);
+        drop(p);
+        let start = Instant::now();
+        while f.stopped.load(AtOrd::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn packages_nothing_is_read_again_by_itself_and_r_waits_for_the_answer() {
+        let f = fake();
+        let mut p = open(&f);
+        let asked = f.asked();
+        std::thread::sleep(Duration::from_millis(30));
+        p.tick();
+        assert_eq!(f.asked(), asked);
+        f.hold.store(true, AtOrd::SeqCst);
+        ch(&mut p, 'r');
+        wait(&mut p, "asked", |_| f.asked() == asked + 1);
+        ch(&mut p, 'r');
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(f.asked(), asked + 1);
+        f.hold.store(false, AtOrd::SeqCst);
+        read(&mut p);
+    }
+
+    #[test]
+    fn packages_outside_text_never_reaches_the_terminal_raw() {
+        let f = Fake::brew(&[("a\u{202e}b\u{1b}[2J", "1\u{2066}")], &[]);
+        let mut p = open(&f);
+        press(&mut p, KeyCode::Enter);
+        let text = draw(&mut p, 80, 24);
+        assert!(
+            !text
+                .chars()
+                .any(|c| c == '\u{1b}' || c == '\u{202e}' || c == '\u{2066}'),
+            "{text:?}"
+        );
+        let Outcome::Copy(name) = ch(&mut p, 'y') else {
+            panic!("no copy")
+        };
+        assert!(
+            !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{name:?}"
+        );
+    }
+
+    #[test]
+    fn packages_hint_names_no_later_keys() {
+        with_lang(Lang::En, || {
+            let long = hint(200, Some('\\'), false, true);
+            for want in [
+                "Esc close",
+                "Enter details",
+                "/ filter",
+                "m manager",
+                "r reload",
+            ] {
+                assert!(long.contains(want), "{long}");
+            }
+            assert!(!hint(200, None, false, false).contains("manager"));
+            assert!(hint(200, None, true, false).contains("Esc up"));
+            assert!(hint(12, None, false, false).width() <= 12);
+        });
+    }
+
+    #[test]
+    fn packages_a_name_no_command_takes_is_not_selected() {
+        let f = Fake::brew(&[("-rf", "1")], &[]);
+        let mut p = open(&f);
+        assert!(matches!(ch(&mut p, ' '), Outcome::Notice(_)));
+        assert_eq!(p.selected_count(), 0);
+    }
+
+    #[test]
+    fn packages_notes_too_long_for_the_window_leave_the_list_and_say_so() {
+        with_lang(Lang::En, || {
+            let f = fake();
+            let long = format!("Error: {}", "very long reason ".repeat(16));
+            *f.outdated.lock().unwrap() = out(1, "", &long);
+            let mut p = open(&f);
+            let text = draw(&mut p, 50, 12);
+            assert!(text.contains("more lines"), "{text}");
+            assert!(text.contains("not all checked"), "{text}");
+            assert!(text.contains("freetds"), "{text}");
+        });
+    }
+
+    const KERNELS: &str = "rpm\t0\t4\t1\tx86_64\trpm\n\
+        kernel\t0\t6.1\t1\tx86_64\tkernel\nkernel\t0\t6.2\t1\tx86_64\tkernel\n";
+
+    fn dnf(holds: &str) -> Arc<Fake> {
+        let f = Fake::brew(&[], &[]);
+        *f.managers.lock().unwrap() = Ok(vec![Manager::Dnf]);
+        *f.rpm.lock().unwrap() = KERNELS.into();
+        *f.holds.lock().unwrap() = holds.into();
+        f
+    }
+
+    fn row<'a>(text: &'a str, name: &str) -> &'a str {
+        text.lines().find(|l| l.contains(name)).unwrap()
+    }
+
+    #[test]
+    fn packages_a_held_back_list_shows_unknown_not_blank() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&dnf("locked\n"));
+            let text = draw(&mut p, 80, 24);
+            assert!(row(&text, "kernel").contains(" ? "), "{text}");
+            press(&mut p, KeyCode::Enter);
+            let text = draw(&mut p, 80, 24);
+            assert!(text.contains("새 버전: 알 수 없음"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_the_selection_count_is_that_of_the_rows_marked() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&dnf(""));
+            while p.current().is_some_and(|c| !c.id.starts_with("kernel")) {
+                press(&mut p, KeyCode::Down);
+            }
+            ch(&mut p, ' ');
+            assert_eq!(p.selected_count(), 2);
+            let text = draw(&mut p, 80, 24);
+            assert_eq!(text.lines().filter(|l| l.starts_with("│ * ")).count(), 2);
+            assert!(title_text(&p, 200).contains("선택 2"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_without_room_for_the_new_column_unknown_goes_to_the_mark() {
+        let f = fake();
+        *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
+        let mut p = open(&f);
+        let text = draw(&mut p, 15, 30);
+        let marked = text.lines().filter(|l| l.starts_with("│ ? ")).count();
+        assert_eq!(marked, 4, "{text}");
+        // where the column shows, the mark column is the selection's
+        assert!(!draw(&mut p, 50, 24).contains("│ ? "));
+    }
+
+    #[test]
+    fn packages_a_low_screen_keeps_the_not_checked_line() {
+        with_lang(Lang::Ko, || {
+            let f = fake();
+            *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
+            let mut p = open(&f);
+            for h in 4..12 {
+                let text = draw(&mut p, 60, h);
+                assert!(text.contains("새 버전을 다 확인하지 못함"), "{h}\n{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn packages_names_that_match_come_before_descriptions_that_do() {
+        // every description is "the NAME package"
+        let f = Fake::brew(
+            &[
+                ("ascii", "1"),
+                ("zz-package", "1"),
+                ("b-package", "1"),
+                ("cc", "1"),
+            ],
+            &[("cc", "2")],
+        );
+        let mut p = open(&f);
+        ch(&mut p, '/');
+        for c in "package".chars() {
+            ch(&mut p, c);
+        }
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(names(&p), ["b-package", "zz-package", "cc", "ascii"]);
+        ch(&mut p, '=');
+        assert_eq!(names(&p), ["zz-package", "b-package", "ascii", "cc"]);
+    }
+
+    struct Panics;
+
+    impl Runner for Panics {
+        fn run(
+            &self,
+            _a: &[String],
+            _l: Duration,
+            _c: &std::sync::atomic::AtomicBool,
+        ) -> crate::session::CmdOutput {
+            panic!("boom")
+        }
+
+        fn managers(
+            &self,
+            _c: &std::sync::atomic::AtomicBool,
+        ) -> Result<Vec<Manager>, PackagesError> {
+            Ok(vec![Manager::Brew])
+        }
+    }
+
+    #[test]
+    fn packages_a_worker_that_dies_is_said() {
+        with_lang(Lang::Ko, || {
+            let mut p = PackagesPane::open(Arc::new(Panics));
+            read(&mut p);
+            assert_eq!(p.error(), Some("수집이 중단됨"));
+            assert!(draw(&mut p, 80, 24).contains("수집이 중단됨"));
+        });
+    }
+
+    /// Every row of the buffer.
+    #[test]
+    fn packages_layout_row_by_row() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&fake());
+            ch(&mut p, ' ');
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개 · 선택 1──────────────────────┐",
+                "│   이름                          설치됨             새 버전            종류   │",
+                "│ * freetds                       1.6.5              1.6.6              formula│",
+                "│   zulu                          8.0.504            8.0.514            formula│",
+                "│   ripgrep                       15.1.0                                formula│",
+                "│   한글이름이아주긴패키지입니다… 1.0                                   formula│",
+            ];
+            let foot = [
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 r:다시 읽기 Space:선택 s:정렬 Esc:닫기   │",
+                "└──────────────────────────────────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 80, 24), 80, 24, &head, &foot);
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개 · 선택 1──────────────────────────────────────────────────────────────┐",
+                "│   이름                                             설치됨                       새 버전                       종류   │",
+                "│ * freetds                                          1.6.5                        1.6.6                         formula│",
+                "│   zulu                                             8.0.504                      8.0.514                       formula│",
+                "│   ripgrep                                          15.1.0                                                     formula│",
+                "│   한글이름이아주긴패키지입니다정말로               1.0                                                        formula│",
+            ];
+            let foot = [
+                "│ Enter 자세히 · \\ 메뉴 · f 전체 · / 거르기 · r 다시 읽기 · Space 선택 · s 정렬 · y 이름 복사 · Esc 닫기               │",
+                "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 120, 40), 120, 40, &head, &foot);
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개…┐",
+                "│   이름             설치됨    새 버전    종류   │",
+                "│ * freetds          1.6.5     1.6.6      formula│",
+                "│   zulu             8.0.504   8.0.514    formula│",
+                "│   ripgrep          15.1.0               formula│",
+                "│   한글이름이아주…  1.0                  formula│",
+            ];
+            let foot = [
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 Esc:닫기   │",
+                "└────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 50, 20), 50, 20, &head, &foot);
+        });
+    }
+
+    /// The text is `head`, rows empty inside the box, then `foot`.
+    fn assert_rows(text: &str, w: usize, h: usize, head: &[&str], foot: &[&str]) {
+        let blank = format!("│{}│", " ".repeat(w - 2));
+        let empty = std::iter::repeat_n(blank.as_str(), h - head.len() - foot.len());
+        let want: Vec<&str> = head
+            .iter()
+            .copied()
+            .chain(empty)
+            .chain(foot.iter().copied())
+            .collect();
+        assert_eq!(text.lines().collect::<Vec<_>>(), want, "{w}x{h}\n{text}");
+    }
+}
