@@ -12,11 +12,12 @@ use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
 use crate::monitor_remote::run_streamed;
 use crate::packages::{
-    DnfHolds, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
-    apt_installed_args, apt_unfinished, apt_upgradable_args, brew_installed_args,
-    brew_outdated_args, classify, dnf_check_args, dnf_holds_args, dnf_installed_args, managers,
-    mark_apt_upgradable, mark_brew_outdated, mark_dnf_updates, parse_apt_index,
-    parse_apt_installed, parse_brew_installed, parse_dnf_holds, parse_rpm_installed, sort,
+    Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
+    apt_installed_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
+    brew_installed_args, brew_outdated_args, brew_repository_args, classify, dnf_check_args,
+    dnf_holds_args, dnf_installed_args, managers, mark_apt_upgradable, mark_brew_outdated,
+    mark_dnf_updates, parse_age_days, parse_apt_index, parse_apt_installed, parse_brew_installed,
+    parse_dnf_holds, parse_rpm_installed, sort,
 };
 use crate::services::MISSING_CODE;
 use crate::session::{CmdOutput, RemoteSession};
@@ -270,7 +271,7 @@ fn unchecked(why: PackagesError) -> String {
     )
 }
 
-/// apt's index is told when it is this old.
+/// apt's index and brew's last fetch are told when they are this old.
 const OLD_INDEX_DAYS: u64 = 7;
 
 /// What is to be said about apt's index; nothing when it cannot be asked.
@@ -334,14 +335,44 @@ fn dnf_updates(
     unread
 }
 
-fn dnf_holds_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
+fn dnf_holds_notes(r: &dyn Runner, cancel: &AtomicBool) -> Vec<String> {
     let out = r.run(&dnf_holds_args(""), READ_TIMEOUT, cancel);
-    if out.code != Some(0) || parse_dnf_holds(&out.stdout) == DnfHolds::default() {
+    if out.code != Some(0) {
+        return Vec::new();
+    }
+    let holds = parse_dnf_holds(&out.stdout);
+    let mut notes = Vec::new();
+    if holds.locked || holds.excluded {
+        notes.push(crate::tr!(
+            "dnf의 versionlock이나 exclude로 막힌 패키지는 새 버전이 표시되지 않음",
+            "Packages held by dnf's versionlock or exclude are not listed as newer"
+        ));
+    }
+    if !holds.unreadable.is_empty() {
+        let files = holds.unreadable.join(", ");
+        notes.push(crate::tr!(
+            "읽을 수 없음: {files} (막혀서 표시되지 않는 업데이트가 있을 수 있음)",
+            "Could not read {files}: updates may be held back and not listed"
+        ));
+    }
+    notes
+}
+
+/// What is to be said about when brew last looked for new versions: they
+/// come from what it fetched then. Nothing when that cannot be told.
+fn brew_age_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
+    let repository = answer(r, &brew_repository_args(), READ_TIMEOUT, &[0], cancel).ok()?;
+    let repository = String::from_utf8(repository).ok()?;
+    let repository = repository.trim_end_matches('\n');
+    if !repository.starts_with('/') || cancel.load(Ordering::SeqCst) {
         return None;
     }
+    let argv = brew_fetched_args(repository);
+    let out = answer(r, &argv, READ_TIMEOUT, &[0], cancel).ok()?;
+    let days = parse_age_days(&out).filter(|&d| d >= OLD_INDEX_DAYS)?;
     Some(crate::tr!(
-        "dnf의 versionlock이나 exclude로 막힌 패키지는 새 버전이 표시되지 않음",
-        "Packages held by dnf's versionlock or exclude are not listed as newer"
+        "brew update를 한 지 {days}일 지남: 새 버전이 더 있을 수 있음",
+        "brew last updated {days} days ago: there may be more updates"
     ))
 }
 
@@ -375,7 +406,15 @@ pub fn fetch(
             Manager::Brew => {
                 let marked = answer(r, &brew_outdated_args(), READ_TIMEOUT, &[0], cancel)
                     .and_then(|out| mark_brew_outdated(&mut packages, &out));
-                notes.extend(marked.err().map(unchecked));
+                match marked {
+                    Ok(unclear) => {
+                        unread = unclear;
+                        if !closed() {
+                            notes.extend(brew_age_note(r, cancel));
+                        }
+                    }
+                    Err(e) => notes.push(unchecked(e)),
+                }
             }
             Manager::Apt => match answer(r, &apt_upgradable_args(), READ_TIMEOUT, &[0], cancel) {
                 Ok(newer) => {
@@ -389,7 +428,7 @@ pub fn fetch(
             Manager::Dnf => {
                 unread = dnf_updates(r, &mut packages, &mut notes, cancel);
                 if !closed() {
-                    notes.extend(dnf_holds_note(r, cancel));
+                    notes.extend(dnf_holds_notes(r, cancel));
                 }
             }
         }
@@ -426,6 +465,8 @@ mod tests {
         outdated: CmdOutput,
         cancel_after_first: bool,
         asked: Mutex<Vec<String>>,
+        /// What the probe of brew's last fetch answers.
+        fetched: &'static str,
     }
 
     fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -442,11 +483,19 @@ mod tests {
             outdated,
             cancel_after_first: false,
             asked: Mutex::default(),
+            fetched: "100\n200\n",
         }
     }
 
     impl Runner for Fake {
         fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
+            if argv[0] == "sh" {
+                assert_eq!(argv.last().unwrap(), "/opt/home brew");
+                return out(0, self.fetched, "");
+            }
+            if argv[1] == "--repository" {
+                return out(0, "/opt/home brew\n", "");
+            }
             self.asked.lock().unwrap().push(argv.join(" "));
             if self.cancel_after_first {
                 cancel.store(true, Ordering::SeqCst);
@@ -493,6 +542,28 @@ mod tests {
         assert_eq!(f.asked.lock().unwrap().len(), 1);
         let gone = fetch(&Unavailable, Manager::Brew, &AtomicBool::new(false));
         assert_eq!(gone, Err(PackagesError::Missing));
+    }
+
+    #[test]
+    fn a_brew_not_fetched_for_long_is_told() {
+        let notes = |fetched| {
+            let mut f = fake(out(0, INSTALLED, ""), out(0, OUTDATED, ""));
+            f.fetched = fetched;
+            go(&f).unwrap().notes
+        };
+        assert!(notes("100\n200\n").is_empty());
+        assert!(notes("").is_empty(), "unknown is not old");
+        let old = notes("0\n777600\n");
+        assert!(old.len() == 1 && old[0].contains('9'), "{old:?}");
+    }
+
+    #[test]
+    fn a_newer_version_that_cannot_be_placed_is_told() {
+        let two = r#"{"formulae":[{"name":"y","full_name":"a/t/y","linked_keg":"1"},
+            {"name":"y","full_name":"b/t/y","linked_keg":"1"}],"casks":[]}"#;
+        let newer = r#"{"formulae":[{"name":"y","current_version":"2"}],"casks":[]}"#;
+        let l = go(&fake(out(0, two, ""), out(0, newer, ""))).unwrap();
+        assert_eq!(l.notes.len(), 1, "{:?}", l.notes);
     }
 
     #[test]
@@ -745,6 +816,15 @@ mod tests {
                 assert_eq!(l.notes.len(), notes, "{probe} {:?}", l.notes);
                 assert_eq!(f.probed.load(Ordering::SeqCst), 1);
             }
+        }
+
+        #[test]
+        fn a_file_of_dnf_that_cannot_be_read_is_told() {
+            let mut f = seq(vec![out(0, RPM, ""), out(0, "", "")]);
+            f.probe = (0, "unreadable /etc/dnf/dnf.conf\n");
+            let l = get(&f, Manager::Dnf).unwrap();
+            assert_eq!(l.notes.len(), 1);
+            assert!(l.notes[0].contains("/etc/dnf/dnf.conf"), "{:?}", l.notes);
         }
 
         #[test]

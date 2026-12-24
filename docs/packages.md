@@ -44,6 +44,8 @@
 
 - 새 버전을 읽지 못해도 목록은 보이고, 그 이유를 창에 적는다. "업데이트 없음"으로 보이지 않게 한다.
 - brew: 읽을 때 `HOMEBREW_NO_AUTO_UPDATE=1`. `PATH`의 절대 경로 폴더, 그다음 `update::BREW_PREFIXES`의 `bin`에서 찾는다. 상대 경로 폴더는 찾지 않는다. 연 폴더의 `brew`를 실행하지 않기 위해서다.
+- 새 버전은 `brew update`로 마지막에 받은 tap과 API를 기준으로 한다(읽을 때는 `HOMEBREW_NO_AUTO_UPDATE=1`). 오래 받지 않았으면 업데이트가 보이지 않을 수 있다. `$(brew --repository)/.git/FETCH_HEAD`의 수정 시각이 7일 이상이면 안내한다. `brew update`는 새 것이 없어도 이 파일을 건드린다. 실패한 `update`도 건드릴 수 있고, 파일이 없으면 안내하지 않는다. 읽을 때마다 명령 둘(`brew --repository`, `date`)이 더 실행된다.
+- 짧은 이름이 여러 패키지에 맞아 어느 것인지 모르는 새 버전은 표시하지 않고 몇 줄인지 안내한다.
 - 새 버전은 `outdated` 명령의 답만 믿는다. `info`의 `outdated`와 `versions.stable`에는 리비전(`_1`)이 없다.
 - 관리자 찾기: brew는 프로그램 하나, apt는 `apt-get`과 `dpkg-query`, dnf는 `dnf`와 `rpm`이 모두 있어야 한다. macOS는 brew가 처음, Linux는 시스템의 것이 처음이다. 서버에서는 한 번의 왕복으로 찾는다.
 - apt와 dnf는 이 컴퓨터에서도 `LC_ALL=C`로 읽는다. 서버에서는 모든 낱말을 따옴표로 싸고, 출력은 16 MiB까지만 받고, 취소하면 서버의 명령도 끝난다. 연결이 끊기면 그 이유를 알리는 오류이지 "관리자 없음"이 아니다.
@@ -69,7 +71,7 @@
 - dnf의 나이는 안내하지 않는다. `check-update`가 만료된 것을 새로 받는다.
 - `skip_if_unavailable=1`인 저장소에 접속하지 못하면 `dnf -q check-update`는 stderr에 아무 말 없이 그 저장소를 뺀다. 그래서 먼저 `--setopt=*.skip_if_unavailable=False`로 묻고, dnf 자신이 실패하면(종료 코드 1) 이 옵션 없이 다시 물어 "읽지 못한 저장소가 있음"을 처음의 이유와 함께 적는다. 시간 초과, 취소, 연결 끊김 뒤에는 다시 묻지 않는다.
 - `dnf check-update`는 `Obsoleting Packages`(dnf5는 `Obsoleting packages`) 아래를 읽지 않는다. dnf5는 첫 줄이 `Upgrades`다. dnf 4의 긴 이름 줄바꿈은 터미널이 아닐 때 재현되지 않았지만, 들여쓴 줄은 앞 줄에 잇는다.
-- dnf의 `versionlock`과 `exclude`로 막은 업데이트는 `check-update`에 나오지 않는다(dnf 4.14에서 확인). 어느 패키지인지는 표시하지 않고, `versionlock.list`(dnf 4), `versionlock.toml`(dnf5), `dnf.conf`와 `*.repo`의 `exclude`/`excludepkgs`에 내용이 있으면 안내한다. 일반 사용자도 읽을 수 있다. 꺼 둔 저장소의 `exclude`나 꺼 둔 플러그인의 목록에도 안내가 뜬다.
+- dnf의 `versionlock`과 `exclude`로 막은 업데이트는 `check-update`에 나오지 않는다(dnf 4.14에서 확인). 어느 패키지인지는 표시하지 않고, `versionlock.list`(dnf 4), `versionlock.toml`(dnf5), `dnf.conf`와 `*.repo`의 `exclude`/`excludepkgs`에 내용이 있으면 안내한다. 보통은 일반 사용자도 읽을 수 있고, 있는데 읽을 수 없는 파일이나 폴더는 이름을 안내한다. 꺼 둔 저장소의 `exclude`나 꺼 둔 플러그인의 목록에도 안내가 뜬다.
 - 남은 확인 (해당 PR에서): winget의 표는 화면 폭으로 줄을 맞추고, 앞뒤에 안내 줄이 붙으며, 머리말이 번역될 수 있다.
 
 ## 3. 바꾸기

@@ -424,20 +424,44 @@ pub struct AptIndex {
 /// The answer to [`apt_index_args`].
 pub fn parse_apt_index(out: &[u8]) -> AptIndex {
     let lines = lines(out);
-    let [then, now, files @ ..] = lines.as_slice() else {
+    let [_, _, files @ ..] = lines.as_slice() else {
         return AptIndex::default();
     };
-    let seconds = |s: &String| s.trim().parse::<u64>().ok();
-    let age = seconds(now).zip(seconds(then));
     AptIndex {
         missing: files.iter().all(|f| f.trim().is_empty()),
-        age_days: age.map(|(now, then)| now.saturating_sub(then) / 86_400),
+        age_days: parse_age_days(out),
     }
 }
 
+/// The days between the first two lines, a time then and the time now, both
+/// in seconds.
+pub fn parse_age_days(out: &[u8]) -> Option<u64> {
+    let lines = lines(out);
+    let seconds = |i: usize| lines.get(i)?.trim().parse::<u64>().ok();
+    Some(seconds(1)?.saturating_sub(seconds(0)?) / 86_400)
+}
+
+/// Where Homebrew itself is.
+pub fn brew_repository_args() -> Vec<String> {
+    words(&["brew", "--repository"])
+}
+
+/// When `brew update` last looked (it touches `FETCH_HEAD` each time, with
+/// nothing new too), and the time now.
+pub fn brew_fetched_args(repository: &str) -> Vec<String> {
+    let script = "date -r \"$1/.git/FETCH_HEAD\" +%s && date +%s";
+    words(&["sh", "-c", script, "sh", repository])
+}
+
 /// Whether dnf has version locks (dnf 4's list, dnf5's file) or `exclude=`
-/// lines: `check-update` does not name what they hold back.
-const DNF_HOLDS_SCRIPT: &str = "cat \"$1/etc/dnf/plugins/versionlock.list\" \
+/// lines, which `check-update` does not name what they hold back, and which
+/// of those files are there but cannot be read.
+const DNF_HOLDS_SCRIPT: &str = "for f in \"$1/etc/dnf\" \"$1/etc/dnf/plugins\" \\
+\"$1/etc/dnf/plugins/versionlock.list\" \"$1/etc/dnf/versionlock.toml\" \\
+\"$1/etc/dnf/dnf.conf\" \"$1/etc/yum.repos.d\" \"$1\"/etc/yum.repos.d/*.repo; do \\
+if [ -e \"$f\" ]; then if [ ! -r \"$f\" ] || { [ -d \"$f\" ] && [ ! -x \"$f\" ]; }; \\
+then echo \"unreadable $f\"; fi; fi; done; \\
+cat \"$1/etc/dnf/plugins/versionlock.list\" \
 \"$1/etc/dnf/versionlock.toml\" 2>/dev/null \
 | grep -qvE '^[[:space:]]*(#|$|version[[:space:]]*=)' && echo locked; \
 grep -qsE '^[[:space:]]*(exclude|excludepkgs)[[:space:]]*=[[:space:]]*[^[:space:]]' \
@@ -452,6 +476,7 @@ pub fn dnf_holds_args(root: &str) -> Vec<String> {
 pub struct DnfHolds {
     pub locked: bool,
     pub excluded: bool,
+    pub unreadable: Vec<String>,
 }
 
 /// The answer to [`dnf_holds_args`].
@@ -461,6 +486,10 @@ pub fn parse_dnf_holds(out: &[u8]) -> DnfHolds {
     DnfHolds {
         locked: has("locked"),
         excluded: has("excluded"),
+        unreadable: said
+            .iter()
+            .filter_map(|l| l.strip_prefix("unreadable ").map(field))
+            .collect(),
     }
 }
 
@@ -565,9 +594,11 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
     Ok(packages)
 }
 
-/// Mark the packages that the answer to [`brew_outdated_args`] names. On an
-/// error nothing is marked.
-pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<(), PackagesError> {
+/// Mark the packages that the answer to [`brew_outdated_args`] names. How
+/// many it names by a short name that several have, which are not marked. On
+/// an error nothing is marked.
+pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<usize, PackagesError> {
+    let mut unclear = 0;
     for (kind, list) in brew_lists(out)? {
         for v in &list {
             let (name, newer) = (text(&v["name"]), text(&v["current_version"]));
@@ -581,6 +612,7 @@ pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<(), Pa
                 short.next().filter(|_| short.next().is_none())
             });
             let Some(i) = found.map(|(i, _)| i) else {
+                unclear += usize::from(of_kind().filter(|(_, p)| p.name == name).count() > 1);
                 continue;
             };
             let p = &mut packages[i];
@@ -595,7 +627,7 @@ pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<(), Pa
             p.available = Some(newer);
         }
     }
-    Ok(())
+    Ok(unclear)
 }
 
 /// The ones with a newer version first, then by name.
@@ -1183,8 +1215,8 @@ triggers-pending\tinstall\tt\tall\t1\td
         assert_eq!(marked("x"), ["x"], "the full name of one of them");
         let mut l = brew_of(&["a/tap/y", "b/tap/y"]);
         let out = br#"{"formulae":[{"name":"y","current_version":"2"}],"casks":[]}"#;
-        mark_brew_outdated(&mut l, out).unwrap();
-        assert!(l.iter().all(|p| p.available.is_none()), "which one?");
+        assert_eq!(mark_brew_outdated(&mut l, out), Ok(1), "which one?");
+        assert!(l.iter().all(|p| p.available.is_none()));
     }
 
     #[test]
@@ -1269,6 +1301,67 @@ triggers-pending\tinstall\tt\tall\t1\td
             let h = holds(&[f]);
             assert!(h.excluded && !h.locked, "{}", f.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_dnf_s_holds_that_cannot_be_read_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = "etc/dnf/plugins/versionlock.list";
+        for closed in [
+            lock,
+            "etc/dnf/dnf.conf",
+            "etc/yum.repos.d",
+            "etc/dnf/plugins",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), lock, "");
+            put(root.path(), "etc/dnf/dnf.conf", "[main]\n");
+            put(root.path(), "etc/yum.repos.d/r.repo", "[r]\n");
+            let p = root.path().join(closed);
+            let mode = |m| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m));
+            mode(0o000).unwrap();
+            // root reads it anyway: nothing to test
+            let denied = std::fs::read_dir(&p).is_err() && std::fs::File::open(&p).is_err()
+                || p.is_dir() && std::fs::read_dir(&p).is_err();
+            let (code, out) = sh(
+                &dnf_holds_args(root.path().to_str().unwrap()),
+                std::path::Path::new("/usr/bin:/bin"),
+            );
+            mode(0o755).unwrap();
+            if !denied {
+                return;
+            }
+            assert_eq!(code, Some(0));
+            let h = parse_dnf_holds(out.as_bytes());
+            assert_eq!(h.unreadable, [p.to_str().unwrap()], "{closed}");
+        }
+    }
+
+    #[test]
+    fn brew_s_last_fetch_is_asked_of_its_repository() {
+        assert_eq!(brew_repository_args(), ["brew", "--repository"]);
+        assert_eq!(parse_age_days(b"100\n864100\n"), Some(10));
+        assert_eq!(parse_age_days(b"\n864100\n"), None);
+        assert_eq!(parse_age_days(b""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brew_s_fetch_time_is_the_fetch_head_s() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("a 'b 한");
+        let ask = |repo: &std::path::Path| {
+            sh(
+                &brew_fetched_args(repo.to_str().unwrap()),
+                std::path::Path::new("/usr/bin:/bin"),
+            )
+        };
+        assert_ne!(ask(&repo).0, Some(0), "never fetched: unknown");
+        put(&repo, ".git/FETCH_HEAD", "x");
+        let (code, out) = ask(&repo);
+        assert_eq!(code, Some(0));
+        assert_eq!(parse_age_days(out.as_bytes()), Some(0), "{out}");
     }
 
     #[cfg(unix)]
