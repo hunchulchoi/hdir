@@ -1916,7 +1916,7 @@ fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
 
 /// What Esc does to a job's question, said in the question.
 fn esc_answers_later() -> String {
-    crate::i18n::t("Esc: 나중에 답하기", "Esc: answer later").into()
+    crate::i18n::t("나중에 답하기(Esc)", "Esc: answer later").into()
 }
 
 /// "Already exists" question; `job` names the job it comes from (empty: no
@@ -1937,9 +1937,16 @@ fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     Dialog::choice_with_default(
         crate::i18n::t("덮어쓰기 확인", "Confirm overwrite"),
         message,
-        ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
-            .map(String::from)
-            .to_vec(),
+        // (the Korean ones name their letter: it is not their first character)
+        [
+            crate::i18n::t("건너뛰기(s)", "Skip"),
+            crate::i18n::t("모두 건너뛰기", "Skip all"),
+            crate::i18n::t("취소(c)", "Cancel"),
+            crate::i18n::t("덮어쓰기(o)", "Overwrite"),
+            crate::i18n::t("모두 덮어쓰기", "Overwrite all"),
+        ]
+        .map(String::from)
+        .to_vec(),
         0,
     )
     .no_wrap()
@@ -13809,7 +13816,12 @@ impl App {
                     job.to_string(),
                     esc_answers_later(),
                 ],
-                ["Cancel", "Go on"].map(String::from).to_vec(),
+                [
+                    crate::i18n::t("취소(c)", "Cancel"),
+                    crate::i18n::t("계속(g)", "Go on"),
+                ]
+                .map(String::from)
+                .to_vec(),
                 0,
             )
             .no_wrap(),
@@ -44028,7 +44040,7 @@ mod tests {
             press(&mut app, KeyCode::Tab);
             let (opts, sel) = choice_of(&app);
             assert_eq!(
-                opts[sel], "Skip all",
+                opts[sel], "모두 건너뛰기",
                 "one step from the default is harmless"
             );
             press(&mut app, KeyCode::Enter);
@@ -44043,9 +44055,15 @@ mod tests {
             let (opts, sel) = choice_of(&app);
             assert_eq!(
                 opts,
-                ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
+                [
+                    "건너뛰기(s)",
+                    "모두 건너뛰기",
+                    "취소(c)",
+                    "덮어쓰기(o)",
+                    "모두 덮어쓰기"
+                ]
             );
-            assert_eq!(opts[sel], "Skip");
+            assert_eq!(opts[sel], "건너뛰기(s)");
             // Left does not wrap round to the end
             press(&mut app, KeyCode::Left);
             press(&mut app, KeyCode::Left);
@@ -44053,7 +44071,7 @@ mod tests {
             for _ in 0..2 {
                 press(&mut app, KeyCode::Right);
                 let (o, s) = choice_of(&app);
-                assert!(!o[s].starts_with("Overwrite"), "{}", o[s]);
+                assert!(!o[s].contains("덮어쓰기"), "{}", o[s]);
             }
             // the letters are the same as before
             press(&mut app, KeyCode::Char('c'));
@@ -44069,7 +44087,7 @@ mod tests {
             app.ask_fresh = Some(id);
             app.open_pending_conflict();
             let (opts, sel) = choice_of(&app);
-            assert_eq!(opts, ["Cancel", "Go on"]);
+            assert_eq!(opts, ["취소(c)", "계속(g)"]);
             assert_eq!(sel, 0);
             press(&mut app, KeyCode::Left);
             assert_eq!(choice_of(&app).1, 0, "no wrap onto Go on");

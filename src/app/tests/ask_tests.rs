@@ -262,7 +262,7 @@ fn a_large_extraction_has_its_own_wording() {
                 Dialog::Choice {
                     options, selected, ..
                 } => assert!(
-                    ["취소", "Cancel"].contains(&options[*selected].as_str()),
+                    ["취소(c)", "Cancel"].contains(&options[*selected].as_str()),
                     "{options:?}"
                 ),
                 d => panic!("{d:?}"),
@@ -384,7 +384,7 @@ fn a_letter_only_moves_the_choice_of_a_large_extraction_question() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Char('g'));
     assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
-    assert_eq!(selected(&app), "Go on");
+    assert_eq!(selected(&app), "계속(g)");
     finish(&mut app);
 }
 
@@ -739,8 +739,8 @@ fn another_key_answers_the_next_question_at_the_usual_time() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Right);
-    // the Cancel button, with Enter a second after the last one
-    advance(700);
+    // the Cancel button, with Enter sooner than a held one would repeat
+    advance(50);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     assert_eq!(
@@ -865,27 +865,100 @@ const KO_BUTTONS: [&str; 5] = [
 ];
 const EN_BUTTONS: [&str; 5] = ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"];
 
+/// Every button is drawn whole, in rows that read in the order of `buttons`,
+/// and the arrows step through them in that order.
+fn assert_buttons(app: &mut App, buttons: &[&str], start: usize, esc: &str) {
+    for mode in [Mode::Classic, Mode::Dev] {
+        app.mode = mode;
+        for width in [40, 60, 80] {
+            let text = draw_text(app, width, 24);
+            let at: Vec<usize> = buttons
+                .iter()
+                .map(|b| {
+                    let whole = format!("[ {b} ]");
+                    text.find(&whole)
+                        .unwrap_or_else(|| panic!("{width}: {whole}\n{text}"))
+                })
+                .collect();
+            assert!(at.is_sorted(), "{width}: {at:?}\n{text}");
+            assert!(text.contains(esc), "{width}: {text}");
+        }
+    }
+    for _ in 0..buttons.len() {
+        press(app, KeyCode::Left);
+    }
+    assert_eq!(selected(app), buttons[0]);
+    for want in &buttons[1..] {
+        press(app, KeyCode::Right);
+        assert_eq!(selected(app), *want);
+    }
+    for _ in start + 1..buttons.len() {
+        press(app, KeyCode::Left);
+    }
+    assert_eq!(selected(app), buttons[start]);
+}
+
 #[test]
-fn every_button_of_the_overwrite_question_is_whole_at_40_and_80_columns() {
+fn the_buttons_of_the_overwrite_question_are_whole_and_in_order() {
     for (lang, buttons, esc) in [
         (Lang::Ko, KO_BUTTONS, "나중에 답하기(Esc)"),
         (Lang::En, EN_BUTTONS, "Esc: answer later"),
     ] {
         with_lang(lang, || {
             let (_tmp, mut app) = another_job_asks();
-            pause(&mut app);
-            for mode in [Mode::Classic, Mode::Dev] {
-                app.mode = mode;
-                for width in [40, 80] {
-                    let text = draw_text(&mut app, width, 24);
-                    for b in buttons {
-                        let whole = format!("[ {b} ]");
-                        assert!(text.contains(&whole), "{width}: {whole}\n{text}");
-                    }
-                    assert!(text.contains(esc), "{width}: {text}");
-                }
-            }
+            open_from_the_list(&mut app);
+            assert_buttons(&mut app, &buttons, 0, esc);
             finish(&mut app);
+        });
+    }
+}
+
+/// Job 2 asks before a large extraction, and the question is on the screen.
+fn asks_about_a_large_extraction() -> (TempDir, App) {
+    let (tmp, mut app) = another_job_asks();
+    app.pending_conflict = None;
+    app.pending_large = Some(5 << 30);
+    open_from_the_list_large(&mut app);
+    (tmp, app)
+}
+
+fn open_from_the_list_large(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('w'));
+    press(app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+}
+
+#[test]
+fn the_buttons_of_the_large_extraction_question_follow_the_language() {
+    for (lang, buttons, esc) in [
+        (Lang::Ko, ["취소(c)", "계속(g)"], "나중에 답하기(Esc)"),
+        (Lang::En, ["Cancel", "Go on"], "Esc: answer later"),
+    ] {
+        with_lang(lang, || {
+            let (_tmp, mut app) = asks_about_a_large_extraction();
+            assert_buttons(&mut app, &buttons, 0, esc);
+            finish(&mut app);
+        });
+    }
+}
+
+#[test]
+fn the_letters_of_the_large_extraction_question_stay() {
+    for lang in [Lang::Ko, Lang::En] {
+        with_lang(lang, || {
+            for (letter, want) in [('c', 0), ('g', 1), ('G', 1)] {
+                let (_tmp, app) = asks_about_a_large_extraction();
+                let mut dialog = app.dialog.as_ref().unwrap().0.clone();
+                let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+                assert_eq!(
+                    dialog.handle_key(key),
+                    DialogResult::Chosen(want),
+                    "{letter}"
+                );
+                let mut app = app;
+                finish(&mut app);
+            }
         });
     }
 }
