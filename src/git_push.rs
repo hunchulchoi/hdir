@@ -513,9 +513,9 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
     if address.is_empty() || address.starts_with('-') {
         return Err(wrong());
     }
-    if rest.starts_with("://") {
+    if let Some(after) = rest.strip_prefix("://") {
         return match scheme.to_ascii_lowercase().as_str() {
-            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git" => server(&rest[3..]),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git" => server(after),
             "file" => Ok(Kind::Folder),
             _ => Err(crate::tr!(
                 "hdir가 모르는 주소 {scheme}://에는 push하지 않습니다. 터미널에서 하세요",
@@ -721,7 +721,7 @@ mod tests {
         let told = answers(&said, &plan);
         assert_eq!(told, [Ok(()), Err("[rejected] (fetch first)".into())]);
         assert!(reason("[rejected] (fetch first)").contains("먼저 받아"));
-        assert_eq!(answers("Done\n", &plan), []);
+        assert!(answers("Done\n", &plan).is_empty());
     }
 
     #[test]
