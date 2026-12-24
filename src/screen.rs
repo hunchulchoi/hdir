@@ -838,8 +838,8 @@ pub(crate) fn pane_section() -> Section {
         (
             "Enter",
             t(
-                "Docker·서비스: 창 안 로그 (f 크기, Ctrl+F 필터)",
-                "Docker, services: log (f size, Ctrl+F filter)",
+                "Docker·서비스: 로그 (f 크기, 필터 &, \\ f)",
+                "Docker, services: log (f size; filter &, \\ f)",
             ),
         ),
         (
@@ -1283,6 +1283,25 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    /// The log filter's section is in the viewer's help too: it names no key
+    /// the viewer does not have.
+    #[test]
+    fn the_viewers_log_filter_help_names_only_the_viewers_keys() {
+        let km = Keymap::preset("mdir").unwrap();
+        let has: Vec<String> = km
+            .keys_for(Context::Viewer, Action::FollowFilter)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let title = crate::i18n::with_lang(lang, || log_filter_section().title);
+            let named = title.split_once('(').expect("keys named").1;
+            for key in named.trim_end_matches(')').split(", ") {
+                assert!(has.iter().any(|k| k == key), "{lang:?} {key}: {has:?}");
+            }
+        }
     }
 
     #[test]

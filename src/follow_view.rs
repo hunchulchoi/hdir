@@ -58,6 +58,8 @@ pub struct FollowPane {
     pub focused: bool,
     /// How far the longest visible line lets the text scroll sideways.
     max_hscroll: usize,
+    /// The log of a tool window's row, shown inside that window.
+    pub inside: bool,
 }
 
 impl FollowPane {
@@ -78,6 +80,11 @@ impl FollowPane {
         p.session = Some(session);
         p.state = State::Connecting;
         p
+    }
+
+    /// The stream is over: nothing more comes unless it is started again.
+    pub fn ended(&self) -> bool {
+        matches!(self.state, State::Lost(_) | State::Refused(_))
     }
 
     /// Whether this pane follows `path` on `session` (the same name on
@@ -160,6 +167,7 @@ impl FollowPane {
             full: false,
             focused: false,
             max_hscroll: 0,
+            inside: false,
         }
     }
 
@@ -302,7 +310,17 @@ impl FollowPane {
         let chord = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match km.lookup(Context::Follow, &key) {
+        let bound = km.lookup(Context::Follow, &key);
+        // `&` even where a config left it out: `f` is the size here, so a
+        // filter bound to it alone would have no key
+        if key.code == KeyCode::Char('&')
+            && !chord
+            && matches!(bound, None | Some(Action::FollowFilter))
+        {
+            self.core.open_input(InputKind::Filter);
+            return Outcome::None;
+        }
+        match bound {
             Some(Action::Cancel) if self.core.filter().is_some() || self.core.query().is_some() => {
                 // an empty pattern is never refused
                 let _ = self.core.set_filter("");
@@ -352,20 +370,47 @@ pub fn marker_text(m: &Marker) -> String {
 /// `inside`: the logs of a tool window's row. There `f` is the window's size
 /// (the filter keeps its other key) and Esc goes back up to the list.
 pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
+    hint_with(km, width, inside, None)
+}
+
+/// The hint of a log inside a tool window; `menu`: the leader key, whose
+/// menu has the filter as `f`.
+pub fn hint_inside(km: &Keymap, width: usize, menu: Option<char>) -> String {
+    hint_with(km, width, true, menu)
+}
+
+fn hint_with(km: &Keymap, width: usize, inside: bool, menu: Option<char>) -> String {
     let key = |a: Action| {
         km.keys_for(Context::Follow, a)
             .first()
             .map(ToString::to_string)
             .unwrap_or_default()
     };
+    // `&` unless a config gave it to something else
+    let amp = KeyEvent::new(KeyCode::Char('&'), KeyModifiers::NONE);
+    let amp = matches!(
+        km.lookup(Context::Follow, &amp),
+        None | Some(Action::FollowFilter)
+    );
     let filter = if inside {
-        km.keys_for(Context::Follow, Action::FollowFilter)
-            .iter()
-            .map(ToString::to_string)
-            .find(|k| k != "f")
-            .unwrap_or_default()
+        let own = if amp {
+            Some("&".to_string())
+        } else {
+            km.keys_for(Context::Follow, Action::FollowFilter)
+                .iter()
+                .map(ToString::to_string)
+                .find(|k| k != "f")
+        };
+        let by_menu = menu.map(|c| format!("{c} f"));
+        own.into_iter().chain(by_menu).collect::<Vec<_>>().join("/")
     } else {
-        key(Action::FollowFilter)
+        let first = key(Action::FollowFilter);
+        let bound = km.keys_for(Context::Follow, Action::FollowFilter);
+        if bound.iter().any(|k| k.to_string() == "&") && first != "&" {
+            format!("{first}/&")
+        } else {
+            first
+        }
     };
     let items = [
         (Action::FollowPause, t("멈춤", "pause")),
@@ -378,16 +423,18 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     .into_iter()
     // inside a tool window there is no panel to go to
     .filter(|(a, _)| !(inside && *a == Action::SwitchPanel))
+    // nor a filter key when `f`, the window's size, was its only one
+    .filter(|(a, _)| !(*a == Action::FollowFilter && inside && filter.is_empty()))
     .map(|(a, what)| match a {
-        Action::Quit if inside => ("Esc".to_string(), t("위로", "up")),
-        Action::FollowFull if inside => ("f".to_string(), what),
-        Action::FollowFilter => (filter.clone(), what),
-        _ => (key(a), what),
+        Action::Quit if inside => (a, "Esc".to_string(), t("위로", "up")),
+        Action::FollowFull if inside => (a, "f".to_string(), what),
+        Action::FollowFilter => (a, filter.clone(), what),
+        _ => (a, key(a), what),
     })
     .collect::<Vec<_>>();
     let long = items
         .iter()
-        .map(|(k, what)| format!("{k} {what}"))
+        .map(|(_, k, what)| format!("{k} {what}"))
         .collect::<Vec<_>>()
         .join(" · ");
     if long.width() <= width {
@@ -400,7 +447,11 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
             .iter()
             .enumerate()
             .filter(|(i, _)| !drop.contains(i))
-            .map(|(_, (k, what))| format!("{k}:{what}"))
+            .map(|(_, (a, k, what))| match a {
+                // beside the panel `f` will do: no room for its other key
+                Action::FollowFilter if !inside => format!("{}:{what}", key(*a)),
+                _ => format!("{k}:{what}"),
+            })
             .collect::<Vec<_>>()
             .join(" ");
         if short.width() <= width {
@@ -415,6 +466,7 @@ fn title_text(p: &FollowPane) -> String {
     let state = if let Some(why) = match &p.state {
         State::Following => None,
         State::Connecting => Some(t("연결 중…", "connecting…")),
+        State::Lost(_) if p.inside => Some(t("로그 끝남", "log ended")),
         State::Lost(_) => Some(t("연결 끊김", "connection lost")),
         State::Waiting => Some(t("파일 없음", "file is gone")),
         State::Error(_) => Some(t("읽기 오류", "read error")),
@@ -458,7 +510,14 @@ fn title_text(p: &FollowPane) -> String {
 }
 
 /// The footer text: the input line, a notice, the file's state or the hint.
+/// Inside a tool window the hint follows all of them: it carries what the
+/// window has to say, and the way out.
 fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
+    let keys = if p.inside {
+        format!(" · {hint}")
+    } else {
+        String::new()
+    };
     if let Some(input) = &p.core.input {
         let prefix = match input.kind {
             InputKind::Filter => crate::tr!(" 필터: ", " Filter: "),
@@ -466,10 +525,20 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
         };
         let room = width.saturating_sub(prefix.width() + 1);
         let text = crate::compare_view::sanitize(&input.text);
-        return format!("{prefix}{}_", tail_width(&text, room));
+        return format!("{prefix}{}_{keys}", tail_width(&text, room));
     }
     if let Some(n) = &p.core.notice {
-        return format!(" {}", crate::compare_view::sanitize(n));
+        return format!(" {}{keys}", crate::compare_view::sanitize(n));
+    }
+    if p.inside && p.ended() {
+        let why = match &p.state {
+            State::Lost(Some(why)) | State::Refused(why) => crate::compare_view::sanitize(why),
+            _ => t("로그가 끝남", "The log ended").to_string(),
+        };
+        return crate::tr!(
+            " {why} · Esc 목록 · Enter 다시{keys}",
+            " {why} · Esc list · Enter again{keys}"
+        );
     }
     // what ssh said about a lost connection
     let why = match &p.state {
@@ -841,6 +910,31 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Beside the panel a lost follow is opened again with its own key.
+    /// As in `less`, for terminals that pass no Ctrl: beside the panel too.
+    #[test]
+    fn ampersand_opens_the_filter_beside_the_panel_and_the_hint_says_so() {
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let km = Keymap::preset("mdir").unwrap();
+            let mut p = pane();
+            p.key(KeyEvent::new(KeyCode::Char('&'), KeyModifiers::SHIFT), &km);
+            assert!(p.typing());
+            assert!(hint(&km, 100, false).contains("f/& 필터"));
+        });
+    }
+
+    #[test]
+    fn a_lost_follow_beside_the_panel_keeps_its_words() {
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let mut p = pane();
+            p.state = State::Lost(None);
+            assert!(title_text(&p).contains("연결 끊김"));
+            assert!(footer_text(&p, "keys", 100).contains("같은 키"));
+            p.core.open_input(crate::follow::InputKind::Search);
+            assert_eq!(footer_text(&p, "keys", 100), " /_");
+        });
     }
 
     #[test]

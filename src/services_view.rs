@@ -71,6 +71,8 @@ pub struct Reply {
 pub struct ServicesPane {
     /// The log of a row, followed inside the window; `None`: the list.
     pub log: Option<crate::follow_view::FollowPane>,
+    /// What that log is of, to follow it again once it has ended.
+    pub log_of: Option<(Scope, String)>,
     transport: Arc<dyn Transport>,
     lister: Lister,
     /// The list is of this scope (what a refresh and an action are about).
@@ -115,6 +117,7 @@ impl ServicesPane {
         let (reply_tx, reply_rx) = mpsc::channel();
         Self {
             log: None,
+            log_of: None,
             lister: Lister::spawn(Arc::clone(&t), scope, every),
             transport: t,
             scope,

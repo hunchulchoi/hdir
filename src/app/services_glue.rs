@@ -201,7 +201,7 @@ impl App {
 
     /// `journalctl -f` of the unit, followed inside the window until it is
     /// closed.
-    fn open_services_logs(&mut self, scope: Scope, unit: &str) {
+    pub(super) fn open_services_logs(&mut self, scope: Scope, unit: &str) {
         let Some(pane) = self.services.as_ref() else {
             return;
         };
@@ -210,9 +210,11 @@ impl App {
                 let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
                 let mut follow = FollowPane::with_follower(PathBuf::from(title), follower);
                 follow.focused = true;
+                follow.inside = true;
                 self.status = None;
                 if let Some(pane) = self.services.as_mut() {
                     pane.log = Some(follow);
+                    pane.log_of = Some((scope, unit.to_string()));
                 }
             }
             Err(why) => self.status = Some(why),

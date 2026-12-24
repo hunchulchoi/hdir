@@ -1290,12 +1290,16 @@ fn toolwin_an_f_key_that_ends_the_typing_does_nothing_else() {
         };
         press(&mut e.app, KeyCode::F(2));
         assert!(!e.app.pane_typing());
-        for _ in 0..50 {
-            e.app.tick();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(staged(), "", "the press that ended the typing staged");
+        // a write is under way from the press that starts it, so nothing has
+        // to be waited for to see that none was
+        assert!(
+            !e.app.git_write.running(),
+            "the press that ended the typing staged"
+        );
+        assert_eq!(staged(), "");
         press(&mut e.app, KeyCode::F(2));
+        // what the check above looks at does show a write that was started
+        assert!(e.app.git_write.running());
         tick_until(&mut e.app, "staged", |_| staged().contains("a.txt"));
 
         // Docker: F8 asks about removing the container under the cursor
@@ -1497,7 +1501,7 @@ fn toollog_snapshot_modal_and_full_screen_at_120x40() {
             let last: String = r[bottom - 2].iter().collect();
             assert!(last.contains("line-049"), "\n{text}");
             let keys: String = r[bottom - 1].iter().filter(|c| **c != '\0').collect();
-            for want in ["Ctrl+F", "f 전체", "Esc 위로"] {
+            for want in ["&/\\ f 필터", "f 전체", "Esc 위로"] {
                 assert!(keys.contains(want), "{want}: {keys}");
             }
             assert!(!keys.contains("패널"), "{keys}");
@@ -1628,6 +1632,23 @@ fn toollog_the_end_of_it_is_told_inside_the_window() {
     });
 }
 
+/// The row under the list's cursor, its scope, and how often it was asked.
+fn list_state(e: &Env, kind: Kind) -> (Option<String>, String, usize) {
+    if kind == Kind::Docker {
+        let row = e.app.docker.as_ref().and_then(|p| p.selected());
+        let asked = e.docker.calls.lock().unwrap().len();
+        (row.map(|c| c.name.clone()), String::new(), asked)
+    } else {
+        let p = e.app.services.as_ref().unwrap();
+        let asked = e.services.calls.lock().unwrap().len();
+        (
+            p.selected().map(|u| u.name.clone()),
+            format!("{:?}", p.scope()),
+            asked,
+        )
+    }
+}
+
 #[test]
 fn toollog_no_key_reaches_the_panel_or_the_list() {
     with_lang(Lang::Ko, || {
@@ -1644,6 +1665,8 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
             KeyCode::Enter,
             KeyCode::Char('r'),
             KeyCode::Char('d'),
+            KeyCode::Down,
+            KeyCode::Home,
             KeyCode::Char('\\'),
             KeyCode::Char('d'),
         ];
@@ -1656,14 +1679,21 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
                     let ps = a.first().is_some_and(|a| a == "ps");
                     crate::testutil::ok(&if ps && !there.load(Ordering::SeqCst) {
                         format!(
-                            "{{\"ID\":\"{}\",\"Names\":\"web\",\"State\":\"running\"}}\n",
-                            "a".repeat(12)
+                            "{{\"ID\":\"{}\",\"Names\":\"api\",\"State\":\"running\"}}\n\
+                             {{\"ID\":\"{}\",\"Names\":\"web\",\"State\":\"running\"}}\n",
+                            "a".repeat(12),
+                            "b".repeat(12)
                         )
                     } else {
                         String::new()
                     })
                 });
                 e.app.docker_local = Some(e.docker.clone());
+                e.services = FakeSystemd::listing(
+                    "cron.service loaded active running Cron\n\
+                     ssh.service loaded active running Secure Shell\n",
+                );
+                e.app.services_local = Some(e.services.clone());
                 draw_text(&mut e.app, 120, 40);
                 let at = e.app.panels[0]
                     .entries
@@ -1673,6 +1703,7 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
                 e.app.panels[0].cursor = at;
                 e.app.panel_action(action(kind));
                 settle(&mut e.app);
+                press(&mut e.app, KeyCode::Down);
                 let child = open_log(&mut e, kind, 1);
                 if ending != "live" {
                     gone.store(ending == "gone", Ordering::SeqCst);
@@ -1686,12 +1717,19 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
                     e.app.panels[0].cursor,
                     e.app.panels[0].cwd.clone(),
                 );
+                let list = list_state(&e, kind);
                 for key in keys {
+                    // Enter in an ended log follows it again
+                    if ending != "live" && key == KeyCode::Enter {
+                        continue;
+                    }
                     press(&mut e.app, key);
+                    e.app.tick();
                     let what = format!("{kind:?} {ending} {key:?}");
                     assert!(e.app.tool_log().is_some(), "{what}");
                     assert!(e.app.dialog.is_none(), "{what}");
-                    assert!(e.app.leader.is_none(), "{what}");
+                    let menu = e.app.leader.as_ref().map(|(c, _)| *c);
+                    assert!(menu.is_none_or(|c| c == Context::Follow), "{what}");
                     assert!(e.app.pending_monitor.is_none(), "{what}");
                     let now = (
                         e.app.active,
@@ -1699,6 +1737,7 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
                         e.app.panels[0].cwd.clone(),
                     );
                     assert_eq!(now, here, "{what}");
+                    assert_eq!(list_state(&e, kind), list, "{what}");
                 }
                 assert!(e.src.path().join("a.txt").exists());
                 press(&mut e.app, KeyCode::Esc);
@@ -1752,23 +1791,31 @@ fn toollog_the_job_keys_open_over_it_and_it_stays_where_it_was() {
 fn toollog_a_question_and_the_job_window_open_over_an_idle_one() {
     with_lang(Lang::Ko, || {
         for kind in LOG_KINDS {
-            let (mut e, gate) = over_a_job(kind);
-            let _child = open_log(&mut e, kind, 1);
-            assert!(e.app.calm(), "{kind:?}: an idle log is in nothing's way");
-            gate.release();
-            tick_until(&mut e.app, "asks or waits", |a| {
-                a.pending_conflict.is_some() || asks(a)
-            });
-            advance(1001);
-            e.app.tick();
-            assert!(asks(&e.app), "{kind:?}");
-            // Delete on the question never reaches what is under it
-            advance(401);
-            press(&mut e.app, KeyCode::F(8));
-            assert!(e.app.dialog.is_none(), "{kind:?}");
-            assert!(e.app.tool_log().is_some(), "{kind:?}");
-            e.app.job.as_ref().unwrap().handle.cancel();
-            wait_idle(&mut e.app);
+            // keys the question has no use for: the log would pause, scroll
+            // or close on them
+            for key in [KeyCode::Char(' '), KeyCode::Up, KeyCode::Char('q')] {
+                let (mut e, gate) = over_a_job(kind);
+                let _child = open_log(&mut e, kind, 100);
+                draw_text(&mut e.app, 120, 40);
+                assert!(e.app.calm(), "{kind:?}: an idle log is in nothing's way");
+                gate.release();
+                tick_until(&mut e.app, "asks or waits", |a| {
+                    a.pending_conflict.is_some() || asks(a)
+                });
+                advance(1001);
+                e.app.tick();
+                assert!(asks(&e.app), "{kind:?}");
+                let top = log(&e.app).core.top();
+                advance(401);
+                press(&mut e.app, key);
+                let what = format!("{kind:?} {key:?}");
+                assert!(e.app.dialog.is_none(), "{what}");
+                assert!(e.app.tool_log().is_some(), "{what}");
+                let core = &log(&e.app).core;
+                assert_eq!((core.top(), core.following()), (top, true), "{what}");
+                e.app.job.as_ref().unwrap().handle.cancel();
+                wait_idle(&mut e.app);
+            }
         }
     });
 }
@@ -1859,6 +1906,7 @@ fn toollog_the_f_key_in_korean_is_no_text() {
             advance(2000);
             press(&mut e.app, KeyCode::Esc);
             assert!(e.app.hangul_notice.is_none(), "{kind:?}");
+            assert!(e.app.tool_log().is_some(), "{kind:?}: only the box closed");
             assert_eq!(e.app.tool_full(), full, "{kind:?}");
             press(&mut e.app, KeyCode::Char('/'));
             press(&mut e.app, KeyCode::Char('ㄹ'));
@@ -1869,21 +1917,22 @@ fn toollog_the_f_key_in_korean_is_no_text() {
 
 #[test]
 fn toollog_the_help_tells_of_it() {
-    with_lang(Lang::Ko, || {
-        let rows = crate::screen::pane_section().rows;
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, crate::help_table::Row::Pair { key, text }
-                if key == "Enter" && text.contains("로그") && text.contains("Ctrl+F"))),
-            "{rows:?}"
-        );
-    });
+    for (lang, log) in [(Lang::Ko, "로그"), (Lang::En, "log")] {
+        with_lang(lang, || {
+            let rows = crate::screen::pane_section().rows;
+            assert!(
+                rows.iter()
+                    .any(|r| matches!(r, crate::help_table::Row::Pair { key, text }
+                    if key == "Enter" && text.contains(log) && text.contains("&, \\ f"))),
+                "{lang:?}: {rows:?}"
+            );
+        });
+    }
 }
 
-/// Regression guard: the list under a log keeps its cursor, and `\` in a log
-/// says what it waits for (a log has no menu).
+/// Regression guard: the list under a log keeps its cursor.
 #[test]
-fn toollog_the_list_keeps_its_cursor_and_backslash_says_what_it_waits_for() {
+fn toollog_the_list_keeps_its_cursor() {
     with_lang(Lang::Ko, || {
         for kind in LOG_KINDS {
             let mut e = env();
@@ -1916,14 +1965,271 @@ fn toollog_the_list_keeps_its_cursor_and_backslash_says_what_it_waits_for() {
             let second = selected(&e.app).expect("a row");
             press(&mut e.app, KeyCode::Enter);
             assert!(e.app.tool_log().is_some(), "{kind:?}");
-            press(&mut e.app, KeyCode::Char('\\'));
-            let text = draw_text(&mut e.app, 120, 40);
-            assert!(text.contains("작업 목록"), "{kind:?}\n{text}");
-            press(&mut e.app, KeyCode::Esc);
-            assert!(e.app.tool_log().is_some(), "{kind:?}: Esc ends the way");
             press(&mut e.app, KeyCode::Esc);
             assert!(e.app.tool_log().is_none(), "{kind:?}");
             assert_eq!(selected(&e.app), Some(second), "{kind:?}");
+        }
+    });
+}
+
+/// The log goes on under the job list.
+#[test]
+fn toollog_lines_keep_coming_under_the_job_list() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, child) = log_at(kind, 120, 40, 1);
+            leader_w(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+            child.stdout(b"under the list\n");
+            tick_until(&mut e.app, "the line is read", |a| log(a).core.total() == 2);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn toollog_cancel_all_and_quit_ends_the_process() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, gate) = over_a_job(kind);
+            // the red question times its guard from here: the fake clock's
+            // start is shared, and may be long before this app's
+            e.app.mono_epoch = fake_mono();
+            let child = open_log(&mut e, kind, 1);
+            e.app.request_quit();
+            // past the guard of the window that just opened
+            advance(1000);
+            press(&mut e.app, KeyCode::Char('X'));
+            press(&mut e.app, KeyCode::Left);
+            advance(1000);
+            press(&mut e.app, KeyCode::Enter);
+            assert!(!child.killed(), "{kind:?}: not while the job stops");
+            drop(gate);
+            tick_until(&mut e.app, "it quits", |a| !a.running);
+            child.wait_killed();
+            assert!(e.app.tool_log().is_none(), "{kind:?}");
+        }
+    });
+}
+
+/// F10 is `q`: in a log, back to the list.
+#[test]
+fn toollog_f10_does_what_q_does() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            for key in [KeyCode::Char('q'), KeyCode::F(10)] {
+                let (mut e, child) = log_at(kind, 120, 40, 1);
+                press(&mut e.app, key);
+                assert!(e.app.tool_log().is_none(), "{kind:?} {key:?}");
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {key:?}");
+                assert!(e.app.running);
+                child.wait_killed();
+            }
+        }
+    });
+}
+
+#[test]
+fn toollog_an_ended_log_says_how_to_go_on_and_enter_follows_it_again() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            for code in [0, 1] {
+                let (mut e, child) = log_at(kind, 120, 40, 1);
+                child.end(Some(code));
+                tick_until(&mut e.app, "it has ended", |a| {
+                    log(a).state != crate::follow_src::State::Following
+                });
+                let text = draw_text(&mut e.app, 120, 40);
+                let what = format!("{kind:?} {code}\n{text}");
+                for want in ["Esc 목록", "Enter 다시"] {
+                    assert!(text.contains(want), "{want}: {what}");
+                }
+                for not in ["같은 키", "패널에서", "연결"] {
+                    assert!(!text.contains(not), "{not}: {what}");
+                }
+                if code == 0 {
+                    assert!(text.contains("로그 끝남 · "), "the title: {what}");
+                }
+                let again = queue_child(&e, kind);
+                press(&mut e.app, KeyCode::Enter);
+                again.stdout(b"once more\n");
+                tick_until(&mut e.app, "it follows again", |a| {
+                    let l = log(a);
+                    l.state == crate::follow_src::State::Following && l.core.total() == 1
+                });
+                assert!(draw_text(&mut e.app, 120, 40).contains("once more"));
+                // a live one is not started anew
+                press(&mut e.app, KeyCode::Enter);
+                assert!(!again.killed(), "{what}");
+                press(&mut e.app, KeyCode::Esc);
+                again.wait_killed();
+            }
+        }
+    });
+}
+
+#[test]
+fn toollog_the_footer_keeps_the_keys_beside_what_it_says() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, child) = log_at(kind, 120, 40, 1);
+            let check = |app: &mut App, said: &str| {
+                let text = draw_text(app, 120, 40);
+                assert!(text.contains(said), "{kind:?} {said}\n{text}");
+                assert!(text.contains("Esc 위로"), "{kind:?} {said}\n{text}");
+            };
+            press(&mut e.app, KeyCode::Char('/'));
+            press(&mut e.app, KeyCode::Char('x'));
+            check(&mut e.app, "/x_");
+            press(&mut e.app, KeyCode::Esc);
+            press(&mut e.app, KeyCode::Char('n'));
+            check(&mut e.app, "먼저 /로");
+            child.stderr(b"boom\n");
+            child.end(Some(1));
+            tick_until(&mut e.app, "it has ended", |a| {
+                log(a).state != crate::follow_src::State::Following
+            });
+            check(&mut e.app, "boom");
+        }
+    });
+}
+
+#[test]
+fn toollog_what_waits_for_a_typed_search_is_told_in_the_log() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, _child) = log_at(kind, 120, 40, 1);
+            press(&mut e.app, KeyCode::Char('/'));
+            queue_terminal_work(&mut e.app);
+            e.app.tick();
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains("검색·필터 입력을 끝내면"), "{kind:?}\n{text}");
+        }
+    });
+}
+
+fn with_keys(e: &mut Env, table: &str) -> TempDir {
+    let cfg = tempfile::tempdir().unwrap();
+    fs::write(cfg.path().join("config.toml"), table).unwrap();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    cfg
+}
+
+/// `f` is the window's size there: bound to the filter alone, `&` still opens
+/// it and is the key the hint names.
+#[test]
+fn toollog_a_filter_bound_to_f_alone_still_has_ampersand() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let mut e = env();
+            let _cfg = with_keys(&mut e, "[keys.follow]\nfollow_filter = \"f\"\n");
+            draw_text(&mut e.app, 120, 40);
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            let _child = open_log(&mut e, kind, 1);
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains("f 전체"), "{kind:?}\n{text}");
+            assert!(text.contains("&/\\ f 필터"), "{kind:?}\n{text}");
+            press(&mut e.app, KeyCode::Char('&'));
+            assert!(e.app.tool_log().is_some_and(|l| l.typing()), "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn toollog_ctrl_m_i_and_bracket_bindings_work_in_it() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let mut e = env();
+            let _cfg = with_keys(
+                &mut e,
+                "[keys.follow]\nfollow_filter = \"Ctrl+M\"\nsearch = \"Ctrl+I\"\nfollow_pause = \"Ctrl+[\"\n",
+            );
+            draw_text(&mut e.app, 120, 40);
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            let _child = open_log(&mut e, kind, 1);
+            for c in ['m', 'i'] {
+                press_ctrl(&mut e.app, c);
+                assert!(e.app.tool_log().is_some_and(|l| l.typing()), "{kind:?} {c}");
+                press(&mut e.app, KeyCode::Esc);
+            }
+            press_ctrl(&mut e.app, '[');
+            assert!(e.app.tool_log().is_some(), "{kind:?}: not Esc");
+            assert!(!log(&e.app).core.following(), "{kind:?}");
+        }
+    });
+}
+
+/// Terminals that pass few chords: plain keys and the leader menu.
+#[test]
+fn toollog_ampersand_and_the_menu_open_the_filter() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, _child) = log_at(kind, 120, 40, 1);
+            let full = e.app.tool_full();
+            press(&mut e.app, KeyCode::Char('&'));
+            type_text(&mut e.app, "line");
+            press(&mut e.app, KeyCode::Enter);
+            assert_eq!(log(&e.app).core.filter(), Some("line"), "{kind:?}");
+            press(&mut e.app, KeyCode::Esc);
+            for lead in ['\\', '₩'] {
+                press(&mut e.app, KeyCode::Char(lead));
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(e.app.leader.is_some(), "{kind:?} {lead}");
+                assert!(text.contains("로그 필터"), "{kind:?} {lead}\n{text}");
+                press(&mut e.app, KeyCode::Char('f'));
+                assert!(log(&e.app).typing(), "{kind:?} {lead}");
+                assert_eq!(e.app.tool_full(), full, "{kind:?}: not the size");
+                press(&mut e.app, KeyCode::Esc);
+            }
+            // Esc closes the menu and nothing else
+            press(&mut e.app, KeyCode::Char('\\'));
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.leader.is_none() && e.app.tool_log().is_some());
+            // and it is plain text in the input line
+            press(&mut e.app, KeyCode::Char('/'));
+            press(&mut e.app, KeyCode::Char('\\'));
+            assert!(e.app.leader.is_none(), "{kind:?}");
+        }
+    });
+}
+
+/// Regression guard: the shell's keys (`\ !`, HDIR-349) and the branch key of
+/// the Git window (`u`) are no keys of a log, and none of them gets past it.
+#[test]
+fn toollog_the_shell_and_branch_keys_do_nothing_in_a_log() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, _child) = log_at(kind, 120, 40, 1);
+            for key in ['!', 'u', '\\', '!'] {
+                press(&mut e.app, KeyCode::Char(key));
+                let what = format!("{kind:?} {key}");
+                assert!(!e.app.has_pending_subshell(), "{what}");
+                assert!(e.app.tool_log().is_some_and(|l| !l.typing()), "{what}");
+                assert!(e.app.dialog.is_none(), "{what}");
+                assert_eq!(filter_of(&e.app, kind), "", "{what}");
+            }
+            assert!(e.app.leader.is_none(), "{kind:?}: an unknown key closed it");
+        }
+    });
+}
+
+/// A held Enter on a log that fails at once must not start one stream after
+/// another.
+#[test]
+fn toollog_a_held_enter_does_not_follow_an_ended_log_again() {
+    with_lang(Lang::Ko, || {
+        for kind in LOG_KINDS {
+            let (mut e, child) = log_at(kind, 120, 40, 1);
+            child.end(Some(1));
+            tick_until(&mut e.app, "it has ended", |a| log(a).ended());
+            e.app.handle_key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ));
+            assert!(log(&e.app).ended(), "{kind:?}: still the ended one");
         }
     });
 }

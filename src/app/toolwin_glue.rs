@@ -186,9 +186,8 @@ impl App {
             {
                 self.tool_lead = Some(0);
                 // a window with a menu opens it, as before; the Git diff
-                // and a log have none either
+                // has none either
                 if self.compare.is_some()
-                    || self.tool_log().is_some()
                     || matches!(self.tool_window(), Some(Kind::DiskUsage | Kind::Monitor))
                 {
                     let jobs = self.jobs_keys();
@@ -201,7 +200,7 @@ impl App {
         let taken_by_the_menu = matched == 0
             && typed.is_some_and(|c| {
                 self.leader.as_ref().is_some_and(|(ctx, _)| {
-                    let menu = self.settings.leader.menu_for(*ctx);
+                    let menu = self.leader_group(*ctx);
                     menu.is_some_and(|m| m.get(c).is_some())
                 })
             });
@@ -230,9 +229,53 @@ impl App {
         }
     }
 
+    /// An entry of the log's leader menu.
+    pub(super) fn tool_log_action(&mut self, action: Action) {
+        let log = match self.tool_window() {
+            Some(Kind::Docker) => self.docker.as_mut().and_then(|p| p.log.as_mut()),
+            Some(Kind::Services) => self.services.as_mut().and_then(|p| p.log.as_mut()),
+            _ => None,
+        };
+        if let Some(log) = log {
+            log.apply(action);
+        }
+    }
+
+    /// Start the stream of the ended log anew, as Esc and Enter would.
+    fn follow_tool_log_again(&mut self) {
+        match self.tool_window() {
+            Some(Kind::Docker) => {
+                if let Some((id, name)) = self.docker.as_ref().and_then(|p| p.log_of.clone()) {
+                    self.open_docker_logs(&id, &name);
+                }
+            }
+            Some(Kind::Services) => {
+                let of = self.services.as_ref().and_then(|p| p.log_of.clone());
+                if let Some((scope, unit)) = of {
+                    self.open_services_logs(scope, &unit);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The keys of a log inside a window: the follow view's, but `f` is the
     /// window's size as in the list, and no key goes anywhere else.
     fn handle_tool_log_key(&mut self, key: KeyEvent) {
+        // a held Enter would start stream after stream on a log that fails
+        // at once (where the terminal tells a repeat from a press)
+        if key.code == KeyCode::Enter
+            && key.kind != KeyEventKind::Repeat
+            && key.modifiers.is_empty()
+            && self.tool_log().is_some_and(|l| l.ended() && !l.typing())
+        {
+            self.follow_tool_log_again();
+            return;
+        }
+        let typing = self.tool_log().is_some_and(FollowPane::typing);
+        if !typing && self.open_leader(&key, Context::Follow) {
+            return;
+        }
         let size_key = key.code == KeyCode::Char('f')
             && !key
                 .modifiers
@@ -275,7 +318,7 @@ impl App {
         let km = &self.settings.keymap;
         let menu = self.settings.leader.keys.first().copied();
         if self.tool_log().is_some() {
-            return follow_view::hint(km, width, true);
+            return follow_view::hint_inside(km, width, menu);
         }
         match kind {
             Kind::DiskUsage => {

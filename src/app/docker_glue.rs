@@ -218,7 +218,7 @@ impl App {
 
     /// `docker logs -f` of the container, followed inside the window until it
     /// is closed.
-    fn open_docker_logs(&mut self, id: &str, name: &str) {
+    pub(super) fn open_docker_logs(&mut self, id: &str, name: &str) {
         let Some(pane) = self.docker.as_ref() else {
             return;
         };
@@ -227,9 +227,11 @@ impl App {
                 let title = format!("docker logs {}", name.replace(['/', '\\'], "_"));
                 let mut follow = FollowPane::with_follower(PathBuf::from(title), follower);
                 follow.focused = true;
+                follow.inside = true;
                 self.status = None;
                 if let Some(pane) = self.docker.as_mut() {
                     pane.log = Some(follow);
+                    pane.log_of = Some((id.to_string(), name.to_string()));
                 }
             }
             Err(why) => self.status = Some(why),

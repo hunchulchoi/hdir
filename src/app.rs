@@ -9047,8 +9047,8 @@ impl App {
                 "close the {view} view to go on"
             ),
             None if windows & !TYPING_BITS == 0 => crate::i18n::t(
-                "필터 입력을 끝내면 계속: Enter·Esc",
-                "goes on when the filter input ends: Enter or Esc",
+                "검색·필터 입력을 끝내면 계속: Enter·Esc",
+                "goes on when the search or filter input ends: Enter or Esc",
             )
             .to_string(),
             None => crate::i18n::t("창을 닫으면 계속", "close the window to go on").to_string(),
