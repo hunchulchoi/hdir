@@ -4975,6 +4975,7 @@ impl App {
             || self.cron_takes_keys()
             || self.git_takes_keys()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -6828,6 +6829,7 @@ impl App {
             || self.cron_full()
             || self.git_full()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -6915,6 +6917,10 @@ impl App {
         }
         if self.server_ui.form.is_some() {
             self.handle_server_form_key(key);
+            return;
+        }
+        if self.git_write.form.is_some() {
+            self.handle_commit_form_key(key);
             return;
         }
         if self.cron_form.is_some() {
@@ -8352,6 +8358,7 @@ impl App {
             || self.cron_full()
             || self.git_full()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -15329,7 +15336,7 @@ impl App {
             self.alias_view.is_some(),
             self.props.open.is_some(),
             self.server_ui.form.is_some(),
-            self.cron_form.is_some(),
+            self.cron_form.is_some() || self.git_write.form.is_some(),
             self.cron_full(),
         ]
         .iter()
@@ -17498,6 +17505,9 @@ impl App {
         }
         if let (Some(form), Some(pane)) = (&self.cron_form, &self.cron) {
             crate::cron_view::render_form(frame, form, pane, &self.theme);
+        }
+        if let Some(open) = self.git_write.form.as_mut() {
+            crate::git_forms::render(frame, &mut open.form, &self.theme);
         }
         let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {

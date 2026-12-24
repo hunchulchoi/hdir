@@ -40,9 +40,26 @@ pub struct Consent {
     pub settings: Vec<String>,
 }
 
-/// What git would run of the repository itself in a write; `None`: nothing.
-/// The user's own settings are not asked about. Blocking.
-pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>, Trouble> {
+/// The command lines of the settings, the user's own too, as they were
+/// before git ran: what it runs may change them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commands {
+    /// Longest first.
+    lines: Vec<String>,
+    top: PathBuf,
+    /// No hook, filter or other command runs, as far as can be told: what is
+    /// written then is git's own.
+    pub only_git: bool,
+}
+
+/// What git would run of the repository itself in a write (`None`: nothing),
+/// and every command that the settings name. The user's own settings are not
+/// asked about. Blocking.
+pub fn judge(
+    reader: &Reader,
+    repo: &Repo,
+    stop: Stop,
+) -> Result<(Option<Consent>, Commands), Trouble> {
     // (never the arguments of a read: they switch the hooks off)
     let settings = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
     if settings.truncated {
@@ -52,6 +69,7 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
         )));
     }
     let all = gitstat::settings(&settings.out);
+    let mut commands = commands(&all, &repo.top);
     let settings = gitstat::refused_settings(&settings.out);
     let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
     let set = all
@@ -69,15 +87,89 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
         hooks(&at, stop)?
     };
     if settings.is_empty() && hooks.is_empty() {
-        return Ok(None);
+        return Ok((None, commands));
     }
-    Ok(Some(Consent {
+    commands.only_git = false;
+    let consent = Consent {
         own: repo.own.clone(),
         seal: Seal::of_write(&repo.own, &settings, &at, &hooks),
         hooks_at: at,
         hooks: hooks.into_iter().map(|h| h.name).collect(),
         settings: shown(&settings, &repo.top),
-    }))
+    };
+    Ok((Some(consent), commands))
+}
+
+/// The hooks that git runs for a commit.
+const OF_A_COMMIT: [&str; 7] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "post-index-change",
+    "reference-transaction",
+    // (it may tidy up at the end)
+    "pre-auto-gc",
+];
+
+fn of_a_commit(name: &str) -> bool {
+    // git finds them in any case there, and on Windows programs too
+    if !cfg!(any(windows, target_os = "macos")) {
+        return OF_A_COMMIT.contains(&name);
+    }
+    let name = name.to_lowercase();
+    let bare = name.strip_suffix(".exe").filter(|_| cfg!(windows));
+    OF_A_COMMIT.contains(&bare.unwrap_or(&name))
+}
+
+/// The hooks a commit would run, to show, wherever they are; and whether it
+/// would be signed. Blocking.
+pub fn for_a_commit(
+    reader: &Reader,
+    repo: &Repo,
+    stop: Stop,
+) -> Result<(Vec<String>, bool), Trouble> {
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    let all = gitstat::settings(&done.out);
+    let last = |key: &[u8]| all.iter().rfind(|s| s.key.eq_ignore_ascii_case(key));
+    let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
+    let set = last(b"core.hookspath");
+    let found = hooks_folder(&repo.top, &at.out, set).and_then(|at| {
+        let ours = set.is_some_and(|set| is_the_users(set, &repo.top, &at));
+        if !ours && on_another_server(&at, &repo.top) {
+            // ([`judge`] says why)
+            return Ok(Vec::new());
+        }
+        hooks(&at, stop)
+    });
+    let mut names: Vec<String> = match found {
+        Ok(hooks) => hooks.into_iter().map(|h| h.name).collect(),
+        Err(Trouble::Stopped) => return Err(Trouble::Stopped),
+        Err(_) => vec![t("(훅 폴더를 읽지 못함)", "(the hooks folder was not read)").into()],
+    };
+    names.retain(|n| of_a_commit(n) || n.starts_with('('));
+    // git 2.54 has hooks in the settings too
+    for s in &all {
+        let key = String::from_utf8_lossy(&s.key);
+        let event = String::from_utf8_lossy(s.value.as_deref().unwrap_or_default());
+        if let Some(name) = key
+            .strip_prefix("hook.")
+            .and_then(|k| k.strip_suffix(".event"))
+            && OF_A_COMMIT.contains(&&*event)
+        {
+            names.push(format!("{event} ({})", shown_key(name.as_bytes())));
+        }
+    }
+    let signs = last(b"commit.gpgsign").is_some_and(|s| is_true(s.value.as_deref()));
+    Ok((names, signs))
+}
+
+/// A setting that is on or off, as git reads it: the key alone is on, and
+/// so is a number (`0x1`, `1k`). What is not known to be off is on here.
+fn is_true(value: Option<&[u8]>) -> bool {
+    let Some(value) = value else { return true };
+    let value = String::from_utf8_lossy(value).trim().to_lowercase();
+    !matches!(&*value, "" | "false" | "no" | "off" | "0")
 }
 
 /// The folder in the answer `out` to [`gitstat::hooks_args`], told from the
@@ -264,30 +356,13 @@ fn shown(settings: &[Setting], top: &Path) -> Vec<String> {
     all
 }
 
-/// `text`, which git, a filter or a hook wrote, without the command lines of
-/// the settings, also the user's own: when one fails, git and the shell name
-/// it as it is written, with what may be a secret. And whether git alone wrote
-/// it, as far as the settings tell (they name no such command, nor a folder
-/// of hooks). Blocking.
-pub fn without_commands(
-    reader: &Reader,
-    repo: &Repo,
-    text: &str,
-    stop: Stop,
-) -> Result<(String, bool), Trouble> {
-    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
-    if done.truncated {
-        return Err(unsure(t(
-            "저장소의 설정이 너무 많음",
-            "the repository has too many settings",
-        )));
-    }
-    let settings = gitstat::settings(&done.out);
+/// Those in `settings`, all of git's list.
+fn commands(settings: &[Setting], top: &Path) -> Commands {
     let only_git = !settings.iter().any(|s| {
         let key = String::from_utf8_lossy(&s.key);
         is_command(&key) || key.eq_ignore_ascii_case("core.hookspath")
     });
-    let mut commands: Vec<String> = settings
+    let mut lines: Vec<String> = settings
         .iter()
         .filter(|s| is_command(&String::from_utf8_lossy(&s.key)))
         .filter_map(|s| s.value.as_ref())
@@ -295,45 +370,60 @@ pub fn without_commands(
         // a program and nothing else (`cat`) is shown as it is
         .filter(|v| !matches!(program(v), Some((p, false, _)) if p == *v))
         .collect();
-    // git cuts what it says at 4 kB: such a one is not found again
-    if commands.iter().any(|c| c.len() > 2000) {
-        return Err(unsure(t(
-            "설정에 적힌 명령이 너무 긺",
-            "a command in the settings is too long",
-        )));
-    }
     // (one may be the start of another)
-    commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
-    let mut text = text.to_string();
-    for command in &commands {
-        text = without_command(&text, command, &told(command, &repo.top));
+    lines.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    Commands {
+        lines,
+        top: top.to_path_buf(),
+        only_git,
     }
-    // the shell may name one line of it, or a word, and it got the name of
-    // the file in place of `%f`
-    let mut parts: Vec<&str> = Vec::new();
-    for command in &commands {
-        let named = program(command).map(|(p, ..)| p);
-        let words = command
-            .split(|c: char| c.is_whitespace() || ";&|()<>\"'`".contains(c))
-            .flat_map(|w| w.split("%f"));
-        // (`clean` is a word of any text)
-        parts.extend(words.filter(|w| {
-            named.as_deref() != Some(*w) && !w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
-        }));
-        parts.extend(command.lines().flat_map(|l| l.split("%f")).filter(|l| {
-            let l = l.trim();
-            l.contains(char::is_whitespace) || l.contains('=')
-        }));
+}
+
+impl Commands {
+    /// `text`, which git, a filter or a hook wrote, without these: when one
+    /// fails, git and the shell name it as it is written, with what may be a
+    /// secret.
+    pub fn hidden_in(&self, text: &str) -> Result<String, Trouble> {
+        let commands = &self.lines;
+        // git cuts what it says at 4 kB: such a one is not found again
+        if commands.iter().any(|c| c.len() > 2000) {
+            return Err(unsure(t(
+                "설정에 적힌 명령이 너무 긺",
+                "a command in the settings is too long",
+            )));
+        }
+        let mut text = text.to_string();
+        for command in commands {
+            text = without_command(&text, command, &told(command, &self.top));
+        }
+        // the shell may name one line of it, or a word, and it got the name of
+        // the file in place of `%f`
+        let mut parts: Vec<&str> = Vec::new();
+        for command in commands {
+            let named = program(command).map(|(p, ..)| p);
+            let words = command
+                .split(|c: char| c.is_whitespace() || ";&|()<>\"'`".contains(c))
+                .flat_map(|w| w.split("%f"));
+            // (`clean` is a word of any text)
+            parts.extend(words.filter(|w| {
+                named.as_deref() != Some(*w)
+                    && !w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            }));
+            parts.extend(command.lines().flat_map(|l| l.split("%f")).filter(|l| {
+                let l = l.trim();
+                l.contains(char::is_whitespace) || l.contains('=')
+            }));
+        }
+        let mut parts: Vec<&str> = parts.into_iter().map(str::trim).collect();
+        parts.retain(|p| p.len() >= 4);
+        parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        parts.dedup();
+        let hidden = t("(값 숨김)", "(value hidden)");
+        for part in parts {
+            text = text.replace(part, hidden);
+        }
+        Ok(text)
     }
-    let mut parts: Vec<&str> = parts.into_iter().map(str::trim).collect();
-    parts.retain(|p| p.len() >= 4);
-    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    parts.dedup();
-    let hidden = t("(값 숨김)", "(value hidden)");
-    for part in parts {
-        text = text.replace(part, hidden);
-    }
-    Ok((text, only_git))
 }
 
 /// `text` with `told` in place of `command`, as it is written or as the
@@ -371,6 +461,7 @@ fn is_command(key: &str) -> bool {
         ("filter", "clean" | "smudge" | "process")
             | ("core", "sshcommand" | "fsmonitor")
             | ("hook", "command")
+            | ("gpg", "program" | "defaultkeycommand")
     )
 }
 
@@ -590,6 +681,19 @@ mod tests {
             let got = needs(&Reader::new(run, None), &repo, NEVER);
             assert_eq!(got.unwrap_err(), end.into(), "{at}");
         }
+    }
+
+    #[test]
+    fn the_hooks_of_a_commit_are_known_by_the_names_git_finds() {
+        assert!(of_a_commit("pre-commit") && of_a_commit("pre-auto-gc"));
+        assert!(!of_a_commit("pre-push") && !of_a_commit("pre-commit.old"));
+        let any_case = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(of_a_commit("Pre-Commit"), any_case);
+        assert_eq!(of_a_commit("pre-commit.exe"), cfg!(windows));
+    }
+
+    fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>, Trouble> {
+        judge(reader, repo, stop).map(|(consent, _)| consent)
     }
 
     const NEVER: Stop<'static> = &|| false;
