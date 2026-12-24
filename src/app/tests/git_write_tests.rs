@@ -1883,8 +1883,10 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     assert!(says(&app).contains("버림: 1개"), "{}", says(&app));
     assert_eq!(short(d), [" M b", " M c", "?? new/"]);
     assert_eq!(std::fs::read_to_string(d.join("a")).unwrap(), "1\n");
+    // on to the next file, as after `t`
+    shows(&mut app, 120, 24, "b · 바뀜");
     // a folder: what git ignores in it is named
-    stand_on(&mut app, "new/");
+    stand_on(&mut app, "new · 추적 안 함");
     hit(&mut app, 'd');
     let shown = screen(&mut app, 80, 24);
     assert!(

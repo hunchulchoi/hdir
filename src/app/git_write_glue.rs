@@ -553,7 +553,8 @@ impl App {
         if let Some(pane) = self.git.as_mut()
             && pane.top() == Some(&top)
         {
-            if matches!(end, End::Done(_)) {
+            let gone = |d: &Discarded| d.kept.is_none() && d.missing.is_empty();
+            if matches!(end, End::Done(_)) || matches!(&end, End::Discarded(d) if gone(d)) {
                 pane.go_on(order);
             }
             pane.reload();
