@@ -5,6 +5,9 @@
 use super::*;
 use crate::leader::{Cmd, Nav, NavKey, Step};
 
+/// The repeats of a held key come closer together than this.
+const HELD_GAP: Duration = Duration::from_millis(200);
+
 impl App {
     /// The key that opens the menu, for the hint of the key list.
     pub(super) fn leader_hint_key(&self, ctx: Context) -> Option<char> {
@@ -145,7 +148,13 @@ impl App {
         };
         // Enter held, or pressed twice at once, after it opened a submenu:
         // the same guard as after it ran a command, ended by any other key
+        let guard = self.palette_guard_until;
         if self.palette_guard_drops(&key) {
+            // the menu is in plain sight: only the gap of a held key is
+            // added, so that Enter pressed again and again gets through
+            if let Some(until) = guard.filter(|_| self.palette_guard_until.is_some()) {
+                self.palette_guard_until = Some(until.max(Instant::now() + HELD_GAP));
+            }
             self.leader = Some((ctx, nav));
             return true;
         }

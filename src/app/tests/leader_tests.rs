@@ -803,7 +803,6 @@ fn down_then_enter_runs_the_highlighted_entry() {
 #[test]
 fn keys_typed_before_the_first_draw_of_the_menu_still_move() {
     let (_t, mut app) = fixture();
-    draw_text(&mut app, 80, 24);
     leader(&mut app);
     press(&mut app, KeyCode::Down);
     assert_eq!(highlighted(&app), Some('1'));
@@ -865,6 +864,29 @@ fn a_held_enter_that_opened_a_submenu_runs_nothing_in_it() {
         enter(&mut app, KeyEventKind::Press);
         assert!(app.monitor.is_some(), "{kind:?}");
     }
+}
+
+#[test]
+fn enter_pressed_again_and_again_in_a_submenu_is_not_dropped_for_ever() {
+    let (_t, mut app) = fixture();
+    app.palette_paste_gap = Duration::ZERO;
+    app.palette_settle = Duration::from_secs(3600);
+    leader(&mut app);
+    highlight(&mut app, 'x');
+    enter(&mut app, KeyEventKind::Press);
+    // the time is nearly over: a dropped Enter adds the gap of a held key,
+    // not the whole time again
+    app.palette_guard_until = Some(Instant::now() + Duration::from_secs(60));
+    enter(&mut app, KeyEventKind::Press);
+    assert!(app.monitor.is_none(), "dropped");
+    let until = app.palette_guard_until.expect("still armed");
+    assert!(until < Instant::now() + Duration::from_secs(120));
+    // just before the end a held key still keeps it shut
+    app.palette_settle = Duration::ZERO;
+    let end = Instant::now() + Duration::from_secs(60);
+    app.palette_guard_until = Some(end);
+    enter(&mut app, KeyEventKind::Press);
+    assert!(app.palette_guard_until >= Some(end), "never shorter");
 }
 
 #[test]
