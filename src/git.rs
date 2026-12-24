@@ -315,6 +315,50 @@ pub fn head_args(top: &Path) -> Vec<OsString> {
     a
 }
 
+/// The whole name of the branch HEAD is on, also before its first commit.
+/// Fails when it is on none.
+pub fn on_branch_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["symbolic-ref", "-q", "HEAD"]));
+    a
+}
+
+/// `commit name` of the reference with this whole name. Fails without it.
+pub fn ref_args(top: &Path, refname: &[u8]) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["show-ref", "--verify", "--"]));
+    a.push(crate::platform::os_from_bytes(refname.to_vec()));
+    a
+}
+
+/// Says `name` again when a branch may have it. (Another name: git takes it
+/// for a short way to write that.)
+pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["check-ref-format", "--branch", name]));
+    a
+}
+
+/// The paths that differ between two commits, in `first` (a file or folder
+/// at the top, in whatever case).
+pub fn between_args(top: &Path, old: &Oid, new: &Oid, first: &[u8]) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        old.as_str(),
+        new.as_str(),
+        "--",
+    ]));
+    let spec = [b":(top,icase,literal)", first].concat();
+    a.push(crate::platform::os_from_bytes(spec));
+    a
+}
+
 /// `commit` as it is stored.
 pub fn commit_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);

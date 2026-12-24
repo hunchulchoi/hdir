@@ -363,7 +363,8 @@ fn a_submodule_and_the_other_lists_say_why_not() {
     for list in ['h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
-        for c in ['t', 'a'] {
+        // (`a` in the branches makes one)
+        for c in ['t', 'a'].into_iter().filter(|c| (list, *c) != ('b', 'a')) {
             press(&mut app, KeyCode::Char(c));
             assert!(says(&app).contains("변경 목록"), "{list}{c} {}", says(&app));
             assert!(!app.git_write.running());
@@ -707,16 +708,7 @@ fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
     let (tmp, mut app) = fixture();
     let conf = tempfile::tempdir().unwrap();
     app.config_dir = Some(conf.path().to_path_buf());
-    let order = Order {
-        verb: Verb::Stage,
-        items: Vec::new(),
-        skipped: 0,
-        partial: false,
-        folders: Vec::new(),
-        downloads: 0,
-        run: None,
-        commit: None,
-    };
+    let order = Order::of(Verb::Stage);
     let work = |_: &Order, _: &crate::git_do::Progress| End::Failed {
         why: "TOKEN=abc".into(),
         said: vec!["TOKEN=abc".into()],
@@ -1504,4 +1496,144 @@ fn is_signed(dir: &Path) -> bool {
     cmd.envs(alone()).arg("-C").arg(dir);
     let out = cmd.args(["cat-file", "commit", "HEAD"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains("\ngpgsig fake-signature")
+}
+
+/// `a` is `1` on `main`, `2` on `other`, which has `there/b` too.
+fn two_branches() -> Option<TempDir> {
+    let tmp = repo()?;
+    let d = tmp.path();
+    write(d, "a", "1\n");
+    commit_all(d, "one");
+    git(d, &["switch", "-q", "-c", "other"]);
+    write(d, "a", "22\n");
+    write(d, "there/b", "1\n");
+    commit_all(d, "two");
+    git(d, &["switch", "-q", "main"]);
+    Some(tmp)
+}
+
+fn branches(app: &mut App) {
+    press(app, KeyCode::Char('b'));
+    loaded(app);
+}
+
+fn on(dir: &Path) -> String {
+    let head = std::fs::read_to_string(dir.join(".git/HEAD")).unwrap();
+    head.trim().trim_start_matches("ref: refs/heads/").into()
+}
+
+#[test]
+fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    // only in their own list
+    press(&mut app, KeyCode::Char('w'));
+    assert!(says(&app).contains("브랜치 목록"), "{}", says(&app));
+    branches(&mut app);
+    stand_on(&mut app, "main · ");
+    press(&mut app, KeyCode::Char('w'));
+    assert!(says(&app).contains("이미"), "{}", says(&app));
+    assert!(!screen(&mut app, 120, 24).contains("there"));
+    stand_on(&mut app, "other · ");
+    // Hangul is told of, and does nothing
+    press(&mut app, KeyCode::Char('ㅈ'));
+    assert!(app.hangul_notice.is_some() && !app.git_write.running());
+    hit(&mut app, 'w');
+    assert_eq!(says(&app), "전환함: other");
+    assert_eq!(on(d), "other");
+    wait_for(&mut app, "the panel", |a| {
+        screen(a, 120, 24).contains("there")
+    });
+    // a panel in a folder that the other branch does not have
+    app.panels[0].cwd = d.join("there");
+    stand_on(&mut app, "main · ");
+    hit(&mut app, 'w');
+    assert_eq!(on(d), "main");
+    let top = d.to_path_buf();
+    wait_for(&mut app, "the folder above", |a| a.panels[0].cwd == top);
+}
+
+#[test]
+fn changes_that_would_be_overwritten_are_named() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    write(d, "a", "mine\n");
+    let mut app = open(d);
+    branches(&mut app);
+    stand_on(&mut app, "other · ");
+    press(&mut app, KeyCode::Char('w'));
+    wait_for(&mut app, "the box", |a| a.fail_box.is_some());
+    let shown = screen(&mut app, 120, 30);
+    assert!(shown.contains("전환하지 못함"), "{shown}");
+    assert!(shown.contains("git stash"), "{shown}");
+    assert_eq!(on(d), "main");
+}
+
+#[test]
+fn a_in_the_branches_asks_for_the_name_of_a_new_one() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    branches(&mut app);
+    press(&mut app, KeyCode::Char('a'));
+    for w in [120, 60, 40] {
+        let shown = screen(&mut app, w, 24);
+        assert!(shown.contains("main에서 시작"), "{shown}");
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(on(d), "main");
+    press(&mut app, KeyCode::F(7));
+    super::git_pane::later(&mut app);
+    typed(&mut app, "기능/w");
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert_eq!(says(&app), "새 브랜치로 전환함: 기능/w");
+    assert_eq!(on(d), "기능/w");
+    // a name git does not take is told
+    press(&mut app, KeyCode::Char('a'));
+    super::git_pane::later(&mut app);
+    typed(&mut app, "a b");
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert!(says(&app).contains("a b"), "{}", says(&app));
+    assert_eq!(on(d), "기능/w");
+}
+
+#[test]
+fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    git(d, &["config", "core.hooksPath", "there"]);
+    let mut app = open(d);
+    branches(&mut app);
+    stand_on(&mut app, "other · ");
+    hit(&mut app, 'w');
+    let shown = screen(&mut app, 80, 30);
+    assert!(shown.contains("훅이 작업 폴더의 파일"), "{shown}");
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none(), "Cancel comes first");
+    assert_eq!(on(d), "main");
+    hit(&mut app, 'w');
+    yes(&mut app);
+    done(&mut app);
+    // (one question, not for ever)
+    assert!(app.dialog.is_none());
+    assert_eq!(on(d), "other");
+}
+
+#[test]
+fn the_hint_and_the_menu_have_the_branch_keys() {
+    let Some(tmp) = two_branches() else { return };
+    let mut app = open(tmp.path());
+    branches(&mut app);
+    shows(&mut app, 160, 24, "w 전환 · a 새 브랜치");
+    shows(&mut app, 40, 24, "w 전환");
+    stand_on(&mut app, "other · ");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('w'));
+    done(&mut app);
+    assert_eq!(on(tmp.path()), "other");
 }

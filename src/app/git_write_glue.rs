@@ -8,6 +8,7 @@ use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
+use crate::git_switch::{Switched, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::git_write::Consent;
 use crate::i18n::t;
@@ -112,6 +113,16 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Stage => t("stage하지 못함", "Not staged"),
         Verb::Unstage => t("stage에서 빼지 못함", "Not unstaged"),
         Verb::Commit => t("커밋하지 못함", "Not committed"),
+        Verb::Switch => t("전환하지 못함", "Not switched"),
+    }
+}
+
+/// The part of the status line about the switch itself.
+fn switched(done: &Switched) -> String {
+    let name = &done.name;
+    match done.made {
+        true => crate::tr!("새 브랜치로 전환함: {name}", "On the new branch: {name}"),
+        false => crate::tr!("전환함: {name}", "Switched to {name}"),
     }
 }
 
@@ -229,6 +240,7 @@ impl App {
                     t("커밋할 것을 보는 중", "looking at what is staged")
                 }
                 (_, Verb::Commit) => t("커밋하는 중", "committing"),
+                (_, Verb::Switch) => t("전환하는 중", "switching"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -390,7 +402,7 @@ impl App {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage | Verb::Commit => {
+                    Verb::Unstage | Verb::Commit | Verb::Switch => {
                         crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
                     }
                 };
@@ -414,6 +426,39 @@ impl App {
                     "{title}: 폼을 연 뒤 바뀐 것이 있음. c로 다시 보세요: {}",
                     "{title}: changed since the form opened. Look again with c: {}",
                     files.join(", ")
+                ),
+                None,
+            ),
+            End::Switched(done) => {
+                // the files of the panels are others now
+                self.reload_both();
+                title = t("전환한 뒤", "After the switch");
+                let text = switched(&done);
+                match done.ill {
+                    None => (text, None),
+                    Some(End::Failed { why, said, record }) => {
+                        kept = Some(format!("{title}: {record}"));
+                        let why = crate::tr!(
+                            "{text} · 그 뒤 실패함: {why}",
+                            "{text} · failed after it: {why}"
+                        );
+                        (why, Some(said))
+                    }
+                    Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => (
+                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
+                        Some(vec![left_behind(&lock)]),
+                    ),
+                    Some(_) => (
+                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
+                        None,
+                    ),
+                }
+            }
+            End::Moved(names) if order.verb == Verb::Switch => (
+                crate::tr!(
+                    "{title}: 목록을 읽은 뒤 브랜치가 바뀌어 다시 읽음. 보고 다시 누르세요: {}",
+                    "{title}: the branch changed since the list was read, which is read again. Look, and press again: {}",
+                    names.join(", ")
                 ),
                 None,
             ),
@@ -648,6 +693,33 @@ impl App {
         }
     }
 
+    pub(super) fn ask_git_branch(&mut self, from: &str) {
+        let Some(top) = self.git.as_ref().and_then(GitPane::top).cloned() else {
+            return;
+        };
+        let from = crate::dialog::middle(&crate::compare_view::sanitize(from), 24);
+        let dialog = Dialog::input(
+            t("새 브랜치", "New branch"),
+            &crate::tr!("이름 ({from}에서 시작):", "Name (starts at {from}):"),
+            "",
+        );
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitBranch(top)));
+    }
+
+    pub(super) fn make_git_branch(&mut self, top: &Path, name: String) {
+        if self
+            .git
+            .as_ref()
+            .and_then(GitPane::top)
+            .map(PathBuf::as_path)
+            != Some(top)
+        {
+            return;
+        }
+        self.start_git_write(Order::switch(To::New(name)));
+    }
+
     /// Before the first write that would run something of the repository.
     fn ask_git_run(&mut self, mut order: Order, consent: Consent) {
         let room = self.question_width();
@@ -660,6 +732,12 @@ impl App {
             "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
             "It is not asked again until one of these changes. What they call in turn is not looked at.",
         )));
+        if let Some(commit) = &consent.with {
+            message.extend(wrapped(&crate::tr!(
+                "훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 다른 커밋으로 갈 때는 다시 묻습니다.",
+                "The hooks are files of the work tree: those of commit {commit} may run right after the switch. For another commit it asks again."
+            )));
+        }
         // (a low screen gives up the last lines first)
         if !consent.hooks.is_empty() {
             let at = crate::compare_view::sanitize(&consent.hooks_at.to_string_lossy());
@@ -806,6 +884,13 @@ impl App {
             }
             // (also when it did not come to git: the text is gone with hdir)
             Some(_) if job.order.commit.is_some() => not_made().into(),
+            Some(End::Switched(done)) => match &done.ill {
+                None => return true,
+                Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
+                    format!("{}. {}", switched(&done), left_behind(lock))
+                }
+                Some(_) => switched(&done),
+            },
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None if job.order.commit.is_some() => t(

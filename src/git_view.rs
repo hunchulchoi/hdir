@@ -21,6 +21,7 @@ use crate::git::{self, Commit, Oid, Section, Side, Status};
 use crate::git_do::{self, Order, Verb};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
 use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Stop, Trouble};
+use crate::git_switch::{self, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
@@ -42,8 +43,10 @@ pub enum Outcome {
     EditAway(PathBuf, PathBuf),
     /// Ask whether to open the repository all the same.
     AskTrust(Refused),
-    /// Stage or unstage these.
+    /// Do this to the repository.
     Write(Box<Order>),
+    /// Ask for the name of a new branch, which starts at the one named here.
+    AskBranch(String),
     /// Ask whether to stop the git that is changing the repository.
     AskStop,
 }
@@ -959,6 +962,42 @@ impl GitPane {
                 "Staging and commits only in the changes (g)",
             ));
         }
+        self.not_yet()
+    }
+
+    /// `w`: check out the branch under the cursor.
+    fn switch(&self) -> Outcome {
+        if self.here().what != What::Branches {
+            return notice(
+                "브랜치 전환은 브랜치 목록(b)에서만 됨",
+                "Branches are switched in their list (b)",
+            );
+        }
+        if let Some(why) = self.not_yet() {
+            return why;
+        }
+        let page = self.here();
+        let (Some(i), Some(Data::Branches(list))) = (page.selected(), &page.data) else {
+            return Outcome::None;
+        };
+        let branch = &list.items[i];
+        match git_switch::refusal(branch) {
+            Some(why) => Outcome::Notice(why),
+            None => Outcome::Write(Box::new(Order::switch(To::Branch(branch.clone())))),
+        }
+    }
+
+    /// `a` in the branches: a new one, from the commit checked out.
+    fn new_branch(&self) -> Outcome {
+        if let Some(why) = self.not_yet() {
+            return why;
+        }
+        let from = self.status().and_then(|status| status.branch.clone());
+        Outcome::AskBranch(from.unwrap_or_else(|| "HEAD".into()))
+    }
+
+    /// Why nothing can be changed now, whatever the list is of.
+    fn not_yet(&self) -> Option<Outcome> {
         if self.writing.is_some() {
             return Some(notice(
                 "앞의 일이 아직 끝나지 않음 (Esc 멈춤)",
@@ -1004,14 +1043,10 @@ impl GitPane {
             _ => {}
         }
         Outcome::Write(Box::new(Order {
-            verb,
             skipped: all - items.len(),
             partial: group && status.cut,
             items,
-            folders: Vec::new(),
-            downloads: 0,
-            run: None,
-            commit: None,
+            ..Order::of(verb)
         }))
     }
 
@@ -1142,7 +1177,11 @@ impl GitPane {
                 Outcome::None
             }
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
-            KeyCode::Char('a') | KeyCode::F(7) => self.stage_all(),
+            KeyCode::Char('a') | KeyCode::F(7) => match self.here().what {
+                What::Branches => self.new_branch(),
+                _ => self.stage_all(),
+            },
+            KeyCode::Char('w') => self.switch(),
             KeyCode::Char('c') => self.commit(),
             KeyCode::Char('f') => self.act(Action::View),
             KeyCode::Char('x') => Outcome::Close,
@@ -1427,6 +1466,10 @@ impl GitPane {
             if page.heading().is_some() {
                 items.remove(1);
             }
+        }
+        if *what == What::Branches {
+            items.insert(1, format!("w {}", t("전환", "switch")));
+            items.insert(2, format!("a {}", t("새 브랜치", "new branch")));
         }
         items.extend([
             format!("/ {}", t("거르기", "filter")),

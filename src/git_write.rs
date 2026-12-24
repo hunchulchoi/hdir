@@ -6,7 +6,7 @@
 //! Two things are not in it, and are up to the commands: a submodule has
 //! settings of its own, which `add` of the submodule, `stash` and `switch`
 //! heed; and hooks that lie in the work tree, or that a link leads to there,
-//! are others after a `switch`.
+//! are others after a `switch` ([`crate::git_switch`]).
 //!
 //! The writing itself is in [`crate::git_do`].
 
@@ -38,6 +38,8 @@ pub struct Consent {
     /// name, and of a known kind of command what it starts (see [`told`]).
     /// Nothing else of a value, it may be a secret.
     pub settings: Vec<String>,
+    /// The commit that brings other hooks, in short.
+    pub with: Option<String>,
 }
 
 /// The command lines of the settings, the user's own too, as they were
@@ -50,6 +52,8 @@ pub struct Commands {
     /// No hook, filter or other command runs, as far as can be told: what is
     /// written then is git's own.
     pub only_git: bool,
+    /// The folder of the hooks; `None`: the user's own, for every repository.
+    pub hooks_at: Option<PathBuf>,
 }
 
 /// What git would run of the repository itself in a write (`None`: nothing),
@@ -90,6 +94,7 @@ pub fn judge(
             "the hooks folder is on another computer",
         )));
     } else {
+        commands.hooks_at = Some(at.clone());
         hooks(&at, stop)?
     };
     if settings.is_empty() && hooks.is_empty() {
@@ -102,8 +107,24 @@ pub fn judge(
         hooks_at: at,
         hooks: hooks.into_iter().map(|h| h.name).collect(),
         settings: shown(&settings, &repo.top),
+        with: None,
     };
     Ok((Some(consent), commands))
+}
+
+/// The names of the remotes in the settings.
+pub fn remotes(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Vec<Vec<u8>>, Trouble> {
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    let name = |s: &Setting| {
+        // (git writes the first and the last part in lower case)
+        let rest = s.key.strip_prefix(b"remote.")?;
+        let name = rest
+            .strip_suffix(b".url")
+            .or(rest.strip_suffix(b".fetch"))?;
+        Some(name.to_vec())
+    };
+    let all = gitstat::settings(&done.out);
+    Ok(all.iter().filter_map(name).collect())
 }
 
 /// The hooks that git runs for a commit.
@@ -464,6 +485,7 @@ fn commands(settings: &[Setting], top: &Path) -> Commands {
         lines,
         top: top.to_path_buf(),
         only_git,
+        hooks_at: None,
     }
 }
 

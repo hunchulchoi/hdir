@@ -1138,3 +1138,23 @@ fn a_held_key_does_not_look_again() {
     loaded(&mut app);
     assert_eq!(app.status.as_deref(), Some("the first"));
 }
+
+/// Before git 2.34 `gpg.format=ssh` stops every command: its words are shown.
+#[test]
+fn what_an_old_git_says_of_a_setting_is_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_at(tmp.path());
+    let run: crate::git_run::Run = Arc::new(move |_, _, _| {
+        Ok(crate::gitstat::Done {
+            code: Some(128),
+            out: Vec::new(),
+            truncated: false,
+            err: b"fatal: unsupported value for gpg.format: ssh\n".to_vec(),
+        })
+    });
+    app.git_reader = Some(Arc::new(crate::git_run::Reader::new(run, None)));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    shows(&mut app, 120, 24, "unsupported value for gpg.format: ssh");
+}

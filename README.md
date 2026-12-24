@@ -253,7 +253,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | Docker 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `e` 셸, `d` 삭제, `f` 전체 화면, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `3` 전체 화면, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `f` 전체 화면, `l` 로그, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `3` 전체 화면, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
-| Git 창 | `2` stage 넣기/빼기, `3` 전체 화면, `4` 편집, `5` 새로고침, `7` 모두 stage, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage, `c` 커밋, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
+| Git 창 | `2` stage 넣기/빼기, `3` 전체 화면, `4` 편집, `5` 새로고침, `7` 모두 stage, 새 브랜치, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage, 새 브랜치, `c` 커밋, `w` 브랜치 전환, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `f` 전체 화면, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -687,15 +687,16 @@ Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` be
 
 ### Git 창
 
-Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로 키를 정할 수 있고 기본 키는 없음): 활성 패널 폴더가 속한 저장소의 변경, 기록, 브랜치, stash를 반대편 패널 자리에 보여 줍니다. 변경은 충돌, stage됨, 바뀜, 추적 안 함으로 묶고, 제목에 저장소, 브랜치, 원격보다 앞서거나(↑) 뒤처진(↓) 커밋 수, 병합·rebase 중인지를 적습니다. 파일을 stage하고 빼고, 커밋할 수 있습니다. 브랜치 전환은 아직 없습니다. 창이 80칸보다 좁거나 패널 한 개 모드이면 전체 화면으로 열립니다.
+Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로 키를 정할 수 있고 기본 키는 없음): 활성 패널 폴더가 속한 저장소의 변경, 기록, 브랜치, stash를 반대편 패널 자리에 보여 줍니다. 변경은 충돌, stage됨, 바뀜, 추적 안 함으로 묶고, 제목에 저장소, 브랜치, 원격보다 앞서거나(↑) 뒤처진(↓) 커밋 수, 병합·rebase 중인지를 적습니다. 파일을 stage하고 빼고, 커밋하고, 브랜치를 전환하거나 새로 만들 수 있습니다. 창이 80칸보다 좁거나 패널 한 개 모드이면 전체 화면으로 열립니다.
 
 | 키 | 동작 |
 |---|---|
 | `g` `h` `b` `s` | 변경, 기록, 브랜치, stash 목록 (들어간 목록에서 같은 글자는 그 목록의 처음으로) |
 | Enter | 파일은 차이 보기, 커밋과 stash는 파일 목록, 브랜치는 그 기록 (Esc로 돌아옴) |
 | `t`, Space, F2 | stage 넣기/빼기. 묶음 제목에서는 그 묶음 모두 (변경 목록에서만) |
-| `a`, F7 | "바뀜"의 파일 모두 stage. 추적 안 하는 파일은 넣지 않음 |
+| `a`, F7 | "바뀜"의 파일 모두 stage. 추적 안 하는 파일은 넣지 않음. 브랜치 목록에서는 새 브랜치 |
 | `c` | 커밋: stage된 것을 제목과 본문을 써서 커밋 (변경 목록에서만) |
+| `w` | 커서의 브랜치로 전환 (브랜치 목록에서만) |
 | `o` | 패널에서 그 파일로 가기 |
 | `e` | 편집기로 열기 (변경 목록에서만) |
 | `/` | 거르기: 경로, 커밋의 제목·작성자·해시, 이름 (읽어 둔 것 안에서. Enter 확정, Esc 지움) |
@@ -713,6 +714,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 - 목록을 읽은 뒤 파일이 바뀌었으면 stage하지 않고 다시 읽습니다. 거르기를 했으면 보이는 파일만 넣습니다. 추적 안 하는 폴더는 안의 파일을 보이고 묻습니다.
 - 커밋(`c`)은 브랜치, 파일 수, 작성자, 실행될 훅을 보이고 제목과 여러 줄 본문을 받습니다. Tab으로 `커밋` 버튼에 가서 Enter를 누릅니다. Esc로 닫거나 훅이 거절해도 쓴 글은 hdir를 끝낼 때까지 남고, `c`로 다시 엽니다. 폼을 연 뒤 stage한 것이나 브랜치가 바뀌었으면 커밋하지 않고 알립니다. 병합·rebase·cherry-pick·revert 중에는 터미널에서 하라고 알립니다. 폼에 없던 파일이 커밋에 들어갔으면(훅이 더했거나 다른 터미널에서 stage함) 이름을 알립니다.
 - `편집기로`를 누르면 `$VISUAL`이나 `$EDITOR`로 글을 씁니다. 첫 줄이 제목입니다. 바로 돌아오는 편집기에는 기다리는 옵션을 주세요(`code --wait`). 커밋에 서명하는 저장소(`commit.gpgsign`)에서는 hdir 화면을 잠시 내리고 터미널에서 커밋하므로 암호를 물어도 됩니다. `hdir-gui`에는 편집기 버튼이 없고, 서명은 터미널 없이 되는 경우(암호 창이 따로 뜨는 pinentry, ssh-agent)에만 됩니다.
+- 브랜치 전환(`w`)은 묻지 않고 바로 합니다. 커밋하지 않은 변경은 그대로 따라가고, 덮어쓰게 되면 git이 거절하며 걸린 파일을 보입니다(강제하지 않음). 원격 브랜치에서 누르면 같은 이름의 로컬 브랜치를 만들어 따라가게 합니다. 새 브랜치(`a`)는 지금 커밋에서 시작합니다. 훅이 작업 폴더 안의 파일이고(`core.hooksPath`) 옮겨 갈 커밋의 훅이 지금과 다르면 먼저 묻습니다. 병합·rebase 등의 중간에는 전환하지 않습니다.
 - 충돌한 파일과 하위 저장소는 stage하지 않고 이유를 알립니다. 다른 git이 쓰는 중이면(`index.lock`) 알리기만 하고 잠금 파일을 지우지 않습니다.
 - 오래 걸리면 걸린 시간과 마지막 출력을 보이고, Esc로 멈출지 묻습니다. 창을 닫아도 끝까지 갑니다. hdir를 끝내면 멈춥니다. Windows에서 멈추면 `index.lock`이 남을 수 있고, 그때는 경로를 알립니다.
 - 보기만으로 저장소가 정한 프로그램(필터, 훅, 서명, 외부 diff)이 실행되지 않게 합니다. 저장소 설정에 hdir가 모르는 키가 있으면 키 이름을 보이고 열지 묻습니다(기본은 취소, 값은 보이지 않음). 믿고 연 저장소는 설정 폴더의 `git-trust.toml`에 남고, 그 설정이 바뀌면 다시 묻습니다.
@@ -721,9 +723,9 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 
 ### Git pane
 
-Git pane (leader `\ x g`, command palette `Git`, bind `git` under `[keys.bind]`; no default key): the changes, history, branches and stashes of the repository of the active panel's folder, in the other panel's place. Changes are grouped as conflicts, staged, changed and untracked. The title has the repository, the branch, how many commits it is ahead (↑) and behind (↓), and whether a merge or rebase is under way. Files can be staged and unstaged; staged changes can be committed; branches cannot be switched yet. Below 80 columns, or with one panel, it takes the whole screen.
+Git pane (leader `\ x g`, command palette `Git`, bind `git` under `[keys.bind]`; no default key): the changes, history, branches and stashes of the repository of the active panel's folder, in the other panel's place. Changes are grouped as conflicts, staged, changed and untracked. The title has the repository, the branch, how many commits it is ahead (↑) and behind (↓), and whether a merge or rebase is under way. Files can be staged and unstaged; staged changes can be committed; branches can be switched and made. Below 80 columns, or with one panel, it takes the whole screen.
 
-Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same letter again goes back to the start of that list), Enter the diff of a file, the files of a commit or stash, or the history of a branch (Esc comes back), `t`, Space or F2 stage or unstage (on a heading, all below it), `a` or F7 stage every file under Changed (never untracked ones), `c` commit what is staged, `o` go to the file in the panel, `e` edit (staging and `e` in the changes only), `/` filter what was read by path, subject, author, hash or name, `r` reload, `f` full screen, `x` or Esc close (Esc first clears the filter, then goes back up a list, then leaves the full screen), Tab back to the panel. The same actions are in the `\` menu of the pane (`[keys.leader_git]`, where a letter of the pane is `"key_h"`); going in and the diff are Enter.
+Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same letter again goes back to the start of that list), Enter the diff of a file, the files of a commit or stash, or the history of a branch (Esc comes back), `t`, Space or F2 stage or unstage (on a heading, all below it), `a` or F7 stage every file under Changed (never untracked ones) or, in the branches, make a new one, `w` switch to the branch under the cursor (in the branches only), `c` commit what is staged, `o` go to the file in the panel, `e` edit (staging and `e` in the changes only), `/` filter what was read by path, subject, author, hash or name, `r` reload, `f` full screen, `x` or Esc close (Esc first clears the filter, then goes back up a list, then leaves the full screen), Tab back to the panel. The same actions are in the `\` menu of the pane (`[keys.leader_git]`, where a letter of the pane is `"key_h"`); going in and the diff are Enter.
 
 - The history is read 200 commits at a time, the next as you go down. A merge is compared with its first parent. In the branches `*` is the one checked out and `+` one that another work tree uses.
 - `e` on a link that leads out of the repository shows where to and asks first, Cancel by default.
@@ -732,6 +734,7 @@ Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same lette
 - Staging runs hooks and filters, as git does in a terminal. When the repository has hooks or settings hdir does not know, it first shows what would run and asks, Cancel by default, the values of settings hidden. That yes is kept apart from the one for looking, in `git-write.toml`, and asked again when a hook or setting changes. A change of another file that a hook calls is not seen.
 - Files that changed after the list was read are not staged; the list is read again. With a filter only the files shown are staged. For an untracked folder the files in it are shown first.
 - A commit (`c`) shows the branch, the number of files, the author and the hooks that will run, and takes a title and a text of several lines. Tab goes to the `Commit` button, Enter presses it. After Esc, or when a hook says no, what you typed stays until hdir ends, and `c` opens it again. When what is staged or the branch changed since the form opened, nothing is committed and it says so. In the middle of a merge, rebase, cherry-pick or revert it asks you to use a terminal. Files in the commit that the form did not show (a hook added them, or another terminal staged them) are named after it.
+- `w` switches at once, without a question. Changes that are not committed come along; where they would be overwritten git refuses, and the files are shown (it is never forced). On a branch of a remote it makes a local one of the same name that follows it. A new branch (`a`) starts at the commit checked out. When the hooks are files of the work tree (`core.hooksPath`) and those of the other commit differ, it asks first. No switch in the middle of a merge, rebase or the like.
 - `Editor` opens the text in `$VISUAL` or `$EDITOR`; the first line is the title. Give an editor that comes back at once its option to wait (`code --wait`). Where commits are signed (`commit.gpgsign`) hdir leaves the screen for a moment and git commits in the terminal, so it can ask for a passphrase. `hdir-gui` has no editor button, and signs only where no terminal is needed (a pinentry with its own window, ssh-agent).
 - A file in conflict and a submodule are not staged, and it says why. When another git is at work (`index.lock`) it only says so and never deletes the lock.
 - When it takes long, the time and the last line of output are shown and Esc asks whether to stop. It goes on when the pane is closed, and is stopped when hdir quits. Stopping on Windows can leave an `index.lock`; hdir then shows where.

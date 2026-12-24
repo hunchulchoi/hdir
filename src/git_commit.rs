@@ -196,17 +196,25 @@ fn author(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<String>, Tr
 /// Why no commit is made in the middle of `doing`: it would end or go on
 /// with that (measured), with another message than git has ready.
 fn in_the_middle(doing: Doing) -> Option<String> {
-    let what = match doing {
-        Doing::Merge => t("병합", "a merge"),
-        Doing::Rebase => "rebase",
-        Doing::CherryPick => "cherry-pick",
-        Doing::Revert => "revert",
-        Doing::Bisect => return None,
-    };
+    if doing == Doing::Bisect {
+        return None;
+    }
+    let what = doing_name(doing);
     Some(crate::tr!(
         "{what} 중에는 커밋하지 않습니다. 터미널에서 이어서 하세요",
         "No commit in the middle of {what}. Go on with it in a terminal"
     ))
+}
+
+/// For "in the middle of …".
+pub(crate) fn doing_name(doing: Doing) -> &'static str {
+    match doing {
+        Doing::Merge => t("병합", "a merge"),
+        Doing::Rebase => "rebase",
+        Doing::CherryPick => "cherry-pick",
+        Doing::Revert => "revert",
+        Doing::Bisect => "bisect",
+    }
 }
 
 /// `#` is a character of the message, whatever the settings say. As with

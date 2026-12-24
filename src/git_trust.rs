@@ -58,6 +58,14 @@ impl Seal {
         }
         parts.seal()
     }
+
+    /// The same, and with the files of `commit`.
+    pub fn with(&self, commit: &str) -> Seal {
+        let mut parts = Parts::new(b"hdir git trust: write with");
+        parts.add(self.0.as_bytes());
+        parts.add(commit.as_bytes());
+        parts.seal()
+    }
 }
 
 /// A hash of parts, each with its length: no two lists read the same.
