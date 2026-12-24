@@ -311,16 +311,31 @@ fn os(s: &str) -> OsString {
     OsString::from(s)
 }
 
+/// The `ControlPath` of a connection that must not share: ssh's own word.
+const NO_SHARING: &str = "none";
+
 /// Whether `t` goes through a ControlMaster. An empty control path means
-/// none (Windows OpenSSH has no ControlMaster): every command is its own
-/// connection then, so key authentication (ssh-agent) is needed.
+/// none (Windows OpenSSH has no ControlMaster) and [`NO_SHARING`] that this
+/// connection must do without: every command is its own connection then, so
+/// key authentication (ssh-agent) is needed.
 pub fn uses_master(t: &SshTarget) -> bool {
-    !t.control_path.as_os_str().is_empty()
+    !t.control_path.as_os_str().is_empty() && t.control_path.as_os_str() != NO_SHARING
 }
 
-/// `-o ControlPath=...`, when `t` uses a master.
+impl SshTarget {
+    /// This target for a connection that shares nothing, whatever the ssh
+    /// config says.
+    pub fn without_sharing(&self) -> SshTarget {
+        SshTarget {
+            control_path: NO_SHARING.into(),
+            ..self.clone()
+        }
+    }
+}
+
+/// `-o ControlPath=...`, when `t` names one (`none` too).
 fn control_args(t: &SshTarget, v: &mut Vec<OsString>) {
-    if uses_master(t) {
+    if !t.control_path.as_os_str().is_empty() {
         v.push(os("-o"));
         v.push(control_opt(t));
     }
@@ -356,6 +371,7 @@ fn net_opts(v: &mut Vec<OsString>) {
 pub fn master_argv(t: &SshTarget) -> Vec<OsString> {
     if !uses_master(t) {
         let mut v = vec![os("ssh")];
+        control_args(t, &mut v);
         net_opts(&mut v);
         port_args(t.port, "-p", &mut v);
         v.push(os("--"));
@@ -1145,6 +1161,7 @@ pub fn scp_argv(
     dst_dir: &Endpoint,
     mode: ScpMode,
 ) -> Result<Vec<OsString>, String> {
+    let alone;
     let mut v = vec![os("scp")];
     let (ctrl, port, a, b) = match (src, dst_dir) {
         (Endpoint::Local(_), Endpoint::Local(_)) => {
@@ -1167,10 +1184,16 @@ pub fn scp_argv(
                 return Err("remote to remote with different ports is unsupported".into());
             }
             v.push(os("-3"));
-            // Only share ControlPath when both ends use the same master.
-            let ctrl = (ts.control_path == td.control_path).then_some(*ts);
+            // Only share ControlPath when both ends use the same master;
+            // else say that none is, or the ssh config could turn it on.
+            let ctrl = if ts.control_path == td.control_path {
+                *ts
+            } else {
+                alone = ts.without_sharing();
+                &alone
+            };
             (
-                ctrl,
+                Some(ctrl),
                 ts.port,
                 remote_arg(ts, s, mode, true)?,
                 remote_arg(td, d, mode, false)?,
@@ -1843,6 +1866,47 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         assert_eq!(sh_quote(b"a\nb"), b"'a\nb'");
         assert_eq!(sh_quote(b"\xff\xfe x"), b"'\xff\xfe x'");
         assert_eq!(sh_quote(b"'"), b"''\\'''");
+    }
+
+    #[test]
+    fn a_target_without_sharing_turns_it_off_on_every_argv() {
+        let shared = t(None);
+        let alone = shared.without_sharing();
+        assert!(!uses_master(&alone));
+        for argv in [
+            master_argv(&alone),
+            check_argv(&alone),
+            exec_argv(&alone, b"ls"),
+            remote_shell_argv(&alone, b"/a b", "ls"),
+        ] {
+            let at = argv.iter().position(|a| a == "ControlPath=none");
+            assert!(at.is_some_and(|i| argv[i - 1] == "-o"), "{argv:?}");
+            assert!(!argv.iter().any(|a| a == "-fN"), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_between_servers_shares_only_when_both_ends_use_one_master() {
+        let shared = t(None);
+        let alone = shared.without_sharing();
+        let path = |a: &SshTarget, b: &SshTarget| {
+            let argv = scp_argv(
+                &Endpoint::Remote(a, b"/s"),
+                &Endpoint::Remote(b, b"/d"),
+                ScpMode::Sftp,
+            )
+            .unwrap();
+            let paths: Vec<String> = argv
+                .iter()
+                .filter_map(|x| x.to_str()?.strip_prefix("ControlPath="))
+                .map(str::to_string)
+                .collect();
+            paths
+        };
+        assert_eq!(path(&shared, &alone), ["none"]);
+        assert_eq!(path(&alone, &shared), ["none"]);
+        assert_eq!(path(&alone, &alone), ["none"]);
+        assert_eq!(path(&shared, &shared), ["/c/cm-1"]);
     }
 
     #[test]
@@ -2921,13 +2985,16 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
             ScpMode::Legacy,
         )
         .unwrap();
-        // distinct masters: no ControlPath (it would be applied to the wrong host)
+        // distinct masters: none is used (a path would be applied to the wrong
+        // host, and without one the ssh config could turn sharing on)
         assert_eq!(
             rr,
             v(&[
                 "scp",
                 "-3",
                 "-rp",
+                "-o",
+                "ControlPath=none",
                 "-o",
                 "BatchMode=yes",
                 "-o",

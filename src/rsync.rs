@@ -13,7 +13,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use crate::platform::{os_bytes, remote_bytes};
-use crate::remote::{SshTarget, sh_quote, uses_master};
+use crate::remote::{SshTarget, sh_quote};
 
 /// `[rsync]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +235,7 @@ pub fn ssh_rsh_command(target: &SshTarget) -> Result<String, BuildError> {
         parts.push("-p".into());
         parts.push(port.to_string());
     }
-    if uses_master(target) {
+    if !target.control_path.as_os_str().is_empty() {
         let cp = os_bytes(target.control_path.as_os_str());
         if cp.contains(&0) {
             return Err(BuildError::Fallback(
@@ -829,6 +829,23 @@ mod tests {
             port: Some(2222),
             control_path: PathBuf::from("/tmp/hdir cm/sock"),
         }
+    }
+
+    /// rsync's ssh must not take up a `ControlPath` of the ssh config either.
+    #[test]
+    fn a_target_without_sharing_turns_it_off_in_the_ssh_of_rsync() {
+        let argv = build_argv(
+            Direction::Upload,
+            &target().without_sharing(),
+            &[PathBuf::from("/src/a b")],
+            Path::new("/srv"),
+            &RsyncConfig::default(),
+            RemoteArgsMode::ProtectArgs,
+        )
+        .unwrap();
+        let e = argv.iter().position(|a| a == "-e").unwrap();
+        let ssh = argv[e + 1].to_string_lossy();
+        assert!(ssh.contains("'ControlPath=none'"), "{ssh}");
     }
 
     #[test]
