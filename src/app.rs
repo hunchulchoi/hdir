@@ -1763,6 +1763,8 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
+    /// A reload of a config that can not be parsed, with the reason.
+    SettingsKept(String),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -3162,12 +3164,31 @@ impl App {
         let dir = self.config_dir.clone();
         let (resolve_icons, auto) = (self.icons_resolve, self.icons_auto);
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
-            let settings = config::load_settings(dir.as_deref());
-            // `auto` reads a file, so it is decided here, off the UI thread
-            let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
-            BgResult::Settings(Box::new(settings), icons_on)
+            match config::reload_settings(dir.as_deref()) {
+                Ok(settings) => {
+                    // `auto` reads a file, so it is decided here, off the UI thread
+                    let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
+                    BgResult::Settings(Box::new(settings), icons_on)
+                }
+                Err(why) => BgResult::SettingsKept(why),
+            }
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
+    }
+
+    /// A reload found a config that can not be parsed: nothing changes but
+    /// the warnings, which say so once.
+    fn keep_settings(&mut self, why: &str) {
+        let note = crate::tr!(
+            "config: config.toml 해석 실패, 지금 설정을 그대로 씀: {why}",
+            "config: config.toml could not be parsed, keeping the current settings: {why}"
+        );
+        let settings = &mut self.settings;
+        if let Some(old) = settings.kept_note.replace(note.clone()) {
+            settings.warnings.retain(|w| *w != old);
+        }
+        settings.warnings.insert(0, note);
+        self.status = config::warning_summary(&settings.warnings);
     }
 
     fn close_hint(&self) -> String {
@@ -15294,6 +15315,7 @@ impl App {
                     }),
                 );
             }
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(&why),
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -19034,6 +19056,103 @@ mod tests {
             st.starts_with("설정 경고: ") && st.contains("(외 1개)"),
             "{st}"
         );
+    }
+
+    /// A config that changes the keys, the leader key, the language, the
+    /// theme and the icons.
+    const OWN: &str = "lang = \"en\"\nicons = \"nerd\"\n[theme]\nclassic = \"dark\"\n\
+                       [keys]\nleader_key = \",\"\n[keys.bind]\ncopy = [\"c\"]\n";
+
+    fn reload_with(app: &mut App, cfg: &TempDir, text: impl AsRef<[u8]>) {
+        fs::write(cfg.path().join("config.toml"), text).unwrap();
+        app.reload_config();
+        settle_task(app);
+    }
+
+    fn assert_own_settings(app: &mut App) {
+        assert_eq!(app.settings.leader.keys, [',']);
+        assert_eq!(app.settings.lang, Some(crate::i18n::Lang::En));
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::En);
+        assert_eq!(app.theme.name, "dark");
+        assert!(app.icons_on);
+        press(app, KeyCode::Down);
+        press(app, KeyCode::F(5));
+        assert!(app.dialog.is_none(), "F5 was rebound");
+        press(app, KeyCode::Char('c'));
+        assert!(app.dialog.is_some(), "the own copy key");
+        press(app, KeyCode::Esc);
+        press(app, KeyCode::Up);
+    }
+
+    #[test]
+    fn reload_of_a_broken_config_keeps_the_settings_in_force() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        reload_with(&mut app, &cfg, "lang = \"ko\"\n[keys\n");
+        let st = app.status.clone().unwrap();
+        assert!(
+            st.starts_with(
+                "Config warning: config: config.toml could not be parsed, keeping the current \
+                 settings: TOML parse error at line 2"
+            ),
+            "{st}"
+        );
+        assert_own_settings(&mut app);
+    }
+
+    #[test]
+    fn repeated_broken_reloads_leave_one_note_and_a_fixed_file_applies() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        reload_with(&mut app, &cfg, "[keys\n");
+        reload_with(&mut app, &cfg, "x = 1\ny =\n");
+        let notes: Vec<_> = app.settings.warnings.iter().collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "config: config.toml 해석 실패, 지금 설정을 그대로 씀: TOML parse error at line 2"
+            ),
+            "{notes:?}"
+        );
+        assert_eq!(app.theme.name, "dark");
+        reload_with(&mut app, &cfg, "[theme]\nclassic = \"light\"\n");
+        assert_eq!(app.theme.name, "light");
+        assert!(app.settings.warnings.is_empty());
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+    }
+
+    #[test]
+    fn reload_keeps_the_settings_for_a_wrong_type_or_text_that_is_not_utf8() {
+        for broken in [&b"lang = 5\n"[..], &b"# \xc7\xd1\n"[..]] {
+            let (_t, cfg, mut app) = app_with_dir(OWN);
+            reload_with(&mut app, &cfg, broken);
+            let st = app.status.clone().unwrap();
+            assert!(st.contains("keeping the current settings"), "{st}");
+            assert_own_settings(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_first_start_with_a_broken_config_uses_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("lang = \"en\"\n[keys\n");
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.settings.lang, None);
+        let w = app.settings.warnings.join("\n");
+        assert!(w.contains("해석 실패, 기본값 사용"), "{w}");
+        // broken still: nothing to keep but the defaults
+        reload_with(&mut app, &cfg, "[keys\n");
+        assert_eq!(app.theme.name, "mdir");
+        reload_with(&mut app, &cfg, OWN);
+        assert_own_settings(&mut app);
+        assert!(app.settings.warnings.is_empty());
+    }
+
+    #[test]
+    fn reload_without_a_config_file_goes_back_to_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        fs::remove_file(cfg.path().join("config.toml")).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
     }
 
     #[test]
