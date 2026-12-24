@@ -1506,3 +1506,26 @@ fn is_signed(dir: &Path) -> bool {
     let out = cmd.args(["cat-file", "commit", "HEAD"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains("\ngpgsig fake-signature")
 }
+
+/// Esc that came in one batch with the key of the button.
+#[test]
+fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "one");
+    app.editor_vars = (None, Some("ed --wait".into()));
+    super::git_pane::later(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Tab);
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.has_pending_edit());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.git_write.form.is_none());
+    assert!(!app.has_pending_edit() && app.git_write.editing.is_none());
+    form(&mut app);
+    assert_eq!(text_of(&app).0, "one", "the text is kept");
+}
