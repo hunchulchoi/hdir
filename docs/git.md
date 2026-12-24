@@ -84,7 +84,7 @@
 - ← →는 쓰지 않는다. 기본 키 설정에서 패널 포커스를 옮기는 키다. 창에서는 지금처럼 아무 일도 하지 않는다.
 - `w`를 쓰지 않는다. `\ w`는 모든 도구 창에서 작업 목록이다(#294).
 - 전환을 Enter에 두지 않는다. Enter는 어디서나 "보기"이고 작업 폴더를 바꾸지 않는다.
-- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다.
+- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다. push만 있는 동안(3단계 1부)은 `m`이 push의 확인 창을 바로 연다.
 - 다른 창과 달리 글자를 바로 쳐서 거르지 않는다. 글자가 모두 명령이기 때문이다(cron 창과 같음).
 - 여는 키는 **`\ x g`** 다(도구 그룹에서 `g`가 비어 있음). 새 `Action::Git`(설정 이름 `git`), `Context::Git`, `[keys.leader_git]`, 팔레트 항목. 기본 키는 없다.
 
@@ -308,7 +308,7 @@
 |---|---|
 | fetch | `fetch --no-recurse-submodules -- <원격>` |
 | pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only --no-squash <해시>` |
-| push | `push --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
+| push | `push --porcelain --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).

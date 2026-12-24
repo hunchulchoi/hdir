@@ -64,6 +64,18 @@ fn m_asks_and_then_pushes_in_the_terminal() {
     assert!(says(&app).contains("보낼 커밋이 없음"), "{}", says(&app));
 }
 
+/// With Hangul on, `m` comes as a jamo: the box says so, and pushes nothing.
+#[test]
+fn a_jamo_in_the_place_of_m_is_told() {
+    let Some((tmp, _bare)) = with_remotes(1) else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    press(&mut app, KeyCode::Char('ㅡ'));
+    assert!(app.dialog.is_none() && !app.git_write.running());
+    assert!(app.hangul_notice.is_some());
+}
+
 /// By the menu, with one panel on a narrow screen.
 #[test]
 fn the_menu_has_it_and_a_narrow_screen_shows_it() {

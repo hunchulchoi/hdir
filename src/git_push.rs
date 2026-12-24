@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use crate::git::{self, Commit, Oid};
 use crate::git_commit::Place;
-use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, not_done};
+use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, failed};
 use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_switch::ENGLISH;
 use crate::git_write;
@@ -56,6 +56,8 @@ pub struct Pushed {
     /// So many of so many addresses have it now.
     pub done: usize,
     pub of: usize,
+    /// Something went: not all of them had it before.
+    pub sent: bool,
     /// What git said of the others.
     pub refused: Vec<String>,
     /// The branch follows the one there now, or could not be made to.
@@ -145,9 +147,9 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
         ));
     }
     // git itself refuses this too, unless told otherwise (push.default)
-    let there =
-        last(format!("branch.{branch}.merge")).filter(|_| of_branch.as_ref() == Some(&name));
-    if let Some(there) = &there
+    let merge = last(format!("branch.{branch}.merge"));
+    let there = merge.as_ref().filter(|_| of_branch.as_ref() == Some(&name));
+    if let Some(there) = there
         && there.strip_prefix("refs/heads/") != Some(branch)
     {
         return Err(crate::tr!(
@@ -155,7 +157,7 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             "This branch follows one of another name, {there}, so there is no push here. Use a terminal"
         ));
     }
-    let follow = of_branch.is_none();
+    let follow = of_branch.is_none() || merge.is_none();
     Ok(Target::Remote { name, follow })
 }
 
@@ -227,8 +229,15 @@ fn plan(
     {
         return hidden();
     }
-    let done = ask(&["remote", "get-url", "--push", "--all", "--", &remote])?;
-    let fetched = ask(&["remote", "get-url", "--all", "--", &remote])?;
+    // (why it fails may have the address in it, as it is written)
+    let done = match ask(&["remote", "get-url", "--push", "--all", "--", &remote]) {
+        Err(Trouble::Failed(_)) => return hidden(),
+        done => done?,
+    };
+    let fetched = match ask(&["remote", "get-url", "--all", "--", &remote]) {
+        Err(Trouble::Failed(_)) => return hidden(),
+        done => done?,
+    };
     let elsewhere = done.out != fetched.out;
     let mut addresses = Vec::new();
     for line in done.out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -320,14 +329,15 @@ fn args(repo: &Repo, plan: &Plan) -> Vec<OsString> {
 }
 
 /// What git said of the branch at each address, in its order: it is there
-/// now, or why not.
-fn answers(said: &str, plan: &Plan) -> Vec<Result<(), String>> {
+/// now (`true`: it was not before), or why not.
+fn answers(said: &str, plan: &Plan) -> Vec<Result<bool, String>> {
     let ours = format!("{}:refs/heads/{}", plan.oid.as_str(), plan.branch);
     let of_it = |line: &str| {
         let mut parts = line.splitn(3, '\t');
         let (flag, names, told) = (parts.next()?, parts.next()?, parts.next()?);
         (names == ours).then(|| match flag {
-            " " | "*" | "=" => Ok(()),
+            " " | "*" => Ok(true),
+            "=" => Ok(false),
             _ => Err(told.trim().to_string()),
         })
     };
@@ -347,8 +357,10 @@ fn secrets(plan: &Plan) -> Vec<(String, String)> {
         let rest = address.split_once("://").map_or("", |(_, rest)| rest);
         let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
         if let Some((login, _)) = host.rsplit_once('@') {
-            let password = login.split_once(':').map(|(_, password)| password);
-            let parts = [Some(login), password].into_iter().flatten();
+            let (user, password) = login.split_once(':').unwrap_or((login, ""));
+            // (a token may be there as the user; a short name is none)
+            let user = if user.len() < 8 { "" } else { user };
+            let parts = [login, user, password].into_iter();
             let parts = parts.filter(|part| !part.is_empty());
             all.extend(parts.map(|part| (part.to_string(), "…".to_string())));
         }
@@ -358,6 +370,13 @@ fn secrets(plan: &Plan) -> Vec<(String, String)> {
     }
     all.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
     all
+}
+
+fn without(mut text: String, secrets: &[(String, String)]) -> String {
+    for (secret, instead) in secrets {
+        text = text.replace(secret, instead);
+    }
+    text
 }
 
 /// A refusal in our own words, where it is known.
@@ -413,12 +432,36 @@ impl Writer {
                 self.run_with(&args, &envs, progress)?
             }
         };
-        ran.hide(&secrets(&plan));
+        if !ran.started {
+            let why = t("멈춤: push하지 않음", "Stopped: nothing was pushed");
+            return Ok(End::Refused(why.into()));
+        }
+        // (first: a login may be a word of the branch too)
         let answers = answers(&ran.text(), &plan);
+        let secrets = secrets(&plan);
+        ran.hide(&secrets);
         let done = answers.iter().filter(|a| a.is_ok()).count();
         let clean = ran.code == Some(0) && !ran.stopped;
-        let refused: Vec<String> = answers.into_iter().filter_map(Result::err).collect();
-        let ill = (!clean).then(|| not_done(&repo.own.join("index.lock"), ran, &commands));
+        let sent = answers.contains(&Ok(true));
+        let refused = answers.into_iter().filter_map(Result::err);
+        let refused: Vec<String> = refused.map(|told| without(told, &secrets)).collect();
+        // (a push does not use the index: a lock of it says nothing here)
+        let ill = (!clean).then(|| match ran.stopped {
+            true => End::Stopped { lock: None },
+            false => {
+                let code = crate::git_run::reason_in(b"", ran.code);
+                match failed(ran, &commands) {
+                    // the hooks of the other side, a server and a helper for
+                    // passwords write there as well: none of it is kept
+                    End::Failed { why, said, .. } => End::Failed {
+                        why,
+                        said,
+                        record: code,
+                    },
+                    end => end,
+                }
+            }
+        });
         if done == 0 {
             // (git ended well and said nothing of it: that is not known)
             return Ok(match ill {
@@ -456,6 +499,7 @@ impl Writer {
             remote: plan.remote,
             count: plan.count,
             done,
+            sent,
             refused,
             follows,
             ill,
@@ -526,7 +570,8 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
     // `host:path`, but `C:\x` is a folder there
     let drive = windows && scheme.len() == 1 && rest.starts_with(':');
     let colon = address.find(':');
-    let slash = address.find(['/', '\\']).unwrap_or(address.len());
+    // (git looks at `/` alone, on Windows too)
+    let slash = address.find('/').unwrap_or(address.len());
     match colon {
         Some(colon) if colon < slash && !drive => server(address),
         _ => Ok(Kind::Folder),
@@ -539,19 +584,17 @@ pub fn without_login(address: &str) -> Option<String> {
     let Some((scheme, rest)) = address.split_once("://") else {
         return Some(address.into());
     };
-    // (a token may be there too)
-    let (rest, more) = match rest.find(['?', '#']) {
-        Some(at) => (&rest[..at], "?…"),
-        None => (rest, ""),
-    };
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (login, host) = host.rsplit_once('@').unwrap_or(("", host));
-    // a password with a `/` in it is cut in two by that
-    let port = host.rsplit_once(':').map_or("", |(_, port)| port);
-    let odd = !host.ends_with(']') && !port.chars().all(|c| c.is_ascii_digit());
-    if odd && path.contains('@') {
+    let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    // a password with one of these in it is cut in two by that
+    if path.contains('@') {
         return None;
     }
+    // (a token may be there too)
+    let (path, more) = match path.find(['?', '#']) {
+        Some(at) => (&path[..at], "?…"),
+        None => (path, ""),
+    };
+    let (login, host) = host.rsplit_once('@').unwrap_or(("", host));
     let login = match login.split_once(':') {
         _ if login.is_empty() => String::new(),
         // the name of a user at a server for ssh says where it goes
@@ -622,19 +665,25 @@ mod tests {
         for (address, shown) in [
             ("https://h/x", "https://h/x"),
             ("https://user:secret@h/x", "https://…@h/x"),
-            ("https://secret@h/@scope/x", "https://…@h/@scope/x"),
             ("https://a@b:secret@h:8443/x", "https://…@h:8443/x"),
             ("https://h/x?token=secret", "https://h/x?…"),
             ("ssh://git@h/x", "ssh://git@h/x"),
             ("ssh://git:secret@h/x", "ssh://…@h/x"),
-            ("https://[::1]/a@b", "https://[::1]/a@b"),
-            ("https://[::1]:80/a@b", "https://[::1]:80/a@b"),
+            ("https://a@[::1]:80/b", "https://…@[::1]:80/b"),
             ("git@h:x", "git@h:x"),
             ("../r.git", "../r.git"),
         ] {
             assert_eq!(without_login(address).as_deref(), Some(shown), "{address}");
         }
-        assert_eq!(without_login("https://user:sec/ret@h/x"), None);
+        for unclear in [
+            "https://user:sec/ret@h/x",
+            "https://user:sec#ret@h/x",
+            "https://user:sec?ret@h/x",
+            "https://user:12/secret@h/x",
+            "https://tok/en@h/x",
+        ] {
+            assert_eq!(without_login(unclear), None, "{unclear}");
+        }
     }
 
     fn set(key: &str, value: &str) -> Setting {
@@ -663,6 +712,8 @@ mod tests {
         assert_eq!(target(&all, "main", None), to("one", false));
         all.push(set("remote.pushdefault", "two"));
         assert_eq!(target(&all, "main", None), to("two", false));
+        let none = [set("remote.one.url", "u"), set("branch.main.remote", "one")];
+        assert_eq!(target(&none, "main", None), to("one", true));
         all.push(set("branch.main.pushremote", "one"));
         assert_eq!(target(&all, "main", None), to("one", false));
     }
@@ -719,7 +770,7 @@ mod tests {
              !\tx:refs/heads/main\t[rejected]\nsome hook\nDone\n"
         );
         let told = answers(&said, &plan);
-        assert_eq!(told, [Ok(()), Err("[rejected] (fetch first)".into())]);
+        assert_eq!(told, [Ok(true), Err("[rejected] (fetch first)".into())]);
         assert!(reason("[rejected] (fetch first)").contains("먼저 받아"));
         assert!(answers("Done\n", &plan).is_empty());
     }
@@ -981,6 +1032,63 @@ mod tests {
         assert!(matches!(done.ill, Some(End::Failed { .. })), "{done:?}");
         assert_eq!(there(&bare[0]), ["refs/heads/main one"]);
         assert_eq!(there(&bare[1]), Vec::<String>::new());
+    }
+
+    /// The other side's hooks write where git does: what they say is shown,
+    /// and none of it is recorded. A lock of the index is not the reason.
+    #[test]
+    fn a_refusal_is_told_and_no_word_of_a_hook_is_recorded() {
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        let script = "cat > /dev/null; echo 'fatal: GEHEIM' >&2; exit 1";
+        hook(bare[0].path(), "pre-receive", script);
+        write(d, ".git/index.lock", "");
+        for place in [Place::NoTerminal, Place::Terminal] {
+            let End::Failed { why, record, .. } = go(d, planned(d), place) else {
+                panic!("not told");
+            };
+            assert!(why.contains("rejected"), "{why}");
+            assert!(!record.contains("GEHEIM"), "{record}");
+        }
+    }
+
+    #[test]
+    fn a_login_that_is_a_word_of_the_branch_does_not_hide_the_answer() {
+        let mut plan = some_plan(&["https://alice@h/x"]);
+        plan.branch = "alice/fix".into();
+        let name = format!("{}:refs/heads/alice/fix", "a".repeat(40));
+        let said = format!("To https://h/x\n!\t{name}\t[rejected] (alice)\nDone\n");
+        let told = answers(&said, &plan);
+        assert_eq!(told, [Err("[rejected] (alice)".into())]);
+        let why = without("[rejected] (alice)".into(), &secrets(&plan));
+        assert_eq!(why, "[rejected] (…)");
+    }
+
+    #[test]
+    fn a_push_that_is_stopped_before_git_runs_sent_nothing() {
+        let Some((tmp, bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        let push = Push {
+            plan: Some(planned(d)),
+            place: Place::Terminal,
+            ..Default::default()
+        };
+        let r = reader();
+        let mut progress = Progress::default();
+        progress.ready = Some(Box::new(|| false));
+        let end = Writer::alone(Duration::from_secs(60)).carry_out(
+            &r,
+            &|stop| r.open(d, &|_| true, stop),
+            &Order::push(push),
+            &|_| true,
+            &progress,
+        );
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert_eq!(there(&bare[0]), Vec::<String>::new());
     }
 
     /// The settings and hooks of the repository run nothing before the user

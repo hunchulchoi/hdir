@@ -1139,7 +1139,6 @@ impl App {
         self.start_git_write(Order::switch(To::New(name)));
     }
 
-    /// Before the first write that would run something of the repository.
     fn ask_git_remote(&mut self, names: Vec<String>) {
         let message = t("어느 원격으로 push할까요?", "Push to which remote?");
         let mut buttons: Vec<String> = names
@@ -1191,6 +1190,7 @@ impl App {
         self.dialog = Some((dialog, PendingAction::GitPush(Box::new(order), size)));
     }
 
+    /// Before the first write that would run something of the repository.
     fn ask_git_run(&mut self, mut order: Order, consent: Consent) {
         let room = self.question_width();
         let wrapped = |text: &str| crate::dialog::wrap_line(text, room);
@@ -1547,6 +1547,10 @@ fn pushed(done: &Pushed) -> String {
         ..
     } = done;
     let mut text = match done.done < done.of {
+        false if !done.sent => crate::tr!(
+            "보낸 것 없음: {remote}에 이미 있음 ({branch})",
+            "Nothing was sent: {remote} has it already ({branch})"
+        ),
         false => crate::tr!(
             "push함: {branch} → {remote} (커밋 {count}개)",
             "Pushed: {branch} → {remote} ({count} commits)"

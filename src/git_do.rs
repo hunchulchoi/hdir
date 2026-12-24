@@ -392,6 +392,7 @@ impl Writer {
                 code: None,
                 said: Vec::new(),
                 stopped: true,
+                started: false,
             });
         }
         if keep {
@@ -433,6 +434,7 @@ impl Writer {
             said,
             // (Ctrl-C there; the last is what Windows says)
             stopped: matches!(ended.code(), None | Some(130 | -1_073_741_510)),
+            started: true,
         })
     }
 
@@ -559,6 +561,7 @@ impl Writer {
             code: ended.and_then(|(code, _)| code),
             said,
             stopped: asked.is_some(),
+            started: true,
         })
     }
 }
@@ -570,6 +573,7 @@ impl Ran {
             code,
             said: said.into(),
             stopped,
+            started: true,
         }
     }
 }
@@ -582,9 +586,11 @@ pub(crate) fn not_done(lock: &Path, ran: Ran, commands: &git_write::Commands) ->
             lock: left.then(|| lock.to_path_buf()),
         };
     }
-    if let Some(end) = locked(lock) {
-        return end;
-    }
+    locked(lock).unwrap_or_else(|| failed(ran, commands))
+}
+
+/// [`not_done`] of a git that was not stopped and needs no lock.
+pub(crate) fn failed(ran: Ran, commands: &git_write::Commands) -> End {
     let code = crate::git_run::reason_in(b"", ran.code);
     match commands.hidden_in(&String::from_utf8_lossy(&ran.said)) {
         Ok(text) => {
@@ -613,6 +619,8 @@ pub(crate) struct Ran {
     /// The end of what it wrote.
     said: Vec<u8>,
     pub(crate) stopped: bool,
+    /// git ran at all: it was not stopped before that.
+    pub(crate) started: bool,
 }
 
 /// (the second line of the warning about line ends in git before 2.37)
