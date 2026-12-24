@@ -128,6 +128,30 @@ fn every_kind_is_seen_in_the_bin() {
     assert!(all.iter().all(|p| p.symlink_metadata().is_err()));
 }
 
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn a_junction_goes_and_what_it_leads_to_stays() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("junction");
+    let (dir, link) = (t.path().join("target"), t.path().join(ours.name("jj")));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("x"), "mine").unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &dir])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let went = hdir::trash::delete_tracked(&*system_store(), std::slice::from_ref(&link));
+    assert!(went.results[0].1.is_ok(), "{went:?}");
+    assert_eq!((went.undo.len(), went.lost), (1, 0));
+    assert!(link.symlink_metadata().is_err());
+    assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "mine");
+    // (and still when the bin lets go of the link)
+    drop(ours);
+    assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "mine");
+}
+
 /// The Shell hides the extension of shortcuts; they come back with it, and
 /// not over another of that name.
 #[test]

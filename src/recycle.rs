@@ -79,7 +79,8 @@ impl Watch {
         let item = self.find(name);
         self.now = item.or(self.now);
         let fine = goes_to_the_bin(flags);
-        if let Some(now) = self.now.filter(|_| !fine) {
+        let open = |now: &usize| self.items[*now].1 == Fate::Waiting;
+        if let Some(now) = self.now.filter(|now| !fine && open(now)) {
             self.items[now].1 = if item.is_some() {
                 Fate::Refused
             } else {
@@ -147,6 +148,23 @@ fn all(
     fates.into_iter().map(Fate::result).collect()
 }
 
+/// Windows reads `nul`, `CON` or `nul.txt` as a device wherever it lies, not
+/// as the file of that name (which WSL can make).
+fn no_device(path: &Path) -> Result<(), String> {
+    let device = path.iter().find(|part| {
+        let part = part.to_str();
+        part.is_some_and(crate::platform::part_is_device)
+    });
+    match device {
+        None => Ok(()),
+        Some(name) => Err(crate::tr!(
+            "Windows가 장치로 읽는 이름이라 휴지통에 넣지 않음: {}",
+            "Not moved to the trash, Windows reads the name as a device: {}",
+            name.to_string_lossy()
+        )),
+    }
+}
+
 /// `path` as the Shell reads it: `canonicalize` gives `\\?\C:\x` and
 /// `\\?\UNC\server\share`, which it does not take.
 fn for_the_shell(path: &str) -> String {
@@ -183,7 +201,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Watch, all, for_the_shell};
+    use super::{Fate, Watch, all, for_the_shell, no_device};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
@@ -351,6 +369,8 @@ mod win {
     /// Where `path` is. The folder is followed, the item itself is not: it
     /// may be a link.
     fn exact(path: &Path) -> std::result::Result<PathBuf, String> {
+        // (first: `absolute` may make another path of such a name)
+        no_device(path)?;
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(t("드라이브 전체임", "a whole drive").into());
@@ -507,6 +527,11 @@ mod tests {
         watch.after("d", Some("abort".into()), false);
         assert_eq!(watch.items[0].1, Fate::Part);
         assert_eq!(watch.items[1].1, Fate::Waiting);
+        // what is in the bin stays so, whatever is told later
+        assert!(watch.before("e", 0x282));
+        watch.after("e", None, true);
+        assert!(!watch.before("e/x", 0x2));
+        assert_eq!(watch.items[1].1, Fate::Recycled);
     }
 
     /// A shell that never comes to an item, or never names one.
@@ -516,6 +541,24 @@ mod tests {
         let done = all(&paths, |_, _| Err("no".into()));
         assert_eq!(done, [Err("no".into()), Err("no".into())]);
         assert!(all(&paths, |_, _| Ok(())).iter().all(Result::is_err));
+    }
+
+    #[test]
+    fn a_device_is_no_file() {
+        for name in ["d/nul", "d/CON", "d/nul.txt", "aux/a", "d/com1.tar.gz"] {
+            let said = no_device(Path::new(name)).unwrap_err();
+            assert!(said.contains("장치"), "{name}: {said}");
+        }
+        for name in ["d/null", "d/console.txt", "d/a.nul", "d/com10"] {
+            assert_eq!(no_device(Path::new(name)), Ok(()), "{name}");
+        }
+        // it is asked before anything goes
+        #[cfg(windows)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let done = win::recycle(&[tmp.path().join("nul"), tmp.path().join("con.txt")]);
+            assert!(done.iter().all(|(_, r)| r.is_err()), "{done:?}");
+        }
     }
 
     #[test]
