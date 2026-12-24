@@ -107,6 +107,10 @@ fn stands(top: &Path, path: &[u8]) -> Option<bool> {
     }
 }
 
+/// git says so when a folder took the place of a file, or a file that of a
+/// folder: all is there in the end, and it ends with 0 (measured).
+const BOTH: &str = "appears as both a file and as a directory";
+
 /// So many files are looked at in a folder that stands in the way.
 const MOST: usize = 10_000;
 
@@ -446,8 +450,7 @@ impl Writer {
                     words.extend(["-m", message.as_str()]);
                 }
                 let mut ran = run(&args(repo, &words))?;
-                // (said when a folder took the place of a file, and all is well)
-                ran.forget("appears as both a file and as a directory");
+                ran.forget(BOTH);
                 let well = ran.code == Some(0) && !ran.stopped;
                 let now = match at(reader, repo, b"refs/stash", never) {
                     Ok(now) if now.is_some() || before.is_none() => now,
@@ -497,7 +500,8 @@ impl Writer {
                 }
             }
             Act::Take(stash) => {
-                let ran = run(&args(repo, &["apply", "-q", stash.oid.as_str()]))?;
+                let mut ran = run(&args(repo, &["apply", "-q", stash.oid.as_str()]))?;
+                ran.forget(BOTH);
                 let well = ran.code == Some(0) && !ran.stopped;
                 // (what it writes when all is well is not the same in each
                 // git: "Auto-merging", "Already up to date.")
@@ -851,8 +855,19 @@ mod tests {
         let done = well(carry(d, push("x", false), false));
         assert!(done.ill.is_none(), "{done:?}");
         assert!(d.join("a").is_file());
-        well(carry(d, Act::Take(list(d).remove(0)), false));
+        let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(!done.kept && list(d).is_empty());
         assert_eq!(read(d, "a/x"), "mine");
+        // and a folder that became a file
+        commit_all(d, "a folder");
+        std::fs::remove_dir_all(d.join("a")).unwrap();
+        write(d, "a", "a file\n");
+        git(d, &["add", "-A"]);
+        well(carry(d, push("y", false), false));
+        assert_eq!(read(d, "a/x"), "mine");
+        let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(!done.kept && list(d).is_empty());
+        assert_eq!(read(d, "a"), "a file");
     }
 
     /// git writes over a file that it ignores without a word.
