@@ -221,8 +221,8 @@ fn push_loses(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<End>, T
     let assumed = names(&marked).find(|r| r[0].is_ascii_lowercase());
     if let Some(path) = assumed.and_then(|r| r.get(2..)) {
         return Ok(Some(refused(&crate::tr!(
-            "stash에 넣지 않음: git에 '바뀌지 않은 것으로 보기'(assume-unchanged)로 표시한 파일의 변경은 stash에 들어가지 않고 사라집니다: {}",
-            "Not stashed: changes of a file marked assume-unchanged would be lost, not stashed: {}",
+            "stash에 넣지 않음: git에 '바뀌지 않은 것으로 보기'(assume-unchanged)로 표시한 파일의 변경은 stash에 들어가지 않고, 다른 변경과 함께 넣으면 git이 되돌려 버립니다: {}",
+            "Not stashed: changes of a file marked assume-unchanged are not put away, and git would reset them together with other changes: {}",
             shown(path)
         ))));
     }
@@ -299,8 +299,8 @@ fn take_loses(
     }))
 }
 
-/// Does the stash have a staged version of a file that is neither in its
-/// commit nor among its changes? `apply` leaves it out.
+/// Is a file staged in the stash, also as deleted, in another way than its
+/// changes have it? `apply` leaves that out.
 fn has_staged_only(
     reader: &Reader,
     repo: &Repo,
@@ -317,7 +317,7 @@ fn has_staged_only(
         stop,
     )?;
     let files: HashMap<_, _> = files.into_iter().map(|c| (c.path, c.new)).collect();
-    let only = |c: &git::Raw| !c.gone() && files.get(&c.path) != Some(&c.new);
+    let only = |c: &git::Raw| files.get(&c.path) != Some(&c.new);
     Ok(staged.iter().any(only))
 }
 
@@ -952,6 +952,32 @@ mod tests {
         assert!(done.kept && done.staged && done.ill.is_none(), "{done:?}");
         assert_eq!(read(d, "a"), "22");
         assert_eq!(list(d).len(), 1);
+    }
+
+    #[test]
+    fn a_deletion_that_was_staged_only_keeps_the_stash() {
+        type Case = (&'static str, bool, fn(&Path));
+        let cases: [Case; 4] = [
+            ("another text", true, |d| {
+                git(d, &["rm", "-q", "--cached", "a"]);
+                write(d, "a", "22\n");
+            }),
+            ("the same text", true, |d| {
+                git(d, &["rm", "-q", "--cached", "a"])
+            }),
+            // the changes have these too
+            ("gone", false, |d| git(d, &["rm", "-q", "a"])),
+            ("moved", false, |d| git(d, &["mv", "a", "c"])),
+        ];
+        for (name, only, make) in cases {
+            let Some(tmp) = one() else { return };
+            let d = tmp.path();
+            make(d);
+            well(carry(d, push("x", false), false));
+            let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+            assert_eq!((done.kept, done.staged), (only, only), "{name}: {done:?}");
+            assert_eq!(list(d).len(), usize::from(only), "{name}");
+        }
     }
 
     #[test]

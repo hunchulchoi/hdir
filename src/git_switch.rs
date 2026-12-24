@@ -450,8 +450,8 @@ fn after(reader: &Reader, repo: &Repo, plan: &Plan, to: &To, ran: Ran, commands:
             if let End::Failed { said, .. } = &mut end {
                 said.push(match kept {
                     true => t(
-                        "바꾼 파일이나 git이 무시하는 파일을 덮어쓰게 되면 전환하지 않습니다. 먼저 커밋하거나 옮기거나, stash 목록(s)에서 a로 넣으세요.",
-                        "There is no switch that would overwrite changed or ignored files. Commit or move them first, or put them away with a in the stashes (s).",
+                        "바꾼 파일이나 git이 무시하는 파일을 덮어쓰게 되면 전환하지 않습니다. 바꾼 파일은 먼저 커밋하거나 stash 목록(s)에서 a로 넣으세요. 무시하는 파일은 stash에 들어가지 않으니 직접 옮기거나 지우세요.",
+                        "There is no switch that would overwrite changed or ignored files. Commit changed files first, or put them away with a in the stashes (s). Ignored files do not go into a stash: move or delete them yourself.",
                     ),
                     false => t(
                         "파일은 이미 바뀌었을 수 있습니다. 변경 목록(g)을 보세요.",
