@@ -206,6 +206,22 @@ pub fn tracked_args(top: &Path, filters: &[String]) -> Vec<OsString> {
     a
 }
 
+/// The files below the folder `path` that are neither tracked nor ignored.
+pub fn untracked_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words([
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ]));
+    let mut only = OsString::from(":(top,literal)");
+    only.push(path);
+    a.push(only);
+    a
+}
+
 /// The content of `oid`, as git stores it (no filter, no textconv).
 pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
@@ -723,6 +739,7 @@ mod tests {
             probe_args(top),
             status_args(top, &filters, &[OsString::from("a b")]),
             tracked_args(top, &filters),
+            untracked_args(top, &filters, OsStr::new("a b/")),
             blob_args(top, &o),
             log_args(top, &o, 400, LOG_PAGE),
             changes_args(top, Some(&oid(B)), &o),

@@ -8,7 +8,7 @@
 //! heed; and hooks that lie in the work tree, or that a link leads to there,
 //! are others after a `switch`.
 //!
-//! Nothing here writes yet.
+//! The writing itself is in [`crate::git_do`].
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -264,6 +264,47 @@ fn shown(settings: &[Setting], top: &Path) -> Vec<String> {
     all
 }
 
+/// `text`, which git, a filter or a hook wrote, without the command lines of
+/// the settings, also the user's own: when one fails, git and the shell name
+/// it as it is written, with what may be a secret. Blocking.
+pub fn without_commands(
+    reader: &Reader,
+    repo: &Repo,
+    text: &str,
+    stop: Stop,
+) -> Result<String, Trouble> {
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    if done.truncated {
+        return Err(unsure(t(
+            "저장소의 설정이 너무 많음",
+            "the repository has too many settings",
+        )));
+    }
+    let mut commands: Vec<String> = gitstat::settings(&done.out)
+        .iter()
+        .filter(|s| is_command(&String::from_utf8_lossy(&s.key)))
+        .filter_map(|s| s.value.as_ref())
+        .map(|v| String::from_utf8_lossy(v).trim().to_string())
+        // (`cat`: nothing to hide, and a word of any text)
+        .filter(|v| v.contains(char::is_whitespace))
+        .collect();
+    // one may be the start of another
+    commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let mut text = text.to_string();
+    for command in &commands {
+        text = text.replace(command.as_str(), &told(command, &repo.top));
+    }
+    // the shell got it with the name of the file in place of `%f`
+    let hidden = t("(값 숨김)", "(value hidden)");
+    for part in commands.iter().flat_map(|c| c.split("%f")) {
+        let part = part.trim();
+        if part.contains(['=', ' ']) {
+            text = text.replace(part, hidden);
+        }
+    }
+    Ok(text)
+}
+
 /// Is the value of `key` a command line git runs?
 fn is_command(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -455,6 +496,30 @@ mod tests {
     use super::*;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::gitstat::testgit::git;
+    use crate::gitstat::{Done, RunError};
+
+    /// An answer that may not be whole is no "nothing would run".
+    #[test]
+    fn an_answer_without_its_end_is_an_error() {
+        let Some(tmp) = repo() else { return };
+        let repo = reader().open(tmp.path(), &|_| true, NEVER).unwrap();
+        let ends = [RunError::NoEnd, RunError::TimedOut, RunError::Missing];
+        for (at, end) in (0..2).flat_map(|at| ends.clone().map(|end| (at, end))) {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let its = end.clone();
+            let run: crate::git_run::Run = std::sync::Arc::new(move |_, _, _| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == at {
+                    return Err(its.clone());
+                }
+                Ok(Done {
+                    code: Some(0),
+                    ..Done::default()
+                })
+            });
+            let got = needs(&Reader::new(run, None), &repo, NEVER);
+            assert_eq!(got.unwrap_err(), end.into(), "{at}");
+        }
+    }
 
     const NEVER: Stop<'static> = &|| false;
 

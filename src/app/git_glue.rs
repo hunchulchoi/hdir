@@ -24,6 +24,29 @@ pub(super) fn default_reader() -> Option<Arc<Reader>> {
     }
 }
 
+/// Add the lines of `names`, each its start and its end on two lines at
+/// most, `most` lines in all; how many of them fit.
+pub(super) fn push_names(
+    message: &mut Vec<String>,
+    names: &[String],
+    room: usize,
+    most: usize,
+) -> usize {
+    let (mut named, mut left) = (0, most);
+    for name in names {
+        let name = crate::compare_view::sanitize(name);
+        let name = crate::dialog::middle(&name, 2 * (room - 2) - 2);
+        let lines = crate::dialog::wrap_line(&name, room - 2);
+        if lines.len() > left {
+            break;
+        }
+        left -= lines.len();
+        named += 1;
+        message.extend(lines.iter().map(|l| format!("  {l}")));
+    }
+    named
+}
+
 impl App {
     /// The pane is on screen: it hides while a log follow has its place.
     fn git_visible(&self) -> bool {
@@ -211,6 +234,8 @@ impl App {
                 self.dialog = Some((dialog, PendingAction::GitEdit(path)));
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
+            Outcome::Write(order) => self.start_git_write(order),
+            Outcome::AskStop => self.ask_git_stop(),
         }
     }
 
@@ -222,6 +247,11 @@ impl App {
         }
     }
 
+    /// How wide a line of a question gets.
+    pub(super) fn question_width(&self) -> usize {
+        usize::from(self.term_width.saturating_sub(8)).clamp(16, 64)
+    }
+
     /// Red, and a bare Enter cancels.
     fn ask_git_trust(&mut self, refused: Refused) {
         let Some((own, seal)) = refused.ask else {
@@ -230,7 +260,7 @@ impl App {
         // the box cuts a line that is too long, and gives up the last ones
         // on a low screen: the names, which are the repository's own words,
         // come after the warning and get few lines
-        let room = usize::from(self.term_width.saturating_sub(8)).clamp(16, 64);
+        let room = self.question_width();
         let mut message: Vec<String> = [
             t(
                 "저장소를 만든 사람을 믿을 때만 여세요. 모르는 키가 하는 일은 알 수 없습니다.",
@@ -251,19 +281,7 @@ impl App {
         .iter()
         .flat_map(|text| crate::dialog::wrap_line(text, room))
         .collect();
-        let (mut named, mut left) = (0, KEY_LINES);
-        for key in &refused.keys {
-            let key = crate::compare_view::sanitize(key);
-            // the start and the end of it, on two lines
-            let key = crate::dialog::middle(&key, 2 * (room - 2) - 2);
-            let lines = crate::dialog::wrap_line(&key, room - 2);
-            if lines.len() > left {
-                break;
-            }
-            left -= lines.len();
-            named += 1;
-            message.extend(lines.iter().map(|l| format!("  {l}")));
-        }
+        let named = push_names(&mut message, &refused.keys, room, KEY_LINES);
         if let Some(more) = refused.keys.len().checked_sub(named).filter(|n| *n > 0) {
             message.push(crate::tr!(
                 "  외 {more}개 (취소하고 창에서 ↑↓로 보기)",

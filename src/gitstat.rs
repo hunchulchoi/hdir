@@ -581,6 +581,21 @@ fn chunks(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Rec
     rx
 }
 
+/// What would make git look at another repository than the one it is told,
+/// or change what the paths of a command mean.
+pub const LEAD_ELSEWHERE: [&str; 10] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
 /// [`run_capture_env`] with `limits` (the time and the output), given up
 /// when `stop` says so, and telling why it did not work. `keep_err`: with
 /// what it says on stderr.
@@ -606,17 +621,6 @@ pub fn run_until(
         // the same for a git that does not know the line above: no protocol
         // at all, also when the user's settings allow one by its name
         .env("GIT_ALLOW_PROTOCOL", "")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        // these change what the paths of a command mean
-        .env_remove("GIT_LITERAL_PATHSPECS")
-        .env_remove("GIT_GLOB_PATHSPECS")
-        .env_remove("GIT_NOGLOB_PATHSPECS")
-        .env_remove("GIT_ICASE_PATHSPECS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(if keep_err {
@@ -624,6 +628,9 @@ pub fn run_until(
         } else {
             Stdio::null()
         });
+    for name in LEAD_ELSEWHERE {
+        cmd.env_remove(name);
+    }
     // its own process group: ending it ends what it started, and the
     // terminal's signals do not reach it (see `preview_hook::kill_live`)
     #[cfg(unix)]
@@ -700,7 +707,7 @@ pub fn run_until(
             _ => {}
         }
     }
-    let end = (Instant::now() + GRACE).min(end);
+    let end = (Instant::now() + SHORT_GRACE).min(end);
     while let Some(errors) = &errors {
         let left = end.saturating_duration_since(Instant::now());
         let Ok(chunk) = errors.recv_timeout(left) else {
@@ -721,8 +728,15 @@ pub fn run_until(
     })
 }
 
-/// How long a pipe is waited for after the process itself is gone.
-const GRACE: Duration = Duration::from_secs(1);
+/// How long the end of the output is waited for after the process itself is
+/// gone, within its time. On a busy computer the thread that reads it comes
+/// late, and a child started at the same moment can hold the pipe a while;
+/// what git leaves running (a monitor of the files) may hold it for ever.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// The same where the answer is there: for what it says of errors, and for
+/// one that goes on writing.
+const SHORT_GRACE: Duration = Duration::from_secs(1);
 
 /// Is the end of the output waited for no more, of a process gone since
 /// `exited`? `end`: when all the time given is over. What has arrived is
@@ -730,7 +744,7 @@ const GRACE: Duration = Duration::from_secs(1);
 /// writing does not hold the answer for ever.
 fn gave_up(now: Instant, exited: Instant, end: Instant, idle: bool) -> bool {
     let over = (exited + GRACE).min(end);
-    now >= over && (idle || now >= over + GRACE)
+    now >= over && (idle || now >= over + SHORT_GRACE)
 }
 
 /// End the process (and its group) and wait for it a little: a process stuck
@@ -1465,22 +1479,45 @@ mod tests {
     #[test]
     fn a_stray_child_holding_the_pipe_does_not_hold_the_answer_up() {
         let start = Instant::now();
-        let args = [os("-c"), os("sleep 8 & echo hi")];
-        let limits = (Duration::from_secs(5), 1000);
+        let args = [os("-c"), os("sleep 60 & echo hi")];
+        let limits = (Duration::from_secs(50), 1000);
         let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
         // nobody knows whether that was all
         assert_eq!(r, Err(RunError::NoEnd));
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            start.elapsed()
-        );
+        let took = start.elapsed();
+        assert!((GRACE..Duration::from_secs(45)).contains(&took), "{took:?}");
         // the wait for the end is within the limit too
         let start = Instant::now();
         let limits = (Duration::from_millis(400), 1000);
         let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
         assert!(matches!(r, Err(RunError::NoEnd | RunError::TimedOut)));
         assert!(start.elapsed() < Duration::from_millis(900));
+        // nor does it hold one up that nobody waits for any more
+        let start = Instant::now();
+        let limits = (Duration::from_secs(50), 1000);
+        let stop = || start.elapsed() > Duration::from_millis(500);
+        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &stop);
+        assert_eq!(r, Err(RunError::Stopped));
+        assert!(start.elapsed() < Duration::from_secs(40));
+    }
+
+    /// A busy computer, or a child that lives a little longer: the answer is
+    /// whole all the same.
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_an_answer_may_come_two_seconds_late() {
+        let args = [os("-c"), os("sleep 2 & echo hi")];
+        let limits = (Duration::from_secs(50), 1000);
+        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
+        let done = r.unwrap();
+        assert_eq!((done.code, &done.out[..]), (Some(0), &b"hi\n"[..]));
+        // what it says of an error is not waited for that long: the answer
+        // is there
+        let start = Instant::now();
+        let args = [os("-c"), os("sleep 60 >/dev/null & echo hi")];
+        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
+        assert_eq!(r.unwrap().out, b"hi\n");
+        assert!(start.elapsed() < Duration::from_secs(40));
     }
 
     #[cfg(unix)]
@@ -2829,9 +2866,9 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         // git ended at 900 of 1000: at the limit there is still something
         assert!(!gave_up(at(1000), at(900), at(1000), false));
         assert!(gave_up(at(1000), at(900), at(1000), true));
-        // with time left, a second after its end
-        assert!(!gave_up(at(1000), at(100), at(9000), true));
-        assert!(gave_up(at(1100), at(100), at(9000), true));
+        // with time left, five seconds after its end
+        assert!(!gave_up(at(5000), at(100), at(9000), true));
+        assert!(gave_up(at(5100), at(100), at(9000), true));
         // a stray child that goes on writing does not hold it for ever
         assert!(!gave_up(at(1999), at(900), at(1000), false));
         assert!(gave_up(at(2000), at(900), at(1000), false));

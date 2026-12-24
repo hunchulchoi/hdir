@@ -4,7 +4,7 @@
 //! repository cannot be shown. Nothing here changes a repository or runs a
 //! program it names; see `docs/git.md`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -222,12 +222,16 @@ fn shown(s: &str) -> String {
 
 /// The line of git's stderr that tells why.
 fn reason(done: &Done) -> String {
-    let err = String::from_utf8_lossy(&done.err);
+    reason_in(&done.err, done.code)
+}
+
+pub(crate) fn reason_in(err: &[u8], code: Option<i32>) -> String {
+    let err = String::from_utf8_lossy(err);
     let mut lines = err.lines().map(str::trim).filter(|l| !l.is_empty());
     let told = lines
         .clone()
         .find_map(|l| l.strip_prefix("fatal: ").or(l.strip_prefix("error: ")));
-    match (told.or_else(|| lines.next()), done.code) {
+    match (told.or_else(|| lines.next()), code) {
         (Some(line), _) => shown(line),
         (None, Some(code)) => crate::tr!("종료 코드 {code}", "exit code {code}"),
         (None, None) => t("신호로 끝남", "ended by a signal").into(),
@@ -470,6 +474,28 @@ impl Reader {
         })
     }
 
+    /// How many of `paths` git would have downloaded to read them.
+    pub fn away(&self, repo: &Repo, paths: &[OsString], stop: Stop) -> Result<usize, Trouble> {
+        if !repo.synced {
+            return Ok(0);
+        }
+        let mut listed = Vec::new();
+        for path in paths {
+            listed.extend_from_slice(&crate::platform::os_bytes(path));
+            listed.push(0);
+        }
+        let away = self.asked(stop, |ask, b| {
+            gitcloud::tracked_away(&repo.top, &listed, 0, ask, b)
+        })?;
+        Ok(away.len())
+    }
+
+    /// Asks for the files of the folder `path` that are not tracked, one
+    /// that is a repository as itself, with a `/`.
+    pub fn untracked_args(&self, repo: &Repo, path: &OsStr) -> Vec<OsString> {
+        git::untracked_args(&repo.top, &repo.filters, path)
+    }
+
     /// `count` commits from `tip` back, after the first `skip`.
     pub fn log(
         &self,
@@ -632,10 +658,20 @@ pub(crate) mod testrepo {
         let run = run_with(alone());
         // time for a busy computer
         let patient: Run = Arc::new(move |args, limits, stop| {
-            let time = limits.time * 4;
+            let time = limits.time.max(Duration::from_secs(60));
             run(args, Limits { time, ..limits }, stop)
         });
         Reader::new(patient, None)
+    }
+
+    /// [`reader`] in a synced folder, where `away` is not downloaded.
+    pub fn reader_away(away: &'static str) -> Reader {
+        let ask = Ask {
+            synced: Arc::new(|_| true),
+            away: Arc::new(move |p| p.ends_with(away)),
+            listed: None,
+        };
+        Reader::new(run_with(alone()), Some(ask))
     }
 
     /// [`reader`] with `config` as the user's own settings.
