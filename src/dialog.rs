@@ -1148,6 +1148,21 @@ mod tests {
     const HIGHLIGHT: Color = Color::Rgb(0xFF, 0x55, 0x55);
 
     #[test]
+    fn a_letter_in_brackets_is_the_buttons_shortcut() {
+        let options = ["건너뛰기(s)", "모두 건너뛰기", "덮어쓰기(o)"]
+            .map(String::from)
+            .to_vec();
+        let mut d = Dialog::choice("t", vec![], options);
+        for (c, want) in [('s', 0), ('S', 0), ('o', 2)] {
+            assert_eq!(d.handle_key(ch(c)), DialogResult::Chosen(want), "{c}");
+        }
+        // a button without one has no key, not even its first syllable
+        for c in ['모', '건', '덮', '(', ')'] {
+            assert_eq!(d.handle_key(ch(c)), DialogResult::Pending, "{c}");
+        }
+    }
+
+    #[test]
     fn a_no_wrap_choice_stops_at_both_ends() {
         let mut d =
             Dialog::choice_with_default("t", vec![], vec!["a".into(), "b".into()], 0).no_wrap();

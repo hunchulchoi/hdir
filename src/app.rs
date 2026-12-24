@@ -1370,17 +1370,18 @@ struct ListPos {
     row: usize,
 }
 
-/// The answer key is not taken again this long after it answered...
-const ANSWER_AGAIN: Duration = Duration::from_secs(1);
-/// ...nor while it keeps arriving with gaps shorter than this.
-const HELD_GAP: Duration = Duration::from_millis(600);
+/// A held key starts to repeat within this long of being pressed...
+const REPEAT_DELAY: Duration = Duration::from_millis(600);
+/// ...and then keeps coming with gaps shorter than this.
+const REPEAT_GAP: Duration = Duration::from_millis(200);
 
 /// The key that answered a job's question.
 struct HeldAnswer {
     code: KeyCode,
-    answered: Instant,
-    /// Its latest arrival; `None` once another key came.
-    last: Option<Instant>,
+    /// When it last arrived: the answer itself, or a repeat since.
+    last: Instant,
+    /// A repeat has been seen: the next one must follow closely.
+    repeating: bool,
 }
 
 /// What a key means to the job question on screen.
@@ -2033,6 +2034,9 @@ pub struct App {
     /// A question that opened by itself ignores keys for this long.
     pub ask_guard: Duration,
     ask_ignore_until: Option<Instant>,
+    /// Enter is not heard before this: a letter has just moved the choice.
+    /// Unlike the guard above, nothing pushes it back.
+    ask_enter_after: Option<Instant>,
     /// A question nobody asked for opens by itself once no key has come for
     /// this long on a calm screen (`None`: never).
     pub ask_idle: Option<Duration>,
@@ -2677,6 +2681,7 @@ impl App {
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
             ask_ignore_until: None,
+            ask_enter_after: None,
             ask_idle: None,
             last_input: None,
             ask_put_aside: false,
@@ -6795,20 +6800,23 @@ impl App {
     /// A key arrived: is it still the one that answered a job's question?
     fn note_held(&mut self, code: KeyCode) {
         self.ask_repeat = false;
-        let now = (self.mono)();
-        let Some(held) = &mut self.ask_held else {
+        // another key in between: it was let go
+        let Some(held) = self.ask_held.take().filter(|h| h.code == code) else {
             return;
         };
-        if held.code != code {
-            held.last = None;
-            return;
-        }
-        let since = |at: Instant| now.saturating_duration_since(at);
-        if since(held.answered) < ANSWER_AGAIN || held.last.is_some_and(|at| since(at) < HELD_GAP) {
-            held.last = Some(now);
-            self.ask_repeat = !self.ask_guard.is_zero();
+        let now = (self.mono)();
+        let gap = if held.repeating {
+            REPEAT_GAP
         } else {
-            self.ask_held = None;
+            REPEAT_DELAY
+        };
+        if now.saturating_duration_since(held.last) < gap {
+            self.ask_repeat = !self.ask_guard.is_zero();
+            self.ask_held = Some(HeldAnswer {
+                code,
+                last: now,
+                repeating: true,
+            });
         }
     }
 
@@ -16004,8 +16012,8 @@ impl App {
             let now = (self.mono)();
             self.ask_held = Some(HeldAnswer {
                 code: key.code,
-                answered: now,
-                last: Some(now),
+                last: now,
+                repeating: false,
             });
         }
         self.open_pending_conflict();
@@ -16025,10 +16033,6 @@ impl App {
     /// itself after a pause (and its follow-ups) it only moves the choice.
     /// Esc is "later", never "cancel".
     fn question_key(&mut self, key: &KeyEvent) -> QuestionKey {
-        // a key the terminal calls held never answers
-        if key.kind == KeyEventKind::Repeat {
-            return QuestionKey::Swallow;
-        }
         let now = (self.mono)();
         let mapped = self.dialog_key(*key);
         let chord = mapped
@@ -16065,8 +16069,12 @@ impl App {
         {
             return QuestionKey::Elsewhere;
         }
-        // (where no repeat is reported, the timing tells)
-        if self.ask_repeat {
+        // a held key never decides: the terminal says that it is held, or
+        // (where no repeat is reported) the timing tells
+        let decides = matches!(mapped.code, KeyCode::Enter | KeyCode::Esc) || answer_letter;
+        let too_soon =
+            mapped.code == KeyCode::Enter && self.ask_enter_after.is_some_and(|u| now < u);
+        if self.ask_repeat || too_soon || (decides && key.kind == KeyEventKind::Repeat) {
             return QuestionKey::Swallow;
         }
         let typing = matches!(mapped.code, KeyCode::Char(_)) && !answer_letter;
@@ -16086,7 +16094,7 @@ impl App {
             // one letter is too little to overwrite on: Enter answers, and
             // not one that comes with it
             *selected = i;
-            self.ask_ignore_until = (!len.is_zero()).then(|| now + len);
+            self.ask_enter_after = (!len.is_zero()).then(|| now + len);
             return QuestionKey::Swallow;
         }
         QuestionKey::Dialog
@@ -43903,7 +43911,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app);
             for letter in ['o', 'o', 's'] {
-                advance(1100); // a person reading the question
+                advance(700); // a person reading the question
                 press(&mut app, KeyCode::Char(letter));
                 let start = Instant::now();
                 while app.job.is_some() && app.dialog.is_none() {

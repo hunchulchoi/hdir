@@ -268,7 +268,7 @@ fn a_large_extraction_has_its_own_wording() {
                 d => panic!("{d:?}"),
             }
             let esc = if lang == Lang::Ko {
-                "Esc: 나중에 답하기"
+                "나중에 답하기(Esc)"
             } else {
                 "Esc: answer later"
             };
@@ -298,7 +298,7 @@ fn keys_typed_ahead_are_swallowed_for_the_whole_guard_then_enter_skips() {
 #[test]
 fn esc_only_puts_an_auto_opened_question_aside() {
     for (lang, want) in [
-        (Lang::Ko, "Esc: 나중에 답하기"),
+        (Lang::Ko, "나중에 답하기(Esc)"),
         (Lang::En, "Esc: answer later"),
     ] {
         with_lang(lang, || {
@@ -367,7 +367,7 @@ fn a_letter_only_moves_the_choice_of_an_auto_opened_question() {
     advance(GUARD + 1);
     press(&mut app, KeyCode::Char('o'));
     assert!(conflict_open(&app), "o alone does not overwrite");
-    assert_eq!(selected(&app), "Overwrite");
+    assert_eq!(selected(&app), "덮어쓰기(o)");
     assert_eq!(dst_a(&tmp), "OLD");
     advance(GUARD + 1);
     press(&mut app, KeyCode::Enter);
@@ -697,21 +697,38 @@ fn a_held_enter_does_not_answer_the_next_question() {
         press(&mut app, KeyCode::Enter);
     }
     assert!(conflict_open(&app), "still held");
-    advance(550);
-    press(&mut app, KeyCode::Enter);
-    assert!(conflict_open(&app), "still arriving within 0.6 s");
-    advance(700);
+    // let go, and pressed again
+    advance(250);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
 }
 
 #[test]
-fn the_same_key_does_not_answer_within_a_second_of_the_last_answer() {
+fn a_key_repeating_fast_never_answers() {
     let (_tmp, mut app) = a_follow_up_after_enter();
-    advance(900);
+    for _ in 0..170 {
+        advance(30);
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(conflict_open(&app), "five seconds of it");
+    finish(&mut app);
+}
+
+#[test]
+fn someone_tapping_enter_is_ignored_once_at_most() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(400);
     press(&mut app, KeyCode::Enter);
-    assert!(conflict_open(&app));
-    advance(700);
+    assert!(conflict_open(&app), "it could be the first repeat");
+    advance(400);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+}
+
+#[test]
+fn the_same_key_answers_at_once_after_the_repeat_delay() {
+    let (_tmp, mut app) = a_follow_up_after_enter();
+    advance(650);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
 }
@@ -752,6 +769,45 @@ fn a_key_the_terminal_calls_a_repeat_never_answers() {
         }
         finish(&mut app);
     }
+}
+
+fn repeat(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new_with_kind(
+        code,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+}
+
+#[test]
+fn a_repeat_of_a_key_that_decides_nothing_does_what_it_does() {
+    let (_tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(5000);
+    repeat(&mut app, KeyCode::Right);
+    assert_eq!(selected(&app), "모두 건너뛰기");
+    let side = app.active;
+    repeat(&mut app, KeyCode::Tab);
+    assert!(app.dialog.is_none(), "not for this question");
+    assert_ne!(app.active, side);
+    finish(&mut app);
+}
+
+#[test]
+fn an_ignored_enter_does_not_lengthen_the_wait_after_a_letter() {
+    let (tmp, mut app) = another_job_asks();
+    pause(&mut app);
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('o'));
+    for wait in [100, 200] {
+        advance(wait);
+        press(&mut app, KeyCode::Enter);
+        assert!(conflict_open(&app), "too soon");
+    }
+    advance(GUARD - 300);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert_eq!(dst_a(&tmp), "A");
 }
 
 #[test]
@@ -798,4 +854,66 @@ fn the_focus_moved_to_a_tool_window_holds_a_confirmed_jobs_question() {
     app.tick();
     assert!(app.dialog.is_none(), "not over the window");
     finish(&mut app);
+}
+
+const KO_BUTTONS: [&str; 5] = [
+    "건너뛰기(s)",
+    "모두 건너뛰기",
+    "취소(c)",
+    "덮어쓰기(o)",
+    "모두 덮어쓰기",
+];
+const EN_BUTTONS: [&str; 5] = ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"];
+
+#[test]
+fn every_button_of_the_overwrite_question_is_whole_at_40_and_80_columns() {
+    for (lang, buttons, esc) in [
+        (Lang::Ko, KO_BUTTONS, "나중에 답하기(Esc)"),
+        (Lang::En, EN_BUTTONS, "Esc: answer later"),
+    ] {
+        with_lang(lang, || {
+            let (_tmp, mut app) = another_job_asks();
+            pause(&mut app);
+            for mode in [Mode::Classic, Mode::Dev] {
+                app.mode = mode;
+                for width in [40, 80] {
+                    let text = draw_text(&mut app, width, 24);
+                    for b in buttons {
+                        let whole = format!("[ {b} ]");
+                        assert!(text.contains(&whole), "{width}: {whole}\n{text}");
+                    }
+                    assert!(text.contains(esc), "{width}: {text}");
+                }
+            }
+            finish(&mut app);
+        });
+    }
+}
+
+#[test]
+fn the_letters_stay_what_they_were_on_the_korean_screen() {
+    with_lang(Lang::Ko, || {
+        for (letter, after) in [('s', "OLD"), ('o', "A"), ('c', "OLD"), ('O', "A")] {
+            let (tmp, mut app) = another_job_asks();
+            open_from_the_list(&mut app);
+            press(&mut app, KeyCode::Char(letter));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), after, "{letter}");
+        }
+    });
+}
+
+#[test]
+fn hangul_from_a_two_set_keyboard_still_gets_the_notice() {
+    with_lang(Lang::Ko, || {
+        for jamo in ['ㄴ', 'ㅐ', '모'] {
+            let (tmp, mut app) = another_job_asks();
+            open_from_the_list(&mut app);
+            press(&mut app, KeyCode::Char(jamo));
+            assert!(app.hangul_notice.is_some(), "{jamo}");
+            assert!(conflict_open(&app), "{jamo}");
+            assert_eq!(dst_a(&tmp), "OLD", "{jamo}");
+            finish(&mut app);
+        }
+    });
 }
