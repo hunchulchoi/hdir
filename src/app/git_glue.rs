@@ -278,7 +278,18 @@ impl App {
 
     /// Take what the worker sent; true when something changed.
     pub(super) fn tick_git(&mut self) -> bool {
-        self.git.as_mut().is_some_and(GitPane::tick)
+        let Some(pane) = self.git.as_mut() else {
+            return false;
+        };
+        let changed = pane.tick();
+        // it was for the pane as it was: not over a window opened since, nor
+        // with the keys elsewhere
+        if self.windows_but_git() != 0 || !self.git_takes_keys() {
+            self.git.as_mut().into_iter().for_each(GitPane::drop_late);
+        } else if let Some(out) = self.git.as_mut().and_then(GitPane::take_late) {
+            self.git_outcome(out);
+        }
+        changed
     }
 
     /// Where the pane is drawn this frame: full screen, the half beside the

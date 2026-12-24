@@ -232,7 +232,7 @@ pub fn log_args(top: &Path, tip: &Oid, skip: usize, count: usize) -> Vec<OsStrin
     let mut a = read_args(top, &[]);
     a.extend(words(["log", "-z"]));
     a.extend(words(PLAIN_LOG));
-    a.push("--format=%H%x00%P%x00%an%x00%at%x00%s".into());
+    a.push("--format=%H%x00%P%x00%at%x00%an%x00%s".into());
     a.push(format!("--max-count={count}").into());
     a.push(format!("--skip={skip}").into());
     a.extend(words([tip.as_str(), "--"]));
@@ -507,25 +507,48 @@ fn oids(b: &[u8]) -> Vec<Oid> {
 }
 
 /// `out` in groups of `N` fields; a group that is not whole is left out.
-fn groups<const N: usize>(out: &[u8], cut: bool) -> Vec<[&[u8]; N]> {
+/// The free text comes last in one. Should it hold a NUL (no git was seen
+/// to give one out), what is behind that is passed over up to where a group
+/// `starts`.
+fn groups<const N: usize>(
+    out: &[u8],
+    cut: bool,
+    starts: fn(&[&[u8]; N]) -> bool,
+) -> Vec<[&[u8]; N]> {
     let all: Vec<&[u8]> = records(out, cut).collect();
-    all.as_chunks::<N>().0.to_vec()
+    let mut left = &all[..];
+    let mut found = Vec::new();
+    while let Some(group) = left.first_chunk::<N>() {
+        let whole = starts(group);
+        if whole {
+            found.push(*group);
+        }
+        left = &left[if whole { N } else { 1 }..];
+    }
+    found
+}
+
+/// A hash, or several with a space between, or none.
+fn are_oids(b: &[u8]) -> bool {
+    b.is_empty() || b.split(|b| *b == b' ').all(|one| Oid::parse(one).is_some())
 }
 
 pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
-    groups(out, cut)
-        .into_iter()
-        .filter_map(|[oid, parents, author, time, subject]| {
-            Some(Commit {
-                oid: Oid::parse(oid)?,
-                parents: oids(parents),
-                author: one_line(author),
-                // (left out, the page would look like the last one)
-                time: number(time).unwrap_or(0),
-                subject: one_line(subject),
-            })
+    groups(out, cut, |[oid, parents, _, _, _]| {
+        Oid::parse(oid).is_some() && are_oids(parents)
+    })
+    .into_iter()
+    .filter_map(|[oid, parents, time, author, subject]| {
+        Some(Commit {
+            oid: Oid::parse(oid)?,
+            parents: oids(parents),
+            author: one_line(author),
+            // (left out, the page would look like the last one)
+            time: number(time).unwrap_or(0),
+            subject: one_line(subject),
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// What is said of a commit, one line of it: git makes one of the whole
@@ -655,21 +678,23 @@ pub struct Stash {
 }
 
 pub fn parse_stashes(out: &[u8], cut: bool) -> Vec<Stash> {
-    groups(out, cut)
-        .into_iter()
-        .filter_map(|[place, oid, parents, time, message]| {
-            let mut parents = oids(parents).into_iter();
-            Some(Stash {
-                place: text(place),
-                oid: Oid::parse(oid)?,
-                base: parents.next()?,
-                // the second is the index
-                untracked: parents.nth(1),
-                time: number(time).unwrap_or(0),
-                message: one_line(message),
-            })
+    groups(out, cut, |[place, oid, parents, _, _]| {
+        place.starts_with(b"stash@{") && Oid::parse(oid).is_some() && are_oids(parents)
+    })
+    .into_iter()
+    .filter_map(|[place, oid, parents, time, message]| {
+        let mut parents = oids(parents).into_iter();
+        Some(Stash {
+            place: text(place),
+            oid: Oid::parse(oid)?,
+            base: parents.next()?,
+            // the second is the index
+            untracked: parents.nth(1),
+            time: number(time).unwrap_or(0),
+            message: one_line(message),
         })
-        .collect()
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -962,8 +987,8 @@ mod tests {
         for empty in [parse_status(b"", false), parse_status(b"", true)] {
             assert!(empty.items.is_empty());
         }
-        let mut log = z(&[A, "", "me", "1", "first", B, "", "me"]);
-        log.extend(b"2");
+        let mut log = z(&[A, "", "1", "me", "first", B, "", "2"]);
+        log.extend(b"m");
         assert_eq!(parse_log(&log, true).len(), 1);
     }
 
@@ -991,18 +1016,18 @@ mod tests {
         let out = z(&[
             C,
             &two,
-            "김 철수",
             "1700000000",
+            "김 철수",
             "병합",
             B,
             A,
-            "a",
             "2",
+            "a",
             "",
             A,
             "",
-            "",
             "1",
+            "",
             "처음",
         ]);
         let log = parse_log(&out, false);
@@ -1015,8 +1040,30 @@ mod tests {
         assert_eq!((log[1].subject.as_str(), log[1].parents.len()), ("", 1));
         assert!(log[2].parents.is_empty());
         assert!(parse_log(b"", false).is_empty());
+        // a field too many, of a text that holds a NUL: the next is itself
+        let torn = z(&[A, "", "1", "me", "one", "two", "", B, A, "2", "me", "whole"]);
+        let log = parse_log(&torn, false);
+        let told: Vec<&str> = log.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(told, ["one", "whole"]);
+        assert_eq!((log[1].oid.clone(), log[1].time), (oid(B), 2));
+        let torn = z(&[
+            "stash@{0}",
+            A,
+            B,
+            "1",
+            "one",
+            "two",
+            "stash@{1}",
+            B,
+            A,
+            "2",
+            "x",
+        ]);
+        let all = parse_stashes(&torn, false);
+        let told: Vec<&str> = all.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(told, ["one", "x"]);
         // git tells no time when it cannot read the date of a commit
-        let odd = parse_log(&z(&[A, "", "a", "", "odd date"]), false);
+        let odd = parse_log(&z(&[A, "", "", "a", "odd date"]), false);
         assert_eq!((odd.len(), odd[0].time), (1, 0));
     }
 
