@@ -907,6 +907,7 @@ const MENU_ALIASES: usize = 20;
 const MENU_PALETTE: usize = 21;
 const MENU_PURGE: usize = 22;
 const MENU_PLACES: usize = 23;
+const MENU_SUBSHELL: usize = 24;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -1069,7 +1070,8 @@ pub type Uploader =
 
 /// A command line command waiting for the main loop to suspend the TUI.
 struct ShellJob {
-    cmd: String,
+    /// The command line; `None` opens the shell itself (HDIR-349).
+    cmd: Option<String>,
     cwd: PathBuf,
     /// Set for a remote panel: the command runs there over `ssh -t`.
     session: Option<Arc<RemoteSession>>,
@@ -1836,9 +1838,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-            | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | CopyPathMenu => {
-                Some(ArchiveBlock::Unsupported)
-            }
+            | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | Subshell
+            | CopyPathMenu => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -3229,6 +3230,7 @@ impl App {
             crate::i18n::t("영구 삭제 (Shift+F8)", "Delete permanently (Shift+F8)").to_string(),
         );
         items.push(crate::i18n::t("드라이브·서버", "Drives & servers").to_string());
+        items.push(crate::i18n::t("셸 열기 (\\ !)", "Open a shell here (\\ !)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -6643,6 +6645,7 @@ impl App {
                     }
                     MENU_PURGE => self.panel_action(Action::DeletePermanent),
                     MENU_PLACES => self.panel_action(Action::Locations),
+                    MENU_SUBSHELL => self.panel_action(Action::Subshell),
                     _ => {}
                 }
             }
@@ -8703,7 +8706,7 @@ impl App {
             return;
         }
         self.pending_shell = Some(ShellJob {
-            cmd: cmd.to_string(),
+            cmd: Some(cmd.to_string()),
             cwd,
             session: None,
         });
@@ -8720,7 +8723,7 @@ impl App {
         match cmdline::parse_cd(cmd, Some(Path::new("~"))) {
             None => {
                 self.pending_shell = Some(ShellJob {
-                    cmd: cmd.to_string(),
+                    cmd: Some(cmd.to_string()),
                     cwd,
                     session: Some(session),
                 });
@@ -9281,6 +9284,11 @@ impl App {
         if self.truecolor { t } else { t.to_256() }
     }
 
+    /// The queued one is the shell itself (HDIR-349), not a command line.
+    pub fn has_pending_subshell(&self) -> bool {
+        self.has_pending_shell() && self.pending_shell.as_ref().is_some_and(|j| j.cmd.is_none())
+    }
+
     pub fn has_pending_shell(&self) -> bool {
         self.pending_shell.is_some() && self.terminal_free()
     }
@@ -9296,6 +9304,10 @@ impl App {
         let Some(job) = self.pending_shell.take() else {
             return;
         };
+        let Some(cmd) = job.cmd else {
+            self.run_subshell(job.cwd, job.session, suspend);
+            return;
+        };
         let launcher = Arc::clone(&self.launcher);
         // A remote command runs through the local `ssh`; the local process
         // has no meaningful cwd of its own.
@@ -9304,14 +9316,11 @@ impl App {
                 remote::remote_shell_argv(
                     &s.target,
                     &crate::platform::remote_bytes(job.cwd.as_os_str()),
-                    &job.cmd,
+                    &cmd,
                 ),
                 PathBuf::from("."),
             ),
-            None => (
-                cmdline::shell_argv(&self.shell_path, &job.cmd),
-                job.cwd.clone(),
-            ),
+            None => (cmdline::shell_argv(&self.shell_path, &cmd), job.cwd.clone()),
         };
         let mut result: Result<i32, String> =
             Err(crate::i18n::t("실행되지 않음", "Not run").into());
@@ -9329,14 +9338,198 @@ impl App {
         if let Err(e) = &result
             && outcome.is_ok()
         {
-            self.tell_not_started(&job.cmd, e);
+            self.tell_not_started(&cmd, e);
         }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
             (Ok(_), Ok(code)) => {
-                crate::tr!("종료 코드 {code}: {}", "Exit code {code}: {}", job.cmd)
+                crate::tr!("종료 코드 {code}: {}", "Exit code {code}: {}", cmd)
             }
-            (Ok(_), Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.cmd),
+            (Ok(_), Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", cmd),
+        });
+    }
+
+    /// The second half of [`open_subshell`](Self::open_subshell), with the
+    /// TUI down: no key prompt after it, and what the shell ends with is that
+    /// of its last command, so it is not told.
+    fn run_subshell(
+        &mut self,
+        cwd: PathBuf,
+        session: Option<Arc<RemoteSession>>,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let os = launcher::TargetOs::current();
+        let launcher = Arc::clone(&self.launcher);
+        let (argv, run_cwd) = match &session {
+            Some(s) => (
+                remote::remote_login_shell_argv(
+                    &s.target,
+                    &crate::platform::remote_bytes(cwd.as_os_str()),
+                ),
+                PathBuf::from("."),
+            ),
+            None => (
+                crate::subshell::local_argv(&self.shell_path, os),
+                cwd.clone(),
+            ),
+        };
+        let mut env = vec![(OsString::from(crate::subshell::ENV), OsString::from("1"))];
+        // a folder reached through a link keeps its spelling in the shell
+        if cfg!(unix) && session.is_none() {
+            env.push(("PWD".into(), cwd.clone().into_os_string()));
+        }
+        let fallback = match session {
+            Some(_) => None,
+            None => crate::subshell::fallback_argv(&self.shell_path, os),
+        };
+        let kind = match session {
+            // the server's shell is taken for a POSIX one
+            Some(_) => cmdline::ShellKind::Posix,
+            None => cmdline::shell_kind(&self.shell_path),
+        };
+        let banner = crate::subshell::banner(kind, !self.blockers().is_empty());
+        let discard = Arc::clone(&self.discard_input);
+        let local = session.is_none();
+        let mut gone = false;
+        let mut result: Result<i32, String> =
+            Err(crate::i18n::t("실행되지 않음", "Not run").into());
+        let outcome = suspend(&mut || {
+            launcher.say(&banner);
+            // typed ahead at hdir: no command for the shell
+            discard();
+            let mut r =
+                crate::term::keeping_the_terminal(|| launcher.run_subshell(&argv, &run_cwd, &env));
+            if r.is_err()
+                && let Some(argv) = &fallback
+            {
+                r = crate::term::keeping_the_terminal(|| {
+                    launcher.run_subshell(argv, &run_cwd, &env)
+                });
+            }
+            // typed or pasted beyond `exit`: no keys for hdir
+            discard();
+            // asked here, with the screen down: a drive that does not answer
+            // has held up the start already
+            gone = r.is_err() && local && !run_cwd.is_dir();
+            let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
+            result = r;
+            out
+        });
+        self.reload_git();
+        self.reload_both();
+        let program = argv[0].to_string_lossy().into_owned();
+        if let Err(e) = &result
+            && outcome.is_ok()
+            && !gone
+        {
+            self.tell_not_started(&program, e);
+        }
+        self.status = match (outcome, result, session) {
+            (Err(e), ..) => Some(crate::tr!(
+                "터미널 복귀 실패: {e}",
+                "Terminal restore failed: {e}"
+            )),
+            (_, Err(_), _) if gone => {
+                let dir = crate::compare_view::sanitize(&cwd.to_string_lossy());
+                Some(crate::tr!(
+                    "폴더가 없음: {dir}",
+                    "The folder is gone: {dir}"
+                ))
+            }
+            (_, Err(e), _) => Some(crate::tr!("오류: {program}: {e}", "Error: {program}: {e}")),
+            // ssh's own failure, or the shell's last command: the master
+            // tells them apart
+            (_, Ok(255), Some(s)) if remote::uses_master(&s.target) && !s.revive() => {
+                Some(disconnected_msg().into())
+            }
+            _ => None,
+        };
+    }
+
+    /// The user's own shell in the active panel's folder (HDIR-349). A job's
+    /// question that waits is shown first; a front end without a terminal
+    /// opens a new one instead.
+    fn open_subshell(&mut self) {
+        if self.trash_views[self.active].is_some() {
+            self.say_no_shell_in_trash();
+            return;
+        }
+        if (self.pending_conflict.is_some() || self.pending_large.is_some())
+            && let Some(id) = self.job.as_ref().map(|j| j.id)
+        {
+            self.ask_put_aside = false;
+            self.ask_wanted = Some(id);
+            self.open_pending_conflict();
+            return;
+        }
+        let panel = self.active_panel();
+        let remote = panel.location.session().cloned();
+        if self.batch_login {
+            if remote.is_some() {
+                self.status = Some(
+                    crate::i18n::t(
+                        "GUI에서는 서버 셸을 아직 열 수 없음",
+                        "The GUI cannot open a shell on a server yet",
+                    )
+                    .into(),
+                );
+            } else {
+                self.open_in_terminal();
+            }
+            return;
+        }
+        if panel.location.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "검색 결과 목록에서는 셸을 열 수 없음",
+                    "Cannot open a shell on a search result list",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cwd = panel.cwd.clone();
+        match &remote {
+            Some(s) if !s.is_alive() => {
+                self.status = Some(disconnected_msg().into());
+                return;
+            }
+            Some(_) => {}
+            None => {
+                if let Err(why) = crate::platform::plain_only(&cwd) {
+                    self.status = Some(why);
+                    return;
+                }
+            }
+        }
+        self.pending_shell = Some(ShellJob {
+            cmd: None,
+            cwd,
+            session: remote,
+        });
+    }
+
+    /// The trash view shows no folder a shell could be in.
+    fn say_no_shell_in_trash(&mut self) {
+        self.status = Some(
+            crate::i18n::t(
+                "휴지통에서는 셸을 열 수 없음",
+                "Cannot open a shell in the trash",
+            )
+            .into(),
+        );
+    }
+
+    /// hdir was started inside a shell that hdir opened (`value` of
+    /// [`crate::subshell::ENV`]): said once, in the status line.
+    pub fn note_subshell(&mut self, value: Option<OsString>) {
+        if value.is_none_or(|v| v.is_empty()) {
+            return;
+        }
+        let notice = crate::subshell::nested_notice();
+        self.status = Some(match self.status.take() {
+            Some(said) => format!("{said} · {notice}"),
+            None => notice.to_string(),
         });
     }
 
@@ -9740,6 +9933,7 @@ impl App {
             Action::CompareChecksum => self.start_checksum_compare(),
             Action::OpenIde => self.open_in_ide(),
             Action::OpenTerminal => self.open_in_terminal(),
+            Action::Subshell => self.open_subshell(),
             Action::CopyPathMenu => self.open_copy_path_menu(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
@@ -15921,6 +16115,7 @@ impl App {
             }
             // Already in the trash view.
             Action::TrashView => {}
+            Action::Subshell => self.say_no_shell_in_trash(),
             Action::JobList => self.open_job_list(),
             // its commands are the panel's; here Copy restores and Delete
             // purges, so the palette's labels would mislead
@@ -18708,6 +18903,7 @@ mod tests {
                 "명령 팔레트 (Ctrl+E)",
                 "영구 삭제 (Shift+F8)",
                 "드라이브·서버",
+                "셸 열기 (\\ !)",
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -18941,7 +19137,7 @@ mod tests {
             listed: true,
         });
         app.pending_shell = Some(ShellJob {
-            cmd: "ls".into(),
+            cmd: Some("ls".into()),
             cwd: cwd.clone(),
             session: None,
         });
@@ -20387,7 +20583,7 @@ mod tests {
                 listed: true,
             });
             app.pending_shell = Some(ShellJob {
-                cmd: "ls".into(),
+                cmd: Some("ls".into()),
                 cwd: PathBuf::from("."),
                 session: None,
             });
@@ -20624,7 +20820,7 @@ mod tests {
                 listed: true,
             });
             app.pending_shell = Some(ShellJob {
-                cmd: "ls".into(),
+                cmd: Some("ls".into()),
                 cwd: PathBuf::from("."),
                 session: None,
             });
@@ -28066,7 +28262,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PLACES + 1);
+            assert_eq!(items.len(), MENU_SUBSHELL + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -28373,7 +28569,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_PLACES + 1);
+            assert_eq!(menu_items(&app).len(), MENU_SUBSHELL + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -28516,7 +28712,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_PLACES + 1);
+            assert_eq!(menu_items(&app).len(), MENU_SUBSHELL + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -34963,7 +35159,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         pub(super) struct FakeSsh {
-            master_up: AtomicBool,
+            pub(super) master_up: AtomicBool,
             pub(super) auth_ok: AtomicBool,
             down: AtomicBool,
             pub(super) interactive: Mutex<Vec<Vec<String>>>,
@@ -36214,7 +36410,7 @@ mod tests {
                 // Left, a quiet moment, Enter deletes
                 thread_local! {
                     static BASE: Instant = Instant::now();
-                    static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+                    static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
                 }
                 fn mono() -> Instant {
                     BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
@@ -47017,7 +47213,7 @@ mod tests {
             let (_t, mut app) = fixture();
             press(&mut app, KeyCode::F(9));
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PLACES + 1);
+            assert_eq!(items.len(), MENU_SUBSHELL + 1);
             assert!(items[MENU_PALETTE].contains("Ctrl+E"), "{items:?}");
             for _ in 0..MENU_PALETTE {
                 press(&mut app, KeyCode::Down);
@@ -50171,7 +50367,7 @@ mod tests {
             let (t, _h, mut app, _f) = env();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_PLACES + 1);
+            assert_eq!(items.len(), MENU_SUBSHELL + 1);
             assert!(items[MENU_PURGE].contains("Shift+F8"), "{items:?}");
             assert!(items[MENU_PURGE].contains("영구 삭제"), "{items:?}");
             press(&mut app, KeyCode::Esc);
@@ -51660,6 +51856,8 @@ mod tests {
     mod leader_views;
     #[path = "location_tests.rs"]
     mod location_list;
+    #[path = "subshell_tests.rs"]
+    mod open_shell_here;
     #[path = "server_tests.rs"]
     mod server_list;
     #[path = "single_panel_tests.rs"]
@@ -52250,7 +52448,7 @@ mod tests {
             // Left, a quiet moment, Enter deletes
             thread_local! {
                 static BASE: Instant = Instant::now();
-                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
             }
             fn mono() -> Instant {
                 BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
@@ -52543,7 +52741,7 @@ mod tests {
             type_str(&mut app, "-s");
             press(&mut app, KeyCode::Enter);
             let job = app.pending_shell.take().expect("the line ran");
-            assert_eq!(job.cmd, "git status -s");
+            assert_eq!(job.cmd.as_deref(), Some("git status -s"));
             // the history keeps what was typed
             assert_eq!(
                 app.cmd_history.items().last().map(String::as_str),
@@ -52562,26 +52760,26 @@ mod tests {
             app.shell_path = OsString::from("/bin/sh");
             app.run_command_line("gs --porcelain");
             assert_eq!(
-                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                app.pending_shell.take().and_then(|j| j.cmd).as_deref(),
                 Some("git status -sb --porcelain")
             );
             on_file(&mut app, "it's a 한글.txt");
             app.run_command_line("show");
             assert_eq!(
-                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                app.pending_shell.take().and_then(|j| j.cmd).as_deref(),
                 Some("echo 'it'\\''s a 한글.txt'")
             );
             // one pass only: the result is not an alias again
             app.run_command_line("loop");
             assert_eq!(
-                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                app.pending_shell.take().and_then(|j| j.cmd).as_deref(),
                 Some("wc 'it'\\''s a 한글'")
             );
             // powershell doubles the quote, cmd.exe has no safe quoting
             app.shell_path = OsString::from("pwsh");
             app.run_command_line("show");
             assert_eq!(
-                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                app.pending_shell.take().and_then(|j| j.cmd).as_deref(),
                 Some("echo 'it''s a 한글.txt'")
             );
             app.shell_path = OsString::from("cmd.exe");
@@ -52589,7 +52787,7 @@ mod tests {
             assert!(app.pending_shell.is_none() && app.status.is_some());
             app.run_command_line("gs");
             assert_eq!(
-                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                app.pending_shell.take().and_then(|j| j.cmd).as_deref(),
                 Some("git status -sb")
             );
         }
@@ -52616,7 +52814,7 @@ mod tests {
             on_file(&mut app, "it's a 한글.txt");
             press(&mut app, KeyCode::Char(' '));
             app.run_command_line("all");
-            let cmd = app.pending_shell.take().unwrap().cmd;
+            let cmd = app.pending_shell.take().unwrap().cmd.unwrap();
             assert!(
                 cmd.starts_with("tar cf out.tar ") && cmd.contains("'note.txt'"),
                 "{cmd}"
@@ -52625,7 +52823,7 @@ mod tests {
             // only the files that are selected, not the one under the cursor
             on_file(&mut app, "sub");
             app.run_command_line("all");
-            let cmd = app.pending_shell.take().unwrap().cmd;
+            let cmd = app.pending_shell.take().unwrap().cmd.unwrap();
             assert!(cmd.contains("'note.txt'"), "{cmd}");
             assert!(cmd.contains("'it'\\''s a 한글.txt'"), "{cmd}");
             assert!(
