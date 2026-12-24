@@ -51050,7 +51050,10 @@ mod tests {
             }
             assert_eq!(app.props.counting_workers(), crate::du_view::MAX_LIVE);
             open(&mut app);
-            assert!(!du_started(&app));
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(release);
             let start = Instant::now();
             while !du_started(&app) {
@@ -51071,7 +51074,10 @@ mod tests {
                 app.props.count_threads.add(Arc::downgrade(token));
             }
             open(&mut app);
-            assert!(!du_started(&app));
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(held);
             app.tick();
             assert!(du_started(&app));
