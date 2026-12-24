@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
@@ -437,6 +437,11 @@ impl GitPane {
         self.late.take()
     }
 
+    /// Is this the held key whose answer is still waited for?
+    pub fn waits_for(&self, key: &KeyEvent) -> bool {
+        key.kind == KeyEventKind::Repeat && self.look.is_some() && self.asked_by == Some(key.code)
+    }
+
     /// The user went on: what an earlier key asked for is not wanted now.
     /// True when there was something.
     pub fn drop_late(&mut self) -> bool {
@@ -447,8 +452,8 @@ impl GitPane {
     fn look(&mut self, find: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
         if Arc::strong_count(&self.looking) > LOOKS {
             return notice(
-                "앞의 파일 확인이 아직 끝나지 않음 (디스크가 답하지 않음)",
-                "Still looking at the files before (their disk does not answer)",
+                "앞의 파일 확인이 아직 끝나지 않음 (디스크가 느리거나 답하지 않음)",
+                "Still looking at the files before (their disk is slow or does not answer)",
             );
         }
         let (tx, rx) = mpsc::channel();
@@ -463,6 +468,17 @@ impl GitPane {
             });
         self.look = Some(Look { rx });
         Outcome::None
+    }
+
+    /// A look that ends with `out` when what is returned is dropped.
+    #[cfg(test)]
+    pub fn look_for_test(&mut self, out: Outcome) -> mpsc::Sender<()> {
+        let (go, wait) = mpsc::channel();
+        self.look(move || {
+            let _ = wait.recv();
+            out
+        });
+        go
     }
 
     fn tick_look(&mut self) -> bool {
@@ -1391,13 +1407,8 @@ mod tests {
         read(&mut pane);
         let stuck: Vec<_> = (0..LOOKS)
             .map(|_| {
-                let (go, wait) = mpsc::channel::<()>();
-                let out = pane.look(move || {
-                    let _ = wait.recv();
-                    Outcome::None
-                });
-                assert!(matches!(out, Outcome::None));
-                pane.drop_late();
+                let go = pane.look_for_test(Outcome::None);
+                assert!(pane.drop_late());
                 go
             })
             .collect();

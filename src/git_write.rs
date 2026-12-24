@@ -5,7 +5,8 @@
 //!
 //! Two things are not in it, and are up to the commands: a submodule has
 //! settings of its own, which `add` of the submodule, `stash` and `switch`
-//! heed; and a hooks folder in the work tree is another one after a `switch`.
+//! heed; and hooks that lie in the work tree, or that a link leads to there,
+//! are others after a `switch`.
 //!
 //! Nothing here writes yet.
 
@@ -56,6 +57,11 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
     let at = hooks_folder(&repo.top, &at.out)?;
     let hooks = if are_the_users(&all, &repo.top, &at) {
         Vec::new()
+    } else if on_another_server(&at, &repo.top) {
+        return Err(unsure(t(
+            "훅 폴더가 다른 컴퓨터에 있음",
+            "the hooks folder is on another computer",
+        )));
     } else {
         hooks(&at, stop)?
     };
@@ -82,14 +88,15 @@ fn hooks_folder(top: &Path, out: &[u8]) -> Result<PathBuf, Trouble> {
             "the name of the hooks folder cannot be read",
         )));
     }
-    let at = top.join(os_from_bytes(at.to_vec()));
-    if on_a_server(&at) && prefix(&at) != prefix(top) {
+    let at = PathBuf::from(os_from_bytes(at.to_vec()));
+    // `C:hooks`: git looks from the top, `join` from hdir's own folder
+    if prefix(&at).is_some() && !at.has_root() {
         return Err(unsure(t(
-            "훅 폴더가 다른 컴퓨터에 있음",
-            "the hooks folder is on another computer",
+            "훅 폴더의 경로가 온전하지 않음",
+            "the path of the hooks folder is not whole",
         )));
     }
-    Ok(at)
+    Ok(top.join(at))
 }
 
 fn prefix(path: &Path) -> Option<std::path::PrefixComponent<'_>> {
@@ -99,11 +106,17 @@ fn prefix(path: &Path) -> Option<std::path::PrefixComponent<'_>> {
     }
 }
 
-/// `\\\\server\\share` and the like (Windows): only looking there tells the
-/// server who the user is.
-fn on_a_server(path: &Path) -> bool {
+/// Is `path` a `\\server\share` or the like (Windows), and not the one that
+/// `top` is on? Only looking there tells the server who the user is.
+fn on_another_server(path: &Path, top: &Path) -> bool {
     use std::path::Prefix::{Disk, VerbatimDisk};
-    prefix(path).is_some_and(|p| !matches!(p.kind(), Disk(_) | VerbatimDisk(_)))
+    let name = |p: std::path::PrefixComponent| {
+        let name = p.as_os_str().to_string_lossy();
+        name.replace('/', "\\").to_lowercase()
+    };
+    prefix(path).is_some_and(|p| {
+        !matches!(p.kind(), Disk(_) | VerbatimDisk(_)) && prefix(top).map(name) != Some(name(p))
+    })
 }
 
 /// Did the user name the hooks folder `at` for every repository, somewhere
@@ -120,7 +133,7 @@ fn are_the_users(all: &[Setting], top: &Path, at: &Path) -> bool {
     let whole = value.starts_with(['~', '/']) || Path::new(&*value).is_absolute();
     matches!(&set.scope[..], b"global" | b"system")
         && whole
-        && !cloud::resolved(at).starts_with(cloud::resolved(top))
+        && (on_another_server(at, top) || !cloud::resolved(at).starts_with(cloud::resolved(top)))
 }
 
 fn unsure(why: &str) -> Trouble {
@@ -277,7 +290,7 @@ fn program(command: &str) -> Option<String> {
             }
             continue;
         }
-        if word.contains("://") {
+        if word.contains("://") || word.contains(['=', '@']) {
             return None;
         }
         let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -444,7 +457,7 @@ mod tests {
         let Some(tmp) = repo() else { return };
         let config = tmp.path().join(".git/config");
         let plain = std::fs::read(&config).unwrap();
-        for at in [&b"h\xe9x"[..], b"//example.invalid/s/h"] {
+        for at in [&b"h\xe9x"[..], b"//example.invalid/s/h", b"C:hk"] {
             let text = [&plain[..], b"[core]\n\thooksPath = ", at, b"\n"].concat();
             std::fs::write(&config, text).unwrap();
             let r = reader();
@@ -452,6 +465,31 @@ mod tests {
             let why = needs(&r, &repo, NEVER).unwrap_err();
             assert!(matches!(why, Trouble::Unsure(_)), "{why:?}");
         }
+    }
+
+    /// The company's own share is the user's choice, and is not looked at
+    /// here: nobody is there.
+    #[cfg(windows)]
+    #[test]
+    fn the_hooks_of_the_user_may_be_on_a_server() {
+        let Some(tmp) = repo() else { return };
+        let mine = tempfile::tempdir().unwrap();
+        let places = mine.path().join("config");
+        std::fs::write(&places, "[core]\n\thooksPath = //example.invalid/s/h\n").unwrap();
+        let r = crate::git_run::testrepo::reader_with(&places);
+        let repo = r.open(tmp.path(), &|_| true, NEVER).unwrap();
+        assert_eq!(needs(&r, &repo, NEVER).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_server_is_the_same_however_it_is_written() {
+        let on = |a: &str, b: &str| on_another_server(Path::new(a), Path::new(b));
+        assert!(!on(r"\\Srv\Share\r\h", "//srv/share/r"));
+        assert!(!on(r"C:\r\h", r"D:\r"));
+        assert!(on(r"\\srv\other\h", r"\\srv\share\r"));
+        assert!(on(r"\\srv\share\h", r"C:\r"));
+        assert!(on(r"\\.\pipe\h", r"C:\r"));
     }
 
     #[test]
@@ -523,6 +561,9 @@ mod tests {
             ("", None),
             ("https://me:secret@host/x?y", None),
             ("https://host/secret", None),
+            ("TOKEN+=a/secret git-lfs", None),
+            ("--token=a/secret", None),
+            ("me:tok@host:a/secret", None),
             ("TOKEN=my\\ secret git-lfs clean", None),
             ("TOKEN=\"a\\\" secret \\\"b\" git-lfs", None),
             ("TOKEN=$(vault secret x) git-lfs", None),

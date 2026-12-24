@@ -1106,5 +1106,23 @@ fn a_late_question_is_not_answered_by_what_was_typed_ahead() {
     press_e(&mut app);
     assert!(app.dialog.is_some());
     assert_eq!(app.held_no, Some(KeyCode::Char('e')));
-    assert!(app.palette_ran_at.is_some());
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some() && !app.has_pending_edit());
+}
+
+/// A key held on a slow disk waits for the answer to its first press.
+#[test]
+fn a_held_key_does_not_look_again() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    let pane = app.git.as_mut().unwrap();
+    let go = pane.look_for_test(crate::git_view::Outcome::Notice("the first".into()));
+    pane.asked_by = Some(KeyCode::Char('e'));
+    let held =
+        KeyEvent::new_with_kind(KeyCode::Char('e'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    app.handle_key(held);
+    drop(go);
+    loaded(&mut app);
+    assert_eq!(app.status.as_deref(), Some("the first"));
 }

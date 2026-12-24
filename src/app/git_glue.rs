@@ -114,6 +114,9 @@ impl App {
     }
 
     pub(super) fn handle_git_key(&mut self, key: KeyEvent) {
+        if self.git.as_ref().is_some_and(|p| p.waits_for(&key)) {
+            return;
+        }
         // (the menu's key too: what comes late would open under it)
         self.git.as_mut().map(GitPane::drop_late);
         if !self.git_typing()
@@ -294,7 +297,6 @@ impl App {
         }
         if let Some(out) = self.git.as_mut().and_then(GitPane::take_late) {
             self.git_outcome(out);
-            // (from the menu there is no key that is still held)
             self.guard_new_question(asked_by.unwrap_or(KeyCode::Null));
         }
         changed
