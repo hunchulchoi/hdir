@@ -64,7 +64,7 @@ fn snap() -> Snapshot {
 
 fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> MonitorPane {
     MonitorPane::with_parts(
-        Worker::detached(std::sync::mpsc::channel().1),
+        Worker::detached(crate::monitor::channel().1),
         ports_pane(snap, spy, platform),
         Tab::Ports,
     )
@@ -83,10 +83,10 @@ fn ports_pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) 
 }
 
 /// The processes tab over `procs`, as the app has it: the keys are the pane's.
-fn procs_env(procs: Vec<ProcSnap>) -> (TempDir, App, Arc<Spy>, std::sync::mpsc::Sender<Sample>) {
+fn procs_env(procs: Vec<ProcSnap>) -> (TempDir, App, Arc<Spy>, crate::coalesce::Sender<Sample>) {
     let (t, mut app, _f) = fixture_trash();
     let spy = Arc::new(Spy::default());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crate::monitor::channel();
     let p = MonitorPane::with_parts(
         Worker::detached(rx),
         ports_pane(snap(), &spy, crate::ports::Platform::Mac),
@@ -460,7 +460,7 @@ fn a_new_pane_opens_on_the_overview_and_on_the_tab_it_had_last() {
 #[test]
 fn the_overview_is_drawn_in_a_window_with_the_tab_in_the_title() {
     let (_t, mut app, _f) = fixture_trash();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crate::monitor::channel();
     let spy = Arc::new(Spy::default());
     let p = MonitorPane::with_parts(
         Worker::detached(rx),

@@ -3,10 +3,11 @@
 //! the real sampler (sysinfo) and the worker thread that samples every
 //! second while the pane is open.
 
+use crate::coalesce;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 
 use crate::i18n::t;
 use std::time::Duration;
@@ -106,7 +107,7 @@ pub trait Sampler: Send {
 /// The worker that samples every `every` while it is alive. Dropping it
 /// tells the thread to end; the thread ends when its sample in hand is done.
 pub struct Worker {
-    rx: Receiver<Snapshot>,
+    rx: coalesce::Receiver<Snapshot>,
     _stop: Sender<()>,
     want_procs: Arc<AtomicBool>,
     /// The end of the thread has been told (an error snapshot came).
@@ -128,6 +129,12 @@ fn error_snapshot(why: String) -> Snapshot {
     }
 }
 
+/// The channel samples come on: only the newest waits, and an error does not
+/// take the place of the last good one.
+pub(crate) fn channel() -> (coalesce::Sender<Snapshot>, coalesce::Receiver<Snapshot>) {
+    coalesce::channel(|s| Some(u64::from(s.error.is_some())))
+}
+
 impl Worker {
     /// `make` runs on the new thread: starting a sampler asks the system
     /// for lists, and the screen does not wait for that. `want_procs`:
@@ -137,7 +144,7 @@ impl Worker {
         every: Duration,
         want_procs: bool,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = channel();
         let (stop, stopped) = mpsc::channel::<()>();
         let want = Arc::new(AtomicBool::new(want_procs));
         let wanted = Arc::clone(&want);
@@ -186,7 +193,7 @@ impl Worker {
 
     /// A worker fed by the test, not by a thread.
     #[cfg(test)]
-    pub fn detached(rx: Receiver<Snapshot>) -> Self {
+    pub fn detached(rx: coalesce::Receiver<Snapshot>) -> Self {
         let (stop, _) = mpsc::channel();
         Self {
             rx,
@@ -593,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_worker_that_ended_without_a_word_is_reported_once() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = channel();
         let w = Worker::detached(rx);
         tx.send(Snapshot::default()).unwrap();
         assert!(w.latest().is_some_and(|s| s.error.is_none()));
@@ -795,5 +802,22 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(s.net_total(), (11, 22));
+    }
+
+    #[test]
+    fn samples_nobody_reads_do_not_pile_up() {
+        let samples = Arc::new(AtomicUsize::new(0));
+        let w = Worker::spawn(
+            {
+                let samples = Arc::clone(&samples);
+                move || Box::new(Count(samples))
+            },
+            Duration::from_millis(1),
+            true,
+        );
+        wait_for("fifty samples", || samples.load(Ordering::SeqCst) >= 50);
+        let queued = w.rx.try_iter().count();
+        eprintln!("HDIR-356 samples waiting after 50: {queued}");
+        assert!(queued <= 1, "{queued} samples wait");
     }
 }

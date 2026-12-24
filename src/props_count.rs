@@ -941,7 +941,7 @@ mod tests {
             .map(|_| {
                 DuPane::open_with("/dead".into(), p.count_threads.clone(), |_| {
                     let token = Arc::new(());
-                    let (_tx, rx) = mpsc::channel();
+                    let (_tx, rx) = crate::du::channel();
                     let scan = crate::du::Scan::detached(rx).held_by(&token);
                     held.lock().unwrap().push(token);
                     scan

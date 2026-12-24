@@ -964,7 +964,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use unicode_width::UnicodeWidthStr;
@@ -1085,13 +1085,13 @@ mod tests {
 
     struct Rig {
         pane: MonitorPane,
-        tx: Sender<Snapshot>,
+        tx: crate::coalesce::Sender<Snapshot>,
         collects: Arc<AtomicUsize>,
         spy: Arc<Spy>,
     }
 
     fn rig(tab: Tab) -> Rig {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crate::monitor::channel();
         let collects = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&collects);
         let spy = Arc::new(Spy::default());

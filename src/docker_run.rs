@@ -3,11 +3,12 @@
 //! the listing worker that asks every few seconds, and the one-shot
 //! actions. Everything that blocks runs on a worker thread, never the UI's.
 
+use crate::coalesce;
 use std::ffi::OsString;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -382,7 +383,7 @@ pub type ListResult = Result<Listing, DockerError>;
 
 /// The worker that asks for the list now and then until it is dropped.
 pub struct Lister {
-    pub rx: Receiver<ListResult>,
+    pub rx: coalesce::Receiver<ListResult>,
     wake: Sender<()>,
     paused: Arc<AtomicBool>,
     /// Dropping it cancels the call in flight.
@@ -391,7 +392,8 @@ pub struct Lister {
 
 impl Lister {
     pub fn spawn(t: Arc<dyn Transport>, every: Duration) -> Self {
-        let (tx, rx) = mpsc::channel();
+        // a good list and a failure replace only their own kind
+        let (tx, rx) = coalesce::channel(|r: &ListResult| Some(u64::from(r.is_err())));
         let (wake, wake_rx) = mpsc::channel::<()>();
         let guard = CloseGuard::new();
         let closed = guard.flag();
@@ -938,6 +940,16 @@ mod tests {
         let n = f.ps_calls();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(f.ps_calls(), n);
+    }
+
+    #[test]
+    fn lists_nobody_reads_do_not_pile_up() {
+        let f = Fake::listing(&line(ID, "web"));
+        let l = Lister::spawn(f.clone(), Duration::from_millis(1));
+        wait_for("fifty asks", || f.ps_calls() >= 50);
+        let queued = l.rx.try_iter().count();
+        eprintln!("HDIR-356 container lists waiting after 50: {queued}");
+        assert!(queued <= 1, "{queued} lists wait");
     }
 
     #[test]

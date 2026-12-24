@@ -549,8 +549,8 @@ fn shift_f8_never_deletes_for_good_here() {
     assert!(d.path().join(DMG).exists());
 }
 
-fn detached(app: &mut App) -> (mpsc::Sender<Msg>, Probe) {
-    let (tx, rx) = mpsc::channel();
+fn detached(app: &mut App) -> (crate::coalesce::Sender<Msg>, Probe) {
+    let (tx, rx) = crate::cleanup::channel();
     let (scan, probe) = Scan::detached(rx);
     app.cleanup = Some(CleanupView::new(scan));
     (tx, probe)
@@ -1150,7 +1150,7 @@ fn a_rescan_keeps_a_selection_only_for_the_same_reason() {
         crate::cleanup::Reason::Old { days } => *days += 1,
         _ => {}
     });
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crate::cleanup::channel();
     let (scan, _probe) = Scan::detached(rx);
     app.cleanup.as_mut().unwrap().rescan(scan);
     tx.send(Msg::Done(report)).unwrap();

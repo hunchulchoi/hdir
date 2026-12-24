@@ -1,5 +1,6 @@
 //! Background copy/move worker so the UI thread never blocks.
 
+use crate::coalesce;
 use crate::fs_ops::{self, ConflictAction, OpControl, OpOutcome, OpReport};
 use crate::job_window::{Mark, Sink};
 use crate::tasks;
@@ -143,6 +144,17 @@ pub enum JobEvent {
 
 pub type JobOutcome = OpOutcome;
 
+/// What a newer event makes outdated: the latest progress, and of the flush
+/// the latest start and the latest end (so a flush that came and went while
+/// nobody read is still told). A question and the end are always kept.
+fn superseded(ev: &JobEvent) -> Option<u64> {
+    match ev {
+        JobEvent::Progress { .. } => Some(0),
+        JobEvent::Flushing { on, .. } => Some(1 + u64::from(*on)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictAnswer {
     Overwrite,
@@ -181,7 +193,7 @@ impl ConflictPolicy {
 }
 
 struct Worker {
-    events: Sender<JobEvent>,
+    events: coalesce::Sender<JobEvent>,
     answers: Receiver<ConflictAnswer>,
     cancel: Arc<AtomicBool>,
     policy: ConflictPolicy,
@@ -686,7 +698,7 @@ fn note_changed(report: &mut OpReport, gone: Vec<(PathBuf, String)>) {
 }
 
 pub struct JobHandle {
-    events: Receiver<JobEvent>,
+    events: coalesce::Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -811,7 +823,7 @@ impl JobHandle {
         interval: Duration,
         job: impl FnOnce(&mut Worker) -> OpReport + Send + 'static,
     ) -> JobHandle {
-        let (etx, erx) = mpsc::channel();
+        let (etx, erx) = coalesce::channel(superseded);
         let (atx, arx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let lines = Sink::default();
@@ -848,6 +860,26 @@ impl JobHandle {
             thread,
             lines,
         }
+    }
+
+    /// A job that does what `script` does, telling every step.
+    #[cfg(test)]
+    pub(crate) fn spawn_scripted(
+        script: impl FnOnce(&mut dyn TransferCtl) -> OpReport + Send + 'static,
+    ) -> JobHandle {
+        Self::spawn_worker_every(false, None, Duration::ZERO, move |w| script(w))
+    }
+
+    /// How many events wait to be read.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.events.waiting()
+    }
+
+    /// Whether the job has a question waiting to be read.
+    #[cfg(test)]
+    pub(crate) fn has_asked(&self) -> bool {
+        self.events.any(|e| matches!(e, JobEvent::Conflict { .. }))
     }
 
     /// Non-blocking drain of pending events.
@@ -1925,6 +1957,93 @@ mod tests {
             assert_eq!(outcome(&ev), OpOutcome::Failed("대상 폴더 없음".into()));
         }
         assert!(!d.join("nope").exists());
+    }
+
+    // ---- HDIR-356: nobody reads while the terminal is away ----
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 100,000 progress events and then a question.
+    fn many_then_a_question(w: &mut dyn TransferCtl) -> ConflictAction {
+        w.started(fs_ops::Totals {
+            files: 100_000,
+            bytes: 100_000,
+        });
+        for _ in 0..100_000 {
+            w.on_progress(1, Path::new("big"));
+        }
+        w.on_conflict(Path::new("there already"))
+    }
+
+    #[test]
+    fn progress_nobody_reads_is_one_event_and_the_question_is_kept() {
+        let h = JobHandle::spawn_scripted(|w| {
+            many_then_a_question(w);
+            OpReport::failed("done")
+        });
+        until("no question", || h.has_asked());
+        let queued = h.queued();
+        eprintln!("HDIR-356 events waiting after 100,000 updates: {queued}");
+        assert!(queued <= 3, "{queued} events wait");
+        let ev = h.try_events();
+        assert!(
+            matches!(
+                &ev[..],
+                [
+                    JobEvent::Started { .. },
+                    JobEvent::Progress {
+                        bytes_done: 100_000,
+                        ..
+                    },
+                    JobEvent::Conflict { .. },
+                ]
+            ),
+            "{ev:?}"
+        );
+        h.cancel();
+        until("not over", || h.is_finished());
+    }
+
+    #[test]
+    fn flushes_nobody_reads_are_the_last_of_each_state_and_the_failure_ends_the_queue() {
+        let h = JobHandle::spawn_scripted(|w| {
+            for _ in 0..1_000 {
+                w.on_flushing(true);
+                w.on_progress(1, Path::new("moved"));
+                w.on_flushing(false);
+            }
+            OpReport::failed("boom")
+        });
+        until("not over", || h.is_finished());
+        let queued = h.queued();
+        eprintln!("HDIR-356 events waiting after 1,000 flushes: {queued}");
+        assert!(queued <= 4, "{queued} events wait");
+        let ev = h.try_events();
+        let flushes: Vec<bool> = ev
+            .iter()
+            .filter_map(|e| match e {
+                JobEvent::Flushing { on, .. } => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flushes, [true, false]);
+        let mut view = ProgressView::new(JobKind::Move);
+        ev.iter().for_each(|e| view.apply(e));
+        assert_eq!((view.bytes_done, view.flushing), (1_000, false));
+        assert!(
+            matches!(
+                ev.last(),
+                Some(JobEvent::Finished { report })
+                    if report.outcome == OpOutcome::Failed("boom".into())
+            ),
+            "{ev:?}"
+        );
     }
 
     // ---- HDIR-166: delete for good ----

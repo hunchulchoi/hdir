@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -165,7 +165,7 @@ impl DuPane {
         start: impl FnOnce(PathBuf) -> Scan,
     ) -> Self {
         if threads.full() {
-            let mut pane = Self::with_scan(root, Scan::detached(mpsc::channel().1));
+            let mut pane = Self::with_scan(root, Scan::detached(crate::du::channel().1));
             pane.threads = threads;
             (pane.scan, pane.running) = (None, false);
             (pane.capped, pane.queued) = (true, Some(Queued::Refresh));
@@ -867,6 +867,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coalesce;
     use crate::du::{Kind, Msg};
     use crate::i18n::{Lang, with_lang};
     use ratatui::Terminal;
@@ -899,8 +900,8 @@ mod tests {
     }
 
     /// A pane fed by the returned sender instead of a worker.
-    fn fed(root: &str) -> (DuPane, mpsc::Sender<Msg>) {
-        let (tx, rx) = mpsc::channel();
+    fn fed(root: &str) -> (DuPane, coalesce::Sender<Msg>) {
+        let (tx, rx) = crate::du::channel();
         let mut p = DuPane::with_scan(root.into(), Scan::detached(rx));
         p.sort_every = Duration::ZERO;
         (p, tx)
@@ -917,7 +918,7 @@ mod tests {
         p.key(KeyEvent::new(code, KeyModifiers::NONE), &km())
     }
 
-    fn listed(p: &mut DuPane, tx: &mpsc::Sender<Msg>) {
+    fn listed(p: &mut DuPane, tx: &coalesce::Sender<Msg>) {
         tx.send(Msg::Listed(vec![
             row("small", Kind::File, 10, true),
             row("dir", Kind::Dir, 100, false),
@@ -936,7 +937,7 @@ mod tests {
 
     /// A folder with two cloud folders and one not downloaded among its
     /// children, and some left out inside `work`.
-    fn with_left_out() -> (DuPane, mpsc::Sender<Msg>) {
+    fn with_left_out() -> (DuPane, coalesce::Sender<Msg>) {
         let (mut p, tx) = fed("/x");
         tx.send(Msg::Listed(vec![
             skipped("OneDrive", Skip::Cloud),
@@ -1050,7 +1051,7 @@ mod tests {
         let sink = runs.clone();
         p.make_scan = Some(Box::new(move |root| {
             assert_eq!(root, PathBuf::from("/x/OneDrive"));
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = crate::du::channel();
             sink.borrow_mut().push(tx);
             Scan::detached(rx)
         }));
@@ -1546,14 +1547,14 @@ mod tests {
 
     /// A pane whose new runs (a refresh, a descent) are fed by the returned
     /// senders, in the order they were started.
-    type Senders = std::rc::Rc<std::cell::RefCell<Vec<mpsc::Sender<Msg>>>>;
+    type Senders = std::rc::Rc<std::cell::RefCell<Vec<coalesce::Sender<Msg>>>>;
 
-    fn refreshable(root: &str) -> (DuPane, mpsc::Sender<Msg>, Senders) {
+    fn refreshable(root: &str) -> (DuPane, coalesce::Sender<Msg>, Senders) {
         let (mut p, tx) = fed(root);
         let runs: Senders = Default::default();
         let sink = runs.clone();
         p.make_scan = Some(Box::new(move |_| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = crate::du::channel();
             sink.borrow_mut().push(tx);
             Scan::detached(rx)
         }));
@@ -1701,7 +1702,7 @@ mod tests {
         p.make_scan = Some(Box::new(move |_| {
             n.set(n.get() + 1);
             let token = Arc::new(());
-            let (_tx, rx) = mpsc::channel();
+            let (_tx, rx) = crate::du::channel();
             let scan = Scan::detached(rx).held_by(&token);
             sink.borrow_mut().push(token);
             scan
@@ -1713,7 +1714,7 @@ mod tests {
     fn dead_pane(threads: &CountThreads, held: &Held) -> DuPane {
         DuPane::open_with("/dead".into(), threads.clone(), |_| {
             let token = Arc::new(());
-            let (_tx, rx) = mpsc::channel();
+            let (_tx, rx) = crate::du::channel();
             let scan = Scan::detached(rx).held_by(&token);
             held.borrow_mut().push(token);
             scan
