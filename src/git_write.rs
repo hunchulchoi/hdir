@@ -47,9 +47,8 @@ pub struct Consent {
 pub struct With {
     /// In short.
     pub commit: String,
-    /// The files that it has in the folder of the hooks. Empty: there are
-    /// none, or it is not known which.
-    pub hooks: Vec<String>,
+    /// The files that it has in the folder of the hooks. `None`: not known.
+    pub hooks: Option<Vec<String>>,
 }
 
 /// The command lines of the settings, the user's own too, as they were

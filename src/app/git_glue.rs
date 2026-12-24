@@ -180,6 +180,8 @@ impl App {
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
             Outcome::Write(order) => self.start_git_write(*order),
             Outcome::AskBranch(from) => self.ask_git_branch(&from),
+            Outcome::AskStash(new) => self.ask_git_stash(new),
+            Outcome::AskDrop(stash) => self.ask_git_drop(*stash),
             Outcome::AskStop => self.ask_git_stop(),
         }
     }

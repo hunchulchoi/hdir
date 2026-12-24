@@ -421,6 +421,11 @@ pub enum PendingAction {
     GitWrite(Box<crate::git_do::Order>),
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
+    /// The message of a new stash, for the repository with this top; `true`:
+    /// ask about the files that are not tracked then.
+    GitStash(PathBuf, bool),
+    /// Which files go into this one.
+    GitStashWhat(PathBuf, String),
     /// To stop the git that changes the repository.
     GitStop,
     /// An action on a unit listed by the Services pane.
@@ -17230,6 +17235,18 @@ impl App {
                 self.make_git_branch(&top, name);
             }
             (PendingAction::GitBranch(_), _) => {}
+            (PendingAction::GitStash(top, ask), DialogResult::Submitted(message)) => {
+                if ask {
+                    self.ask_git_stash_what(top, message);
+                } else {
+                    self.make_git_stash(&top, message, false);
+                }
+            }
+            (PendingAction::GitStash(..), _) => {}
+            (PendingAction::GitStashWhat(top, message), DialogResult::Chosen(n @ (0 | 1))) => {
+                self.make_git_stash(&top, message, n == 1);
+            }
+            (PendingAction::GitStashWhat(..), _) => {}
             (PendingAction::GitStop, DialogResult::Chosen(0)) => self.stop_git_write(),
             (PendingAction::GitStop, _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
