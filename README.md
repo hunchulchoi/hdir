@@ -568,7 +568,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### 도구 창 (Git·예약 작업·Docker·서비스·모니터·디스크 사용량)
 
-여섯 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 로그 따라가기와 빠른 보기는 지금도 패널 옆에 있습니다.
+여섯 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
 
 - **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
 - **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
@@ -580,7 +580,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Log follow and quick view stay beside the panel.
+Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
 
 - **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, and the Git lists. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
@@ -596,7 +596,7 @@ Docker 창(리더 키 `\ x k`, 명령 팔레트 `Docker 컨테이너`, `[keys.bi
 
 - 줄마다 ID(12자), 이름, 이미지, 상태, 포트가 나옵니다. 실행 중은 테마의 실행 파일 색, 일시정지·재시작 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `unhealthy`는 오류 색입니다. 기본 정렬은 실행 중인 것이 위입니다.
 - 키: ↑↓·PageUp/PageDown·Home·End 이동, `/`(또는 `r`·`f`가 아닌 글자, `q` 포함)를 치면 이름·이미지·ID·포트·상태 필터(Enter 확정, Esc 지움), `< > =` 정렬 기준(상태·이름·이미지·생성)과 방향, `r` 새로고침, `f` 전체 화면 전환, Esc는 필터 지우기 다음 닫기.
-- **Enter 로그**: `docker logs -f --tail 500`을 로그 따라가기 창에 엽니다(서버는 ssh로). 로그 창이 열린 동안에는 그 창이 모든 키를 받고(Tab으로 패널에 가지 않음), Esc나 `q`로 닫으면 목록으로 돌아옵니다.
+- **Enter 로그**: `docker logs -f --tail 500`을 같은 창 안에 창 전체 폭으로 열고 `docker logs -f`처럼 따라갑니다(서버는 ssh로). 위로 스크롤하면 멈추고 `G`나 End로 다시 따라갑니다(Space는 멈춤/재개). `f`는 목록과 같이 창 크기를 바꾸므로 로그 필터는 Ctrl+F이고, `/`는 검색, `n`은 다음 결과, `J`는 JSON 줄입니다. 로그는 모든 키를 받으며 패널이나 목록으로 넘어가는 키는 없습니다. `\ w`와 Alt+J는 로그 위에 작업 목록을 열고, 질문과 작업 창은 검색·필터를 치는 중이 아니면 로그 위에 뜹니다. Esc는 검색·필터를 먼저 지우고, 그다음 로그를 닫아 목록(커서와 거르기 그대로)으로 돌아옵니다(`q`는 바로 목록으로). 로그·창·hdir을 닫으면 `docker logs -f`도 끝납니다(서버의 것도).
 - **F2 시작 · F4 중지 · F5 재시작**: 먼저 확인을 묻고(중지·재시작은 빨간 두 버튼이고 Enter만 누르면 취소) 작업 스레드에서 실행한 뒤 결과를 상태줄에 보이고 목록을 다시 읽습니다.
 - **F8·Delete 삭제**: 컨테이너 이름과 이미지를 보여 주는 확인을 거쳐 `docker rm`을 실행합니다. 실행 중(일시정지·재시작 중 포함)인 컨테이너는 "강제 삭제"를 눌러야만 `docker rm -f`로 지웁니다.
 - **F6 셸**: hdir를 잠시 멈추고(F4 편집과 같습니다) `docker exec -it`로 컨테이너 안에서 bash를, 없으면 sh를 엽니다. 서버는 `ssh -t`로 엽니다. 실행 중인 컨테이너에서만 됩니다.
@@ -615,7 +615,7 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
 
 - A row has the ID (12 characters), name, image, status and ports. Running rows use the theme's executable colour, paused and restarting ones the symlink colour, stopped ones the hidden-file colour and `unhealthy` the error colour. The default sort puts running containers first.
 - Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter (`q` included, `r` and `f` excepted) filters by name, image, ID, ports or status (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, image, created) and direction; `r` refreshes; `f` switches the size; Esc clears the filter, then closes.
-- **Enter, logs**: `docker logs -f --tail 500` in the log follow pane (over ssh on a server). While the log is open it takes every key (Tab does not go to a panel); Esc or `q` closes it and brings the list back.
+- **Enter, logs**: `docker logs -f --tail 500`, followed inside the same window at its full width, as in a terminal (over ssh on a server). Scrolling up pauses and `G` or End resumes (Space toggles). `f` changes the size of the window as in the list, so the log filter is Ctrl+F; `/` searches, `n` goes to the next hit, `J` reads JSON lines. The log takes every key and none goes to a panel or the list. `\ w` and Alt+J open the job list over it, and questions and the job window open over it unless a search or filter is being typed. Esc clears the search or filter first, then closes the log and returns to the list, with its cursor and filter (`q` returns at once). Closing the log, the window or hdir ends `docker logs -f`, on the server too.
 - **F2 start, F4 stop, F5 restart**: a question first (stop and restart are red two-button questions where a bare Enter cancels), then a worker runs it, the result shows in the status line and the list is read again.
 - **F8 or Delete, remove**: a question naming the container and its image, then `docker rm`. A container that is running (or paused, or restarting) is only removed after you choose "Force remove", which runs `docker rm -f`.
 - **F6, shell**: suspends hdir (as F4 edit does) and runs `docker exec -it` with bash, or sh when there is no bash; over `ssh -t` on a server. Running containers only.
@@ -635,7 +635,7 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
 - 줄마다 유닛, ACTIVE/SUB, LOAD, 설명이 나옵니다. 실행 중은 테마의 실행 파일 색, 시작·종료 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `failed`는 오류 색입니다. 기본 정렬은 failed가 맨 위, 다음이 실행 중입니다.
 - **F6 범위**: 시스템 유닛과 사용자 유닛(`systemctl --user`)을 오갑니다. 제목에 범위와 서버가 나옵니다. 사용자 세션 버스가 없으면 `systemctl`의 오류를 그대로 보여 줍니다.
 - 키: ↑↓·PageUp/PageDown·Home·End 이동, `/`(또는 `r`·`f`가 아닌 글자)를 치면 유닛·설명·상태 필터(Enter 확정, Esc 지움), `< > =` 정렬 기준(상태·이름·세부 상태)과 방향, `r` 새로고침, `f` 전체 화면 전환, Esc는 필터 지우기 다음 닫기.
-- **Enter 로그**: `journalctl -f -n 500 --no-pager -o short-iso -u 유닛`(사용자 범위는 `--user-unit`)을 로그 따라가기 창에 엽니다. 서버에서는 ssh를 닫으면(Esc) 서버의 `journalctl`도 끝납니다.
+- **Enter 로그**: `journalctl -f -n 500 --no-pager -o short-iso -u 유닛`(사용자 범위는 `--user-unit`)을 같은 창 안에 열고 따라갑니다. 키는 Docker 로그와 같습니다(`f` 크기, Ctrl+F 필터, `/` 검색, `G`·End 다시 따라가기, Esc 목록). 로그·창·hdir을 닫으면 `journalctl`도 끝납니다(서버의 것도).
 - **F2 시작 · F4 중지 · F5 재시작**: 유닛과 서버 이름을 보여 주는 확인을 먼저 묻고(중지·재시작은 빨간 두 버튼이고 Enter만 누르면 취소) 실행합니다. 사용자 유닛과 root는 작업 스레드에서 `systemctl [--user] <동작> -- 유닛`을 실행합니다. root가 아닌 시스템 유닛은 hdir를 잠시 멈추고(F4 편집과 같습니다) 터미널에서 `sudo systemctl <동작> -- 유닛`을 실행해 sudo가 암호를 물을 수 있게 하고(서버는 `ssh -t`), 끝나면 목록을 다시 읽습니다. 실패하면 `systemctl`이 낸 첫 줄을 상태줄에 보입니다.
 - 유닛 이름은 `systemctl`의 출력이므로 믿지 않습니다. `[A-Za-z0-9:_.@\-]+`이고 `.service`로 끝나며 `-`로 시작하지 않는 것만 명령에 넣고, `systemctl`에서는 `--` 뒤에 둡니다. 서버에 보내는 모든 단어는 작은따옴표로 감쌉니다.
 - **설정** (`config.toml`): 창을 열 때의 범위.
@@ -652,7 +652,7 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 - A row has the unit, ACTIVE/SUB, LOAD and the description. Running rows use the theme's executable colour, starting and stopping ones the symlink colour, stopped ones the hidden-file colour and `failed` the error colour. The default sort puts failed units first, then running ones.
 - **F6, scope**: switches between system units and user units (`systemctl --user`). The title names the scope and the server. Without a user session bus the pane shows `systemctl`'s own error.
 - Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter (`r` and `f` excepted) filters by unit, description or state (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, sub state) and direction; `r` refreshes; `f` switches the size; Esc clears the filter, then closes.
-- **Enter, logs**: `journalctl -f -n 500 --no-pager -o short-iso -u UNIT` (`--user-unit` in the user scope) in the log follow pane. On a server, closing it (Esc) ends the server's `journalctl` too.
+- **Enter, logs**: `journalctl -f -n 500 --no-pager -o short-iso -u UNIT` (`--user-unit` in the user scope) followed inside the same window, with the keys of the Docker logs (`f` size, Ctrl+F filter, `/` search, `G` or End to follow again, Esc to the list). Closing the log, the window or hdir ends `journalctl`, on the server too.
 - **F2 start, F4 stop, F5 restart**: a question naming the unit and the server first (stop and restart are red two-button questions where a bare Enter cancels). User units, and system units when you are root, run on a worker as `systemctl [--user] <verb> -- UNIT`. A system unit without root suspends hdir (as F4 edit does) and runs `sudo systemctl <verb> -- UNIT` on the terminal so that sudo can ask for a password (over `ssh -t` on a server), then the list is read again. A failure shows the first line `systemctl` printed in the status line.
 - A unit name is `systemctl`'s output, so it is not trusted: only `[A-Za-z0-9:_.@\-]+` ending in `.service` and not starting with `-` goes into a command, after `--` for `systemctl`. Every word sent to a server is single-quoted.
 - **Config** (`config.toml`): the scope the pane opens in.

@@ -830,7 +830,14 @@ pub(crate) fn log_filter_section() -> Section {
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
 pub(crate) fn pane_section() -> Section {
-    let rows: [(&str, &str); 3] = [
+    let rows: [(&str, &str); 4] = [
+        (
+            "Enter",
+            t(
+                "Docker·서비스: 창 안 로그 (f 크기, Ctrl+F 필터)",
+                "Docker, services: log (f size, Ctrl+F filter)",
+            ),
+        ),
         (
             "!",
             t(

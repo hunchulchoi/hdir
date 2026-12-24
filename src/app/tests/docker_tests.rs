@@ -1,5 +1,5 @@
 //! The Docker pane in the app (HDIR-197): opening it, the list, the actions
-//! with their questions, the logs in the follow pane and the shell on the
+//! with their questions, the logs inside the window and the shell on the
 //! terminal. Docker itself is never run: a test build starts with a
 //! transport that has none, and these tests put fakes in its place.
 
@@ -373,12 +373,12 @@ fn a_hostile_name_is_made_safe_in_the_question_and_the_status() {
 // ---- logs
 
 #[test]
-fn enter_opens_the_logs_in_the_follow_pane_and_they_follow() {
+fn enter_opens_the_logs_inside_the_window_and_they_follow() {
     let (fake, _t, mut app) = env();
     let child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
-    let f = app.follow.as_ref().expect("the follow pane");
-    assert!(f.focused);
+    assert!(app.follow.is_none(), "not beside the panel");
+    let f = app.tool_log().expect("the log in the window");
     assert!(f.path.to_string_lossy().contains("web"), "{:?}", f.path);
     assert!(app.docker.is_some(), "the pane waits behind it");
     wait_for(&mut app, "the stream", |_| {
@@ -390,14 +390,13 @@ fn enter_opens_the_logs_in_the_follow_pane_and_they_follow() {
     );
     child.stdout("첫 줄\nsecond line\n".as_bytes());
     wait_for(&mut app, "the text", |a| {
-        a.follow
-            .as_ref()
+        a.tool_log()
             .is_some_and(|f| f.state == FollowState::Following)
             && screen_has(a, "second line")
     });
     // Esc closes the logs and the list is back
     press(&mut app, KeyCode::Esc);
-    assert!(app.follow.is_none());
+    assert!(app.tool_log().is_none());
     let s = screen(&mut app, 200, 20);
     assert!(s.contains("nginx:latest"), "{s}");
     child.wait_killed();
@@ -412,7 +411,7 @@ fn another_pane_replaces_the_hidden_docker_pane() {
     let (fake, _t, mut app) = env();
     let _child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
-    assert!(app.follow.is_some() && app.docker.is_some());
+    assert!(app.tool_log().is_some() && app.follow.is_none());
     // (the logs keep every key: only the action gets another pane up)
     app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some() && app.docker.is_none() && app.follow.is_none());
@@ -639,7 +638,8 @@ fn on_a_server_the_shell_is_ssh_t_and_the_logs_are_a_stream_over_the_session() {
     );
     child.stdout(b"remote line\n");
     wait_for(&mut app, "the text", |a| screen_has(a, "remote line"));
-    drop(app);
+    // closing the log ends the server's process
+    press(&mut app, KeyCode::Esc);
     child.wait_killed();
 }
 
@@ -673,8 +673,8 @@ fn the_list_is_not_asked_while_the_logs_hide_the_pane_and_is_again_after() {
     let (fake, _t, mut app) = env();
     let child = fake.streams.child();
     press(&mut app, KeyCode::Enter);
-    assert!(app.follow.is_some());
-    // the pane saw the follow on the next tick
+    assert!(app.tool_log().is_some());
+    // the pane saw the log on the next tick
     app.tick();
     std::thread::sleep(Duration::from_millis(100));
     app.tick();

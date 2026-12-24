@@ -8,7 +8,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -288,6 +288,37 @@ impl FollowPane {
     }
 }
 
+impl FollowPane {
+    /// A key for the log inside a tool window, where there is no panel to go
+    /// to and the window has the size (`f` never gets here). Esc clears the
+    /// filter and the search before it leaves. [`Outcome::Close`]: back to
+    /// the list.
+    pub fn key_inside(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        if self.typing() {
+            self.core.input_key(key);
+            return Outcome::None;
+        }
+        self.core.notice = None;
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match km.lookup(Context::Follow, &key) {
+            Some(Action::Cancel) if self.core.filter().is_some() || self.core.query().is_some() => {
+                // an empty pattern is never refused
+                let _ = self.core.set_filter("");
+                self.core.clear_search();
+            }
+            Some(Action::Cancel | Action::Quit | Action::FollowLog) => return Outcome::Close,
+            Some(Action::FollowFull | Action::SwitchPanel) => {}
+            Some(action) => return self.apply(action),
+            // as in the job window's log
+            None if key.code == KeyCode::Char('G') && !chord => self.core.end(),
+            None => {}
+        }
+        Outcome::None
+    }
+}
+
 /// The text of a marker line.
 pub fn marker_text(m: &Marker) -> String {
     match m {
@@ -318,13 +349,23 @@ pub fn marker_text(m: &Marker) -> String {
 
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together.
-/// `inside`: the logs of a tool window's row, which Esc goes back up to.
+/// `inside`: the logs of a tool window's row. There `f` is the window's size
+/// (the filter keeps its other key) and Esc goes back up to the list.
 pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     let key = |a: Action| {
         km.keys_for(Context::Follow, a)
             .first()
             .map(ToString::to_string)
             .unwrap_or_default()
+    };
+    let filter = if inside {
+        km.keys_for(Context::Follow, Action::FollowFilter)
+            .iter()
+            .map(ToString::to_string)
+            .find(|k| k != "f")
+            .unwrap_or_default()
+    } else {
+        key(Action::FollowFilter)
     };
     let items = [
         (Action::FollowPause, t("멈춤", "pause")),
@@ -339,6 +380,8 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     .filter(|(a, _)| !(inside && *a == Action::SwitchPanel))
     .map(|(a, what)| match a {
         Action::Quit if inside => ("Esc".to_string(), t("위로", "up")),
+        Action::FollowFull if inside => ("f".to_string(), what),
+        Action::FollowFilter => (filter.clone(), what),
         _ => (key(a), what),
     })
     .collect::<Vec<_>>();
@@ -740,7 +783,6 @@ mod tests {
     use crate::keymap::{Action, Keymap};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::layout::Rect;
     use std::path::PathBuf;
     use std::sync::mpsc;

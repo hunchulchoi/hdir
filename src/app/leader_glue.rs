@@ -67,7 +67,11 @@ impl App {
                 _ => None,
             };
         }
-        if self.follow_takes_keys() || self.du_takes_keys() || self.monitor_takes_keys() {
+        if self.follow_takes_keys()
+            || self.du_takes_keys()
+            || self.monitor_takes_keys()
+            || self.tool_log().is_some()
+        {
             return None;
         }
         if self.docker_takes_keys() {

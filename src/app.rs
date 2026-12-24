@@ -2277,8 +2277,8 @@ pub struct App {
     /// The panel load a jump out of a tool window (disk usage, the monitor)
     /// started: that window closes when it has arrived.
     window_jump: Option<(crate::toolwin::Kind, u64)>,
-    /// The Docker containers window. It is out of sight while a log follow
-    /// (the logs of one of its containers) is open.
+    /// The Docker containers window, with the logs of one of its containers
+    /// when they are open.
     pub docker: Option<DockerPane>,
     /// How this computer's docker is reached; tests put a fake here (a test
     /// build starts with one that has no docker). `None`: the real CLI.
@@ -7115,6 +7115,7 @@ impl App {
         self.cd_on_exit = cd;
         self.running = false;
         self.quit_block.close();
+        self.close_tool_log();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -11900,28 +11901,16 @@ impl App {
     }
 
     fn handle_follow_key(&mut self, key: KeyEvent) {
-        // The logs of a tool window's row are a view inside the window: the
-        // focus never leaves them (the panel under them would get the keys
-        // while the window is out of sight), and Esc goes back to the list.
-        let inside = self.docker.is_some() || self.services.is_some();
         let Some(pane) = self.follow.as_mut() else {
             return;
         };
-        let back = inside
-            && !pane.typing()
-            && self.settings.keymap.lookup(Context::Follow, &key) == Some(Action::Cancel);
-        let out = if back {
-            follow_view::Outcome::Close
-        } else {
-            pane.key(key, &self.settings.keymap)
-        };
-        match out {
+        match pane.key(key, &self.settings.keymap) {
             follow_view::Outcome::Close => self.close_follow(),
-            follow_view::Outcome::Unfocus if !inside => {
+            follow_view::Outcome::Unfocus => {
                 pane.focused = false;
                 pane.full = false;
             }
-            follow_view::Outcome::Unfocus | follow_view::Outcome::None => {}
+            follow_view::Outcome::None => {}
         }
     }
 
@@ -15483,6 +15472,7 @@ impl App {
             || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
             || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
             || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
+            || self.tool_log().is_some_and(FollowPane::typing)
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then
@@ -17382,8 +17372,7 @@ impl App {
                 .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let logs = self.docker.is_some() || self.services.is_some();
-        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), logs);
+        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
             (Some(n), true) => format!("{n} · {follow_hint}"),

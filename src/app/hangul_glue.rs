@@ -205,6 +205,10 @@ impl App {
         if self.du_takes_keys() {
             return true;
         }
+        // the follow view's keys, not the list's letters
+        if let Some(log) = self.tool_log() {
+            return !log.typing();
+        }
         // A pane that filters by any letter: Hangul goes on filtering unless
         // the letter on its key is a command there.
         let latin = crate::hangul::as_latin(key);
