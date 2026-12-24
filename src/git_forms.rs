@@ -804,10 +804,10 @@ mod tests {
         let mut f = form();
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
         f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
-        f.error = Some("까닭".repeat(60));
         f.editor = true;
         f.signs = true;
         typed(&mut f, "제목\n본문의 글");
+        f.error = Some("까닭".repeat(60));
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
             let shown = drawn(&mut f, w, h);
             for want in [

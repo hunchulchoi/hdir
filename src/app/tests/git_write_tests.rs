@@ -1212,14 +1212,32 @@ fn signs(dir: &Path, script: &str) {
     git(dir, &["config", "commit.gpgsign", "true"]);
 }
 
+/// [`to_commit`] where commits are signed. The settings are there before the
+/// pane opens, which asks about them. The other folder is hdir's own.
+fn to_sign(script: &str) -> Option<(TempDir, TempDir, App)> {
+    let (tmp, _) = to_commit()?;
+    signs(tmp.path(), script);
+    let conf = tempfile::tempdir().unwrap();
+    let mut app = app_at(tmp.path());
+    app.config_dir = Some(conf.path().to_path_buf());
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(3600))));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    assert!(app.git.as_ref().unwrap().asks());
+    press(&mut app, KeyCode::Enter);
+    yes(&mut app);
+    done(&mut app);
+    Some((tmp, conf, app))
+}
+
 const SIGNS: &str = "printf '\\n[GNUPG:] SIG_CREATED x\\n' >&2; echo fake-signature";
 
 #[test]
 fn a_signed_commit_is_made_in_the_terminal_after_the_question() {
-    let Some((tmp, mut app)) = to_commit() else {
+    let Some((tmp, _conf, mut app)) = to_sign(SIGNS) else {
         return;
     };
-    signs(tmp.path(), SIGNS);
     form(&mut app);
     assert!(screen(&mut app, 80, 24).contains("서명: 터미널에서"));
     commit_now_after(&mut app);
@@ -1246,10 +1264,9 @@ fn form_is_empty_after(app: &mut App) {
 /// not the screen of hdir.
 #[test]
 fn what_changed_before_the_terminal_is_asked_about_after_it() {
-    let Some((tmp, mut app)) = to_commit() else {
+    let Some((tmp, _conf, mut app)) = to_sign(SIGNS) else {
         return;
     };
-    signs(tmp.path(), SIGNS);
     commit_now(&mut app);
     done(&mut app);
     yes(&mut app);
@@ -1282,14 +1299,11 @@ impl crate::launcher::Launcher for NoKey {
 
 #[test]
 fn a_signature_that_fails_keeps_the_text_and_waits_for_a_key() {
-    let Some((tmp, mut app)) = to_commit() else {
+    let Some((tmp, conf, mut app)) = to_sign("echo 'TOKEN=abc' >&2; exit 2") else {
         return;
     };
-    let conf = tempfile::tempdir().unwrap();
-    app.config_dir = Some(conf.path().to_path_buf());
     let keys = Arc::new(NoKey(Default::default()));
     app.launcher = keys.clone();
-    signs(tmp.path(), "echo 'TOKEN=abc' >&2; exit 2");
     commit_now(&mut app);
     done(&mut app);
     yes(&mut app);
@@ -1308,14 +1322,11 @@ fn a_signature_that_fails_keeps_the_text_and_waits_for_a_key() {
 /// The window: a signer that asks nothing works, and none gets a terminal.
 #[test]
 fn without_a_terminal_it_is_signed_by_the_worker() {
-    let Some((tmp, mut app)) = to_commit() else {
+    let script = format!("[ -z \"$GPG_TTY\" ] || exit 9; {SIGNS}");
+    let Some((tmp, _conf, mut app)) = to_sign(&script) else {
         return;
     };
     app.log_in_without_a_terminal();
-    signs(
-        tmp.path(),
-        &format!("[ -z \"$GPG_TTY\" ] || exit 9; {SIGNS}"),
-    );
     commit_now(&mut app);
     done(&mut app);
     yes(&mut app);
