@@ -308,14 +308,17 @@
 |---|---|
 | fetch | `fetch --no-recurse-submodules -- <원격>` |
 | pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only --no-squash <해시>` |
-| push | `push --no-follow-tags --recurse-submodules=no -- <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
-| 첫 push | 위에 `-u`. 원격이 여럿이면 고른다 |
+| push | `push --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
+| 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
 - `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
 - `--no-squash`도 준다. `branch.<이름>.mergeoptions=--squash`가 있으면 `--ff-only`여도 성공으로 끝나면서 HEAD는 그대로 두고 변경만 stage했다(측정).
 - 이 merge도 쓰기다. clean·smudge 필터와 `post-merge`, `post-index-change`, `reference-transaction` 훅을 실행했다(측정). §5의 "첫 쓰기 전에 한 번" 묻는 대상이다.
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
+- **push는 이름이 아니라 해시로 한다.** 확인 창에서 본 커밋만 간다. 그 사이 다른 터미널에서 커밋해도 딸려 가지 않는다. 갈라진 기록은 해시로도 거절됐고 `remote.*.push=+…`가 있어도 같다(git 2.43, 2.54에서 측정).
+- `-u`는 해시와 함께 쓰면 아무 말 없이 upstream을 적지 않는다(측정). 그래서 뒤에 따로 적는다. fetch 설정이 그 브랜치를 받지 않게 되어 있으면 이것도 실패한다(측정). 그때는 알리기만 한다. push는 이미 됐다.
+- **주소만으로 이 컴퓨터에서 프로그램이 실행된다.** `remote.*.url`은 허용 목록에 있어 §5의 판정에 걸리지 않는다. 폴더 주소이면 git이 받는 쪽을 여기서 띄워 **그 저장소의 훅**을 실행한다(`core.hooksPath`도 따름, 측정). `이름::주소`는 `git-remote-이름`을 실행한다(측정). 뒤의 것과 모르는 `이름://`에는 push하지 않고, 폴더이면 거기의 훅이 여기서 실행된다고 확인 창에 적는다.
 - 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).
 - push 전에 원격 이름, **실제로 가는 주소**, 브랜치, 커밋 수를 보이고 묻는다. push는 `url`이 아니라 `pushurl`로 가고 여러 곳일 수 있다. `remote get-url --push --all -- <원격>`(`pushInsteadOf` 포함)의 결과를 모두 보이고, fetch 주소와 다르면 다르다고 적는다. 주소의 비밀번호 부분은 가린다. 측정에서도 `pushurl`이 둘이면 두 곳 모두에 올라갔다.
 - §5의 첫 쓰기 전 확인이 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.
