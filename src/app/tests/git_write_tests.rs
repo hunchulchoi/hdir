@@ -982,7 +982,9 @@ fn what_git_says_of_a_commit_that_failed_is_kept() {
     app.config_dir = Some(conf.path().to_path_buf());
     let objects = tmp.path().join(".git/objects");
     let mut all = vec![objects.clone()];
-    all.extend((std::fs::read_dir(&objects).unwrap()).map(|e| e.unwrap().path()));
+    // (not the lock that git's maintenance after a commit holds for a moment)
+    let inside = (std::fs::read_dir(&objects).unwrap()).map(|e| e.unwrap().path());
+    all.extend(inside.filter(|p| p.is_dir()));
     let set = |mode| {
         for dir in &all {
             std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
