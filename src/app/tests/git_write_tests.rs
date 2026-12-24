@@ -1,0 +1,704 @@
+//! Staging from the Git pane (HDIR-329 2a).
+
+use super::git_pane::{app_at, changed, loaded, screen, shows, stand_on, wait_for};
+use super::*;
+use crate::git_do::Writer;
+use crate::git_run::testrepo::{commit_all, repo, write};
+use crate::gitstat::testgit::{alone, git};
+use std::path::Path;
+
+/// The app with the pane open, and a git that writes.
+fn open(dir: &Path) -> App {
+    open_with(dir, crate::git_run::testrepo::reader())
+}
+
+fn open_with(dir: &Path, reader: crate::git_run::Reader) -> App {
+    let mut app = app_at(dir);
+    app.git_reader = Some(Arc::new(reader));
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    app
+}
+
+/// Until git and the read after it are over, or a question is there.
+fn done(app: &mut App) {
+    wait_for(app, "git", |a| {
+        a.dialog.is_some() || !a.git_write.running() && a.git.as_ref().is_none_or(|p| !p.loading())
+    });
+}
+
+fn hit(app: &mut App, c: char) {
+    press(app, KeyCode::Char(c));
+    done(app);
+}
+
+/// Yes to a question, once it takes an answer: `y` only picks it.
+fn yes(app: &mut App) {
+    super::git_pane::later(app);
+    press(app, KeyCode::Char('y'));
+    assert!(app.dialog.is_some());
+    super::git_pane::later(app);
+    press(app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+}
+
+fn short(dir: &Path) -> Vec<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir);
+    // (a status that writes the index would run the hook)
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.args(["-c", "core.quotePath=false", "status", "--short"]);
+    let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+    out.lines().map(String::from).collect()
+}
+
+fn says(app: &App) -> &str {
+    app.status.as_deref().unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn may_run(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn may_run(_: &Path) {}
+
+/// `a`, `b`, `c` changed; nothing of the repository would run.
+fn three() -> Option<TempDir> {
+    let tmp = repo()?;
+    for text in ["1\n", "22\n"] {
+        for name in ["a", "b", "c"] {
+            write(tmp.path(), name, text);
+        }
+        if text == "1\n" {
+            commit_all(tmp.path(), "one");
+        }
+    }
+    Some(tmp)
+}
+
+#[test]
+fn t_stages_a_file_after_the_other_and_takes_it_back() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    // the cursor starts at a file, not at the heading
+    hit(&mut app, 't');
+    assert_eq!(
+        short(tmp.path()),
+        ["M  a", " M b", " M c"],
+        "{}",
+        says(&app)
+    );
+    assert_eq!(says(&app), "stage함: a");
+    // and goes on to the next one
+    press(&mut app, KeyCode::Char(' '));
+    done(&mut app);
+    assert_eq!(short(tmp.path()), ["M  a", "M  b", " M c"]);
+    stand_on(&mut app, "a · stage됨");
+    press(&mut app, KeyCode::F(2));
+    done(&mut app);
+    assert_eq!(short(tmp.path()), [" M a", "M  b", " M c"]);
+    assert_eq!(says(&app), "stage에서 뺌: a");
+}
+
+#[test]
+fn a_stages_what_is_tracked_and_a_heading_all_below_it() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    hit(&mut app, 'a');
+    assert_eq!(
+        short(d),
+        [
+            "D  gone.txt",
+            "M  src/a.rs",
+            "?? notes/",
+            "?? \"한글 이름.txt\""
+        ]
+    );
+    assert_eq!(says(&app), "stage함: 파일 2개");
+    hit(&mut app, 'a');
+    assert!(says(&app).contains("바뀐 파일이 없음"), "{}", says(&app));
+    // the heading of what is staged: all of it back
+    press(&mut app, KeyCode::Home);
+    shows(&mut app, 120, 24, "stage됨 2개 모두");
+    hit(&mut app, 't');
+    assert_eq!(
+        short(d),
+        [
+            " D gone.txt",
+            " M src/a.rs",
+            "?? notes/",
+            "?? \"한글 이름.txt\""
+        ]
+    );
+}
+
+#[test]
+fn only_what_the_filter_shows_is_staged() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    type_str(&mut app, "/b");
+    press(&mut app, KeyCode::Enter);
+    hit(&mut app, 'a');
+    assert_eq!(short(tmp.path()), [" M a", "M  b", " M c"]);
+}
+
+/// The list was cut: all of a group is only what was read.
+#[test]
+fn all_of_a_cut_list_is_told_to_be_a_part() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    app.git.as_mut().unwrap().partial_for_test(0);
+    hit(&mut app, 'a');
+    assert!(says(&app).contains("보이는 것만"), "{}", says(&app));
+}
+
+#[test]
+fn the_menu_has_both_for_terminals_without_f_keys() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    type_str(&mut app, "\\t");
+    done(&mut app);
+    assert_eq!(short(tmp.path())[0], "M  a");
+    type_str(&mut app, "\\a");
+    done(&mut app);
+    assert_eq!(short(tmp.path()), ["M  a", "M  b", "M  c"]);
+}
+
+#[test]
+fn typed_in_hangul_nothing_is_staged_and_it_is_told() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    press(&mut app, KeyCode::Char('ㅅ'));
+    assert!(app.hangul_notice.is_some());
+    assert!(!app.git_write.running());
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
+}
+
+/// A folder is one line; which files are in it is told first.
+#[test]
+fn a_folder_asks_with_the_names_in_it() {
+    let Some(tmp) = changed() else { return };
+    let d = tmp.path();
+    write(d, "notes/.env", "secret\n");
+    let mut app = open(d);
+    stand_on(&mut app, "notes · 추적 안 함");
+    hit(&mut app, 't');
+    let shown = screen(&mut app, 80, 24);
+    assert!(
+        shown.contains("notes/.env") && shown.contains("notes/x"),
+        "{shown}"
+    );
+    assert!(shown.contains("파일 2개"), "{shown}");
+    // a bare Enter is no
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none() && !app.git_write.running());
+    assert!(says(&app).contains("바꾸지 않음"));
+    assert!(short(d).contains(&"?? notes/".to_string()));
+    hit(&mut app, 't');
+    yes(&mut app);
+    done(&mut app);
+    assert!(
+        short(d).contains(&"A  notes/.env".to_string()),
+        "{:?}",
+        short(d)
+    );
+}
+
+/// Each question is asked on its own, and the answers before it are kept.
+#[test]
+fn a_folder_with_cloud_files_asks_about_the_download_too() {
+    let Some(tmp) = repo() else { return };
+    let d = tmp.path();
+    write(d, "new/far", "1\n");
+    let mut app = open_with(d, crate::git_run::testrepo::reader_away("far"));
+    hit(&mut app, 't');
+    yes(&mut app);
+    done(&mut app);
+    shows(&mut app, 80, 24, "내려받지 않은 파일 1개");
+    yes(&mut app);
+    done(&mut app);
+    assert_eq!(short(d), ["A  new/far"], "{}", says(&app));
+}
+
+#[test]
+fn what_would_run_is_asked_once_and_kept_apart_from_looking() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(
+        d,
+        ".git/hooks/post-index-change",
+        "#!/bin/sh\necho x >> hooked\n",
+    );
+    may_run(&d.join(".git/hooks/post-index-change"));
+    git(d, &["config", "filter.up.clean", "TOKEN=s3cret ./tools/up"]);
+    let conf = tempfile::tempdir().unwrap();
+    let start = || {
+        let mut app = app_at(d);
+        app.config_dir = Some(conf.path().to_path_buf());
+        app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+        screen(&mut app, 120, 24);
+        app.panel_action(Action::Git);
+        loaded(&mut app);
+        app
+    };
+    let mut app = start();
+    // to look at it is one question
+    press(&mut app, KeyCode::Enter);
+    yes(&mut app);
+    done(&mut app);
+    if app.git.as_ref().unwrap().asks() {
+        panic!("{}", screen(&mut app, 120, 24));
+    }
+    // to change it another one
+    hit(&mut app, 't');
+    for (w, h) in [(80, 24), (40, 24), (60, 18)] {
+        let shown = screen(&mut app, w, h);
+        assert!(shown.contains("post-index-change"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+    // how to see the values stays also where the box is cut
+    for (w, h) in [(80, 24), (60, 18)] {
+        let shown = screen(&mut app, w, h);
+        assert!(shown.contains("--show-origin"), "{shown}");
+    }
+    let shown = screen(&mut app, 100, 30);
+    assert!(
+        shown.contains("filter.up.clean → ./tools/up (이 저장소 안)"),
+        "{shown}"
+    );
+    assert!(shown.contains("git config --list --show-origin"), "{shown}");
+    assert!(shown.contains("확인하지 못합니다"), "{shown}");
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert!(app.dialog.is_none());
+    assert_eq!(short(d), [" M a", " M b", " M c"]);
+    assert!(!d.join("hooked").exists() && !conf.path().join("git-write.toml").exists());
+    hit(&mut app, 't');
+    yes(&mut app);
+    done(&mut app);
+    assert!(
+        short(d).contains(&"M  a".to_string()),
+        "{:?} {}",
+        short(d),
+        says(&app)
+    );
+    assert!(d.join("hooked").exists());
+    // not asked again, also not by another hdir
+    let mut app = start();
+    stand_on(&mut app, "b · 바뀜");
+    hit(&mut app, 't');
+    assert!(app.dialog.is_none(), "{}", screen(&mut app, 100, 30));
+    assert!(short(d).contains(&"M  b".to_string()));
+    // until the hook is another one
+    write(
+        d,
+        ".git/hooks/post-index-change",
+        "#!/bin/sh\necho y >> hooked\n",
+    );
+    hit(&mut app, 't');
+    assert!(app.dialog.is_some());
+}
+
+#[test]
+fn what_changed_since_is_read_again_and_not_staged() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    write(d, "a", "333\n");
+    hit(&mut app, 't');
+    assert!(says(&app).contains("다시 누르세요: a"), "{}", says(&app));
+    assert_eq!(short(d), [" M a", " M b", " M c"]);
+    hit(&mut app, 't');
+    assert_eq!(short(d), ["M  a", " M b", " M c"]);
+}
+
+#[test]
+fn a_lock_is_told_in_a_window_also_over_the_full_screen() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    write(d, ".git/index.lock", "");
+    press(&mut app, KeyCode::Char('f'));
+    hit(&mut app, 't');
+    let shown = screen(&mut app, 100, 24);
+    assert!(
+        shown.contains("다른 git") && shown.contains("index.lock"),
+        "{shown}"
+    );
+    assert!(d.join(".git/index.lock").exists());
+}
+
+#[test]
+fn a_submodule_and_the_other_lists_say_why_not() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(d, "sub/f", "1\n");
+    git(&d.join("sub"), &["init", "-q", "-b", "main"]);
+    commit_all(&d.join("sub"), "one");
+    git(d, &["add", "sub"]);
+    git(d, &["commit", "-q", "-m", "sub"]);
+    write(d, "sub/f", "2\n");
+    commit_all(&d.join("sub"), "two");
+    let mut app = open(d);
+    stand_on(&mut app, "sub · ");
+    hit(&mut app, 't');
+    assert!(says(&app).contains("하위 저장소"), "{}", says(&app));
+    // together with others it is left out
+    hit(&mut app, 'a');
+    assert!(
+        says(&app).contains("하위 저장소 1개는 하지 않음"),
+        "{}",
+        says(&app)
+    );
+    assert_eq!(short(d).iter().filter(|l| l.starts_with("M ")).count(), 3);
+    for list in ['h', 'b', 's'] {
+        press(&mut app, KeyCode::Char(list));
+        loaded(&mut app);
+        for c in ['t', 'a'] {
+            press(&mut app, KeyCode::Char(c));
+            assert!(says(&app).contains("변경 목록"), "{list}{c} {}", says(&app));
+            assert!(!app.git_write.running());
+        }
+    }
+}
+
+/// What is shown is from before: nothing of it is staged.
+#[test]
+fn a_list_that_is_not_read_yet_or_failed_stages_nothing() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let mut app = open(d);
+    press(&mut app, KeyCode::Char('r'));
+    press(&mut app, KeyCode::Char('t'));
+    assert!(says(&app).contains("읽는 중") && !app.git_write.running());
+    loaded(&mut app);
+    std::fs::rename(d.join(".git"), d.join("git")).unwrap();
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    for c in ['t', 'a'] {
+        press(&mut app, KeyCode::Char(c));
+        assert!(says(&app).contains("저장소"), "{}", says(&app));
+        assert!(!app.git_write.running());
+    }
+}
+
+/// A filter that waits until the file `go` is there, a minute at most: a test
+/// that fails leaves it running.
+#[cfg(unix)]
+fn slow() -> Option<(TempDir, App)> {
+    let wait = "echo 'half way' >&2; touch .git/began; for i in $(seq 1200); do [ -e .git/go ] && break; sleep 0.05; done; cat";
+    slow_with(wait)
+}
+
+#[cfg(unix)]
+fn slow_with(wait: &str) -> Option<(TempDir, App)> {
+    let tmp = three()?;
+    let d = tmp.path();
+    write(d, ".git/info/attributes", "a filter=slow\n");
+    git(d, &["config", "filter.slow.clean", wait]);
+    let mut app = open(d);
+    press(&mut app, KeyCode::Enter);
+    yes(&mut app);
+    done(&mut app);
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 't');
+    yes(&mut app);
+    let began = d.join(".git/began");
+    wait_for(&mut app, "the filter", move |_| began.exists());
+    super::git_pane::later(&mut app);
+    app.tick();
+    Some((tmp, app))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_one_shows_what_it_says_and_esc_asks_to_stop_it() {
+    let Some((tmp, mut app)) = slow() else { return };
+    super::git_pane::later(&mut app);
+    wait_for(&mut app, "the line", |a| {
+        super::git_pane::later(a);
+        a.tick();
+        screen(a, 100, 24).contains("half way")
+    });
+    let shown = screen(&mut app, 100, 24);
+    assert!(
+        shown.contains("stage하는 중") && shown.contains("Esc 멈춤"),
+        "{shown}"
+    );
+    // another one waits its turn
+    press(&mut app, KeyCode::Char('a'));
+    assert!(says(&app).contains("끝나지 않음"), "{}", says(&app));
+    // quitting asks, whatever the setting
+    app.settings.confirm_quit = false;
+    assert!(app.quit_cuts_short());
+    press(&mut app, KeyCode::Esc);
+    let shown = screen(&mut app, 100, 24);
+    assert!(shown.contains("멈출까요"), "{shown}");
+    // Enter goes on with it
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.running() && app.git.is_some());
+    press(&mut app, KeyCode::Esc);
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("멈춤"), "{}", says(&app));
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
+    assert!(!tmp.path().join(".git/index.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn it_goes_on_when_the_pane_is_closed_and_the_question_goes_when_it_ends() {
+    let Some((tmp, mut app)) = slow() else { return };
+    super::git_pane::later(&mut app);
+    app.tick();
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_some());
+    write(tmp.path(), ".git/go", "");
+    wait_for(&mut app, "the end", |a| !a.git_write.running());
+    assert!(app.dialog.is_none(), "nothing is left to stop");
+    done(&mut app);
+    assert_eq!(short(tmp.path())[0], "M  a");
+    // and one closed before its end
+    std::fs::remove_file(tmp.path().join(".git/go")).unwrap();
+    std::fs::remove_file(tmp.path().join(".git/began")).unwrap();
+    write(tmp.path(), "a", "4444\n");
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    stand_on(&mut app, "a · 바뀜");
+    press(&mut app, KeyCode::Char('t'));
+    let began = tmp.path().join(".git/began");
+    wait_for(&mut app, "the filter", move |_| began.exists());
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.git.is_none() && app.git_write.running());
+    write(tmp.path(), ".git/go", "");
+    wait_for(&mut app, "the end", |a| !a.git_write.running());
+    assert_eq!(says(&app), "stage함: a");
+}
+
+/// The hook runs after the index was written: stopped there, it is staged.
+#[cfg(unix)]
+#[test]
+fn stopped_after_the_change_it_does_not_say_that_nothing_changed() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let hook = d.join(".git/hooks/post-index-change");
+    write(
+        d,
+        ".git/hooks/post-index-change",
+        "#!/bin/sh\ntouch .git/began\nsleep 60\n",
+    );
+    may_run(&hook);
+    let mut app = open(d);
+    hit(&mut app, 't');
+    yes(&mut app);
+    let began = d.join(".git/began");
+    wait_for(&mut app, "the hook", move |_| began.exists());
+    app.stop_git_write();
+    done(&mut app);
+    assert_eq!(short(d), ["M  a", " M b", " M c"]);
+    assert!(says(&app).contains("멈춤"), "{}", says(&app));
+    assert!(!says(&app).contains("바꾸지 않음"), "{}", says(&app));
+}
+
+/// A question that waits behind a window is about what was asked before.
+#[test]
+fn a_question_does_not_come_after_a_newer_order() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    stand_on(&mut app, "notes · 추적 안 함");
+    press(&mut app, KeyCode::Char('t'));
+    // the menu is open when the answer comes
+    press(&mut app, KeyCode::Char('\\'));
+    wait_for(&mut app, "the answer", |a| !a.git_write.running());
+    assert!(app.dialog.is_none() && app.leader.is_some());
+    press(&mut app, KeyCode::Char('a'));
+    done(&mut app);
+    assert!(app.dialog.is_none(), "{}", screen(&mut app, 100, 24));
+    assert!(says(&app).starts_with("stage함"), "{}", says(&app));
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_stops_it_and_leaves_no_lock() {
+    let Some((tmp, mut app)) = slow() else { return };
+    let mut said = Vec::new();
+    let clean = app.quit_jobs(Duration::from_secs(20), &mut said);
+    assert!(clean, "{}", String::from_utf8_lossy(&said));
+    assert!(!tmp.path().join(".git/index.lock").exists());
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
+}
+
+#[test]
+fn the_hint_tells_the_keys_at_every_width() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    for width in [80, 100, 200] {
+        press(&mut app, KeyCode::Char('f'));
+        let shown = screen(&mut app, width, 24);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(shown.contains("t stage"), "{width}\n{shown}");
+    }
+    // on a heading there is nothing for Enter
+    press(&mut app, KeyCode::Home);
+    let shown = screen(&mut app, 40, 24);
+    assert!(shown.contains("t stage · Esc 닫기"), "{shown}");
+    assert!(!shown.contains("차이 보기"), "{shown}");
+}
+
+/// Nothing of it is left behind when hdir is gone.
+#[cfg(unix)]
+#[test]
+fn quitting_ends_a_filter_that_does_not_listen() {
+    let stubborn = "trap '' TERM; touch .git/began; \
+        for i in $(seq 600); do echo >> .git/alive; sleep 0.1; done";
+    let Some((tmp, mut app)) = slow_with(stubborn) else {
+        return;
+    };
+    let mut said = Vec::new();
+    app.quit_jobs(Duration::from_secs(1), &mut said);
+    let alive = || std::fs::read(tmp.path().join(".git/alive")).unwrap().len();
+    // (the kill may take a moment longer than hdir waits)
+    let start = Instant::now();
+    loop {
+        let then = alive();
+        std::thread::sleep(Duration::from_secs(1));
+        if alive() == then {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "it still runs");
+    }
+}
+
+/// The app at `dir` with a folder for the record; press `t` on `a`, say yes
+/// to all, and give what the box shows and what is on the disk.
+fn failed(dir: &Path) -> (String, String) {
+    let conf = tempfile::tempdir().unwrap();
+    let mut app = app_at(dir);
+    app.config_dir = Some(conf.path().to_path_buf());
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    if app.git.as_ref().unwrap().asks() {
+        press(&mut app, KeyCode::Enter);
+        yes(&mut app);
+        done(&mut app);
+    }
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 't');
+    if app.dialog.is_some() {
+        yes(&mut app);
+        done(&mut app);
+    }
+    let boxes: Vec<String> = (app.fail_box.waiting())
+        .map(|f| format!("{}\n{}", f.summary, f.details.join("\n")))
+        .collect();
+    assert_eq!(boxes.len(), 1, "{}", says(&app));
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    (boxes.concat(), std::fs::read_to_string(kept).unwrap())
+}
+
+/// A line of it that looks like git's own is not told from git's.
+#[test]
+fn what_a_filter_writes_is_shown_and_not_kept_on_the_disk() {
+    for line in ["TOKEN=abc", "error: TOKEN=abc", "fatal: TOKEN=abc"] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        write(d, ".git/f.sh", &format!("echo '{line}' >&2\nexit 1\n"));
+        write(d, ".git/info/attributes", "a filter=no\n");
+        git(d, &["config", "filter.no.clean", "sh .git/f.sh"]);
+        git(d, &["config", "filter.no.required", "true"]);
+        let (shown, kept) = failed(d);
+        assert!(shown.contains("TOKEN=abc"), "{shown}");
+        assert!(!kept.contains("TOKEN"), "{kept}");
+        assert!(kept.contains("종료 코드 128"), "{kept}");
+        assert!(kept.contains("화면에서만 보임"), "{kept}");
+    }
+}
+
+/// (git does not mind how that hook ends: this one ends git.)
+#[cfg(unix)]
+#[test]
+fn what_a_hook_writes_is_shown_and_not_kept_on_the_disk() {
+    for line in ["TOKEN=abc", "error: TOKEN=abc"] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        let hook = ".git/hooks/post-index-change";
+        let text = format!("#!/bin/sh\necho '{line}' >&2\nkill -9 $PPID\n");
+        write(d, hook, &text);
+        may_run(&d.join(hook));
+        let (shown, kept) = failed(d);
+        assert!(shown.contains("TOKEN=abc"), "{shown}");
+        assert!(!kept.contains("TOKEN"), "{kept}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_git_itself_says_is_kept_where_nothing_else_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    let objects = d.join(".git/objects");
+    let all: Vec<_> = (std::fs::read_dir(&objects).unwrap())
+        .map(|e| e.unwrap().path())
+        .chain([objects.clone()])
+        .collect();
+    let set = |mode| {
+        for dir in &all {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o555);
+    // (root may write all the same)
+    let root = std::fs::write(objects.join("x"), "").is_ok();
+    let told = (!root).then(|| failed(d));
+    set(0o755);
+    if let Some((shown, kept)) = told {
+        assert!(shown.contains("permission"), "{shown}");
+        assert!(kept.contains("permission"), "{kept}");
+    }
+}
+
+/// git had failed, and hdir ends before that was told.
+#[test]
+fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
+    use crate::git_do::{End, Job, Order, Verb};
+    let (tmp, mut app) = fixture();
+    let conf = tempfile::tempdir().unwrap();
+    app.config_dir = Some(conf.path().to_path_buf());
+    let order = Order {
+        verb: Verb::Stage,
+        items: Vec::new(),
+        skipped: 0,
+        partial: false,
+        folders: Vec::new(),
+        downloads: 0,
+        run: None,
+    };
+    let work = |_: &Order, _: &crate::git_do::Progress| End::Failed {
+        why: "TOKEN=abc".into(),
+        said: vec!["TOKEN=abc".into()],
+        record: "code 9".into(),
+    };
+    let top = tmp.path().to_path_buf();
+    app.git_write.job = Some(Job::start(order, top, Instant::now(), work));
+    let mut said = Vec::new();
+    assert!(!app.quit_jobs(Duration::from_secs(60), &mut said));
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("TOKEN=abc"), "{said}");
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains("code 9") && !kept.contains("TOKEN"), "{kept}");
+}

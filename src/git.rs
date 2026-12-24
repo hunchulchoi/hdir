@@ -206,6 +206,22 @@ pub fn tracked_args(top: &Path, filters: &[String]) -> Vec<OsString> {
     a
 }
 
+/// The files below the folder `path` that are neither tracked nor ignored.
+pub fn untracked_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words([
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ]));
+    let mut only = OsString::from(":(top,literal)");
+    only.push(path);
+    a.push(only);
+    a
+}
+
 /// The content of `oid`, as git stores it (no filter, no textconv).
 pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
@@ -230,7 +246,7 @@ const PLAIN_LOG: [&str; 6] = [
 /// second runs the signature program.)
 pub fn log_args(top: &Path, tip: &Oid, skip: usize, count: usize) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
-    a.extend(words(["log", "-z"]));
+    a.push("log".into());
     a.extend(words(PLAIN_LOG));
     a.push("--format=%H%x00%P%x00%at%x00%an%x00%s".into());
     a.push(format!("--max-count={count}").into());
@@ -314,7 +330,7 @@ fn for_each_ref(top: &Path, commit: &str) -> Vec<OsString> {
 
 pub fn stashes_args(top: &Path) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
-    a.extend(words(["stash", "list", "-z"]));
+    a.extend(words(["stash", "list"]));
     a.extend(words(PLAIN_LOG));
     a.push("--format=%gd%x00%H%x00%P%x00%ct%x00%gs".into());
     a
@@ -506,49 +522,34 @@ fn oids(b: &[u8]) -> Vec<Oid> {
     b.split(|b| *b == b' ').filter_map(Oid::parse).collect()
 }
 
-/// `out` in groups of `N` fields; a group that is not whole is left out.
-/// The free text comes last in one. Should it hold a NUL (no git was seen
-/// to give one out), what is behind that is passed over up to where a group
-/// `starts`.
-fn groups<const N: usize>(
-    out: &[u8],
-    cut: bool,
-    starts: fn(&[&[u8]; N]) -> bool,
-) -> Vec<[&[u8]; N]> {
-    let all: Vec<&[u8]> = records(out, cut).collect();
-    let mut left = &all[..];
-    let mut found = Vec::new();
-    while let Some(group) = left.first_chunk::<N>() {
-        let whole = starts(group);
-        if whole {
-            found.push(*group);
-        }
-        left = &left[if whole { N } else { 1 }..];
-    }
-    found
-}
-
-/// A hash, or several with a space between, or none.
-fn are_oids(b: &[u8]) -> bool {
-    b.is_empty() || b.split(|b| *b == b' ').all(|one| Oid::parse(one).is_some())
+/// The lines of `out`, each in `N` fields with NULs between; one that is cut
+/// off is left out. git folds the newlines of a text, so no text can make up
+/// a line; a NUL in one stays in the last field, where the text is.
+fn rows<const N: usize>(out: &[u8], cut: bool) -> impl Iterator<Item = [&[u8]; N]> {
+    let end = match out.iter().rposition(|b| *b == b'\n') {
+        Some(end) => end,
+        None if cut => 0,
+        None => out.len(),
+    };
+    out[..end].split(|b| *b == b'\n').filter_map(|line| {
+        let fields: Vec<&[u8]> = line.splitn(N, |b| *b == 0).collect();
+        fields.try_into().ok()
+    })
 }
 
 pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
-    groups(out, cut, |[oid, parents, _, _, _]| {
-        Oid::parse(oid).is_some() && are_oids(parents)
-    })
-    .into_iter()
-    .filter_map(|[oid, parents, time, author, subject]| {
-        Some(Commit {
-            oid: Oid::parse(oid)?,
-            parents: oids(parents),
-            author: one_line(author),
-            // (left out, the page would look like the last one)
-            time: number(time).unwrap_or(0),
-            subject: one_line(subject),
+    rows(out, cut)
+        .filter_map(|[oid, parents, time, author, subject]| {
+            Some(Commit {
+                oid: Oid::parse(oid)?,
+                parents: oids(parents),
+                author: one_line(author),
+                // (left out, the page would look like the last one)
+                time: number(time).unwrap_or(0),
+                subject: one_line(subject),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// What is said of a commit, one line of it: git makes one of the whole
@@ -630,21 +631,10 @@ fn bare(refname: &[u8]) -> Option<&[u8]> {
     local.or_else(|| refname.strip_prefix(b"refs/remotes/"))
 }
 
-/// The answer to [`branches_args`]: a line each, its fields with NULs
-/// between (neither a name nor a subject holds a newline).
+/// The answer to [`branches_args`].
 pub fn parse_branches(out: &[u8], cut: bool) -> Vec<Branch> {
-    let end = match out.iter().rposition(|b| *b == b'\n') {
-        Some(end) => end,
-        None if cut => 0,
-        None => out.len(),
-    };
-    out[..end]
-        .split(|b| *b == b'\n')
-        .filter_map(|line| {
-            let f: Vec<&[u8]> = line.split(|b| *b == 0).collect();
-            let [name, oid, head, tree, link, upstream, time, subject] = f[..] else {
-                return None;
-            };
+    rows(out, cut)
+        .filter_map(|[name, oid, head, tree, link, upstream, time, subject]| {
             // `origin/HEAD` only names another
             if !link.is_empty() {
                 return None;
@@ -678,23 +668,20 @@ pub struct Stash {
 }
 
 pub fn parse_stashes(out: &[u8], cut: bool) -> Vec<Stash> {
-    groups(out, cut, |[place, oid, parents, _, _]| {
-        place.starts_with(b"stash@{") && Oid::parse(oid).is_some() && are_oids(parents)
-    })
-    .into_iter()
-    .filter_map(|[place, oid, parents, time, message]| {
-        let mut parents = oids(parents).into_iter();
-        Some(Stash {
-            place: text(place),
-            oid: Oid::parse(oid)?,
-            base: parents.next()?,
-            // the second is the index
-            untracked: parents.nth(1),
-            time: number(time).unwrap_or(0),
-            message: one_line(message),
+    rows(out, cut)
+        .filter_map(|[place, oid, parents, time, message]| {
+            let mut parents = oids(parents).into_iter();
+            Some(Stash {
+                place: text(place),
+                oid: Oid::parse(oid)?,
+                base: parents.next()?,
+                // the second is the index
+                untracked: parents.nth(1),
+                time: number(time).unwrap_or(0),
+                message: one_line(message),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 #[cfg(test)]
@@ -739,6 +726,12 @@ mod tests {
             .collect()
     }
 
+    /// The lines, the fields of each with NULs between.
+    fn lines(rows: &[&[&str]]) -> Vec<u8> {
+        let line = |row: &&[&str]| format!("{}\n", row.join("\0"));
+        rows.iter().map(line).collect::<String>().into_bytes()
+    }
+
     fn all_commands() -> Vec<Vec<OsString>> {
         let (top, o) = (Path::new("/r"), oid(A));
         let filters = ["lfs".to_string()];
@@ -746,6 +739,7 @@ mod tests {
             probe_args(top),
             status_args(top, &filters, &[OsString::from("a b")]),
             tracked_args(top, &filters),
+            untracked_args(top, &filters, OsStr::new("a b/")),
             blob_args(top, &o),
             log_args(top, &o, 400, LOG_PAGE),
             changes_args(top, Some(&oid(B)), &o),
@@ -987,8 +981,8 @@ mod tests {
         for empty in [parse_status(b"", false), parse_status(b"", true)] {
             assert!(empty.items.is_empty());
         }
-        let mut log = z(&[A, "", "1", "me", "first", B, "", "2"]);
-        log.extend(b"m");
+        let mut log = lines(&[&[A, "", "1", "me", "first"], &[B, "", "2", "me", "sec"]]);
+        log.pop();
         assert_eq!(parse_log(&log, true).len(), 1);
     }
 
@@ -1013,22 +1007,10 @@ mod tests {
     #[test]
     fn commits_with_none_one_and_two_parents() {
         let two = format!("{A} {B}");
-        let out = z(&[
-            C,
-            &two,
-            "1700000000",
-            "김 철수",
-            "병합",
-            B,
-            A,
-            "2",
-            "a",
-            "",
-            A,
-            "",
-            "1",
-            "",
-            "처음",
+        let out = lines(&[
+            &[C, &two, "1700000000", "김 철수", "병합"],
+            &[B, A, "2", "a", ""],
+            &[A, "", "1", "", "처음"],
         ]);
         let log = parse_log(&out, false);
         assert_eq!(log.len(), 3);
@@ -1040,31 +1022,35 @@ mod tests {
         assert_eq!((log[1].subject.as_str(), log[1].parents.len()), ("", 1));
         assert!(log[2].parents.is_empty());
         assert!(parse_log(b"", false).is_empty());
-        // a field too many, of a text that holds a NUL: the next is itself
-        let torn = z(&[A, "", "1", "me", "one", "two", "", B, A, "2", "me", "whole"]);
-        let log = parse_log(&torn, false);
-        let told: Vec<&str> = log.iter().map(|c| c.subject.as_str()).collect();
-        assert_eq!(told, ["one", "whole"]);
-        assert_eq!((log[1].oid.clone(), log[1].time), (oid(B), 2));
-        let torn = z(&[
-            "stash@{0}",
-            A,
-            B,
-            "1",
-            "one",
-            "two",
-            "stash@{1}",
-            B,
-            A,
-            "2",
-            "x",
-        ]);
-        let all = parse_stashes(&torn, false);
-        let told: Vec<&str> = all.iter().map(|s| s.message.as_str()).collect();
-        assert_eq!(told, ["one", "x"]);
         // git tells no time when it cannot read the date of a commit
-        let odd = parse_log(&z(&[A, "", "", "a", "odd date"]), false);
+        let odd = parse_log(&lines(&[&[A, "", "", "a", "odd date"]]), false);
         assert_eq!((odd.len(), odd[0].time), (1, 0));
+    }
+
+    /// What a commit says may hold what looks like the start of another one.
+    #[test]
+    fn a_text_cannot_make_up_another_line() {
+        let made_up = ["one", B, "", "9", "me", "not there"].join("\0");
+        let out = lines(&[&[A, "", "1", "me", &made_up], &[B, A, "2", "me", "whole"]]);
+        let log = parse_log(&out, false);
+        let told: Vec<_> = log.iter().map(|c| (c.oid.clone(), c.time)).collect();
+        assert_eq!(told, [(oid(A), 1), (oid(B), 2)]);
+        assert!(log[0].subject.starts_with("one"));
+        let made_up = ["one", "stash@{7}", B, A, "9", "not there"].join("\0");
+        let out = lines(&[
+            &["stash@{0}", A, B, "1", &made_up],
+            &["stash@{1}", B, A, "2", "x"],
+        ]);
+        let places: Vec<_> = parse_stashes(&out, false)
+            .into_iter()
+            .map(|s| s.place)
+            .collect();
+        assert_eq!(places, ["stash@{0}", "stash@{1}"]);
+        // and a branch does not go missing for it
+        let out = lines(&[&["refs/heads/x", A, " ", "", "", "", "1", "one\0two"]]);
+        let branches = parse_branches(&out, false);
+        assert_eq!(branches.len(), 1);
+        assert!(branches[0].subject.starts_with("one"));
     }
 
     #[test]
@@ -1174,17 +1160,9 @@ mod tests {
     fn a_stash_with_and_without_untracked_files() {
         let three = format!("{A} {B} {C}");
         let two = format!("{A} {B}");
-        let out = z(&[
-            "stash@{0}",
-            C,
-            &three,
-            "5",
-            "On main: 메시지",
-            "stash@{1}",
-            B,
-            &two,
-            "4",
-            "WIP",
+        let out = lines(&[
+            &["stash@{0}", C, &three, "5", "On main: 메시지"],
+            &["stash@{1}", B, &two, "4", "WIP"],
         ]);
         let s = parse_stashes(&out, false);
         assert_eq!(
