@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
@@ -19,7 +19,7 @@ use crate::compare_view::{CompareView, sanitize};
 use crate::git::{self, Commit, Oid, Side, Status};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
 use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Trouble};
-use crate::git_trust::{self, Seal};
+use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -69,7 +69,7 @@ impl Opener {
                 || self
                     .trust
                     .as_deref()
-                    .is_some_and(|folder| git_trust::load(folder).contains(seal))
+                    .is_some_and(|folder| git_trust::load(folder, Kind::Look).contains(seal))
         };
         let got = self.reader.open(&self.dir, &trusted, stop);
         // another one around it is not shown, nor asked about, when the
@@ -111,8 +111,9 @@ enum Got {
 }
 
 struct Answer {
-    /// `Err`: the repository did not open, and nothing was read.
-    open: Result<(Repo, Option<Doing>), Trouble>,
+    /// `Err`: the repository did not open, and nothing was read. `None`:
+    /// that is not known, the worker died.
+    open: Option<Result<(Repo, Option<Doing>), Trouble>>,
     status: Option<Result<Data, Trouble>>,
     page: Option<(u64, Result<Got, Trouble>)>,
     /// Why the yes could not be written down.
@@ -122,7 +123,7 @@ struct Answer {
 impl Answer {
     fn failed(why: Trouble, unsaved: Option<String>) -> Answer {
         Answer {
-            open: Err(why),
+            open: Some(Err(why)),
             status: None,
             page: None,
             unsaved,
@@ -133,7 +134,9 @@ impl Answer {
 /// Do `task`. Blocking.
 fn work(opener: &Opener, task: Task, stop: &AtomicBool) -> Answer {
     let unsaved = match (task.yes, &opener.trust) {
-        (Some((own, seal)), Some(folder)) => git_trust::remember(folder, &own, &seal).err(),
+        (Some((own, seal)), Some(folder)) => {
+            git_trust::remember(folder, Kind::Look, &own, &seal).err()
+        }
         _ => None,
     };
     let stop = || stop.load(Ordering::Relaxed);
@@ -162,7 +165,7 @@ fn work(opener: &Opener, task: Task, stop: &AtomicBool) -> Answer {
         (id, got)
     });
     Answer {
-        open: Ok((repo.clone(), repo.doing())),
+        open: Some(Ok((repo.clone(), repo.doing()))),
         status,
         page,
         unsaved,
@@ -182,6 +185,15 @@ impl Drop for Job {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+/// Something found out about a file on a worker, for the key that asked:
+/// its disk may not answer.
+struct Look {
+    rx: Receiver<Outcome>,
+}
+
+/// So many workers may wait for a disk that does not answer.
+const LOOKS: usize = 4;
 
 /// A line of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +263,7 @@ impl Page {
         let Some(data) = &self.data else {
             return;
         };
-        let needle = self.filter.to_lowercase();
+        let needle = git_lists::folded(&self.filter);
         let found: Vec<usize> = (0..data.size())
             .filter(|&i| data.matches(i, &needle))
             .collect();
@@ -340,6 +352,14 @@ const TABS: [char; 4] = ['g', 'h', 'b', 's'];
 pub struct GitPane {
     opener: Opener,
     job: Option<Job>,
+    /// The next key drops it: what it opens would not be for that key.
+    look: Option<Look>,
+    /// What a [`Look`] found, for [`Self::take_late`].
+    late: Option<Outcome>,
+    /// The key that asked last, for what comes late.
+    pub asked_by: Option<KeyCode>,
+    /// Held by each worker that looks at a file.
+    looking: Arc<()>,
     /// The status is to be read again, and what else is on screen: that was
     /// asked for during a read, or the repository did not open.
     owed: bool,
@@ -382,6 +402,10 @@ impl GitPane {
                 yes: None,
             },
             job: None,
+            look: None,
+            late: None,
+            asked_by: None,
+            looking: Arc::new(()),
             owed: false,
             repo: None,
             doing: None,
@@ -405,7 +429,72 @@ impl GitPane {
     }
 
     pub fn loading(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.look.is_some()
+    }
+
+    /// What a key asked for that a worker had to find out first, once.
+    pub fn take_late(&mut self) -> Option<Outcome> {
+        self.late.take()
+    }
+
+    /// Is this the held key whose answer is still waited for?
+    pub fn waits_for(&self, key: &KeyEvent) -> bool {
+        key.kind == KeyEventKind::Repeat && self.look.is_some() && self.asked_by == Some(key.code)
+    }
+
+    /// The user went on: what an earlier key asked for is not wanted now.
+    /// True when there was something.
+    pub fn drop_late(&mut self) -> bool {
+        self.look.take().is_some() | self.late.take().is_some()
+    }
+
+    /// Find out on a worker what comes of the key just pressed.
+    fn look(&mut self, find: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
+        if Arc::strong_count(&self.looking) > LOOKS {
+            return notice(
+                "앞의 파일 확인이 아직 끝나지 않음 (디스크가 느리거나 답하지 않음)",
+                "Still looking at the files before (their disk is slow or does not answer)",
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        let looking = Arc::clone(&self.looking);
+        // a thread that cannot start leaves `rx` disconnected
+        let _ = std::thread::Builder::new()
+            .name("hdir-git-look".into())
+            .spawn(move || {
+                let found = find();
+                drop(looking);
+                let _ = tx.send(found);
+            });
+        self.look = Some(Look { rx });
+        Outcome::None
+    }
+
+    /// A look that ends with `out` when what is returned is dropped.
+    #[cfg(test)]
+    pub fn look_for_test(&mut self, out: Outcome) -> mpsc::Sender<()> {
+        let (go, wait) = mpsc::channel();
+        self.look(move || {
+            let _ = wait.recv();
+            out
+        });
+        go
+    }
+
+    fn tick_look(&mut self) -> bool {
+        let Some(look) = &self.look else {
+            return false;
+        };
+        let found = match look.rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(found) => found,
+            Err(TryRecvError::Disconnected) => {
+                notice("파일을 확인하지 못함", "The file could not be looked at")
+            }
+        };
+        self.look = None;
+        self.late = Some(found);
+        true
     }
 
     pub fn typing(&self) -> bool {
@@ -539,16 +628,25 @@ impl GitPane {
 
     /// Take what the worker sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
+        self.tick_look() | self.tick_job()
+    }
+
+    fn tick_job(&mut self) -> bool {
         let Some(job) = &self.job else {
             return false;
         };
         let answer = match job.rx.try_recv() {
             Err(TryRecvError::Empty) => return false,
             Ok(answer) => answer,
-            Err(TryRecvError::Disconnected) => Answer::failed(
-                Trouble::Failed(t("읽기가 중단됨", "reading was interrupted").into()),
-                None,
-            ),
+            Err(TryRecvError::Disconnected) => {
+                let why = || Trouble::Failed(t("읽기가 중단됨", "reading was interrupted").into());
+                Answer {
+                    open: None,
+                    status: job.status.then(|| Err(why())),
+                    page: job.page.map(|id| (id, Err(why()))),
+                    unsaved: None,
+                }
+            }
         };
         self.job = None;
         self.why_top = 0;
@@ -557,7 +655,8 @@ impl GitPane {
             self.unsaved = answer.unsaved;
         }
         match answer.open {
-            Ok((repo, doing)) => {
+            None => {}
+            Some(Ok((repo, doing))) => {
                 self.trouble = None;
                 self.opener.dir.clone_from(&repo.top);
                 self.opener.known = true;
@@ -565,7 +664,7 @@ impl GitPane {
                 self.doing = doing;
             }
             // the lists from before stay, dimmed
-            Err(why) => {
+            Some(Err(why)) => {
                 self.trouble = Some(why);
                 self.owed = true;
             }
@@ -741,6 +840,9 @@ impl GitPane {
 
     /// Where the selected file is on this computer.
     fn file(&self) -> Result<(usize, PathBuf), Outcome> {
+        if let Some(why) = self.why() {
+            return Err(Outcome::Notice(why.text()));
+        }
         let page = self.here();
         let (Some(i), Some(repo)) = (page.selected(), &self.repo) else {
             return Err(Outcome::None);
@@ -767,7 +869,7 @@ impl GitPane {
         }
     }
 
-    fn edit(&self) -> Outcome {
+    fn edit(&mut self) -> Outcome {
         if self.here().what != What::Changes {
             return notice("편집은 변경 목록에서만 됨", "Edit only in the changes");
         }
@@ -784,14 +886,16 @@ impl GitPane {
         } else if item.change.new == Side::None || git_lists::gone_since(status, item) {
             notice("지워진 파일", "The file is deleted")
         } else {
-            match leads_away(repo, &path) {
+            let repo = repo.clone();
+            self.look(move || match leads_away(&repo, &path) {
                 Some(to) => Outcome::EditAway(path, to),
                 None => Outcome::Edit(path),
-            }
+            })
         }
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        self.drop_late();
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -879,6 +983,7 @@ impl GitPane {
 
     /// A panel-context action (a key's, or a leader menu entry's).
     pub fn act(&mut self, action: Action) -> Outcome {
+        self.drop_late();
         match action {
             Action::CursorUp => self.move_by(-1),
             Action::CursorDown => self.move_by(1),
@@ -904,8 +1009,7 @@ impl GitPane {
 }
 
 /// Where the link `path` leads, when that is none of the repository's files
-/// (git's own are not). On the UI thread, as the check of the editor that
-/// follows.
+/// (git's own are not). Blocking: where it leads may not answer.
 fn leads_away(repo: &Repo, path: &std::path::Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
         return None;
@@ -959,12 +1063,13 @@ impl GitPane {
         if let Some(name) = self.repo.as_ref().and_then(|r| r.top.file_name()) {
             title += &format!(" · {}", name.to_string_lossy());
         }
-        if let Some(head) = self.head() {
-            title += &format!(" · {head}");
-        }
+        // (before the branch, whose name can be long)
         let filter = &self.here().filter;
         if !filter.is_empty() {
             title += &format!(" · /{filter}");
+        }
+        if let Some(head) = self.head() {
+            title += &format!(" · {head}");
         }
         if self.loading() {
             title += t(" · 읽는 중", " · loading");
@@ -1167,7 +1272,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
     // list; then the line of the item, the rule, and the names of the lists
     let height = usize::from(inner.height);
     let told = pane.told(w);
-    let listed = usize::from(!pane.here().rows.is_empty());
+    // (of two lines one is the keys: the other says why, if there is a why)
+    let listed = usize::from(!pane.here().rows.is_empty() && (height > 2 || pane.why().is_none()));
     let must = 1 + listed + told.len().min(1);
     let (detail, rule, tabs) = (height > must, height > must + 1, height > must + 4);
     let room =
@@ -1251,4 +1357,68 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
     lines.push(Line::styled(fit_width(&format!(" {foot}"), w), bar));
     lines.truncate(inner.height.into());
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_run::testrepo::{commit_all, reader, repo, write};
+
+    fn read(pane: &mut GitPane) {
+        while pane.loading() {
+            pane.tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A worker that died tells of what it read, not of the repository.
+    #[test]
+    fn a_worker_that_died_spoils_its_own_list_only() {
+        let Some(tmp) = repo() else { return };
+        write(tmp.path(), "a", "1\n");
+        commit_all(tmp.path(), "one");
+        let mut pane = GitPane::open(Arc::new(reader()), tmp.path().into(), None);
+        read(&mut pane);
+        pane.choose(1);
+        // its end of the channel is gone
+        pane.job.as_mut().unwrap().rx = mpsc::channel().1;
+        pane.tick();
+        assert!(matches!(pane.why(), Some(Trouble::Failed(_))));
+        pane.choose(0);
+        assert!(pane.why().is_none());
+        // and it is tried again
+        pane.choose(1);
+        read(&mut pane);
+        assert!(pane.why().is_none() && pane.rows_for_test() == 1);
+        // a status that died is the changes' own
+        pane.reload();
+        pane.job.as_mut().unwrap().rx = mpsc::channel().1;
+        pane.tick();
+        pane.choose(2);
+        read(&mut pane);
+        assert!(pane.why().is_none() && pane.rows_for_test() == 1);
+    }
+
+    /// A held key on a dead disk does not pile up workers that never end.
+    #[test]
+    fn only_so_many_workers_wait_for_a_dead_disk() {
+        let Some(tmp) = repo() else { return };
+        let mut pane = GitPane::open(Arc::new(reader()), tmp.path().into(), None);
+        read(&mut pane);
+        let stuck: Vec<_> = (0..LOOKS)
+            .map(|_| {
+                let go = pane.look_for_test(Outcome::None);
+                assert!(pane.drop_late());
+                go
+            })
+            .collect();
+        let out = pane.look(|| Outcome::None);
+        assert!(matches!(out, Outcome::Notice(_)) && !pane.loading());
+        // the disk answers: they end, and one may look again
+        drop(stuck);
+        while Arc::strong_count(&pane.looking) > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(pane.look(|| Outcome::None), Outcome::None));
+    }
 }
