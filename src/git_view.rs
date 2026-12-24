@@ -192,6 +192,9 @@ struct Look {
     rx: Receiver<Outcome>,
 }
 
+/// So many workers may wait for a disk that does not answer.
+const LOOKS: usize = 4;
+
 /// A line of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Row {
@@ -353,6 +356,10 @@ pub struct GitPane {
     look: Option<Look>,
     /// What a [`Look`] found, for [`Self::take_late`].
     late: Option<Outcome>,
+    /// The key that asked last, for what comes late.
+    pub asked_by: Option<KeyCode>,
+    /// Held by each worker that looks at a file.
+    looking: Arc<()>,
     /// The status is to be read again, and what else is on screen: that was
     /// asked for during a read, or the repository did not open.
     owed: bool,
@@ -397,6 +404,8 @@ impl GitPane {
             job: None,
             look: None,
             late: None,
+            asked_by: None,
+            looking: Arc::new(()),
             owed: false,
             repo: None,
             doing: None,
@@ -429,19 +438,28 @@ impl GitPane {
     }
 
     /// The user went on: what an earlier key asked for is not wanted now.
-    pub fn drop_late(&mut self) {
-        self.look = None;
-        self.late = None;
+    /// True when there was something.
+    pub fn drop_late(&mut self) -> bool {
+        self.look.take().is_some() | self.late.take().is_some()
     }
 
     /// Find out on a worker what comes of the key just pressed.
     fn look(&mut self, find: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
+        if Arc::strong_count(&self.looking) > LOOKS {
+            return notice(
+                "앞의 파일 확인이 아직 끝나지 않음 (디스크가 답하지 않음)",
+                "Still looking at the files before (their disk does not answer)",
+            );
+        }
         let (tx, rx) = mpsc::channel();
+        let looking = Arc::clone(&self.looking);
         // a thread that cannot start leaves `rx` disconnected
         let _ = std::thread::Builder::new()
             .name("hdir-git-look".into())
             .spawn(move || {
-                let _ = tx.send(find());
+                let found = find();
+                drop(looking);
+                let _ = tx.send(found);
             });
         self.look = Some(Look { rx });
         Outcome::None
@@ -1363,5 +1381,33 @@ mod tests {
         pane.choose(2);
         read(&mut pane);
         assert!(pane.why().is_none() && pane.rows_for_test() == 1);
+    }
+
+    /// A held key on a dead disk does not pile up workers that never end.
+    #[test]
+    fn only_so_many_workers_wait_for_a_dead_disk() {
+        let Some(tmp) = repo() else { return };
+        let mut pane = GitPane::open(Arc::new(reader()), tmp.path().into(), None);
+        read(&mut pane);
+        let stuck: Vec<_> = (0..LOOKS)
+            .map(|_| {
+                let (go, wait) = mpsc::channel::<()>();
+                let out = pane.look(move || {
+                    let _ = wait.recv();
+                    Outcome::None
+                });
+                assert!(matches!(out, Outcome::None));
+                pane.drop_late();
+                go
+            })
+            .collect();
+        let out = pane.look(|| Outcome::None);
+        assert!(matches!(out, Outcome::Notice(_)) && !pane.loading());
+        // the disk answers: they end, and one may look again
+        drop(stuck);
+        while Arc::strong_count(&pane.looking) > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(pane.look(|| Outcome::None), Outcome::None));
     }
 }

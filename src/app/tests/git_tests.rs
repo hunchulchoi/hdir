@@ -1075,3 +1075,36 @@ fn e_works_in_full_screen_and_on_a_narrow_one() {
     press_e(&mut app);
     assert!(app.has_pending_edit(), "full");
 }
+
+/// The menu is a window of its own: the editor does not start over it, and
+/// its letters are not typed into a question.
+#[test]
+fn the_menu_opened_while_a_file_is_looked_at_drops_the_editor() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    app.editor_vars = (None, Some("vim".into()));
+    stand_on(&mut app, "한글 이름.txt · 추적 안 함");
+    press(&mut app, KeyCode::Char('e'));
+    type_str(&mut app, "\\");
+    assert!(app.leader.is_some());
+    loaded(&mut app);
+    app.tick();
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(!app.has_pending_edit());
+}
+
+/// A question that comes late is guarded like one that comes at once: what
+/// was typed before it was there does not answer it.
+#[cfg(unix)]
+#[test]
+fn a_late_question_is_not_answered_by_what_was_typed_ahead() {
+    let Some(tmp) = changed() else { return };
+    std::os::unix::fs::symlink("../no/such", tmp.path().join("z-away")).unwrap();
+    let mut app = open(tmp.path());
+    stand_on(&mut app, "z-away · 추적 안 함");
+    press_e(&mut app);
+    assert!(app.dialog.is_some());
+    assert_eq!(app.held_no, Some(KeyCode::Char('e')));
+    assert!(app.palette_ran_at.is_some());
+}

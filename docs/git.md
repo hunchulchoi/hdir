@@ -95,7 +95,7 @@
 |---|---|---|---|
 | 상태 | `status --porcelain=v2 -z --branch --no-renames --untracked-files=normal --ignore-submodules=dirty` | 15초 | 8 MiB |
 | diff의 내용 | `cat-file blob <oid>` | 10초 | 8 MiB (`diff::MAX_BYTES`) |
-| 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%an%x00%at%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
+| 기록 | `log -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%H%x00%P%x00%at%x00%an%x00%s --max-count=200 --skip=N <oid> --` | 10초 | 8 MiB |
 | 커밋의 파일 | `diff-tree -r -z --root --raw --no-abbrev --no-renames --no-commit-id --ignore-submodules=none <oid>`, 병합이면 `<부모1> <oid>` | 10초 | 8 MiB |
 | 브랜치 | `for-each-ref --format=…%00… refs/heads refs/remotes` | 10초 | 8 MiB |
 | stash | `stash list -z --no-show-signature --no-mailmap --no-notes --no-color --encoding=UTF-8 --format=%gd%x00%H%x00%P%x00%ct%x00%gs` | 10초 | 8 MiB |
@@ -217,10 +217,12 @@
 
 판정 (`git_write.rs`):
 
-- **묻는 것**: 저장소 범위의 설정 가운데 §4의 허용 목록에 없는 것 전부, 그리고 훅 폴더에서 git이 실행할 수 있는 파일 전부(`.sample` 제외, Unix는 실행 권한이 있는 것만, 링크는 따라감). 이름을 모르는 파일도 넣는다. 사용자의 전역 설정은 사용자의 것이라 묻지 않는다. 훅 폴더를 찾을 때는 보기의 인자를 쓰지 않는다. 그 인자가 훅 폴더를 끄기 때문이다.
+- **묻는 것**: 저장소 범위의 설정 가운데 §4의 허용 목록에 없는 것 전부, 그리고 훅 폴더에서 git이 실행할 수 있는 파일 전부(`.sample` 제외, Unix는 실행 권한이 있는 것만, 링크는 따라감). 이름을 모르는 파일도 넣는다. 사용자의 전역 설정은 사용자의 것이라 묻지 않는다. 전역 `core.hooksPath`가 저장소 밖의 절대 경로이면 그 훅도 그렇다. 상대 경로이거나 저장소 안이면 저장소의 내용이므로 묻는다. 훅 폴더를 찾을 때는 보기의 인자를 쓰지 않는다. 그 인자가 훅 폴더를 끄기 때문이다.
 - **지문**: git 폴더, 걸린 설정의 범위·이름·값, 훅 폴더의 경로, 훅마다 이름과 내용의 해시. 보기의 지문과 머리말이 달라 서로 통하지 않는다. 기록은 `git-write.toml`에 따로 둔다. `git-trust.toml`에 항목을 더하면 0.1.15가 그 파일을 통째로 이해하지 못한다.
-- **확인할 수 없으면 쓰지 않는다**: 훅을 읽지 못했거나, 내려받지 않았거나, 모두 합쳐 16 MiB를 넘을 때.
-- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`)만 프로그램의 **파일 이름**을 함께 보인다. 폴더와 인자는 보이지 않고, 앞의 `이름=값`은 건너뛴다(`TOKEN=… git-lfs`에서 비밀이 첫 낱말이다). 32자가 넘거나 영문·숫자·`._+-`가 아닌 글자가 있으면 "(값 숨김)"이다.
+- **확인할 수 없으면 쓰지 않는다**: 훅을 읽지 못했거나, 내려받지 않았거나, 모두 합쳐 16 MiB를 넘을 때. Windows에서는 훅 폴더의 이름이 UTF-8이 아닐 때(git은 다른 이름으로 바꿔 실행한다, 측정)와 저장소와 다른 서버(`\\서버\공유`)에 있을 때도 그렇다. 들여다보기만 해도 그 서버에 로그인을 시도한다.
+- **하위 저장소에는 자기 설정이 있다.** 바깥 저장소의 설정이 모두 무해해도, 하위 저장소의 `core.fsmonitor`에 적힌 프로그램이 `add -- <하위 저장소>`, `stash push`, `stash apply`, `switch`에서 실행됐다. 다른 파일의 `add`와 `reset`, `commit -F`, `switch -c`, `merge --ff-only`에서는 실행되지 않았다(측정). 위의 판정은 바깥만 본다. 그래서 2a는 하위 저장소를 stage하지 않고 터미널에서 하라고 한다. 2c는 전환과 stash 전에 하위 저장소의 설정도 판정에 넣는다.
+- **훅 폴더가 작업 폴더 안이면 전환이 훅을 바꾼다.** `core.hooksPath=hk`인 저장소에서 `switch other`는 `other`의 `hk/post-checkout`을 꺼내 바로 실행했다(측정). 지금의 훅을 본 허락은 여기에 통하지 않는다. 2c와 3의 전환, 꺼내기, pull은 이때 대상 커밋의 훅으로 판정하거나 매번 묻는다.
+- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`)만 프로그램의 **파일 이름**을 함께 보인다. 폴더와 인자는 보이지 않고, 앞의 `이름=값`은 건너뛴다(`TOKEN=… git-lfs`에서 비밀이 첫 낱말이다). 앞의 `이름=값`에 `\`, `$`, `` ` ``, `(`가 있거나(셸이 자르는 자리가 다르다), 주소이거나, 32자가 넘거나 영문·숫자·`._+-`가 아닌 글자가 있으면 "(값 숨김)"이다.
 
 ### 실행
 

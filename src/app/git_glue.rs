@@ -114,6 +114,8 @@ impl App {
     }
 
     pub(super) fn handle_git_key(&mut self, key: KeyEvent) {
+        // (the menu's key too: what comes late would open under it)
+        self.git.as_mut().map(GitPane::drop_late);
         if !self.git_typing()
             && self.settings.keymap.lookup(Context::Panel, &key).is_none()
             && self.open_leader(&key, Context::Git)
@@ -126,6 +128,7 @@ impl App {
         // what an earlier key was told is about another file, or another read
         self.status = None;
         let out = pane.key(key, &self.settings.keymap);
+        pane.asked_by = Some(key.code);
         self.git_outcome(out);
         self.guard_new_question(key.code);
     }
@@ -136,6 +139,7 @@ impl App {
         let Some(pane) = self.git.as_mut() else {
             return;
         };
+        pane.asked_by = None;
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
             Cmd::Letter(c) => pane.key(
@@ -282,12 +286,16 @@ impl App {
             return false;
         };
         let changed = pane.tick();
+        let asked_by = pane.asked_by;
         // it was for the pane as it was: not over a window opened since, nor
         // with the keys elsewhere
-        if self.windows_but_git() != 0 || !self.git_takes_keys() {
-            self.git.as_mut().into_iter().for_each(GitPane::drop_late);
-        } else if let Some(out) = self.git.as_mut().and_then(GitPane::take_late) {
+        if self.windows_but_git() != 0 || self.leader.is_some() || !self.git_takes_keys() {
+            return changed | self.git.as_mut().is_some_and(GitPane::drop_late);
+        }
+        if let Some(out) = self.git.as_mut().and_then(GitPane::take_late) {
             self.git_outcome(out);
+            // (from the menu there is no key that is still held)
+            self.guard_new_question(asked_by.unwrap_or(KeyCode::Null));
         }
         changed
     }

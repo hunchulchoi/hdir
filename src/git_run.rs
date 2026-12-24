@@ -638,6 +638,14 @@ pub(crate) mod testrepo {
         Reader::new(patient, None)
     }
 
+    /// [`reader`] with `config` as the user's own settings.
+    pub fn reader_with(config: &Path) -> Reader {
+        let mut envs = alone();
+        envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
+        envs.push(("GIT_CONFIG_GLOBAL".into(), config.into()));
+        Reader::new(run_with(envs), None)
+    }
+
     pub fn write(dir: &Path, name: &str, text: &str) {
         let path = dir.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

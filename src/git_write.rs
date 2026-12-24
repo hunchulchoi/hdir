@@ -3,6 +3,10 @@
 //! so the user is told of them and asked once. That yes is not the one for
 //! looking ([`crate::git_trust::Kind`]).
 //!
+//! Two things are not in it, and are up to the commands: a submodule has
+//! settings of its own, which `add` of the submodule, `stash` and `switch`
+//! heed; and a hooks folder in the work tree is another one after a `switch`.
+//!
 //! Nothing here writes yet.
 
 use std::io::Read;
@@ -46,12 +50,15 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
             "the repository has too many settings",
         )));
     }
+    let all = gitstat::settings(&settings.out);
     let settings = gitstat::refused_settings(&settings.out);
     let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
-    let at = at.out.strip_suffix(b"\n").unwrap_or(&at.out);
-    // (told from the top, where the command ran)
-    let at = repo.top.join(os_from_bytes(at.to_vec()));
-    let hooks = hooks(&at, stop)?;
+    let at = hooks_folder(&repo.top, &at.out)?;
+    let hooks = if are_the_users(&all, &repo.top, &at) {
+        Vec::new()
+    } else {
+        hooks(&at, stop)?
+    };
     if settings.is_empty() && hooks.is_empty() {
         return Ok(None);
     }
@@ -62,6 +69,58 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
         hooks: hooks.into_iter().map(|h| h.name).collect(),
         settings: shown(&settings),
     }))
+}
+
+/// The folder in the answer `out` to [`gitstat::hooks_args`], told from the
+/// top, where the command ran.
+fn hooks_folder(top: &Path, out: &[u8]) -> Result<PathBuf, Trouble> {
+    let at = out.strip_suffix(b"\n").unwrap_or(out);
+    // git for Windows makes a name of its own of such bytes
+    if cfg!(windows) && std::str::from_utf8(at).is_err() {
+        return Err(unsure(t(
+            "훅 폴더의 이름을 읽을 수 없음",
+            "the name of the hooks folder cannot be read",
+        )));
+    }
+    let at = top.join(os_from_bytes(at.to_vec()));
+    if on_a_server(&at) && prefix(&at) != prefix(top) {
+        return Err(unsure(t(
+            "훅 폴더가 다른 컴퓨터에 있음",
+            "the hooks folder is on another computer",
+        )));
+    }
+    Ok(at)
+}
+
+fn prefix(path: &Path) -> Option<std::path::PrefixComponent<'_>> {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// `\\\\server\\share` and the like (Windows): only looking there tells the
+/// server who the user is.
+fn on_a_server(path: &Path) -> bool {
+    use std::path::Prefix::{Disk, VerbatimDisk};
+    prefix(path).is_some_and(|p| !matches!(p.kind(), Disk(_) | VerbatimDisk(_)))
+}
+
+/// Did the user name the hooks folder `at` for every repository, somewhere
+/// outside of this one? Then the hooks are the user's own.
+fn are_the_users(all: &[Setting], top: &Path, at: &Path) -> bool {
+    let Some(set) = all
+        .iter()
+        .rfind(|s| s.key.eq_ignore_ascii_case(b"core.hookspath"))
+    else {
+        return false;
+    };
+    let value = String::from_utf8_lossy(set.value.as_deref().unwrap_or_default());
+    // (one that is not whole is looked for from the top of the repository)
+    let whole = value.starts_with(['~', '/']) || Path::new(&*value).is_absolute();
+    matches!(&set.scope[..], b"global" | b"system")
+        && whole
+        && !cloud::resolved(at).starts_with(cloud::resolved(top))
 }
 
 fn unsure(why: &str) -> Trouble {
@@ -105,7 +164,7 @@ fn hooks(at: &Path, stop: Stop) -> Result<Vec<Hook>, Trouble> {
         let path = entry.path();
         // (following a link, as git does; one to nothing is no hook)
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() && may_run(&m) => {}
+            Ok(m) if m.is_file() && may_run(&path) => {}
             Ok(_) => continue,
             Err(e) if e.kind() == NotFound => continue,
             Err(e) => return Err(failed(e)),
@@ -124,14 +183,18 @@ fn hooks(at: &Path, stop: Stop) -> Result<Vec<Hook>, Trouble> {
     Ok(found)
 }
 
+/// What git asks (an access list may allow what the mode does not).
 #[cfg(unix)]
-fn may_run(m: &std::fs::Metadata) -> bool {
-    std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+fn may_run(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: a string that ends with NUL, which `access` only reads.
+        .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
 }
 
 /// Git for Windows runs a hook by its first line, whatever it is allowed.
 #[cfg(not(unix))]
-fn may_run(_: &std::fs::Metadata) -> bool {
+fn may_run(_: &Path) -> bool {
     true
 }
 
@@ -198,7 +261,8 @@ fn is_command(key: &str) -> bool {
 
 /// The file name of the program that the command line `command` starts: no
 /// folder, no argument, and no `NAME=value` in front, where a secret may be.
-/// `None` when the word does not look like the name of a program.
+/// `None` when the word does not look like the name of a program, or what
+/// is in front is more than plain words: a shell would cut it elsewhere.
 fn program(command: &str) -> Option<String> {
     let mut left = command.trim_start();
     loop {
@@ -208,7 +272,13 @@ fn program(command: &str) -> Option<String> {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
         if assigns {
+            if word.contains(['\\', '$', '`', '(']) {
+                return None;
+            }
             continue;
+        }
+        if word.contains("://") {
+            return None;
         }
         let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
@@ -329,6 +399,61 @@ mod tests {
         assert_eq!(asked(&tree).unwrap().hooks, ["pre-push"]);
     }
 
+    /// A folder of hooks that the user set for every repository is the
+    /// user's own; one named from the repository's top is not.
+    #[test]
+    fn the_hooks_of_the_user_are_not_asked_about() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        let mine = tempfile::tempdir().unwrap();
+        hook(mine.path(), "pre-commit", "#!/bin/sh\n");
+        hook(d, "team/pre-commit", "#!/bin/sh\n");
+        let places = mine.path().join("config");
+        let inside = d.join("team");
+        // outside, but another folder for each repository
+        let beside = format!("../{}", mine.path().file_name().unwrap().to_str().unwrap());
+        for (at, asks) in [
+            (mine.path().to_str().unwrap(), false),
+            ("team", true),
+            (&beside, true),
+            (inside.to_str().unwrap(), true),
+        ] {
+            let at = at.replace('\\', "/");
+            std::fs::write(&places, format!("[core]\n\thooksPath = \"{at}\"\n")).unwrap();
+            let r = crate::git_run::testrepo::reader_with(&places);
+            let repo = r.open(d, &|_| true, NEVER).unwrap();
+            let one = needs(&r, &repo, NEVER).unwrap();
+            assert_eq!(one.is_some(), asks, "{at}");
+        }
+        // the same place, named by the repository
+        git(
+            d,
+            &["config", "core.hooksPath", mine.path().to_str().unwrap()],
+        );
+        assert_eq!(
+            asked(d).unwrap().hooks,
+            ["config", "pre-commit"][usize::from(cfg!(unix))..]
+        );
+    }
+
+    /// The name of the folder is not known, or asking after it would tell
+    /// another computer who is here.
+    #[cfg(windows)]
+    #[test]
+    fn a_hooks_folder_that_cannot_be_looked_at_is_not_passed_over() {
+        let Some(tmp) = repo() else { return };
+        let config = tmp.path().join(".git/config");
+        let plain = std::fs::read(&config).unwrap();
+        for at in [&b"h\xe9x"[..], b"//example.invalid/s/h"] {
+            let text = [&plain[..], b"[core]\n\thooksPath = ", at, b"\n"].concat();
+            std::fs::write(&config, text).unwrap();
+            let r = reader();
+            let repo = r.open(tmp.path(), &|_| true, NEVER).unwrap();
+            let why = needs(&r, &repo, NEVER).unwrap_err();
+            assert!(matches!(why, Trouble::Unsure(_)), "{why:?}");
+        }
+    }
+
     #[test]
     fn hooks_too_large_to_look_at_are_not_passed_over() {
         let Some(tmp) = repo() else { return };
@@ -397,6 +522,12 @@ mod tests {
             ("A=secret", None),
             ("", None),
             ("https://me:secret@host/x?y", None),
+            ("https://host/secret", None),
+            ("TOKEN=my\\ secret git-lfs clean", None),
+            ("TOKEN=\"a\\\" secret \\\"b\" git-lfs", None),
+            ("TOKEN=$(vault secret x) git-lfs", None),
+            ("TOKEN=`vault secret x` git-lfs", None),
+            ("C:\\tools\\git-lfs.exe clean", Some("git-lfs.exe")),
             ("$(secret)", None),
             ("'secret", None),
             ("ghp_0123456789abcdefghijABCDEFGHIJ0123456", None),
