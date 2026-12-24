@@ -17438,7 +17438,9 @@ impl App {
                     "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
                 )
             };
-            crate::compare_view::render(frame, cv, &self.theme, hint);
+            // the way to the jobs, half gone: what it waits for
+            let waits = self.tool_lead.and(self.status.as_deref());
+            crate::compare_view::render(frame, cv, &self.theme, waits.unwrap_or(hint));
         } else if let Some(dv) = self.dircmp.as_mut() {
             let hint = crate::i18n::t(
                 "F5/Enter 복사(삭제 안 함) · Esc 닫기 · ←→ 방향 · Space 건너뜀 · = 지움",

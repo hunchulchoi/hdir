@@ -161,8 +161,11 @@ impl App {
                 && !self.pane_typing()
             {
                 self.tool_lead = Some(0);
-                // a window with a menu opens it, as before
-                if matches!(self.tool_window(), Some(Kind::DiskUsage | Kind::Monitor)) {
+                // a window with a menu opens it, as before; the Git diff
+                // has none either
+                if self.compare.is_some()
+                    || matches!(self.tool_window(), Some(Kind::DiskUsage | Kind::Monitor))
+                {
                     let jobs = self.jobs_keys();
                     self.status = Some(crate::tr!("{jobs}: 작업 목록", "{jobs}: jobs"));
                     return true;

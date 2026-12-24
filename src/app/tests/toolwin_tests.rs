@@ -937,13 +937,11 @@ fn toolwin_the_commit_form_takes_every_key_and_esc_closes_it_first() {
         let title = &e.app.git_write.form.as_ref().unwrap().form.draft().title;
         assert!(title.starts_with("f\\w/"), "{title}");
         press(&mut e.app, KeyCode::Esc);
-        // (a message that was typed is asked about before it is dropped)
-        if e.app.dialog.is_some() {
-            press(&mut e.app, KeyCode::Esc);
-        }
-        assert!(e.app.git_write.form.is_none() || e.app.dialog.is_none());
+        assert!(e.app.git_write.form.is_none() && e.app.dialog.is_none());
         assert_eq!(e.app.tool_window(), Some(Kind::Git));
         assert_eq!(e.app.tool_full(), full);
+        press(&mut e.app, KeyCode::Esc);
+        assert_eq!(e.app.tool_window(), None);
     });
 }
 
@@ -1010,5 +1008,32 @@ fn toolwin_the_quit_windows_lie_over_a_modal_and_take_the_keys_first() {
             );
             drop(gate);
         }
+    });
+}
+
+#[test]
+fn toolwin_the_job_keys_work_in_the_git_diff_and_say_so() {
+    with_lang(Lang::Ko, || {
+        let mut e = open_at(Kind::Git, 120, 40);
+        press(&mut e.app, KeyCode::Enter);
+        tick_until(&mut e.app, "the diff is up", |a| a.compare.is_some());
+        for (name, way) in WAYS {
+            way(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{name}");
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.job_list.is_none(), "{name}");
+            assert!(e.app.compare.is_some(), "{name}");
+        }
+        // half way: the bottom line says what is waited for, Esc drops it
+        press(&mut e.app, KeyCode::Char('\\'));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("작업 목록"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.compare.is_some());
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(says(&text, "Esc", "위로"), "{text}");
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.compare.is_none());
+        assert_eq!(e.app.tool_window(), Some(Kind::Git));
     });
 }
