@@ -519,7 +519,7 @@ pub fn parse_log(out: &[u8], cut: bool) -> Vec<Commit> {
             Some(Commit {
                 oid: Oid::parse(oid)?,
                 parents: oids(parents),
-                author: text(author),
+                author: one_line(author),
                 // (left out, the page would look like the last one)
                 time: number(time).unwrap_or(0),
                 subject: one_line(subject),

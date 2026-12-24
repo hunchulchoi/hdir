@@ -582,7 +582,7 @@ impl GitPane {
             let head = self.checked_out();
             for page in self.tabs.iter_mut().skip(1).flatten() {
                 let same = page.tip().is_some_and(|tip| head == Head::At(tip));
-                page.stale = !same && !page.what.is_fixed();
+                page.stale = page.trouble.is_some() || !same && !page.what.is_fixed();
             }
         }
         if let Some((id, got)) = answer.page
@@ -601,6 +601,13 @@ impl GitPane {
                 }
                 Err(why) => page.trouble = Some(why),
             }
+        }
+        // the parent is not here: once it was fetched, the history above
+        // knows it
+        if let [.., above, last] = &mut self.tabs[self.tab][..]
+            && matches!(last.data, Some(Data::Files(None)))
+        {
+            above.stale = true;
         }
         if again {
             self.read(true, None);

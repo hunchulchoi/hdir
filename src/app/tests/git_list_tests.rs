@@ -229,6 +229,9 @@ fn the_history_is_read_on_as_the_cursor_goes_down() {
         loaded(&mut app);
         assert_eq!(rows(&app), want);
     }
+    // (all of it is here: nothing more is asked for)
+    press(&mut app, KeyCode::End);
+    assert!(!app.git.as_ref().unwrap().loading());
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("no 0001") && !shown.contains("meanwhile"));
     for i in ["0003", "0002"] {
@@ -386,8 +389,17 @@ fn text_of_the_repository_does_not_reach_the_terminal_as_it_is() {
                 "e?[31mvil?txt"
             };
             assert!(shown.contains(want), "{list:?} {width}\n{shown}");
+            // what is left of them where one was not taken out
+            for bare in ["e[31m", "viltxt", "xy"] {
+                assert!(!shown.contains(bare), "{list:?} {width}\n{shown}");
+            }
         }
     }
+    // the name of the branch is in the title too
+    git(d, &["switch", "-q", "x\u{202e}y"]);
+    go(&mut app, "gr");
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains(" · x?y"), "{shown}");
 }
 
 #[test]
@@ -427,6 +439,9 @@ fn a_list_of_a_repository_that_must_be_asked_about_is_not_read() {
     go(&mut app, "h");
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("strange.key") && !shown.contains("01-"));
+    // going around does not try to open it, only `r` and a yes do
+    press(&mut app, KeyCode::Char('b'));
+    assert!(!app.git.as_ref().unwrap().loading());
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_some());
 }
@@ -565,7 +580,7 @@ fn after_a_failed_opening_every_list_is_read_again() {
     let (own, aside) = (d.join(".git"), d.join("aside"));
     std::fs::rename(&own, &aside).unwrap();
     go(&mut app, "r");
-    assert!(screen(&mut app, 120, 24).contains("없"));
+    assert!(screen(&mut app, 120, 24).contains("저장소가 아닙니다"));
     std::fs::rename(&aside, &own).unwrap();
     write(d, "new", "1\n");
     git(d, &["branch", "later"]);
@@ -601,6 +616,17 @@ fn r_shows_what_a_shallow_clone_was_given_later() {
     let slashes = tmp.path().to_str().unwrap().replace('\\', "/");
     let from = format!("file:///{}", slashes.trim_start_matches('/'));
     let copy = other.path().join("copy");
+    let to = copy.to_str().unwrap();
+    git(other.path(), &["clone", "-q", "--depth=1", &from, to]);
+    let mut app = open(&copy);
+    // the files of its last commit: up and down again finds them
+    go(&mut app, "h\n");
+    assert!(screen(&mut app, 120, 24).contains("부모 커밋이 이 컴퓨터에 없음"));
+    git(&copy, &["fetch", "-q", "--unshallow"]);
+    go(&mut app, "<\n");
+    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
+    // and the history itself, with `r`
+    let copy = other.path().join("copy2");
     let to = copy.to_str().unwrap();
     git(other.path(), &["clone", "-q", "--depth=1", &from, to]);
     let mut app = open(&copy);
@@ -663,7 +689,32 @@ fn o_on_a_file_that_is_gone_says_so() {
         press(&mut app, KeyCode::Char('o'));
         wait_for(&mut app, "a word about it", |a| a.status.is_some());
         let said = app.status.clone().unwrap();
-        println!("SAID {said}");
         assert!(said.contains("sub") || said.contains("한글.txt"), "{said}");
     }
+}
+
+/// A list that failed is tried again on the way back to it, also when the
+/// status was still being read.
+#[test]
+fn a_failed_list_of_files_is_tried_again() {
+    let Some(tmp) = history() else { return };
+    let index = tmp.path().join(".git/index");
+    let good = std::fs::read(&index).unwrap();
+    let mut app = open(tmp.path());
+    go(&mut app, "h");
+    std::fs::write(&index, "no index").unwrap();
+    go(&mut app, "\n");
+    assert!(screen(&mut app, 120, 24).contains("git 오류"));
+    std::fs::write(&index, &good).unwrap();
+    go(&mut app, "g");
+    type_str(&mut app, "rh");
+    loaded(&mut app);
+    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
+    // without `r` too
+    go(&mut app, "<");
+    std::fs::write(&index, "no index").unwrap();
+    go(&mut app, "\ng");
+    std::fs::write(&index, &good).unwrap();
+    go(&mut app, "h");
+    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
 }
