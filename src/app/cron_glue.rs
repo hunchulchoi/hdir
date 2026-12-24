@@ -214,6 +214,10 @@ impl App {
             FormEvent::Cancel => self.cron_form = None,
             FormEvent::Save => match form.change() {
                 Err(why) => form.error = Some(why),
+                Ok(change) if change.unchanged() => {
+                    self.cron_form = None;
+                    self.status = Some(t("바뀐 것이 없음", "Nothing changed").into());
+                }
                 Ok(change) => {
                     if self.cron.as_mut().is_some_and(|p| p.start_write(change)) {
                         form.saving = true;
