@@ -261,7 +261,14 @@ fn hooks_of(
         }
         parts.push(text);
     }
-    if parts.is_empty() {
+    // (no commit has a `.git`: a hook there leads to the files in another way,
+    // and so does a link)
+    let link = |entry: std::io::Result<std::fs::DirEntry>| {
+        let kind = entry.and_then(|entry| entry.file_type());
+        kind.map_or(true, |kind| kind.is_symlink())
+    };
+    let own = parts.first().is_none_or(|p| p.eq_ignore_ascii_case(".git"));
+    if own || std::fs::read_dir(at).is_ok_and(|mut list| list.any(link)) {
         return Ok(None);
     }
     for depth in 0..=parts.len() {
@@ -883,8 +890,21 @@ mod tests {
         assert_eq!(at("tools/hk"), names(&["post-checkout"]));
         assert_eq!(at("tools/none"), names(&[]));
         assert_eq!(at("nowhere/none"), names(&[]));
-        for path in ["Tools/hk", "tools/HK", "tools/훅", "TOOLS~1/hk", ""] {
+        for path in [
+            "Tools/hk",
+            "tools/HK",
+            "tools/훅",
+            "TOOLS~1/hk",
+            "",
+            ".git/hooks",
+        ] {
             assert_eq!(at(path), None, "{path}");
+        }
+        #[cfg(unix)]
+        {
+            let link = d.join("tools/hk/post-checkout");
+            std::os::unix::fs::symlink("../../b", link).unwrap();
+            assert_eq!(at("tools/hk"), None);
         }
     }
 

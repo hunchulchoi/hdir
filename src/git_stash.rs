@@ -38,6 +38,8 @@ pub struct Stashed {
     pub kept: bool,
     /// That is so because it has a version that was staged only.
     pub staged: bool,
+    /// So many repositories inside this one were left out.
+    pub nested: usize,
     /// Not all is well: git failed on the way, was stopped, or told of a
     /// file that it could not write.
     pub ill: Option<End>,
@@ -54,6 +56,10 @@ impl Order {
 
 fn refused(why: &str) -> End {
     End::Refused(why.into())
+}
+
+fn nothing() -> End {
+    refused(t("stash에 넣을 변경이 없음", "No changes to stash"))
 }
 
 fn args(repo: &Repo, words: &[&str]) -> Vec<OsString> {
@@ -273,6 +279,18 @@ fn take_loses(
         });
     }
     Ok(lost.map(|path| {
+        // (on a disk that takes both for one, git writes over the other)
+        let name = String::from_utf8_lossy(&path).to_lowercase();
+        let same = |other: &&Vec<u8>| String::from_utf8_lossy(other).to_lowercase() == name;
+        let other = files.tracked.iter().find(same);
+        if let Some(other) = other.filter(|other| **other != path) {
+            return refused(&crate::tr!(
+                "꺼내지 않음: {}과(와) 대소문자만 다른 {}이(가) 있습니다. 터미널에서 git stash apply 하세요",
+                "Not taken out: beside {} there is {}, which differs in case only. Use git stash apply in a terminal",
+                shown(&path),
+                shown(other)
+            ));
+        }
         refused(&crate::tr!(
             "꺼내지 않음: stash에 있는 파일의 자리에 git이 관리하지 않는 것이 있습니다. 먼저 옮기세요: {}",
             "Not taken out: something that git does not track stands where the stash has a file. Move it first: {}",
@@ -348,6 +366,7 @@ impl Writer {
                 Some(head)
             }
         };
+        let mut nested = 0;
         if brings.is_some() {
             // (git would forget the merge: measured)
             if let Some(doing) = repo.doing().filter(|d| *d != Doing::Bisect) {
@@ -360,18 +379,21 @@ impl Writer {
                     "There are files with conflicts: resolve them first",
                 )));
             }
-            if matches!(
-                act,
-                Act::Push {
-                    untracked: true,
-                    ..
-                }
-            ) && repo.synced
+            if let Act::Push {
+                untracked: true, ..
+            } = act
             {
-                let new = whole(reader, &reader.untracked_args(repo, OsStr::new("")), stop)?;
-                let new = names(&new).filter(|path| !path.ends_with(b"/"));
-                let new: Vec<_> = new.map(|p| os_from_bytes(p.to_vec())).collect();
-                away += reader.away(repo, &new, stop)?;
+                let all = whole(reader, &reader.untracked_args(repo, OsStr::new("")), stop)?;
+                let (inner, files): (Vec<_>, Vec<_>) =
+                    names(&all).partition(|path| path.ends_with(b"/"));
+                nested = inner.len();
+                // (git would make a stash with nothing in it)
+                let tracked = |i: &git::Item| i.section != Section::Untracked;
+                if files.is_empty() && !status.cut && !status.items.iter().any(tracked) {
+                    return Ok(nothing());
+                }
+                let files: Vec<_> = files.iter().map(|p| os_from_bytes(p.to_vec())).collect();
+                away += reader.away(repo, &files, stop)?;
             }
             if away > order.downloads {
                 return Ok(End::AskDownload(away));
@@ -422,9 +444,9 @@ impl Writer {
             let other = dropped(&ran.text()).filter(|gone| gone != oid);
             Ok(other.map(|gone| {
                 refused(&crate::tr!(
-                    "그사이 다른 프로그램이 목록을 바꿔 다른 stash가 버려졌습니다. 되살리기: git stash store {}",
-                    "another program changed the list meanwhile, and another stash was dropped. To get it back: git stash store {}",
-                    gone.as_str()
+                    "다른 stash가 버려짐 · 되살리기: git stash store {} (그사이 다른 프로그램이 목록을 바꿈)",
+                    "Another stash was dropped · to get it back: git stash store {} (another program changed the list meanwhile)",
+                    gone.short()
                 ))
             }))
         };
@@ -435,6 +457,7 @@ impl Writer {
             conflicts: 0,
             kept: false,
             staged: false,
+            nested: 0,
             ill,
         };
         let end = match act {
@@ -443,7 +466,8 @@ impl Writer {
                 None => done(&stash.oid, None),
             },
             Act::Push { message, untracked } => {
-                let before = at(reader, repo, b"refs/stash", stop)?;
+                // (all work trees have one list, and others may write it too)
+                let before = reader.stashes(repo, stop)?.items;
                 let mut words = vec!["push", "-q"];
                 words.extend(untracked.then_some("-u"));
                 if !message.is_empty() {
@@ -451,52 +475,40 @@ impl Writer {
                 }
                 let mut ran = run(&args(repo, &words))?;
                 ran.forget(BOTH);
+                // (they are counted)
+                ran.forget("Ignoring path ");
                 let well = ran.code == Some(0) && !ran.stopped;
-                let now = match at(reader, repo, b"refs/stash", never) {
-                    Ok(now) if now.is_some() || before.is_none() => now,
-                    not_read => {
-                        let why = not_read.err().map(|e| e.text()).unwrap_or_default();
+                let new = match reader.stashes(repo, never) {
+                    Ok(list) => list.items.into_iter().find(|new| {
+                        Some(&new.base) == brings.as_ref()
+                            && before.iter().all(|old| old.oid != new.oid)
+                    }),
+                    Err(why) => {
+                        let look = t(
+                            "변경이 stash에 들어갔을 수 있습니다. 목록(s)을 다시 읽어(r) 보세요.",
+                            "The changes may be in the stash: read the list (s) again (r).",
+                        );
                         return Ok(End::Failed {
                             why: t(
                                 "stash 목록을 읽지 못해 결과를 모름",
                                 "the list could not be read, so it is not known what came of it",
                             )
                             .into(),
-                            said: vec![
-                                t(
-                                    "변경이 stash에 들어갔을 수 있습니다. 목록(s)을 다시 읽어(r) 보세요.",
-                                    "The changes may be in the stash: read the list (s) again (r).",
-                                )
-                                .into(),
-                                why.clone(),
-                            ],
-                            record: why,
+                            said: vec![look.into(), why.text()],
+                            record: why.text(),
                         });
                     }
                 };
-                // (all work trees have one list: is the new one from here?)
-                let ours = |now: &Oid| match reader.stashes(repo, never) {
-                    Ok(list) => {
-                        let new = list.items.iter().find(|s| s.oid == *now);
-                        new.is_none_or(|new| Some(&new.base) == brings.as_ref())
-                    }
-                    Err(_) => true,
-                };
                 let ill = !well || ran.tells(commands.only_git);
                 let ill = ill.then(|| not_done(&lock, ran, &commands));
-                match (
-                    now.filter(|now| before.as_ref() != Some(now) && ours(now)),
-                    ill,
-                ) {
-                    (Some(new), ill) => done(&new, ill),
+                match (new, ill) {
+                    (Some(new), ill) => Stashed {
+                        nested,
+                        ..done(&new.oid, ill)
+                    },
                     (None, Some(ill)) => return Ok(ill),
                     // (git ends well then)
-                    (None, None) => {
-                        return Ok(refused(t(
-                            "stash에 넣을 변경이 없음",
-                            "No changes to stash",
-                        )));
-                    }
+                    (None, None) => return Ok(nothing()),
                 }
             }
             Act::Take(stash) => {
@@ -939,5 +951,34 @@ mod tests {
         let said = format!("warning: x\nDropped stash@{{0}} ({id})\n");
         assert_eq!(dropped(&said).unwrap().as_str(), id);
         assert_eq!(dropped("Dropped"), None);
+    }
+
+    /// git leaves a repository inside this one where it is, and says so.
+    #[test]
+    fn a_repository_inside_is_left_out_and_counted() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "in/z", "1\n");
+        git(&d.join("in"), &["init", "-q", "-b", "main"]);
+        commit_all(&d.join("in"), "inner");
+        assert!(why(carry(d, push("x", true), false)).contains("변경이 없음"));
+        assert!(list(d).is_empty());
+        write(d, "new", "1\n");
+        let done = well(carry(d, push("x", true), false));
+        assert_eq!(done.nested, 1);
+        assert!(read(d, "in/z") == "1" && !d.join("new").exists());
+    }
+
+    /// On a disk that takes both names for one, and on one that does not.
+    #[test]
+    fn a_name_that_differs_in_case_only_is_named() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        git(d, &["mv", "b", "B"]);
+        well(carry(d, push("x", false), false));
+        write(d, "B", "1\n");
+        let end = why(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(end.contains("대소문자"), "{end}");
+        assert_eq!(list(d).len(), 1);
     }
 }

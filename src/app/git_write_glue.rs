@@ -146,15 +146,25 @@ fn switched(done: &Switched) -> String {
     text
 }
 
+fn text_kept() -> &'static str {
+    t(" · 쓴 글은 c에 남아 있음", " · c has the text you typed")
+}
+
 /// What was done with the stash.
 fn stashed(order: &Order, done: &Stashed) -> String {
     let hash = done.oid.short();
     match &order.stash {
-        Some(Act::Push { message, .. }) if message.is_empty() => {
-            crate::tr!("stash에 넣음: {hash}", "Stashed: {hash}")
-        }
         Some(Act::Push { message, .. }) => {
-            crate::tr!("stash에 넣음: {message}", "Stashed: {message}")
+            let what = if message.is_empty() { hash } else { message };
+            let mut text = crate::tr!("stash에 넣음: {what}", "Stashed: {what}");
+            if done.nested > 0 {
+                text += &crate::tr!(
+                    " · 안에 있는 저장소 {}개는 넣지 않음",
+                    " · {} repositories inside were left out",
+                    done.nested
+                );
+            }
+            text
         }
         // (the way back, for as long as git keeps it)
         Some(Act::Drop(_)) | None => crate::tr!(
@@ -390,10 +400,14 @@ impl App {
                         Verb::Switch => t("전환하지 않음", "Not switched"),
                         Verb::Stash => t("stash하지 않음", "Stash not changed"),
                     };
-                    self.status = Some(crate::tr!(
+                    let mut status = crate::tr!(
                         "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
                         "{what}: there was a question, but another window was open. Try again"
-                    ));
+                    );
+                    if order.commit.is_some() && self.git_write.drafts.contains_key(&top) {
+                        status += text_kept();
+                    }
+                    self.status = Some(status);
                 }
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
@@ -647,7 +661,7 @@ impl App {
         let mut status = crate::compare_view::sanitize(&status);
         let told = (!boxed).then(|| status.clone());
         if self.git_write.drafts.contains_key(&top) && order.commit.is_some() {
-            status += t(" · 쓴 글은 c에 남아 있음", " · c has the text you typed");
+            status += text_kept();
         }
         self.status = Some(status);
         Some(told)
@@ -1146,6 +1160,8 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
+            // (another stash may be gone: how to get it back)
+            Some(End::Refused(why)) if job.order.verb == Verb::Stash => why,
             // (it may have come after a part was done)
             Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
                 format!("{}: {}", failed_title(job.order.verb), why.text())
