@@ -1374,8 +1374,25 @@ struct ListPos {
     row: usize,
 }
 
+/// A held key starts to repeat within this long of being pressed (X11: 660 ms,
+/// others about 500)...
+const REPEAT_DELAY: Duration = Duration::from_millis(750);
+/// ...and then keeps coming with gaps shorter than this.
+const REPEAT_GAP: Duration = Duration::from_millis(200);
+
+/// The key that answered a job's question.
+struct HeldAnswer {
+    code: KeyCode,
+    /// When it last arrived: the answer itself, or a repeat since.
+    last: Instant,
+    /// A repeat has been seen: the next one must follow closely.
+    repeating: bool,
+}
+
 /// What a key means to the job question on screen.
 enum QuestionKey {
+    /// Esc: the question waits, the job goes on waiting.
+    Later,
     /// Taken as part of typing: nothing happens, the guard restarts.
     Swallow,
     /// For the question itself.
@@ -1902,6 +1919,11 @@ fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
     lines
 }
 
+/// What Esc does to a job's question, said in the question.
+fn esc_answers_later() -> String {
+    crate::i18n::t("나중에 답하기(Esc)", "Esc: answer later").into()
+}
+
 /// "Already exists" question; `job` names the job it comes from (empty: no
 /// line), since it may appear while the user does something else.
 fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
@@ -1913,15 +1935,23 @@ fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     if !job.is_empty() {
         message.push(job.to_string());
     }
+    message.push(esc_answers_later());
     // Default to Skip so a stray Enter never destroys data. The harmless
     // answers come first and the choice stops at the ends, so one or two
     // steps either way from the default never land on an overwrite.
     Dialog::choice_with_default(
         crate::i18n::t("덮어쓰기 확인", "Confirm overwrite"),
         message,
-        ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
-            .map(String::from)
-            .to_vec(),
+        // (the Korean ones name their letter: it is not their first character)
+        [
+            crate::i18n::t("건너뛰기(s)", "Skip"),
+            crate::i18n::t("모두 건너뛰기", "Skip all"),
+            crate::i18n::t("취소(c)", "Cancel"),
+            crate::i18n::t("덮어쓰기(o)", "Overwrite"),
+            crate::i18n::t("모두 덮어쓰기", "Overwrite all"),
+        ]
+        .map(String::from)
+        .to_vec(),
         0,
     )
     .no_wrap()
@@ -2016,19 +2046,32 @@ pub struct App {
     /// A question that opened by itself ignores keys for this long.
     pub ask_guard: Duration,
     ask_ignore_until: Option<Instant>,
-    /// How long the guard of the question on screen lasts (it slides by this
-    /// much with every key it swallows).
-    ask_guard_len: Duration,
+    /// Enter is not heard before this: a letter has just moved the choice.
+    /// Unlike the guard above, nothing pushes it back.
+    ask_enter_after: Option<Instant>,
+    /// A question nobody asked for opens by itself once no key has come for
+    /// this long on a calm screen (`None`: never).
+    pub ask_idle: Option<Duration>,
+    /// When the last key, paste or click came (by `mono`).
+    last_input: Option<Instant>,
+    /// The user sent the waiting question away with a key that is not for
+    /// it, after its guard: it does not open by itself again.
+    ask_put_aside: bool,
     /// The question on screen, to put it back to waiting.
     ask_open: Option<Asked>,
     /// The key that gave the last answer (a held key repeats it).
-    ask_last_key: Option<KeyCode>,
-    /// The question on screen was asked for (Alt+J), not opened by itself.
+    ask_held: Option<HeldAnswer>,
+    /// The key being handled is that one, too soon to be a new decision.
+    ask_repeat: bool,
+    /// The question on screen was asked for (the job list), not opened by itself.
     ask_by_user: bool,
+    /// The job whose question came after a pause, not asked for: letters only
+    /// move the choice in it and in the ones that follow.
+    ask_unasked: Option<JobId>,
     /// Rename failures to show once nothing else has the keyboard.
     stranded_waiting: Vec<(String, Vec<(String, String)>)>,
-    /// The job whose question was answered last (its next question follows
-    /// at once, so the guard before it is short).
+    /// The job whose question was answered last, and when: a key held down
+    /// since then answers no other question of it.
     ask_answered: Option<(JobId, Instant)>,
     /// The monotonic clock the guard uses; tests replace it.
     pub mono: fn() -> Instant,
@@ -2654,9 +2697,14 @@ impl App {
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
             ask_ignore_until: None,
-            ask_guard_len: Duration::ZERO,
+            ask_enter_after: None,
+            ask_idle: None,
+            last_input: None,
+            ask_put_aside: false,
+            ask_unasked: None,
             ask_open: None,
-            ask_last_key: None,
+            ask_held: None,
+            ask_repeat: false,
             ask_by_user: false,
             stranded_waiting: Vec::new(),
             ask_answered: None,
@@ -6628,7 +6676,10 @@ impl App {
                 true
             }
             // (nothing else is done with these, but they are the user's)
-            Event::Paste(_) => self.cancel_cd_on_click(),
+            Event::Paste(_) => {
+                self.last_input = Some((self.mono)());
+                self.cancel_cd_on_click()
+            }
             Event::Mouse(m)
                 if matches!(
                     m.kind,
@@ -6639,6 +6690,7 @@ impl App {
                         | MouseEventKind::ScrollRight
                 ) =>
             {
+                self.last_input = Some((self.mono)());
                 self.cancel_cd_on_click()
             }
             // a key let go is activity too: a red question counts it
@@ -6647,6 +6699,10 @@ impl App {
                 false
             }
             Event::Resize(..) => true,
+            Event::FocusGained => {
+                self.note_return();
+                false
+            }
             // no release will come for what was held: the bar goes plain
             Event::FocusLost => {
                 self.release_modifiers();
@@ -6657,6 +6713,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
+            self.last_input = Some((self.mono)());
+        }
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
             && !matches!(key.code, KeyCode::Modifier(_))
@@ -6690,6 +6749,7 @@ impl App {
         if self.hint_key(&key, held_mods) {
             return;
         }
+        self.note_held(key.code);
         self.keys_seen += 1;
         self.settle_splash();
         if self.splash.is_some() {
@@ -6752,6 +6812,29 @@ impl App {
             || self.rename.is_some()
         {
             self.invalidate_probe();
+        }
+    }
+
+    /// A key arrived: is it still the one that answered a job's question?
+    fn note_held(&mut self, code: KeyCode) {
+        self.ask_repeat = false;
+        // another key in between: it was let go
+        let Some(held) = self.ask_held.take().filter(|h| h.code == code) else {
+            return;
+        };
+        let now = (self.mono)();
+        let gap = if held.repeating {
+            REPEAT_GAP
+        } else {
+            REPEAT_DELAY
+        };
+        if now.saturating_duration_since(held.last) < gap {
+            self.ask_repeat = !self.ask_guard.is_zero();
+            self.ask_held = Some(HeldAnswer {
+                code,
+                last: now,
+                repeating: true,
+            });
         }
     }
 
@@ -9211,6 +9294,10 @@ impl App {
                 if let Some(d) = &self.cleanup_delete {
                     d.cancel();
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if self.job_waits_for_answer() {
+                    // only its Cancel button or the job list cancel it; the
+                    // line goes back to saying how to get there
+                    self.status = None;
                 } else if let Some(job) = self.job.as_mut() {
                     job.handle.cancel();
                     job.cancelling = true;
@@ -13393,31 +13480,92 @@ impl App {
 
     /// The question of the running job waits for the user: say how to open it.
     fn ask_notice(&self) -> Option<String> {
+        use unicode_width::UnicodeWidthStr;
         let job = self.job.as_ref()?;
-        if self.pending_conflict.is_none() && self.pending_large.is_none() {
+        let id = job.id;
+        let ga = crate::i18n::subject_particle(id);
+        let (question, short) = if self.pending_conflict.is_some() {
+            (
+                crate::tr!(
+                    "작업 #{id}{ga} 덮어쓸지 묻고 있음",
+                    "Job #{id} asks whether to overwrite"
+                ),
+                crate::tr!("#{id} 덮어쓰기?", "#{id} overwrite?"),
+            )
+        } else if self.pending_large.is_some() {
+            (
+                crate::tr!(
+                    "작업 #{id}{ga} 큰 압축을 풀지 묻고 있음",
+                    "Job #{id} asks whether to extract a large archive"
+                ),
+                crate::tr!("#{id} 압축 풀기?", "#{id} extract?"),
+            )
+        } else {
             return None;
+        };
+        // a narrow screen shortens the question, never the keys
+        let keys = self.answer_keys();
+        let room = usize::from(self.term_width).saturating_sub(1);
+        let fits = |s: &String| self.term_width == 0 || s.width() <= room;
+        Some(
+            [question, short]
+                .into_iter()
+                .map(|q| format!("{q}: {keys}"))
+                .find(fits)
+                .unwrap_or(keys),
+        )
+    }
+
+    /// What to press, from where the user is, to get at a waiting question:
+    /// the leader menu's entry for the job list, or the key bound to it where
+    /// the menu has none.
+    fn answer_keys(&self) -> String {
+        let by_leader = |ctx| {
+            let lead = *self.settings.leader.keys.first()?;
+            let menu = self.settings.leader.menu_for(ctx)?;
+            let path = menu.path_to(crate::leader::Cmd::Action(Action::JobList))?;
+            let keys: Vec<String> = std::iter::once(lead)
+                .chain(path)
+                .map(String::from)
+                .collect();
+            Some(keys.join(" "))
+        };
+        // without a menu entry: the bound key, and the F9 menu beside it
+        let bound = || {
+            let menu = crate::i18n::t("F9 메뉴", "F9 menu");
+            let keys = self
+                .settings
+                .keymap
+                .keys_for(Context::Panel, Action::JobList);
+            if keys.is_empty() {
+                menu.to_string()
+            } else {
+                format!("{} · {menu}", self.job_list_keys())
+            }
+        };
+        let panel = || by_leader(Context::Panel).unwrap_or_else(bound);
+        let (mut close_first, keys) = if self.job_list.is_some() {
+            let row = crate::i18n::t("목록 줄에서 Enter", "Enter on its row");
+            (false, row.to_string())
+        } else {
+            match self.leader_view() {
+                Some(ctx @ (Context::Panel | Context::Trash)) => {
+                    (false, by_leader(ctx).unwrap_or_else(bound))
+                }
+                view => match view.and_then(by_leader) {
+                    Some(keys) => (false, keys),
+                    // something else has the keys: it is closed first
+                    None => (true, panel()),
+                },
+            }
+        };
+        // the failure window takes every key but the quit ones
+        close_first |= self.fail_box_visible();
+        if close_first {
+            crate::tr!("Esc 후 {keys}", "Esc, then {keys}")
+        } else {
+            keys
         }
-        if self.jump.is_some()
-            || self.palette.is_some()
-            || self.dir_jump.is_some()
-            || self.alias_view.is_some()
-            || self.server_ui.form.is_some()
-            || self.cron_form.is_some()
-        {
-            // the popup takes every key: the list opens after it is closed
-            return Some(crate::tr!(
-                "작업 #{} 답 대기: Esc 후 {}",
-                "Job #{} needs an answer: Esc, then {}",
-                job.id,
-                self.job_list_keys()
-            ));
-        }
-        Some(crate::tr!(
-            "작업 #{} 답 대기: {} · F9 메뉴",
-            "Job #{} needs an answer: {} · F9 menu",
-            job.id,
-            self.job_list_keys()
-        ))
     }
 
     /// The status line with the waiting-question notice: a fresh message
@@ -13690,8 +13838,14 @@ impl App {
                         ui::human_size(bytes)
                     ),
                     job.to_string(),
+                    esc_answers_later(),
                 ],
-                ["Cancel", "Go on"].map(String::from).to_vec(),
+                [
+                    crate::i18n::t("취소(c)", "Cancel"),
+                    crate::i18n::t("계속(g)", "Go on"),
+                ]
+                .map(String::from)
+                .to_vec(),
                 0,
             )
             .no_wrap(),
@@ -14867,10 +15021,12 @@ impl App {
             match ev {
                 // asked once the user is not busy with something else
                 JobEvent::Conflict { dest } => {
+                    self.ask_put_aside = false;
                     self.pending_conflict = Some(dest.clone());
                     self.queue.set_asking(job.id, true);
                 }
                 JobEvent::Large { bytes } => {
+                    self.ask_put_aside = false;
                     self.pending_large = Some(*bytes);
                     self.queue.set_asking(job.id, true);
                 }
@@ -14933,6 +15089,7 @@ impl App {
         self.pending_large = None;
         self.ask_job = None;
         self.ask_open = None;
+        self.ask_put_aside = false;
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
@@ -15090,34 +15247,26 @@ impl App {
         let Some(id) = self.job.as_ref().map(|j| j.id) else {
             return;
         };
-        // a question never takes over a plain panel by itself: it opens when
-        // the user asks for it, or at once for the job just confirmed
+        // it opens when the user asks for it, at once for the job just
+        // confirmed, and for any other job once the user pauses
         let wanted = self.ask_wanted == Some(id);
-        if !wanted && self.ask_fresh != Some(id) {
+        let paused = !wanted && self.ask_fresh != Some(id);
+        if paused && !self.paused_for_a_question() {
             return;
         }
-        if (self.pending_conflict.is_some() || self.pending_large.is_some()) && !wanted {
-            // keys already on their way must not answer it; the question
-            // that follows an answer gets only a very short guard
-            let soon = self.ask_answered.is_some_and(|(j, at)| {
-                j == id && (self.mono)().saturating_duration_since(at) < Duration::from_secs(1)
-            });
-            let guard = if soon {
-                self.ask_guard / 4
-            } else {
-                self.ask_guard
-            };
-            self.ask_guard_len = guard;
-            self.ask_ignore_until = (!guard.is_zero()).then(|| (self.mono)() + guard);
-        } else {
-            // asked for: no guard, but typing signs start one of full length
-            self.ask_guard_len = self.ask_guard;
-            self.ask_ignore_until = None;
+        // keys already on their way must not answer a question nobody asked
+        // for just now; one asked for has no guard, but typing signs start one
+        self.ask_ignore_until =
+            (!wanted && !self.ask_guard.is_zero()).then(|| (self.mono)() + self.ask_guard);
+        if wanted {
+            self.ask_unasked = None;
+        } else if paused {
+            self.ask_unasked = Some(id);
         }
         self.ask_by_user = wanted;
-        if wanted {
-            // asked for: the job's next questions follow at once, as long as
-            // no other key is pressed
+        if wanted || paused {
+            // the job's next questions follow at once, as long as no other
+            // key is pressed
             self.ask_fresh = Some(id);
         }
         self.ask_wanted = None;
@@ -15132,6 +15281,46 @@ impl App {
             self.dialog = Some(Self::large_dialog(bytes, &line));
             self.ask_open = Some(Asked::Large(bytes));
         }
+    }
+
+    /// May a question nobody asked for open now: one waits, nothing at all
+    /// is on top of the panels, and no key has come for [`App::ask_idle`].
+    fn paused_for_a_question(&self) -> bool {
+        let Some(wait) = self.ask_idle else {
+            return false;
+        };
+        (self.pending_conflict.is_some() || self.pending_large.is_some())
+            && !self.ask_put_aside
+            // drawn over the panels or taking keys first, though `calm`
+            && self.leader.is_none()
+            && self.hangul_notice.is_none()
+            && self.splash.is_none()
+            && self.fail_box.is_empty()
+            // a tool window with the focus keeps its keys
+            && !(self.follow_takes_keys()
+                || self.du_takes_keys()
+                || self.monitor_takes_keys()
+                || self.docker_takes_keys()
+                || self.services_takes_keys()
+                || self.cron_takes_keys()
+                || self.git_takes_keys())
+            && self
+                .last_input
+                .is_none_or(|at| (self.mono)().saturating_duration_since(at) >= wait)
+    }
+
+    /// The user is back (the window has the focus again, a program gave the
+    /// terminal back): the wait before a question starts over.
+    pub fn note_return(&mut self) {
+        self.last_input = Some((self.mono)());
+    }
+
+    /// The running job has asked and waits, on screen or not.
+    fn job_waits_for_answer(&self) -> bool {
+        self.job
+            .as_ref()
+            .and_then(|j| self.queue.get(j.id))
+            .is_some_and(|j| j.asking)
     }
 
     /// The running job gets the answer to the question on screen, and only
@@ -15815,9 +16004,18 @@ impl App {
         ) {
             match self.question_key(&key) {
                 QuestionKey::Swallow => return,
+                QuestionKey::Later => {
+                    self.question_back_to_waiting();
+                    self.ask_put_aside = true;
+                    return;
+                }
                 QuestionKey::Elsewhere => {
                     // not for the question: it waits, and the key does what
-                    // it does on whatever is underneath
+                    // it does on whatever is underneath. Within the guard it
+                    // was typed before the question could be read, so only
+                    // later does it put the question aside for good
+                    let now = (self.mono)();
+                    self.ask_put_aside = self.ask_ignore_until.is_none_or(|u| now >= u);
                     self.question_back_to_waiting();
                     self.handle_key_inner(key);
                     return;
@@ -15848,7 +16046,12 @@ impl App {
         let before = self.ask_answered;
         self.dispatch_dialog_key(key);
         if self.ask_answered != before {
-            self.ask_last_key = Some(self.dialog_key(key).code);
+            let now = (self.mono)();
+            self.ask_held = Some(HeldAnswer {
+                code: key.code,
+                last: now,
+                repeating: false,
+            });
         }
         self.open_pending_conflict();
     }
@@ -15862,7 +16065,10 @@ impl App {
     /// restarts it, so typing (even into a window the key opened) never gets
     /// to answer. After the guard a plain letter that is not an answer is
     /// taken for typing as well and restarts it, so "foo" cannot end in the
-    /// `o` of Overwrite; a letter that is an answer, after a pause, answers.
+    /// `o` of Overwrite. A letter that is an answer, after a pause, answers a
+    /// question the user asked for or just confirmed; in one that came by
+    /// itself after a pause (and its follow-ups) it only moves the choice.
+    /// Esc is "later", never "cancel".
     fn question_key(&mut self, key: &KeyEvent) -> QuestionKey {
         let now = (self.mono)();
         let mapped = self.dialog_key(*key);
@@ -15881,31 +16087,17 @@ impl App {
         if !for_question {
             return QuestionKey::Elsewhere;
         }
-        let len = if self.ask_guard_len.is_zero() {
-            self.ask_guard
-        } else {
-            self.ask_guard_len
-        };
-        // a key held down repeats the one that just answered: for it the
-        // full guard counts from that answer, not the short one between
-        // consecutive questions
-        if !self.ask_guard.is_zero()
-            && self.ask_last_key == Some(mapped.code)
-            && let Some((j, at)) = self.ask_answered
-            && Some(j) == self.job.as_ref().map(|r| r.id)
-            && now.saturating_duration_since(at) < Duration::from_secs(1)
-        {
-            let until = at + self.ask_guard;
-            if self.ask_ignore_until.is_none_or(|u| u < until) {
-                self.ask_ignore_until = Some(until);
-            }
-        }
+        let len = self.ask_guard;
         let guarded = self.ask_ignore_until.is_some_and(|u| now < u);
-        let answer_letter = matches!(mapped.code, KeyCode::Char(_))
-            && self.dialog.as_mut().is_some_and(|(d, _)| {
-                // a trial on a copy: does this letter pick an option?
-                !matches!(d.clone().handle_key(mapped), DialogResult::Pending)
-            });
+        // a trial on a copy: which option does this letter pick?
+        let picks = match (mapped.code, &self.dialog) {
+            (KeyCode::Char(_), Some((d, _))) => match d.clone().handle_key(mapped) {
+                DialogResult::Chosen(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
+        };
+        let answer_letter = picks.is_some();
         // a plain key the panel has a use for (`:`, `+`, Space, vim's j/k, ...)
         // is no typing for the question: it does its own work, like a chord
         if matches!(mapped.code, KeyCode::Char(_))
@@ -15914,12 +16106,34 @@ impl App {
         {
             return QuestionKey::Elsewhere;
         }
+        // a held key never decides: the terminal says that it is held, or
+        // (where no repeat is reported) the timing tells
+        let decides = matches!(mapped.code, KeyCode::Enter | KeyCode::Esc) || answer_letter;
+        let too_soon =
+            mapped.code == KeyCode::Enter && self.ask_enter_after.is_some_and(|u| now < u);
+        if self.ask_repeat || too_soon || (decides && key.kind == KeyEventKind::Repeat) {
+            return QuestionKey::Swallow;
+        }
         let typing = matches!(mapped.code, KeyCode::Char(_)) && !answer_letter;
         if guarded || typing {
             self.ask_ignore_until = (!len.is_zero()).then(|| now + len);
             return QuestionKey::Swallow;
         }
         self.ask_ignore_until = None;
+        if mapped.code == KeyCode::Esc {
+            return QuestionKey::Later;
+        }
+        if let Some(i) = picks
+            && self.ask_unasked.is_some()
+            && self.ask_unasked == self.ask_job
+            && let Some((Dialog::Choice { selected, .. }, _)) = &mut self.dialog
+        {
+            // one letter is too little to overwrite on: Enter answers, and
+            // not one that comes with it
+            *selected = i;
+            self.ask_enter_after = (!len.is_zero()).then(|| now + len);
+            return QuestionKey::Swallow;
+        }
         QuestionKey::Dialog
     }
 
@@ -20852,6 +21066,20 @@ mod tests {
         }
     }
 
+    /// Stop the running job as its Cancel button does (Esc on the panel does
+    /// not stop one that waits for an answer).
+    fn stop_job(app: &mut App) {
+        let job = app.job.as_mut().expect("a running job");
+        job.handle.cancel();
+        job.cancelling = true;
+    }
+
+    /// The held job stands for one that is busy and has asked nothing.
+    fn no_question(app: &mut App) {
+        let id = app.job.as_ref().expect("a running job").id;
+        app.queue.set_asking(id, false);
+    }
+
     /// Tick until neither a copy/move job nor a background task is running.
     fn wait_idle(app: &mut App) {
         let start = std::time::Instant::now();
@@ -21016,7 +21244,7 @@ mod tests {
             } => {
                 assert_eq!(title, "덮어쓰기 확인");
                 // the question names the job it comes from
-                assert_eq!(message.len(), 2, "{message:?}");
+                assert_eq!(message.len(), 3, "{message:?}");
                 assert_eq!(message[0], "이미 존재: a.txt");
                 assert!(
                     message[1].starts_with("작업 #1: 복사 a.txt → "),
@@ -21085,10 +21313,16 @@ mod tests {
     }
 
     #[test]
-    fn esc_in_conflict_dialog_cancels() {
+    fn the_cancel_button_of_the_conflict_dialog_cancels_and_esc_does_not() {
         let (tmp, mut app) = fixture_job();
         start_conflict(&mut app, &tmp);
         press(&mut app, KeyCode::Esc);
+        app.tick();
+        assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+        assert!(app.job.as_ref().is_some_and(|j| !j.cancelling));
+        press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('c'));
         wait_job(&mut app);
         assert_eq!(app.status.as_deref(), Some("취소됨 (처리 0개)"));
         assert_eq!(
@@ -21140,7 +21374,7 @@ mod tests {
     fn second_f5_while_running_opens_the_prompt_and_queues() {
         let (tmp, mut app) = fixture_job();
         start_conflict(&mut app, &tmp);
-        app.dialog = None; // job stays blocked on the conflict
+        app.question_back_to_waiting(); // job stays blocked on the conflict
         press(&mut app, KeyCode::F(5));
         assert!(app.dialog.is_some(), "no longer refused: it asks where to");
         press(&mut app, KeyCode::Esc);
@@ -21148,9 +21382,12 @@ mod tests {
         assert!(app.dialog.is_some());
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.queue.waiting(), 0, "nothing was confirmed");
-        // Esc with no dialog cancels the running job.
+        // the job waits for an answer: Esc leaves it, its Cancel button stops it
         press(&mut app, KeyCode::Esc);
-        assert_eq!(app.status.as_deref(), Some("취소 중…"));
+        assert!(app.job.as_ref().is_some_and(|j| !j.cancelling));
+        press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('c'));
         wait_job(&mut app);
         assert_eq!(app.status.as_deref(), Some("취소됨 (처리 0개)"));
     }
@@ -21162,7 +21399,7 @@ mod tests {
         app.dialog = None;
         press(&mut app, KeyCode::Down);
         assert_eq!(app.panels[0].cursor, 2);
-        press(&mut app, KeyCode::Esc);
+        stop_job(&mut app);
         wait_job(&mut app);
     }
 
@@ -23979,11 +24216,11 @@ mod tests {
                 );
                 // the popup says a job waits for an answer
                 let text = draw_text(&mut app, 80, 24);
-                assert!(text.contains("needs an answer"), "{text}");
+                assert!(text.contains("asks whether"), "{text}");
                 // the keys that work here, and Enter and Esc still shown
-                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(text.contains("Esc, then \\ w"), "{text}");
                 assert!(!text.contains("F9 menu"), "{text}");
-                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = text.lines().find(|l| l.contains("asks whether"));
                 let bottom = bottom.unwrap();
                 assert!(
                     bottom.contains("Enter") && bottom.contains("Esc close"),
@@ -23991,8 +24228,8 @@ mod tests {
                 );
                 crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
                     let text = draw_text(&mut app, 80, 24);
-                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
-                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                    let bottom = text.lines().find(|l| l.contains("묻고 있음")).unwrap();
+                    assert!(bottom.contains("Esc 후 \\ w"), "{bottom}");
                     assert!(
                         bottom.contains("Enter") && bottom.contains("Esc 닫기"),
                         "{bottom}"
@@ -24002,7 +24239,7 @@ mod tests {
                 assert!(app.jump.is_none());
                 press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
                 press(&mut app, KeyCode::Enter);
-                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                assert!(app.dialog.is_some(), "reachable with the job list");
                 press(&mut app, KeyCode::Enter); // Skip
                 wait_job(&mut app);
                 assert_eq!(
@@ -24060,7 +24297,7 @@ mod tests {
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             press(&mut app, KeyCode::Enter);
             assert!(app.dialog.is_some());
-            press(&mut app, KeyCode::Esc); // Cancel
+            press(&mut app, KeyCode::Char('c')); // Cancel
             wait_job(&mut app);
             assert!(
                 app.panels[0].selected.contains(OsStr::new("a.txt")),
@@ -24821,13 +25058,10 @@ mod tests {
                     "OLD"
                 );
                 let text = draw_text(&mut app, 100, 24);
-                assert!(text.contains("needs an answer"), "{text}");
-                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(text.contains("asks whether"), "{text}");
+                assert!(text.contains("Esc, then \\ w"), "{text}");
                 assert!(!text.contains("F9 menu"), "{text}");
-                let bottom = text
-                    .lines()
-                    .find(|l| l.contains("needs an answer"))
-                    .unwrap();
+                let bottom = text.lines().find(|l| l.contains("asks whether")).unwrap();
                 assert!(
                     bottom.contains("Enter") && bottom.contains("Esc close"),
                     "{bottom}"
@@ -24836,7 +25070,7 @@ mod tests {
                 assert!(app.dir_jump.is_none());
                 press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
                 press(&mut app, KeyCode::Enter);
-                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                assert!(app.dialog.is_some(), "reachable with the job list");
                 press(&mut app, KeyCode::Enter); // Skip
                 wait_job(&mut app);
             });
@@ -31204,7 +31438,7 @@ mod tests {
             Dialog::Choice { selected, .. } => assert_eq!(*selected, 0),
             d => panic!("{d:?}"),
         }
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
         wait_job(&mut app);
     }
 
@@ -31237,7 +31471,7 @@ mod tests {
         press(&mut app, KeyCode::F(6));
         press(&mut app, KeyCode::Enter);
         wait_dialog(&mut app); // a.txt moved, b.txt conflicts
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
         wait_job(&mut app);
         assert!(tmp.path().join("dst/a.txt").exists());
         assert_eq!(app.undo.len(), 1);
@@ -32056,7 +32290,7 @@ mod tests {
         press(&mut app, KeyCode::Left);
         assert_eq!(chosen(&app), first);
         assert_eq!(app.active, 0);
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
         wait_job(&mut app);
     }
 
@@ -39023,7 +39257,7 @@ mod tests {
                 "{:?}",
                 app.dialog
             );
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('c'));
             wait_job(&mut app);
             assert!(app.dialog.is_none());
             assert!(!dst.join("readme.txt").exists());
@@ -39543,7 +39777,7 @@ mod tests {
             let text = cols(&mut app, 100, 12, 0, 100);
             assert!(text.contains("log line"), "{text}");
             assert!(
-                text.contains(crate::i18n::t("답 대기", "needs an answer")),
+                text.contains(crate::i18n::t("묻고 있음", "asks whether")),
                 "{text}"
             );
         }
@@ -42436,7 +42670,7 @@ mod tests {
             press(&mut app, KeyCode::F(8));
             press(&mut app, KeyCode::Enter); // delete a.txt: waits
             assert_eq!(app.queue.waiting(), 1);
-            press(&mut app, KeyCode::Esc); // cancel the copy
+            stop_job(&mut app);
             wait_idle(&mut app);
             assert_eq!(state_of(&app, 1), State::Cancelled);
             assert_eq!(state_of(&app, 2), State::Cancelled, "the delete is held");
@@ -42555,7 +42789,7 @@ mod tests {
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             press(&mut app, KeyCode::Enter);
             assert!(app.dialog.is_some());
-            press(&mut app, KeyCode::Esc); // cancels the job
+            press(&mut app, KeyCode::Char('c')); // the Cancel button
             wait_idle(&mut app);
         }
 
@@ -42733,7 +42967,7 @@ mod tests {
             }
             assert!(app.dialog.is_none(), "the open list is not interrupted");
             let text = draw_text(&mut app, 80, 24);
-            assert!(text.contains("질문 대기"), "{text}");
+            assert!(text.contains("Enter: 답하기"), "{text}");
             press(&mut app, KeyCode::Delete);
             assert_eq!(
                 state_of(&app, 3),
@@ -42886,7 +43120,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
             assert!(!tmp.path().join("src/nope").exists());
-            press(&mut app, KeyCode::Esc); // cancel the held copy
+            stop_job(&mut app);
             wait_idle(&mut app);
         }
 
@@ -42905,7 +43139,7 @@ mod tests {
                 app.status
             );
             assert_eq!(app.queue.waiting(), tasks::WAITING_CAP);
-            press(&mut app, KeyCode::Esc);
+            stop_job(&mut app);
             app.queue.drop_waiting();
             wait_idle(&mut app);
         }
@@ -43116,7 +43350,7 @@ mod tests {
             app.tick();
             assert!(app.dialog.is_none(), "not opened over the panel");
             let text = draw_text(&mut app, 80, 24);
-            assert!(text.contains("작업 #2") && text.contains("Alt+J"), "{text}");
+            assert!(text.contains("작업 #2") && text.contains("\\ w"), "{text}");
             // keys that would answer it do nothing to it
             for (code, mods) in [
                 (KeyCode::Tab, KeyModifiers::NONE),
@@ -43136,7 +43370,7 @@ mod tests {
             // progress messages do not erase the notice
             app.status = Some("복사 중 1/1".into());
             let text = draw_text(&mut app, 80, 24);
-            assert!(text.contains("작업 #2") && text.contains("Alt+J"), "{text}");
+            assert!(text.contains("작업 #2") && text.contains("\\ w"), "{text}");
             // Alt+J lists the jobs; Enter on the asking one opens its question
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             assert!(app.dialog.is_none() && app.job_list.is_some());
@@ -43241,7 +43475,7 @@ mod tests {
                 app.panels[0].selected
             );
             assert_eq!(app.queue.waiting(), 1);
-            press(&mut app, KeyCode::Esc);
+            stop_job(&mut app);
             wait_idle(&mut app);
         }
 
@@ -43298,7 +43532,7 @@ mod tests {
             press(&mut app, KeyCode::Delete);
             assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
             press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Esc);
+            stop_job(&mut app);
             wait_idle(&mut app);
         }
 
@@ -43451,12 +43685,12 @@ mod tests {
             assert!(app.dialog.is_none(), "waits for Alt+J again");
             press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
             press(&mut app, KeyCode::Enter);
-            press(&mut app, KeyCode::Esc); // cancel the job
+            press(&mut app, KeyCode::Char('c')); // the Cancel button
             wait_idle(&mut app);
         }
 
         #[test]
-        fn the_guard_between_consecutive_questions_is_much_shorter() {
+        fn a_follow_up_question_has_the_whole_guard_too() {
             let (tmp, mut app) = fixture_job();
             for n in ["a.txt", "b.txt"] {
                 fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
@@ -43476,8 +43710,11 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(30));
             }
             assert!(app.dialog.is_some());
-            advance(150); // past a quarter of the guard, far short of all of it
+            advance(150); // far short of the guard
             press(&mut app, KeyCode::Char('c')); // another key than the last answer
+            assert!(app.dialog.is_some(), "swallowed");
+            advance(401);
+            press(&mut app, KeyCode::Char('c'));
             wait_idle(&mut app);
         }
 
@@ -43636,7 +43873,7 @@ mod tests {
                     "still listed"
                 );
                 assert!(
-                    app.ask_notice().is_some_and(|n| n.contains("Alt+J")),
+                    app.ask_notice().is_some_and(|n| n.contains("\\ w")),
                     "notice"
                 );
                 assert_eq!(dst_a(&tmp), "OLD");
@@ -43724,7 +43961,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app);
             for letter in ['o', 'o', 's'] {
-                advance(700); // a person reading the question
+                advance(800); // a person reading the question
                 press(&mut app, KeyCode::Char(letter));
                 let start = Instant::now();
                 while app.job.is_some() && app.dialog.is_none() {
@@ -43841,7 +44078,7 @@ mod tests {
             press(&mut app, KeyCode::Tab);
             let (opts, sel) = choice_of(&app);
             assert_eq!(
-                opts[sel], "Skip all",
+                opts[sel], "모두 건너뛰기",
                 "one step from the default is harmless"
             );
             press(&mut app, KeyCode::Enter);
@@ -43856,9 +44093,15 @@ mod tests {
             let (opts, sel) = choice_of(&app);
             assert_eq!(
                 opts,
-                ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
+                [
+                    "건너뛰기(s)",
+                    "모두 건너뛰기",
+                    "취소(c)",
+                    "덮어쓰기(o)",
+                    "모두 덮어쓰기"
+                ]
             );
-            assert_eq!(opts[sel], "Skip");
+            assert_eq!(opts[sel], "건너뛰기(s)");
             // Left does not wrap round to the end
             press(&mut app, KeyCode::Left);
             press(&mut app, KeyCode::Left);
@@ -43866,7 +44109,7 @@ mod tests {
             for _ in 0..2 {
                 press(&mut app, KeyCode::Right);
                 let (o, s) = choice_of(&app);
-                assert!(!o[s].starts_with("Overwrite"), "{}", o[s]);
+                assert!(!o[s].contains("덮어쓰기"), "{}", o[s]);
             }
             // the letters are the same as before
             press(&mut app, KeyCode::Char('c'));
@@ -43882,7 +44125,7 @@ mod tests {
             app.ask_fresh = Some(id);
             app.open_pending_conflict();
             let (opts, sel) = choice_of(&app);
-            assert_eq!(opts, ["Cancel", "Go on"]);
+            assert_eq!(opts, ["취소(c)", "계속(g)"]);
             assert_eq!(sel, 0);
             press(&mut app, KeyCode::Left);
             assert_eq!(choice_of(&app).1, 0, "no wrap onto Go on");
@@ -43963,7 +44206,7 @@ mod tests {
             }
             assert!(app.dialog.is_some(), "still asking");
             advance(GUARD + 1);
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('c'));
             wait_idle(&mut app);
             assert_eq!(dst_a(&tmp), "NEW");
             assert_eq!(
@@ -44025,9 +44268,9 @@ mod tests {
                         let text = draw_text(&mut app, 80, 24);
                         let line = text
                             .lines()
-                            .find(|l| l.contains("Alt+J"))
+                            .find(|l| l.contains("\\ w"))
                             .unwrap_or_else(|| panic!("no notice: {text}"));
-                        assert!(line.contains("F9"), "{line}");
+                        assert!(line.contains("#2"), "{line}");
                         assert!(
                             line.contains("메시지") || line.contains("새"),
                             "the message stays: {line}"
@@ -44225,7 +44468,7 @@ mod tests {
             wait_dialog(&mut app);
             let text = draw_text(&mut app, 80, 24);
             assert!(text.contains("final-end"), "{text}");
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('c'));
             wait_idle(&mut app);
         }
 
@@ -44353,7 +44596,7 @@ mod tests {
             );
             assert!(line.contains("· 대기 1"), "{line}");
             assert!(line.contains("복사 중 3/10 · 45%"), "{line}");
-            press(&mut app, KeyCode::Esc);
+            stop_job(&mut app);
             wait_idle(&mut app);
         }
 
@@ -44419,7 +44662,7 @@ mod tests {
             );
             assert_eq!(app.queue.waiting(), 1);
             press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Esc);
+            stop_job(&mut app);
             wait_idle(&mut app);
         }
 
@@ -44618,6 +44861,7 @@ mod tests {
         #[test]
         fn esc_stops_the_copy_first_and_says_where_the_other_is_stopped() {
             let (_tmp, mut app) = one_running_one_waiting();
+            no_question(&mut app);
             let (_tx, cancel) = beside_perm(&mut app);
             app.panel_action(Action::CancelJob);
             assert!(app.job.as_ref().unwrap().cancelling);
@@ -45479,6 +45723,7 @@ mod tests {
         #[test]
         fn esc_esc_at_the_quit_question_does_not_cancel_the_running_job() {
             let (_tmp, mut app) = running_with_guard();
+            no_question(&mut app);
             press(&mut app, KeyCode::F(10));
             press(&mut app, KeyCode::Esc); // cancels the quit question
             assert!(app.dialog.is_none());
@@ -45498,12 +45743,14 @@ mod tests {
         fn an_esc_after_a_pause_cancels_the_job_again_and_n_has_the_same_guard() {
             for k in [KeyCode::Esc, KeyCode::Char('n')] {
                 let (_tmp, mut app) = running_with_guard();
+                no_question(&mut app);
                 press(&mut app, KeyCode::F(10));
                 press(&mut app, k);
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Esc);
                 assert!(app.job.as_ref().unwrap().cancelling, "{k:?}");
                 let (_tmp, mut app) = running_with_guard();
+                no_question(&mut app);
                 press(&mut app, KeyCode::F(10));
                 press(&mut app, k);
                 advance(50);
@@ -46127,9 +46374,9 @@ mod tests {
                     "OLD"
                 );
                 let text = draw_text(&mut app, 80, 24);
-                assert!(text.contains("needs an answer"), "{text}");
-                assert!(text.contains("Esc, then Alt+J"), "{text}");
-                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                assert!(text.contains("asks whether"), "{text}");
+                assert!(text.contains("Esc, then \\ w"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("asks whether"));
                 let bottom = bottom.unwrap();
                 assert!(
                     bottom.contains("Enter") && bottom.contains("Esc close"),
@@ -46137,14 +46384,14 @@ mod tests {
                 );
                 with_lang(Lang::Ko, || {
                     let text = draw_text(&mut app, 80, 24);
-                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
-                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                    let bottom = text.lines().find(|l| l.contains("묻고 있음")).unwrap();
+                    assert!(bottom.contains("Esc 후 \\ w"), "{bottom}");
                 });
                 press(&mut app, KeyCode::Esc);
                 assert!(app.palette.is_none());
                 press_mods(&mut app, KeyCode::Char('j'), ALT);
                 press(&mut app, KeyCode::Enter);
-                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                assert!(app.dialog.is_some(), "reachable with the job list");
                 press(&mut app, KeyCode::Char('s'));
                 wait_job(&mut app);
                 assert_eq!(
@@ -50928,6 +51175,9 @@ mod tests {
 
     #[path = "cursor_tests.rs"]
     mod cursor_after_delete;
+
+    #[path = "ask_tests.rs"]
+    mod ask_modal;
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;

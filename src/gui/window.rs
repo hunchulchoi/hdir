@@ -360,6 +360,11 @@ impl Gui<'_> {
                 self.gate_ime();
                 self.feed(input::modifier_events(old, input::GuiMods::default()));
             }
+            WindowEvent::Focused(true) => {
+                if let Some(app) = self.session.app() {
+                    app.note_return();
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,

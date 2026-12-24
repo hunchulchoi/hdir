@@ -216,6 +216,7 @@ fn run(
             // a modifier let go while a program had the terminal was never
             // reported
             app.release_modifiers();
+            app.note_return();
         }
         dirty |= app.tick();
     }
