@@ -577,8 +577,17 @@ fn by_finder(folder: Option<&Volume>, trash: Option<&Volume>, mounted_there: boo
     !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
 }
 
-/// `path` with its folder resolved, and whether the Finder may take it. The
-/// answer holds for that very path, so no link is followed after it.
+/// The volume of the trash in `home`: a real folder there. A link would vouch
+/// for a disk that has none.
+#[cfg(target_os = "macos")]
+fn home_trash(home: &Path) -> Option<Volume> {
+    let trash = home.join(".Trash");
+    let real = trash.symlink_metadata().is_ok_and(|m| m.is_dir());
+    volume(&trash).filter(|t| real && volume(home).as_ref() == Some(t))
+}
+
+/// `path` with its folder resolved, and whether the Finder may take it: what
+/// is decided for a path must hold for the one that is given to the call.
 #[cfg(target_os = "macos")]
 fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     use std::os::unix::fs::MetadataExt;
@@ -587,8 +596,12 @@ fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     };
     let folder = folder.canonicalize()?;
     let path = folder.join(name);
+    // (the `trash` crate would write such a name as `%XX`, another file's)
+    if path.to_str().is_none() {
+        return Err(std::io::ErrorKind::InvalidFilename.into());
+    }
     let mounted_there = path.symlink_metadata()?.dev() != folder.metadata()?.dev();
-    let trash = dirs::home_dir().and_then(|h| volume(&h.join(".Trash")));
+    let trash = dirs::home_dir().and_then(|h| home_trash(&h));
     let finder = by_finder(volume(&folder).as_ref(), trash.as_ref(), mounted_there);
     Ok((path, finder))
 }
@@ -1334,6 +1347,25 @@ mod tests {
             let finder = super::by_finder(folder, trash, mounted_there);
             assert!(!finder, "{folder:?} {trash:?} {mounted_there}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_real_folder_in_the_home_is_its_trash() {
+        let disk = Disk::new();
+        let home = disk.tmp.path();
+        let trash = home.join(".Trash");
+        assert_eq!(super::home_trash(home), None);
+        std::fs::write(&trash, "x").unwrap();
+        assert_eq!(super::home_trash(home), None);
+        std::fs::remove_file(&trash).unwrap();
+        for to in [disk.at(), home.to_path_buf()] {
+            std::os::unix::fs::symlink(to, &trash).unwrap();
+            assert_eq!(super::home_trash(home), None);
+            std::fs::remove_file(&trash).unwrap();
+        }
+        std::fs::create_dir(&trash).unwrap();
+        assert_eq!(super::home_trash(home), super::volume(home));
     }
 
     #[cfg(target_os = "macos")]
