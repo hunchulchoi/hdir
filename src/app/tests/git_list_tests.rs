@@ -1,6 +1,6 @@
 //! The history, branches and stashes in the Git pane (HDIR-329).
 
-use super::git_pane::{app_at, changed, loaded, odd, open, screen, stand_on, wait_for};
+use super::git_pane::{app_at, changed, loaded, odd, open, screen, shows, stand_on, wait_for};
 use super::*;
 use crate::git_run::testrepo::{commit_all, repo, write};
 use crate::gitstat::testgit::{alone, git};
@@ -75,7 +75,7 @@ fn h_lists_the_commits_and_enter_goes_down_to_a_diff() {
     assert!(at("third") < at("second") && at("second") < at("첫 커밋"));
     assert!(shown.contains(&format!(" {} 01-02-05 third", hash(d, "HEAD"))));
     go(&mut app, "\n");
-    assert!(screen(&mut app, 120, 24).contains("A  sub/한글.txt"));
+    shows(&mut app, 120, 24, "A  sub/한글.txt");
     go(&mut app, "<");
     // down into `second`
     go(&mut app, "v\n");
@@ -97,7 +97,7 @@ fn h_lists_the_commits_and_enter_goes_down_to_a_diff() {
     // and up again, a step each, to the same line
     press(&mut app, KeyCode::Esc);
     assert!(app.compare.is_none());
-    assert!(screen(&mut app, 120, 24).contains("› "));
+    shows(&mut app, 120, 24, "› ");
     go(&mut app, "<");
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("[h 기록]"), "{shown}");
@@ -175,7 +175,7 @@ fn no_commits_yet_and_no_branch_checked_out() {
     let d = tmp.path();
     let mut app = open(d);
     go(&mut app, "h");
-    assert!(screen(&mut app, 120, 24).contains("아직 커밋이 없음"));
+    shows(&mut app, 120, 24, "아직 커밋이 없음");
     write(d, "a", "1\n");
     commit_all(d, "alone");
     git(d, &["switch", "-q", "--detach"]);
@@ -184,7 +184,7 @@ fn no_commits_yet_and_no_branch_checked_out() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("alone") && shown.contains("HEAD 분리됨"));
     go(&mut app, "\n");
-    assert!(screen(&mut app, 120, 24).contains("A  a"));
+    shows(&mut app, 120, 24, "A  a");
 }
 
 /// `n` commits on `main`, by the one git command that is fast at it.
@@ -240,9 +240,9 @@ fn the_history_is_read_on_as_the_cursor_goes_down() {
     // `r` finds it, reads as much as there was, and stays on the commit
     go(&mut app, "r");
     assert_eq!(rows(&app), 451);
-    assert!(screen(&mut app, 120, 24).contains(" · t · no 0001"));
+    shows(&mut app, 120, 24, " · t · no 0001");
     press(&mut app, KeyCode::Home);
-    assert!(screen(&mut app, 120, 24).contains("meanwhile"));
+    shows(&mut app, 120, 24, "meanwhile");
 }
 
 /// Only going down reads on, and before the last line is reached.
@@ -268,16 +268,16 @@ fn a_filter_reads_no_more_than_a_key_asks_for() {
     many(tmp.path(), 450);
     let mut app = open(tmp.path());
     go(&mut app, "h/no 0010\n");
-    assert!(screen(&mut app, 120, 24).contains("읽은 200개에는 없음 · ↓"));
+    shows(&mut app, 120, 24, "읽은 200개에는 없음 · ↓");
     go(&mut app, "v");
-    assert!(screen(&mut app, 120, 24).contains("읽은 400개에는 없음 · ↓"));
+    shows(&mut app, 120, 24, "읽은 400개에는 없음 · ↓");
     go(&mut app, "v");
-    assert!(screen(&mut app, 120, 24).contains(" no 0010"));
+    shows(&mut app, 120, 24, " no 0010");
     // the filter is of this list alone
     go(&mut app, "g");
     assert!(!screen(&mut app, 120, 24).contains("/no 0010"));
     go(&mut app, "h");
-    assert!(screen(&mut app, 120, 24).contains("/no 0010"));
+    shows(&mut app, 120, 24, "/no 0010");
 }
 
 #[test]
@@ -327,13 +327,13 @@ fn b_lists_the_branches_and_enter_shows_the_history_of_one() {
     assert!(shown.contains("브랜치 › old › ") && shown.contains("A  a.txt"));
     // another list and back: it is where it was left
     go(&mut app, "gb");
-    assert!(screen(&mut app, 120, 24).contains("브랜치 › old › "));
+    shows(&mut app, 120, 24, "브랜치 › old › ");
     go(&mut app, "<<");
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("[b 브랜치 4]") && shown.contains("old · "));
     // and the letter once more is the way up
     go(&mut app, "\n\nb");
-    assert!(screen(&mut app, 120, 24).contains("[b 브랜치 4]"));
+    shows(&mut app, 120, 24, "[b 브랜치 4]");
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn s_lists_the_stashes_with_the_files_that_were_not_tracked() {
     let d = tmp.path();
     let mut app = open(d);
     go(&mut app, "s");
-    assert!(screen(&mut app, 120, 24).contains("stash 없음"));
+    shows(&mut app, 120, 24, "stash 없음");
     write(d, "a.txt", "put away\n");
     git(d, &["stash", "push", "-q", "-m", "older"]);
     write(d, "a.txt", "newer\n");
@@ -410,7 +410,7 @@ fn a_list_that_fails_leaves_the_others() {
     screen(&mut app, 120, 24);
     app.panel_action(Action::Git);
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("git 오류"));
+    shows(&mut app, 120, 24, "git 오류");
     // the commit checked out is known from the branches
     go(&mut app, "h");
     let shown = screen(&mut app, 120, 24);
@@ -425,7 +425,7 @@ fn a_list_that_fails_leaves_the_others() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("* main") && !shown.contains("git 오류"));
     go(&mut app, "g");
-    assert!(screen(&mut app, 120, 24).contains("git 오류"));
+    shows(&mut app, 120, 24, "git 오류");
 }
 
 /// Every list opens the repository first: its settings may have changed.
@@ -460,7 +460,7 @@ fn letters_the_menu_and_hangul_in_the_lists() {
         assert!(app.leader.is_some());
         press(&mut app, KeyCode::Char(key));
         loaded(&mut app);
-        assert!(screen(&mut app, 120, 24).contains(want), "{want}");
+        shows(&mut app, 120, 24, want);
     }
     // ㅗ is on the h key
     press(&mut app, KeyCode::Char('ㅗ'));
@@ -560,13 +560,13 @@ fn a_failed_status_does_not_keep_the_history_old() {
         git(d, &["commit", "-q", "--allow-empty", "-m", "brand new"]);
         std::fs::write(d.join(".git/index"), "no index").unwrap();
         go(&mut app, "r");
-        assert!(screen(&mut app, 120, 24).contains("git 오류"));
+        shows(&mut app, 120, 24, "git 오류");
         go(&mut app, "h");
         let shown = screen(&mut app, 120, 24);
         assert!(shown.contains("brand new"), "{read_before}\n{shown}");
         // and again after another failure
         go(&mut app, "rgrh");
-        assert!(screen(&mut app, 120, 24).contains("brand new"));
+        shows(&mut app, 120, 24, "brand new");
     }
 }
 
@@ -581,15 +581,15 @@ fn after_a_failed_opening_every_list_is_read_again() {
     let (own, aside) = (d.join(".git"), d.join("aside"));
     std::fs::rename(&own, &aside).unwrap();
     go(&mut app, "r");
-    assert!(screen(&mut app, 120, 24).contains("저장소가 아닙니다"));
+    shows(&mut app, 120, 24, "저장소가 아닙니다");
     std::fs::rename(&aside, &own).unwrap();
     write(d, "new", "1\n");
     git(d, &["branch", "later"]);
     go(&mut app, "h");
-    assert!(screen(&mut app, 120, 24).contains("third"));
+    shows(&mut app, 120, 24, "third");
     assert!(tab_of_changes(&mut app).contains("변경 1"));
     go(&mut app, "b");
-    assert!(screen(&mut app, 120, 24).contains("later"));
+    shows(&mut app, 120, 24, "later");
 }
 
 #[test]
@@ -607,7 +607,7 @@ fn a_list_is_read_again_only_when_it_may_have_changed() {
     loaded(&mut app);
     git(d, &["commit", "-q", "--allow-empty", "-m", "brand new"]);
     go(&mut app, "grh");
-    assert!(screen(&mut app, 120, 24).contains("brand new"));
+    shows(&mut app, 120, 24, "brand new");
 }
 
 #[test]
@@ -622,10 +622,10 @@ fn r_shows_what_a_shallow_clone_was_given_later() {
     let mut app = open(&copy);
     // the files of its last commit: up and down again finds them
     go(&mut app, "h\n");
-    assert!(screen(&mut app, 120, 24).contains("부모 커밋이 이 컴퓨터에 없음"));
+    shows(&mut app, 120, 24, "부모 커밋이 이 컴퓨터에 없음");
     git(&copy, &["fetch", "-q", "--unshallow"]);
     go(&mut app, "<\n");
-    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
+    shows(&mut app, 120, 24, "한글.txt");
     // and the history itself, with `r`
     let copy = other.path().join("copy2");
     let to = copy.to_str().unwrap();
@@ -635,7 +635,7 @@ fn r_shows_what_a_shallow_clone_was_given_later() {
     assert!(!screen(&mut app, 120, 24).contains("second"));
     git(&copy, &["fetch", "-q", "--unshallow"]);
     go(&mut app, "r");
-    assert!(screen(&mut app, 120, 24).contains("second"));
+    shows(&mut app, 120, 24, "second");
 }
 
 #[test]
@@ -705,17 +705,17 @@ fn a_failed_list_of_files_is_tried_again() {
     go(&mut app, "h");
     std::fs::write(&index, "no index").unwrap();
     go(&mut app, "\n");
-    assert!(screen(&mut app, 120, 24).contains("git 오류"));
+    shows(&mut app, 120, 24, "git 오류");
     std::fs::write(&index, &good).unwrap();
     go(&mut app, "g");
     type_str(&mut app, "rh");
     loaded(&mut app);
-    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
+    shows(&mut app, 120, 24, "한글.txt");
     // without `r` too
     go(&mut app, "<");
     std::fs::write(&index, "no index").unwrap();
     go(&mut app, "\ng");
     std::fs::write(&index, &good).unwrap();
     go(&mut app, "h");
-    assert!(screen(&mut app, 120, 24).contains("한글.txt"));
+    shows(&mut app, 120, 24, "한글.txt");
 }

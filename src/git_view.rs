@@ -1,6 +1,7 @@
 //! The Git pane (HDIR-329): the changed files, history, branches and stashes
-//! of the repository of a folder, read only. git never runs on the UI thread:
-//! a worker reads the lists, another one the two sides of a diff.
+//! of the repository of a folder. git never runs on the UI thread: a worker
+//! reads the lists, another one the two sides of a diff. What is to be staged
+//! is told to the app, which has it done (`git_do`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,9 +17,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::{CompareView, sanitize};
-use crate::git::{self, Commit, Oid, Side, Status};
+use crate::git::{self, Commit, Oid, Section, Side, Status};
+use crate::git_do::{self, Order, Verb};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
-use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Trouble};
+use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Stop, Trouble};
 use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
@@ -40,6 +42,10 @@ pub enum Outcome {
     EditAway(PathBuf, PathBuf),
     /// Ask whether to open the repository all the same.
     AskTrust(Refused),
+    /// Stage or unstage these.
+    Write(Box<Order>),
+    /// Ask whether to stop the git that is changing the repository.
+    AskStop,
 }
 
 fn notice(ko: &'static str, en: &'static str) -> Outcome {
@@ -236,6 +242,52 @@ impl Page {
         }
     }
 
+    /// The heading under the cursor.
+    fn heading(&self) -> Option<&'static str> {
+        match self.rows.get(self.cursor) {
+            Some(Row::Head(name, _)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Does the cursor stop at row `i`? At a heading in the changes, where
+    /// it stands for all that is under it.
+    fn stops_at(&self, i: usize) -> bool {
+        match self.rows.get(i) {
+            Some(Row::Item(_)) => true,
+            Some(Row::Head(..)) => self.what == What::Changes,
+            _ => false,
+        }
+    }
+
+    /// The items under the cursor: the one, or all below the heading.
+    fn chosen(&self) -> Vec<usize> {
+        let below = match self.rows.get(self.cursor) {
+            Some(Row::Item(i)) => return vec![*i],
+            Some(Row::Head(..)) => self.rows[self.cursor + 1..].iter(),
+            _ => return Vec::new(),
+        };
+        below
+            .map_while(|r| match r {
+                Row::Item(i) => Some(*i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The file `was` under the cursor goes to another part of the list: on
+    /// to the next one of its part, or the one before.
+    fn go_on_from(&mut self, was: &Key) {
+        if self.key().as_ref() != Some(was) {
+            return;
+        }
+        let is = |i: &usize| matches!(self.rows.get(*i), Some(Row::Item(_)));
+        let near = [Some(self.cursor + 1), self.cursor.checked_sub(1)];
+        if let Some(i) = near.into_iter().flatten().find(is) {
+            self.cursor = i;
+        }
+    }
+
     fn put(&mut self, data: Data) {
         let here = self.key();
         self.data = Some(data);
@@ -259,6 +311,7 @@ impl Page {
     /// The rows for the filter, the cursor on the line of `keep` if it is
     /// still there (a file in another part of the list, if need be).
     fn build(&mut self, keep: Option<Key>) {
+        let heading = self.heading();
         self.rows.clear();
         let Some(data) = &self.data else {
             return;
@@ -302,8 +355,14 @@ impl Page {
                 })
             })
         });
+        let found = found.or_else(|| {
+            let is = |r: &Row| matches!(r, Row::Head(name, _) if heading == Some(*name));
+            self.rows.iter().position(is)
+        });
         self.cursor = found.unwrap_or(self.cursor.min(self.rows.len().saturating_sub(1)));
-        self.settle();
+        if found.is_none() {
+            self.settle();
+        }
     }
 
     /// Put the cursor on an item.
@@ -319,9 +378,7 @@ impl Page {
 
     /// Move over the items by `d`; how many are left after the cursor.
     fn move_by(&mut self, d: isize) -> usize {
-        let at: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| matches!(self.rows[i], Row::Item(_)))
-            .collect();
+        let at: Vec<usize> = (0..self.rows.len()).filter(|&i| self.stops_at(i)).collect();
         let Some(last) = at.len().checked_sub(1) else {
             return 0;
         };
@@ -383,6 +440,9 @@ pub struct GitPane {
     why_end: usize,
     pub full: bool,
     pub focused: bool,
+    /// The app runs a git that changes a repository: what to say of it, when
+    /// it takes long.
+    pub writing: Option<String>,
 }
 
 impl GitPane {
@@ -423,6 +483,7 @@ impl GitPane {
             why_end: 0,
             full: false,
             focused: false,
+            writing: None,
         };
         pane.read(true, None);
         pane
@@ -731,7 +792,10 @@ impl GitPane {
     /// As if git had more to tell than was read.
     #[cfg(test)]
     pub fn partial_for_test(&mut self, away: usize) {
-        if let Some(Data::Changes { status, left_out }) = &mut self.tabs[0][0].data {
+        if let Some(Data::Changes {
+            status, left_out, ..
+        }) = &mut self.tabs[0][0].data
+        {
             status.cut = true;
             *left_out = away;
         }
@@ -829,6 +893,125 @@ impl GitPane {
         };
         self.go_into(into);
         Outcome::None
+    }
+
+    /// The top of the repository, once it was read.
+    pub fn top(&self) -> Option<&PathBuf> {
+        self.repo.as_ref().map(|repo| &repo.top)
+    }
+
+    /// Opens the repository, for a worker.
+    pub fn opens(&self) -> impl Fn(Stop) -> Result<Repo, Trouble> + Send + 'static {
+        let opener = self.opener.clone();
+        move |stop| opener.open(stop)
+    }
+
+    /// `t`: stage what is under the cursor, or take it back.
+    fn toggle(&self) -> Outcome {
+        if let Some(why) = self.not_now() {
+            return why;
+        }
+        let page = self.here();
+        self.order(&page.chosen(), page.heading().is_some())
+    }
+
+    /// `a`: stage every tracked file that is shown. What is not tracked is
+    /// staged from its line or heading: a secret gets in too easily.
+    fn stage_all(&self) -> Outcome {
+        if let Some(why) = self.not_now() {
+            return why;
+        }
+        let Some(status) = self.status() else {
+            return Outcome::None;
+        };
+        let changed: Vec<usize> = self
+            .here()
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Item(i) if status.items[*i].section == Section::Changed => Some(*i),
+                _ => None,
+            })
+            .collect();
+        if changed.is_empty() {
+            return notice(
+                "stage할 바뀐 파일이 없음 (추적 안 하는 파일은 그 줄이나 제목에서 t)",
+                "No changed file to stage (an untracked one: t on its line or heading)",
+            );
+        }
+        self.order(&changed, true)
+    }
+
+    /// Why nothing can be staged now: the list is not one of files to stage,
+    /// or not what it says.
+    fn not_now(&self) -> Option<Outcome> {
+        if self.here().what != What::Changes {
+            return Some(notice(
+                "stage는 변경 목록(g)에서만 됨",
+                "Staging only in the changes (g)",
+            ));
+        }
+        if self.writing.is_some() {
+            return Some(notice(
+                "앞의 일이 아직 끝나지 않음 (Esc 멈춤)",
+                "The one before has not ended (Esc stops it)",
+            ));
+        }
+        if let Some(why) = self.why() {
+            return Some(Outcome::Notice(why.text()));
+        }
+        (self.job.is_some() || self.owed || self.here().stale || self.here().data.is_none()).then(
+            || {
+                notice(
+                    "목록을 읽는 중: 잠시 뒤에 다시",
+                    "The list is being read: again in a moment",
+                )
+            },
+        )
+    }
+
+    /// `group`: chosen together, where submodules are left out.
+    fn order(&self, chosen: &[usize], group: bool) -> Outcome {
+        let Some(Data::Changes { status, stamps, .. }) = &self.here().data else {
+            return Outcome::None;
+        };
+        let mut items: Vec<_> = chosen
+            .iter()
+            .map(|&i| (status.items[i].clone(), stamps.get(i).cloned().flatten()))
+            .collect();
+        let Some((first, _)) = items.first() else {
+            return Outcome::None;
+        };
+        let verb = match first.section {
+            Section::Staged => Verb::Unstage,
+            _ => Verb::Stage,
+        };
+        let refusal = items.iter().find_map(|(item, _)| git_do::refusal(item));
+        let all = items.len();
+        if group {
+            items.retain(|(item, _)| git_do::refusal(item).is_none());
+        }
+        match refusal {
+            Some(why) if !group || items.is_empty() => return Outcome::Notice(why),
+            _ => {}
+        }
+        Outcome::Write(Box::new(Order {
+            verb,
+            skipped: all - items.len(),
+            partial: group && status.cut,
+            items,
+            folders: Vec::new(),
+            downloads: 0,
+            run: None,
+        }))
+    }
+
+    /// `order` was carried out here: the cursor goes on to the next file.
+    pub fn go_on(&mut self, order: &Order) {
+        if let [(item, _)] = &order.items[..] {
+            let was = Key::File(Some(item.section), item.change.path.clone());
+            self.tabs[0][0].go_on_from(&was);
+        }
     }
 
     fn diff(&self, change: git::Change, sides: [String; 2]) -> Outcome {
@@ -949,6 +1132,8 @@ impl GitPane {
                 self.reload();
                 Outcome::None
             }
+            KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
+            KeyCode::Char('a') | KeyCode::F(7) => self.stage_all(),
             KeyCode::Char('f') => self.act(Action::View),
             KeyCode::Char('x') => Outcome::Close,
             KeyCode::Char(c) => {
@@ -961,9 +1146,12 @@ impl GitPane {
         Some(out)
     }
 
-    /// One step back: the filter, the list entered, the full screen, the
-    /// pane.
+    /// One step back: a git that takes long, the filter, the list entered,
+    /// the full screen, the pane.
     fn back(&mut self) -> Outcome {
+        if self.says_writing().is_some() {
+            return Outcome::AskStop;
+        }
         if !self.here().filter.is_empty() {
             self.here_mut().set_filter(String::new());
         } else if self.entered() {
@@ -975,6 +1163,12 @@ impl GitPane {
             return Outcome::Close;
         }
         Outcome::None
+    }
+
+    /// What to say of a git that changes the repository: nothing while it has
+    /// only begun, most are over at once.
+    fn says_writing(&self) -> Option<&str> {
+        self.writing.as_deref().filter(|text| !text.is_empty())
     }
 
     fn entered(&self) -> bool {
@@ -1134,6 +1328,9 @@ impl GitPane {
 
     /// The line under the list: what is under the cursor.
     fn detail(&self, width: usize) -> String {
+        if let Some(text) = self.says_writing() {
+            return text.into();
+        }
         if self.why_end > 0 {
             return crate::tr!(
                 "↑↓ 까닭 모두 보기 ({}/{})",
@@ -1145,7 +1342,13 @@ impl GitPane {
         let page = self.here();
         match (&page.data, page.selected()) {
             (Some(data), Some(i)) => data.detail(i, width),
-            _ => String::new(),
+            _ => match page.heading() {
+                Some(name) => {
+                    let n = page.chosen().len();
+                    crate::tr!("{name} {n}개 모두", "{name}: all {n}")
+                }
+                None => String::new(),
+            },
         }
     }
 
@@ -1200,7 +1403,19 @@ impl GitPane {
             items.push(format!("o {}", t("패널에서 보기", "show in panel")));
         }
         if *what == What::Changes {
+            let page = self.here();
+            let first = page.chosen().first().copied();
+            let section = first.and_then(|i| page.data.as_ref()?.item(i));
+            let verb = match section.map(|item| item.section) {
+                Some(Section::Staged) => t("stage 빼기", "unstage"),
+                _ => "stage",
+            };
+            items.insert(2, format!("t {verb}"));
+            items.insert(3, format!("a {}", t("모두 stage", "stage all")));
             items.push(format!("e {}", t("편집", "edit")));
+            if page.heading().is_some() {
+                items.remove(1);
+            }
         }
         items.extend([
             format!("/ {}", t("거르기", "filter")),
@@ -1225,7 +1440,9 @@ impl GitPane {
     /// What Esc does ([`Self::back`]), the part of the hint that always
     /// stays.
     pub fn way_out(&self) -> String {
-        let to = if !self.here().filter.is_empty() {
+        let to = if self.says_writing().is_some() {
+            t("멈춤", "stop")
+        } else if !self.here().filter.is_empty() {
             t("거르기 끔", "clear filter")
         } else if self.entered() {
             t("뒤로", "back")
@@ -1316,7 +1533,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
         let row = &page.rows[i];
         let tone = |n: usize| page.data.as_ref().map_or(Tone::Plain, |d| d.tone(n));
         let style = match row {
-            Row::Item(_) if i == page.cursor => {
+            Row::Item(_) | Row::Head(..) if i == page.cursor && page.stops_at(i) => {
                 Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
             }
             // from before the read that failed

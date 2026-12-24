@@ -8,7 +8,7 @@
 //! heed; and hooks that lie in the work tree, or that a link leads to there,
 //! are others after a `switch`.
 //!
-//! Nothing here writes yet.
+//! The writing itself is in [`crate::git_do`].
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,8 +35,8 @@ pub struct Consent {
     pub hooks_at: PathBuf,
     pub hooks: Vec<String>,
     /// The settings of the repository that hdir does not know, to show: the
-    /// name, and of a known kind of command the program (`filter.x.clean →
-    /// git-lfs`). Nothing else of a value, it may be a secret.
+    /// name, and of a known kind of command what it starts (see [`told`]).
+    /// Nothing else of a value, it may be a secret.
     pub settings: Vec<String>,
 }
 
@@ -76,7 +76,7 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
         seal: Seal::of_write(&repo.own, &settings, &at, &hooks),
         hooks_at: at,
         hooks: hooks.into_iter().map(|h| h.name).collect(),
-        settings: shown(&settings),
+        settings: shown(&settings, &repo.top),
     }))
 }
 
@@ -186,7 +186,8 @@ fn hooks(at: &Path, stop: Stop) -> Result<Vec<Hook>, Trouble> {
             Err(e) if e.kind() == NotFound => continue,
             Err(e) => return Err(failed(e)),
         }
-        let hash = hash(&path, &mut left).map_err(|why| match why {
+        let hash = hash(&path, &mut left, stop).map_err(|why| match why {
+            Unread::Stopped => Trouble::Stopped,
             Unread::Away => Trouble::Cloud(Halt::NotDownloaded),
             Unread::TooLarge => unsure(t("훅 파일이 너무 큼", "the hooks are too large")),
             Unread::Failed(e) => Trouble::Unsure(crate::tr!(
@@ -216,13 +217,14 @@ fn may_run(_: &Path) -> bool {
 }
 
 enum Unread {
+    Stopped,
     Away,
     TooLarge,
     Failed(std::io::Error),
 }
 
 /// `left`: how much may still be read.
-fn hash(path: &Path, left: &mut u64) -> Result<String, Unread> {
+fn hash(path: &Path, left: &mut u64, stop: Stop) -> Result<String, Unread> {
     let (file, _) = cloud::open_here(path, &Asks::UNBIDDEN).map_err(|why| match why {
         cloud::Refused::NotDownloaded => Unread::Away,
         cloud::Refused::NotRegular => Unread::Failed(std::io::ErrorKind::InvalidInput.into()),
@@ -232,6 +234,9 @@ fn hash(path: &Path, left: &mut u64) -> Result<String, Unread> {
     let mut file = file.take(*left + 1);
     let mut buf = vec![0; 64 * 1024];
     loop {
+        if stop() {
+            return Err(Unread::Stopped);
+        }
         let n = file.read(&mut buf).map_err(Unread::Failed)?;
         if n == 0 {
             return Ok(hash.finalize_hex());
@@ -241,8 +246,8 @@ fn hash(path: &Path, left: &mut u64) -> Result<String, Unread> {
     }
 }
 
-/// The names of `settings`, each once, with the program of a command.
-fn shown(settings: &[Setting]) -> Vec<String> {
+/// The names of `settings`, each once, with what a command starts.
+fn shown(settings: &[Setting], top: &Path) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for s in settings {
         let mut line = shown_key(&s.key);
@@ -250,17 +255,110 @@ fn shown(settings: &[Setting]) -> Vec<String> {
             && is_command(&String::from_utf8_lossy(&s.key))
             && !value.is_empty()
         {
-            let program = program(&String::from_utf8_lossy(value));
-            line += &format!(
-                " → {}",
-                program.unwrap_or_else(|| t("(값 숨김)", "(value hidden)").into())
-            );
+            line += &format!(" → {}", told(&String::from_utf8_lossy(value), top));
         }
         if !all.contains(&line) {
             all.push(line);
         }
     }
     all
+}
+
+/// `text`, which git, a filter or a hook wrote, without the command lines of
+/// the settings, also the user's own: when one fails, git and the shell name
+/// it as it is written, with what may be a secret. And whether git alone wrote
+/// it, as far as the settings tell (they name no such command, nor a folder
+/// of hooks). Blocking.
+pub fn without_commands(
+    reader: &Reader,
+    repo: &Repo,
+    text: &str,
+    stop: Stop,
+) -> Result<(String, bool), Trouble> {
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    if done.truncated {
+        return Err(unsure(t(
+            "저장소의 설정이 너무 많음",
+            "the repository has too many settings",
+        )));
+    }
+    let settings = gitstat::settings(&done.out);
+    let only_git = !settings.iter().any(|s| {
+        let key = String::from_utf8_lossy(&s.key);
+        is_command(&key) || key.eq_ignore_ascii_case("core.hookspath")
+    });
+    let mut commands: Vec<String> = settings
+        .iter()
+        .filter(|s| is_command(&String::from_utf8_lossy(&s.key)))
+        .filter_map(|s| s.value.as_ref())
+        .map(|v| String::from_utf8_lossy(v).trim().to_string())
+        // a program and nothing else (`cat`) is shown as it is
+        .filter(|v| !matches!(program(v), Some((p, false, _)) if p == *v))
+        .collect();
+    // git cuts what it says at 4 kB: such a one is not found again
+    if commands.iter().any(|c| c.len() > 2000) {
+        return Err(unsure(t(
+            "설정에 적힌 명령이 너무 긺",
+            "a command in the settings is too long",
+        )));
+    }
+    // (one may be the start of another)
+    commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let mut text = text.to_string();
+    for command in &commands {
+        text = without_command(&text, command, &told(command, &repo.top));
+    }
+    // the shell may name one line of it, or a word, and it got the name of
+    // the file in place of `%f`
+    let mut parts: Vec<&str> = Vec::new();
+    for command in &commands {
+        let named = program(command).map(|(p, ..)| p);
+        let words = command
+            .split(|c: char| c.is_whitespace() || ";&|()<>\"'`".contains(c))
+            .flat_map(|w| w.split("%f"));
+        // (`clean` is a word of any text)
+        parts.extend(words.filter(|w| {
+            named.as_deref() != Some(*w) && !w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        }));
+        parts.extend(command.lines().flat_map(|l| l.split("%f")).filter(|l| {
+            let l = l.trim();
+            l.contains(char::is_whitespace) || l.contains('=')
+        }));
+    }
+    let mut parts: Vec<&str> = parts.into_iter().map(str::trim).collect();
+    parts.retain(|p| p.len() >= 4);
+    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts.dedup();
+    let hidden = t("(값 숨김)", "(value hidden)");
+    for part in parts {
+        text = text.replace(part, hidden);
+    }
+    Ok((text, only_git))
+}
+
+/// `text` with `told` in place of `command`, as it is written or as the
+/// shell got it: with the name of a file for each `%f`. That may hold
+/// anything, so rather too much is taken out than too little.
+fn without_command(text: &str, command: &str, told: &str) -> String {
+    let mut pieces = command.split("%f");
+    let first = pieces.next().unwrap_or_default();
+    let rest: Vec<&str> = pieces.collect();
+    if rest.is_empty() || first.trim().is_empty() {
+        return text.replace(command, told);
+    }
+    let (mut out, mut left) = (String::new(), text);
+    while let Some(at) = left.find(first) {
+        let mut end = at + first.len();
+        let whole = rest.iter().all(|piece| {
+            let found = left[end..].find(piece);
+            end += found.map_or(0, |i| i + piece.len());
+            found.is_some()
+        });
+        out += &left[..at];
+        out += if whole { told } else { first };
+        left = &left[if whole { end } else { at + first.len() }..];
+    }
+    out + left
 }
 
 /// Is the value of `key` a command line git runs?
@@ -276,15 +374,134 @@ fn is_command(key: &str) -> bool {
     )
 }
 
-/// The file name of the program that the command line `command` starts: no
-/// folder, no argument, and no `NAME=value` in front, where a secret may be.
-/// `None` when the word does not look like the name of a program, or what
-/// is in front is more than plain words: a shell would cut it elsewhere.
-fn program(command: &str) -> Option<String> {
+/// What the command line `command` starts, to show: the program as it is
+/// written, with its folder (one of another place may have the same name),
+/// and whether it is in the repository at `top`. Its arguments and the
+/// variables in front may be secrets: only that there is more is told, where
+/// that decides what runs.
+fn told(command: &str, top: &Path) -> String {
+    let Some((program, variables, rest)) = program(command) else {
+        return t("(값 숨김)", "(value hidden)").into();
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut text = program.clone();
+    if is_inside(&program, top) {
+        text += t(" (이 저장소 안)", " (in this repository)");
+    }
+    if variables {
+        text += t(" (앞의 변수는 숨김)", " (variables in front hidden)");
+    }
+    if runs_others(name) || rest.contains([';', '&', '|', '`', '$', '(', '<', '>', '\n']) {
+        text += t(" (실행할 명령은 숨김)", " (the command it runs is hidden)");
+    }
+    text
+}
+
+/// Is `path` a path of something below `top`? One that is only a name is
+/// looked for on the PATH; git starts the others at the top.
+fn is_inside(path: &str, top: &Path) -> bool {
+    let path = path.replace('\\', "/");
+    let top = top.to_string_lossy().replace('\\', "/");
+    let below = match path.strip_prefix(top.trim_end_matches('/')) {
+        Some(below) if below.starts_with('/') => below,
+        _ if path.starts_with(['/', '~']) || path.contains(':') || !path.contains('/') => {
+            return false;
+        }
+        _ => &path,
+    };
+    let mut depth = 0;
+    below.split('/').all(|part| {
+        depth += match part {
+            "" | "." => 0,
+            ".." => -1,
+            _ => 1,
+        };
+        depth >= 0
+    })
+}
+
+/// A program whose arguments say what runs: its own name tells nothing.
+fn runs_others(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // `python3.12`
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+    const THEM: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "fish",
+        "csh",
+        "tcsh",
+        "busybox",
+        "toybox",
+        "env",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "cscript",
+        "wscript",
+        "mshta",
+        "rundll",
+        "wsl",
+        "python",
+        "pythonw",
+        "py",
+        "perl",
+        "ruby",
+        "node",
+        "php",
+        "lua",
+        "java",
+        "dotnet",
+        "deno",
+        "bun",
+        "npx",
+        "npm",
+        "pnpm",
+        "yarn",
+        "uv",
+        "uvx",
+        "osascript",
+        "awk",
+        "gawk",
+        "exec",
+        "eval",
+        "command",
+        "source",
+        "nohup",
+        "setsid",
+        "nice",
+        "ionice",
+        "time",
+        "timeout",
+        "stdbuf",
+        "xargs",
+        "find",
+        "sudo",
+        "doas",
+        "su",
+        "ssh",
+        "docker",
+        "podman",
+        "git",
+        "",
+    ];
+    THEM.contains(&name)
+}
+
+/// The program that `command` starts, whether variables are set in front,
+/// and what is behind it. `None` when it does not look like a program or a
+/// path, or what is in front is more than plain words: a shell would cut it
+/// elsewhere.
+fn program(command: &str) -> Option<(String, bool, &str)> {
     let mut left = command.trim_start();
+    let mut variables = false;
     loop {
         let (word, rest) = first_word(left)?;
-        left = rest.trim_start();
         let assigns = word.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
@@ -292,16 +509,25 @@ fn program(command: &str) -> Option<String> {
             if word.contains(['\\', '$', '`', '(']) {
                 return None;
             }
+            variables = true;
+            left = rest.trim_start();
             continue;
         }
-        if word.contains("://") || word.contains(['=', '@']) {
-            return None;
-        }
-        let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
-        let fits = (1..=32).contains(&name.len()) && name.chars().all(plain);
-        return fits.then(|| name.to_string());
+        return (word.len() <= 160 && is_plain(&word)).then_some((word, variables, rest));
     }
+}
+
+/// Does each part of the path `word` look like a name, not like a secret?
+fn is_plain(word: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+    let is_drive = |part: &str| {
+        let part = part.as_bytes();
+        part.len() == 2 && part[0].is_ascii_alphabetic() && part[1] == b':'
+    };
+    !word.ends_with(['/', '\\'])
+        && word.split(['/', '\\']).enumerate().all(|(i, part)| {
+            part.len() <= 32 && part.chars().all(plain) || i == 0 && (part == "~" || is_drive(part))
+        })
 }
 
 /// The first word of `line` without its quotes, and what follows. `None`
@@ -326,6 +552,45 @@ mod tests {
     use super::*;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::gitstat::testgit::git;
+    use crate::gitstat::{Done, RunError};
+
+    #[test]
+    fn a_command_is_taken_out_as_the_shell_got_it() {
+        let out = |text: &str, command: &str| without_command(text, command, "<./up>");
+        assert_eq!(out("'./up %f x' failed", "./up %f x"), "'<./up>' failed");
+        assert_eq!(
+            out("./up 'a b' x: 1: ./up 'c' x!", "./up %f x"),
+            "<./up>: 1: <./up>!"
+        );
+        assert_eq!(out("./up 'a' to 'a' x.", "./up %f to %f x"), "<./up>.");
+        // not all of it is there
+        assert_eq!(out("./up 'a' y ./up ", "./up %f x"), "./up 'a' y ./up ");
+        assert_eq!(out("up --k; up --k", "up --k"), "<./up>; <./up>");
+        assert_eq!(out("%f x", "%f x"), "<./up>");
+    }
+
+    /// An answer that may not be whole is no "nothing would run".
+    #[test]
+    fn an_answer_without_its_end_is_an_error() {
+        let Some(tmp) = repo() else { return };
+        let repo = reader().open(tmp.path(), &|_| true, NEVER).unwrap();
+        let ends = [RunError::NoEnd, RunError::TimedOut, RunError::Missing];
+        for (at, end) in (0..2).flat_map(|at| ends.clone().map(|end| (at, end))) {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let its = end.clone();
+            let run: crate::git_run::Run = std::sync::Arc::new(move |_, _, _| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == at {
+                    return Err(its.clone());
+                }
+                Ok(Done {
+                    code: Some(0),
+                    ..Done::default()
+                })
+            });
+            let got = needs(&Reader::new(run, None), &repo, NEVER);
+            assert_eq!(got.unwrap_err(), end.into(), "{at}");
+        }
+    }
 
     const NEVER: Stop<'static> = &|| false;
 
@@ -547,7 +812,7 @@ mod tests {
         assert_eq!(
             one.settings,
             [
-                "filter.f.clean → git-lfs",
+                "filter.f.clean → /opt/x/git-lfs (앞의 변수는 숨김)",
                 "strange.key",
                 "hook.x.command → (값 숨김)"
             ]
@@ -569,35 +834,96 @@ mod tests {
         assert_ne!(asked(tmp.path()).unwrap().seal, look.ask.unwrap().1);
     }
 
+    /// Enough to see that it is not the program it looks like, and nothing
+    /// that may be a secret.
     #[test]
-    fn of_a_command_only_a_plain_program_name_is_told() {
+    fn of_a_command_is_told_what_starts() {
+        let run = "(실행할 명령은 숨김)";
+        let set = "(앞의 변수는 숨김)";
+        let here = "(이 저장소 안)";
+        let hidden = "(값 숨김)";
         for (command, want) in [
-            ("git-lfs clean -- %f", Some("git-lfs")),
-            ("/usr/bin/env A=1 x", Some("env")),
-            ("A=secret B=\"se cret\" prog x", Some("prog")),
-            (
-                "\"C:\\Program Files\\Git LFS\\git-lfs.exe\" clean",
-                Some("git-lfs.exe"),
-            ),
-            ("  sh -c 'secret'", Some("sh")),
-            ("A=secret", None),
-            ("", None),
-            ("https://me:secret@host/x?y", None),
-            ("https://host/secret", None),
-            ("TOKEN+=a/secret git-lfs", None),
-            ("--token=a/secret", None),
-            ("me:tok@host:a/secret", None),
-            ("TOKEN=my\\ secret git-lfs clean", None),
-            ("TOKEN=\"a\\\" secret \\\"b\" git-lfs", None),
-            ("TOKEN=$(vault secret x) git-lfs", None),
-            ("TOKEN=`vault secret x` git-lfs", None),
-            ("C:\\tools\\git-lfs.exe clean", Some("git-lfs.exe")),
-            ("$(secret)", None),
-            ("'secret", None),
-            ("ghp_0123456789abcdefghijABCDEFGHIJ0123456", None),
-            ("한글", None),
+            ("git-lfs clean -- %f", "git-lfs"),
+            ("/opt/x/git-lfs clean", "/opt/x/git-lfs"),
+            ("~/bin/x", "~/bin/x"),
+            ("C:\\tools\\git-lfs.exe clean", "C:\\tools\\git-lfs.exe"),
+            ("./tools/git-lfs", &format!("./tools/git-lfs {here}")),
+            ("a/../b x", &format!("a/../b {here}")),
+            ("a/../../b", "a/../../b"),
+            ("/r/tools/x", &format!("/r/tools/x {here}")),
+            ("/r/../x", "/r/../x"),
+            ("/rest/x", "/rest/x"),
+            ("  sh -c 'secret'", &format!("sh {run}")),
+            ("/usr/bin/env A=1 x", &format!("/usr/bin/env {run}")),
+            ("PowerShell.EXE -c x", &format!("PowerShell.EXE {run}")),
+            ("python3.12 x", &format!("python3.12 {run}")),
+            ("git-lfs clean; secret", &format!("git-lfs {run}")),
+            ("git-lfs `secret`", &format!("git-lfs {run}")),
+            ("git-lfs clean\nsecret", &format!("git-lfs {run}")),
+            ("A=secret B=\"se cret\" prog x", &format!("prog {set}")),
+            ("PATH=/tmp/x ./sh y", &format!("./sh {here} {set} {run}")),
+            ("\"C:\\Program Files\\x.exe\" clean", hidden),
+            ("A=secret", hidden),
+            ("", hidden),
+            ("https://me:secret@host/x?y", hidden),
+            ("https://host/secret", hidden),
+            ("TOKEN+=a/secret git-lfs", hidden),
+            ("--token=a/secret", hidden),
+            ("me:tok@host:a/secret", hidden),
+            ("TOKEN=my\\ secret git-lfs clean", hidden),
+            ("TOKEN=\"a\\\" secret \\\"b\" git-lfs", hidden),
+            ("TOKEN=$(vault secret x) git-lfs", hidden),
+            ("TOKEN=`vault secret x` git-lfs", hidden),
+            ("$HOME/x", hidden),
+            ("$(secret)", hidden),
+            ("'secret", hidden),
+            ("ghp_0123456789abcdefghijABCDEFGHIJ0123456", hidden),
+            ("/ghp_0123456789abcdefghijABCDEFGHIJ0123456/x", hidden),
+            ("한글", hidden),
         ] {
-            assert_eq!(program(command).as_deref(), want, "{command}");
+            assert_eq!(told(command, Path::new("/r")), want, "{command}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_may_not_run_any_more_is_another_question() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        hook(d, ".git/hooks/pre-commit", "#!/bin/sh\n");
+        hook(d, ".git/hooks/commit-msg", "#!/bin/sh\n");
+        let one = asked(d).unwrap();
+        let off = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(d.join(".git/hooks/commit-msg"), off).unwrap();
+        let two = asked(d).unwrap();
+        assert_eq!(two.hooks, ["pre-commit"]);
+        assert_ne!(one.seal, two.seal);
+    }
+
+    /// There nothing says that a file may run: its first line does, or its
+    /// ending.
+    #[cfg(windows)]
+    #[test]
+    fn every_file_there_is_a_hook_on_windows() {
+        let Some(tmp) = repo() else { return };
+        write(tmp.path(), ".git/hooks/pre-commit", "#!/bin/sh\n");
+        write(tmp.path(), ".git/hooks/pre-push.exe", "MZ");
+        assert_eq!(
+            asked(tmp.path()).unwrap().hooks,
+            ["pre-commit", "pre-push.exe"]
+        );
+    }
+
+    #[test]
+    fn a_long_hook_is_not_read_to_its_end_when_nobody_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        hook(tmp.path(), "pre-commit", &"x".repeat(1024 * 1024));
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        assert_eq!(hooks(tmp.path(), &stop), Err(Trouble::Stopped));
     }
 }
