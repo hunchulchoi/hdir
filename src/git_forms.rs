@@ -151,9 +151,13 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The message for git.
+    /// The message for git, without control characters: git keeps them, and
+    /// `git log` would send them to a terminal.
     pub fn message(&self) -> String {
-        let (title, body) = (self.title.trim(), self.body.trim_end());
+        let title: String = self.title.chars().filter(|c| !c.is_control()).collect();
+        let shown = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+        let body: String = self.body.chars().filter(shown).collect();
+        let (title, body) = (title.trim(), body.trim_end());
         // (blank lines before the text say nothing, spaces of its first line
         // may)
         let body = body.trim_start_matches('\n');
@@ -243,6 +247,8 @@ impl CommitForm {
                     self.field = Field::Commit;
                 }
             }
+            // (they do not show)
+            (KeyCode::Char(c), Field::Title) if c.is_control() => {}
             (_, Field::Title) => {
                 let was = self.title.clone();
                 crate::dialog::input_key_with(&mut self.title, &mut self.cursor, key, true);
@@ -471,6 +477,27 @@ mod tests {
         assert_eq!(held(&mut f, 5000 + SETTLE_MS - 1), Event::None);
         assert_eq!(held(&mut f, 5000 + 2 * SETTLE_MS - 2), Event::None);
         assert_eq!(held(&mut f, 5000 + 3 * SETTLE_MS), Event::Commit);
+    }
+
+    #[test]
+    fn control_characters_get_into_neither_the_fields_nor_the_message() {
+        let odd = ['\x07', '\x1b', '\0', '\u{9b}'];
+        let mut f = form();
+        for field in [Field::Title, Field::Body] {
+            f.field = field;
+            for c in odd.into_iter().chain(['a']) {
+                press(&mut f, KeyCode::Char(c));
+            }
+        }
+        let draft = f.draft();
+        assert_eq!((&*draft.title, &*draft.body), ("a", "a"));
+        // nor from a draft that has them all the same
+        let odd: String = odd.iter().collect();
+        let draft = Draft {
+            title: format!("a{odd}b"),
+            body: format!("c{odd}\n\td"),
+        };
+        assert_eq!(draft.message(), "ab\n\nc\n\td\n");
     }
 
     #[test]

@@ -536,7 +536,7 @@ impl App {
                 format!("{title}: {why}")
             }
             // (only the form was to come)
-            Some(_) if job.order.verb == Verb::Commit && job.order.commit.is_none() => return true,
+            _ if job.order.verb == Verb::Commit && job.order.commit.is_none() => return true,
             Some(End::Committed(made)) => {
                 if made.clean {
                     let text = crate::compare_view::sanitize(&committed(&made, &job.order));
@@ -556,6 +556,11 @@ impl App {
             Some(_) if job.order.commit.is_some() => not_made().into(),
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
+            None if job.order.commit.is_some() => t(
+                "git이 제시간에 멈추지 않음: 커밋이 생겼을 수 있으니 git log로 확인하세요. 저장소에 index.lock이 남을 수 있음",
+                "git did not stop in time: there may be a commit, look with git log. An index.lock may be left in the repository",
+            )
+            .into(),
             None => t(
                 "git이 제시간에 멈추지 않음: 저장소에 index.lock이 남을 수 있음",
                 "git did not stop in time: an index.lock may be left in the repository",

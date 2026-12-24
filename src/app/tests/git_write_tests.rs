@@ -939,6 +939,74 @@ fn quitting_tells_whether_the_commit_was_made() {
     assert_eq!(quit(&mut app), (true, String::new()));
 }
 
+/// One that gives no answer at all, whatever it is asked.
+#[test]
+fn quitting_without_an_answer_says_that_there_may_be_a_commit() {
+    use crate::git_commit::{Commit, Seen};
+    use crate::git_do::{End, Job};
+    let (tmp, mut app) = fixture();
+    let seen = Seen {
+        branch: None,
+        head: None,
+        staged: Vec::new(),
+    };
+    let draft = Default::default();
+    for (commit, told) in [(Some(Commit { seen, draft }), true), (None, false)] {
+        let (free, held) = std::sync::mpsc::channel::<()>();
+        let work = move |_: &Order, _: &crate::git_do::Progress| {
+            let _ = held.recv();
+            End::Stopped { lock: None }
+        };
+        let top = tmp.path().to_path_buf();
+        let job = Job::start(Order::commit(commit), top, Instant::now(), work);
+        app.git_write.job = Some(job);
+        let mut said = Vec::new();
+        let ok = app.quit_git_write(Instant::now(), &mut said);
+        drop(free);
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(ok, !told, "{said}");
+        assert_eq!(said.contains("커밋이 생겼을 수"), told, "{said}");
+        assert_eq!(said.is_empty(), !told, "{said}");
+    }
+}
+
+/// git's own `error:` line, where no hook or setting runs anything.
+#[cfg(unix)]
+#[test]
+fn what_git_says_of_a_commit_that_failed_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    let conf = tempfile::tempdir().unwrap();
+    app.config_dir = Some(conf.path().to_path_buf());
+    let objects = tmp.path().join(".git/objects");
+    let mut all = vec![objects.clone()];
+    all.extend((std::fs::read_dir(&objects).unwrap()).map(|e| e.unwrap().path()));
+    let set = |mode| {
+        for dir in &all {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o555);
+    // (root may write all the same)
+    let root = std::fs::write(objects.join("x"), "").is_ok();
+    if !root {
+        commit_now(&mut app);
+        wait_for(&mut app, "git", |a| !a.git_write.running());
+    }
+    set(0o755);
+    if root {
+        return;
+    }
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains("insufficient permission"), "{kept}");
+    // (what was typed is not)
+    assert!(!kept.contains("mine"), "{kept}");
+}
+
 #[test]
 fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
     use crate::git_commit::{Commit, Made, Seen};
