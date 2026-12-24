@@ -113,6 +113,8 @@ pub struct PackagesPane {
     ready: Option<Ask>,
     /// What the last change (or the refusal of one) said.
     said: Vec<String>,
+    /// The commands of the last change all succeeded: said as no warning.
+    done: Option<String>,
     runner: Arc<dyn Runner>,
     /// A clone goes with each worker until it has ended.
     readers: Arc<()>,
@@ -161,6 +163,7 @@ impl PackagesPane {
             working: None,
             ready: None,
             said: Vec::new(),
+            done: None,
             readers: Arc::clone(readers),
             host: runner.host(),
             runner,
@@ -266,7 +269,7 @@ impl PackagesPane {
         let Some(manager) = self.manager else {
             return;
         };
-        self.said.clear();
+        self.hush();
         // the rows may be those of before, and a reading dnf may hold the lock
         if self.reading.is_some() {
             self.said = vec![
@@ -278,8 +281,21 @@ impl PackagesPane {
             ];
             return;
         }
+        let mut upgraded = self.chosen();
+        let mut current = Vec::new();
+        if verb == Verb::Upgrade {
+            current = self.leave_current(&mut upgraded);
+            if upgraded.is_empty() && !current.is_empty() {
+                let names = current.join(" ");
+                self.said = vec![crate::tr!(
+                    "새 버전이 없음: {names}",
+                    "No newer version: {names}"
+                )];
+                return;
+            }
+        }
         let change = match verb {
-            Verb::Upgrade => Change::Upgrade(self.chosen()),
+            Verb::Upgrade => Change::Upgrade(upgraded),
             Verb::Remove => Change::Remove(self.chosen()),
             Verb::Refresh => Change::Refresh,
             Verb::UpgradeAll => Change::UpgradeAll(Listing {
@@ -297,12 +313,37 @@ impl PackagesPane {
             .name("hdir-packages".into())
             .spawn(move || {
                 let _alive = alive;
-                let _ = tx.send(work_out(&*runner, manager, verb, &change, &stop));
+                let asked = work_out(&*runner, manager, verb, &change, &stop);
+                let _ = tx.send(asked.map(|ask| Ask { current, ..ask }));
             });
         match started {
             Ok(_) => self.working = Some(Working { rx, cancel }),
             Err(e) => self.said = vec![e.to_string()],
         }
+    }
+
+    /// Take from `chosen` those of which it is known that there is no newer
+    /// version, and name them. A newer version of one installed version of
+    /// an id is that id's.
+    fn leave_current(&self, chosen: &mut Vec<Package>) -> Vec<String> {
+        let mut left = Vec::new();
+        if !self.checked || self.held_back {
+            return left;
+        }
+        let newer: HashSet<Id> = self
+            .rows
+            .iter()
+            .filter(|p| p.available.is_some())
+            .map(id_of)
+            .collect();
+        chosen.retain(|p| {
+            let keep = newer.contains(&id_of(p));
+            if !keep && !left.contains(&p.id) {
+                left.push(p.id.clone());
+            }
+            keep
+        });
+        left
     }
 
     /// The selected packages, or else the one under the cursor.
@@ -336,10 +377,18 @@ impl PackagesPane {
         self.said = said;
     }
 
-    /// Commands have run on the terminal: what they said, and the list again.
-    pub fn after_run(&mut self, said: Vec<String>) {
+    /// Drop what was said.
+    fn hush(&mut self) {
+        self.said.clear();
+        self.done = None;
+    }
+
+    /// Commands have run on the terminal: what went wrong, or that all
+    /// succeeded, and the list again.
+    pub fn after_run(&mut self, said: Vec<String>, done: Option<String>) {
         self.selected.clear();
         self.said = said;
+        self.done = done;
         self.ready = None;
         self.working = None;
         self.start();
@@ -378,7 +427,7 @@ impl PackagesPane {
         // what waits to be asked was made from the list that goes
         self.working = None;
         self.ready = None;
-        self.said.clear();
+        self.hush();
         if self.reading.is_none() {
             self.start();
         }
@@ -395,7 +444,7 @@ impl PackagesPane {
         // a change of the other manager's packages
         self.working = None;
         self.ready = None;
-        self.said.clear();
+        self.hush();
         self.details = false;
         self.cursor = 0;
         self.top = 0;
@@ -472,8 +521,12 @@ impl PackagesPane {
         if self.reverse {
             order.reverse();
         }
-        // stable: inside each group the order stays
-        order.sort_by_key(|&i| !named(&self.rows[i], &needle));
+        // stable: inside each group the order stays. An exact name first,
+        // then the other names, then the descriptions
+        order.sort_by_key(|&i| {
+            let p = &self.rows[i];
+            (!exactly(p, &needle), !named(p, &needle))
+        });
         self.order = order;
         let at = keep.and_then(|(id, version)| {
             let is = |i: &usize| id_of(&self.rows[*i]) == id;
@@ -606,7 +659,16 @@ impl PackagesPane {
                 return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
             }
         }
-        self.set_filter(filter);
+        // a text that changes goes to its best match; Esc, which clears it,
+        // and Enter stay on the package
+        if key.code == KeyCode::Esc || filter == self.filter {
+            self.set_filter(filter);
+        } else {
+            self.filter = filter;
+            self.cursor = 0;
+            self.top = 0;
+            self.rebuild(None);
+        }
         Some(Outcome::None)
     }
 
@@ -645,6 +707,11 @@ fn compare(a: &Package, b: &Package, key: SortKey) -> Ordering {
         SortKey::Name => name(a).cmp(&name(b)),
         SortKey::Kind => (a.kind, name(a)).cmp(&(b.kind, name(b))),
     }
+}
+
+/// Whether the name or the id is `needle` (lowercase).
+fn exactly(p: &Package, needle: &str) -> bool {
+    [&p.name, &p.id].iter().any(|f| f.to_lowercase() == needle)
 }
 
 /// Whether the name or the id contains `needle` (lowercase).
@@ -855,7 +922,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// What is to be said about the list: it stands above the rows.
-fn note_lines(p: &PackagesPane, width: usize) -> Vec<String> {
+/// Each with whether it is a warning.
+fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
     let mut notes = p.said.clone();
     if p.checking() {
         notes.push(t("확인 중… (Esc 취소)", "Checking… (Esc cancels)").into());
@@ -870,8 +938,11 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<String> {
         );
     }
     notes.extend(p.notes.iter().cloned());
-    let wrapped = |n: &String| wrap(&format!("! {}", sanitize(n)), width.saturating_sub(1));
-    notes.iter().flat_map(wrapped).collect()
+    let width = width.saturating_sub(1);
+    let done = p.done.iter().flat_map(|d| wrap(&sanitize(d), width));
+    let wrapped = |n: &String| wrap(&format!("! {}", sanitize(n)), width);
+    let warnings = notes.iter().flat_map(wrapped).map(|l| (l, true));
+    done.map(|l| (l, false)).chain(warnings).collect()
 }
 
 /// Every field of a package.
@@ -947,10 +1018,13 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     } else if notes.len() > most {
         let more = notes.len() - (most - 1);
         notes.truncate(most - 1);
-        notes.push(crate::tr!("! … {more}줄 더", "! … {more} more lines"));
+        notes.push((crate::tr!("! … {more}줄 더", "! … {more} more lines"), true));
     }
     let warning = base.fg(theme.error);
-    let mut lines: Vec<Line> = notes.iter().map(|n| text_line(n, warning)).collect();
+    let mut lines: Vec<Line> = notes
+        .iter()
+        .map(|(n, warns)| text_line(n, if *warns { warning } else { base }))
+        .collect();
     let header = [
         t("이름", "Name"),
         t("설치됨", "Installed"),
@@ -1267,6 +1341,37 @@ mod tests {
         }
         assert_eq!(p.filter(), "");
         assert!(!p.loading() && f.asked() == asked);
+    }
+
+    #[test]
+    fn packages_each_change_of_the_filter_goes_to_the_best_match() {
+        // one that matches half-way has an update, so it is above by the sort
+        let f = Fake::brew(
+            &[("base-passwd", "1"), ("passwd", "1"), ("zsh", "1")],
+            &[("base-passwd", "2")],
+        );
+        let mut p = open(&f);
+        let at = |p: &PackagesPane| p.current().unwrap().name.clone();
+        ch(&mut p, '/');
+        for c in "passwd".chars() {
+            ch(&mut p, c);
+            assert_eq!(at(&p), names(&p)[0]);
+        }
+        assert_eq!(names(&p), ["passwd", "base-passwd"]);
+        assert_eq!(at(&p), "passwd");
+        // Enter keeps the text and the row
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(at(&p), "passwd");
+        press(&mut p, KeyCode::Down);
+        assert_eq!(at(&p), "base-passwd");
+        // clearing keeps the package
+        press(&mut p, KeyCode::Esc);
+        assert_eq!((p.filter(), at(&p).as_str()), ("", "base-passwd"));
+        ch(&mut p, '/');
+        ch(&mut p, 'z');
+        ch(&mut p, 's');
+        press(&mut p, KeyCode::Esc);
+        assert_eq!((p.filter(), at(&p).as_str()), ("", "zsh"));
     }
 
     #[test]

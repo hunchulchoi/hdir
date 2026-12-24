@@ -34,6 +34,8 @@ pub struct Ask {
     /// What the terminal runs for each command of `steps`.
     pub argv: Vec<Vec<OsString>>,
     pub also: AlsoRemoved,
+    /// Chosen for an upgrade and left out: there is no newer version.
+    pub current: Vec<String>,
 }
 
 /// The commands of `change` and what they take away, or why there is no
@@ -78,7 +80,14 @@ pub fn work_out(
         steps,
         argv,
         also,
+        current: Vec::new(),
     })
+}
+
+/// What was chosen and has nothing to upgrade to.
+fn current_part(ask: &Ask) -> Option<Part> {
+    let head = t("새 버전이 없어 뺌:", "No newer version, left out:");
+    (!ask.current.is_empty()).then(|| Part::names(head, &ask.current))
 }
 
 /// A heading and the names that go after it, as many as fit.
@@ -255,6 +264,7 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
     let mut parts = vec![Part::text(place(ask.host.as_deref()))];
     parts.extend(command_parts(&ask.steps.commands));
     parts.extend(also_part(ask));
+    parts.extend(current_part(ask));
     parts.extend(parts_left_out(&ask.steps, ask.host.is_some()));
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
@@ -271,6 +281,7 @@ pub fn whole_lines(ask: &Ask) -> Vec<String> {
         words.extend(p.names);
         words.join(" ")
     }));
+    out.extend(current_part(ask).map(|p| format!("{} {}", p.head, p.names.join(" "))));
     out.extend(left_out(&ask.steps, ask.host.is_some()));
     out
 }
@@ -313,6 +324,7 @@ mod tests {
             },
             argv: Vec::new(),
             also: AlsoRemoved::Names((0..names).map(|i| format!("lib{i}")).collect()),
+            current: Vec::new(),
         }
     }
 

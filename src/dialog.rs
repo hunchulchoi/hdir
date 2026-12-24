@@ -922,6 +922,15 @@ fn plain_plan(
     base: Style,
     colors: &Colors,
 ) -> (u16, Vec<Line<'static>>) {
+    // a question answered by `y` says its keys, as a red one does
+    let hints = match dialog {
+        Dialog::Choice {
+            options,
+            y_only: true,
+            ..
+        } => Some(danger_hints(options.first().map_or("", String::as_str))),
+        _ => None,
+    };
     let title_w = match dialog {
         Dialog::Input { title, .. }
         | Dialog::Choice { title, .. }
@@ -944,7 +953,8 @@ fn plain_plan(
                 .max(buttons)
         }
     }
-    .max(title_w);
+    .max(title_w)
+    .max(hints.as_ref().map_or(0, |h| h[0].width()));
     let max_w = (area.width as usize).saturating_sub(4);
     let box_w = (content_w + 4).max(40).min(max_w) as u16;
     let inner_w = (box_w as usize).saturating_sub(4);
@@ -1024,6 +1034,12 @@ fn plain_plan(
             .map(|m| Line::styled(m.clone(), base))
             .chain([Line::styled("", base)])
             .chain(buttons_lines(options, *selected, base, inner_w, colors))
+            .chain(
+                hints
+                    .iter()
+                    .filter_map(|h| h.iter().find(|h| h.width() <= inner_w))
+                    .flat_map(|h| [Line::styled("", base), Line::styled(h.clone(), base)]),
+            )
             .collect(),
     };
     (box_w, lines)

@@ -677,7 +677,7 @@ fn after(
 }
 
 fn one() -> Arc<FakeBrew> {
-    FakeBrew::brew(&[("jq", "1")], &[])
+    FakeBrew::brew(&[("jq", "1")], &[("jq", "2")])
 }
 
 fn on_web() -> Arc<FakeBrew> {
@@ -728,6 +728,11 @@ fn two_kinds() -> Arc<FakeBrew> {
         "casks": [{"token": "zed", "full_token": "zed", "installed": "1"}],
     });
     *fake.installed.lock().unwrap() = out(0, &installed.to_string(), "");
+    let newer = serde_json::json!({
+        "formulae": [{"name": "jq", "current_version": "2"}],
+        "casks": [{"name": "zed", "current_version": "2"}],
+    });
+    *fake.outdated.lock().unwrap() = out(0, &newer.to_string(), "");
     fake
 }
 
@@ -851,7 +856,7 @@ fn packages_hdir_is_not_removed_and_its_upgrade_is_the_update_function() {
 #[test]
 fn packages_a_server_question_names_it() {
     with_lang(Lang::Ko, || {
-        let mut fake = FakeBrew::brew(&[("jq", "1")], &[]);
+        let mut fake = FakeBrew::brew(&[("jq", "1")], &[("jq", "2")]);
         Arc::get_mut(&mut fake).unwrap().host = Some("web".into());
         let (_f, _s, _t, mut app) = changing_with(fake);
         ask(&mut app, 'u');
@@ -927,7 +932,7 @@ fn packages_a_running_job_refuses_at_the_question_the_answer_and_the_run() {
 
     // at the answer, and between the answer and the run
     for after_yes in [false, true] {
-        let (_f, _s, _t, mut app) = changing_with(FakeBrew::brew(&[("jq", "1")], &[]));
+        let (_f, _s, _t, mut app) = changing_with(one());
         ask(&mut app, 'u');
         let tx = (!after_yes).then(|| busy(&mut app));
         yes(&mut app);
@@ -955,7 +960,8 @@ fn packages_a_small_screen_keeps_the_buttons_and_counts_what_does_not_fit() {
         let names: Vec<String> = (0..60).map(|i| format!("package-number-{i:02}")).collect();
         let all: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "1")).collect();
         for key in ['u', 'd'] {
-            let (_f, _s, _t, mut app) = changing_with(FakeBrew::brew(&all, &[]));
+            let newer: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "2")).collect();
+            let (_f, _s, _t, mut app) = changing_with(FakeBrew::brew(&all, &newer));
             for _ in 0..names.len() {
                 press(&mut app, KeyCode::Char(' '));
             }
@@ -966,6 +972,7 @@ fn packages_a_small_screen_keeps_the_buttons_and_counts_what_does_not_fit() {
                 app.tick();
                 let text = draw_text(&mut app, w, h);
                 assert!(text.contains("[ 취소 ]"), "{key} {w}x{h}\n{text}");
+                assert!(text.contains("N/Esc"), "{key} {w}x{h}\n{text}");
                 assert!(text.contains("brew"), "{key} {w}x{h}\n{text}");
                 assert!(text.contains("외 "), "{key} {w}x{h}\n{text}");
             }
@@ -996,4 +1003,73 @@ fn packages_an_enter_on_its_way_does_not_close_the_new_question() {
     ask(&mut app, 'u');
     press(&mut app, KeyCode::Enter);
     assert!(asking(&app));
+}
+
+#[test]
+fn packages_every_question_says_its_keys() {
+    with_lang(Lang::Ko, || {
+        for key in ['u', 'U', 'd', 'R'] {
+            let (_f, _s, _t, mut app) = changing();
+            ask(&mut app, key);
+            let text = draw_text(&mut app, 100, 24);
+            for part in ["←/→/Tab", "Y: ", "Enter: 고른 버튼", "N/Esc: 취소"] {
+                assert!(text.contains(part), "{key} {part}\n{text}");
+            }
+        }
+    });
+}
+
+#[test]
+fn packages_u_on_what_has_no_newer_version_asks_nothing() {
+    with_lang(Lang::Ko, || {
+        let (_f, shell, _t, mut app) = changing();
+        // wget: the list was checked and nothing newer is there
+        press(&mut app, KeyCode::Down);
+        let text = told(&mut app, 'u');
+        assert!(text.contains("새 버전이 없음: wget"), "{text}");
+        assert!(shell.log().is_empty());
+        // of both chosen, the one with a newer version alone, and it is said
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        ask(&mut app, 'u');
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("-- zsh "), "{text}");
+        assert!(text.contains("새 버전이 없어 뺌: wget"), "{text}");
+        yes(&mut app);
+        run(&mut app);
+        assert_eq!(shell.log()[0], format!("{FAKE} upgrade --formula -- zsh"));
+    });
+}
+
+#[test]
+fn packages_u_asks_where_a_newer_version_is_not_known() {
+    let fake = FakeBrew::brew(&[("jq", "1")], &[]);
+    *fake.outdated.lock().unwrap() = out(1, "", "Error: offline");
+    let (_f, _s, _t, mut app) = changing_with(fake);
+    ask(&mut app, 'u');
+}
+
+#[test]
+fn packages_a_success_is_no_warning() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = changing();
+        ask(&mut app, 'u');
+        yes(&mut app);
+        run(&mut app);
+        read(&mut app);
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let row = (0..24)
+            .find(|&y| {
+                let line: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("0)")
+            })
+            .expect("the success line");
+        let line: String = (0..80).map(|x| buf[(x, row)].symbol()).collect();
+        assert!(!line.contains('!'), "{line}");
+        let x = (0..80).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
+        assert_ne!(buf[(x, row)].fg, app.theme.error, "{line}");
+    });
 }

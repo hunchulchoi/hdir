@@ -290,6 +290,7 @@ impl App {
         let discard = Arc::clone(&self.discard_input);
         let mut said = Vec::new();
         let mut started = false;
+        let mut succeeded = false;
         let outcome = suspend(&mut || {
             started = true;
             for (i, argv) in job.ask.argv.iter().enumerate() {
@@ -318,17 +319,20 @@ impl App {
                 }
                 return Err(why);
             }
-            said.push(
-                t(
-                    "명령을 마침 (종료 코드 0)",
-                    "The commands ran (exit code 0)",
-                )
-                .into(),
-            );
+            succeeded = true;
             launcher.wait_key();
             Ok(())
         });
+        let mut done = succeeded.then(|| {
+            t(
+                "명령을 마침 (종료 코드 0)",
+                "The commands ran (exit code 0)",
+            )
+            .to_string()
+        });
         if let Err(e) = outcome {
+            // with the failure it is one of the lines of a warning
+            said.extend(done.take());
             said.push(if started {
                 crate::tr!(
                     "터미널 복귀 실패 (명령은 실행됨): {e}",
@@ -342,8 +346,11 @@ impl App {
             });
         }
         match self.packages.as_mut().filter(|p| p.serial() == job.serial) {
-            Some(pane) => pane.after_run(said),
-            None => self.status = Some(said.join(" · ")),
+            Some(pane) => pane.after_run(said, done),
+            None => {
+                said.extend(done);
+                self.status = Some(said.join(" · "));
+            }
         }
     }
 }
