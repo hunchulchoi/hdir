@@ -10,7 +10,7 @@ use crate::git::{self, Branch, Oid};
 use crate::git_do::{Allowed, End, Order, Progress, Ran, Verb, Writer, locked, not_done};
 use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_trust::Seal;
-use crate::git_write::{self, Commands, Consent, Way, way};
+use crate::git_write::{self, Commands, Consent, Way, With, way};
 use crate::i18n::t;
 use crate::platform::os_from_bytes;
 
@@ -48,12 +48,9 @@ struct Plan {
     args: Vec<OsString>,
 }
 
-/// The highest folder that is missing on the way to `dir`. Blocking.
+/// The highest folder that is missing, or a file now, on the way to `dir`. Blocking.
 pub fn missing(dir: &Path) -> Option<PathBuf> {
-    let gone = |p: &&Path| {
-        let meta = p.symlink_metadata();
-        meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
+    let gone = |p: &&Path| crate::platform::no_folder(p);
     dir.ancestors()
         .take_while(gone)
         .last()
@@ -232,6 +229,34 @@ fn hooks_change(at: &Path, top: &Path) -> bool {
     }
 }
 
+/// The files that `commit` has in the folder of the hooks `at`, to show. Only
+/// what its path says: empty when it leads there in another way.
+fn hooks_of(
+    reader: &Reader,
+    repo: &Repo,
+    commit: &Oid,
+    at: &Path,
+    stop: Stop,
+) -> Result<Vec<String>, Trouble> {
+    let Ok(rel) = at.strip_prefix(&repo.top) else {
+        return Ok(Vec::new());
+    };
+    let plain = |c: std::path::Component| matches!(c, std::path::Component::Normal(_));
+    let parts: Vec<_> = rel.components().collect();
+    if parts.is_empty() || !parts.iter().all(|c| plain(*c)) {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<&std::ffi::OsStr> = parts.iter().map(|c| c.as_os_str()).collect();
+    let path = parts.join(std::ffi::OsStr::new("/"));
+    let mut names = match reader.ok(&git::folder_args(&repo.top, commit, &path), PLAIN, stop) {
+        Err(Trouble::Stopped) => return Err(Trouble::Stopped),
+        Ok(done) if !done.truncated => git::parse_folder(&done.out),
+        _ => Vec::new(),
+    };
+    names.retain(|name| !name.ends_with(".sample"));
+    Ok(names)
+}
+
 /// What to ask about, as [`git_write::judge`] says it. Hooks that may come
 /// with the files of `new` cannot be shown before, and are not known the next
 /// time either: the yes is for this once ([`Order::once`]).
@@ -250,6 +275,7 @@ fn judge(
         return Ok((consent, commands));
     };
     commands.only_git = false;
+    let hooks = hooks_of(reader, repo, new, &at, stop)?;
     let mut consent = consent.unwrap_or_else(|| Consent {
         own: repo.own.clone(),
         seal: Seal::of_write(&repo.own, &[], &at, &[]),
@@ -259,7 +285,10 @@ fn judge(
         with: None,
     });
     consent.seal = consent.seal.with(new.as_str());
-    consent.with = Some(new.short().into());
+    consent.with = Some(With {
+        commit: new.short().into(),
+        hooks,
+    });
     Ok((Some(consent), commands))
 }
 
@@ -768,6 +797,74 @@ mod tests {
             symlink("../r/later", other.join("pre-commit")).unwrap();
             assert!(hooks_change(&other, &top));
         }
+    }
+
+    /// The names in the question are those of the other branch.
+    #[test]
+    fn the_hooks_that_the_commit_has_are_named() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        git(d, &["switch", "-q", "other"]);
+        write(d, "tools/hk/post-checkout", "x");
+        write(d, "tools/hk/pre-commit.sample", "x");
+        write(d, "tools/hk/lib/more", "x");
+        commit_all(d, "hooks");
+        git(d, &["switch", "-q", "main"]);
+        git(d, &["branch", "none"]);
+        git(d, &["config", "core.hooksPath", "tools/hk"]);
+        hook(&d.join("tools/hk"), "pre-push", "exit 0");
+        let asked = |name: &str| match carry(d, &to(d, name), true) {
+            End::AskRun(c) => (c.with.unwrap().hooks, c.hooks),
+            end => panic!("{end:?}"),
+        };
+        let now = vec!["pre-push".to_string()];
+        assert_eq!(asked("other"), (vec!["post-checkout".into()], now.clone()));
+        assert_eq!(asked("none"), (Vec::new(), now));
+        // also those of a commit that stands in for it
+        git(d, &["replace", "none", "other"]);
+        assert_eq!(asked("none").0, ["post-checkout"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_a_file_now_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write(d, "here/x", "1");
+        write(d, "sub", "1");
+        assert_eq!(missing(&d.join("here")), None);
+        assert_eq!(missing(&d.join("here/a/b")), Some(d.join("here/a")));
+        for dir in ["sub", "sub/x", "sub/x/y"] {
+            assert_eq!(missing(&d.join(dir)), Some(d.join("sub")), "{dir}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("here", d.join("link")).unwrap();
+            assert_eq!(missing(&d.join("link")), None);
+        }
+    }
+
+    /// `/proc/self/cwd` is the repository for git only: hdir would find no
+    /// hook there, and ask nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hook_by_way_of_proc_does_not_run_in_a_switch() {
+        let Some(tmp) = two() else { return };
+        let d = tmp.path();
+        git(d, &["switch", "-q", "other"]);
+        hook(&d.join("hk"), "post-checkout", "echo x > .git/ran");
+        commit_all(d, "hooks");
+        git(d, &["switch", "-q", "main"]);
+        git(d, &["config", "core.hooksPath", "/proc/self/cwd/hk"]);
+        for order in [to(d, "other"), new("b")] {
+            // (also with a yes to everything)
+            let end = carry(d, &order, true);
+            assert!(matches!(end, End::Trouble(Trouble::Unsure(_))), "{end:?}");
+        }
+        assert!(!d.join(".git/ran").exists());
+        assert_eq!(on(d), "refs/heads/main");
+        // git itself runs it: the bait works
+        git(d, &["switch", "-q", "other"]);
+        assert!(d.join(".git/ran").exists());
     }
 
     /// Wherever it seems to be: other spellings of a path lead there too.

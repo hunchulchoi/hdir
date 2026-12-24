@@ -776,21 +776,36 @@ impl App {
                 "It is not asked again until one of these changes. What they call in turn is not looked at.",
             )));
         }
-        if let Some(commit) = &consent.with {
+        if let Some(with) = &consent.with {
+            let commit = &with.commit;
             message.extend(wrapped(&crate::tr!(
                 "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
                 "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
             )));
+            if with.hooks.is_empty() {
+                message.extend(wrapped(t(
+                    "그 커밋에 어떤 훅이 있는지는 미리 알 수 없습니다.",
+                    "Which hooks that commit has is not known before.",
+                )));
+            } else {
+                message.extend(wrapped(&crate::tr!(
+                    "{commit}의 훅 폴더에 있는 파일 {}개:",
+                    "Files in the hooks folder of {commit} ({}):",
+                    with.hooks.len()
+                )));
+                push_names(&mut message, &[with.hooks.join(", ")], room, 2);
+            }
         }
         // (a low screen gives up the last lines first)
         if !consent.hooks.is_empty() {
             let at = crate::compare_view::sanitize(&consent.hooks_at.to_string_lossy());
-            message.extend(wrapped(&crate::tr!(
-                "훅 {}개: {}",
-                "Hooks ({}): {}",
-                consent.hooks.len(),
-                crate::dialog::middle(&at, room.saturating_sub(12).max(8))
-            )));
+            let n = consent.hooks.len();
+            let at = crate::dialog::middle(&at, room.saturating_sub(16).max(8));
+            // (with the files of another commit there may be others)
+            message.extend(wrapped(&match consent.with {
+                Some(_) => crate::tr!("지금 훅 {n}개: {at}", "Hooks now ({n}): {at}"),
+                None => crate::tr!("훅 {n}개: {at}", "Hooks ({n}): {at}"),
+            }));
             let all = [consent.hooks.join(", ")];
             push_names(&mut message, &all, room, 2);
             if order.verb == Verb::Commit {

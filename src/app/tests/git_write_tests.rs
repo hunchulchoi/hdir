@@ -1614,6 +1614,7 @@ fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
     hit(&mut app, 'w');
     let shown = screen(&mut app, 80, 30);
     assert!(shown.contains("훅 폴더를 저장소가 정했거나"), "{shown}");
+    assert!(shown.contains("훅 폴더에 있는 파일 1개"), "{shown}");
     super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none(), "Cancel comes first");
@@ -1638,4 +1639,28 @@ fn the_hint_and_the_menu_have_the_branch_keys() {
     press(&mut app, KeyCode::Char('w'));
     done(&mut app);
     assert_eq!(on(tmp.path()), "other");
+}
+
+/// The other branch has a file where the panel's folder was.
+#[test]
+fn a_panel_leaves_a_folder_that_is_a_file_on_the_other_branch() {
+    let Some(tmp) = repo() else { return };
+    let d = tmp.path();
+    write(d, "sub/x/b", "1\n");
+    commit_all(d, "one");
+    git(d, &["switch", "-q", "-c", "other"]);
+    std::fs::remove_dir_all(d.join("sub")).unwrap();
+    write(d, "sub", "1\n");
+    commit_all(d, "two");
+    for folder in ["sub", "sub/x"] {
+        git(d, &["switch", "-q", "main"]);
+        let mut app = open(d);
+        app.panels[0].cwd = d.join(folder);
+        branches(&mut app);
+        stand_on(&mut app, "other · ");
+        hit(&mut app, 'w');
+        assert_eq!(on(d), "other");
+        let top = d.to_path_buf();
+        wait_for(&mut app, "the folder above", |a| a.panels[0].cwd == top);
+    }
 }
