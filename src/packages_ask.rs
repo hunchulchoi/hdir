@@ -1,0 +1,362 @@
+//! What a change of packages (HDIR-340, `docs/packages.md` §3) comes to: its
+//! commands and what goes with them, worked out on a worker thread, and the
+//! lines of the question that is asked before it. Nothing here changes
+//! anything.
+
+use std::ffi::OsString;
+use std::sync::atomic::AtomicBool;
+
+use crate::compare_view::sanitize;
+use crate::dialog::wrap;
+use crate::i18n::t;
+use crate::packages::Manager;
+use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
+use crate::packages_run::{Runner, preview, root_of};
+
+/// Which change was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Upgrade,
+    UpgradeAll,
+    Remove,
+    Refresh,
+}
+
+/// A change that waits for the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub verb: Verb,
+    pub manager: Manager,
+    /// The server it runs on (`None`: this computer).
+    pub host: Option<String>,
+    /// The commands and what is to be told about them.
+    pub steps: Steps,
+    /// What the terminal runs for each command of `steps`.
+    pub argv: Vec<Vec<OsString>>,
+    pub also: AlsoRemoved,
+}
+
+/// The commands of `change` and what they take away, or why there is no
+/// question to ask. Blocks: a worker thread only.
+pub fn work_out(
+    runner: &dyn Runner,
+    manager: Manager,
+    verb: Verb,
+    change: &Change,
+    cancel: &AtomicBool,
+) -> Result<Ask, Vec<String>> {
+    let root = manager
+        .needs_root()
+        .then(|| root_of(runner, cancel))
+        .flatten();
+    let steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
+    let host = runner.host();
+    if steps.commands.is_empty() {
+        let mut why = left_out(&steps, host.is_some());
+        if steps.nothing_outdated {
+            why.push(t("업그레이드할 것이 없음", "Nothing to upgrade").into());
+        } else {
+            why.push(t("실행할 명령이 없음", "There is nothing to run").into());
+        }
+        return Err(why);
+    }
+    let also = preview(runner, manager, change, cancel).map_err(|e| vec![e.message()])?;
+    let argv: Option<Vec<_>> = steps
+        .commands
+        .iter()
+        .map(|c| runner.on_terminal(c))
+        .collect();
+    let Some(argv) = argv else {
+        return Err(vec![
+            t("터미널에서 실행할 수 없음", "Cannot run on the terminal").into(),
+        ]);
+    };
+    Ok(Ask {
+        verb,
+        manager,
+        host,
+        steps,
+        argv,
+        also,
+    })
+}
+
+/// A heading and the names that go after it, as many as fit.
+struct Part {
+    head: String,
+    names: Vec<String>,
+}
+
+impl Part {
+    fn text(said: impl Into<String>) -> Self {
+        Part {
+            head: said.into(),
+            names: Vec::new(),
+        }
+    }
+
+    fn names(head: impl Into<String>, names: &[String]) -> Self {
+        Part {
+            head: head.into(),
+            names: names.iter().map(|n| sanitize(n)).collect(),
+        }
+    }
+
+    /// In at most `most` rows of `width` cells: names that do not fit are
+    /// counted, and a text that does not fit ends in `…`.
+    fn rows(&self, width: usize, most: usize) -> Vec<String> {
+        let with = |shown: usize| {
+            let mut words = vec![self.head.as_str()];
+            words.extend(self.names[..shown].iter().map(String::as_str));
+            let mut text = words.join(" ");
+            let more = self.names.len() - shown;
+            if more > 0 {
+                text = format!(
+                    "{text} {}",
+                    crate::tr!("… 외 {more}개", "… and {more} more")
+                );
+            }
+            wrap(&text, width)
+        };
+        // the most names that fit
+        let (mut low, mut high) = (0, self.names.len());
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if with(mid).len() <= most {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let mut rows = with(low);
+        if self.names.is_empty() && rows.len() > most {
+            rows.truncate(most);
+            if let Some(last) = rows.last_mut() {
+                *last = crate::dialog::middle(&format!("{last} …"), width);
+            }
+        }
+        rows
+    }
+}
+
+/// What the commands leave alone, or may miss.
+fn left_out(steps: &Steps, server: bool) -> Vec<String> {
+    parts_left_out(steps, server)
+        .iter()
+        .map(|p| {
+            let mut words = vec![p.head.clone()];
+            words.extend(p.names.iter().cloned());
+            words.join(" ")
+        })
+        .collect()
+}
+
+fn parts_left_out(steps: &Steps, server: bool) -> Vec<Part> {
+    let mut parts = Vec::new();
+    if !steps.pinned.is_empty() {
+        let head = t("고정되어 뺌:", "Held, left out:");
+        parts.push(Part::names(head, &steps.pinned));
+    }
+    if !steps.unusable.is_empty() {
+        let head = t(
+            "명령에 넣을 수 없는 이름이라 뺌:",
+            "Names no command takes, left out:",
+        );
+        parts.push(Part::names(head, &steps.unusable));
+    }
+    if steps.hdir {
+        parts.push(Part::text(if server {
+            t("hdir는 명령에서 뺌", "hdir is left out of the command")
+        } else {
+            t(
+                "hdir 자신은 뺌: 업데이트 기능(\\ U)으로",
+                "hdir is left out: use Update hdir (\\ U)",
+            )
+        }));
+    }
+    if steps.held_back {
+        parts.push(Part::text(t(
+            "잠긴 패키지에 새 버전이 있을 수 있음",
+            "Locked packages may have newer versions",
+        )));
+    }
+    if steps.unchecked {
+        parts.push(Part::text(t(
+            "새 버전을 다 확인하지 못함: 더 있을 수 있음",
+            "Newer versions not all checked: there may be more",
+        )));
+    }
+    parts
+}
+
+fn also_part(ask: &Ask) -> Option<Part> {
+    if ask.verb == Verb::Refresh {
+        return None;
+    }
+    Some(match &ask.also {
+        AlsoRemoved::Names(names) if names.is_empty() => {
+            Part::text(t("함께 지워지는 것 없음", "Nothing else is removed"))
+        }
+        AlsoRemoved::Names(names) => {
+            let n = names.len();
+            let head = crate::tr!("함께 지워지는 것 {n}개:", "Also removed ({n}):");
+            Part::names(head, names)
+        }
+        AlsoRemoved::Unknown(why) => {
+            let why = sanitize(why);
+            Part::text(crate::tr!(
+                "함께 지워지는 것을 알 수 없음: {why}",
+                "What else is removed is not known: {why}"
+            ))
+        }
+        AlsoRemoved::NotAsked => Part::text(match ask.manager {
+            Manager::Brew => t(
+                "함께 지워지는 것은 미리 확인하지 않음",
+                "What else is removed is not checked in advance",
+            ),
+            _ => t(
+                "함께 지워지는 것은 관리자의 질문에서 확인",
+                "See the manager's own question for what else is removed",
+            ),
+        }),
+    })
+}
+
+/// The commands as parts: what is after `--` is the names.
+fn command_parts(commands: &[Vec<String>]) -> impl Iterator<Item = Part> {
+    commands.iter().map(|c| {
+        let line = shown_lines(std::slice::from_ref(c), None).concat();
+        match line.split_once(" -- ") {
+            Some((head, names)) => Part {
+                head: format!("{head} --"),
+                names: names.split(' ').map(sanitize).collect(),
+            },
+            None => Part::text(sanitize(&line)),
+        }
+    })
+}
+
+fn place(host: Option<&str>) -> String {
+    match host {
+        Some(h) => {
+            let h = sanitize(h);
+            crate::tr!("서버 {h}에서 실행:", "Runs on {h}:")
+        }
+        None => t("이 컴퓨터에서 실행:", "Runs on this computer:").into(),
+    }
+}
+
+/// The lines of the question, at most `most` of them, none wider than
+/// `width`; `None` when they cannot be that few.
+pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
+    if width < 20 {
+        return None;
+    }
+    let mut parts = vec![Part::text(place(ask.host.as_deref()))];
+    parts.extend(command_parts(&ask.steps.commands));
+    parts.extend(also_part(ask));
+    parts.extend(parts_left_out(&ask.steps, ask.host.is_some()));
+    // fewer rows for each until it all fits
+    (1..=most.min(8)).rev().find_map(|each| {
+        let rows: Vec<String> = parts.iter().flat_map(|p| p.rows(width, each)).collect();
+        (rows.len() <= most).then_some(rows)
+    })
+}
+
+/// Every line, nothing shortened: where the commands are to be copied.
+pub fn whole_lines(ask: &Ask) -> Vec<String> {
+    let mut out = shown_lines(&ask.steps.commands, ask.host.as_deref());
+    out.extend(also_part(ask).map(|p| {
+        let mut words = vec![p.head];
+        words.extend(p.names);
+        words.join(" ")
+    }));
+    out.extend(left_out(&ask.steps, ask.host.is_some()));
+    out
+}
+
+/// The title of the question and its yes button.
+pub fn words_of(verb: Verb) -> (&'static str, &'static str) {
+    match verb {
+        Verb::Upgrade => (
+            t("패키지 업그레이드", "Upgrade packages"),
+            t("업그레이드", "Upgrade"),
+        ),
+        Verb::UpgradeAll => (
+            t("전부 업그레이드", "Upgrade everything"),
+            t("업그레이드", "Upgrade"),
+        ),
+        Verb::Remove => (t("패키지 삭제", "Remove packages"), t("삭제", "Remove")),
+        Verb::Refresh => (
+            t("패키지 색인 새로 받기", "Refresh the package index"),
+            t("새로 받기", "Refresh"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, with_lang};
+    use unicode_width::UnicodeWidthStr;
+
+    fn ask(names: usize) -> Ask {
+        let mut command: Vec<String> = ["sudo", "apt-get", "remove", "--"].map(String::from).into();
+        command.extend((0..names).map(|i| format!("package-{i}-")));
+        Ask {
+            verb: Verb::Remove,
+            manager: Manager::Apt,
+            host: Some("web\u{202e}1".into()),
+            steps: Steps {
+                commands: vec![command],
+                ..Steps::default()
+            },
+            argv: Vec::new(),
+            also: AlsoRemoved::Names((0..names).map(|i| format!("lib{i}")).collect()),
+        }
+    }
+
+    #[test]
+    fn packages_a_short_question_is_whole() {
+        with_lang(Lang::Ko, || {
+            assert_eq!(
+                lines(&ask(2), 72, 18).unwrap(),
+                [
+                    "서버 web?1에서 실행:",
+                    "$ sudo apt-get remove -- package-0- package-1-",
+                    "함께 지워지는 것 2개: lib0 lib1",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn packages_long_lists_say_how_many_more_and_stay_in_the_room() {
+        with_lang(Lang::En, || {
+            for (width, most) in [(72, 18), (36, 6), (30, 8)] {
+                let got = lines(&ask(300), width, most).unwrap();
+                let all = got.join("\n");
+                assert!(got.len() <= most, "{width}x{most}\n{all}");
+                assert!(got.iter().all(|l| l.width() <= width), "{all}");
+                assert_eq!(all.matches("more").count(), 2, "{all}");
+                assert!(all.contains("apt-get remove"), "{all}");
+                assert!(all.contains("Also removed (300)"), "{all}");
+            }
+            assert_eq!(lines(&ask(300), 30, 2), None);
+        });
+    }
+
+    #[test]
+    fn packages_what_is_not_known_is_never_nothing_else() {
+        with_lang(Lang::Ko, || {
+            let mut a = ask(1);
+            a.also = AlsoRemoved::Unknown("root가 아님".into());
+            let all = lines(&a, 72, 18).unwrap().join("\n");
+            assert!(all.contains("알 수 없음: root가 아님"), "{all}");
+            assert!(!all.contains("지워지는 것 없음"), "{all}");
+            a.also = AlsoRemoved::NotAsked;
+            let all = lines(&a, 72, 18).unwrap().join("\n");
+            assert!(!all.contains("지워지는 것 없음"), "{all}");
+        });
+    }
+}

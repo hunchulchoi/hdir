@@ -304,6 +304,8 @@ pub enum PendingAction {
     },
     /// Run the commands that install a newer hdir.
     Update(update_glue::UpdateJob),
+    /// Run the commands that change packages (HDIR-340).
+    Packages(Box<packages_glue::PackagesJob>),
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -2347,6 +2349,8 @@ pub struct App {
     update: Option<Box<update_glue::Updates>>,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
+    /// Commands on packages for the terminal (HDIR-340).
+    pending_packages: Option<packages_glue::PackagesJob>,
     /// Key presses so far: a question that arrives late does not open under
     /// someone who went on typing.
     keys_seen: u64,
@@ -2923,6 +2927,7 @@ impl App {
             pending_run: None,
             update: None,
             pending_update: None,
+            pending_packages: None,
             keys_seen: 0,
             cmdline: None,
             filter_input: None,
@@ -6742,6 +6747,7 @@ impl App {
         any |= self.pending_monitor.take().is_some();
         any |= self.pending_run.take().is_some();
         any |= self.pending_update.take().is_some();
+        any |= self.pending_packages.take().is_some();
         for job in std::mem::take(&mut self.pending_master) {
             self.connecting[job.idx] = None;
             any = true;
@@ -13233,8 +13239,10 @@ impl App {
     }
 
     pub fn has_pending_run(&self) -> bool {
-        ((self.pending_run.is_some() || self.pending_update.is_some()) && self.terminal_free())
-            || self.run_is_late()
+        let queued = self.pending_run.is_some()
+            || self.pending_update.is_some()
+            || self.pending_packages.is_some();
+        (queued && self.terminal_free()) || self.run_is_late()
     }
 
     /// [`edit_is_late`](Self::edit_is_late) for the program on a downloaded
@@ -13259,6 +13267,8 @@ impl App {
             (job, None)
         } else if let Some((_, job)) = self.waiting_run.take_if(|_| late) {
             (job, Some(Arc::clone(&self.discard_input)))
+        } else if self.pending_packages.is_some() {
+            return self.run_packages(suspend);
         } else {
             return self.run_update(suspend);
         };
@@ -16842,6 +16852,12 @@ impl App {
                 "Terminal too small to confirm: make the window bigger"
             ));
         }
+        // nor one about packages that was not made for this screen
+        if result == DialogResult::Chosen(0)
+            && matches!(&self.dialog, Some((_, PendingAction::Packages(job))) if self.packages_unseen(job))
+        {
+            result = DialogResult::Pending;
+        }
         if result == DialogResult::Pending {
             return;
         }
@@ -17366,6 +17382,8 @@ impl App {
                     self.pending_update = Some(job);
                 }
             }
+            (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
+            (PendingAction::Packages(_), _) => {}
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite

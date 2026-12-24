@@ -48,6 +48,7 @@ enum Refused {
         cancel_all: bool,
     },
     Update,
+    Packages,
 }
 
 #[derive(Default)]
@@ -269,9 +270,17 @@ impl App {
     }
 
     pub(super) fn refuse_update(&mut self) {
+        self.refuse(Refused::Update);
+    }
+
+    pub(super) fn refuse_packages(&mut self) {
+        self.refuse(Refused::Packages);
+    }
+
+    fn refuse(&mut self, what: Refused) {
         // a quit that waits for its jobs stays
         if !self.quit_block.is_open() {
-            self.quit_block.refused = Some(Refused::Update);
+            self.quit_block.refused = Some(what);
         }
         self.show_blocking_question();
     }
@@ -421,6 +430,10 @@ impl App {
                         "작업이 끝남: 이제 업데이트할 수 있음",
                         "The jobs are over: you can update now",
                     ),
+                    Refused::Packages => crate::i18n::t(
+                        "작업이 끝남: 이제 패키지를 바꿀 수 있음",
+                        "The jobs are over: you can change packages now",
+                    ),
                     Refused::Quit { .. } => crate::i18n::t(
                         "작업이 끝남: 이제 끝낼 수 있음",
                         "The jobs are over: you can quit now",
@@ -462,7 +475,7 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let ctx = match refused {
             Refused::Quit { ctx, .. } => ctx,
-            Refused::Update => self.close_context(),
+            Refused::Update | Refused::Packages => self.close_context(),
         };
         // (an empty list is not opened)
         if self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList) {
@@ -536,6 +549,14 @@ impl App {
                 )],
                 Vec::new(),
             ),
+            Refused::Packages => (
+                t("패키지", "Packages"),
+                vec![t(
+                    "작업이 끝나면 패키지를 바꿀 수 있습니다",
+                    "Packages can be changed after the jobs finish",
+                )],
+                Vec::new(),
+            ),
         };
         keys.push(t("Esc 닫기", "Esc close"));
         if self.any_listed() {
@@ -547,7 +568,7 @@ impl App {
                     "하나씩 취소할 수 없는 작업입니다. 기다리거나 X를 누르세요",
                     "These cannot be cancelled one by one. Wait, or press X",
                 ),
-                Refused::Update => t(
+                Refused::Update | Refused::Packages => t(
                     "하나씩 취소할 수 없는 작업입니다. 기다리세요",
                     "These cannot be cancelled one by one. Wait",
                 ),
@@ -558,7 +579,7 @@ impl App {
         // for a screen with no room for the window
         let short = match refused {
             Refused::Quit { .. } => t("작업 중 · Esc · X", "Busy · Esc · X"),
-            Refused::Update => t("작업 중 · Esc", "Busy · Esc"),
+            Refused::Update | Refused::Packages => t("작업 중 · Esc", "Busy · Esc"),
         };
         job_window::render_blockers(
             frame,
