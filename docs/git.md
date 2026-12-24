@@ -151,7 +151,7 @@
 확인한 것(측정):
 
 - `log`와 **`stash list`**는 `log.showSignature=true`면 `gpg.program`을 실행한다. 둘 다 `--no-show-signature`로 꺼진다. 형식에 `%G?`를 쓰면 플래그와 관계없이 실행되므로 쓰지 않는다.
-- `show`는 textconv를, `diff`는 외부 diff와 clean 필터를 실행한다. `--no-ext-diff --no-textconv`를 줘도 `diff`의 clean 필터는 돈다. 창은 둘 다 쓰지 않는다.
+- `show`는 textconv를, `diff`는 외부 diff와 clean 필터를 실행한다. `--no-ext-diff --no-textconv`를 줘도 `diff`의 clean 필터는 돈다. 창은 둘 다 쓰지 않는다. 예외는 커밋 폼의 `diff --cached --raw --no-ext-diff`다. 인덱스와 HEAD만 견줘 파일도 내용도 읽지 않고, clean 필터, 외부 diff, textconv, fsmonitor, 훅 미끼를 하나도 실행하지 않았다(측정, 2b).
 - 색은 `color.ui=always`면 파이프에도 나온다. `log`에 `--no-color`를 준다. 페이저는 출력이 터미널이 아니면 켜지지 않지만 `--no-pager`를 함께 준다.
 - `-c core.hooksPath=/dev/null`은 Git for Windows에서도 훅을 끈다(측정, 테스트로도 고정).
 - `-c protocol.allow=never`만으로는 부족하다. 사용자 설정에 `protocol.file.allow=always`가 있으면 그쪽이 이겨, 없는 내용을 찾느라 저장소가 정한 `uploadpack`이 실행됐다. `GIT_NO_LAZY_FETCH=1`이나 `GIT_ALLOW_PROTOCOL=`(빈 값) 중 하나면 막혔다. 앞의 변수를 모르는 옛 git이 있으므로 둘 다 준다(배지에도 1a에서 더했다).
@@ -165,6 +165,8 @@
   | 외부 diff, textconv | `diff`가 실행 | `diff`를 쓰지 않음 |
 
   `core.sshCommand`는 없는 내용을 읽는 `cat-file`이 실행했고, 창의 `cat-file`은 실행하지 않았다. 훅 폴더의 `post-index-change`는 그냥 `git status`가 실행했고, 창의 `status`는 실행하지 않았다. 페이저는 터미널에 쓸 때만 켜져 대조하지 못했으므로 근거로 삼지 않는다.
+
+2b에서 `core.quotepath`, `core.abbrev`, `core.whitespace`를 더했다. 보이는 모양만 바꾸고, 우리가 읽는 출력은 `-z`와 온전한 해시라 같다(측정). `log.date`는 `%gd`를 날짜로 바꿀 수 있고 `status.showUntrackedFiles`는 배지를 바꾸므로 넣지 않았다.
 
 ### 허용 목록에 걸리는 저장소
 

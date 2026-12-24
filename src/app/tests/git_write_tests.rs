@@ -847,14 +847,14 @@ fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
         return;
     };
     press(&mut app, KeyCode::Char('c'));
-    press(&mut app, KeyCode::Tab);
+    app.git.as_mut().unwrap().focused = false;
     assert!(!app.git_takes_keys());
     wait_for(&mut app, "git", |a| !a.git_write.running());
     for _ in 0..3 {
         app.tick_git_write();
         assert!(app.git_write.form.is_none());
     }
-    press(&mut app, KeyCode::Tab);
+    app.git.as_mut().unwrap().focused = true;
     wait_for(&mut app, "the form", |a| a.git_write.form.is_some());
     // it counts as a window: nothing else opens over it
     assert!(app.windows_but_git() > 0);
@@ -862,6 +862,30 @@ fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
     press(&mut app, KeyCode::Char('\\'));
     assert!(app.leader.is_none() && app.dialog.is_none());
     assert!(app.git_write.form.is_some());
+}
+
+/// The pane is all of a screen this narrow. In it Hangul is no command, and
+/// is told; in the form it is text, also a letter that is not whole.
+#[test]
+fn on_a_narrow_screen_hangul_is_told_in_the_pane_and_is_text_in_the_form() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    screen(&mut app, 60, 20);
+    press(&mut app, KeyCode::Char('ㅊ'));
+    assert!(app.hangul_notice.is_some());
+    assert!(!app.git_write.running() && app.git_write.form.is_none());
+    app.hangul_notice = None;
+    form(&mut app);
+    for c in "ㅊ커밋".chars() {
+        press(&mut app, KeyCode::Char(c));
+        assert!(app.hangul_notice.is_none(), "{c}");
+    }
+    let shown = screen(&mut app, 60, 20);
+    assert!(
+        shown.contains("ㅊ커밋") && shown.contains("[ 커밋 ]"),
+        "{shown}"
+    );
 }
 
 /// `c`, a title, and the button; git is not waited for.
