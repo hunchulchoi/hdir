@@ -876,9 +876,9 @@ mod tests {
         // spelled in another way, which may be the same folder here
         let at = |path: &str| {
             let reader = reader();
-            let repo = reader.probe(d, &|| false).unwrap().unwrap();
+            let repo = reader.open(d, &|_| true, NEVER).unwrap();
             let id = Oid::parse(ask(d, &["rev-parse", "other"]).as_bytes()).unwrap();
-            hooks_of(&reader, &repo, &id, &repo.top.join(path), &|| false).unwrap()
+            hooks_of(&reader, &repo, &id, &repo.top.join(path), NEVER).unwrap()
         };
         assert_eq!(at("tools/hk"), names(&["post-checkout"]));
         assert_eq!(at("tools/none"), names(&[]));
