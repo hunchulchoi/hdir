@@ -281,6 +281,9 @@ pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsStr
 pub fn staged_args(top: &Path) -> Vec<OsString> {
     let mut a = read_args(top, &[]);
     a.extend(words([
+        // (`--no-relative` came with git 2.28)
+        "-c",
+        "diff.relative=false",
         "diff",
         "--cached",
         "--raw",
@@ -288,7 +291,6 @@ pub fn staged_args(top: &Path) -> Vec<OsString> {
         "--no-abbrev",
         "--no-renames",
         "--no-ext-diff",
-        "--no-relative",
         "--ignore-submodules=none",
         // (in git's own order, whatever `diff.orderFile` says)
         "-O/dev/null",

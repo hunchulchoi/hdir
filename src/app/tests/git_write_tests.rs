@@ -863,3 +863,82 @@ fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
     assert!(app.leader.is_none() && app.dialog.is_none());
     assert!(app.git_write.form.is_some());
 }
+
+/// `c`, a title, and the button; git is not waited for.
+fn commit_now(app: &mut App) {
+    form(app);
+    typed(app, "mine");
+    press(app, KeyCode::Tab);
+    press(app, KeyCode::Tab);
+    super::git_pane::later(app);
+    press(app, KeyCode::Enter);
+    assert!(app.git_write.running());
+}
+
+#[test]
+fn quitting_tells_whether_the_commit_was_made() {
+    let quit = |app: &mut App| {
+        let mut said = Vec::new();
+        let end = Instant::now() + Duration::from_secs(60);
+        let ok = app.quit_git_write(end, &mut said);
+        (ok, String::from_utf8(said).unwrap())
+    };
+    // stopped or done, as it happens: what is told is what is so
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    commit_now(&mut app);
+    let (_, said) = quit(&mut app);
+    let made = subjects(tmp.path()) != "one\n";
+    assert_eq!(said.contains("커밋하지 않음"), !made, "{said}");
+    assert!(!said.is_empty());
+
+    // it changed since the form opened: this one never comes to git
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    git(tmp.path(), &["reset", "-q"]);
+    typed(&mut app, "mine");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let (ok, said) = quit(&mut app);
+    assert!(!ok && said.contains("커밋하지 않음"), "{said}");
+
+    // nothing was to be committed yet
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(quit(&mut app), (true, String::new()));
+}
+
+#[test]
+fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
+    use crate::git_commit::{Commit, Made, Seen};
+    let seen = Seen {
+        branch: Some("main".into()),
+        head: None,
+        staged: Vec::new(),
+    };
+    let draft = Default::default();
+    let order = Order::commit(Some(Commit { seen, draft }));
+    let mut made = Made {
+        hash: Some("abcdef0".into()),
+        files: Some(2),
+        branch: Some("other".into()),
+        clean: true,
+        ours: true,
+        lock: None,
+    };
+    let tell = |made: &Made| crate::app::git_write_glue::committed(made, &order);
+    let said = tell(&made);
+    assert!(said.starts_with("커밋함: abcdef0"), "{said}");
+    assert!(said.contains("폼에서는 0개") && said.contains("브랜치: other"));
+    made.clean = false;
+    assert!(tell(&made).contains("정상으로 끝나지 않음"));
+    made.hash = None;
+    assert!(tell(&made).contains("알 수 없음"));
+}

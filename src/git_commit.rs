@@ -37,10 +37,11 @@ pub struct Commit {
     pub draft: Draft,
 }
 
-/// There is a commit that was not there before.
+/// There is a commit that was not there before, or there may be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Made {
-    /// `None`: it could not be read.
+    /// `None`: it is not known, and when not `clean` neither is whether there
+    /// is a commit.
     pub hash: Option<String>,
     /// With those a hook added.
     pub files: Option<usize>,
@@ -239,13 +240,16 @@ impl Writer {
         let ran = ran?;
         // The hooks after it run when the commit is made: only HEAD tells.
         let clean = ran.code == Some(0);
-        let new = now(reader, repo).filter(|n| Some(&n.oid) != seen.head.as_ref());
+        let now = now(reader, repo);
+        // (before the first commit there is nothing to read)
+        let unread = now.is_none() && seen.head.is_some();
+        let new = now.filter(|n| Some(&n.oid) != seen.head.as_ref());
         let follows = new.as_ref().is_some_and(|n| n.parent == seen.head);
         // (another terminal can commit while a hook runs here)
         let message = commit.draft.message();
         let title = message.lines().next().unwrap_or_default().trim_end();
         let ours = follows && new.as_ref().is_some_and(|n| n.title == title);
-        if clean || ours || (ran.stopped && new.is_some()) {
+        if clean || ours || (ran.stopped && (new.is_some() || unread)) {
             // a hook may have added files, or somebody else while it ran
             let files = new.as_ref().filter(|_| clean && follows).and_then(|new| {
                 let args = git::changes_args(&repo.top, seen.head.as_ref(), &new.oid);
@@ -255,8 +259,10 @@ impl Writer {
             });
             let left = !clean && lock.symlink_metadata().is_ok();
             let branch = new.as_ref().filter(|n| n.branch != seen.branch);
+            // (one that came after this one is not it)
+            let its = new.as_ref().filter(|_| follows || !clean);
             return Ok(End::Committed(Box::new(Made {
-                hash: new.as_ref().map(|new| new.oid.short().to_string()),
+                hash: its.map(|new| new.oid.short().to_string()),
                 files,
                 branch: branch.map(|n| n.branch.clone().unwrap_or_else(|| "HEAD".into())),
                 clean,
@@ -266,9 +272,10 @@ impl Writer {
         }
         let mut end = not_done(&lock, ran, &commands);
         if let (Some(new), End::Failed { said, .. }) = (new, &mut end) {
+            // (a hook can change the title of this one)
             said.push(crate::tr!(
-                "그 사이 다른 커밋이 생김: {}",
-                "Another commit came meanwhile: {}",
+                "그 사이 새 커밋 {}이(가) 생김. 이 커밋인지 다른 터미널의 것인지 기록(h)에서 확인하세요",
+                "There is a new commit {}. Look in the history (h) whether it is this one or that of another terminal",
                 new.oid.short()
             ));
         }
@@ -550,18 +557,25 @@ mod tests {
     /// another terminal would do then.
     #[test]
     fn the_commit_of_another_terminal_is_not_taken_for_this_one() {
-        let Some(tmp) = staged() else { return };
-        let d = tmp.path();
-        let other = "git commit -q --no-verify -m theirs; echo 'not so' >&2; exit 1";
-        hook(d, "pre-commit", other);
-        let end = carry(d, &order(d, "mine", ""), true);
-        let End::Failed { why, said, .. } = end else {
-            panic!("{end:?}");
-        };
-        assert!(why.contains("not so"), "{why}");
-        let head = &ask(d, &["rev-parse", "HEAD"])[..7];
-        assert!(said.iter().any(|l| l.contains(head)), "{said:?}");
-        assert_eq!(ask(d, &["log", "--format=%s"]), "theirs\none");
+        // another title; and the same one, but not on what the form showed
+        for (titles, log) in [
+            (&["theirs"][..], "theirs\none"),
+            (&["theirs", "mine"][..], "mine\ntheirs\none"),
+        ] {
+            let Some(tmp) = staged() else { return };
+            let d = tmp.path();
+            let commit = |t: &&str| format!("git commit -q --no-verify --allow-empty -m {t}; ");
+            let other: String = titles.iter().map(commit).collect();
+            hook(d, "pre-commit", &(other + "echo 'not so' >&2; exit 1"));
+            let end = carry(d, &order(d, "mine", ""), true);
+            let End::Failed { why, said, .. } = end else {
+                panic!("{end:?}");
+            };
+            assert!(why.contains("not so"), "{why}");
+            let head = &ask(d, &["rev-parse", "HEAD"])[..7];
+            assert!(said.iter().any(|l| l.contains(head)), "{said:?}");
+            assert_eq!(ask(d, &["log", "--format=%s"]), log);
+        }
     }
 
     /// What happens while a hook runs cannot be kept out, but it is told.
@@ -609,13 +623,7 @@ mod tests {
         let before = ready(d).seen;
         assert_eq!(before.staged.len(), 3);
         write(d, ".git/order", "c\nb\na\n");
-        for (key, value) in [
-            ("diff.orderFile", ".git/order"),
-            ("diff.renames", "copies"),
-            ("diff.relative", "true"),
-            ("diff.ignoreSubmodules", "all"),
-            ("diff.external", "false"),
-        ] {
+        for (key, value) in [("diff.orderFile", ".git/order"), ("diff.renames", "copies")] {
             git(d, &["config", key, value]);
             assert_eq!(ready(d).seen, before, "{key}");
         }

@@ -474,6 +474,18 @@ mod tests {
     }
 
     #[test]
+    fn an_enter_that_repeats_presses_no_button() {
+        let mut form = form();
+        form.title = "t".into();
+        form.field = Field::Commit;
+        let mut enter = KeyEvent::from(KeyCode::Enter);
+        enter.kind = KeyEventKind::Repeat;
+        assert_eq!(form.key(enter, 1_000_000), Event::None);
+        enter.kind = KeyEventKind::Press;
+        assert_eq!(form.key(enter, 2_000_000), Event::Commit);
+    }
+
+    #[test]
     fn escape_and_cancel_keep_what_was_typed() {
         let mut f = form();
         typed(&mut f, "a\nb");

@@ -248,7 +248,7 @@ impl App {
             }
             pane.reload();
         }
-        let title = failed_title(order.verb);
+        let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
         let (status, said) = match end {
@@ -258,6 +258,7 @@ impl App {
                     self.git_write.drafts.remove(&job.top);
                 }
                 let lock = made.lock.as_ref().map(|lock| vec![left_behind(lock)]);
+                title = t("커밋한 뒤", "After the commit");
                 (committed(&made, order), lock)
             }
             End::Done(files) => {
@@ -534,17 +535,25 @@ impl App {
                 self.record_failure(&to_keep(title, format!("{title}: {record}")));
                 format!("{title}: {why}")
             }
+            // (only the form was to come)
+            Some(_) if job.order.verb == Verb::Commit && job.order.commit.is_none() => return true,
             Some(End::Committed(made)) => {
+                if made.clean {
+                    let text = crate::compare_view::sanitize(&committed(&made, &job.order));
+                    let _ = writeln!(err, "hdir: {text}");
+                    return true;
+                }
                 let text = committed(&made, &job.order);
                 match &made.lock {
                     Some(lock) => format!("{text}. {}", left_behind(lock)),
                     None => text,
                 }
             }
-            Some(End::Stopped { lock }) if job.order.verb == Verb::Commit => match lock {
-                Some(lock) => format!("{}. {}", not_made(), left_behind(&lock)),
-                None => not_made().into(),
-            },
+            Some(End::Stopped { lock: Some(lock) }) if job.order.commit.is_some() => {
+                format!("{}. {}", not_made(), left_behind(&lock))
+            }
+            // (also when it did not come to git: the text is gone with hdir)
+            Some(_) if job.order.commit.is_some() => not_made().into(),
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None => t(
@@ -564,15 +573,22 @@ fn not_made() -> &'static str {
 
 /// What to say of a commit that is there now, and where it is not what the
 /// form showed.
-fn committed(made: &Made, order: &Order) -> String {
-    let unread = || t("(해시를 읽지 못함)", "(its hash was not read)").to_string();
+pub(super) fn committed(made: &Made, order: &Order) -> String {
+    if !made.clean && made.hash.is_none() {
+        return t(
+            "멈춤: 커밋이 생겼는지 알 수 없음. git log로 확인하세요",
+            "Stopped: it is not known whether there is a commit. Look with git log",
+        )
+        .into();
+    }
+    let unread = || t("(해시는 모름)", "(its hash is not known)").to_string();
     let hash = made.hash.clone().unwrap_or_else(unread);
     let mut text = if made.clean {
         crate::tr!("커밋함: {hash}", "Committed: {hash}")
     } else {
         crate::tr!(
-            "새 커밋 {hash}이(가) 있지만 git이 정상으로 끝나지 않음. 기록(h)에서 확인하세요",
-            "There is a new commit {hash}, but git did not end well. Look in the history (h)"
+            "새 커밋 {hash}이(가) 있지만 git이 정상으로 끝나지 않음. git log로 확인하세요",
+            "There is a new commit {hash}, but git did not end well. Look with git log"
         )
     };
     if let Some(files) = made.files {

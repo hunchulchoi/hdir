@@ -113,12 +113,13 @@ const OF_A_COMMIT: [&str; 7] = [
 ];
 
 fn of_a_commit(name: &str) -> bool {
-    if !cfg!(windows) {
+    // git finds them in any case there, and on Windows programs too
+    if !cfg!(any(windows, target_os = "macos")) {
         return OF_A_COMMIT.contains(&name);
     }
-    // git finds them in any case, and programs too
     let name = name.to_lowercase();
-    OF_A_COMMIT.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+    let bare = name.strip_suffix(".exe").filter(|_| cfg!(windows));
+    OF_A_COMMIT.contains(&bare.unwrap_or(&name))
 }
 
 /// The hooks a commit would run, to show, wherever they are; and whether it
@@ -680,6 +681,15 @@ mod tests {
             let got = needs(&Reader::new(run, None), &repo, NEVER);
             assert_eq!(got.unwrap_err(), end.into(), "{at}");
         }
+    }
+
+    #[test]
+    fn the_hooks_of_a_commit_are_known_by_the_names_git_finds() {
+        assert!(of_a_commit("pre-commit") && of_a_commit("pre-auto-gc"));
+        assert!(!of_a_commit("pre-push") && !of_a_commit("pre-commit.old"));
+        let any_case = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(of_a_commit("Pre-Commit"), any_case);
+        assert_eq!(of_a_commit("pre-commit.exe"), cfg!(windows));
     }
 
     fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>, Trouble> {
