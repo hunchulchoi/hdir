@@ -192,19 +192,6 @@ fn a_server_panel_gets_the_servers_login_shell() {
 
 #[cfg(unix)]
 #[test]
-fn a_folder_gone_from_the_server_is_told() {
-    let (_t, mut app, _ssh) = ssh_env();
-    connect_prod(&mut app);
-    let fake = faked(&mut app);
-    *fake.end.lock().unwrap() = Some(Ok(crate::remote::NO_FOLDER_EXIT));
-    open(&mut app);
-    run(&mut app);
-    let status = app.status.clone().unwrap();
-    assert!(status.contains("/srv/data"), "{status}");
-}
-
-#[cfg(unix)]
-#[test]
 fn a_dead_session_is_told_before_and_after() {
     let (_t, mut app, _ssh) = ssh_env();
     connect_prod(&mut app);
@@ -314,6 +301,71 @@ fn exit_255_is_a_lost_connection_only_when_the_master_is_gone() {
             app.status.as_deref() == Some(disconnected_msg()),
             lost,
             "master up: {up}, shared: {shared}"
+        );
+    }
+}
+
+#[test]
+fn a_local_folder_that_is_gone_is_told_as_such() {
+    let (t, mut app) = fixture();
+    let fake = faked(&mut app);
+    *fake.end.lock().unwrap() = Some(Err("No such file".into()));
+    app.panels[0].cwd = t.path().join("지워진 it's");
+    open(&mut app);
+    run(&mut app);
+    let status = app.status.clone().unwrap();
+    assert!(status.starts_with("폴더가 없음: "), "{status}");
+    assert!(status.contains("지워진 it's"), "{status}");
+    assert!(app.fail_box.is_empty());
+}
+
+#[test]
+fn what_was_typed_is_thrown_away_before_the_shell_and_after_it() {
+    let (_t, mut app) = fixture();
+    let fake = faked(&mut app);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (seen, ran) = (Arc::clone(&log), Arc::clone(&fake));
+    app.discard_input = Arc::new(move || seen.lock().unwrap().push(calls(&ran).len()));
+    open(&mut app);
+    assert!(app.has_pending_subshell());
+    run(&mut app);
+    assert_eq!(*log.lock().unwrap(), [0, 1]);
+}
+
+#[test]
+fn not_inside_an_archive() {
+    let (_t, mut app) = fixture();
+    let _fake = faked(&mut app);
+    super::archive_app::make_zip(&app.panels[0].cwd.join("a.zip"));
+    app.panels[0].reload();
+    cursor_to(&mut app, "a.zip");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert!(app.active_panel().location.is_archive());
+    app.status = None;
+    open(&mut app);
+    assert!(!app.has_pending_shell());
+    assert_eq!(app.status, Some(archive_unsupported()));
+}
+
+#[test]
+fn not_in_the_trash_view() {
+    let (_t, mut app) = fixture();
+    let _fake = faked(&mut app);
+    app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+    for in_trash in [false, true] {
+        app.status = None;
+        if in_trash {
+            // bound by the person in the trash's keys or leader menu
+            app.trash_action(Action::Subshell, false);
+        } else {
+            open(&mut app);
+        }
+        assert!(!app.has_pending_shell());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("휴지통에서는 셸을 열 수 없음"),
+            "{in_trash}"
         );
     }
 }

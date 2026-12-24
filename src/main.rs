@@ -187,7 +187,14 @@ fn run(
             dirty = true;
         }
         if app.has_pending_shell() {
-            app.run_shell(|f| term::suspend(terminal, f));
+            // what crossterm has read already is not flushed with the line
+            let subshell = app.has_pending_subshell();
+            app.run_shell(|f| {
+                term::suspend(terminal, || {
+                    drop_queued(subshell);
+                    f()
+                })
+            });
             dirty = true;
         }
         if app.has_pending_monitor() {

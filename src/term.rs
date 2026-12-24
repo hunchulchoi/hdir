@@ -774,34 +774,68 @@ fn flush_input(fd: std::os::fd::RawFd) {
 /// Run a program that does its own job control (a shell) and take the
 /// terminal back after it: such a shell makes its own process group the
 /// terminal's foreground one, and one that is killed leaves it so. hdir would
-/// then be stopped (`SIGTTOU`) as it sets the terminal up again. A Ctrl+\ to
-/// a shell without job control, which shares hdir's group, does not end hdir.
+/// then be stopped (`SIGTTOU`) as it sets the terminal up again. A shell
+/// without job control shares hdir's group: its Ctrl+\\ does not end hdir,
+/// and its Ctrl+Z does not stop it (see [`resume`]).
 #[cfg(unix)]
 pub fn keeping_the_terminal<R>(f: impl FnOnce() -> R) -> R {
     use std::os::fd::AsRawFd;
-    extern "C" fn nothing(_: libc::c_int) {}
     let tty = std::fs::File::open("/dev/tty").ok();
     let held = tty.as_ref().is_some_and(|t| {
         // SAFETY: only ask about this process and a descriptor
         unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() }
     });
-    // a handler, not `SIG_IGN`: the program gets the default back at `exec`
+    let kept = [libc::SIGQUIT, libc::SIGTSTP].map(|sig| (sig, deafen(sig)));
+    let out = f();
+    for (sig, old) in kept {
+        if let Some(old) = old {
+            put_back(sig, &old);
+        }
+    }
+    if held && let Some(tty) = tty {
+        // SAFETY: only asks about this process
+        take_foreground(tty.as_raw_fd(), unsafe { libc::getpgrp() });
+    }
+    out
+}
+
+/// Have `sig` do nothing to hdir, by a handler and not `SIG_IGN`: a program
+/// gets the default back at `exec`. Gives what it was before; `None` when it
+/// was ignored when hdir started and so stays.
+#[cfg(unix)]
+fn deafen(sig: libc::c_int) -> Option<libc::sigaction> {
+    extern "C" fn nothing(_: libc::c_int) {}
     // SAFETY: a zeroed sigaction with a handler that does nothing
-    let quit = unsafe {
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut old);
+        if old.sa_sigaction == libc::SIG_IGN {
+            return None;
+        }
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
         libc::sigemptyset(&mut act.sa_mask);
         act.sa_flags = libc::SA_RESTART;
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGQUIT, &act, &mut old);
-        old
-    };
-    let out = f();
-    put_back(libc::SIGQUIT, &quit);
-    if held && let Some(tty) = tty {
-        take_foreground(tty.as_raw_fd());
+        libc::sigaction(sig, &act, std::ptr::null_mut());
+        Some(old)
     }
-    out
+}
+
+/// Continue the stopped child `pid`: the terminal to its group, then
+/// `SIGCONT` to all of it.
+#[cfg(unix)]
+pub(crate) fn resume(pid: libc::pid_t) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: asks about a child of ours that has not been reaped
+    let group = unsafe { libc::getpgid(pid) };
+    if group <= 0 {
+        return;
+    }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        take_foreground(tty.as_raw_fd(), group);
+    }
+    // SAFETY: the group of that child
+    unsafe { libc::kill(-group, libc::SIGCONT) };
 }
 
 /// Windows: a Ctrl+C in the console reaches every program of it, and would
@@ -812,13 +846,13 @@ pub fn keeping_the_terminal<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Make hdir's process group the foreground one of the terminal `fd`.
+/// Make `group` the foreground one of the terminal `fd`.
 #[cfg(unix)]
-fn take_foreground(fd: std::os::fd::RawFd) {
+fn take_foreground(fd: std::os::fd::RawFd, group: libc::pid_t) {
     // SAFETY: `SIGTTOU` is blocked on this thread around the call, which
     // would otherwise stop a background process; the mask is put back
     unsafe {
-        if libc::tcgetpgrp(fd) == libc::getpgrp() {
+        if libc::tcgetpgrp(fd) == group {
             return;
         }
         let mut ttou: libc::sigset_t = std::mem::zeroed();
@@ -826,7 +860,7 @@ fn take_foreground(fd: std::os::fd::RawFd) {
         libc::sigemptyset(&mut ttou);
         libc::sigaddset(&mut ttou, libc::SIGTTOU);
         libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut before);
-        libc::tcsetpgrp(fd, libc::getpgrp());
+        libc::tcsetpgrp(fd, group);
         libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
     }
 }
@@ -841,6 +875,10 @@ pub fn suspend<T>(
         return Err(io::Error::other("the terminal is gone"));
     }
     let new = || Terminal::new(CrosstermBackend::new(io::stdout()));
+    // ratatui remembers a cursor it hid and shows it as the terminal value is
+    // dropped; on a terminal that closed during the program that fails, and
+    // its `eprintln!` of it panics
+    let _ = terminal.show_cursor();
     let (result, fresh) = suspend_with(&mut CrosstermOps, f, new).inspect_err(|_| {
         // (the screen was cleared, and all of it is to be drawn again)
         let _ = reenter(terminal, new);

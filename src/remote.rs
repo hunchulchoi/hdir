@@ -428,16 +428,22 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
     tty_argv(t, cwd, cmd.as_bytes(), b" && {\n")
 }
 
-/// The exit status of [`remote_login_shell_argv`] for a folder that is gone.
-pub const NO_FOLDER_EXIT: i32 = 97;
-
 /// `ssh -t` argv that opens the user's own login shell on the host, in `cwd`
-/// (HDIR-349). Without the folder no shell starts.
+/// (HDIR-349). A folder that is gone is said there and the shell starts in
+/// the home folder: an exit status could not tell it from an `exit` typed in
+/// the shell.
 pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
+    let shown = crate::compare_view::sanitize(&String::from_utf8_lossy(cwd));
+    let gone = crate::tr!(
+        "서버에서 폴더를 열 수 없음: {shown}. 홈 폴더에서 엽니다",
+        "Cannot open the folder on the server: {shown}. Opening in the home folder"
+    );
     let script = cat(&[
         b"cd -- ",
         &sh_quote(cwd),
-        format!(" || exit {NO_FOLDER_EXIT}; ").as_bytes(),
+        b" || { printf '%s\\n' ",
+        &sh_quote(gone.as_bytes()),
+        b"; cd; }; ",
         crate::subshell::ENV.as_bytes(),
         b"=1; export ",
         crate::subshell::ENV.as_bytes(),
@@ -3483,6 +3489,8 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
 #[cfg(test)]
 mod login_shell_tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt as _;
 
     fn target() -> SshTarget {
         SshTarget {
@@ -3509,7 +3517,8 @@ mod login_shell_tests {
         assert_eq!(argv[n - 2], "u@h");
         assert_eq!(
             String::from_utf8(script(b"/srv")).unwrap(),
-            "cd -- '/srv' || exit 97; HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
+            "cd -- '/srv' || { printf '%s\\n' '서버에서 폴더를 열 수 없음: /srv. 홈 폴더에서 엽니다'; cd; }; \
+HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
         );
     }
 
@@ -3524,8 +3533,44 @@ mod login_shell_tests {
             b"/$(touch x)`y`;z",
         ] {
             let s = script(name);
-            let want = [b"cd -- ".as_slice(), &sh_quote(name), b" || exit 97;"].concat();
+            let want = [b"cd -- ".as_slice(), &sh_quote(name), b" || {"].concat();
             assert!(s.starts_with(&want), "{:?}", String::from_utf8_lossy(&s));
         }
+    }
+
+    /// The script run by a real `sh`, with a fake shell of the user's.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_is_said_and_the_shell_starts_at_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let shell = home.join("shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\necho \"at=$(pwd) mark=$HDIR_SUBSHELL args=$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // the control character is one a terminal would act on
+        let gone = "/no such/it's $(x) `y` \x1b[2J 한글";
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&script(gone.as_bytes())))
+            .env("HOME", &home)
+            .env("SHELL", &shell)
+            .current_dir("/")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            said,
+            format!(
+                "서버에서 폴더를 열 수 없음: /no such/it's $(x) `y` ?[2J 한글. 홈 폴더에서 엽니다\n\
+                 at={} mark=1 args=-l\n",
+                home.display()
+            )
+        );
+        assert!(out.status.success());
     }
 }

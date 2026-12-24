@@ -154,23 +154,25 @@ source /path/to/hdir/shell/hdir.fish
 
 ### 여기서 셸 열기
 
-`\` `!`(명령 팔레트 "현재 폴더에서 내 셸 열기", F9 메뉴 "셸 열기")를 누르면 화면을 내리고 **평소 쓰는 내 셸**(`$SHELL`)을 활성 패널의 폴더에서, 같은 터미널에 엽니다. 자동완성·히스토리·프롬프트·별칭이 그대로입니다. `exit`(또는 Ctrl+D)로 돌아오면 아무 키도 묻지 않고 바로 패널로 돌아오며 목록과 Git 표시를 다시 읽습니다. 셸의 종료 상태는 마지막 명령의 것이라 알리지 않습니다. 기본 직접 키는 없고 `[keys.bind]`의 `subshell`로 묶을 수 있습니다. 새 터미널 **창**을 여는 Alt+N은 그대로입니다.
+`\` `!`(명령 팔레트 "현재 폴더에서 내 셸 열기", F9 메뉴 "셸 열기")를 누르면 화면을 내리고 **평소 쓰는 내 셸**(`$SHELL`)을 활성 패널의 폴더에서, 같은 터미널에 엽니다. 자동완성·히스토리·프롬프트·별칭이 그대로입니다. `exit`(또는 Ctrl+D, Windows는 `exit`만)로 돌아오면 아무 키도 묻지 않고 바로 패널로 돌아오며 목록과 Git 표시를 다시 읽습니다. 셸의 종료 상태는 마지막 명령의 것이라 알리지 않습니다(서버 패널에서 상태가 255이고 공유 연결(ControlMaster)이 끊긴 것이 확인되면 연결 끊김만 알립니다). 기본 직접 키는 없고 `[keys.bind]`의 `subshell`로 묶을 수 있습니다. 새 터미널 **창**을 여는 Alt+N은 그대로입니다.
 
 - 셸은 터미널이 여는 방식대로 시작합니다. macOS에서는 로그인 셸(`-l -i`), Linux에서는 대화형 셸(`-i`)이고, sh·bash·zsh·fish·dash·ksh가 아닌 셸은 옵션 없이 실행합니다. Windows에서는 `pwsh`(없으면 `powershell`)를 `-NoLogo`로, 시작하지 못하면 `cmd`를 엽니다(Ctrl+D 대신 `exit`).
 - 셸에는 `HDIR_SUBSHELL=1`이 설정됩니다. 그 안에서 hdir을 또 실행하면 상태 줄에 한 번 알리고 그대로 동작합니다.
 - 작업 중에도 열 수 있습니다. 실행 중인 작업은 계속되고, 대기 중인 작업의 시작과 작업의 질문(덮어쓰기 등)은 돌아온 뒤에 합니다. 이미 기다리는 질문이 있으면 셸 대신 그 질문부터 보여 줍니다.
-- 서버 패널에서는 `ssh -t`로 그 서버의 폴더에서 서버의 로그인 셸을 엽니다. 폴더가 없어졌거나 연결이 끊겼으면 알립니다.
+- 서버 패널에서는 `ssh -t`로 그 서버의 폴더에서 서버의 로그인 셸을 엽니다. 폴더가 없어졌으면 터미널에 알리고 홈 폴더에서 엽니다. 연결이 끊겼으면 알립니다.
+- 셸이 스스로 멈추면(`suspend -f`, `kill -STOP $$`) 다시 이어 줍니다.
 - 압축 파일 안과 찾기 목록에서는 열 수 없습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다.
 - `hdir-gui`에는 터미널이 없어 Alt+N처럼 새 터미널 창을 엽니다(서버 패널은 아직 안 됩니다).
 
 ### Open a shell here
 
-`\` `!` (the command palette's "Open a shell here", the F9 menu) takes the screen down and starts **your own shell** (`$SHELL`) in the active panel's folder, in the same terminal, with your completion, history, prompt and aliases. `exit` (or Ctrl+D) comes back at once, with no "press a key", and the lists and Git marks are read again. The shell's exit status is that of its last command and is not shown. There is no direct key by default; bind `subshell` under `[keys.bind]`. Alt+N still opens a new terminal **window**.
+`\` `!` (the command palette's "Open a shell here", the F9 menu) takes the screen down and starts **your own shell** (`$SHELL`) in the active panel's folder, in the same terminal, with your completion, history, prompt and aliases. `exit` (or Ctrl+D; on Windows `exit` only) comes back at once, with no "press a key", and the lists and Git marks are read again. The shell's exit status is that of its last command and is not shown (only on a server panel, a status of 255 with the shared connection (ControlMaster) found gone is told as a lost connection). There is no direct key by default; bind `subshell` under `[keys.bind]`. Alt+N still opens a new terminal **window**.
 
 - The shell starts as your terminal would start it: a login shell on macOS (`-l -i`), an interactive one on Linux (`-i`); a shell other than sh, bash, zsh, fish, dash or ksh gets no options. On Windows it is `pwsh` (or `powershell`) with `-NoLogo`, and `cmd` when that cannot be started (leave with `exit`, not Ctrl+D).
 - The shell has `HDIR_SUBSHELL=1`. An hdir started inside it says so once in the status line and runs as usual.
 - It works while jobs run. They go on; jobs still waiting start, and a job's question (overwrite and so on) is asked, after you are back. A question that already waits is shown instead of the shell.
-- On a server panel it is the server's login shell, over `ssh -t`, in the panel's folder; a folder that is gone or a dead connection is told.
+- On a server panel it is the server's login shell, over `ssh -t`, in the panel's folder; a folder that is gone is said in the terminal and the shell starts in the home folder; a dead connection is told.
+- A shell that stops itself (`suspend -f`, `kill -STOP $$`) is continued.
 - Not inside an archive or on a list of found files. A `cd` in the shell does not move the panel.
 - `hdir-gui` has no terminal of its own: it opens a new terminal window as Alt+N does (not yet possible for a server panel).
 

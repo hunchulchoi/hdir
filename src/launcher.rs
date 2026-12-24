@@ -301,6 +301,17 @@ pub trait Launcher: Send + Sync {
         self.run_shell(argv, cwd)
     }
 
+    /// [`run_shell_env`](Self::run_shell_env) for the shell the person works
+    /// in (HDIR-349), which may stop itself.
+    fn run_subshell(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Result<i32, String> {
+        self.run_shell_env(argv, cwd, env)
+    }
+
     /// Print one line on the terminal a program is about to take over.
     fn say(&self, line: &str) {
         // `writeln!`, not `println!`: the terminal can be gone
@@ -316,6 +327,51 @@ pub trait Launcher: Send + Sync {
 /// Text printed before waiting for a key after a command line command.
 pub fn exit_prompt(code: i32) -> String {
     format!("\r\n[{}] {}", exit_code_msg(code), press_any_key())
+}
+
+/// How long to wait before a shell that stopped `quick` times in a row is
+/// continued again: not at all the first time, then longer, up to a second.
+#[cfg(unix)]
+fn stop_pause(quick: u32) -> Duration {
+    match quick {
+        0 => Duration::ZERO,
+        n => Duration::from_millis(50u64 << (n - 1).min(5)).min(Duration::from_secs(1)),
+    }
+}
+
+/// Wait for the child `pid` and continue it each time it stops
+/// (`suspend -f`, `kill -STOP $$`): no shell above it could. Its group gets
+/// the terminal back first. Gives the exit code, -1 for a signal.
+#[cfg(unix)]
+fn wait_resuming(pid: libc::pid_t) -> Result<i32, String> {
+    let mut quick = 0;
+    let mut since = std::time::Instant::now();
+    loop {
+        let mut status = 0;
+        // SAFETY: waits for a child of ours that nothing else waits for
+        if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.to_string());
+        }
+        if !libc::WIFSTOPPED(status) {
+            return Ok(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -1
+            });
+        }
+        std::thread::sleep(stop_pause(quick));
+        quick = if since.elapsed() < Duration::from_secs(2) {
+            quick + 1
+        } else {
+            0
+        };
+        since = std::time::Instant::now();
+        crate::term::resume(pid);
+    }
 }
 
 pub type SharedLauncher = Arc<dyn Launcher>;
@@ -388,6 +444,20 @@ impl Launcher for SystemLauncher {
             .status()
             .map_err(|e| e.to_string())?;
         Ok(status.code().unwrap_or(-1))
+    }
+
+    #[cfg(unix)]
+    fn run_subshell(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Result<i32, String> {
+        let child = command(argv, cwd)?
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        wait_resuming(child.id() as libc::pid_t)
     }
 
     fn wait_key(&self) {
@@ -470,6 +540,16 @@ mod tests {
         let ok = sh("test \"$HDIR_T\" = \"한글 'x\"");
         assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &env), Ok(0));
         assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &[]), Ok(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_stops_itself_again_and_again_is_waited_for_with_a_pause() {
+        use super::stop_pause;
+        assert_eq!(stop_pause(0), Duration::ZERO);
+        assert_eq!(stop_pause(1), Duration::from_millis(50));
+        assert_eq!(stop_pause(2), Duration::from_millis(100));
+        assert_eq!(stop_pause(100), Duration::from_secs(1));
     }
 
     #[test]

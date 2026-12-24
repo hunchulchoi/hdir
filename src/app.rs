@@ -9314,6 +9314,11 @@ impl App {
         if self.truecolor { t } else { t.to_256() }
     }
 
+    /// The queued one is the shell itself (HDIR-349), not a command line.
+    pub fn has_pending_subshell(&self) -> bool {
+        self.has_pending_shell() && self.pending_shell.as_ref().is_some_and(|j| j.cmd.is_none())
+    }
+
     pub fn has_pending_shell(&self) -> bool {
         self.pending_shell.is_some() && self.terminal_free()
     }
@@ -9413,19 +9418,29 @@ impl App {
             None => cmdline::shell_kind(&self.shell_path),
         };
         let banner = crate::subshell::banner(kind, !self.blockers().is_empty());
+        let discard = Arc::clone(&self.discard_input);
+        let local = session.is_none();
+        let mut gone = false;
         let mut result: Result<i32, String> =
             Err(crate::i18n::t("실행되지 않음", "Not run").into());
         let outcome = suspend(&mut || {
             launcher.say(&banner);
+            // typed ahead at hdir: no command for the shell
+            discard();
             let mut r =
-                crate::term::keeping_the_terminal(|| launcher.run_shell_env(&argv, &run_cwd, &env));
+                crate::term::keeping_the_terminal(|| launcher.run_subshell(&argv, &run_cwd, &env));
             if r.is_err()
                 && let Some(argv) = &fallback
             {
                 r = crate::term::keeping_the_terminal(|| {
-                    launcher.run_shell_env(argv, &run_cwd, &env)
+                    launcher.run_subshell(argv, &run_cwd, &env)
                 });
             }
+            // typed or pasted beyond `exit`: no keys for hdir
+            discard();
+            // asked here, with the screen down: a drive that does not answer
+            // has held up the start already
+            gone = r.is_err() && local && !run_cwd.is_dir();
             let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
             result = r;
             out
@@ -9435,6 +9450,7 @@ impl App {
         let program = argv[0].to_string_lossy().into_owned();
         if let Err(e) = &result
             && outcome.is_ok()
+            && !gone
         {
             self.tell_not_started(&program, e);
         }
@@ -9443,14 +9459,14 @@ impl App {
                 "터미널 복귀 실패: {e}",
                 "Terminal restore failed: {e}"
             )),
-            (_, Err(e), _) => Some(crate::tr!("오류: {program}: {e}", "Error: {program}: {e}")),
-            (_, Ok(remote::NO_FOLDER_EXIT), Some(_)) => {
+            (_, Err(_), _) if gone => {
                 let dir = crate::compare_view::sanitize(&cwd.to_string_lossy());
                 Some(crate::tr!(
-                    "서버에서 폴더를 열 수 없음: {dir}",
-                    "Cannot open the folder on the server: {dir}"
+                    "폴더가 없음: {dir}",
+                    "The folder is gone: {dir}"
                 ))
             }
+            (_, Err(e), _) => Some(crate::tr!("오류: {program}: {e}", "Error: {program}: {e}")),
             // ssh's own failure, or the shell's last command: the master
             // tells them apart
             (_, Ok(255), Some(s)) if remote::uses_master(&s.target) && !s.revive() => {
@@ -9464,6 +9480,10 @@ impl App {
     /// question that waits is shown first; a front end without a terminal
     /// opens a new one instead.
     fn open_subshell(&mut self) {
+        if self.trash_views[self.active].is_some() {
+            self.say_no_shell_in_trash();
+            return;
+        }
         if (self.pending_conflict.is_some() || self.pending_large.is_some())
             && let Some(id) = self.job.as_ref().map(|j| j.id)
         {
@@ -9517,6 +9537,17 @@ impl App {
             cwd,
             session: remote,
         });
+    }
+
+    /// The trash view shows no folder a shell could be in.
+    fn say_no_shell_in_trash(&mut self) {
+        self.status = Some(
+            crate::i18n::t(
+                "휴지통에서는 셸을 열 수 없음",
+                "Cannot open a shell in the trash",
+            )
+            .into(),
+        );
     }
 
     /// hdir was started inside a shell that hdir opened (`value` of
@@ -16154,6 +16185,7 @@ impl App {
             }
             // Already in the trash view.
             Action::TrashView => {}
+            Action::Subshell => self.say_no_shell_in_trash(),
             Action::JobList => self.open_job_list(),
             // its commands are the panel's; here Copy restores and Delete
             // purges, so the palette's labels would mislead
