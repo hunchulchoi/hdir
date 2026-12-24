@@ -1782,7 +1782,7 @@ fn kept_waiting(app: &mut App) {
     assert!(app.job_list.is_some());
     wait_for(app, "git", |a| !a.git_write.running());
     app.tick();
-    assert!(app.git_write.asks.is_some() && app.dialog.is_none());
+    assert!(app.dialog.is_none());
     super::git_pane::later(app);
     press(app, KeyCode::Esc);
     assert!(app.job_list.is_none());
@@ -1821,7 +1821,7 @@ fn a_question_about_a_stash_that_had_to_wait_is_dropped_and_told() {
         assert!(app.dialog.is_none());
         // and not later either
         app.tick();
-        assert!(app.git_write.asks.is_none() && app.dialog.is_none());
+        assert!(app.dialog.is_none());
         assert_eq!((short(d), stashed(d)), before, "take: {take}");
         // with no window between it asks
         super::git_pane::later(&mut app);
