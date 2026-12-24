@@ -19130,11 +19130,17 @@ mod tests {
 
     #[test]
     fn reload_keeps_the_settings_for_a_wrong_type_or_text_that_is_not_utf8() {
-        for broken in [&b"lang = 5\n"[..], &b"# \xc7\xd1\n"[..]] {
+        for (broken, said) in [
+            (&b"lang = 5\n"[..], "could not be parsed"),
+            (&b"# \xc7\xd1\n"[..], "could not read"),
+        ] {
             let (_t, cfg, mut app) = app_with_dir(OWN);
             reload_with(&mut app, &cfg, broken);
             let st = app.status.clone().unwrap();
-            assert!(st.contains("keeping the current settings"), "{st}");
+            assert!(
+                st.contains(said) && st.contains("keeping the current settings"),
+                "{st}"
+            );
             assert_own_settings(&mut app);
         }
     }
@@ -19201,6 +19207,64 @@ mod tests {
             note.starts_with("config: config.toml 읽기 실패, 지금 설정을 그대로 씀: "),
             "{note}"
         );
+    }
+
+    #[test]
+    fn a_kept_reload_leaves_the_earlier_warnings_and_one_note() {
+        let (_t, cfg, mut app) = app_with_dir("");
+        let file = cfg.path().join("config.toml");
+        reload_with(
+            &mut app,
+            &cfg,
+            "lang = \"xx\"\n[theme]\nclassic = \"dark\"\n",
+        );
+        let earlier = app.settings.warnings.clone();
+        assert_eq!(earlier.len(), 1, "{earlier:?}");
+        // a read failure, then a parse failure: the newer reason is said
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.settings.warnings[0].contains("읽기 실패"));
+        assert_eq!(app.settings.warnings[1..], earlier[..]);
+        fs::remove_dir(&file).unwrap();
+        reload_with(&mut app, &cfg, "[keys\n");
+        let w = &app.settings.warnings;
+        assert!(
+            w[0].starts_with("config: config.toml 해석 실패, 지금 설정을 그대로 씀: "),
+            "{w:?}"
+        );
+        assert_eq!(w[1..], earlier[..]);
+        assert_eq!(app.theme.name, "dark");
+    }
+
+    /// The folder, or one above it, is a link to a drive that is not there.
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_when_the_way_to_the_folder_is_gone() {
+        for (link, folder) in [("hdir", "hdir"), ("dotfiles", "dotfiles/hdir")] {
+            let t = tempfile::tempdir().unwrap();
+            let drive = t.path().join("drive");
+            let dir = t.path().join(folder);
+            fs::create_dir_all(drive.join(folder.strip_prefix(link).unwrap().trim_matches('/')))
+                .unwrap();
+            std::os::unix::fs::symlink(&drive, t.path().join(link)).unwrap();
+            fs::write(dir.join("config.toml"), OWN).unwrap();
+            let (_t, mut app) = fixture();
+            app.configure(Some(dir), Some("truecolor"));
+            fs::rename(&drive, t.path().join("unplugged")).unwrap();
+            assert_kept_unread(&mut app);
+        }
+    }
+
+    #[test]
+    fn reload_without_a_config_folder_goes_back_to_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        fs::remove_dir_all(cfg.path()).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
     }
 
     #[test]

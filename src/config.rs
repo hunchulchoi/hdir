@@ -901,9 +901,17 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
 
 /// [`load_settings`] for a reload while hdir runs: a file that is there but
 /// can not be read or parsed gives `Err`, and the settings in force are to
-/// stay.
+/// stay. So does a folder whose drive is gone, where the file only seems not
+/// to be there.
 pub fn reload_settings(dir: Option<&Path>) -> Result<Settings, Unread> {
     let config = read_config(dir)?;
+    // (asked after the read: the drive may go while it is under way)
+    if let Some(dir) = dir.filter(|d| crate::start_files::is_lost(d)) {
+        let gone = std::fs::metadata(dir).err();
+        return Err(Unread::Io(
+            gone.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()),
+        ));
+    }
     Ok(settings_from(dir, Ok(config)))
 }
 
