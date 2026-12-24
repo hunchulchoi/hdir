@@ -1919,6 +1919,10 @@ fn quitting_in_the_middle_of_a_discard_tells_where_to_look() {
     stand_on(&mut app, "a · 바뀜");
     hit(&mut app, 'd');
     yes(&mut app);
+    // (the trash is read right before; no stop is heard after that)
+    wait_for(&mut app, "the trash", |_| {
+        trash.item_list_calls.load(Ordering::SeqCst) > 0
+    });
     let mut said = Vec::new();
     assert!(!app.quit_git_write(Instant::now(), &mut said));
     gate.store(true, Ordering::SeqCst);
