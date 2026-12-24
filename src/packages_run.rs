@@ -2,6 +2,7 @@
 //! that reaches the package manager and the reading of the list. Everything
 //! here blocks: a worker thread only.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,15 +11,18 @@ use std::time::{Duration, Instant};
 
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
+use crate::i18n::t;
 use crate::monitor_remote::run_streamed;
 use crate::packages::{
-    Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
+    Kind, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
     apt_installed_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
     brew_installed_args, brew_outdated_args, brew_repository_args, classify, dnf_check_args,
     dnf_holds_args, dnf_installed_args, managers, mark_apt_upgradable, mark_brew_outdated,
     mark_dnf_updates, parse_age_days, parse_apt_index, parse_apt_installed, parse_brew_installed,
-    parse_dnf_holds, parse_rpm_installed, sort,
+    parse_dnf_holds, parse_rpm_installed, sort, words,
 };
+use crate::packages_search::{Found, Results, brew_list_args, order, parse_found, search_args};
+use crate::remote::SshTarget;
 use crate::services::MISSING_CODE;
 use crate::session::{CmdOutput, RemoteSession};
 
@@ -148,6 +152,17 @@ fn quoted(word: &str) -> String {
     String::from_utf8_lossy(&crate::remote::sh_quote(word.as_bytes())).into_owned()
 }
 
+/// `PATH` with its relative folders left out (they would be the current
+/// one's) and Homebrew's after the person's own.
+fn path_setup(brew_dirs: &[String]) -> String {
+    let dirs = quoted(&brew_dirs.join(":"));
+    format!(
+        "IFS=:; set -f; P=; for d in $PATH; do \
+case $d in /*) P=$P${{P:+:}}$d;; esac; done; unset IFS; set +f; \
+PATH=${{P:+$P:}}{dirs}; export PATH; "
+    )
+}
+
 /// As [`READ_SCRIPT`], on the server.
 const REMOTE_HEAD: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
 HOMEBREW_NO_AUTO_UPDATE=1; HOMEBREW_NO_COLOR=1; \
@@ -162,15 +177,9 @@ impl RemoteRunner {
         }
     }
 
-    /// The head of every script: `PATH` with its relative folders left out
-    /// (they would be `/`'s) and Homebrew's after the person's own.
+    /// The head of every script.
     fn head(&self) -> String {
-        let dirs = quoted(&self.brew_dirs.join(":"));
-        format!(
-            "{REMOTE_HEAD}IFS=:; set -f; P=; for d in $PATH; do \
-case $d in /*) P=$P${{P:+:}}$d;; esac; done; unset IFS; set +f; \
-PATH=${{P:+$P:}}{dirs}; export PATH; "
-        )
+        format!("{REMOTE_HEAD}{}", path_setup(&self.brew_dirs))
     }
 
     /// Run `script`, which is stopped on the server when this is stopped
@@ -245,6 +254,105 @@ impl Runner for RemoteRunner {
     fn host(&self) -> Option<String> {
         Some(self.session.name.clone())
     }
+}
+
+/// Whether the commands run as root; `None` when that is not known.
+pub fn root_of(r: &dyn Runner, cancel: &AtomicBool) -> Option<bool> {
+    let argv = words(&["id", "-u"]);
+    let out = answer(r, &argv, READ_TIMEOUT, &[0], cancel).ok()?;
+    let said = String::from_utf8_lossy(&out);
+    said.trim().parse::<u32>().ok().map(|uid| uid == 0)
+}
+
+/// `command` on the server, on a terminal where `sudo` and the manager can
+/// ask.
+pub fn server_argv(target: &SshTarget, command: &[String]) -> Vec<OsString> {
+    let dirs = crate::update::BREW_PREFIXES.map(|p| format!("{p}/bin"));
+    let words: Vec<String> = command.iter().map(|w| quoted(w)).collect();
+    let script = format!("{}{}", path_setup(&dirs), words.join(" "));
+    // where ssh starts is the home folder
+    crate::remote::remote_tty_argv(target, b".", &script)
+}
+
+/// The ids and kinds that are installed.
+fn installed(
+    r: &dyn Runner,
+    manager: Manager,
+    cancel: &AtomicBool,
+) -> Result<HashSet<(String, Kind)>, PackagesError> {
+    let read = |argv: &[String]| answer(r, argv, READ_TIMEOUT, &[0], cancel);
+    let ids = |list: Vec<Package>| list.into_iter().map(|p| (p.id, p.kind)).collect();
+    match manager {
+        Manager::Brew => {
+            let mut there = HashSet::new();
+            for kind in [Kind::Formula, Kind::Cask] {
+                let out = read(&brew_list_args(kind))?;
+                let names = String::from_utf8_lossy(&out);
+                there.extend(names.lines().map(|l| (l.trim().to_string(), kind)));
+            }
+            Ok(there)
+        }
+        Manager::Apt => Ok(ids(parse_apt_installed(&read(&apt_installed_args())?)?)),
+        Manager::Dnf => Ok(ids(parse_rpm_installed(&read(&dnf_installed_args())?)?)),
+    }
+}
+
+/// The packages of `manager` that `text` finds. Only on a worker thread.
+pub fn search(
+    r: &dyn Runner,
+    manager: Manager,
+    text: &str,
+    cancel: &AtomicBool,
+) -> Result<Results, PackagesError> {
+    let asked = search_args(manager, text);
+    let limit = match manager {
+        Manager::Dnf => DNF_CHECK_TIMEOUT,
+        _ => READ_TIMEOUT,
+    };
+    let closed = || {
+        let why = t("취소됨", "Cancelled");
+        cancel
+            .load(Ordering::SeqCst)
+            .then(|| Err(PackagesError::Other(why.into())))
+    };
+    let mut found: Vec<Found> = Vec::new();
+    for (kind, argv) in asked {
+        if let Some(stop) = closed() {
+            return stop;
+        }
+        let out = r.run(&argv, limit, cancel);
+        let said = String::from_utf8_lossy(&out.stderr);
+        match out.code {
+            Some(0) => found.extend(parse_found(manager, kind, &out.stdout)),
+            // no match, as brew and some dnf say it
+            Some(1)
+                if said.contains("No formulae or casks found")
+                    || said.contains("No matches found") => {}
+            code => return Err(classify(code, &said)),
+        }
+    }
+    let mut results = order(found, text);
+    if results.found.is_empty() {
+        return Ok(results);
+    }
+    if let Some(stop) = closed() {
+        return stop;
+    }
+    match installed(r, manager, cancel) {
+        Ok(there) => {
+            for f in &mut results.found {
+                f.installed = there.contains(&(f.id.clone(), f.kind));
+            }
+        }
+        Err(e) => {
+            let why = e.message();
+            results.notes.push(crate::tr!(
+                "설치 여부를 확인하지 못함: {why}",
+                "Could not check what is installed: {why}"
+            ));
+        }
+    }
+    Ok(results)
 }
 
 /// The output of a command that ended with one of `good`, or why it did not.
@@ -1160,6 +1268,211 @@ mod tests {
             "{} packages, {newer} newer, {:?}",
             l.packages.len(),
             l.notes
+        );
+    }
+
+    #[test]
+    #[ignore = "searches with the Homebrew of this computer"]
+    fn the_real_brew_is_searched() {
+        for text in ["ripgrep", "-x", "/x/", "g++", "lazy janitor", "한글", "a"] {
+            let r = search(
+                &LocalRunner::system(),
+                Manager::Brew,
+                text,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let first: Vec<_> = r
+                .found
+                .iter()
+                .take(3)
+                .map(|f| (&f.id, f.installed))
+                .collect();
+            println!("[{text}] {} {first:?} {:?}", r.found.len(), r.notes);
+            assert!(r.found.iter().all(|f| f.usable), "{text}");
+        }
+    }
+
+    /// Answers each command by what its words hold; a command not expected
+    /// is a failure of the test.
+    struct Script(Vec<(&'static str, CmdOutput)>, Mutex<Vec<String>>);
+
+    impl Script {
+        fn new(answers: Vec<(&'static str, CmdOutput)>) -> Self {
+            Script(answers, Mutex::default())
+        }
+        fn asked(&self) -> Vec<String> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    impl Runner for Script {
+        fn run(&self, argv: &[String], _l: Duration, _c: &AtomicBool) -> CmdOutput {
+            let line = argv.join(" ");
+            self.1.lock().unwrap().push(line.clone());
+            let found = self.0.iter().find(|(k, _)| line.contains(k));
+            let (_, o) = found.unwrap_or_else(|| panic!("unexpected: {line}"));
+            CmdOutput {
+                code: o.code,
+                stdout: o.stdout.clone(),
+                stderr: o.stderr.clone(),
+            }
+        }
+    }
+
+    const NONE: &str = "Error: No formulae or casks found for \"x\".\n";
+
+    fn look(r: &dyn Runner, m: Manager, text: &str) -> Result<Results, PackagesError> {
+        search(r, m, text, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_search_of_brew_finds_formulae_and_casks_and_what_is_installed() {
+        let r = Script::new(vec![
+            ("search --formula", out(0, "rip\nripgrep\n", "")),
+            ("search --cask", out(1, "", NONE)),
+            ("list --formula", out(0, "ripgrep\n", "")),
+            ("list --cask", out(0, "", "")),
+        ]);
+        let got = look(&r, Manager::Brew, "rip").unwrap();
+        let seen: Vec<_> = got
+            .found
+            .iter()
+            .map(|f| (f.id.as_str(), f.installed))
+            .collect();
+        assert_eq!(seen, [("rip", false), ("ripgrep", true)]);
+        assert!(got.notes.is_empty());
+    }
+
+    #[test]
+    fn no_match_is_an_empty_list_and_a_failure_is_told() {
+        let none = Script::new(vec![("search", out(1, "", NONE))]);
+        assert_eq!(look(&none, Manager::Brew, "x"), Ok(Results::default()));
+        assert_eq!(none.asked().len(), 2, "nothing to mark, nothing listed");
+        let dnf = Script::new(vec![("search", out(1, "", "No matches found.\n"))]);
+        assert_eq!(look(&dnf, Manager::Dnf, "x"), Ok(Results::default()));
+        for m in [Manager::Brew, Manager::Apt, Manager::Dnf] {
+            let bad = Script::new(vec![("search", out(1, "", "Error: offline"))]);
+            let want = Err(PackagesError::Other("Error: offline".into()));
+            assert_eq!(look(&bad, m, "x"), want);
+            assert_eq!(look(&Unavailable, m, "x"), Err(PackagesError::Missing));
+        }
+    }
+
+    #[test]
+    fn an_empty_text_runs_nothing() {
+        let r = Script::new(vec![]);
+        assert_eq!(look(&r, Manager::Apt, "  "), Ok(Results::default()));
+        assert!(r.asked().is_empty());
+    }
+
+    #[test]
+    fn apt_and_dnf_mark_the_installed_from_their_own_databases() {
+        let apt = Script::new(vec![
+            ("apt-cache", out(0, "tree - viewer\nzsh - shell\n", "")),
+            (
+                "dpkg-query",
+                out(
+                    0,
+                    "installed\tinstall\tdpkg\tarm64\t1\td\ninstalled\tinstall\ttree\tarm64\t2\tt\n",
+                    "",
+                ),
+            ),
+        ]);
+        let got = look(&apt, Manager::Apt, "tree").unwrap();
+        assert!(got.found[0].installed && !got.found[1].installed);
+        let dnf = Script::new(vec![
+            ("dnf -q search", out(0, "tree.aarch64 : v\n", "")),
+            ("rpm -qa", out(0, "tree\t(none)\t1\t2\taarch64\ts\n", "")),
+        ]);
+        assert!(look(&dnf, Manager::Dnf, "tree").unwrap().found[0].installed);
+    }
+
+    #[test]
+    fn not_knowing_what_is_installed_is_told() {
+        let r = Script::new(vec![
+            ("apt-cache", out(0, "tree - viewer\n", "")),
+            ("dpkg-query", out(2, "", "broken")),
+        ]);
+        let got = look(&r, Manager::Apt, "tree").unwrap();
+        assert_eq!(got.found.len(), 1);
+        assert_eq!(got.notes.len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_search_asks_nothing_more() {
+        let r = Script::new(vec![("search", out(0, "a\n", ""))]);
+        let cancel = AtomicBool::new(true);
+        assert!(search(&r, Manager::Brew, "a", &cancel).is_err());
+        assert!(r.asked().is_empty());
+    }
+
+    #[test]
+    fn who_runs_the_commands_is_asked_with_id() {
+        for (answer, want) in [
+            (out(0, "0\n", ""), Some(true)),
+            (out(0, "1000\n", ""), Some(false)),
+            (out(1, "", "no"), None),
+        ] {
+            let r = Script::new(vec![("id -u", answer)]);
+            assert_eq!(root_of(&r, &AtomicBool::new(false)), want);
+        }
+    }
+
+    #[test]
+    fn a_server_s_change_goes_over_ssh_t_with_every_word_quoted() {
+        let target = crate::remote::SshTarget {
+            host: "web".into(),
+            port: Some(2222),
+            control_path: "/c/cm".into(),
+        };
+        let command: Vec<String> = ["sudo", "dnf", "remove", "--", "it's $(x) 한글"]
+            .map(String::from)
+            .into();
+        let argv = server_argv(&target, &command);
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.iter().any(|a| a == "-t"));
+        assert!(!argv.iter().any(|a| a == "BatchMode=yes"), "sudo may ask");
+        let last = argv.last().unwrap().to_string_lossy().into_owned();
+        let script = crate::remote::login_unwrap(last.as_bytes()).unwrap();
+        let script = String::from_utf8(script).unwrap();
+        assert!(script.starts_with("cd -- '.'"), "the home folder: {script}");
+        assert!(
+            script.contains(r"'sudo' 'dnf' 'remove' '--' 'it'\''s $(x) 한글'"),
+            "{script}"
+        );
+        assert!(script.contains("/home/linuxbrew/.linuxbrew/bin"));
+        // the person's language for the manager's questions
+        assert!(!script.contains("LC_ALL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_s_change_runs_the_words_as_they_are() {
+        let target = crate::remote::SshTarget {
+            host: "web".into(),
+            port: None,
+            control_path: "/c/cm".into(),
+        };
+        let words = [
+            "printf",
+            "[%s]",
+            "a b",
+            "it's",
+            "$(echo no)",
+            "\"q\"",
+            "한글",
+        ];
+        let argv = server_argv(&target, &words.map(String::from));
+        // what ssh would hand to the login shell
+        let done = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(argv.last().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&done.stdout),
+            "[a b][it's][$(echo no)][\"q\"][한글]"
         );
     }
 }

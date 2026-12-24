@@ -84,6 +84,42 @@
 - `hdir-gui`에는 터미널이 없다. 명령만 보인다(`update::Plan::in_front`와 같은 규칙).
 - hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 막는다. winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩이다. Windows는 실행 중인 exe를 바꿀 수 없다.
 
+### 명령 (`packages_change.rs`)
+
+| | brew | apt | dnf |
+|---|---|---|---|
+| 업그레이드 | `brew upgrade --formula\|--cask -- 이름…` | `apt-get -o APT::Cmd::Pattern-Only=true install --only-upgrade -- 이름+…` | `dnf upgrade -- 이름.arch…` |
+| 전부 | `brew upgrade` | `apt-get upgrade` | `dnf upgrade` |
+| 삭제 | `brew uninstall --formula\|--cask -- …` | `apt-get -o … remove -- 이름-…` | `dnf remove -- …` |
+| 설치 | `brew install --formula\|--cask -- …` | `apt-get -o … install -- 이름+` | `dnf install -- …` |
+| 색인 | `brew update` | `apt-get update` | `dnf makecache --refresh` |
+
+- formula와 cask는 명령을 나눈다. `--refresh`가 없으면 `makecache`는 만료되지 않은 것을 그대로 둔다.
+- root인지 모르면 `sudo`를 붙인다(`root_of`: `id -u`).
+- 고정, 보류한 것은 업그레이드에서 빼고 알린다. 삭제는 관리자가 판단한다.
+- 여러 버전이 설치된 것의 삭제는 `all_versions`로 알린다("N개 버전을 모두 삭제").
+- hdir(우리 tap의 `hdir`, `hdir-gui`, apt와 dnf의 `hdir`)는 삭제를 요청 전체에서 거절하고, 업그레이드는 명령에서 빼고 `hdir`로 알린다.
+- 전부 업그레이드: brew에 hdir의 새 버전이 있으면 `brew upgrade` 대신 나머지를 이름으로 부른다. apt와 dnf는 그대로 `upgrade`다. Linux는 실행 중인 파일을 바꿔도 되고, 빼려면 hold나 `--exclude`가 필요하다.
+- 화면의 글은 `서버 X에서 실행:`과 `$ 명령`이다(`shown_lines`). 서버는 `server_argv`가 만드는 `ssh -t`다. 모든 낱말을 따옴표로 싸고, 로그인 폴더(홈)에서 실행하고, 읽기와 같은 `PATH`를 쓰되 `LC_ALL`은 바꾸지 않는다.
+- 남은 것(3단계 화면): 이 컴퓨터의 `PATH`에 brew가 없으면(Dock에서 띄운 경우) 읽기처럼 절대 경로를 찾아 실행해야 한다.
+
+### 잰 것: 없는 이름 (2026-12-24, 일회용 컨테이너: apt 2.4.15, 2.6.2, 2.8.4, dnf 4.14, dnf5 5.4)
+
+- `apt-get`은 찾지 못한 이름에 `.` 등이 있으면 정규식으로 읽는다. `remove tre.`는 수십 개를 고르고 `install lib.z`는 많은 패키지를 설치하려 한다. `name:arch`도 같다. 끝의 `+`, `-`는 동작이다: `remove tre+`는 `tre` 설치, `install tree-`는 `tree` 삭제다.
+- `-o APT::Cmd::Pattern-Only=true`를 주면 정규식을 쓰지 않는다. 이름 뒤에 동작(`+`, `-`)을 항상 붙이면 `g++` 같은 이름도 그대로다(`g++-`는 `g++` 삭제). 둘을 함께 쓰면 없는 이름은 "Unable to locate"이고 다른 패키지를 건드리지 않는다. apt 2.0보다 앞선 판에서는 확인하지 않았다.
+- 자동 설치 표시는 `install --only-upgrade` 뒤에도 남는다.
+- dnf의 `name.arch`는 없으면 "No match"다. provides로 다른 것을 고르는 것은 arch 없는 이름이었다(`install webserver`는 httpd나 caddy, `remove vi`는 dnf 4에서 vim-minimal). 저장소의 provides(EL9 13만, Fedora 54만 줄)에 `.arch`로 끝나는 것은 없었다.
+- `dnf remove`는 쓰지 않게 된 의존성도 함께 지운다(dnf의 기본값). 질문에 보인다. `apt-get remove`는 남긴다.
+- brew는 `--` 뒤를 이름으로만 읽는다(`cli/parser.rb`).
+
+## 3-1. 검색 (`packages_search.rs`, `packages_run::search`)
+
+- brew: `brew search --formula -- 낱말`, `--cask`. brew는 비교할 때 `[a-z0-9@+]`만 남기고 `/…/`는 정규식이다. 그래서 그 글자만 남긴 한 낱말을 보낸다. 남는 것이 없으면(한글, `.*`) 실행하지 않는다. 그대로 보내면 모든 것이 맞는다. 설명은 읽지 않는다. `--desc`는 설명만 비교해 결과가 달라진다. 설치 여부는 `brew list --formula|--cask --full-name -1`.
+- apt: `apt-cache search -- 낱말…` (모든 낱말이 맞아야 한다, 각각 정규식이라 이스케이프). 이름만(`--names-only`)은 0.96초, 설명까지는 1.24초였고 결과는 `tree` 223개와 669개였다. 기능으로 찾을 수 있게 설명까지 찾고, 이름이 같은 것, 그렇게 시작하는 것, 포함하는 것을 위에 둔다.
+- dnf: `dnf -q search -- 낱말…`. 낱말은 glob이라 `()[]{}\*?|^$`를 뺀다(dnf5는 `(`에서 오류). dnf 4는 `--` 뒤에도 `-`로 시작하는 낱말을 옵션으로 읽어 `*낱말*`로 보낸다. 만료된 메타데이터를 내려받으므로 시간 제한은 180초다.
+- 500개에서 자르고 전체 수를 알린다. brew의 한 글자(`a`)는 8877개였다.
+- 맞는 것이 없으면 빈 목록이다. brew는 종료 코드 1과 `No formulae or casks found`, 그 밖의 실패는 오류다.
+
 ## 4. 이름
 
 관리자가 출력한 이름은 믿지 않는다. 관리자마다 허용하는 글자를 검사하고, 통과하지 못한 패키지는 보이기만 하고 명령에 넣지 않는다.
@@ -98,9 +134,11 @@
 
 | 파일 | 내용 |
 |---|---|
-| `packages.rs` | 모델, 명령, 이름 검사, 파서 (순수 함수) |
+| `packages.rs` | 모델, 읽는 명령, 이름 검사, 파서 (순수 함수) |
+| `packages_change.rs` | 바꾸는 명령, 거절, 보일 글 (순수 함수) |
+| `packages_search.rs` | 검색 명령, 파서, 순서 (순수 함수) |
 | `packages_winget.rs` | winget의 표 |
-| `packages_run.rs` | `Runner`(이 컴퓨터, 서버, 시험용 `Unavailable`), 목록 읽기 |
+| `packages_run.rs` | `Runner`(이 컴퓨터, 서버, 시험용 `Unavailable`), 목록 읽기, 검색, 서버의 `ssh -t` |
 | `packages_view.rs` | 창 |
 | `app/packages_glue.rs` | 열기, 확인 창, 터미널 넘기기, `HDIR_NO_PACKAGES` |
 

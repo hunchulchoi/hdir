@@ -17,7 +17,7 @@ use crate::i18n::t;
 use crate::services::MISSING_CODE;
 
 /// What a package is to its manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Formula,
     Cask,
@@ -125,7 +125,7 @@ pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
 pub const MAX_LINES: usize = 100_000;
 
 /// The lines of an output, no more than [`MAX_LINES`].
-fn lines(out: &[u8]) -> Vec<String> {
+pub(crate) fn lines(out: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(out);
     text.lines().take(MAX_LINES).map(str::to_string).collect()
 }
@@ -509,7 +509,7 @@ pub fn valid_brew_name(id: &str) -> bool {
         && id.split('/').all(part)
 }
 
-fn words(a: &[&str]) -> Vec<String> {
+pub(crate) fn words(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
 
@@ -539,7 +539,7 @@ fn brew_lists(out: &[u8]) -> Result<[(Kind, Vec<Value>); 2], PackagesError> {
 
 /// A field as it is shown: cut, its control characters (a terminal would
 /// obey them) made spaces.
-fn field(s: &str) -> String {
+pub(crate) fn field(s: &str) -> String {
     let plain: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
