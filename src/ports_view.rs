@@ -25,8 +25,6 @@ use crate::ui::fit_width;
 pub enum Outcome {
     None,
     Close,
-    /// Focus goes back to the file panel (and full screen ends).
-    Unfocus,
     /// A message for the status line.
     Notice(String),
     /// Move the file panel to the working folder of this process (the app
@@ -93,8 +91,6 @@ pub struct PortsPane {
     reply_rx: Receiver<Reply>,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
-    /// Keys go to the pane.
-    pub focused: bool,
 }
 
 impl PortsPane {
@@ -139,7 +135,6 @@ impl PortsPane {
             reply_tx,
             reply_rx,
             full: false,
-            focused: false,
         }
     }
 
@@ -302,29 +297,15 @@ impl PortsPane {
                     self.refresh();
                     return Outcome::None;
                 }
-                KeyCode::Esc => {
-                    return if self.full {
-                        self.full = false;
-                        Outcome::None
-                    } else {
-                        Outcome::Close
-                    };
-                }
+                KeyCode::Esc => return self.back(),
                 KeyCode::F(8) | KeyCode::Delete => return self.kill_request(),
                 _ => {}
             }
         }
-        // plain ways to F8 and F3 (not while the filter is typed); a symbol
+        // a plain way to F8 (not while the filter is typed); a symbol
         // may come with Shift
-        if !self.typing && plain {
-            match key.code {
-                KeyCode::Char('!') => return self.kill_request(),
-                KeyCode::Char('+') => {
-                    self.full = !self.full;
-                    return Outcome::None;
-                }
-                _ => {}
-            }
+        if !self.typing && plain && key.code == KeyCode::Char('!') {
+            return self.kill_request();
         }
         let action = km.lookup(Context::Panel, &key);
         // a plain character is text for the filter, whatever the keymap
@@ -348,13 +329,19 @@ impl PortsPane {
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
             Some(Action::Enter) => return self.enter(),
             Some(Action::Delete) => return self.kill_request(),
-            Some(Action::View) => self.full = !self.full,
             Some(Action::Quit | Action::Monitor) => return Outcome::Close,
-            Some(Action::Cancel) if self.full => self.full = false,
-            Some(Action::Cancel) => return Outcome::Close,
-            Some(Action::SwitchPanel) => return Outcome::Unfocus,
+            Some(Action::Cancel) => return self.back(),
             _ => {}
         }
+        Outcome::None
+    }
+
+    /// Esc: the filter first, then the window.
+    fn back(&mut self) -> Outcome {
+        if self.filter.is_empty() {
+            return Outcome::Close;
+        }
+        self.set_filter(String::new());
         Outcome::None
     }
 
@@ -374,7 +361,9 @@ impl PortsPane {
                 self.set_filter(f);
             }
             KeyCode::Char(c) if plain && !c.is_control() => self.push_filter(c),
-            _ => return None,
+            code => {
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
+            }
         }
         Some(Outcome::None)
     }
@@ -498,20 +487,13 @@ pub fn matches(row: &PortRow, needle: &str) -> bool {
 }
 
 /// The key hint for the footer, from the live keymap.
-pub fn hint(km: &Keymap, width: usize) -> String {
-    let key = |a: Action| {
-        km.keys_for(Context::Panel, a)
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_default()
-    };
+pub fn hint(width: usize) -> String {
     let items = [
         ("Enter".to_string(), t("작업 폴더", "cwd")),
+        ("f".to_string(), t("전체", "full")),
         ("F8".to_string(), t("종료", "end")),
-        ("/".to_string(), t("필터", "filter")),
+        ("/".to_string(), t("거르기", "filter")),
         ("r".to_string(), t("새로고침", "refresh")),
-        (key(Action::View), t("전체", "full")),
-        (key(Action::SwitchPanel), t("패널", "panel")),
         ("Esc".to_string(), t("닫기", "close")),
     ];
     let long = items
@@ -523,7 +505,7 @@ pub fn hint(km: &Keymap, width: usize) -> String {
         return long;
     }
     let mut short = String::new();
-    for drop in [&[][..], &[4], &[4, 5], &[3, 4, 5], &[0, 3, 4, 5]] {
+    for drop in [&[][..], &[4], &[3, 4], &[0, 3, 4], &[0, 2, 3, 4]] {
         short = items
             .iter()
             .enumerate()
@@ -628,16 +610,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PortsPane, theme: &Theme
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let border = if focused {
-        theme.border_active
-    } else {
-        theme.border
-    };
-    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
-    if focused {
-        border_style = border_style.add_modifier(Modifier::BOLD);
-    }
+    let border_style = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     let title = title_text(pane, usize::from(area.width).saturating_sub(2));
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1002,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn esc_and_the_ports_key_close_and_esc_ends_full_screen_first() {
+    fn esc_and_the_ports_key_close_and_esc_never_resizes() {
         let mut p = pane();
         assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
         let alt_m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT);
@@ -1012,9 +988,9 @@ mod tests {
         assert_eq!(p.key(alt_m, &km()), Outcome::Close);
         let mut p = pane();
         p.full = true;
-        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::None);
-        assert!(!p.full);
-        assert_eq!(press(&mut p, KeyCode::Tab), Outcome::Unfocus);
+        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
+        assert!(p.full);
+        assert_eq!(press(&mut p, KeyCode::Tab), Outcome::None);
     }
 
     #[test]
@@ -1199,7 +1175,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            render(f, area, p, &th(), &hint(&km(), usize::from(w)));
+            render(f, area, p, &th(), &hint(usize::from(w)));
         })
         .unwrap();
         let buf = t.backend().buffer().clone();
@@ -1246,7 +1222,7 @@ mod tests {
         let foot = lines[8];
         assert!(
             foot.contains(&format!("F8 {}", t("종료", "end")))
-                && foot.contains(&format!("/ {}", t("필터", "filter"))),
+                && foot.contains(&format!("/ {}", t("거르기", "filter"))),
             "{s}"
         );
     }

@@ -8,6 +8,7 @@ use super::*;
 use crate::cron_run::{LocalRunner, RemoteRunner, Runner, Unavailable};
 use crate::cron_view::{self, Change, DeleteAsk, Done, FormEvent, Outcome};
 use crate::i18n::t;
+use crate::toolwin::Kind;
 
 /// What a new app uses for this computer's cron: the real `crontab`, except
 /// in a test build, where nothing may start it (as with `HDIR_NO_CRON`).
@@ -39,25 +40,6 @@ pub(super) fn default_backups() -> Option<PathBuf> {
 }
 
 impl App {
-    /// The pane is on screen: it hides while a log follow has its place.
-    fn cron_visible(&self) -> bool {
-        self.cron.is_some() && self.follow.is_none()
-    }
-
-    /// Full screen: asked for, or the window is too narrow for two halves.
-    pub(super) fn cron_full(&self) -> bool {
-        self.cron_visible()
-            && self
-                .cron
-                .as_ref()
-                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
-    }
-
-    /// The pane has the keys: full screen, or the focus is on it.
-    pub(super) fn cron_takes_keys(&self) -> bool {
-        self.cron_visible() && (self.cron_full() || self.cron.as_ref().is_some_and(|p| p.focused))
-    }
-
     pub(super) fn close_cron(&mut self) {
         if let Some(write) = self.cron.take().and_then(|mut p| p.take_write()) {
             self.cron_orphans.push(write);
@@ -70,8 +52,7 @@ impl App {
         self.cron.as_ref().is_some_and(CronPane::busy) || !self.cron_orphans.is_empty()
     }
 
-    /// The pane in the other panel's place (on the active panel's host), or
-    /// close it.
+    /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_cron(&mut self) {
         if self.cron.is_some() {
             self.close_cron();
@@ -100,31 +81,8 @@ impl App {
         self.services = None;
         self.git = None;
         let mut pane = CronPane::open(runner, self.cron_backups.clone());
-        pane.focused = true;
+        pane.full = self.tool_sizes.full(Kind::Cron);
         self.cron = Some(pane);
-    }
-
-    /// While the focus is on the file panel and the pane is beside it: Tab,
-    /// and the arrow towards the pane, move the focus to the pane.
-    pub(super) fn cron_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.cron_visible() || self.cron.as_ref().is_none_or(|p| p.focused) {
-            return false;
-        }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
-        if towards && let Some(p) = self.cron.as_mut() {
-            p.focused = true;
-        }
-        towards
     }
 
     pub(super) fn handle_cron_key(&mut self, key: KeyEvent) {
@@ -161,12 +119,6 @@ impl App {
         match out {
             Outcome::None => {}
             Outcome::Close => self.close_cron(),
-            Outcome::Unfocus => {
-                if let Some(pane) = self.cron.as_mut() {
-                    pane.focused = false;
-                    pane.full = false;
-                }
-            }
             Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
             Outcome::Form(form) => {
                 self.status = None;
@@ -297,30 +249,5 @@ impl App {
             );
         }
         self.status = Some(done.text());
-    }
-
-    /// Where the pane is drawn this frame: full screen, the half beside the
-    /// panel, or nowhere; and its key hint.
-    pub(super) fn cron_layout(
-        &self,
-        area: ratatui::layout::Rect,
-        notice: &Option<String>,
-    ) -> (bool, Option<ratatui::layout::Rect>, String) {
-        let full = self.cron_full();
-        let rect = (self.cron_visible() && !full && !(self.no_side() && self.follow_makes_way()))
-            .then(|| ui::follow_area(self.mode, area, self.active));
-        let width = rect.unwrap_or(area).width.saturating_sub(3);
-        let menu = self.settings.leader.keys.first().copied();
-        let hint = cron_view::hint(width.into(), menu);
-        // full screen covers the status bar: what a write came to (and a
-        // waiting question) goes in front of the keys
-        let said = self
-            .status_with_notice(self.status.as_deref())
-            .or_else(|| notice.clone());
-        let hint = match said {
-            Some(said) if full => format!("{said} · {hint}"),
-            _ => hint,
-        };
-        (full, rect, hint)
     }
 }

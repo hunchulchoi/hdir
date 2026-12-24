@@ -33,7 +33,6 @@ use crate::ui::{fit_width, tail_width};
 pub enum Outcome {
     None,
     Close,
-    Unfocus,
     Notice(String),
     /// Open this compare over everything.
     Diff(Box<CompareView>),
@@ -448,7 +447,6 @@ pub struct GitPane {
     why_top: usize,
     why_end: usize,
     pub full: bool,
-    pub focused: bool,
     /// The app runs a git that changes a repository: what to say of it, when
     /// it takes long.
     pub writing: Option<String>,
@@ -491,7 +489,6 @@ impl GitPane {
             why_top: 0,
             why_end: 0,
             full: false,
-            focused: false,
             writing: None,
         };
         pane.read(true, None);
@@ -572,6 +569,11 @@ impl GitPane {
     }
 
     /// The list on screen.
+    #[cfg(test)]
+    pub(crate) fn filter(&self) -> &str {
+        &self.here().filter
+    }
+
     fn here(&self) -> &Page {
         self.tabs[self.tab].last().expect("a tab has its own list")
     }
@@ -1182,9 +1184,13 @@ impl GitPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let own = if self.typing {
-            self.typing_key(&key, plain)
-        } else if plain {
+        if self.typing
+            && let Some(out) = self.typing_key(&key, plain)
+        {
+            return out;
+        }
+        // a key that ended the typing is the pane's again
+        let own = if !self.typing && plain {
             self.command_key(&key)
         } else {
             None
@@ -1216,7 +1222,9 @@ impl GitPane {
                 let filter = format!("{}{c}", self.here().filter);
                 self.here_mut().set_filter(filter);
             }
-            _ => return None,
+            code => {
+                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
+            }
         }
         Some(Outcome::None)
     }
@@ -1241,7 +1249,10 @@ impl GitPane {
             KeyCode::Char('w') => self.switch(),
             KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
             KeyCode::Char('c') => self.commit(),
-            KeyCode::Char('f') => self.act(Action::View),
+            KeyCode::Char('f') => {
+                self.full = !self.full;
+                Outcome::None
+            }
             KeyCode::Char('x') => Outcome::Close,
             KeyCode::Char(c) => {
                 self.choose(TABS.iter().position(|tab| *tab == c)?);
@@ -1264,8 +1275,6 @@ impl GitPane {
         } else if self.entered() {
             self.tabs[self.tab].pop();
             self.visit();
-        } else if self.full {
-            self.full = false;
         } else {
             return Outcome::Close;
         }
@@ -1296,13 +1305,8 @@ impl GitPane {
             Action::Edit => return self.edit(),
             Action::ShowFolder => return self.go(),
             Action::Filter => self.typing = true,
-            Action::View => self.full = !self.full,
             Action::Quit | Action::Git => return Outcome::Close,
             Action::Cancel => return self.back(),
-            Action::SwitchPanel => {
-                self.typing = false;
-                return Outcome::Unfocus;
-            }
             _ => {}
         }
         Outcome::None
@@ -1537,8 +1541,8 @@ impl GitPane {
         items.extend([
             format!("/ {}", t("거르기", "filter")),
             format!("r {}", t("새로고침", "reload")),
-            format!("f {}", t("전체", "full")),
         ]);
+        items.insert(4.min(items.len()), format!("f {}", t("전체", "full")));
         if let Some(c) = menu {
             items.insert(1, format!("{c} {}", t("메뉴", "menu")));
         }
@@ -1562,9 +1566,7 @@ impl GitPane {
         } else if !self.here().filter.is_empty() {
             t("거르기 끔", "clear filter")
         } else if self.entered() {
-            t("뒤로", "back")
-        } else if self.full {
-            t("전체 끔", "leave full")
+            t("위로", "up")
         } else {
             t("닫기", "close")
         };
@@ -1578,17 +1580,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let focused = pane.focused || pane.full;
-    let mut border = Style::default()
-        .fg(if focused {
-            theme.border_active
-        } else {
-            theme.border
-        })
-        .bg(theme.preview_bg);
-    if focused {
-        border = border.add_modifier(Modifier::BOLD);
-    }
+    let border = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
     let room = usize::from(area.width).saturating_sub(3);
     let title = fit_width(&pane.title(), room);
     let block = Block::default()

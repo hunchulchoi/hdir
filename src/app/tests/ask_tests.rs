@@ -422,30 +422,25 @@ fn a_question_opened_from_the_list_still_takes_its_letters() {
 }
 
 #[test]
-fn never_while_a_tool_window_has_the_keys() {
-    for open in [Action::DiskUsage, Action::Monitor, Action::FollowLog] {
-        let (_tmp, mut app) = another_job_asks();
-        app.panels[0].cursor = app.panels[0]
-            .entries
-            .iter()
-            .position(|e| e.name == "b.txt")
-            .unwrap();
-        app.panel_action(open);
-        if !(app.du_takes_keys() || app.monitor_takes_keys() || app.follow_takes_keys()) {
-            press(&mut app, KeyCode::Tab);
-        }
-        assert!(
-            app.du_takes_keys() || app.monitor_takes_keys() || app.follow_takes_keys(),
-            "{open:?} has no focus"
-        );
-        pause(&mut app);
-        assert!(app.dialog.is_none(), "{open:?}");
-        // back on the panel the question comes
+fn never_while_a_log_follow_has_the_keys() {
+    let (_tmp, mut app) = another_job_asks();
+    app.panels[0].cursor = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .unwrap();
+    app.panel_action(Action::FollowLog);
+    if !app.follow_takes_keys() {
         press(&mut app, KeyCode::Tab);
-        pause(&mut app);
-        assert!(conflict_open(&app), "{open:?}");
-        finish(&mut app);
     }
+    assert!(app.follow_takes_keys(), "no focus");
+    pause(&mut app);
+    assert!(app.dialog.is_none());
+    // back on the panel the question comes
+    press(&mut app, KeyCode::Tab);
+    pause(&mut app);
+    assert!(conflict_open(&app));
+    finish(&mut app);
 }
 
 #[test]
@@ -838,21 +833,25 @@ fn a_tool_window_with_the_focus_does_not_start_a_copy() {
 }
 
 #[test]
-fn the_focus_moved_to_a_tool_window_holds_a_confirmed_jobs_question() {
+fn the_focus_moved_to_a_log_follow_holds_a_confirmed_jobs_question() {
     let (tmp, mut app) = fixture_job();
     fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
     app.panels[1].reload();
-    app.panel_action(Action::DiskUsage);
-    press(&mut app, KeyCode::Tab); // back to the panel
-    assert!(!app.du_takes_keys());
+    app.panels[0].cursor = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .unwrap();
+    app.panel_action(Action::FollowLog);
+    assert!(!app.follow_takes_keys(), "the panel keeps the keys");
     start_copy(&mut app, &["a.txt"]);
     press(&mut app, KeyCode::Tab);
-    assert!(app.du_takes_keys());
+    assert!(app.follow_takes_keys());
     tick_until(&mut app, "the job asks", |a| {
         a.pending_conflict.is_some() || a.dialog.is_some()
     });
     app.tick();
-    assert!(app.dialog.is_none(), "not over the window");
+    assert!(app.dialog.is_none(), "not over the follow");
     finish(&mut app);
 }
 
