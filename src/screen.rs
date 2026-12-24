@@ -14,6 +14,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::help_table::{self, Drawn, Part, Row, Section};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -30,20 +31,23 @@ pub struct TextScreen {
     /// Help mode: drawn as a box over the screen, with a search line.
     modal: bool,
     pub query: String,
-    /// `lines` filtered by `query`; `None` while the query is empty.
-    filtered: Option<HelpFilter>,
+    /// The page as tables; empty for a page of plain lines.
+    sections: Vec<Section>,
+    /// What `query` leaves; `None` while it is empty.
+    filtered: Option<Filtered>,
+    /// Columns inside the frame as of the last render.
+    width: Option<usize>,
+    /// The tables laid out for `width` and `query`.
+    page: Vec<Drawn>,
+    /// Scroll keys that came before the first render, which tells their size.
+    pending: Vec<Action>,
 }
 
-/// Result of [`filter_help`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelpFilter {
-    pub lines: Vec<String>,
-    /// Matching rows (a matching header counts as one).
-    pub matches: usize,
-}
-
-fn is_header(l: &str) -> bool {
-    l.starts_with('[') && l.trim_end().ends_with(']')
+struct Filtered {
+    sections: Vec<Section>,
+    lines: Vec<String>,
+    matches: usize,
 }
 
 fn fold_char(c: char) -> char {
@@ -76,59 +80,6 @@ pub fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// The help lines that contain `query` (case-insensitive), each under its
-/// `[section]` header. A header that matches brings its whole section.
-pub fn filter_help(lines: &[String], query: &str) -> HelpFilter {
-    if query.is_empty() {
-        return HelpFilter {
-            lines: lines.to_vec(),
-            matches: lines.iter().filter(|l| !l.trim().is_empty()).count(),
-        };
-    }
-    let hit = |l: &str| !match_ranges(l, query).is_empty();
-    let mut out: Vec<String> = Vec::new();
-    let mut matches = 0;
-    let mut section: Vec<&String> = Vec::new();
-    let flush = |section: &mut Vec<&String>, out: &mut Vec<String>, matches: &mut usize| {
-        if let Some(head) = section.first().filter(|h| is_header(h)) {
-            let all = hit(head);
-            let body: Vec<&&String> = section[1..].iter().filter(|l| all || hit(l)).collect();
-            if all || !body.is_empty() {
-                if !out.is_empty() {
-                    out.push(String::new());
-                }
-                out.push((*head).clone());
-                *matches += if all { body.len().max(1) } else { body.len() };
-                out.extend(body.into_iter().map(|l| (**l).clone()));
-            }
-        } else {
-            let body: Vec<&&String> = section.iter().filter(|l| hit(l)).collect();
-            if !body.is_empty() {
-                if !out.is_empty() {
-                    out.push(String::new());
-                }
-                *matches += body.len();
-                out.extend(body.into_iter().map(|l| (**l).clone()));
-            }
-        }
-        section.clear();
-    };
-    for l in lines {
-        if is_header(l) {
-            flush(&mut section, &mut out, &mut matches);
-        }
-        if l.trim().is_empty() {
-            continue;
-        }
-        section.push(l);
-    }
-    flush(&mut section, &mut out, &mut matches);
-    HelpFilter {
-        lines: out,
-        matches,
-    }
-}
-
 impl TextScreen {
     pub fn new(title: &str, lines: Vec<String>, footer: String) -> Self {
         Self {
@@ -139,14 +90,21 @@ impl TextScreen {
             rows: 10,
             modal: false,
             query: String::new(),
+            sections: Vec::new(),
             filtered: None,
+            width: None,
+            page: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
-    /// A help window: a box over the screen that filters as you type.
-    pub fn help(title: &str, lines: Vec<String>, footer: String) -> Self {
+    /// A page of tables: the help box (`modal`, a box over the screen that
+    /// filters as you type) or a full screen.
+    pub fn table(title: &str, sections: Vec<Section>, footer: String, modal: bool) -> Self {
+        let lines = help_table::to_lines(&sections);
         Self {
-            modal: true,
+            modal,
+            sections,
             ..Self::new(title, lines, footer)
         }
     }
@@ -166,8 +124,64 @@ impl TextScreen {
     }
 
     fn refilter(&mut self) {
-        self.filtered = (!self.query.is_empty()).then(|| filter_help(&self.lines, &self.query));
+        self.filtered = (!self.query.is_empty()).then(|| {
+            let (sections, matches) = help_table::filter(&self.sections, &self.query);
+            Filtered {
+                lines: help_table::to_lines(&sections),
+                sections,
+                matches,
+            }
+        });
         self.scroll = 0;
+        self.pending.clear();
+        if let Some(width) = self.width {
+            self.page = self.laid_out(width);
+        }
+    }
+
+    /// The tables on offer, drawn `width` columns wide.
+    fn laid_out(&self, width: usize) -> Vec<Drawn> {
+        if self.sections.is_empty() {
+            return Vec::new();
+        }
+        let sections = self
+            .filtered
+            .as_ref()
+            .map_or(&self.sections, |f| &f.sections);
+        help_table::layout(sections, width, &self.query)
+    }
+
+    /// Takes the size of the box. A page of tables laid out anew keeps the
+    /// row that was at the top in view.
+    fn resize(&mut self, width: usize, rows: usize) {
+        let old = self.width.replace(width);
+        self.rows = rows;
+        if old != Some(width) {
+            let top = (self.scroll > 0)
+                .then(|| {
+                    let below = self.page.iter().skip(self.scroll);
+                    below.flat_map(|l| l.rows.first()).next().copied()
+                })
+                .flatten();
+            self.page = self.laid_out(width);
+            if let Some(top) = top {
+                let at = self.page.iter().position(|l| l.rows.contains(&top));
+                self.scroll = at.unwrap_or(0);
+            }
+        }
+        self.scroll = self.scroll.min(self.max_scroll());
+        for action in std::mem::take(&mut self.pending) {
+            self.scroll_by(action);
+        }
+    }
+
+    /// Lines of the page as drawn.
+    fn height(&self) -> usize {
+        if self.sections.is_empty() {
+            self.shown().len()
+        } else {
+            self.page.len()
+        }
     }
 
     pub fn type_char(&mut self, c: char) {
@@ -225,15 +239,23 @@ impl TextScreen {
     }
 
     fn max_scroll(&self) -> usize {
-        self.shown().len().saturating_sub(self.rows)
+        self.height().saturating_sub(self.rows)
     }
 
     /// Apply a viewer-context action; returns true when the screen should close.
     pub fn apply(&mut self, action: Action) -> bool {
+        match action {
+            Action::Quit | Action::Cancel => return true,
+            _ if self.width.is_none() => self.pending.push(action),
+            _ => self.scroll_by(action),
+        }
+        false
+    }
+
+    fn scroll_by(&mut self, action: Action) {
         let max = self.max_scroll();
         let page = self.rows.max(1);
         match action {
-            Action::Quit | Action::Cancel => return true,
             Action::CursorUp => self.scroll = self.scroll.saturating_sub(1),
             Action::CursorDown => self.scroll = (self.scroll + 1).min(max),
             Action::PageUp => self.scroll = self.scroll.saturating_sub(page),
@@ -242,7 +264,6 @@ impl TextScreen {
             Action::End => self.scroll = max,
             _ => {}
         }
-        false
     }
 }
 
@@ -257,17 +278,52 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
         .style(base);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    screen.rows = inner.height as usize;
-    screen.scroll = screen.scroll.min(screen.max_scroll());
     let w = inner.width as usize;
-    let lines: Vec<Line> = screen
-        .lines
+    screen.resize(w, inner.height as usize);
+    let lines: Vec<Line> = if screen.sections.is_empty() {
+        screen
+            .lines
+            .iter()
+            .skip(screen.scroll)
+            .take(screen.rows)
+            .map(|l| Line::styled(fit_width(l, w), base))
+            .collect()
+    } else {
+        let accent = Style::default().fg(theme.title).bg(theme.bg);
+        table_lines(screen, base, accent, theme)
+    };
+    frame.render_widget(Paragraph::new(lines).style(base), inner);
+}
+
+/// The visible lines of a page of tables, coloured.
+fn table_lines(
+    screen: &TextScreen,
+    base: Style,
+    accent: Style,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let hit = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+    screen
+        .page
         .iter()
         .skip(screen.scroll)
         .take(screen.rows)
-        .map(|l| Line::styled(fit_width(l, w), base))
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(base), inner);
+        .map(|l| {
+            let spans: Vec<Span> = l
+                .spans
+                .iter()
+                .map(|(text, part)| {
+                    let style = match part {
+                        Part::Title | Part::Key => accent,
+                        Part::Hit => hit,
+                        Part::Frame | Part::Text => base,
+                    };
+                    Span::styled(text.clone(), style)
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// The help box: about 80% x 85% of the terminal, centred; the whole
@@ -280,23 +336,7 @@ pub fn help_rect(area: Rect) -> Rect {
     crate::dialog::centered(area, w, h)
 }
 
-/// `line` as spans, the parts that match `query` in the highlight style.
-fn highlighted<'a>(line: &'a str, query: &str, plain: Style, hit: Style) -> Line<'a> {
-    let end = line.trim_end().len();
-    let mut spans = Vec::new();
-    let mut at = 0;
-    for (a, b) in match_ranges(&line[..end], query) {
-        if a > at {
-            spans.push(Span::styled(&line[at..a], plain));
-        }
-        spans.push(Span::styled(&line[a..b], hit));
-        at = b;
-    }
-    spans.push(Span::styled(&line[at..], plain));
-    Line::from(spans)
-}
-
-/// Draw a [`TextScreen::help`] as a box over whatever is already on screen.
+/// Draw a modal [`TextScreen::table`] as a box over whatever is already on screen.
 pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let rect = help_rect(frame.area());
     if rect.width == 0 || rect.height == 0 {
@@ -304,7 +344,6 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     }
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let accent = Style::default().fg(theme.title).bg(theme.dialog_bg);
-    let hit = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
     let title = match screen.match_count() {
         Some(1) => crate::tr!("{} · 1개 일치", "{} · 1 match", screen.title),
         Some(n) => crate::tr!("{} · {n}개 일치", "{} · {n} matches", screen.title),
@@ -335,37 +374,32 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     }
     let w = inner.width as usize;
     let body_rows = inner.height.saturating_sub(1);
-    screen.rows = body_rows as usize;
-    screen.scroll = screen.scroll.min(screen.max_scroll());
+    screen.resize(w, body_rows as usize);
     let body = Rect {
         height: body_rows,
         ..inner
     };
-    let shown = screen.shown();
-    let lines: Vec<Line> = if shown.is_empty() {
+    let lines = if screen.shown().is_empty() {
         vec![Line::styled(
             fit_width(t("일치하는 항목 없음", "No matches"), w),
             base,
         )]
     } else {
-        shown
-            .iter()
-            .skip(screen.scroll)
-            .take(body_rows as usize)
-            .map(|l| {
-                let fitted = fit_width(l, w);
-                let plain = if is_header(l) { accent } else { base };
-                let line = highlighted(&fitted, &screen.query, plain, hit);
-                Line::from(
-                    line.spans
-                        .into_iter()
-                        .map(|s| Span::styled(s.content.into_owned(), s.style))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect()
+        table_lines(screen, base, accent, theme)
     };
     frame.render_widget(Paragraph::new(lines).style(base), body);
+    // where one is, on the bottom border, when there is more than a page
+    let total = screen.height();
+    if total > screen.rows {
+        let at = format!(" {}/{total} ", screen.scroll + screen.rows);
+        let len = at.width() as u16;
+        if len < inner.width {
+            let x = inner.right() - len;
+            frame
+                .buffer_mut()
+                .set_string(x, rect.bottom() - 1, at, accent);
+        }
+    }
     // the search line, last row of the box
     let row = Rect {
         y: inner.y + body_rows,
@@ -659,11 +693,10 @@ fn context_label(c: Context) -> &'static str {
     }
 }
 
-const KEY_COL: usize = 26;
-
-/// Help text: every context's bindings, generated from the live keymap.
-pub fn help_lines(km: &Keymap) -> Vec<String> {
-    let mut out = help_lines_for(
+/// The help page: every context's bindings, generated from the live keymap,
+/// then the fixed keys of the views.
+pub fn help_sections(km: &Keymap) -> Vec<Section> {
+    let mut out = keymap_sections(
         km,
         &[
             Context::Panel,
@@ -678,30 +711,31 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Follow,
         ],
     );
-    out.push(String::new());
-    out.extend(rule_help_lines());
-    out.push(String::new());
-    out.extend(location_help_lines());
-    out.push(String::new());
-    out.extend(tree_search_help_lines());
-    out.push(String::new());
-    out.extend(jump_help_lines());
-    out.push(String::new());
-    out.extend(dir_jump_help_lines());
-    out.push(String::new());
-    out.extend(cleanup_help_lines());
-    out.push(String::new());
-    out.extend(update_help_lines());
-    out.push(String::new());
-    out.extend(pane_help_lines());
-    out.push(String::new());
-    out.extend(log_filter_help_lines());
+    out.extend([
+        rule_section(),
+        location_section(),
+        tree_search_section(),
+        jump_section(),
+        dir_jump_section(),
+        cleanup_section(),
+        update_section(),
+        pane_section(),
+        log_filter_section(),
+    ]);
+    out
+}
+
+/// The viewer's help: its own keys and the log filter; `leader` is the
+/// leader menu's section, between the two.
+pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>) -> Vec<Section> {
+    let mut out = keymap_sections(km, &[Context::Viewer]);
+    out.extend(leader);
+    out.push(log_filter_section());
     out
 }
 
 /// The list of drives and servers (HDIR-306), for the help pages.
-pub fn location_help_lines() -> Vec<String> {
-    let mut out = vec![format!("[{}]", t("드라이브·서버", "Drives & servers"))];
+pub(crate) fn location_section() -> Section {
     let rows: [(&str, &str); 6] = [
         (
             "\\ g d",
@@ -746,14 +780,12 @@ pub fn location_help_lines() -> Vec<String> {
             ),
         ),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(t("드라이브·서버", "Drives & servers"), &rows)
 }
 
 /// The log filter (`f` in the follow pane and the F3 viewer), for the help
 /// pages: what the field syntax is and how plain lines are treated.
-pub fn log_filter_help_lines() -> Vec<String> {
-    let mut out = vec![format!("[{}]", t("로그 필터 (f)", "Log filter (f)"))];
+pub(crate) fn log_filter_section() -> Section {
     let rows: [(&str, &str); 6] = [
         (
             "level=error req_id",
@@ -792,17 +824,12 @@ pub fn log_filter_help_lines() -> Vec<String> {
             ),
         ),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(t("로그 필터 (f)", "Log filter (f)"), &rows)
 }
 
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
-pub fn pane_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
-        t("F키 대신 (창·양식)", "Instead of F keys (panes, forms)")
-    )];
+pub(crate) fn pane_section() -> Section {
     let rows: [(&str, &str); 3] = [
         (
             "!",
@@ -826,45 +853,43 @@ pub fn pane_help_lines() -> Vec<String> {
             ),
         ),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(
+        t("F키 대신 (창·양식)", "Instead of F keys (panes, forms)"),
+        &rows,
+    )
 }
 
 /// The update check (HDIR-268), for the help page.
-pub fn update_help_lines() -> Vec<String> {
-    [
-        ("업데이트", "Updates"),
+pub(crate) fn update_section() -> Section {
+    let notes = [
         (
-            "  시작할 때와 6시간마다 새 버전 번호만 https로 읽습니다(보내는 정보 없음).",
-            "  At start and every 6 hours the newest version number is read (https).",
+            "시작할 때와 6시간마다 새 버전 번호만 https로 읽습니다(보내는 정보 없음).",
+            "At start and every 6 hours the newest version number is read (https).",
         ),
         (
-            "  새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
-            "  A newer one is told once on the status line and marked as ↑version.",
+            "새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
+            "A newer one is told once on the status line and marked as ↑version.",
         ),
         (
-            "  업데이트: 리더 메뉴 U 또는 명령 팔레트(명령을 보여 주고 묻습니다).",
-            "  Update: leader menu U or the palette (shows the command and asks).",
+            "업데이트: 리더 메뉴 U 또는 명령 팔레트(명령을 보여 주고 묻습니다).",
+            "Update: leader menu U or the palette (shows the command and asks).",
         ),
         (
-            "  끄기: config.toml [update] check = false, HDIR_NO_UPDATE_CHECK=1",
-            "  Off: config.toml [update] check = false, or HDIR_NO_UPDATE_CHECK=1",
+            "끄기: config.toml [update] check = false, HDIR_NO_UPDATE_CHECK=1",
+            "Off: config.toml [update] check = false, or HDIR_NO_UPDATE_CHECK=1",
         ),
-    ]
-    .iter()
-    .map(|(ko, en)| crate::i18n::t(ko, en).to_string())
-    .collect()
+    ];
+    Section {
+        title: t("업데이트", "Updates").to_string(),
+        rows: notes
+            .iter()
+            .map(|(ko, en)| Row::Note(t(ko, en).to_string()))
+            .collect(),
+    }
 }
 
 /// The fixed keys of the cleanup view (HDIR-255), for the help page.
-pub fn cleanup_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
-        t(
-            "다운로드 정리 (\\ x j, 명령 팔레트)",
-            "Clean up Downloads (\\ x j, command palette)"
-        )
-    )];
+pub(crate) fn cleanup_section() -> Section {
     let rows: [(&str, &str); 6] = [
         (
             "Space",
@@ -909,19 +934,17 @@ pub fn cleanup_help_lines() -> Vec<String> {
             ),
         ),
     ];
-    out.extend(
-        rows.iter()
-            .map(|(k, what)| format!("  {}{what}", fit_width(k, KEY_COL))),
-    );
-    out
+    pairs(
+        t(
+            "다운로드 정리 (\\ x j, 명령 팔레트)",
+            "Clean up Downloads (\\ x j, command palette)",
+        ),
+        &rows,
+    )
 }
 
 /// The fixed keys of the folder-jump popup (Alt+Z), for the help page.
-pub fn dir_jump_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
-        t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)")
-    )];
+pub(crate) fn dir_jump_section() -> Section {
     let rows: [(&str, &str); 6] = [
         (
             t("글자", "any letter"),
@@ -960,17 +983,12 @@ pub fn dir_jump_help_lines() -> Vec<String> {
         ),
         ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)"), &rows)
 }
 
 /// The fixed keys of the file-jump popup (Ctrl+P), for the help page. The
 /// words are typed with the fuzzy syntax listed under the tree search.
-pub fn jump_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
-        t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)")
-    )];
+pub(crate) fn jump_section() -> Section {
     let rows: [(&str, &str); 6] = [
         (
             t("글자", "any letter"),
@@ -1006,17 +1024,12 @@ pub fn jump_help_lines() -> Vec<String> {
         ),
         ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)"), &rows)
 }
 
 /// The fixed keys of the tree's search line and the fuzzy query syntax, for
 /// the help page.
-pub fn tree_search_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
-        t("트리 검색줄 (/)", "Tree search line (/)")
-    )];
+pub(crate) fn tree_search_section() -> Section {
     let rows: [(&str, &str); 9] = [
         (
             "PageUp / PageDown",
@@ -1076,33 +1089,31 @@ pub fn tree_search_help_lines() -> Vec<String> {
             ),
         ),
     ];
-    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
-    out
+    pairs(t("트리 검색줄 (/)", "Tree search line (/)"), &rows)
 }
 
 /// The `+` / `-` / Ctrl+F rule syntax, for the help page.
-pub fn rule_help_lines() -> Vec<String> {
-    let mut out = vec![format!(
-        "[{}]",
+pub(crate) fn rule_section() -> Section {
+    pairs(
         t(
             "선택 규칙 (+ / - / Ctrl+F)",
-            "Selection rules (+ / - / Ctrl+F)"
-        )
-    )];
-    out.extend(
-        rule_help_rows()
-            .into_iter()
-            .map(|(syntax, what)| rule_help_row(syntax, what)),
-    );
-    out
+            "Selection rules (+ / - / Ctrl+F)",
+        ),
+        &rule_help_rows(),
+    )
 }
 
-/// One row: the syntax padded to the key column, always with a gap.
-fn rule_help_row(syntax: &str, what: &str) -> String {
-    let pad = KEY_COL
-        .saturating_sub(UnicodeWidthStr::width(syntax))
-        .max(1);
-    format!("  {syntax}{}{what}", " ".repeat(pad))
+fn pairs(title: &str, rows: &[(&str, &str)]) -> Section {
+    Section {
+        title: title.to_string(),
+        rows: rows
+            .iter()
+            .map(|(key, text)| Row::Pair {
+                key: key.to_string(),
+                text: text.to_string(),
+            })
+            .collect(),
+    }
 }
 
 fn rule_help_rows() -> [(&'static str, &'static str); 9] {
@@ -1161,36 +1172,45 @@ fn rule_help_rows() -> [(&'static str, &'static str); 9] {
     ]
 }
 
-/// Help text for just the given contexts.
-pub fn help_lines_for(km: &Keymap, contexts: &[Context]) -> Vec<String> {
-    let mut out = Vec::new();
-    for &ctx in contexts {
-        let rows = km.describe(ctx);
-        if rows.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(String::new());
-        }
-        out.push(format!("[{}]", context_label(ctx)));
-        for (keys, action) in rows {
-            out.push(format!(
-                "  {}{}",
-                fit_width(&keys, KEY_COL),
-                action_label(action)
-            ));
-        }
-    }
-    out
+/// The bindings of just the given contexts.
+pub(crate) fn keymap_sections(km: &Keymap, contexts: &[Context]) -> Vec<Section> {
+    contexts
+        .iter()
+        .filter_map(|&ctx| {
+            let rows: Vec<Row> = km
+                .describe(ctx)
+                .into_iter()
+                .map(|(key, action)| Row::Pair {
+                    key,
+                    text: action_label(action).to_string(),
+                })
+                .collect();
+            (!rows.is_empty()).then(|| Section {
+                title: context_label(ctx).to_string(),
+                rows,
+            })
+        })
+        .collect()
 }
 
 /// Key settings page: config file location, preset, then all bindings.
-pub fn key_settings_lines(
+pub fn key_settings_sections(
     config_path: Option<&Path>,
     file_exists: bool,
     preset: &str,
     km: &Keymap,
-) -> Vec<String> {
+) -> Vec<Section> {
+    let head = Section {
+        title: String::new(),
+        rows: key_settings_head(config_path, file_exists, preset)
+            .into_iter()
+            .map(Row::Note)
+            .collect(),
+    };
+    std::iter::once(head).chain(help_sections(km)).collect()
+}
+
+fn key_settings_head(config_path: Option<&Path>, file_exists: bool, preset: &str) -> Vec<String> {
     let mut out = Vec::new();
     match config_path {
         Some(p) if file_exists => {
@@ -1217,8 +1237,6 @@ pub fn key_settings_lines(
         )
         .to_string(),
     );
-    out.push(String::new());
-    out.extend(help_lines(km));
     out
 }
 
@@ -1344,6 +1362,19 @@ mod tests {
         t.draw(|f| render(f, &mut s, &th())).unwrap();
     }
 
+    /// The help page as text, a line a row.
+    fn help_lines(km: &Keymap) -> Vec<String> {
+        help_table::to_lines(&help_sections(km))
+    }
+
+    fn lines_of(section: Section) -> Vec<String> {
+        help_table::to_lines(&[section])
+    }
+
+    fn help_lines_for(km: &Keymap, contexts: &[Context]) -> Vec<String> {
+        help_table::to_lines(&keymap_sections(km, contexts))
+    }
+
     fn find<'a>(lines: &'a [String], needle: &str) -> Option<&'a String> {
         lines.iter().find(|l| l.contains(needle))
     }
@@ -1364,7 +1395,7 @@ mod tests {
         for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
             let h = crate::i18n::with_lang(lang, || {
                 (
-                    log_filter_help_lines(),
+                    lines_of(log_filter_section()),
                     help_lines(&Keymap::preset("mdir").unwrap()),
                 )
             });
@@ -1455,82 +1486,105 @@ mod tests {
         );
     }
 
+    /// The notes at the top of the key settings page, and the rest as text.
+    fn key_settings(path: Option<&Path>, exists: bool, preset: &str) -> (Vec<Row>, Vec<String>) {
+        let km = Keymap::preset("mdir").unwrap();
+        let mut sections = key_settings_sections(path, exists, preset, &km);
+        let head = sections.remove(0).rows;
+        (head, help_table::to_lines(&sections))
+    }
+
     #[test]
     fn key_settings_show_path_preset_and_bindings() {
         let p = PathBuf::from("/home/u/.config/hdir/config.toml");
-        let k = Keymap::preset("mdir").unwrap();
-        let l = key_settings_lines(Some(&p), true, "mdir", &k);
-        assert_eq!(l[0], format!("설정 파일: {}", p.display()));
-        assert_eq!(l[1], "키 프리셋: mdir");
-        assert!(find(&l, "F5, Alt+5").is_some());
-        let l = key_settings_lines(Some(&p), false, "vim", &k);
-        assert!(l[0].contains("파일 없음"), "{}", l[0]);
-        assert_eq!(l[1], "키 프리셋: vim");
-        let l = key_settings_lines(None, false, "mdir", &k);
-        assert!(l[0].contains("알 수 없음"));
+        let (head, rest) = key_settings(Some(&p), true, "mdir");
+        assert_eq!(head[0], Row::Note(format!("설정 파일: {}", p.display())));
+        assert_eq!(head[1], Row::Note("키 프리셋: mdir".into()));
+        assert!(find(&rest, "F5, Alt+5").is_some());
+        let (head, _) = key_settings(Some(&p), false, "vim");
+        assert!(
+            matches!(&head[0], Row::Note(n) if n.contains("파일 없음")),
+            "{head:?}"
+        );
+        assert_eq!(head[1], Row::Note("키 프리셋: vim".into()));
+        let (head, _) = key_settings(None, false, "mdir");
+        assert!(matches!(&head[0], Row::Note(n) if n.contains("알 수 없음")));
     }
 
     // ---- help modal: search ----
 
-    fn sample() -> Vec<String> {
-        [
-            "[Panel]",
-            "  F5, Alt+5                 복사",
-            "  Ctrl+G                    Go to path",
-            "",
-            "[Dialog]",
-            "  Enter                     확인",
-            "  F7                        새 폴더",
+    fn section(title: &str, rows: &[(&str, &str)]) -> Section {
+        pairs(title, rows)
+    }
+
+    fn sample() -> Vec<Section> {
+        vec![
+            section("Panel", &[("F5, Alt+5", "복사"), ("Ctrl+G", "Go to path")]),
+            section("Dialog", &[("Enter", "확인"), ("F7", "새 폴더")]),
         ]
-        .iter()
-        .map(ToString::to_string)
-        .collect()
     }
 
     fn help_screen() -> TextScreen {
-        TextScreen::help("Help", sample(), "footer".into())
+        TextScreen::table("Help", sample(), "footer".into(), true)
+    }
+
+    /// A help box of `n` notes, `row00` on.
+    fn rows_screen(n: usize) -> TextScreen {
+        let notes = Section {
+            title: String::new(),
+            rows: (0..n).map(|i| Row::Note(format!("row{i:02}"))).collect(),
+        };
+        TextScreen::table("h", vec![notes], String::new(), true)
+    }
+
+    /// The help box after typing `query`.
+    fn found(query: &str) -> TextScreen {
+        let mut s = help_screen();
+        query.chars().for_each(|c| s.type_char(c));
+        s
     }
 
     #[test]
     fn filter_keeps_the_section_header_of_each_match() {
-        let f = filter_help(&sample(), "복사");
-        assert_eq!(f.lines, vec!["[Panel]", "  F5, Alt+5                 복사"]);
-        assert_eq!(f.matches, 1);
+        let s = found("복사");
+        assert_eq!(s.shown(), ["[Panel]", "  F5, Alt+5                 복사"]);
+        assert_eq!(s.match_count(), Some(1));
     }
 
     #[test]
     fn filter_is_case_insensitive_and_matches_key_names() {
         for q in ["ctrl+g", "CTRL+G", "Ctrl+g"] {
-            let f = filter_help(&sample(), q);
-            assert_eq!(f.lines.len(), 2, "{q}");
-            assert!(f.lines[1].contains("Ctrl+G"));
+            let s = found(q);
+            assert_eq!(s.shown().len(), 2, "{q}");
+            assert!(s.shown()[1].contains("Ctrl+G"));
         }
-        let f = filter_help(&sample(), "f7");
-        assert_eq!(f.lines[0], "[Dialog]");
-        assert!(f.lines[1].contains("F7"));
+        let s = found("f7");
+        assert_eq!(s.shown()[0], "[Dialog]");
+        assert!(s.shown()[1].contains("F7"));
     }
 
     #[test]
     fn filter_separates_sections_with_a_blank_line() {
-        let f = filter_help(&sample(), "e");
-        assert!(f.lines.contains(&String::new()), "{:?}", f.lines);
-        let blank = f.lines.iter().position(String::is_empty).unwrap();
-        assert_eq!(f.lines[blank + 1], "[Dialog]");
+        let s = found("e");
+        let shown = s.shown();
+        let blank = shown.iter().position(String::is_empty).unwrap();
+        assert_eq!(shown[blank + 1], "[Dialog]", "{shown:?}");
     }
 
     #[test]
     fn filter_with_no_match_is_empty_and_an_empty_query_keeps_everything() {
-        let f = filter_help(&sample(), "zzzz");
-        assert!(f.lines.is_empty());
-        assert_eq!(f.matches, 0);
-        let all = filter_help(&sample(), "");
-        assert_eq!(all.lines, sample());
+        let mut s = found("zzzz");
+        assert!(s.shown().is_empty());
+        assert_eq!(s.match_count(), Some(0));
+        s.clear_query();
+        assert_eq!(s.shown(), help_table::to_lines(&sample()));
+        assert_eq!(s.match_count(), None);
     }
 
     #[test]
     fn a_matching_header_brings_its_whole_section() {
-        let f = filter_help(&sample(), "dialog");
-        assert_eq!(f.lines.len(), 3, "{:?}", f.lines);
+        let s = found("dialog");
+        assert_eq!(s.shown().len(), 3, "{:?}", s.shown());
     }
 
     #[test]
@@ -1552,7 +1606,7 @@ mod tests {
         assert_eq!(s.scroll, 0);
         assert_eq!(s.shown().len(), 2);
         s.backspace();
-        assert_eq!(s.shown().len(), sample().len());
+        assert_eq!(s.shown(), help_table::to_lines(&sample()));
         assert!(!s.clear_query());
         s.type_char('F');
         assert!(s.clear_query());
@@ -1561,14 +1615,11 @@ mod tests {
 
     #[test]
     fn scroll_is_clamped_after_filtering() {
-        let mut s = TextScreen::help(
-            "h",
-            (0..30).map(|i| format!("  row{i}")).collect(),
-            String::new(),
-        );
-        s.rows = 5;
+        let mut s = rows_screen(30);
+        draw_modal(&mut s, 60, 12);
         s.apply(Action::End);
-        assert_eq!(s.scroll, 25);
+        // 32 lines with the table's borders, 9 rows in the box
+        assert_eq!(s.scroll, 23);
         s.type_char('2');
         s.type_char('7');
         assert_eq!(s.scroll, 0, "only row27 matches");
@@ -1579,9 +1630,10 @@ mod tests {
 
     #[test]
     fn plain_screens_ignore_typing() {
-        let mut s = TextScreen::new("t", sample(), String::new());
+        let lines = help_table::to_lines(&sample());
+        let mut s = TextScreen::new("t", lines.clone(), String::new());
         s.type_char('x');
-        assert_eq!(s.shown().len(), sample().len());
+        assert_eq!(s.shown(), lines);
         assert!(!s.is_modal());
     }
 
@@ -1655,7 +1707,7 @@ mod tests {
             // the box is cleared: no panel text inside
             let inside: String = row_text(&buf, 20).chars().skip(11).take(78).collect();
             assert!(!inside.contains('x'), "{inside}");
-            assert!(row_text(&buf, 4).contains("[Panel]"));
+            assert!(row_text(&buf, 4).contains("─ Panel ─"));
         });
     }
 
@@ -1675,8 +1727,8 @@ mod tests {
             assert!(!title.contains("1 matches"), "{title}");
             assert!(row_text(&buf, 35).contains("f7"), "{}", row_text(&buf, 35));
             assert!(row_text(&buf, 36).contains("Esc"), "{}", row_text(&buf, 36));
-            assert!(row_text(&buf, 4).contains("[Dialog]"));
-            assert!(!row_text(&buf, 4).contains("[Panel]"));
+            assert!(row_text(&buf, 4).contains("─ Dialog ─"));
+            assert!(!row_text(&buf, 4).contains("Panel"));
         });
     }
 
@@ -1701,6 +1753,54 @@ mod tests {
         });
     }
 
+    fn layouts() -> usize {
+        crate::help_table::LAYOUTS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_page_is_laid_out_once_for_a_width_and_a_query() {
+        let mut s = rows_screen(60);
+        let start = layouts();
+        for _ in 0..10 {
+            draw_modal(&mut s, 100, 40);
+            s.apply(Action::PageDown);
+            s.shown();
+        }
+        assert_eq!(layouts() - start, 1);
+        draw_modal(&mut s, 80, 40);
+        draw_modal(&mut s, 80, 40);
+        assert_eq!(layouts() - start, 2, "a new width");
+        draw_modal(&mut s, 80, 30);
+        assert_eq!(layouts() - start, 2, "only the height");
+        s.type_char('4');
+        draw_modal(&mut s, 80, 30);
+        draw_modal(&mut s, 80, 30);
+        assert_eq!(layouts() - start, 3, "typing");
+    }
+
+    #[test]
+    fn scroll_keys_before_the_first_draw_land_right_after_it() {
+        // 62 lines with the table's two borders, 31 rows in the box
+        let at = |keys: &[Action]| {
+            let mut s = rows_screen(60);
+            for &k in keys {
+                assert!(!s.apply(k));
+            }
+            draw_modal(&mut s, 100, 40);
+            s.scroll
+        };
+        let mut drawn = rows_screen(60);
+        draw_modal(&mut drawn, 100, 40);
+        let page = drawn.rows;
+        drawn.apply(Action::End);
+        let end = drawn.scroll;
+        assert!(end > page / 2);
+        assert_eq!(at(&[Action::End]), end);
+        assert_eq!(at(&[Action::PageDown]), page.min(end));
+        assert_eq!(at(&[Action::End, Action::CursorUp]), end - 1);
+        assert_eq!(at(&[Action::CursorDown, Action::CursorDown]), 2);
+    }
+
     #[test]
     fn no_match_says_so() {
         for (lang, text) in [(Lang::Ko, "일치하는 항목 없음"), (Lang::En, "No matches")] {
@@ -1716,19 +1816,17 @@ mod tests {
 
     #[test]
     fn the_box_scrolls_the_filtered_list_and_survives_tiny_areas() {
-        let mut s = TextScreen::help(
-            "h",
-            (0..60).map(|i| format!("  row{i:02}")).collect(),
-            String::new(),
-        );
+        let mut s = rows_screen(60);
         let buf = draw_modal(&mut s, 60, 20);
-        assert!(row_text(&buf, 2).contains("row00"));
+        // (under the table's top border)
+        assert!(row_text(&buf, 3).contains("row00"));
         s.apply(Action::End);
         let buf = draw_modal(&mut s, 60, 20);
+        // over the bottom border of the table
         assert!(
-            row_text(&buf, 15).contains("row59"),
+            row_text(&buf, 14).contains("row59"),
             "{}",
-            row_text(&buf, 15)
+            row_text(&buf, 14)
         );
         for (w, h) in [(1, 1), (3, 2), (20, 3), (30, 8)] {
             draw_modal(&mut s, w, h);
@@ -1739,6 +1837,7 @@ mod tests {
 #[cfg(test)]
 mod en_tests {
     use super::*;
+    use crate::help_table::KEY_COL;
     use crate::i18n::{Lang, with_lang};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1752,6 +1851,10 @@ mod en_tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    fn help_lines(km: &Keymap) -> Vec<String> {
+        help_table::to_lines(&help_sections(km))
     }
 
     #[test]
@@ -1792,7 +1895,7 @@ mod en_tests {
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
                 for (syntax, what) in rule_help_rows() {
-                    let line = rule_help_row(syntax, what);
+                    let line = help_table::pair_line(syntax, what);
                     let rest = line.strip_prefix(&format!("  {syntax}")).unwrap();
                     assert!(rest.starts_with(' '), "{line:?}");
                     assert!(rest.ends_with(what) && !rest.trim_start().is_empty());
@@ -1812,9 +1915,16 @@ mod en_tests {
     fn english_key_settings_header() {
         with_lang(Lang::En, || {
             let km = crate::keymap::build(&Default::default()).0;
-            let l = key_settings_lines(None, false, "mdir", &km);
-            assert_eq!(l[0], "Config file: (config directory unknown)");
-            assert_eq!(l[1], "Key preset: mdir");
+            let head = key_settings_sections(None, false, "mdir", &km)
+                .remove(0)
+                .rows;
+            assert_eq!(
+                head[..2],
+                [
+                    Row::Note("Config file: (config directory unknown)".into()),
+                    Row::Note("Key preset: mdir".into()),
+                ]
+            );
         });
     }
 }

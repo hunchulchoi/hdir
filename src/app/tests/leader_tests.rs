@@ -411,6 +411,66 @@ fn help_has_a_leader_section() {
 }
 
 #[test]
+fn the_hangul_note_of_the_help_stands_by_itself() {
+    with_lang(Lang::Ko, || {
+        for config in ["", "[keys]\nleader_key = []\n"] {
+            let (_t, mut app) = configured(config, None);
+            app.open_help();
+            let lines = app.screen.as_ref().unwrap().lines.clone();
+            let at = lines
+                .iter()
+                .position(|l| l.contains("hangul_notice"))
+                .unwrap();
+            // a section without a title: a blank before it, no name
+            assert_eq!(lines[at - 1], "", "{config:?}: {:?}", &lines[at - 2..=at]);
+            assert!(
+                lines.get(at + 1).is_none_or(String::is_empty),
+                "{config:?}: {:?}",
+                &lines[at..]
+            );
+        }
+    });
+}
+
+#[test]
+fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
+    use crate::leader::{Leader, help_section};
+    with_lang(Lang::En, || {
+        let empty = |ctx: Context| {
+            let mut l = Leader::default();
+            match ctx {
+                Context::Panel => l.panel.items.clear(),
+                _ => l.viewer.items.clear(),
+            }
+            l
+        };
+        for ctx in [Context::Panel, Context::Viewer] {
+            let l = empty(ctx);
+            let section = help_section(&l, ctx).unwrap();
+            assert!(
+                section
+                    .rows
+                    .iter()
+                    .all(|r| matches!(r, crate::help_table::Row::Note(_))),
+                "{section:?}"
+            );
+            assert_eq!(section.rows.len(), 2, "no F keys to speak of");
+            let (_t, mut app) = fixture();
+            app.settings.leader = l;
+            if ctx == Context::Viewer {
+                cursor_to(&mut app, "f.txt");
+                press(&mut app, KeyCode::F(3));
+                press(&mut app, KeyCode::F(1));
+            } else {
+                app.open_help();
+            }
+            let text = draw_text(&mut app, 100, 400);
+            assert!(text.contains("Leader key menu (\\)"), "{text}");
+        }
+    });
+}
+
+#[test]
 fn the_unbound_ctrl_popup_points_to_the_menu() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
