@@ -23,6 +23,7 @@ impl App {
             || self.dialog.is_some()
             || self.palette.is_some()
             || self.job_list.is_some()
+            || self.jobwin.is_open()
             || self.splash.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()

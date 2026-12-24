@@ -1,6 +1,7 @@
 //! Background copy/move worker so the UI thread never blocks.
 
 use crate::fs_ops::{self, ConflictAction, OpControl, OpOutcome, OpReport};
+use crate::job_window::{Mark, Sink};
 use crate::tasks;
 use crate::transfer::{self, TransferCtl, TransferSpec};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -187,6 +188,8 @@ struct Worker {
     interval: Duration,
     /// Test hook: invoked after every copied chunk, on the worker thread.
     on_chunk: Option<ChunkHook>,
+    /// What the job window lists.
+    lines: Sink,
 }
 
 /// Callback run on the worker thread after each copied chunk (used to make tests deterministic).
@@ -232,6 +235,13 @@ impl OpControl for Worker {
             self.files_done += 1;
         }
         self.current = path.to_path_buf();
+        self.lines.push(Mark::Done, path);
+        self.send_progress_throttled();
+    }
+
+    fn on_line(&mut self, mark: Mark, path: &Path) {
+        self.lines.push(mark, path);
+        // a job that only skips reports no other progress
         self.send_progress_throttled();
     }
 
@@ -341,6 +351,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     // links and `..` are resolved here, off the UI thread
     let paths: Vec<PathBuf> = spec.targets.iter().map(|t| t.path.clone()).collect();
     let held = spec.blockers.stops(&paths);
+    let lines = w.lines.clone();
     let done = crate::permdel::delete_all_held(
         &spec.targets,
         spec.home.as_deref(),
@@ -354,6 +365,10 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
             w.files_done = i as u64;
             w.current = path.to_path_buf();
             w.send_progress_throttled();
+        },
+        &mut |path, deleted| {
+            let mark = if deleted { Mark::Done } else { Mark::Failed };
+            lines.push(mark, path);
         },
     );
     w.files_done = (done.deleted.len() + done.failed.len()) as u64;
@@ -425,6 +440,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 keep.checks.push(check.clone());
             } else {
                 changed += 1;
+                w.on_line(Mark::Skipped, src);
                 note_left(&mut left, changed_row(src));
             }
         }
@@ -452,7 +468,10 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                     own.push(t);
                 }
                 Ok(None) => return stopped(changed),
-                Err(e) => unmeasured.push(format!("{}: {e}", crate::platform::shown(src))),
+                Err(e) => {
+                    w.on_line(Mark::Failed, src);
+                    unmeasured.push(format!("{}: {e}", crate::platform::shown(src)));
+                }
             }
         }
         sizes.push(own);
@@ -498,6 +517,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 && !check.holds(src)
             {
                 total.changed += 1;
+                w.on_line(Mark::Skipped, src);
                 note_left(&mut total.unfinished, changed_row(src));
                 // counted as done, so the progress still reaches its total
                 if let Some(t) = sizes.get(bi).and_then(|v| v.get(k)) {
@@ -651,6 +671,7 @@ pub struct JobHandle {
     answers: Sender<ConflictAnswer>,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    lines: Sink,
 }
 
 impl JobHandle {
@@ -681,6 +702,9 @@ impl JobHandle {
             if spec.sources.is_empty() {
                 return all_changed(&gone);
             }
+            for (path, _) in &gone {
+                w.on_line(Mark::Skipped, path);
+            }
             let mut report = run(&spec, w);
             note_changed(&mut report, gone);
             report
@@ -700,6 +724,9 @@ impl JobHandle {
                 .retain(|n| !gone.iter().any(|(p, _)| p == &spec.src_dir.join(n)));
             if spec.names.is_empty() {
                 return all_changed(&gone);
+            }
+            for (path, _) in &gone {
+                w.on_line(Mark::Skipped, path);
             }
             let mut report = transfer::run(&spec, w);
             w.send_progress();
@@ -768,7 +795,9 @@ impl JobHandle {
         let (etx, erx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let lines = Sink::default();
         let mut worker = Worker {
+            lines: lines.clone(),
             events: etx.clone(),
             answers: arx,
             cancel: Arc::clone(&cancel),
@@ -791,6 +820,7 @@ impl JobHandle {
             answers: atx,
             cancel,
             thread,
+            lines,
         }
     }
 
@@ -811,6 +841,11 @@ impl JobHandle {
 
     pub fn is_finished(&self) -> bool {
         self.thread.is_finished()
+    }
+
+    /// The per-file lines of the job window.
+    pub fn lines(&self) -> Sink {
+        self.lines.clone()
     }
 }
 

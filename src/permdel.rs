@@ -447,6 +447,7 @@ pub fn delete_all_held(
     held: &[(PathBuf, String)],
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
+    after: &mut dyn FnMut(&Path, bool),
 ) -> Report {
     run_all(
         targets,
@@ -456,6 +457,7 @@ pub fn delete_all_held(
         &Probe::real(),
         cancel,
         progress,
+        after,
     )
 }
 
@@ -553,9 +555,19 @@ pub fn delete_all_with(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
-    run_all(targets, home, system, &[], probe, cancel, progress)
+    run_all(
+        targets,
+        home,
+        system,
+        &[],
+        probe,
+        cancel,
+        progress,
+        &mut |_, _| {},
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_all(
     targets: &[Target],
     home: Option<&Path>,
@@ -564,6 +576,7 @@ fn run_all(
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
+    after: &mut dyn FnMut(&Path, bool),
 ) -> Report {
     let held: std::collections::HashMap<&Path, &str> = held
         .iter()
@@ -640,6 +653,9 @@ fn run_all(
                     (t.path.clone(), why)
                 })
                 .collect();
+            for (path, _) in &report.failed {
+                after(path, false);
+            }
             return report;
         }
     }
@@ -652,8 +668,10 @@ fn run_all(
         progress(i, &t.path);
         if let Some(why) = held.get(t.path.as_path()) {
             report.failed.push((t.path.clone(), why.to_string()));
+            after(&t.path, false);
             continue;
         }
+        let failed_before = report.failed.len();
         match delete_one(
             t,
             homes.as_deref(),
@@ -678,6 +696,7 @@ fn run_all(
                 break;
             }
         }
+        after(&t.path, report.failed.len() == failed_before);
     }
     report
 }

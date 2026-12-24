@@ -1,5 +1,6 @@
 //! Pure filesystem operations (copy / move / mkdir / rename / trash). No UI.
 
+use crate::job_window::Mark;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -27,6 +28,9 @@ pub trait OpControl {
     fn on_file_done(&mut self, _path: &Path) {}
     /// A top-level source finished (moved, copied or skipped).
     fn on_item_done(&mut self, _src: &Path) {}
+    /// A line of the job window that `on_file_done` does not give: a skip, a
+    /// failure, a rename that moved a whole item.
+    fn on_line(&mut self, _mark: Mark, _path: &Path) {}
     fn is_cancelled(&self) -> bool;
     fn on_conflict(&mut self, dest: &Path) -> ConflictAction;
 }
@@ -416,11 +420,11 @@ fn copy_file_in(
     // The entry may have been swapped since the lstat: never follow a link and
     // never block on a FIFO (see `open_source`), then trust the handle's metadata only.
     let Some(mut input) = open_src_file(parent, src)? else {
-        return skip_changed(src, acc);
+        return skip_changed(src, ctl, acc);
     };
     let meta = &input.metadata()?;
     if !meta.is_file() {
-        return skip_changed(src, acc);
+        return skip_changed(src, ctl, acc);
     }
     let tmp = temp_sibling(dest);
     // Private until the data is complete; source permissions are applied below.
@@ -515,8 +519,9 @@ fn xattr_warning(dest: &Path, e: &io::Error) -> String {
     )
 }
 
-fn skip_changed(src: &Path, acc: &mut Acc) -> io::Result<Step> {
+fn skip_changed(src: &Path, ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<Step> {
     acc.skipped += 1;
+    ctl.on_line(Mark::Skipped, src);
     acc.warnings.push(crate::tr!(
         "{}: 복사 중 파일 종류가 바뀌어 건너뜀",
         "{}: skipped, file type changed during copy",
@@ -547,6 +552,7 @@ fn place(
                 ConflictAction::Skip => {
                     let _ = remove_link(tmp);
                     acc.skipped += 1;
+                    ctl.on_line(Mark::Skipped, dest);
                     return Ok(Step::Skipped);
                 }
                 ConflictAction::Cancel => {
@@ -601,6 +607,7 @@ fn copy_symlink_with(
     if let Err(e) = create(&read(src)?, &tmp, src) {
         if is_symlink_privilege_error(&e) {
             acc.skipped += 1;
+            ctl.on_line(Mark::Skipped, src);
             acc.warnings.push(crate::tr!(
                 "{}: symlink 생성 권한 없음 (개발자 모드 필요)",
                 "{}: no permission to create symlinks (Developer Mode required)",
@@ -680,6 +687,7 @@ fn copy_dir(
                 match ctl.on_conflict(dest) {
                     ConflictAction::Skip => {
                         acc.skipped += 1;
+                        ctl.on_line(Mark::Skipped, dest);
                         return Ok(Step::Skipped);
                     }
                     ConflictAction::Cancel => return Ok(Step::Cancelled),
@@ -828,6 +836,7 @@ fn copy_one(
     let (kind, dev, ino) = src_kind(parent, src)?;
     if kind == SrcKind::Other {
         acc.skipped += 1;
+        ctl.on_line(Mark::Skipped, src);
         let why = crate::i18n::t("특수 파일이라 건너뜀", "skipped, special file");
         acc.undone(format!("{}: {why}", shown_from_top(src, acc)));
         return Ok(Step::Skipped);
@@ -837,6 +846,7 @@ fn copy_one(
         match ctl.on_conflict(dest) {
             ConflictAction::Skip => {
                 acc.skipped += 1;
+                ctl.on_line(Mark::Skipped, src);
                 return Ok(Step::Skipped);
             }
             ConflictAction::Cancel => return Ok(Step::Cancelled),
@@ -848,12 +858,12 @@ fn copy_one(
         {
             use std::os::unix::fs::MetadataExt;
             let Some(dir) = open_src_dir(parent, src)? else {
-                return skip_changed(src, acc);
+                return skip_changed(src, ctl, acc);
             };
             let meta = dir.metadata()?;
             // the folder opened must be the one classified a moment ago
             if (meta.dev(), meta.ino()) != (dev, ino) {
-                return skip_changed(src, acc);
+                return skip_changed(src, ctl, acc);
             }
             return copy_dir(src, Some(&dir), dest, &meta, ctl, acc, approved);
         }
@@ -900,6 +910,7 @@ fn copy_loop(
         let step = match copy_entry(src, dest, ctl, true, false, acc) {
             Ok(step) => step,
             Err(e) => {
+                ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
                 let why = failed_why(&e, acc.failed_at.as_deref(), src);
                 return Ok(OpOutcome::Failed(why));
             }
@@ -1009,6 +1020,7 @@ fn move_loop(
         let step = match move_entry(src, dest, ctl, r, acc) {
             Ok(step) => step,
             Err(e) => {
+                ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
                 let why = failed_why(&e, acc.failed_at.as_deref(), src);
                 return Ok(OpOutcome::Failed(why));
             }
@@ -1057,6 +1069,7 @@ fn move_one(
         match ctl.on_conflict(dest) {
             ConflictAction::Skip => {
                 acc.skipped += 1;
+                ctl.on_line(Mark::Skipped, src);
                 return Ok(Step::Skipped);
             }
             ConflictAction::Cancel => return Ok(Step::Cancelled),
@@ -1193,6 +1206,7 @@ fn relocate(
         }
         Err(e) => return Err(e),
     }
+    ctl.on_line(Mark::Done, src);
     if replaced {
         acc.overwritten += 1;
     }

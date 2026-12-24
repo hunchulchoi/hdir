@@ -2014,6 +2014,13 @@ pub struct App {
     resolving: Vec<(JobId, Receiver<tasks::Real>)>,
     /// A question that opened by itself ignores keys for this long.
     pub ask_guard: Duration,
+    /// A job this old opens its window by itself (`None`: never).
+    pub job_window_after: Option<Duration>,
+    /// The job window and the lines of the jobs (`app/jobwin_glue.rs`).
+    jobwin: jobwin_glue::State,
+    /// Test hook: called after every chunk a local copy writes.
+    #[cfg(test)]
+    copy_hook: Option<crate::job::ChunkHook>,
     ask_ignore_until: Option<Instant>,
     /// A question nobody asked for opens by itself once no key has come for
     /// this long on a calm screen (`None`: never).
@@ -2655,6 +2662,10 @@ impl App {
             quit_problems: Vec::new(),
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
+            job_window_after: None,
+            jobwin: Default::default(),
+            #[cfg(test)]
+            copy_hook: None,
             ask_ignore_until: None,
             ask_idle: None,
             last_input: None,
@@ -3078,7 +3089,8 @@ impl App {
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
-        items.push(crate::i18n::t("작업 목록 (Alt+J)", "Job list (Alt+J)").to_string());
+        let keys = self.jobs_keys();
+        items.push(crate::tr!("작업 목록 ({keys})", "Job list ({keys})"));
         items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         items.push(
@@ -4615,7 +4627,7 @@ impl App {
     ) {
         // a full line keeps the page and its plan: nothing is thrown away
         if self.queue.is_full() {
-            self.status = Some(line_full());
+            self.status = Some(self.line_full());
             return;
         }
         let at = |root: &Path, rel: &Path| {
@@ -6493,7 +6505,7 @@ impl App {
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     MENU_JUMP => self.panel_action(Action::FileJump),
                     MENU_DIRJUMP => self.panel_action(Action::DirJump),
-                    MENU_JOBS => self.panel_action(Action::JobList),
+                    MENU_JOBS => self.open_job_list(),
                     MENU_ALIASES => self.panel_action(Action::Aliases),
                     MENU_PALETTE => {
                         self.panel_action(Action::CommandPalette);
@@ -6805,6 +6817,10 @@ impl App {
         }
         if self.dialog.is_some() {
             self.handle_dialog_key(key);
+            return;
+        }
+        if self.jobwin.is_open() {
+            self.job_window_key(key);
             return;
         }
         if self.server_ui.form.is_some() {
@@ -7899,10 +7915,13 @@ impl App {
                     .and_then(|r| self.queue.get(r.0))
                     .filter(|j| j.asking && j.state == tasks::State::Running)
                     .map(|j| j.id);
+                let on = self.list_ids().get(cur).map(|r| r.0);
                 self.close_job_list();
                 if let Some(id) = asking {
                     self.ask_wanted = Some(id);
                     self.open_pending_conflict();
+                } else if let Some(id) = on {
+                    self.show_job_window(id);
                 }
                 return;
             }
@@ -7963,6 +7982,11 @@ impl App {
             self.status = Some(told.into());
             return;
         }
+        self.cancel_job_by_id(id);
+    }
+
+    /// Cancel the job with this id, waiting or running.
+    fn cancel_job_by_id(&mut self, id: JobId) {
         if self.cancel_beside(id) {
             return;
         }
@@ -9208,7 +9232,7 @@ impl App {
                     job.cancelling = true;
                     let mut told = crate::i18n::t("취소 중…", "Cancelling…").to_string();
                     if self.beside().iter().any(|b| !b.cancelling) {
-                        let keys = self.job_list_keys();
+                        let keys = self.jobs_keys();
                         told.push_str(&crate::tr!(
                             " 다른 작업은 작업 목록({keys})에서 취소",
                             " Cancel the other jobs in the job list ({keys})"
@@ -9222,7 +9246,11 @@ impl App {
                     self.panel_action(Action::Parent);
                 }
             }
-            Action::JobList => self.open_job_list(),
+            Action::JobList => {
+                if !self.show_hidden_job_window() {
+                    self.open_job_list();
+                }
+            }
             Action::GoHome => self.go_home(),
             Action::GoToPath => self.open_go_to_path(),
             Action::Properties => {
@@ -10407,6 +10435,8 @@ impl App {
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let dest_bg = dest.clone();
+        let lines = crate::job_window::Sink::default();
+        let lines_bg = lines.clone();
         let started = std::thread::Builder::new()
             .name("hdir-pack".into())
             .spawn(move || {
@@ -10416,13 +10446,25 @@ impl App {
                     kind,
                     overwrite,
                     &cancel_bg,
-                    |_, _| {},
+                    {
+                        let mut last = String::new();
+                        move |name: &str, _| {
+                            if name != last {
+                                lines_bg.push(
+                                    crate::job_window::Mark::Done,
+                                    std::path::Path::new(name),
+                                );
+                                last = name.to_string();
+                            }
+                        }
+                    },
                 );
                 let _ = tx.send(res);
             });
         match started {
             Ok(_) => {
                 let row = self.beside_row(crate::platform::shown(&dest));
+                self.watch_pack(row.id, lines);
                 self.pack = Some(PackJob {
                     row,
                     cancel,
@@ -13249,7 +13291,7 @@ impl App {
     /// Put a confirmed job in the line; it starts now when nothing is ahead.
     fn enqueue(&mut self, mut plan: Plan) -> Option<JobId> {
         if self.queue.is_full() {
-            self.status = Some(line_full());
+            self.status = Some(self.line_full());
             return None;
         }
         let at = self.panels_at();
@@ -13310,7 +13352,7 @@ impl App {
                 "대기열에 넣음: {name} (앞에 {}개, 대기 {n}번째) · 목록 {}",
                 "Queued: {name} ({} ahead, waiting #{n}) · list {}",
                 e.ahead,
-                self.job_list_keys()
+                self.jobs_keys()
             ));
         }
         Some(e.id)
@@ -13406,16 +13448,7 @@ impl App {
         if self.job_list.is_some() {
             return crate::i18n::t("목록 줄에서 Enter", "Enter on its row").into();
         }
-        let by_leader = |ctx| {
-            let lead = *self.settings.leader.keys.first()?;
-            let menu = self.settings.leader.menu_for(ctx)?;
-            let path = menu.path_to(crate::leader::Cmd::Action(Action::JobList))?;
-            let keys: Vec<String> = std::iter::once(lead)
-                .chain(path)
-                .map(String::from)
-                .collect();
-            Some(keys.join(" "))
-        };
+        let by_leader = |ctx| self.leader_path_to_jobs(ctx);
         match self.leader_view() {
             Some(ctx @ (Context::Panel | Context::Trash)) => {
                 by_leader(ctx).unwrap_or_else(|| self.job_list_keys())
@@ -13426,6 +13459,25 @@ impl App {
                 crate::tr!("Esc 후 {keys}", "Esc, then {keys}")
             }),
         }
+    }
+
+    /// The leader menu's keys to the job list in `ctx`, where it has them.
+    fn leader_path_to_jobs(&self, ctx: Context) -> Option<String> {
+        let lead = *self.settings.leader.keys.first()?;
+        let menu = self.settings.leader.menu_for(ctx)?;
+        let path = menu.path_to(crate::leader::Cmd::Action(Action::JobList))?;
+        let keys: Vec<String> = std::iter::once(lead)
+            .chain(path)
+            .map(String::from)
+            .collect();
+        Some(keys.join(" "))
+    }
+
+    /// The keys to the job list from the panels, for messages: the leader
+    /// menu's, or the bound key where the menu has none.
+    fn jobs_keys(&self) -> String {
+        self.leader_path_to_jobs(Context::Panel)
+            .unwrap_or_else(|| self.job_list_keys())
     }
 
     /// The status line with the waiting-question notice: a fresh message
@@ -13513,9 +13565,10 @@ impl App {
                 .filter_map(|id| self.queue.get(*id))
                 .map(|j| format!("{} → {}", j.meta.from, j.meta.to))
                 .collect();
+            let keys = self.jobs_keys();
             let mut status = crate::tr!(
-                "서버 연결이 끊겨 대기 작업 {}개가 실패함 (Alt+J)",
-                "Connection lost: {} waiting jobs failed (Alt+J)",
+                "서버 연결이 끊겨 대기 작업 {}개가 실패함 ({keys})",
+                "Connection lost: {} waiting jobs failed ({keys})",
                 failed.len()
             );
             if !held.is_empty() {
@@ -13578,8 +13631,12 @@ impl App {
         match what {
             What::Local { spec, expect } => {
                 let expect = checked(expect);
+                #[cfg(test)]
+                let hook = self.copy_hook.clone();
+                #[cfg(not(test))]
+                let hook = None;
                 let h = if expect.is_empty() {
-                    JobHandle::spawn(spec)
+                    JobHandle::spawn_with(spec, hook)
                 } else {
                     JobHandle::spawn_checked(spec, expect)
                 };
@@ -13960,9 +14017,11 @@ impl App {
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
+        let window = self.tick_job_window();
         let asking = self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
-        job || asking
+        job || window
+            || asking
             || loaded
             || task
             || preview
@@ -14865,6 +14924,13 @@ impl App {
         if events.is_empty() {
             return false;
         }
+        if events.iter().any(|e| matches!(e, JobEvent::Started { .. })) {
+            let id = job.id;
+            self.job_began(id);
+        }
+        let Some(job) = self.job.as_mut() else {
+            return false;
+        };
         let mut finished = None;
         for ev in &events {
             job.view.apply(ev);
@@ -15069,6 +15135,7 @@ impl App {
             self.cron_form.is_some(),
             self.cron_full(),
             self.git_full(),
+            self.jobwin.is_open(),
         ]
         .iter()
         .rev()
@@ -15086,7 +15153,8 @@ impl App {
     /// Ask a job's question once nothing else has the keyboard. Until then
     /// the worker waits (it can still be cancelled) and the UI goes on.
     fn open_pending_conflict(&mut self) {
-        if !self.calm() || !self.running {
+        // the job window does not hold a question back
+        if self.windows_in_the_way() & !jobwin_glue::WINDOW_BIT != 0 || !self.running {
             return;
         }
         let Some(id) = self.job.as_ref().map(|j| j.id) else {
@@ -15096,7 +15164,9 @@ impl App {
         // confirmed, and for any other job once the user pauses
         let wanted = self.ask_wanted == Some(id);
         let paused = !wanted && self.ask_fresh != Some(id);
-        if paused && !self.paused_for_a_question() {
+        // with its window up the user is looking at this job: no wait
+        let watched = self.jobwin.shows(id) && !self.ask_put_aside;
+        if paused && !watched && !self.paused_for_a_question() {
             return;
         }
         if (self.pending_conflict.is_some() || self.pending_large.is_some()) && !wanted {
@@ -15309,7 +15379,7 @@ impl App {
         // never next to another job, and never waiting in line: it is asked
         // for when nothing else runs or waits
         if self.busy() {
-            self.status = Some(perm_busy_msg());
+            self.status = Some(self.perm_busy_msg());
             return;
         }
         let names = self.selected_or_current();
@@ -15377,7 +15447,7 @@ impl App {
     /// own.
     fn run_permanent_delete(&mut self, targets: Vec<PermTarget>, asked: &[JobId]) {
         if self.busy() || self.quitting {
-            self.status = Some(perm_busy_msg());
+            self.status = Some(self.perm_busy_msg());
             return;
         }
         let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
@@ -15402,7 +15472,7 @@ impl App {
         if self.job.as_ref().is_none_or(|j| j.kind != JobKind::Delete) {
             let removed = self.queue.drop_waiting();
             if removed > 0 {
-                self.status = Some(perm_busy_msg());
+                self.status = Some(self.perm_busy_msg());
             }
         }
     }
@@ -17187,6 +17257,7 @@ impl App {
             );
             crate::palette::render(frame, p, &self.theme, &hint);
         }
+        self.draw_job_window(frame);
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
@@ -17238,15 +17309,6 @@ fn purge_verified(store: &dyn TrashBackend, wanted: &[TrashEntry]) -> PurgeRepor
             ..Default::default()
         },
     }
-}
-
-/// The status when the line is full.
-fn line_full() -> String {
-    crate::i18n::t(
-        "작업 대기열이 가득 참 (Alt+J로 목록 확인)",
-        "The job line is full (Alt+J lists the jobs)",
-    )
-    .into()
 }
 
 /// What is added to a job's end when the deletes and moves waiting behind it
@@ -17421,13 +17483,6 @@ impl Listed {
     }
 }
 
-fn perm_busy_msg() -> String {
-    crate::tr!(
-        "다른 작업이 진행 중이거나 대기 중이라 영구 삭제를 하지 않음 · 끝난 뒤 다시 (Alt+J 작업 목록)",
-        "Not deleting for good: another job is running or waiting · try again when it is done (Alt+J lists jobs)"
-    )
-}
-
 fn perm_checking_msg() -> String {
     crate::tr!(
         "대상 확인 중… 잠시 뒤에 다시 누르세요",
@@ -17574,6 +17629,7 @@ mod fail_glue;
 mod fetch_glue;
 mod goto_glue;
 mod hangul_glue;
+mod jobwin_glue;
 use crate::fail_box::Failure;
 use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
@@ -18175,7 +18231,7 @@ mod tests {
                 "열 구성 전환 (Ctrl+L)",
                 "파일 점프 (Ctrl+P)",
                 "폴더 점프 (Alt+Z)",
-                "작업 목록 (Alt+J)",
+                "작업 목록 (\\ w)",
                 "별칭 관리 (Alt+A)",
                 "명령 팔레트 (Ctrl+E)",
                 "영구 삭제 (Shift+F8)",
@@ -24501,7 +24557,7 @@ mod tests {
             app.open_main_menu();
             let items = menu_items(&app);
             assert!(items[MENU_DIRJUMP].contains("Alt+Z"), "{items:?}");
-            assert!(items[MENU_JOBS].contains("Alt+J"), "{items:?}");
+            assert!(items[MENU_JOBS].contains("\\ w"), "{items:?}");
             for _ in 0..MENU_DIRJUMP {
                 press(&mut app, KeyCode::Down);
             }
@@ -44544,7 +44600,7 @@ mod tests {
             assert_eq!(Action::from_name("job_list"), Some(Action::JobList));
             let (_t, mut app) = fixture();
             press(&mut app, KeyCode::F(9));
-            assert!(menu_items(&app)[MENU_JOBS].contains("Alt+J"));
+            assert!(menu_items(&app)[MENU_JOBS].contains("\\ w"));
             for _ in 0..MENU_JOBS {
                 press(&mut app, KeyCode::Down);
             }
@@ -44635,7 +44691,7 @@ mod tests {
             assert!(!cancel.load(Ordering::Relaxed));
             let told = app.status.clone().unwrap();
             assert!(
-                told.contains("작업 목록") && told.contains("Alt+J"),
+                told.contains("작업 목록") && told.contains("\\ w"),
                 "{told}"
             );
             // nothing left to stop there: no hint
@@ -50939,6 +50995,9 @@ mod tests {
 
     #[path = "ask_tests.rs"]
     mod ask_modal;
+
+    #[path = "jobwin_tests.rs"]
+    mod job_window;
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;

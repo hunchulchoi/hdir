@@ -38,6 +38,7 @@
 //! move is a rename. Progress is per item, sized up front (`du -sk` on the
 //! host, a walk locally).
 
+use crate::job_window::Mark;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -3803,6 +3804,7 @@ fn try_rsync_with_bin(
         .map(|(_, s)| s.clone())
         .collect();
     for s in &done_sources {
+        ctl.on_line(Mark::Done, s);
         ctl.on_item_done(s);
     }
     match outcome {
@@ -3952,18 +3954,24 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             &mut r,
         ) {
             Step::Done => {
+                ctl.on_line(Mark::Done, &src);
                 r.copied += 1;
                 r.done_sources.push(src.clone());
             }
             Step::Skipped(w) => {
+                ctl.on_line(Mark::Skipped, &src);
                 r.skipped += 1;
                 r.warnings.extend(w);
             }
             Step::Partial(w) => {
+                ctl.on_line(Mark::Failed, &src);
                 r.partial += 1;
                 r.warnings.push(w);
             }
             Step::Stop(o) => {
+                if matches!(o, OpOutcome::Failed(_)) {
+                    ctl.on_line(Mark::Failed, &src);
+                }
                 r.outcome = o;
                 break;
             }
@@ -5219,6 +5227,84 @@ mod tests {
     }
 
     const STAGE: &str = "/dst/.hdir-xfer.ABC123";
+
+    /// What the job window would list for `s`, run by the real job worker;
+    /// every question is answered "skip".
+    fn lines_of(s: TransferSpec) -> Vec<(Mark, PathBuf)> {
+        let h = crate::job::JobHandle::spawn_transfer(s);
+        let start = std::time::Instant::now();
+        loop {
+            for ev in h.try_events() {
+                match ev {
+                    crate::job::JobEvent::Conflict { .. } => h.answer(ConflictAnswer::Skip),
+                    crate::job::JobEvent::Finished { .. } => {
+                        let batch = h.lines().take();
+                        return batch.lines.into_iter().map(|l| (l.mark, l.path)).collect();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(start.elapsed().as_secs() < 60, "timeout");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn upload_of(t: &Path, names: &[&str], f: &Arc<FakeCmd>) -> TransferSpec {
+        spec(
+            JobKind::Copy,
+            Side::Local,
+            t,
+            names,
+            Side::Remote(session(Arc::clone(f))),
+            &p("/dst"),
+        )
+    }
+
+    #[test]
+    fn lines_of_an_upload_say_sent_and_skipped() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a b '한글'"), "12345").unwrap();
+        fs::write(t.path().join("there"), "1").unwrap();
+        let f = host(&[], &["/dst/there"], "");
+        assert_eq!(
+            lines_of(upload_of(t.path(), &["a b '한글'", "there"], &f)),
+            [
+                (Mark::Done, t.path().join("a b '한글'")),
+                (Mark::Skipped, t.path().join("there")),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_of_an_upload_that_breaks_say_failed() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a"), "12345").unwrap();
+        let f = FakeCmd::new(|a| {
+            if a[0] == "pipe" {
+                return crate::testutil::fail(1, "connection lost");
+            }
+            answer(remote_cmd(a).unwrap_or_default(), &[], &[], "")
+        });
+        assert_eq!(
+            lines_of(upload_of(t.path(), &["a"], &f)),
+            [(Mark::Failed, t.path().join("a"))]
+        );
+    }
+
+    #[test]
+    fn lines_of_a_download_say_received() {
+        let t = tempfile::tempdir().unwrap();
+        let f = host(&[], &[], "1\x000\x00");
+        let s = spec(
+            JobKind::Copy,
+            Side::Remote(session(Arc::clone(&f))),
+            &p("/srv"),
+            &["a"],
+            Side::Local,
+            t.path(),
+        );
+        assert_eq!(lines_of(s), [(Mark::Done, p("/srv/a"))]);
+    }
 
     #[test]
     fn folders_already_in_the_destination_are_not_sized_first() {
@@ -10318,6 +10404,7 @@ mod rsync_transfer_tests {
         progress_bytes: u64,
         progress_paths: Vec<PathBuf>,
         items_done: Vec<PathBuf>,
+        lines: Vec<(Mark, PathBuf)>,
     }
 
     impl TestCtl {
@@ -10327,6 +10414,7 @@ mod rsync_transfer_tests {
                 progress_bytes: 0,
                 progress_paths: Vec::new(),
                 items_done: Vec::new(),
+                lines: Vec::new(),
             }
         }
     }
@@ -10338,6 +10426,9 @@ mod rsync_transfer_tests {
         }
         fn on_item_done(&mut self, src: &Path) {
             self.items_done.push(src.to_path_buf());
+        }
+        fn on_line(&mut self, mark: Mark, path: &Path) {
+            self.lines.push((mark, path.to_path_buf()));
         }
         fn on_conflict(&mut self, _: &Path) -> ConflictAction {
             ConflictAction::Skip
@@ -10442,6 +10533,11 @@ mod rsync_transfer_tests {
         assert_eq!(rep.copied, 1);
         assert_eq!(rep.done_sources, vec![PathBuf::from("/srv/proj/keep.txt")]);
         assert_eq!(ctl.progress_bytes, 100);
+        assert_eq!(
+            ctl.lines,
+            vec![(Mark::Done, PathBuf::from("/srv/proj/keep.txt"))],
+            "lines: rsync names what arrived"
+        );
         assert_eq!(
             ctl.progress_paths,
             vec![PathBuf::from("/srv/proj/keep.txt")]

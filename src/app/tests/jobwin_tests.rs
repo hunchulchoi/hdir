@@ -1,0 +1,635 @@
+//! HDIR-336: a job that takes a while opens a window of its own.
+
+use super::*;
+use crate::i18n::{Lang, with_lang};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const GUARD: u64 = 400;
+const AFTER: u64 = 500;
+
+thread_local! {
+    static NOW_MS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn advance(ms: u64) {
+    NOW_MS.with(|n| n.set(n.get() + ms));
+}
+
+fn fake_mono() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+}
+
+fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !ok(app) {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Holds the worker inside its first chunk until opened (or dropped).
+struct Gate {
+    open: Arc<AtomicBool>,
+    reached: Arc<AtomicBool>,
+}
+
+impl Gate {
+    fn hook(app: &mut App) -> Gate {
+        let gate = Gate {
+            open: Arc::default(),
+            reached: Arc::default(),
+        };
+        let (open, reached) = (gate.open.clone(), gate.reached.clone());
+        app.copy_hook = Some(Arc::new(move |_| {
+            reached.store(true, Ordering::SeqCst);
+            while !open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+        gate
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn timed() -> (TempDir, App) {
+    let (tmp, mut app) = fixture_job();
+    app.mono = fake_mono;
+    app.ask_guard = Duration::from_millis(GUARD);
+    app.ask_idle = Some(Duration::from_secs(1));
+    app.job_window_after = Some(Duration::from_millis(AFTER));
+    (tmp, app)
+}
+
+fn copy(app: &mut App, name: &str) {
+    let i = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap();
+    app.panels[0].cursor = i;
+    press(app, KeyCode::Char(' '));
+    press(app, KeyCode::F(5));
+    press(app, KeyCode::Enter);
+}
+
+/// A copy of a.txt held in the middle.
+fn held() -> (TempDir, App, Gate) {
+    let (tmp, mut app) = timed();
+    let gate = Gate::hook(&mut app);
+    copy(&mut app, "a.txt");
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !gate.reached.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < end,
+            "the worker never got there"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+    (tmp, app, gate)
+}
+
+fn open_window(app: &mut App) {
+    advance(AFTER);
+    app.tick();
+    assert!(app.job_window().is_some(), "the window is open");
+}
+
+/// Past the guard of a window that just opened.
+fn settled(app: &mut App) {
+    open_window(app);
+    advance(GUARD + 1);
+}
+
+fn cancelling(app: &App) -> bool {
+    app.job.as_ref().is_some_and(|j| j.cancelling)
+}
+
+fn end(app: &mut App, gate: &Gate) {
+    gate.release();
+    app.dialog = None;
+    wait_idle(app);
+    app.tick();
+}
+
+fn leader_w(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('w'));
+}
+
+#[test]
+fn the_window_opens_after_half_a_second_and_not_before() {
+    let (_t, mut app, gate) = held();
+    advance(AFTER - 1);
+    app.tick();
+    assert_eq!(app.job_window(), None);
+    advance(1);
+    app.tick();
+    assert_eq!(app.job_window(), Some(1));
+    let text = draw_text(&mut app, 80, 24);
+    assert!(text.contains("a.txt") && text.contains("x·Del"), "{text}");
+    end(&mut app, &gate);
+}
+
+#[test]
+fn a_quick_job_never_opens_it() {
+    let (_t, mut app) = timed();
+    copy(&mut app, "a.txt");
+    wait_idle(&mut app);
+    advance(AFTER * 4);
+    app.tick();
+    assert_eq!(app.job_window(), None);
+}
+
+#[test]
+fn esc_hides_the_window_and_the_job_goes_on() {
+    let (tmp, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.job_window(), None);
+    advance(AFTER * 4);
+    app.tick();
+    assert_eq!(app.job_window(), None, "the same job does not reopen it");
+    assert!(!cancelling(&app));
+    end(&mut app, &gate);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+        "A"
+    );
+}
+
+#[test]
+fn a_second_esc_right_after_does_not_cancel() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    for _ in 0..5 {
+        advance(GUARD - 1);
+        press(&mut app, KeyCode::Esc);
+        assert!(!cancelling(&app));
+    }
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    assert!(cancelling(&app), "a later Esc on the panel still cancels");
+    end(&mut app, &gate);
+}
+
+#[test]
+fn x_and_del_cancel_the_job() {
+    for key in [KeyCode::Char('x'), KeyCode::Delete] {
+        let (tmp, mut app, gate) = held();
+        settled(&mut app);
+        press(&mut app, key);
+        assert!(cancelling(&app), "{key:?}");
+        assert!(app.job_window().is_some(), "until the job is over");
+        end(&mut app, &gate);
+        assert_eq!(app.job_window(), None);
+        assert!(!tmp.path().join("dst/a.txt").exists());
+    }
+}
+
+#[test]
+fn keys_typed_ahead_do_nothing_in_a_window_that_just_opened() {
+    let (_t, mut app, gate) = held();
+    open_window(&mut app);
+    for key in [KeyCode::Char('x'), KeyCode::Delete, KeyCode::Esc] {
+        advance(GUARD - 1);
+        press(&mut app, key);
+        assert!(!cancelling(&app), "{key:?}");
+        assert!(app.job_window().is_some(), "{key:?}");
+    }
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(cancelling(&app));
+    end(&mut app, &gate);
+}
+
+#[test]
+fn it_waits_for_keys_to_stop() {
+    let (_t, mut app, gate) = held();
+    for _ in 0..4 {
+        advance(GUARD - 100);
+        press(&mut app, KeyCode::Down);
+        app.tick();
+        assert_eq!(app.job_window(), None, "keys are still coming");
+    }
+    advance(GUARD);
+    app.tick();
+    assert!(app.job_window().is_some());
+    end(&mut app, &gate);
+}
+
+#[test]
+fn never_over_an_input_a_menu_or_the_job_list() {
+    let (_t, mut app, gate) = held();
+    for (open, close) in [
+        (vec![KeyCode::F(7)], KeyCode::Esc),
+        (vec![KeyCode::Char('\\')], KeyCode::Esc),
+        (vec![KeyCode::F(9)], KeyCode::Esc),
+        (vec![KeyCode::Char('\\'), KeyCode::Char('w')], KeyCode::Esc),
+    ] {
+        for k in &open {
+            press(&mut app, *k);
+        }
+        advance(AFTER * 4);
+        app.tick();
+        assert_eq!(app.job_window(), None, "{open:?}");
+        press(&mut app, close);
+    }
+    advance(AFTER);
+    app.tick();
+    assert!(app.job_window().is_some());
+    end(&mut app, &gate);
+}
+
+#[test]
+fn leader_w_opens_a_hidden_window_again() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    advance(GUARD + 1);
+    leader_w(&mut app);
+    assert_eq!(app.job_window(), Some(1));
+    assert!(app.job_list.is_none());
+    // from the window, w is the list of jobs
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('w'));
+    assert!(app.job_list.is_some() && app.job_window().is_none());
+    // Enter on the running job's row opens the window too
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.job_window(), Some(1));
+    end(&mut app, &gate);
+}
+
+#[test]
+fn a_window_that_never_opened_leaves_leader_w_to_the_list() {
+    let (_t, mut app, gate) = held();
+    leader_w(&mut app);
+    assert!(app.job_list.is_some());
+    assert_eq!(app.job_window(), None);
+    end(&mut app, &gate);
+}
+
+#[test]
+fn scrolling_up_stops_following_and_end_or_g_resumes() {
+    for resume in [KeyCode::End, KeyCode::Char('G')] {
+        let (_t, mut app, gate) = held();
+        settled(&mut app);
+        let sink = app.job.as_ref().unwrap().handle.lines();
+        for i in 0..100 {
+            sink.push(
+                crate::job_window::Mark::Done,
+                Path::new(&format!("n{i:03}")),
+            );
+        }
+        advance(200);
+        app.tick();
+        assert!(draw_text(&mut app, 80, 24).contains("n099"));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::PageUp);
+        assert!(!draw_text(&mut app, 80, 24).contains("n099"));
+        press(&mut app, resume);
+        assert!(draw_text(&mut app, 80, 24).contains("n099"), "{resume:?}");
+        end(&mut app, &gate);
+    }
+}
+
+#[test]
+fn it_closes_by_itself_when_all_went_well_and_the_status_keeps_the_result() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    end(&mut app, &gate);
+    assert_eq!(app.job_window(), None);
+    assert!(app.fail_box.is_empty());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains('1'), "{status}");
+    // an Esc meant for the window that just went
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failure_closes_it_and_the_failure_window_lists_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mut app, gate) = held();
+    settled(&mut app);
+    let dst = tmp.path().join("dst");
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o500)).unwrap();
+    end(&mut app, &gate);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(app.job_window(), None);
+    assert!(app.fail_box_visible(), "{:?}", app.status);
+}
+
+#[test]
+fn a_failure_opens_a_hidden_window_once() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let sink = app.job.as_ref().unwrap().handle.lines();
+    sink.push(crate::job_window::Mark::Failed, Path::new("bad 1"));
+    advance(GUARD + 1);
+    app.tick();
+    assert!(
+        app.job_window().is_some(),
+        "a failure is worth another look"
+    );
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Esc);
+    sink.push(crate::job_window::Mark::Failed, Path::new("bad 2"));
+    advance(AFTER * 4);
+    app.tick();
+    assert_eq!(app.job_window(), None, "only once");
+    end(&mut app, &gate);
+}
+
+#[test]
+fn the_jobs_question_opens_over_the_window() {
+    let (tmp, mut app) = timed();
+    fs::write(tmp.path().join("dst/b.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    let gate = Gate::hook(&mut app);
+    for name in ["a.txt", "b.txt"] {
+        let i = app.panels[0]
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        app.panels[0].cursor = i;
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "held", |_| gate.reached.load(Ordering::SeqCst));
+    settled(&mut app);
+    gate.release();
+    tick_until(&mut app, "asks", |a| {
+        matches!(a.dialog, Some((_, PendingAction::Conflict)))
+    });
+    assert!(app.job_window().is_some(), "still open underneath");
+    // typed ahead of the question: it does not cancel the job
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_some() && !cancelling(&app));
+    advance(GUARD + 1);
+    press(&mut app, KeyCode::Char('s'));
+    wait_idle(&mut app);
+    app.tick();
+    assert_eq!(app.job_window(), None);
+}
+
+#[test]
+fn the_config_turns_auto_open_off() {
+    let (_t, mut app, gate) = held();
+    let cfg = config_with("job_window = false\n");
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    advance(AFTER * 4);
+    app.tick();
+    assert_eq!(app.job_window(), None);
+    // by hand it still opens
+    leader_w(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.job_window(), Some(1));
+    end(&mut app, &gate);
+}
+
+#[test]
+fn an_archive_being_made_opens_it_with_what_is_unknown_blank() {
+    with_lang(Lang::En, || {
+        let (tmp, mut app) = timed();
+        let dest = tmp.path().join("out.zip");
+        app.start_pack(
+            vec![tmp.path().join("src/a.txt")],
+            dest,
+            crate::archive::Kind::Zip,
+            false,
+        );
+        // its end is not looked at until the next tick
+        advance(AFTER);
+        app.tick_job_window();
+        assert!(app.job_window().is_some());
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("out.zip"), "{text}");
+        assert!(!text.contains('%') && !text.contains("B/s"), "{text}");
+        tick_until(&mut app, "packed", |a| a.pack.is_none());
+        app.tick();
+        assert_eq!(app.job_window(), None);
+    });
+}
+
+#[test]
+fn a_permanent_delete_opens_it_and_lists_what_went() {
+    with_lang(Lang::En, || {
+        let (tmp, mut app) = timed();
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
+        app.perm_delete_hook = Some(Arc::new(move |p| {
+            while p.ends_with("b.txt") && !gate.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+        // spelled as the panel does: the temp folder may be behind a link
+        let root = crate::platform::canonicalize(&tmp.path().join("src")).unwrap();
+        let targets = ["a.txt", "b.txt"]
+            .map(|n| crate::permdel::Target {
+                path: root.join(n),
+                kind: crate::permdel::Kind::File,
+                record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real())
+                    .ok(),
+                listing_stale: false,
+            })
+            .to_vec();
+        app.run_permanent_delete(targets, &[]);
+        assert!(app.job.is_some(), "it started at once, through the line");
+        app.tick();
+        advance(AFTER);
+        tick_until(&mut app, "a.txt gone", |_| {
+            !tmp.path().join("src/a.txt").exists()
+        });
+        advance(200);
+        app.tick();
+        assert!(app.job_window().is_some());
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("deleted") && text.contains("a.txt"), "{text}");
+        open.store(true, Ordering::SeqCst);
+        wait_idle(&mut app);
+        app.tick();
+        assert_eq!(app.job_window(), None);
+    });
+}
+
+#[test]
+fn the_program_opens_it_after_half_a_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let args = vec![tmp.path().as_os_str().to_owned()];
+    let crate::startup::Prepared::Run(launch) = crate::startup::prepare(args, false) else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        launch.app.job_window_after,
+        Some(Duration::from_millis(500))
+    );
+}
+
+// --- the status texts that name the job list's key (coordinator's addition)
+
+#[test]
+fn a_queued_job_names_the_leader_path_to_the_list() {
+    let (_t, mut app, gate) = held();
+    copy(&mut app, "b.txt");
+    let status = app.status.clone().unwrap();
+    assert!(
+        status.contains("\\ w") && !status.contains("Alt+J"),
+        "{status}"
+    );
+    end(&mut app, &gate);
+}
+
+#[test]
+fn the_menu_item_follows_the_users_keys() {
+    for (cfg, want) in [
+        ("", "\\ w"),
+        ("[keys]\nleader_key = \";\"\n", "; w"),
+        ("[keys]\nleader_key = \"none\"\n", "Alt+J"),
+        (
+            "[keys]\nleader_key = \"none\"\n[keys.bind]\njob_list = [\"Ctrl+B\"]\n",
+            "Ctrl+B",
+        ),
+    ] {
+        let (_t, mut app) = fixture_job();
+        let cfg_dir = config_with(cfg);
+        app.configure(Some(cfg_dir.path().to_path_buf()), Some("truecolor"));
+        press(&mut app, KeyCode::F(9));
+        let item = app.menu.as_ref().unwrap().menu.items[MENU_JOBS].clone();
+        assert!(item.ends_with(&format!("({want})")), "{cfg:?}: {item}");
+    }
+}
+
+#[test]
+fn a_full_line_and_a_refused_delete_name_the_same_key() {
+    let (_t, mut app) = fixture_job();
+    let cfg = config_with("[keys]\nleader_key = \";\"\n");
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    for text in [app.line_full(), app.perm_busy_msg()] {
+        assert!(text.contains("; w") && !text.contains("Alt+J"), "{text}");
+    }
+}
+
+#[test]
+fn a_question_put_aside_is_named_in_the_window() {
+    let (_t, mut app, gate) = held();
+    settled(&mut app);
+    app.pending_conflict = Some(PathBuf::from("x"));
+    app.ask_put_aside = true;
+    let text = draw_text(&mut app, 80, 24);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("│ 작업 #1이 덮어쓸지 묻고 있음: Esc 후 \\ w")),
+        "{text}"
+    );
+    app.pending_conflict = None;
+    end(&mut app, &gate);
+}
+
+#[test]
+fn a_copy_started_by_a_key_shows_its_speed() {
+    let (tmp, mut app) = timed();
+    fs::write(tmp.path().join("src/big.bin"), vec![7u8; 8 << 20]).unwrap();
+    app.panels[0].reload();
+    let open = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(AtomicBool::new(false));
+    let chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (o, r) = (open.clone(), reached.clone());
+    app.copy_hook = Some(Arc::new(move |_| {
+        if chunks.fetch_add(1, Ordering::SeqCst) == 1 {
+            r.store(true, Ordering::SeqCst);
+            while !o.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }));
+    let gate = Gate {
+        open,
+        reached: reached.clone(),
+    };
+    copy(&mut app, "big.bin");
+    let end_at = std::time::Instant::now() + Duration::from_secs(30);
+    while !reached.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < end_at, "no second chunk");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+    advance(2000);
+    app.tick();
+    assert!(app.job_window().is_some());
+    let text = draw_text(&mut app, 80, 24);
+    assert!(text.contains("B/s"), "{text}");
+    end(&mut app, &gate);
+}
+
+#[test]
+fn a_failed_line_pushed_out_of_the_window_is_still_in_the_failure_window() {
+    let (tmp, mut app) = timed();
+    let open = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(AtomicBool::new(false));
+    let (o, r) = (open.clone(), reached.clone());
+    app.perm_delete_hook = Some(Arc::new(move |p| {
+        if p.ends_with("b.txt") {
+            r.store(true, Ordering::SeqCst);
+            while !o.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }));
+    let gate = Gate {
+        open,
+        reached: reached.clone(),
+    };
+    let root = crate::platform::canonicalize(&tmp.path().join("src")).unwrap();
+    let targets = ["gone '한 글'.txt", "b.txt"]
+        .map(|n| crate::permdel::Target {
+            path: root.join(n),
+            kind: crate::permdel::Kind::File,
+            record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real()).ok(),
+            listing_stale: false,
+        })
+        .to_vec();
+    app.run_permanent_delete(targets, &[]);
+    tick_until(&mut app, "at b.txt", |_| reached.load(Ordering::SeqCst));
+    let sink = app.job.as_ref().unwrap().handle.lines();
+    for i in 0..1500 {
+        sink.push(
+            crate::job_window::Mark::Done,
+            Path::new(&format!("n{i:04}")),
+        );
+    }
+    open_window(&mut app);
+    advance(200);
+    app.tick();
+    let text = draw_text(&mut app, 80, 24);
+    // no failed line is left on screen (a line's word has two spaces after it)
+    assert!(text.contains("n1499") && !text.contains("실패  "), "{text}");
+    assert!(text.contains("실패 1"), "the count keeps it: {text}");
+    end(&mut app, &gate);
+    let listed: Vec<String> = app
+        .fail_box
+        .waiting()
+        .flat_map(|f| f.details.clone())
+        .collect();
+    assert!(
+        listed.iter().any(|d| d.starts_with("gone '한 글'.txt")),
+        "{listed:?}"
+    );
+}
