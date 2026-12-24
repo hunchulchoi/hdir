@@ -718,6 +718,7 @@ pub fn help_sections(km: &Keymap) -> Vec<Section> {
     out.extend([
         rule_section(),
         location_section(),
+        command_line_section(),
         tree_search_section(),
         jump_section(),
         dir_jump_section(),
@@ -736,6 +737,43 @@ pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>) -> Vec<Section> {
     out.extend(leader);
     out.push(log_filter_section());
     out
+}
+
+/// The fixed keys of the `:` line (HDIR-350), for the help page.
+pub(crate) fn command_line_section() -> Section {
+    let rows: [(&str, &str); 6] = [
+        (
+            "Tab",
+            t(
+                "커서의 단어 완성 (경로·PATH 명령·별칭)",
+                "complete the word (path, program, alias)",
+            ),
+        ),
+        (
+            "Tab, Shift+Tab",
+            t(
+                "목록에서 다음 / 이전 이름",
+                "in the list: next / previous name",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "목록: 보이는 이름 고르기 (실행 안 함)",
+                "in the list: take the name (no run)",
+            ),
+        ),
+        (
+            "Esc",
+            t(
+                "목록 닫고 치던 대로 되돌림",
+                "close the list, back to what was typed",
+            ),
+        ),
+        ("↑ ↓", t("이전에 실행한 명령", "commands run before")),
+        ("cd <Tab>", t("폴더만", "folders only")),
+    ];
+    pairs(t("명령줄 (:)", "Command line (:)"), &rows)
 }
 
 /// The list of drives and servers (HDIR-306), for the help pages.
