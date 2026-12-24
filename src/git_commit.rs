@@ -344,9 +344,10 @@ fn after(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_run::Limits;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
+    use crate::gitstat::RunError;
     use crate::gitstat::testgit::{alone, git};
-    use crate::gitstat::{Limits, RunError};
     use std::time::Duration;
 
     fn ask(dir: &Path, args: &[&str]) -> String {
