@@ -210,8 +210,11 @@ fn stamp(m: &fs::Metadata) -> Stamp {
 /// Every folder from `root` down to the one holding `path` is a real folder,
 /// not a link that took its place.
 fn folders_real(root: &Path, path: &Path) -> bool {
+    // Windows: below a folder a name such as `a.` is spelled `\\?\…`
+    let exact_root = crate::platform::exact(root);
+    let at_root = |p: &Path| p == root || cfg!(windows) && crate::platform::exact(p) == exact_root;
     let mut p = path;
-    while p != root {
+    while !at_root(p) {
         let Some(up) = p.parent() else {
             return false;
         };
@@ -221,6 +224,29 @@ fn folders_real(root: &Path, path: &Path) -> bool {
         p = up;
     }
     true
+}
+
+/// `path` from the folder `base` it is in, however each is spelled.
+fn below(base: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = path.strip_prefix(base) {
+        return Some(rest.to_path_buf());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let (base, path) = (
+        crate::platform::shown_path(base),
+        crate::platform::shown_path(path),
+    );
+    path.strip_prefix(base).ok().map(Path::to_path_buf)
+}
+
+/// `path`, noted below `from`, as named below `to`.
+fn renamed(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match below(from, path) {
+        Some(rest) if !rest.as_os_str().is_empty() => crate::platform::exact(&to.join(rest)),
+        _ => to.to_path_buf(),
+    }
 }
 
 /// What stayed of a source after [`delete_copied`].
@@ -252,7 +278,9 @@ fn count_left(path: &Path, root: &Path, left: &mut Stayed) {
     if is_real_dir(path)
         && let Ok(entries) = fs::read_dir(path)
     {
-        let mut entries = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let mut entries = (entries.flatten())
+            .map(|e| crate::platform::join_exact(path, &e.file_name()))
+            .collect::<Vec<_>>();
         if !entries.is_empty() {
             entries.sort();
             for e in entries {
@@ -264,8 +292,8 @@ fn count_left(path: &Path, root: &Path, left: &mut Stayed) {
     left.count += 1;
     if left.names.len() < 3 {
         let base = root.parent().unwrap_or(root);
-        let shown = path.strip_prefix(base).unwrap_or(path);
-        left.names.push(crate::platform::shown(shown));
+        let shown = below(base, path).unwrap_or_else(|| path.to_path_buf());
+        left.names.push(crate::platform::shown(&shown));
     }
 }
 
@@ -1825,10 +1853,7 @@ fn move_path_with(
                     let mut copied = acc.manifest.take().unwrap_or_default();
                     for c in &mut copied {
                         // under its final name now
-                        c.dest = match c.dest.strip_prefix(&tmp) {
-                            Ok(rest) if !rest.as_os_str().is_empty() => dest.join(rest),
-                            _ => dest.to_path_buf(),
-                        };
+                        c.dest = renamed(&c.dest, &tmp, dest);
                     }
                     let missed = missed_as(&acc.missed, &tmp, dest);
                     delete_copied(src, dest, &copied, &missed, remove_fn).map_err(|left| {
@@ -1855,13 +1880,7 @@ fn move_path_with(
 
 /// `missed`, noted under `tmp`, as named under `dest`.
 fn missed_as(missed: &HashSet<PathBuf>, tmp: &Path, dest: &Path) -> HashSet<PathBuf> {
-    missed
-        .iter()
-        .map(|p| match p.strip_prefix(tmp) {
-            Ok(rest) if !rest.as_os_str().is_empty() => dest.join(rest),
-            _ => dest.to_path_buf(),
-        })
-        .collect()
+    missed.iter().map(|p| renamed(p, tmp, dest)).collect()
 }
 
 /// The data was restored/copied to the new place but the old place could not be
