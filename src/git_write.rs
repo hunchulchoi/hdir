@@ -299,9 +299,7 @@ pub fn without_commands(
     commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let mut text = text.to_string();
     for command in &commands {
-        let told = told(command, &repo.top);
-        text = text.replace(command.as_str(), &told);
-        text = without_expanded(&text, command, &told);
+        text = without_command(&text, command, &told(command, &repo.top));
     }
     // the shell may name one line of it, or a word, and it got the name of
     // the file in place of `%f`
@@ -331,14 +329,15 @@ pub fn without_commands(
     Ok(text)
 }
 
-/// `text` with `told` in place of `command` as the shell got it: with the
-/// name of a file for each `%f`.
-fn without_expanded(text: &str, command: &str, told: &str) -> String {
+/// `text` with `told` in place of `command`, as it is written or as the
+/// shell got it: with the name of a file for each `%f`. That may hold
+/// anything, so rather too much is taken out than too little.
+fn without_command(text: &str, command: &str, told: &str) -> String {
     let mut pieces = command.split("%f");
     let first = pieces.next().unwrap_or_default();
     let rest: Vec<&str> = pieces.collect();
     if rest.is_empty() || first.trim().is_empty() {
-        return text.to_string();
+        return text.replace(command, told);
     }
     let (mut out, mut left) = (String::new(), text);
     while let Some(at) = left.find(first) {
@@ -547,6 +546,21 @@ mod tests {
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::gitstat::testgit::git;
     use crate::gitstat::{Done, RunError};
+
+    #[test]
+    fn a_command_is_taken_out_as_the_shell_got_it() {
+        let out = |text: &str, command: &str| without_command(text, command, "<./up>");
+        assert_eq!(out("'./up %f x' failed", "./up %f x"), "'<./up>' failed");
+        assert_eq!(
+            out("./up 'a b' x: 1: ./up 'c' x!", "./up %f x"),
+            "<./up>: 1: <./up>!"
+        );
+        assert_eq!(out("./up 'a' to 'a' x.", "./up %f to %f x"), "<./up>.");
+        // not all of it is there
+        assert_eq!(out("./up 'a' y ./up ", "./up %f x"), "./up 'a' y ./up ");
+        assert_eq!(out("up --k; up --k", "up --k"), "<./up>; <./up>");
+        assert_eq!(out("%f x", "%f x"), "<./up>");
+    }
 
     /// An answer that may not be whole is no "nothing would run".
     #[test]
