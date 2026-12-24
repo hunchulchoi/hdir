@@ -41,6 +41,9 @@ pub struct Package {
     pub pinned: bool,
     /// Whether `id` may go into a command.
     pub usable: bool,
+    /// How many installed versions go by this `id` (dnf's kernels): a
+    /// command naming it is about all of them.
+    pub versions_of_id: usize,
 }
 
 /// The list, and what is to be said about it.
@@ -154,9 +157,10 @@ pub fn dnf_installed_args() -> Vec<String> {
     ])
 }
 
-/// The updates. `strict`: a repository that cannot be read is a failure;
-/// without it dnf leaves one marked `skip_if_unavailable` out and, with
-/// `-q`, says nothing. Never `-y`: no key is imported unasked.
+/// The updates. dnf downloads the metadata that has expired first. `strict`:
+/// a repository that cannot be read is a failure; without it dnf leaves one
+/// marked `skip_if_unavailable` out and, with `-q`, says nothing. Never
+/// `-y`: no key is imported unasked.
 pub fn dnf_check_args(strict: bool) -> Vec<String> {
     let mut a = words(&["dnf", "-q"]);
     if strict {
@@ -173,15 +177,14 @@ pub fn valid_apt_name(id: &str) -> bool {
         Some((n, a)) => (n, Some(a)),
         None => (id, None),
     };
-    id.len() <= MAX_FIELD
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
-        && arch.is_none_or(|a| {
-            !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+    // no `_`: apt reads a last `_`, `-` or `+` as what to do
+    let part = |p: &str, others: &[u8]| {
+        p.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !p.ends_with('-')
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || others.contains(&b))
+    };
+    id.len() <= MAX_FIELD && part(name, b"+.-") && arch.is_none_or(|a| part(a, b"-"))
 }
 
 /// Whether `id` (`name.arch`) may go into a `dnf` command.
@@ -217,8 +220,12 @@ pub fn parse_apt_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
         .map(|r| r[3]);
     let packages: Vec<Package> = rows
         .iter()
-        // a trigger still to run is an installed package all the same
-        .filter(|r| matches!(r[0], "installed" | "triggers-pending" | "triggers-awaited"))
+        // a trigger still to run is an installed package all the same, and a
+        // half done one has files here
+        .filter(|r| {
+            matches!(r[0], "installed" | "triggers-pending" | "triggers-awaited")
+                || UNFINISHED.contains(&r[0])
+        })
         .filter(|r| !r[2].is_empty())
         .map(|&[_, want, name, arch, version, summary]| {
             let id = if arch == "all" || Some(arch) == native {
@@ -235,6 +242,7 @@ pub fn parse_apt_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 description: field(summary),
                 pinned: want == "hold",
                 usable: valid_apt_name(&id),
+                versions_of_id: 1,
             }
         })
         .collect();
@@ -242,6 +250,19 @@ pub fn parse_apt_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
         return Err(PackagesError::Unreadable);
     }
     Ok(packages)
+}
+
+/// `dpkg`'s states of a package whose installation or removal broke off.
+const UNFINISHED: [&str; 3] = ["half-installed", "unpacked", "half-configured"];
+
+/// How many packages of the answer to [`apt_installed_args`] are half done.
+pub fn apt_unfinished(out: &[u8]) -> usize {
+    let state = |l: &String| {
+        l.split('\t')
+            .next()
+            .is_some_and(|s| UNFINISHED.contains(&s))
+    };
+    lines(out).iter().filter(|l| state(l)).count()
 }
 
 /// Mark the packages that the answer to [`apt_upgradable_args`] names:
@@ -302,7 +323,7 @@ pub fn parse_rpm_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
         .collect();
     // rpm itself is of the system's own architecture
     let native = rows.iter().find(|r| r[0] == "rpm").map(|r| r[4]);
-    let packages: Vec<Package> = rows
+    let mut packages: Vec<Package> = rows
         .iter()
         // a signing key, not a package
         .filter(|r| !r[0].is_empty() && r[0] != "gpg-pubkey")
@@ -326,9 +347,15 @@ pub fn parse_rpm_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 description: field(summary),
                 pinned: false,
                 usable: valid_dnf_name(&id),
+                versions_of_id: 1,
             }
         })
         .collect();
+    for same in by_id(&packages).values() {
+        for &i in same {
+            packages[i].versions_of_id = same.len();
+        }
+    }
     if packages.is_empty() {
         return Err(PackagesError::Unreadable);
     }
@@ -376,8 +403,70 @@ pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
     unread
 }
 
+/// When apt's index was last asked for (`lists/partial` is touched by every
+/// `apt-get update`, a failed one too), the time now, and the index files
+/// that are there. Both times are the asked computer's.
+const APT_INDEX_SCRIPT: &str = "stat -c %Y \"$1/var/lib/apt/lists/partial\" 2>/dev/null || echo; \
+date +%s; exec apt-get indextargets --format '$(FILENAME)' 'Created-By: Packages'";
+
+/// The probe of apt's index. `root` is empty but for tests.
+pub fn apt_index_args(root: &str) -> Vec<String> {
+    words(&["sh", "-c", APT_INDEX_SCRIPT, "sh", root])
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AptIndex {
+    /// No index was ever fetched: nothing can be newer.
+    pub missing: bool,
+    pub age_days: Option<u64>,
+}
+
+/// The answer to [`apt_index_args`].
+pub fn parse_apt_index(out: &[u8]) -> AptIndex {
+    let lines = lines(out);
+    let [then, now, files @ ..] = lines.as_slice() else {
+        return AptIndex::default();
+    };
+    let seconds = |s: &String| s.trim().parse::<u64>().ok();
+    let age = seconds(now).zip(seconds(then));
+    AptIndex {
+        missing: files.iter().all(|f| f.trim().is_empty()),
+        age_days: age.map(|(now, then)| now.saturating_sub(then) / 86_400),
+    }
+}
+
+/// Whether dnf has version locks (dnf 4's list, dnf5's file) or `exclude=`
+/// lines: `check-update` does not name what they hold back.
+const DNF_HOLDS_SCRIPT: &str = "cat \"$1/etc/dnf/plugins/versionlock.list\" \
+\"$1/etc/dnf/versionlock.toml\" 2>/dev/null \
+| grep -qvE '^[[:space:]]*(#|$|version[[:space:]]*=)' && echo locked; \
+grep -qsE '^[[:space:]]*(exclude|excludepkgs)[[:space:]]*=[[:space:]]*[^[:space:]]' \
+\"$1/etc/dnf/dnf.conf\" \"$1\"/etc/yum.repos.d/*.repo && echo excluded; exit 0";
+
+/// The probe of dnf's holds. `root` is empty but for tests.
+pub fn dnf_holds_args(root: &str) -> Vec<String> {
+    words(&["sh", "-c", DNF_HOLDS_SCRIPT, "sh", root])
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DnfHolds {
+    pub locked: bool,
+    pub excluded: bool,
+}
+
+/// The answer to [`dnf_holds_args`].
+pub fn parse_dnf_holds(out: &[u8]) -> DnfHolds {
+    let said = lines(out);
+    let has = |w: &str| said.iter().any(|l| l == w);
+    DnfHolds {
+        locked: has("locked"),
+        excluded: has("excluded"),
+    }
+}
+
 /// Whether `id` may go into a `brew` command: `name` or `user/tap/name`, of
-/// `[A-Za-z0-9@+._-]`, no part starting with `-` (an option) or `.` (a path).
+/// `[A-Za-z0-9@+._-]`, no part starting with `-` (an option) or `.` (a path),
+/// and not ending in `.rb` (brew takes that for a file).
 pub fn valid_brew_name(id: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
@@ -385,7 +474,10 @@ pub fn valid_brew_name(id: &str) -> bool {
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
     };
-    id.len() <= MAX_FIELD && matches!(id.split('/').count(), 1 | 3) && id.split('/').all(part)
+    id.len() <= MAX_FIELD
+        && !id.to_ascii_lowercase().ends_with(".rb")
+        && matches!(id.split('/').count(), 1 | 3)
+        && id.split('/').all(part)
 }
 
 fn words(a: &[&str]) -> Vec<String> {
@@ -466,6 +558,7 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 description: text(&v["desc"]),
                 pinned: v["pinned"].as_bool().unwrap_or(false),
                 usable: valid_brew_name(id),
+                versions_of_id: 1,
             });
         }
     }
@@ -481,11 +574,16 @@ pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<(), Pa
             if name.is_empty() || newer.is_empty() {
                 continue;
             }
-            // brew has one package of a name installed, whatever its tap
-            let found = packages
-                .iter_mut()
-                .find(|p| p.kind == kind && (p.id == name || p.name == name));
-            let Some(p) = found else { continue };
+            // by the full name, else by the short one if only one has it
+            let of_kind = || packages.iter().enumerate().filter(|(_, p)| p.kind == kind);
+            let found = of_kind().find(|(_, p)| p.id == name).or_else(|| {
+                let mut short = of_kind().filter(|(_, p)| p.name == name);
+                short.next().filter(|_| short.next().is_none())
+            });
+            let Some(i) = found.map(|(i, _)| i) else {
+                continue;
+            };
+            let p = &mut packages[i];
             // the new version is there but not in use (an install that broke
             // off): the one before it is
             if p.installed == newer {
@@ -708,6 +806,8 @@ pub(crate) mod tests {
             "a/b/c/d",
             "u//n",
             "한글",
+            "evil.rb",
+            "u/t/evil.RB",
             long.as_str(),
         ] {
             assert!(!valid_brew_name(bad), "{bad}");
@@ -966,13 +1066,21 @@ tzdata.noarch 9-1 updates\n";
 
     #[test]
     fn names_of_apt_and_dnf_that_are_safe_in_a_command() {
-        for ok in ["a", "g++", "libc6:i386", "libstdc++6", "0ad", "x.y-z"] {
+        for ok in [
+            "a",
+            "g++",
+            "g++:i386",
+            "libc6:i386",
+            "libstdc++6",
+            "0ad",
+            "x.y-z",
+        ] {
             assert!(valid_apt_name(ok), "{ok}");
         }
         // apt-get reads a last `-` as "remove this"
         for bad in [
             "", "-o", "a-", "a-:i386", "a:", ":i386", "a:b:c", "a b", "a;b", "a=1", "a/b", "a*",
-            "./a.deb", ".a", "+a", "한글",
+            "./a.deb", ".a", "+a", "한글", "a_", "a_b", "a:b-", "a:-b", "a:-", "a:b_", "a-:b",
         ] {
             assert!(!valid_apt_name(bad), "{bad}");
         }
@@ -1020,6 +1128,168 @@ tzdata.noarch 9-1 updates\n";
         assert_eq!(
             classify(Some(1), "\nWARNING: apt x\nboom\n"),
             PackagesError::Other("boom".into())
+        );
+    }
+
+    #[test]
+    fn a_half_done_package_is_shown_and_counted() {
+        let out = "installed\tinstall\tdpkg\tarm64\t1\td
+half-installed\tinstall\ta\tall\t1\td
+unpacked\tinstall\tb\tall\t1\td
+half-configured\tdeinstall\tc\tall\t1\td
+config-files\tdeinstall\tgone\tall\t1\td
+triggers-pending\tinstall\tt\tall\t1\td
+";
+        let l = parse_apt_installed(out.as_bytes()).unwrap();
+        assert_eq!(ids(&l), ["dpkg", "a", "b", "c", "t"]);
+        assert_eq!(apt_unfinished(out.as_bytes()), 3);
+    }
+
+    #[test]
+    fn several_installed_versions_of_one_id_are_told() {
+        let l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        for p in &l {
+            let want = if p.name == "kernel" { 2 } else { 1 };
+            assert_eq!(p.versions_of_id, want, "{}", p.id);
+        }
+        let l = parse_apt_installed(DPKG.as_bytes()).unwrap();
+        assert!(l.iter().all(|p| p.versions_of_id == 1));
+    }
+
+    fn brew_of(formulae: &[&str]) -> Vec<Package> {
+        let one = |full: &&str| {
+            let name = full.rsplit('/').next().unwrap();
+            format!(r#"{{"name":"{name}","full_name":"{full}","linked_keg":"1"}}"#)
+        };
+        let list: Vec<String> = formulae.iter().map(one).collect();
+        let out = format!(r#"{{"formulae":[{}],"casks":[]}}"#, list.join(","));
+        parse_brew_installed(out.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn brew_marks_by_full_name_first_and_by_short_name_only_when_it_is_one() {
+        let marked = |named: &str| {
+            let mut l = brew_of(&["a/tap/x", "b/tap/x", "x"]);
+            let out = format!(
+                r#"{{"formulae":[{{"name":"{named}","current_version":"2"}}],"casks":[]}}"#
+            );
+            mark_brew_outdated(&mut l, out.as_bytes()).unwrap();
+            l.iter()
+                .filter(|p| p.available.is_some())
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked("b/tap/x"), ["b/tap/x"]);
+        assert_eq!(marked("x"), ["x"], "the full name of one of them");
+        let mut l = brew_of(&["a/tap/y", "b/tap/y"]);
+        let out = br#"{"formulae":[{"name":"y","current_version":"2"}],"casks":[]}"#;
+        mark_brew_outdated(&mut l, out).unwrap();
+        assert!(l.iter().all(|p| p.available.is_none()), "which one?");
+    }
+
+    #[test]
+    fn apt_s_index_is_told_missing_or_old() {
+        let day = 86_400;
+        let file = "/var/lib/apt/lists/x_Packages.lz4\n";
+        let read = |out: String| parse_apt_index(out.as_bytes());
+        let none = read(format!("1000\n{}\n", 1000 + day));
+        assert_eq!((none.missing, none.age_days), (true, Some(1)));
+        let there = read(format!("1000\n{}\n{file}", 1000 + 9 * day + 5));
+        assert_eq!((there.missing, there.age_days), (false, Some(9)));
+        // no folder to tell the age by
+        let unknown = read(format!("\n5000\n{file}"));
+        assert_eq!((unknown.missing, unknown.age_days), (false, None));
+    }
+
+    #[test]
+    fn dnf_s_holds_are_read() {
+        let h = |s: &str| parse_dnf_holds(s.as_bytes());
+        assert_eq!(h(""), DnfHolds::default());
+        assert!(h("locked\n").locked && !h("locked\n").excluded);
+        assert!(h("excluded\n").excluded);
+    }
+
+    #[cfg(unix)]
+    fn sh(argv: &[String], path: &std::path::Path) -> (Option<i32>, String) {
+        assert_eq!(argv[0], "sh");
+        let o = std::process::Command::new("/bin/sh")
+            .args(&argv[1..])
+            .env_clear()
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into())
+    }
+
+    #[cfg(unix)]
+    fn put(root: &std::path::Path, file: &str, body: &str) {
+        let p = root.join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dnf_s_locks_and_excludes_are_found_in_its_files() {
+        let holds = |files: &[(&str, &str)]| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("a 'b 한");
+            std::fs::create_dir_all(&dir).unwrap();
+            for (f, body) in files {
+                put(&dir, f, body);
+            }
+            // grep and cat of this computer
+            let (code, out) = sh(
+                &dnf_holds_args(dir.to_str().unwrap()),
+                std::path::Path::new("/usr/bin:/bin"),
+            );
+            assert_eq!(code, Some(0));
+            parse_dnf_holds(out.as_bytes())
+        };
+        assert_eq!(holds(&[]), DnfHolds::default());
+        let empty = [
+            ("etc/dnf/plugins/versionlock.list", "\n# Added lock\n"),
+            ("etc/dnf/versionlock.toml", "version = \"1.0\"\n"),
+            ("etc/dnf/dnf.conf", "[main]\n#exclude=x\nexclude=\n"),
+        ];
+        assert_eq!(holds(&empty), DnfHolds::default());
+        for f in [
+            ("etc/dnf/plugins/versionlock.list", "bash-0:5.1-1.el9.*\n"),
+            (
+                "etc/dnf/versionlock.toml",
+                "version = \"1.0\"\n[[packages]]\n",
+            ),
+        ] {
+            assert!(holds(&[f]).locked, "{}", f.0);
+        }
+        for f in [
+            ("etc/dnf/dnf.conf", "[main]\nexclude=glib2*\n"),
+            ("etc/yum.repos.d/r.repo", "[r]\n excludepkgs = kernel*\n"),
+        ] {
+            let h = holds(&[f]);
+            assert!(h.excluded && !h.locked, "{}", f.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apt_s_index_is_asked_about_in_one_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("stat", r#"printf '%s\n' "$3" >&2; echo 100"#),
+            ("date", "echo 200"),
+            ("apt-get", r#"printf '%s|' "$@""#),
+        ] {
+            let p = d.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (code, out) = sh(&apt_index_args(""), d.path());
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            out,
+            "100\n200\nindextargets|--format|$(FILENAME)|Created-By: Packages|"
         );
     }
 }

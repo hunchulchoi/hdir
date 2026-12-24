@@ -12,10 +12,11 @@ use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
 use crate::monitor_remote::run_streamed;
 use crate::packages::{
-    Listing, MAX_LINES, Manager, PROGRAMS, PackagesError, apt_installed_args, apt_upgradable_args,
-    brew_installed_args, brew_outdated_args, classify, dnf_check_args, dnf_installed_args,
-    managers, mark_apt_upgradable, mark_brew_outdated, mark_dnf_updates, parse_apt_installed,
-    parse_brew_installed, parse_rpm_installed, sort,
+    DnfHolds, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
+    apt_installed_args, apt_unfinished, apt_upgradable_args, brew_installed_args,
+    brew_outdated_args, classify, dnf_check_args, dnf_holds_args, dnf_installed_args, managers,
+    mark_apt_upgradable, mark_brew_outdated, mark_dnf_updates, parse_apt_index,
+    parse_apt_installed, parse_brew_installed, parse_dnf_holds, parse_rpm_installed, sort,
 };
 use crate::services::MISSING_CODE;
 use crate::session::{CmdOutput, RemoteSession};
@@ -97,7 +98,8 @@ fn runs(p: &Path) -> bool {
 }
 
 /// Runs its arguments for reading: from `/` (brew refuses to run in a folder
-/// that is gone, as hdir's own may be), fetching nothing, in plain text.
+/// that is gone, as hdir's own may be), in plain text, brew updating nothing
+/// (dnf does download metadata that has expired).
 const READ_SCRIPT: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1; \
 export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; exec \"$@\"";
@@ -128,7 +130,13 @@ impl Runner for LocalRunner {
     }
 }
 
-/// A server's package managers over its ssh session.
+/// What a server's script says on stderr when it has run to its end: an exit
+/// status 255 without it is ssh's own.
+const END: &[u8] = b"\nhdir-end\n";
+
+/// A server's package managers over its ssh session. Cancelling kills the
+/// program that was started there, not what that one started: enough for
+/// reading, not for a change (those run on the terminal).
 pub struct RemoteRunner {
     session: Arc<RemoteSession>,
     /// Where Homebrew's programs are looked for when `PATH` has none.
@@ -153,11 +161,15 @@ impl RemoteRunner {
         }
     }
 
-    /// The head of every script: `PATH` with Homebrew's folders after the
-    /// person's own.
+    /// The head of every script: `PATH` with its relative folders left out
+    /// (they would be `/`'s) and Homebrew's after the person's own.
     fn head(&self) -> String {
         let dirs = quoted(&self.brew_dirs.join(":"));
-        format!("{REMOTE_HEAD}PATH=\"${{PATH:+$PATH:}}\"{dirs}; export PATH; ")
+        format!(
+            "{REMOTE_HEAD}IFS=:; set -f; P=; for d in $PATH; do \
+case $d in /*) P=$P${{P:+:}}$d;; esac; done; unset IFS; set +f; \
+PATH=${{P:+$P:}}{dirs}; export PATH; "
+        )
     }
 
     /// Run `script`, which is stopped on the server when this is stopped
@@ -170,7 +182,15 @@ impl RemoteRunner {
             stdout: Vec::new(),
             stderr: why.into_bytes(),
         };
-        match run_streamed(&self.session, script, cancel, limit, OUTPUT_CAP) {
+        let mut whole = b"(".to_vec();
+        whole.extend_from_slice(script);
+        whole.extend_from_slice(b"\n); r=$?; printf '\\nhdir-end\\n' >&2; exit $r");
+        match run_streamed(&self.session, &whole, cancel, limit, OUTPUT_CAP) {
+            // it ran to its end: the status is the program's, whatever it is
+            Ok(mut out) if out.stderr.ends_with(END) => {
+                out.stderr.truncate(out.stderr.len() - END.len());
+                out
+            }
             // 255 is ssh's own
             Ok(out) if matches!(out.code, None | Some(255)) => {
                 let said = String::from_utf8_lossy(&out.stderr);
@@ -250,6 +270,81 @@ fn unchecked(why: PackagesError) -> String {
     )
 }
 
+/// apt's index is told when it is this old.
+const OLD_INDEX_DAYS: u64 = 7;
+
+/// What is to be said about apt's index; nothing when it cannot be asked.
+fn apt_index_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
+    let out = r.run(&apt_index_args(""), READ_TIMEOUT, cancel);
+    if out.code != Some(0) {
+        return None;
+    }
+    let index = parse_apt_index(&out.stdout);
+    if index.missing {
+        return Some(crate::tr!(
+            "패키지 색인이 없어 새 버전을 알 수 없음: 색인을 새로 받으세요",
+            "There is no package index, newer versions are unknown: refresh the index"
+        ));
+    }
+    let days = index.age_days.filter(|&d| d >= OLD_INDEX_DAYS)?;
+    Some(crate::tr!(
+        "패키지 색인을 {days}일 전에 받음: 새 버전이 더 있을 수 있음",
+        "The package index is {days} days old: there may be more updates"
+    ))
+}
+
+/// Ask dnf what is newer and mark it. How many lines were not understood.
+fn dnf_updates(
+    r: &dyn Runner,
+    packages: &mut [Package],
+    notes: &mut Vec<String>,
+    cancel: &AtomicBool,
+) -> usize {
+    let check = |strict| r.run(&dnf_check_args(strict), DNF_CHECK_TIMEOUT, cancel);
+    // 100: there are updates
+    let good = |o: &CmdOutput| matches!(o.code, Some(0 | 100));
+    let why = |o: &CmdOutput| classify(o.code, &String::from_utf8_lossy(&o.stderr));
+    let mut out = check(true);
+    let mut first = None;
+    // only dnf's own failure may be a repository's: after a time limit, a
+    // cancel or a lost connection nothing is asked again
+    if out.code == Some(1) && !cancel.load(Ordering::SeqCst) {
+        let e = why(&out);
+        out = check(false);
+        if good(&out) {
+            let why = e.message();
+            notes.push(crate::tr!(
+                "읽지 못한 저장소가 있어 새 버전이 더 있을 수 있음: {why}",
+                "A repository could not be read, there may be more updates: {why}"
+            ));
+        }
+        first = Some(e);
+    }
+    if !good(&out) {
+        notes.push(unchecked(first.unwrap_or_else(|| why(&out))));
+        return 0;
+    }
+    let unread = mark_dnf_updates(packages, &out.stdout);
+    if out.code == Some(100) && unread == 0 && packages.iter().all(|p| p.available.is_none()) {
+        notes.push(crate::tr!(
+            "dnf는 업데이트가 있다고 하지만 목록에서 찾지 못함",
+            "dnf says there are updates, but none could be found in its answer"
+        ));
+    }
+    unread
+}
+
+fn dnf_holds_note(r: &dyn Runner, cancel: &AtomicBool) -> Option<String> {
+    let out = r.run(&dnf_holds_args(""), READ_TIMEOUT, cancel);
+    if out.code != Some(0) || parse_dnf_holds(&out.stdout) == DnfHolds::default() {
+        return None;
+    }
+    Some(crate::tr!(
+        "dnf의 versionlock이나 exclude로 막힌 패키지는 새 버전이 표시되지 않음",
+        "Packages held by dnf's versionlock or exclude are not listed as newer"
+    ))
+}
+
 /// The installed packages of `manager`, the ones with a newer version marked
 /// and first. Where the answer about newer versions is missing or partial the
 /// list has a note: it must not look as if everything were up to date.
@@ -283,35 +378,31 @@ pub fn fetch(
                 notes.extend(marked.err().map(unchecked));
             }
             Manager::Apt => match answer(r, &apt_upgradable_args(), READ_TIMEOUT, &[0], cancel) {
-                Ok(out) => unread = mark_apt_upgradable(&mut packages, &out),
+                Ok(newer) => {
+                    unread = mark_apt_upgradable(&mut packages, &newer);
+                    if !closed() {
+                        notes.extend(apt_index_note(r, cancel));
+                    }
+                }
                 Err(e) => notes.push(unchecked(e)),
             },
             Manager::Dnf => {
-                // 100: there are updates
-                let check = |strict| {
-                    let argv = dnf_check_args(strict);
-                    answer(r, &argv, DNF_CHECK_TIMEOUT, &[0, 100], cancel)
-                };
-                let mut updates = check(true);
-                if let Err(e) = &updates
-                    && !closed()
-                {
-                    // the repositories that can be read, if that is enough
-                    let why = e.message();
-                    updates = check(false);
-                    if updates.is_ok() {
-                        notes.push(crate::tr!(
-                            "읽지 못한 저장소가 있어 새 버전이 더 있을 수 있음: {why}",
-                            "A repository could not be read, there may be more updates: {why}"
-                        ));
-                    }
-                }
-                match updates {
-                    Ok(out) => unread = mark_dnf_updates(&mut packages, &out),
-                    Err(e) => notes.push(unchecked(e)),
+                unread = dnf_updates(r, &mut packages, &mut notes, cancel);
+                if !closed() {
+                    notes.extend(dnf_holds_note(r, cancel));
                 }
             }
         }
+    }
+    let unfinished = match manager {
+        Manager::Apt => apt_unfinished(&out),
+        _ => 0,
+    };
+    if unfinished > 0 {
+        notes.push(crate::tr!(
+            "설치가 끝나지 않은 패키지 {unfinished}개 (sudo dpkg --configure -a)",
+            "{unfinished} packages are not fully installed (sudo dpkg --configure -a)"
+        ));
     }
     if unread > 0 {
         notes.push(crate::tr!(
@@ -466,6 +557,9 @@ mod tests {
             answers: Mutex<std::collections::VecDeque<CmdOutput>>,
             asked: Mutex<Vec<Vec<String>>>,
             cancel_at: usize,
+            /// What the `sh` probes answer, and how many there were.
+            probe: (i32, &'static str),
+            probed: std::sync::atomic::AtomicUsize,
         }
 
         fn seq(a: Vec<CmdOutput>) -> Seq {
@@ -473,11 +567,18 @@ mod tests {
                 answers: Mutex::new(a.into()),
                 asked: Mutex::default(),
                 cancel_at: 0,
+                // an index that is there and new
+                probe: (0, "100\n200\nPackages\n"),
+                probed: 0.into(),
             }
         }
 
         impl Runner for Seq {
             fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
+                if argv[0] == "sh" {
+                    self.probed.fetch_add(1, Ordering::SeqCst);
+                    return out(self.probe.0, self.probe.1, "");
+                }
                 let mut asked = self.asked.lock().unwrap();
                 asked.push(argv.to_vec());
                 if asked.len() == self.cancel_at {
@@ -578,6 +679,91 @@ mod tests {
         }
 
         #[test]
+        fn exit_100_with_nothing_to_show_for_it_is_told() {
+            let only = "Obsoleting Packages\nx.noarch 1 baseos\n";
+            let f = seq(vec![out(0, RPM, ""), out(100, only, "")]);
+            assert_eq!(get(&f, Manager::Dnf).unwrap().notes.len(), 1);
+        }
+
+        #[test]
+        fn dnf_is_asked_again_only_after_its_own_failure() {
+            let gone = |code: Option<i32>, why: &str| CmdOutput {
+                code,
+                stdout: Vec::new(),
+                stderr: why.into(),
+            };
+            for end in [
+                gone(None, "Timed out"),
+                gone(None, "Cancelled"),
+                gone(None, "The SSH connection was lost"),
+                gone(Some(139), "Segmentation fault"),
+            ] {
+                let f = seq(vec![out(0, RPM, ""), end]);
+                let l = get(&f, Manager::Dnf).unwrap();
+                assert_eq!(l.notes.len(), 1);
+                assert_eq!(f.asked.lock().unwrap().len(), 2);
+            }
+            // both fail: the first reason is the one told
+            let f = seq(vec![
+                out(0, RPM, ""),
+                out(1, "", "Error: first"),
+                out(1, "", "Error: second"),
+            ]);
+            let l = get(&f, Manager::Dnf).unwrap();
+            assert!(l.notes[0].contains("first"), "{:?}", l.notes);
+        }
+
+        #[test]
+        fn a_missing_or_old_apt_index_is_told() {
+            let go = |probe: &'static str| {
+                let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
+                f.probe = (0, probe);
+                get(&f, Manager::Apt).unwrap().notes
+            };
+            assert!(go("100\n200\nx_Packages\n").is_empty());
+            let missing = go("100\n200\n");
+            assert_eq!(missing.len(), 1, "{missing:?}");
+            let old = go("0\n864000\nx_Packages\n");
+            assert!(old.len() == 1 && old[0].contains("10"), "{old:?}");
+            // a probe that fails says nothing
+            let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
+            f.probe = (127, "");
+            assert!(get(&f, Manager::Apt).unwrap().notes.is_empty());
+        }
+
+        #[test]
+        fn dnf_s_locks_and_excludes_are_told() {
+            for (probe, notes) in [
+                ("", 0),
+                ("locked\n", 1),
+                ("excluded\n", 1),
+                ("locked\nexcluded\n", 1),
+            ] {
+                let mut f = seq(vec![out(0, RPM, ""), out(0, "", "")]);
+                f.probe = (0, probe);
+                let l = get(&f, Manager::Dnf).unwrap();
+                assert_eq!(l.notes.len(), notes, "{probe} {:?}", l.notes);
+                assert_eq!(f.probed.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn half_done_apt_packages_are_told() {
+            let list = "installed\tinstall\tdpkg\tarm64\t1\td\nunpacked\tinstall\tb\tall\t1\td\n";
+            let f = seq(vec![out(0, list, ""), out(0, "Listing...\n", "")]);
+            let l = get(&f, Manager::Apt).unwrap();
+            assert_eq!((l.packages.len(), l.notes.len()), (2, 1));
+        }
+
+        #[test]
+        fn a_closed_window_gets_no_probe() {
+            let mut f = seq(vec![out(0, DPKG, ""), out(0, "Listing...\n", "")]);
+            f.cancel_at = 2;
+            get(&f, Manager::Apt).unwrap();
+            assert_eq!(f.probed.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
         fn output_that_fills_the_cap_is_said_to_be_cut() {
             let mut big = DPKG.to_string();
             big.push_str(&"x".repeat(OUTPUT_CAP - big.len()));
@@ -600,6 +786,8 @@ mod tests {
             /// ssh's own end instead of running anything.
             dropped: bool,
             streams: std::sync::atomic::AtomicUsize,
+            /// The server's `PATH` when it is not the fakes' folder.
+            path: Mutex<Option<String>>,
         }
 
         impl Sh {
@@ -627,7 +815,10 @@ mod tests {
                     argv.last().unwrap().clone()
                 };
                 let mut path = OsString::from("PATH=");
-                path.push(self.dir.path().join("bin"));
+                match &*self.path.lock().unwrap() {
+                    Some(p) => path.push(p),
+                    None => path.push(self.dir.path().join("bin")),
+                }
                 let mut full: Vec<OsString> = ["/usr/bin/env", "-i"].map(OsString::from).into();
                 full.push(path);
                 full.extend([OsStr::new("/bin/sh"), OsStr::new("-c")].map(OsString::from));
@@ -641,6 +832,7 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 dropped,
                 streams: 0.into(),
+                path: Mutex::default(),
             };
             sh.program("bin", "uname", "echo Linux");
             std::os::unix::fs::symlink("/bin/sh", sh.dir.path().join("bin/sh")).unwrap();
@@ -722,6 +914,36 @@ mod tests {
         }
 
         #[test]
+        fn only_absolute_folders_of_the_server_s_path_are_looked_in() {
+            let (sh, mut r) = server(&[], false);
+            sh.program("rel", "rpm", "echo wrong");
+            // relative, and there from `/` where the script runs
+            let rel = sh.dir.path().join("rel");
+            let rel = rel.to_str().unwrap().trim_start_matches('/').to_string();
+            r.brew_dirs = vec!["/nonexistent".into()];
+            let mut path = format!("{rel}:.::");
+            path.push_str(sh.dir.path().join("bin").to_str().unwrap());
+            *sh.path.lock().unwrap() = Some(path);
+            assert_eq!(run(&r, &["rpm"]).code, Some(MISSING_CODE));
+            assert_eq!(run(&r, &["uname"]).stdout, b"Linux\n", "the rest stays");
+        }
+
+        #[test]
+        fn the_program_s_own_255_or_signal_is_no_lost_connection() {
+            let (sh, r) = server(&[], false);
+            sh.program("bin", "dnf", "echo 'Error: own' >&2; exit 255");
+            let o = run(&r, &["dnf"]);
+            assert_eq!(
+                (o.code, o.stderr.as_slice()),
+                (Some(255), &b"Error: own\n"[..])
+            );
+            sh.program("bin", "rpm", "printf oops >&2; kill -9 $$");
+            let o = run(&r, &["rpm"]);
+            assert_eq!(o.code, Some(137));
+            assert!(String::from_utf8_lossy(&o.stderr).starts_with("oops"));
+        }
+
+        #[test]
         fn a_dropped_connection_says_so_and_is_not_no_manager() {
             let (_sh, r) = server(&["dnf", "rpm"], true);
             let said = |e: PackagesError| match e {
@@ -762,7 +984,12 @@ mod tests {
                 .unwrap();
             let until = Instant::now() + Duration::from_secs(5);
             // SAFETY: signal 0 only asks whether the process is there
-            while unsafe { libc::kill(id, 0) } == 0 {
+            // a container without an init keeps the dead one as a zombie
+            let zombie = || {
+                std::fs::read_to_string(format!("/proc/{id}/stat"))
+                    .is_ok_and(|s| s.contains(") Z "))
+            };
+            while unsafe { libc::kill(id, 0) } == 0 && !zombie() {
                 assert!(Instant::now() < until, "still running");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -816,8 +1043,9 @@ mod tests {
     }
 
     /// The real ones, read only: `cargo test --lib packages -- --ignored`.
+    /// `dnf` asks its repositories, over the network.
     #[test]
-    #[ignore = "asks the package managers of this computer"]
+    #[ignore = "asks the package managers of this computer; dnf uses the network"]
     fn the_real_managers_are_read() {
         let r = LocalRunner::system();
         let no = AtomicBool::new(false);
