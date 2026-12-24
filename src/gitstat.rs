@@ -136,12 +136,17 @@ fn key_is_inert(key: &str) -> bool {
                 | "vscode-merge-base"
         ),
         ("submodule", Some(_), v) => matches!(v, "url" | "active"),
-        ("user", None, v) => matches!(v, "name" | "email"),
+        // (the key is a name, a file or `key::…`, never a command)
+        ("user", None, v) => matches!(v, "name" | "email" | "signingkey"),
         ("init", None, v) => v == "defaultbranch",
         ("pull", None, v) => v == "rebase",
         ("push", None, v) => matches!(v, "default" | "autosetupremote"),
         ("fetch", None, v) => v == "prune",
-        ("commit", None, v) => v == "gpgsign",
+        ("commit" | "tag", None, v) => v == "gpgsign",
+        // which kind, and whom to trust. (`gpg.program`, `gpg.*.program` and
+        // `gpg.ssh.defaultKeyCommand` are what runs)
+        ("gpg", None, v) => v == "format",
+        ("gpg", Some("ssh"), v) => v == "allowedsignersfile",
         ("extensions", None, v) => matches!(v, "worktreeconfig" | "objectformat"),
         ("gui", _, _) | ("color", _, _) => true,
         _ => false,
@@ -183,6 +188,13 @@ pub struct Setting {
 pub fn settings_args(dir: &Path) -> Vec<OsString> {
     let mut a = plain_args(dir);
     a.extend(["config", "--show-scope", "-z", "--list"].map(OsString::from));
+    a
+}
+
+/// Arguments that tell the path in `user.signingKey`, as git understands it.
+pub fn signing_key_args(dir: &Path) -> Vec<OsString> {
+    let mut a = plain_args(dir);
+    a.extend(["config", "--type=path", "--get", "user.signingKey"].map(OsString::from));
     a
 }
 
@@ -2219,6 +2231,10 @@ mod tests {
             "remote.origin.gh-resolved",
             "fetch.prune",
             "commit.gpgsign",
+            "tag.gpgSign",
+            "user.signingKey",
+            "gpg.format",
+            "gpg.ssh.allowedSignersFile",
             "core.hookspath",
             "core.quotepath",
             "core.abbrev",
@@ -2261,6 +2277,13 @@ mod tests {
             "fetch.recursesubmodules",
             "commit.template",
             "gpg.program",
+            "gpg.openpgp.program",
+            "gpg.x509.program",
+            "gpg.ssh.program",
+            "gpg.ssh.defaultKeyCommand",
+            "gpg.x509.allowedSignersFile",
+            "gpg.ssh.format",
+            "user.x.signingKey",
             // `%gd` of a stash may be a date then
             "log.date",
             "status.showuntrackedfiles",
@@ -2289,6 +2312,10 @@ mod tests {
             ("remote.origin.gh-resolved", "base"),
             ("fetch.prune", "true"),
             ("commit.gpgSign", "true"),
+            ("tag.gpgSign", "true"),
+            ("user.signingKey", "~/.ssh/id_ed25519.pub"),
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.allowedSignersFile", "~/.ssh/allowed_signers"),
             ("core.hooksPath", ".husky/_"),
         ];
         let repo = |name: String, keys: &[(&str, &str)]| {

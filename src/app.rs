@@ -2561,6 +2561,8 @@ pub struct App {
     /// Throws away what was typed ahead, before a password prompt, editor or
     /// program that starts long after its key.
     pub discard_input: Arc<dyn Fn() + Send + Sync>,
+    /// Was hdir, or what has its terminal, asked to end?
+    pub interrupted: fn() -> bool,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -3044,6 +3046,11 @@ impl App {
                 Arc::new(|| {})
             } else {
                 Arc::new(crate::term::discard_typed)
+            },
+            interrupted: if cfg!(test) {
+                || false
+            } else {
+                crate::term::termination_requested
             },
             cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
             cd_lookup: Arc::new(cmdline::reach),
@@ -6684,6 +6691,8 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
+        self.git_write.editing = None;
+        any |= self.git_write.sign.take().is_some();
         any |= self.waiting_edit.take().is_some();
         any |= self.waiting_run.take().is_some();
         any |= !self.osc_out.is_empty(); // meant for a terminal
@@ -7489,7 +7498,7 @@ impl App {
         let jobs = self.job.is_some()
             || self.pack.is_some()
             || self.perm.is_some()
-            || self.git_write.running()
+            || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
             || self.remote_deleting();
         [
@@ -7506,7 +7515,7 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.git_write.running() {
+        if self.git_write.writes() {
             lines.push(
                 crate::i18n::t(
                     "git이 저장소를 바꾸는 중입니다. 끝내면 멈추고 최대 5초 기다립니다.",
@@ -9367,7 +9376,13 @@ impl App {
     }
 
     pub fn has_pending_monitor(&self) -> bool {
-        self.pending_monitor.is_some() && self.terminal_free()
+        (self.pending_monitor.is_some() || self.signs_waiting()) && self.terminal_free()
+    }
+
+    /// The next one of those is a commit that is signed: it comes from a
+    /// worker, and what was typed since is no password.
+    pub fn signs_in_terminal(&self) -> bool {
+        self.signs_waiting()
     }
 
     /// The system monitor key: queue btop (or htop, top) for the active
@@ -9447,6 +9462,9 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         self.fail_box.hide();
+        if let Some((order, top)) = self.git_write.sign.take() {
+            return self.run_signed(order, top, suspend);
+        }
         let Some(job) = self.pending_monitor.take() else {
             return;
         };
@@ -12108,6 +12126,9 @@ impl App {
     ) {
         self.fail_box.hide();
         let (job, remote) = if let Some(job) = self.pending_edit.take() {
+            if let Some(dir) = self.git_write.editing.take() {
+                return self.run_commit_editor(dir, &job.argv, suspend);
+            }
             (job, None)
         } else if let Some(w) = self.waiting_edit.take() {
             (w.job, Some(w.ctx))

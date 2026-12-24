@@ -349,6 +349,44 @@ pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
 
+/// While this is alive a Ctrl+C in the console is for the program that has
+/// it: Windows would end hdir too. Elsewhere [`install_signal_handlers`] does
+/// that all the time.
+pub struct ChildInterrupts(());
+
+impl ChildInterrupts {
+    pub fn hold() -> Self {
+        #[cfg(windows)]
+        // SAFETY: the function lives as long as hdir. (What children inherit
+        // is only the switch that ignores it, which this does not touch.)
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1)
+        };
+        ChildInterrupts(())
+    }
+}
+
+impl Drop for ChildInterrupts {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: as in `hold`.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 0)
+        };
+    }
+}
+
+/// Runs on a thread of its own. 1: nothing else is done about it.
+#[cfg(windows)]
+unsafe extern "system" fn on_ctrl(event: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    let interrupt = matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT);
+    if interrupt {
+        STOP_INT.store(true, Ordering::SeqCst);
+    }
+    interrupt.into()
+}
+
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
     fn enable_raw(&mut self) -> io::Result<()>;
@@ -684,7 +722,11 @@ fn suspend_with<O: TermOps, T, R>(
     f: impl FnOnce() -> R,
     make: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(R, T)> {
-    restore_with(ops)?;
+    if let Err(e) = restore_with(ops) {
+        // `f` does not run: hdir goes on where it was
+        let _ = reenter_with(ops, || Ok(()));
+        return Err(e);
+    }
     let result = f();
     // a Ctrl+C that reached hdir as well was the child's
     let _ = ops.forget_interrupt();
@@ -738,8 +780,10 @@ pub fn suspend<T>(
     if crate::ttyguard::gone() {
         return Err(io::Error::other("the terminal is gone"));
     }
-    let (result, fresh) = suspend_with(&mut CrosstermOps, f, || {
-        Terminal::new(CrosstermBackend::new(io::stdout()))
+    let new = || Terminal::new(CrosstermBackend::new(io::stdout()));
+    let (result, fresh) = suspend_with(&mut CrosstermOps, f, new).inspect_err(|_| {
+        // (the screen was cleared, and all of it is to be drawn again)
+        let _ = reenter(terminal, new);
     })?;
     reenter(terminal, || Ok::<_, io::Error>(fresh))?;
     Ok(result)
@@ -1161,6 +1205,28 @@ mod tests {
         );
     }
 
+    /// The program is not started, and hdir has its screen and keys again.
+    #[test]
+    fn a_screen_that_cannot_be_left_is_entered_again() {
+        let (mut ops, log) = Fake::new(Some("leave_screen"));
+        let ran = std::cell::Cell::new(false);
+        let left = suspend_with(&mut ops, || ran.set(true), || Ok(()));
+        assert_eq!(left.unwrap_err().to_string(), "leave_screen");
+        assert!(!ran.get());
+        assert_eq!(
+            *log.borrow(),
+            [
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "clear_all"
+            ]
+        );
+    }
+
     #[test]
     fn suspend_reenters_when_closure_returns_error() {
         let (mut ops, log) = Fake::new(None);
@@ -1208,15 +1274,6 @@ mod tests {
             l[l.len() - 3..],
             ["pop_keys", "disable_raw", "leave_screen"]
         );
-    }
-
-    #[test]
-    fn suspend_first_restore_failure_skips_closure() {
-        let (mut ops, log) = Fake::new(Some("leave_screen"));
-        let ran = std::cell::Cell::new(false);
-        assert!(suspend_with(&mut ops, || ran.set(true), || Ok(())).is_err());
-        assert!(!ran.get());
-        assert!(!log.borrow().contains(&"enable_raw"));
     }
 
     #[test]

@@ -18,6 +18,8 @@ const TITLE: usize = 50;
 /// A button is not pressed sooner than this after the key before (ms): what
 /// is pasted (`…<Tab><Enter>`) comes as keys too, and is no decision.
 pub const SETTLE_MS: u64 = 300;
+/// The most of a title and a text together, in bytes.
+pub const MOST: usize = 64 * 1024;
 
 /// Text of several lines with a cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,10 +132,17 @@ pub enum Field {
     Title,
     Body,
     Commit,
+    Editor,
     Cancel,
 }
 
-const FIELDS: [Field; 4] = [Field::Title, Field::Body, Field::Commit, Field::Cancel];
+const FIELDS: [Field; 5] = [
+    Field::Title,
+    Field::Body,
+    Field::Commit,
+    Field::Editor,
+    Field::Cancel,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -141,6 +150,8 @@ pub enum Event {
     /// The form goes; what was typed is kept by the caller.
     Cancel,
     Commit,
+    /// The text is to be written in the user's editor; the form stays.
+    Editor,
 }
 
 /// What was typed, kept until it is committed.
@@ -167,6 +178,29 @@ impl Draft {
             format!("{title}\n\n{body}\n")
         }
     }
+
+    /// What an editor saved: the first line that says something is the
+    /// title. True: it was too long, and the end is gone.
+    pub fn parse(text: &str) -> (Draft, bool) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // (a tab does not show in the form)
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = text.replace('\t', "    ");
+        let text: String = (text.chars())
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        let mut lines = text.split_inclusive('\n');
+        let title = lines.by_ref().find(|line| !line.trim().is_empty());
+        let body: String = lines.collect();
+        let mut draft = Draft {
+            title: title.unwrap_or_default().trim().into(),
+            body: body.trim_start_matches('\n').trim_end().into(),
+        };
+        // (as the form counts)
+        let cut = shorten(&mut draft.title, MOST);
+        let cut = shorten(&mut draft.body, MOST - draft.title.len()) || cut;
+        (draft, cut)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +214,14 @@ pub struct CommitForm {
     pub files: usize,
     /// The hooks that will run.
     pub hooks: Vec<String>,
+    /// `name <mail>`; `None`: git knows none.
+    pub author: Option<String>,
+    /// It gets a signature.
+    pub signs: bool,
+    /// The key for it that the repository, not the user, chose.
+    pub key: Option<String>,
+    /// There is a terminal for the user's editor, and for signing.
+    pub editor: bool,
     /// Why it is not committed yet; stays until the text changes.
     pub error: Option<String>,
     /// When the last key came.
@@ -197,6 +239,10 @@ impl CommitForm {
             branch,
             files,
             hooks,
+            author: None,
+            signs: false,
+            key: None,
+            editor: false,
             error: None,
             last_ms: now,
         }
@@ -215,7 +261,34 @@ impl CommitForm {
 
     fn step(&mut self, by: usize) {
         let at = FIELDS.iter().position(|f| *f == self.field);
-        self.field = FIELDS[(at.unwrap_or(0) + by) % FIELDS.len()];
+        let mut at = (at.unwrap_or(0) + by) % FIELDS.len();
+        if FIELDS[at] == Field::Editor && !self.editor {
+            at = (at + by) % FIELDS.len();
+        }
+        self.field = FIELDS[at];
+    }
+
+    /// The next button, or the one before; around at the ends.
+    fn next_button(&mut self, by: usize) {
+        self.step(by);
+        while matches!(self.field, Field::Title | Field::Body) {
+            self.step(by);
+        }
+    }
+
+    /// Take what the editor saved, or say why not.
+    pub fn edited(&mut self, text: Result<Draft, String>, now: u64) {
+        self.last_ms = now;
+        self.error = text.map(|draft| self.set(draft)).err();
+    }
+
+    fn set(&mut self, draft: Draft) {
+        self.cursor = draft.title.chars().count();
+        self.title = draft.title;
+        self.body = TextBox {
+            width: self.body.width,
+            ..TextBox::new(&draft.body)
+        };
     }
 
     /// Say why not, on the field it is about.
@@ -232,6 +305,25 @@ impl CommitForm {
         // (a clock that went back is one that was changed)
         let settled = now < self.last_ms || now - self.last_ms >= SETTLE_MS;
         self.last_ms = now;
+        let on_text = matches!(self.field, Field::Title | Field::Body);
+        let more = match key.code {
+            KeyCode::Char(c) => c.len_utf8(),
+            KeyCode::Enter if self.field == Field::Body => 1,
+            _ => 0,
+        };
+        if on_text && more > 0 {
+            let text: usize = self.body.text.iter().map(|c| c.len_utf8()).sum();
+            if self.title.len() + text + more > MOST {
+                self.error = Some(
+                    t(
+                        "글은 64 KiB까지입니다",
+                        "The message can have 64 KiB at the most",
+                    )
+                    .into(),
+                );
+                return Event::None;
+            }
+        }
         match (key.code, self.field) {
             (KeyCode::Esc, _) => return Event::Cancel,
             (KeyCode::Tab, _) => self.step(1),
@@ -258,10 +350,11 @@ impl CommitForm {
             }
             (_, Field::Body) => self.body.key(&key),
             (KeyCode::Up, _) => self.field = Field::Body,
-            (KeyCode::Left | KeyCode::Right, Field::Commit) => self.field = Field::Cancel,
-            (KeyCode::Left | KeyCode::Right, Field::Cancel) => self.field = Field::Commit,
+            (KeyCode::Right, _) => self.next_button(1),
+            (KeyCode::Left, _) => self.next_button(FIELDS.len() - 1),
             (KeyCode::Enter, _) if !settled || key.kind == KeyEventKind::Repeat => {}
             (KeyCode::Enter, Field::Commit) => return self.commit(),
+            (KeyCode::Enter, Field::Editor) => return Event::Editor,
             (KeyCode::Enter, Field::Cancel) => return Event::Cancel,
             _ => {}
         }
@@ -294,13 +387,63 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     } else {
         crate::tr!("훅: {}", "Hooks: {}", form.hooks.join(", "))
     };
-    let mut notes: Vec<String> = form.error.iter().map(|e| sanitize(e)).collect();
-    notes.push(sanitize(&info));
-    let mut notes: Vec<String> = notes
-        .iter()
-        .flat_map(|n| crate::dialog::wrap_line(n, inside.saturating_sub(2)))
-        .collect();
-    notes.truncate(4);
+    // (first: the names of the hooks can be long)
+    let info = match (form.signs, form.editor) {
+        (false, _) => info,
+        (true, true) => crate::tr!(
+            "서명: 터미널에서 · {info}",
+            "Signed in the terminal · {info}"
+        ),
+        (true, false) => crate::tr!("서명: 켬 · {info}", "Signed · {info}"),
+    };
+    let author = match &form.author {
+        Some(author) => crate::tr!("작성자: {author}", "Author: {author}"),
+        None => t(
+            "작성자: 없음 (git config user.name, user.email)",
+            "Author: not set (git config user.name, user.email)",
+        )
+        .into(),
+    };
+    // each has its own rows: none of them pushes another out
+    let room = inside.saturating_sub(2);
+    let mut notes: Vec<String> = Vec::new();
+    let alone = match form.signs && !form.editor {
+        true => t(
+            "암호를 물을 터미널이 없음: agent나 암호 창을 쓰거나 터미널에서 커밋하세요",
+            "No terminal to ask for a passphrase: use an agent or a pin window, or commit in a terminal",
+        ),
+        false => "",
+    };
+    // (who chose it is not cut away)
+    let key = form.key.as_ref().map(|key| {
+        let (label, whose) = (t("열쇠: ", "Key: "), t(" (저장소 설정)", " (repository)"));
+        let room = room.saturating_sub(label.width() + whose.width());
+        format!("{label}{}{whose}", crate::dialog::middle(key, room))
+    });
+    for (text, most) in [
+        (form.error.as_deref().unwrap_or_default(), 3),
+        (alone, 3),
+        (&author, 1),
+        (key.as_deref().unwrap_or_default(), 1),
+        (&info, 2),
+    ] {
+        if text.is_empty() {
+            continue;
+        }
+        if most == 1 {
+            // (its start is the name)
+            notes.push(crate::ui::fit_width(&sanitize(text), room));
+        } else {
+            let mut lines = crate::dialog::wrap_line(&sanitize(text), room);
+            if lines.len() > most {
+                // (the cut is seen)
+                let last = lines[most - 1..].concat();
+                lines.truncate(most - 1);
+                lines.push(crate::ui::fit_width(&last, room));
+            }
+            notes.extend(lines);
+        }
+    }
     // the frame, the title, the word above the text, the buttons
     let taken = 5 + notes.len();
     let room = usize::from(screen.height).saturating_sub(taken);
@@ -384,12 +527,13 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         };
         Span::styled(format!("[ {text} ]"), style)
     };
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        button(Field::Commit, t("커밋", "Commit")),
-        Span::raw("  "),
-        button(Field::Cancel, t("취소", "Cancel")),
-    ]));
+    let gap = || Span::raw(if inside < 40 { " " } else { "  " });
+    let mut buttons = vec![gap(), button(Field::Commit, t("커밋", "Commit"))];
+    if form.editor {
+        buttons.extend([gap(), button(Field::Editor, t("편집기로", "Editor"))]);
+    }
+    buttons.extend([gap(), button(Field::Cancel, t("취소", "Cancel"))]);
+    lines.push(Line::from(buttons));
     // a screen too low for all keeps what the keys go to
     let shown = usize::from(area.height).saturating_sub(2).max(1);
     let on = match form.field {
@@ -403,6 +547,16 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         .style(base)
         .scroll((skip as u16, 0));
     frame.render_widget(text, area);
+}
+
+/// Cut `text` to `most` bytes; true if there was more.
+fn shorten(text: &mut String, most: usize) -> bool {
+    let long = text.len() > most;
+    if long {
+        let end = (0..=most).rev().find(|at| text.is_char_boundary(*at));
+        text.truncate(end.unwrap_or(0));
+    }
+    long
 }
 
 #[cfg(test)]
@@ -501,6 +655,97 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_has_a_button_where_there_is_a_terminal() {
+        let mut f = form();
+        assert!(!drawn(&mut f, 80, 24).contains("편집기로"));
+        f.field = Field::Commit;
+        for want in [Field::Cancel, Field::Commit] {
+            press(&mut f, KeyCode::Right);
+            assert_eq!(f.field(), want);
+        }
+        f.editor = true;
+        for want in [Field::Editor, Field::Cancel, Field::Commit] {
+            press(&mut f, KeyCode::Right);
+            assert_eq!(f.field(), want);
+        }
+        for want in [Field::Cancel, Field::Editor] {
+            press(&mut f, KeyCode::Left);
+            assert_eq!(f.field(), want);
+        }
+        // not at once, as the others
+        assert_eq!(f.key(KeyCode::Enter.into(), f.last_ms + 1), Event::None);
+        assert_eq!(press(&mut f, KeyCode::Enter), Event::Editor);
+    }
+
+    #[test]
+    fn what_an_editor_saved_is_a_title_and_a_text() {
+        let draft = |title: &str, body: &str| Draft {
+            title: title.into(),
+            body: body.into(),
+        };
+        // there and back
+        for d in [
+            draft("제목", ""),
+            draft("a", "    code\n\n# not a comment"),
+            draft("# a", "b"),
+        ] {
+            assert_eq!(Draft::parse(&d.message()), (d, false));
+        }
+        for (text, want) in [
+            ("", draft("", "")),
+            ("\n \n t \nb\n\n", draft("t", "b")),
+            ("\u{feff}t\r\n\r\nb\r\nc\r\n", draft("t", "b\nc")),
+            ("t\n\n\tb\x1b[31m\0", draft("t", "    b[31m")),
+        ] {
+            assert_eq!(Draft::parse(text), (want, false), "{text:?}");
+        }
+        let full = draft("t", &"x".repeat(MOST - 1));
+        assert_eq!(Draft::parse(&full.message()), (full, false));
+        let (long, cut) = Draft::parse(&format!("t\n\n{}", "가".repeat(MOST)));
+        assert!(cut && long.body.len() <= MOST && long.body.ends_with('가'));
+    }
+
+    #[test]
+    fn what_the_editor_gives_is_in_the_form_and_an_error_changes_nothing() {
+        let mut f = form();
+        typed(&mut f, "old\ntext");
+        f.edited(Err("why".into()), 9000);
+        assert_eq!(f.error.as_deref(), Some("why"));
+        assert_eq!(f.draft().title, "old");
+        let new = Draft::parse("new\n\nlines").0;
+        f.edited(Ok(new.clone()), 9000);
+        assert_eq!((f.draft(), &f.error), (new, &None));
+        press(&mut f, KeyCode::Char('!'));
+        assert_eq!(f.draft().body, "lines!");
+    }
+
+    #[test]
+    fn a_text_that_is_too_long_takes_no_more() {
+        let draft = Draft {
+            title: "제목".into(),
+            body: "x".repeat(MOST - "제목".len() - 2),
+        };
+        let mut f = CommitForm::new(draft, "main".into(), 1, Vec::new(), 0);
+        f.field = Field::Body;
+        // (three bytes, then two of one)
+        press(&mut f, KeyCode::Char('가'));
+        assert!(f.error.take().is_some());
+        press(&mut f, KeyCode::Char('a'));
+        press(&mut f, KeyCode::Enter);
+        assert!(f.error.is_none());
+        let full = f.draft();
+        assert_eq!(full.title.len() + full.body.len(), MOST);
+        for field in [Field::Title, Field::Body] {
+            f.field = field;
+            press(&mut f, KeyCode::Char('a'));
+            assert!(f.error.take().is_some() && f.draft() == full);
+        }
+        // what takes out goes on working
+        press(&mut f, KeyCode::Backspace);
+        assert_ne!(f.draft(), full);
+    }
+
+    #[test]
     fn an_enter_that_repeats_presses_no_button() {
         let mut form = form();
         form.title = "t".into();
@@ -573,9 +818,13 @@ mod tests {
     }
 
     fn drawn(f: &mut CommitForm, w: u16, h: u16) -> String {
+        drawn_in(crate::i18n::Lang::Ko, f, w, h)
+    }
+
+    fn drawn_in(lang: crate::i18n::Lang, f: &mut CommitForm, w: u16, h: u16) -> String {
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        crate::i18n::with_lang(lang, || {
             t.draw(|frame| render(frame, f, &theme)).unwrap();
         });
         let buf = t.backend().buffer();
@@ -596,7 +845,11 @@ mod tests {
     fn it_shows_where_to_what_and_which_hooks_at_every_size() {
         let mut f = form();
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
+        f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
+        f.editor = true;
+        f.signs = true;
         typed(&mut f, "제목\n본문의 글");
+        f.error = Some("까닭".repeat(60));
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
             let shown = drawn(&mut f, w, h);
             for want in [
@@ -604,13 +857,62 @@ mod tests {
                 "제목",
                 "4/50",
                 "본문의 글",
-                "pre-commit, commit-msg",
+                "작성자: 홍길동",
+                "까닭",
+                "서명: 터미널에서",
+                "pre-commit",
                 "[ 커밋 ]",
+                "[ 편집기로 ]",
                 "[ 취소 ]",
             ] {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            for want in [
+                "Commit · 3 files · main",
+                "Title",
+                "본문의 글",
+                "Author: 홍길동",
+                "까닭",
+                "Signed in the terminal",
+                "pre-commit",
+                "[ Commit ]",
+                "[ Editor ]",
+                "[ Cancel ]",
+            ] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
         }
+        f.error = None;
+        assert!(!drawn(&mut f, 80, 24).contains("agent"));
+        // the window: who signs there cannot be asked
+        f.editor = false;
+        for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
+            let shown = drawn(&mut f, w, h);
+            for want in ["agent", "커밋하세요", "서명: 켬", "본문의 글", "[ 취소 ]"] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            for want in ["passphrase", "agent", "Signed", "[ Cancel ]"] {
+                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
+            }
+        }
+        f.editor = true;
+        assert!(!drawn(&mut f, 80, 24).contains("열쇠"));
+        f.key = Some(format!("~/{}/work_key", "folder".repeat(20)));
+        for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
+            let shown = drawn(&mut f, w, h);
+            let line = shown.lines().find(|l| l.contains("열쇠: ~/")).unwrap();
+            assert!(line.contains("work_key (저장소 설정)"), "{w}x{h}\n{shown}");
+            assert!(shown.contains("[ 커밋 ]") && shown.contains("본문의 글"));
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            let line = shown.lines().find(|l| l.contains("Key: ~/")).unwrap();
+            assert!(line.contains("work_key (repository)"), "{w}x{h}\n{shown}");
+        }
+        f.hooks = vec!["pre-commit".into(); 9];
+        let shown = drawn(&mut f, 40, 14);
+        let hooks = shown.lines().rfind(|line| line.contains("pre-commit"));
+        assert!(hooks.unwrap().contains('…'), "{shown}");
         for (w, h) in [(1, 1), (10, 3), (20, 6)] {
             drawn(&mut f, w, h);
         }
