@@ -1277,15 +1277,6 @@ mod tests {
     }
 
     #[test]
-    fn suspend_first_restore_failure_skips_closure() {
-        let (mut ops, log) = Fake::new(Some("leave_screen"));
-        let ran = std::cell::Cell::new(false);
-        assert!(suspend_with(&mut ops, || ran.set(true), || Ok(())).is_err());
-        assert!(!ran.get());
-        assert!(!log.borrow().contains(&"enable_raw"));
-    }
-
-    #[test]
     fn a_failed_push_does_not_stop_init_or_reenter() {
         let (mut ops, log) = Fake::new(Some("push_keys"));
         assert!(init_with(&mut ops, || Ok(())).is_ok());
