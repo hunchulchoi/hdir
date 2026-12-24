@@ -92,6 +92,8 @@ fn id_of(p: &Package) -> Id {
 
 pub struct PackagesPane {
     runner: Arc<dyn Runner>,
+    /// A clone goes with each worker until it has ended.
+    readers: Arc<()>,
     /// The server this is about, asked once (`None`: this computer).
     host: Option<String>,
     /// `Some` while a worker reads.
@@ -125,7 +127,14 @@ pub struct PackagesPane {
 
 impl PackagesPane {
     pub fn open(runner: Arc<dyn Runner>) -> Self {
+        Self::open_counted(runner, &Arc::default())
+    }
+
+    /// As [`open`](Self::open), `readers` counting the workers still alive:
+    /// its count beyond one. Quitting waits for them.
+    pub fn open_counted(runner: Arc<dyn Runner>, readers: &Arc<()>) -> Self {
         let mut pane = Self {
+            readers: Arc::clone(readers),
             host: runner.host(),
             runner,
             reading: None,
@@ -158,10 +167,13 @@ impl PackagesPane {
         let (tx, rx) = mpsc::channel();
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let manager = self.manager;
+        let alive = Arc::clone(&self.readers);
         self.error = None;
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
+                // until the command has been stopped or has ended
+                let _alive = alive;
                 let result = read_all(&*runner, manager, &stop, &tx);
                 let _ = tx.send(Message::Listing(result));
             });
@@ -287,8 +299,11 @@ impl PackagesPane {
         (self.sort, self.reverse)
     }
 
+    /// How many rows are marked: the selection is by id (what a command
+    /// names), and every installed version of an id is marked with it.
     pub fn selected_count(&self) -> usize {
-        self.selected.len()
+        let marked = |p: &&Package| self.selected.contains(&id_of(p));
+        self.rows.iter().filter(marked).count()
     }
 
     pub fn current(&self) -> Option<&Package> {
@@ -315,6 +330,8 @@ impl PackagesPane {
         if self.reverse {
             order.reverse();
         }
+        // stable: inside each group the order stays
+        order.sort_by_key(|&i| !named(&self.rows[i], &needle));
         self.order = order;
         let at = keep.and_then(|(id, version)| {
             let is = |i: &usize| id_of(&self.rows[*i]) == id;
@@ -481,13 +498,17 @@ fn compare(a: &Package, b: &Package, key: SortKey) -> Ordering {
     }
 }
 
-/// Whether the package shows for the filter (`needle` is lowercase): its
-/// name, id or description contains it.
-fn matches(p: &Package, needle: &str) -> bool {
+/// Whether the name or the id contains `needle` (lowercase).
+fn named(p: &Package, needle: &str) -> bool {
     needle.is_empty()
-        || [&p.name, &p.id, &p.description]
+        || [&p.name, &p.id]
             .iter()
             .any(|f| f.to_lowercase().contains(needle))
+}
+
+/// Whether the package shows for the filter: by name or by description.
+fn matches(p: &Package, needle: &str) -> bool {
+    named(p, needle) || p.description.to_lowercase().contains(needle)
 }
 
 fn kind_label(k: Kind) -> &'static str {
@@ -542,8 +563,8 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
         parts.push(crate::tr!("{count}개", "{count} packages"));
         parts.push(update_text(p));
     }
-    if !p.selected.is_empty() {
-        let n = p.selected.len();
+    let n = p.selected_count();
+    if n > 0 {
         parts.push(crate::tr!("선택 {n}", "{n} selected"));
     }
     if !p.filter.is_empty() {
@@ -631,10 +652,18 @@ fn line_of(mark: char, cells: [&str; 4], width: usize) -> String {
     fit_width(&text, width)
 }
 
-fn row_text(p: &Package, selected: bool, checked: bool, width: usize) -> String {
-    let unknown = if checked { "" } else { "?" };
+/// `known`: a blank new version means there is none. Where the column has no
+/// room, the mark says that it is not known.
+fn row_text(p: &Package, selected: bool, known: bool, width: usize) -> String {
+    let unknown = if known { "" } else { "?" };
     let newer = p.available.as_deref().unwrap_or(unknown);
-    let mark = if selected { '*' } else { ' ' };
+    let mark = if p.available.is_none() && !known && cols_for(width).2 == 0 {
+        '?'
+    } else if selected {
+        '*'
+    } else {
+        ' '
+    };
     let cells = [p.name.as_str(), &p.installed, newer, kind_label(p.kind)];
     line_of(mark, cells, width)
 }
@@ -753,7 +782,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     let room = height.saturating_sub(1);
     let mut notes = note_lines(pane, w);
     let most = (room / 2).max(1);
-    if notes.len() > most {
+    // the first line, that not all was checked, stays however low it is
+    if notes.len() > most && most == 1 {
+        notes.truncate(1);
+    } else if notes.len() > most {
         let more = notes.len() - (most - 1);
         notes.truncate(most - 1);
         notes.push(crate::tr!("! … {more}줄 더", "! … {more} more lines"));
@@ -805,11 +837,18 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         } else {
             base
         };
-        lines.push(Line::styled(row_text(p, selected, pane.checked, w), style));
+        lines.push(Line::styled(
+            row_text(p, selected, pane.checked && !pane.held_back, w),
+            style,
+        ));
     }
     if pane.order.is_empty() {
         let message = if let Some(e) = &pane.error {
-            format!("{} · r {}", sanitize(e), t("다시 시도", "try again"))
+            if pane.runner.lost() {
+                sanitize(e)
+            } else {
+                format!("{} · r {}", sanitize(e), t("다시 시도", "try again"))
+            }
         } else if pane.loading() {
             t("읽는 중…", "Loading…").into()
         } else if !pane.filter.is_empty() {
@@ -1064,7 +1103,7 @@ mod tests {
         let f = fake();
         let mut p = open(&f);
         let asked = f.asked();
-        for c in ['u', 'U', 'd', 'i', 'R', 'x', 'm'] {
+        for c in ['u', 'U', 'd', 'i', 'R', 'x'] {
             assert_eq!(ch(&mut p, c), Outcome::None, "{c}");
         }
         assert_eq!(p.filter(), "");
@@ -1249,5 +1288,186 @@ mod tests {
             assert!(text.contains("not all checked"), "{text}");
             assert!(text.contains("freetds"), "{text}");
         });
+    }
+
+    const KERNELS: &str = "rpm\t0\t4\t1\tx86_64\trpm\n\
+        kernel\t0\t6.1\t1\tx86_64\tkernel\nkernel\t0\t6.2\t1\tx86_64\tkernel\n";
+
+    fn dnf(holds: &str) -> Arc<Fake> {
+        let f = Fake::brew(&[], &[]);
+        *f.managers.lock().unwrap() = Ok(vec![Manager::Dnf]);
+        *f.rpm.lock().unwrap() = KERNELS.into();
+        *f.holds.lock().unwrap() = holds.into();
+        f
+    }
+
+    fn row<'a>(text: &'a str, name: &str) -> &'a str {
+        text.lines().find(|l| l.contains(name)).unwrap()
+    }
+
+    #[test]
+    fn packages_a_held_back_list_shows_unknown_not_blank() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&dnf("locked\n"));
+            let text = draw(&mut p, 80, 24);
+            assert!(row(&text, "kernel").contains(" ? "), "{text}");
+            press(&mut p, KeyCode::Enter);
+            let text = draw(&mut p, 80, 24);
+            assert!(text.contains("새 버전: 알 수 없음"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_the_selection_count_is_that_of_the_rows_marked() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&dnf(""));
+            while p.current().is_some_and(|c| !c.id.starts_with("kernel")) {
+                press(&mut p, KeyCode::Down);
+            }
+            ch(&mut p, ' ');
+            assert_eq!(p.selected_count(), 2);
+            let text = draw(&mut p, 80, 24);
+            assert_eq!(text.lines().filter(|l| l.starts_with("│ * ")).count(), 2);
+            assert!(title_text(&p, 200).contains("선택 2"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_without_room_for_the_new_column_unknown_goes_to_the_mark() {
+        let f = fake();
+        *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
+        let mut p = open(&f);
+        let text = draw(&mut p, 15, 30);
+        let marked = text.lines().filter(|l| l.starts_with("│ ? ")).count();
+        assert_eq!(marked, 4, "{text}");
+        // where the column shows, the mark column is the selection's
+        assert!(!draw(&mut p, 50, 24).contains("│ ? "));
+    }
+
+    #[test]
+    fn packages_a_low_screen_keeps_the_not_checked_line() {
+        with_lang(Lang::Ko, || {
+            let f = fake();
+            *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
+            let mut p = open(&f);
+            for h in 4..12 {
+                let text = draw(&mut p, 60, h);
+                assert!(text.contains("새 버전을 다 확인하지 못함"), "{h}\n{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn packages_names_that_match_come_before_descriptions_that_do() {
+        // every description is "the NAME package"
+        let f = Fake::brew(
+            &[
+                ("ascii", "1"),
+                ("zz-package", "1"),
+                ("b-package", "1"),
+                ("cc", "1"),
+            ],
+            &[("cc", "2")],
+        );
+        let mut p = open(&f);
+        ch(&mut p, '/');
+        for c in "package".chars() {
+            ch(&mut p, c);
+        }
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(names(&p), ["b-package", "zz-package", "cc", "ascii"]);
+        ch(&mut p, '=');
+        assert_eq!(names(&p), ["zz-package", "b-package", "ascii", "cc"]);
+    }
+
+    struct Panics;
+
+    impl Runner for Panics {
+        fn run(
+            &self,
+            _a: &[String],
+            _l: Duration,
+            _c: &std::sync::atomic::AtomicBool,
+        ) -> crate::session::CmdOutput {
+            panic!("boom")
+        }
+
+        fn managers(
+            &self,
+            _c: &std::sync::atomic::AtomicBool,
+        ) -> Result<Vec<Manager>, PackagesError> {
+            Ok(vec![Manager::Brew])
+        }
+    }
+
+    #[test]
+    fn packages_a_worker_that_dies_is_said() {
+        with_lang(Lang::Ko, || {
+            let mut p = PackagesPane::open(Arc::new(Panics));
+            read(&mut p);
+            assert_eq!(p.error(), Some("수집이 중단됨"));
+            assert!(draw(&mut p, 80, 24).contains("수집이 중단됨"));
+        });
+    }
+
+    /// Every row of the buffer.
+    #[test]
+    fn packages_layout_row_by_row() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&fake());
+            ch(&mut p, ' ');
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개 · 선택 1──────────────────────┐",
+                "│   이름                          설치됨             새 버전            종류   │",
+                "│ * freetds                       1.6.5              1.6.6              formula│",
+                "│   zulu                          8.0.504            8.0.514            formula│",
+                "│   ripgrep                       15.1.0                                formula│",
+                "│   한글이름이아주긴패키지입니다… 1.0                                   formula│",
+            ];
+            let foot = [
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 r:다시 읽기 Space:선택 s:정렬 Esc:닫기   │",
+                "└──────────────────────────────────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 80, 24), 80, 24, &head, &foot);
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개 · 선택 1──────────────────────────────────────────────────────────────┐",
+                "│   이름                                             설치됨                       새 버전                       종류   │",
+                "│ * freetds                                          1.6.5                        1.6.6                         formula│",
+                "│   zulu                                             8.0.504                      8.0.514                       formula│",
+                "│   ripgrep                                          15.1.0                                                     formula│",
+                "│   한글이름이아주긴패키지입니다정말로               1.0                                                        formula│",
+            ];
+            let foot = [
+                "│ Enter 자세히 · \\ 메뉴 · f 전체 · / 거르기 · r 다시 읽기 · Space 선택 · s 정렬 · y 이름 복사 · Esc 닫기               │",
+                "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 120, 40), 120, 40, &head, &foot);
+            let head = [
+                "┌ 패키지 · brew · 이 컴퓨터 · 4개 · 업데이트 2개…┐",
+                "│   이름             설치됨    새 버전    종류   │",
+                "│ * freetds          1.6.5     1.6.6      formula│",
+                "│   zulu             8.0.504   8.0.514    formula│",
+                "│   ripgrep          15.1.0               formula│",
+                "│   한글이름이아주…  1.0                  formula│",
+            ];
+            let foot = [
+                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 Esc:닫기   │",
+                "└────────────────────────────────────────────────┘",
+            ];
+            assert_rows(&draw(&mut p, 50, 20), 50, 20, &head, &foot);
+        });
+    }
+
+    /// The text is `head`, rows empty inside the box, then `foot`.
+    fn assert_rows(text: &str, w: usize, h: usize, head: &[&str], foot: &[&str]) {
+        let blank = format!("│{}│", " ".repeat(w - 2));
+        let empty = std::iter::repeat_n(blank.as_str(), h - head.len() - foot.len());
+        let want: Vec<&str> = head
+            .iter()
+            .copied()
+            .chain(empty)
+            .chain(foot.iter().copied())
+            .collect();
+        assert_eq!(text.lines().collect::<Vec<_>>(), want, "{w}x{h}\n{text}");
     }
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::docker::{OUTPUT_CAP, clip};
 use crate::docker_run::run_capped;
 use crate::i18n::t;
-use crate::monitor_remote::run_streamed;
+use crate::monitor_remote::run_streamed_tail;
 use crate::packages::{
     Kind, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
     apt_installed_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
@@ -44,6 +44,10 @@ pub trait Runner: Send + Sync {
     /// The package managers that are there, in the order to offer them.
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
         Ok(Vec::new())
+    }
+    /// The connection this goes over is gone.
+    fn lost(&self) -> bool {
+        false
     }
     /// The server this is about (`None`: this computer).
     fn host(&self) -> Option<String> {
@@ -210,10 +214,22 @@ impl RemoteRunner {
             stdout: Vec::new(),
             stderr: why.into_bytes(),
         };
+        // its own words for a dead session name a key that is not there here
+        if !self.session.is_alive() {
+            return ended(
+                t(
+                    "SSH 연결이 끊김: 창을 닫고 패널에서 Enter로 다시 연결한 뒤 다시 여세요",
+                    "The SSH connection is lost: close this, press Enter on the panel \
+to reconnect, then open it again",
+                )
+                .into(),
+            );
+        }
         let mut whole = b"(".to_vec();
         whole.extend_from_slice(script);
         whole.extend_from_slice(b"\n); r=$?; printf '\\nhdir-end\\n' >&2; exit $r");
-        match run_streamed(&self.session, &whole, cancel, limit, OUTPUT_CAP) {
+        let ran = run_streamed_tail(&self.session, &whole, cancel, limit, OUTPUT_CAP, END.len());
+        match ran {
             // it ran to its end: the status is the program's, whatever it is
             Ok(mut out) if out.stderr.ends_with(END) => {
                 out.stderr.truncate(out.stderr.len() - END.len());
@@ -230,7 +246,7 @@ impl RemoteRunner {
                 ))
             }
             Ok(out) => out,
-            // `run_streamed` words its time limit for actions
+            // `run_streamed_tail` words its time limit for actions
             Err(_) if !cancel.load(Ordering::SeqCst) && began.elapsed() >= limit => {
                 ended(crate::session::timeout_msg().into())
             }
@@ -267,6 +283,10 @@ impl Runner for RemoteRunner {
         let said = String::from_utf8_lossy(&out.stdout);
         let have = |p: &str| said.lines().any(|l| l == p);
         Ok(managers(have, have("Darwin")))
+    }
+
+    fn lost(&self) -> bool {
+        !self.session.is_alive()
     }
 
     fn host(&self) -> Option<String> {
@@ -720,6 +740,10 @@ pub(crate) mod fake {
         pub outdated: Mutex<CmdOutput>,
         /// `dpkg-query`.
         pub apt: Mutex<String>,
+        /// `rpm -qa`, dnf's updates and the probe of its holds.
+        pub rpm: Mutex<String>,
+        pub dnf: Mutex<String>,
+        pub holds: Mutex<String>,
         /// The list commands of brew wait while this is set.
         pub hold: AtomicBool,
         /// How often a waiting command was stopped by its reader.
@@ -764,6 +788,9 @@ pub(crate) mod fake {
                 installed: Mutex::new(out(0, &formulae(installed), "")),
                 outdated: Mutex::new(out(0, &newer(outdated), "")),
                 apt: Mutex::default(),
+                rpm: Mutex::default(),
+                dnf: Mutex::default(),
+                holds: Mutex::default(),
                 hold: AtomicBool::new(false),
                 stopped: AtomicUsize::new(0),
                 asked: Mutex::default(),
@@ -788,7 +815,11 @@ pub(crate) mod fake {
         fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
             let line = argv.join(" ");
             if argv[0] == "sh" {
-                return out(0, "100\n200\n", "");
+                return if line.contains("versionlock") {
+                    out(0, &self.holds.lock().unwrap(), "")
+                } else {
+                    out(0, "100\n200\n", "")
+                };
             }
             if line == "brew --repository" {
                 return out(0, "/x\n", "");
@@ -796,6 +827,13 @@ pub(crate) mod fake {
             self.asked.lock().unwrap().push(line.clone());
             if argv[0] == "dpkg-query" {
                 return out(0, &self.apt.lock().unwrap(), "");
+            }
+            if argv[0] == "rpm" {
+                return out(0, &self.rpm.lock().unwrap(), "");
+            }
+            if argv[0] == "dnf" {
+                let newer = self.dnf.lock().unwrap();
+                return out(if newer.is_empty() { 0 } else { 100 }, &newer, "");
             }
             if argv[0] == "apt" {
                 return out(0, "", "");
@@ -946,6 +984,41 @@ mod tests {
         let newer = r#"{"formulae":[{"name":"y","current_version":"2"}],"casks":[]}"#;
         let l = go(&fake(out(0, two, ""), out(0, newer, ""))).unwrap();
         assert_eq!(l.notes.len(), 1, "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_server_s_stderr_over_the_cap_is_no_lost_connection() {
+        let streams = crate::testutil::FakeStreamCmd::new();
+        let child = streams.child();
+        // in pieces: the fake's reader is slow on one huge piece
+        let piece = vec![b'w'; 64 * 1024];
+        for _ in 0..=OUTPUT_CAP / piece.len() {
+            child.stderr(&piece);
+        }
+        child.stderr(END);
+        child.end(Some(255));
+        let r = RemoteRunner::new(streams.session());
+        let argv = words(&["brew", "list"]);
+        let out = r.run(&argv, READ_TIMEOUT, &AtomicBool::new(false));
+        assert_eq!(out.code, Some(255), "the program's own status");
+        assert!(out.stderr.starts_with(b"www"), "the head is kept");
+    }
+
+    #[test]
+    fn a_dead_session_names_what_helps() {
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let session = crate::testutil::FakeStreamCmd::new().session();
+            session.set_alive(false);
+            let r = RemoteRunner::new(session);
+            let out = r.run(&words(&["brew"]), READ_TIMEOUT, &AtomicBool::new(false));
+            let said = String::from_utf8(out.stderr).unwrap();
+            assert!(said.starts_with("SSH 연결이 끊김"), "{said}");
+            assert!(
+                said.contains("패널") && said.contains("다시 연결"),
+                "{said}"
+            );
+            assert!(r.lost());
+        });
     }
 
     #[test]

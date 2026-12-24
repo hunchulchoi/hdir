@@ -2309,6 +2309,8 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
+    /// Held once by each package reader still alive.
+    packages_readers: Arc<()>,
     /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
@@ -2903,6 +2905,7 @@ impl App {
             services_local: services_glue::default_local(),
             packages: None,
             packages_local: packages_glue::default_local(),
+            packages_readers: Arc::default(),
             cron: None,
             cron_form: None,
             cron_orphans: Vec::new(),
@@ -7207,6 +7210,7 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
+        self.stop_package_readers();
         // (it tidies up while the others are waited for)
         self.stop_git_write();
         let clean = self.quit_job(timeout, err);
