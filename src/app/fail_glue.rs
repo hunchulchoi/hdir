@@ -740,8 +740,10 @@ mod tests {
         (tmp, cfg, app)
     }
 
+    const LONG: Duration = Duration::from_secs(600);
+
     fn recorded(app: &App, cfg: &TempDir) -> Vec<crate::failure_log::Entry> {
-        assert!(app.flush_failure_log(Duration::from_secs(30)));
+        assert!(app.flush_failure_log(LONG));
         crate::failure_log::read(cfg.path())
     }
 
@@ -778,12 +780,17 @@ mod tests {
         app.launch_failures = Arc::new(noted);
         app.take_launch_failures();
         app.tell_item_not_started("계획 문서 = 1.txt", "no");
-        let got = recorded(&app, &cfg);
-        let text: String = got.iter().map(crate::failure_log::line).collect();
-        assert!(!text.contains("s3cret"), "{text}");
-        for want in ["계획 문서 = 1.txt", "tool", "?", "sshpass", "no such file"] {
-            assert!(text.contains(want), "{want}: {text}");
-        }
+        let got: Vec<_> = recorded(&app, &cfg)
+            .into_iter()
+            .map(|e| (e.summary, e.details.join("|")))
+            .collect();
+        let want = [
+            ("대상: 계획 문서 = 1.txt", "no"),
+            ("대상: tool", "no"),
+            ("대상: ?", "?: no"),
+            ("대상: sshpass", "no such file"),
+        ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
         // the box is as before
         let first = app.fail_box.waiting().next().unwrap();
         assert!(first.summary.contains("s3cret"), "{first:?}");
@@ -806,6 +813,8 @@ mod tests {
         app.tell_failure(Failure::new("마지막", "s", vec![]));
         app.terminate();
         assert_eq!(crate::startup::finish(&mut app, None, Ok(())), 0);
+        // (the end does not wait for a slow disk: the test does)
+        assert!(app.flush_failure_log(LONG));
         assert_eq!(crate::failure_log::read(cfg.path())[0].title, "마지막");
     }
 
@@ -813,7 +822,7 @@ mod tests {
 
     fn quit_and_read(app: &mut App, cfg: &TempDir) -> Vec<crate::failure_log::Entry> {
         app.terminate();
-        app.quit_jobs(Duration::from_secs(10), &mut Vec::new());
+        app.quit_jobs(LONG, &mut Vec::new());
         recorded(app, cfg)
     }
 
@@ -881,14 +890,20 @@ mod tests {
             path,
         };
         let release = Arc::new(AtomicBool::new(false));
-        let held = Arc::clone(&release);
+        let entered = Arc::new(AtomicBool::new(false));
+        let (held, inside) = (Arc::clone(&release), Arc::clone(&entered));
         app.perm_delete_hook = Some(Arc::new(move |_| {
+            inside.store(true, Ordering::SeqCst);
             let start = Instant::now();
             while !held.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }));
         app.run_permanent_delete(vec![target], &[]);
+        // told to stop only once it is held: it could stop before that
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         app.terminate();
         app.quit_job(Duration::ZERO, &mut Vec::new());
         release.store(true, Ordering::SeqCst);
@@ -914,7 +929,7 @@ mod tests {
     #[test]
     fn an_upload_left_unfinished_is_recorded_once() {
         let (_t, cfg, mut app) = recording();
-        app.upload_that_ends_after(Duration::from_secs(60));
+        app.upload_that_ends_after(Duration::from_secs(3600));
         app.terminate();
         for _ in 0..2 {
             app.quit_uploads(Duration::from_millis(30), &mut || None, &mut Vec::new());

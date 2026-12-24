@@ -790,27 +790,31 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다. 목록 화면은 아직 없습니다.
 
-- 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나이고, 최근 500건쯤만 남깁니다. 지우려면 파일을 삭제하세요.
+- 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나입니다. 550건이나 2MB를 넘으면 최신 500건(1MB 이하)으로 줄입니다. 실패가 한꺼번에 몰려 다 적지 못하면 `N건 생략` 한 건을 남기고, 끝낼 때 2초 안에 다 쓰지 못한 것은 알리지 않고 버립니다. 지우려면 파일을 삭제하세요.
 - 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
-- 적지 않는 것: 비밀번호, 환경 변수, 명령의 본문. 시작하지 못한 프로그램은 인자 없이 프로그램 이름(경로 포함)만 적고, 가릴 수 없으면 `?`로 적습니다. 상세에는 파일 경로와 `ssh`·`scp` 등이 말한 오류 문장이 그대로 들어갑니다.
+- 적지 않는 것: 비밀번호, 환경 변수, 명령의 본문. 시작하지 못한 프로그램은 인자 없이 프로그램 이름(경로 포함)만 적고, 가릴 수 없으면 `?`로 적습니다. 따옴표 없이 빈칸이 든 경로는 첫 빈칸에서 잘립니다(`C:\Program Files\...`는 `C:\Program`).
+- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 온 그대로 들어가므로, 거기 섞인 것은 걸러지지 않습니다.
+- 홈이 네트워크 폴더이면 잠금이 듣지 않을 수 있어, 두 hdir이 동시에 쓸 때 한 건이 빠질 수 있습니다.
 - 파일은 사용자만 읽을 수 있습니다(macOS·Linux: 파일 0600, `log` 폴더 0700). 심볼릭 링크는 따라가지 않고, 쓰지 못해도 따로 알리지 않습니다.
 - 설정 폴더를 dotfiles 저장소나 동기화 폴더에 두었다면 `log/`는 빼 두세요(Windows의 `%APPDATA%`는 도메인 환경의 로밍 프로필에 포함될 수 있습니다).
 - 끝낼 때 터미널에만 알리는 실패(파일 작업, 권한·소유자 변경, 끝나지 않은 업로드 등)도 적습니다. 상태 줄에만 뜨는 실패는 적지 않습니다.
-- `sudo hdir`로 실행했고 설정 폴더(또는 그 위의 폴더)가 다른 사용자의 것이면 아무것도 적지 않습니다.
-- 끄기: `config.toml`에 `failure_log = false`(기본 `true`). 이미 적은 것은 지우지 않습니다. `config.toml`을 읽거나 해석할 수 없을 때도 적지 않습니다.
+- `sudo hdir`로 실행했고 설정 폴더(또는 그 위의 폴더)가 다른 사용자의 것이거나, 그룹·다른 사용자가 쓸 수 있으면(sticky 비트가 없을 때) 아무것도 적지 않습니다.
+- 끄기: `config.toml`에 `failure_log = false`(기본 `true`). 이미 적은 것은 지우지 않습니다. `config.toml`의 다른 줄이 잘못돼도 계속 적지만, 파일을 아예 읽거나 해석할 수 없으면(원하는 값을 알 수 없으므로) 적지 않습니다.
 
 ### Failure log
 
 What a failure box says is also kept in one file on this computer. It is never sent anywhere. There is no window that lists it yet.
 
-- Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line, about the last 500. Delete the file to clear it.
+- Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line. Past 550 entries or 2 MB it is cut to the newest 500 (at most 1 MB). When failures come faster than they can be written, one entry `N more not recorded` says how many; what is not written within 2 seconds at quit is dropped without a word. Delete the file to clear it.
 - Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
-- Not written: passwords, environment variables, the text of a command. A program that did not start is named without its arguments (the folder is kept), or `?` when that cannot be told for sure. The details hold file paths and the error text of `ssh`, `scp` and the like as it came.
+- Not written: passwords, environment variables, the text of a command. A program that did not start is named without its arguments (the folder is kept), or `?` when that cannot be told for sure. An unquoted path with spaces is cut at the first space (`C:\Program Files\...` gives `C:\Program`).
+- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded as they came: nothing in them is filtered.
+- On a network home folder the lock may not work, and two hdir writing at once may lose an entry.
 - Only you can read it (macOS and Linux: file 0600, the `log` folder 0700). A symbolic link is not followed, and nothing is said when it cannot be written.
 - If the config folder is in a dotfiles repository or a synced folder, leave `log/` out (on Windows, `%APPDATA%` may be part of a roaming profile in a domain).
 - What only the terminal is told while quitting (a file job, a permission or owner change, an unfinished upload and the like) is kept too. Failures that show in the status line only are not.
-- Under `sudo hdir`, nothing is written when the config folder (or a folder above it) belongs to another user.
-- Off: `failure_log = false` in `config.toml` (default `true`). What is there stays. Nothing is written either while `config.toml` cannot be read or parsed.
+- Under `sudo hdir`, nothing is written when the config folder (or a folder above it) belongs to another user, or is writable by group or others without the sticky bit.
+- Off: `failure_log = false` in `config.toml` (default `true`). What is there stays. A wrong line elsewhere in `config.toml` does not turn it off; nothing is written while the file cannot be read or parsed at all, since what you asked for is unknown.
 
 ## 설정
 

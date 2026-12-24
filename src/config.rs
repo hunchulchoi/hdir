@@ -802,6 +802,15 @@ impl Settings {
     }
 }
 
+/// `failure_log` of a config that could not be taken whole (a wrong type
+/// elsewhere): off only if it says so, or if nothing of the file can be read.
+fn failure_log_in_broken(dir: &Path) -> bool {
+    std::fs::read_to_string(config_file(dir))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
+}
+
 /// The `failure_log` value, read like `confirm_quit`.
 fn resolve_failure_log(value: Option<&toml::Value>) -> Result<bool, String> {
     match value {
@@ -969,7 +978,9 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     let (mut update, w) = resolve_update(config.update.as_ref());
     // (it may be turned off in there)
     update.check &= !broken;
-    failure_log &= !broken;
+    if broken {
+        failure_log = dir.is_some_and(failure_log_in_broken);
+    }
     warnings.extend(w);
     Settings {
         config,
@@ -1758,9 +1769,20 @@ cmd = "x {}"
             assert!(s.warnings.iter().any(|w| w.contains("failure_log")));
             assert_eq!(s.icons, crate::icons::IconMode::Nerd);
         }
-        // it may be turned off in a file that cannot be read
-        write_cfg(tmp.path(), "failure_log = false\n]");
-        assert!(!load_settings(Some(tmp.path())).failure_log);
+        // a bad line elsewhere does not turn it off; a `false` there does
+        for (text, on) in [
+            ("lang = 3\n", true),
+            ("lang = 3\nfailure_log = true\n", true),
+            ("lang = 3\nfailure_log = false\n", false),
+            // nothing can be read: what the user wants is not known
+            ("failure_log = false\n]", false),
+            ("]", false),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert!(!s.warnings.is_empty(), "{text}");
+            assert_eq!(s.failure_log, on, "{text}");
+        }
     }
 
     #[test]

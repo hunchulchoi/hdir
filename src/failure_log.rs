@@ -107,6 +107,8 @@ fn now() -> String {
 /// that cannot be told for sure.
 pub fn program_name(command: &str) -> String {
     let command = command.trim_start();
+    // (PowerShell's call operator)
+    let command = command.strip_prefix('&').map_or(command, str::trim_start);
     let token = match command.chars().next() {
         Some(q @ ('"' | '\'')) => command[1..].split_once(q).map(|(t, _)| t),
         _ => command
@@ -200,6 +202,12 @@ pub fn entry(failure: &Failure, program: &str, at: String) -> Entry {
     tidied(whole, MAX_DETAILS, MAX_DETAIL_TOTAL)
 }
 
+/// The entry for `n` failures that had no room.
+fn left_out(n: usize, program: &str) -> Entry {
+    let title = crate::tr!("{n}건 생략", "{n} more not recorded");
+    entry(&Failure::new(title, "", Vec::new()), program, now())
+}
+
 /// One line of the file, with its line break.
 pub fn line(entry: &Entry) -> String {
     // (strings and lists of them: it cannot fail)
@@ -253,7 +261,10 @@ fn folder_to_write(config_dir: &Path) -> io::Result<PathBuf> {
     let dir = own_folder(config_dir)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     #[cfg(unix)]
-    may_write_below(&dir, unsafe { libc::geteuid() })?;
+    may_write_below(&dir, unsafe { libc::geteuid() }, |folder| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(folder).map(|m| (m.uid(), m.mode()))
+    })?;
     Ok(dir)
 }
 
@@ -271,7 +282,7 @@ pub fn clear(config_dir: &Path) -> io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
-    let _lock = lock(&dir)?;
+    let _lock = lock(&dir, LOCK_WAIT)?;
     match std::fs::remove_file(dir.join(FILE)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -318,7 +329,7 @@ fn open_own(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 }
 
 /// Held while the file is changed; let go when it is closed.
-fn lock(dir: &Path) -> io::Result<File> {
+fn lock(dir: &Path, wait: Duration) -> io::Result<File> {
     let file = open_own(
         &dir.join("failures.lock"),
         OpenOptions::new().read(true).write(true),
@@ -328,7 +339,7 @@ fn lock(dir: &Path) -> io::Result<File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) if begun.elapsed() >= LOCK_WAIT => {
+            Err(TryLockError::WouldBlock) if begun.elapsed() >= wait => {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
@@ -336,26 +347,36 @@ fn lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-/// Whether hdir of user `euid` writes the record below a folder of `owner`.
-/// Root (`sudo hdir` with the user's home) does not below a user's folder:
-/// the user could not append to what root left there, and could swap the
-/// folder for a link under it.
-pub fn may_record(euid: u32, owner: u32) -> bool {
-    euid != 0 || owner == 0
+/// Whether hdir of user `euid` writes the record, given the owner and mode
+/// of its folder and every folder above. Root (`sudo hdir` with the user's
+/// home) only does where nobody else can swap a folder for a link: all are
+/// root's, and others may not write there unless the folder is sticky. (The
+/// user could not append to what root left in theirs, either.)
+pub fn may_record(euid: u32, folders: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    euid != 0
+        || folders
+            .into_iter()
+            .all(|(owner, mode)| owner == 0 && (mode & 0o022 == 0 || mode & 0o1000 != 0))
 }
 
-/// [`may_record`] for `config_dir` and every folder above it.
+/// [`may_record`] for `config_dir`, as `stat` tells its folders' owner and
+/// mode.
 #[cfg(unix)]
-fn may_write_below(config_dir: &Path, euid: u32) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
+fn may_write_below(
+    config_dir: &Path,
+    euid: u32,
+    stat: impl Fn(&Path) -> io::Result<(u32, u32)>,
+) -> io::Result<()> {
+    let mut folders = Vec::new();
     for folder in std::path::absolute(config_dir)?.ancestors() {
-        match std::fs::metadata(folder) {
-            Ok(m) if !may_record(euid, m.uid()) => {
-                return Err(io::Error::other("a folder of another user"));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        match stat(folder) {
+            Ok(f) => folders.push(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+    }
+    if !may_record(euid, folders) {
+        return Err(io::Error::other("a folder others can write in"));
     }
     Ok(())
 }
@@ -397,13 +418,34 @@ fn trimmed(text: &str) -> String {
 
 /// Add `entry`, with other hdir doing the same. Blocking.
 pub fn append(config_dir: &Path, entry: &Entry) -> io::Result<()> {
+    append_with(config_dir, entry, LOCK_WAIT, &mut Counted::default())
+}
+
+/// The lines the file had at the size it was left with: while the size is
+/// that, nobody else wrote and they need not be counted.
+#[derive(Default)]
+struct Counted {
+    size: u64,
+    lines: usize,
+    /// Times the file was read to count.
+    #[cfg(test)]
+    reads: usize,
+}
+
+fn append_with(
+    config_dir: &Path,
+    entry: &Entry,
+    wait: Duration,
+    counted: &mut Counted,
+) -> io::Result<()> {
     let dir = make_folder(config_dir)?;
-    let _lock = lock(&dir)?;
+    let _lock = lock(&dir, wait)?;
     let path = dir.join(FILE);
     let mut file = open_own(&path, OpenOptions::new().read(true).append(true))?;
+    let before = file.metadata()?.len();
     let mut text = line(entry);
     // a line cut off by a crash must not take this one with it
-    if file.metadata()?.len() > 0 {
+    if before > 0 {
         let mut last = [0];
         file.seek(SeekFrom::End(-1))?;
         file.read_exact(&mut last)?;
@@ -413,11 +455,27 @@ pub fn append(config_dir: &Path, entry: &Entry) -> io::Result<()> {
     }
     file.write_all(text.as_bytes())?;
     let size = file.metadata()?.len();
-    let held = tail(&mut file)?;
-    drop(file);
-    if size > TRIM_AT || held.lines().count() > MAX_ENTRIES + SLACK {
-        crate::config::write_atomic(&path, &trimmed(&held)).map_err(io::Error::other)?;
+    let mut lines = if before == 0 {
+        1
+    } else if before == counted.size {
+        counted.lines + 1
+    } else {
+        #[cfg(test)]
+        {
+            counted.reads += 1;
+        }
+        // what a crash in the middle of a cut left
+        crate::restore::sweep_folder(&dir, FILE, SystemTime::now());
+        tail(&mut file)?.lines().count()
+    };
+    let mut left = size;
+    if size > TRIM_AT || lines > MAX_ENTRIES + SLACK {
+        let kept = trimmed(&tail(&mut file)?);
+        drop(file);
+        crate::config::write_atomic(&path, &kept).map_err(io::Error::other)?;
+        (left, lines) = (kept.len() as u64, kept.lines().count());
     }
+    (counted.size, counted.lines) = (left, lines);
     Ok(())
 }
 
@@ -427,6 +485,8 @@ pub struct Writer {
     /// Started on first use.
     send: Option<SyncSender<(PathBuf, Entry)>>,
     pending: Arc<AtomicUsize>,
+    /// Not sent for want of room, and not yet said in the record.
+    dropped: Arc<AtomicUsize>,
 }
 
 impl Default for Writer {
@@ -435,6 +495,7 @@ impl Default for Writer {
             program: "hdir",
             send: None,
             pending: Arc::default(),
+            dropped: Arc::default(),
         }
     }
 }
@@ -445,15 +506,37 @@ impl Writer {
     }
 
     fn start(&self) -> Option<SyncSender<(PathBuf, Entry)>> {
+        let mut counted = Counted::default();
+        self.start_with(move |dir, entry| {
+            // silent: a box about the record would be written too
+            let _ = append_with(dir, entry, LOCK_WAIT, &mut counted);
+        })
+    }
+
+    /// [`Self::start`] with what writes an entry.
+    fn start_with(
+        &self,
+        mut append: impl FnMut(&Path, &Entry) + Send + 'static,
+    ) -> Option<SyncSender<(PathBuf, Entry)>> {
         let (send, receive) = mpsc::sync_channel::<(PathBuf, Entry)>(QUEUE);
         let pending = Arc::clone(&self.pending);
+        let dropped = Arc::clone(&self.dropped);
         std::thread::Builder::new()
             .name("hdir-failure-log".into())
             .spawn(move || {
-                for (dir, entry) in receive {
-                    // silent: a box about the record would be written too
-                    let _ = append(&dir, &entry);
+                let mut next = receive.recv().ok();
+                while let Some((dir, entry)) = next {
+                    append(&dir, &entry);
+                    next = receive.try_recv().ok();
+                    // there is room again: say what did not fit
+                    if next.is_none() {
+                        let n = dropped.swap(0, Ordering::SeqCst);
+                        if n > 0 {
+                            append(&dir, &left_out(n, &entry.program));
+                        }
+                    }
                     pending.fetch_sub(1, Ordering::SeqCst);
+                    next = next.or_else(|| receive.recv().ok());
                 }
             })
             .ok()?;
@@ -471,8 +554,9 @@ impl Writer {
             entry(failure, self.program, now()),
         );
         self.pending.fetch_add(1, Ordering::SeqCst);
-        // (a full queue: the folder does not answer, this one is lost)
+        // (a full queue: the folder does not answer, this one is only counted)
         if send.try_send(job).is_err() {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -606,6 +690,13 @@ mod tests {
             ("PGPASSWORD=s3cret psql", "?"),
             (r"A=s3\ cret psql", "?"),
             (r#"$env:TOKEN="s3cret"; tool"#, "?"),
+            (
+                r"& 'C:\Program Files\x\a b.exe' -k s3cret",
+                r"C:\Program Files\x\a b.exe",
+            ),
+            (r#"&"/a b/tool" s3cret"#, "/a b/tool"),
+            ("& tool s3cret", "tool"),
+            (r"C:\Program Files\x.exe s3cret", r"C:\Program"),
             (r#"A"=s3cret" tool"#, "?"),
             ("https://u:s3cret@host/x", "?"),
             ("'s3cret", "?"),
@@ -671,7 +762,7 @@ mod tests {
         fs::write(file(t.path()), old).unwrap();
         assert_eq!(titles(&read(t.path())), ["복사 실패 1"]);
         append(t.path(), &sample(2)).unwrap();
-        assert!(fs::metadata(file(t.path())).unwrap().len() < TRIM_AT);
+        assert!(fs::metadata(file(t.path())).unwrap().len() <= TRIM_TO as u64);
         assert_eq!(titles(&read(t.path())), ["복사 실패 2", "복사 실패 1"]);
     }
 
@@ -686,8 +777,10 @@ mod tests {
             for w in 0..4 {
                 let dir = t.path();
                 s.spawn(move || {
+                    let mut counted = Counted::default();
                     for n in 0..40 {
-                        append(dir, &sample(1000 + w * 100 + n)).unwrap();
+                        // (no limit on the turn: a busy machine only takes longer)
+                        append_with(dir, &sample(1000 + w * 100 + n), LONG, &mut counted).unwrap();
                     }
                 });
             }
@@ -750,22 +843,119 @@ mod tests {
     }
 
     #[test]
-    fn root_writes_no_record_below_a_folder_of_another_user() {
-        assert!(may_record(501, 501) && may_record(501, 0));
-        assert!(may_record(0, 0));
-        assert!(!may_record(0, 501));
+    fn root_writes_only_where_no_one_else_can_put_a_link() {
+        let (root, sticky) = ((0, 0o40755), (0, 0o41777));
+        assert!(
+            may_record(501, [(777, 0o40777)]),
+            "not root: its own business"
+        );
+        assert!(may_record(0, [root, sticky, (0, 0o40700)]));
+        for bad in [(501, 0o40700), (0, 0o40775), (0, 0o40757)] {
+            assert!(!may_record(0, [root, bad]), "{bad:?}");
+        }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn every_folder_above_is_asked_for_its_owner() {
-        use std::os::unix::fs::MetadataExt;
+    fn every_folder_above_is_asked_for() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let dir = std::path::absolute("없는/설정").unwrap();
+        let stat = |foreign: &'static str| {
+            let asked = &asked;
+            move |p: &Path| {
+                asked.borrow_mut().push(p.to_path_buf());
+                match p.file_name() {
+                    Some(n) if n == "설정" => Err(io::ErrorKind::NotFound.into()),
+                    Some(n) if n == foreign => Ok((501, 0o40755)),
+                    _ => Ok((0, 0o40755)),
+                }
+            }
+        };
+        assert!(may_write_below(&dir, 0, stat("-")).is_ok());
+        assert_eq!(asked.borrow().len(), dir.ancestors().count());
+        assert!(may_write_below(&dir, 0, stat("없는")).is_err());
+        assert!(may_write_below(&dir, 501, stat("없는")).is_ok());
+        let denied = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+        assert!(may_write_below(&dir, 0, denied).is_err());
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn the_lines_are_counted_again_only_after_another_wrote() {
         let t = tempdir().unwrap();
-        let owner = fs::metadata(t.path()).unwrap().uid();
-        let cfg = t.path().join("없는/설정");
-        assert!(may_write_below(&cfg, owner).is_ok());
-        // as root would see a user's folder (nothing to see as root itself)
-        assert_eq!(may_write_below(&cfg, 0).is_ok(), owner == 0);
+        let mut counted = Counted::default();
+        let add = |n, c: &mut Counted| append_with(t.path(), &sample(n), LONG, c).unwrap();
+        for n in 0..3 {
+            add(n, &mut counted);
+        }
+        assert_eq!((counted.reads, counted.lines), (0, 3));
+        append(t.path(), &sample(3)).unwrap();
+        add(4, &mut counted);
+        add(5, &mut counted);
+        assert_eq!((counted.reads, counted.lines), (1, 6));
+    }
+
+    #[test]
+    fn a_file_grown_too_large_is_cut_to_the_limit() {
+        let t = tempdir().unwrap();
+        fs::create_dir(folder(t.path())).unwrap();
+        let big = entry(
+            &Failure::new("큰 것", "s", vec!["z".repeat(500); 15]),
+            "hdir",
+            "t".into(),
+        );
+        let many = TRIM_AT as usize / line(&big).len() + 1;
+        assert!(many < MAX_ENTRIES);
+        fs::write(file(t.path()), line(&big).repeat(many)).unwrap();
+        append(t.path(), &sample(1)).unwrap();
+        let size = fs::metadata(file(t.path())).unwrap().len() as usize;
+        assert!(
+            size <= TRIM_TO && size > TRIM_TO - line(&big).len(),
+            "{size}"
+        );
+        assert_eq!(read(t.path())[0], sample(1));
+    }
+
+    #[test]
+    fn what_did_not_fit_in_the_queue_is_counted() {
+        let (entered, has_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (wrote, written) = mpsc::channel();
+        let mut w = Writer::default();
+        w.send = w.start_with(move |_, e| {
+            let _ = entered.send(());
+            // held until the test lets go, then free
+            let _ = released.recv();
+            let _ = wrote.send(e.clone());
+        });
+        let t = tempdir().unwrap();
+        let record = |w: &mut Writer, n: usize| {
+            w.record(t.path(), &Failure::new(format!("{n}"), "s", vec![]));
+        };
+        record(&mut w, 0);
+        has_entered.recv().unwrap();
+        for n in 1..=QUEUE + 3 {
+            record(&mut w, n);
+        }
+        drop(release);
+        assert!(w.flush(LONG));
+        let got: Vec<Entry> = written.try_iter().collect();
+        assert_eq!(got.len(), QUEUE + 2);
+        assert_eq!(got[QUEUE + 1].title, "3건 생략");
+        assert_eq!(got[QUEUE + 1].program, "hdir");
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_a_crash_is_swept() {
+        let t = tempdir().unwrap();
+        append(t.path(), &sample(1)).unwrap();
+        let left = folder(t.path()).join(".hdir-tmp-1-2-failures.jsonl");
+        fs::write(&left, "x").unwrap();
+        let old = fs::File::options().write(true).open(&left).unwrap();
+        old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        drop(old);
+        append(t.path(), &sample(2)).unwrap();
+        assert!(!left.exists());
     }
 
     #[test]
@@ -775,16 +965,16 @@ mod tests {
         assert!(w.flush(Duration::ZERO), "nothing sent");
         let f = Failure::new("t", "s", vec![]);
         w.record(t.path(), &f);
-        assert!(w.flush(Duration::from_secs(30)));
+        assert!(w.flush(LONG));
         w.set_gui();
         w.record(t.path(), &f);
-        assert!(w.flush(Duration::from_secs(30)));
+        assert!(w.flush(LONG));
         let programs: Vec<_> = read(t.path()).into_iter().map(|e| e.program).collect();
         assert_eq!(programs, ["hdir-gui", "hdir"]);
         // (a file where the folder should be)
         let block = t.path().join("block");
         fs::write(&block, "x").unwrap();
         w.record(&block, &f);
-        assert!(w.flush(Duration::from_secs(30)));
+        assert!(w.flush(LONG));
     }
 }
