@@ -419,6 +419,13 @@ impl CmdLine {
         CmdEvent::Pending
     }
 
+    /// Put `value` in as if typed, the cursor where it is told.
+    pub fn set(&mut self, value: String, cursor: usize) {
+        self.cursor = cursor.min(value.chars().count());
+        self.value = value;
+        self.browse = None;
+    }
+
     fn show(&mut self, s: String) {
         self.cursor = s.chars().count();
         self.value = s;

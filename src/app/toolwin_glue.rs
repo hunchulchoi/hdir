@@ -1,7 +1,8 @@
-//! The six tool windows in the app: the one that is open, its size, its keys
+//! The seven tool windows in the app: the one that is open, its size, its keys
 //! and how it is drawn. A tool window lies over both panels and takes all
 //! keys until it is closed.
 
+use super::leader_glue::HELD_GAP;
 use super::*;
 use crate::toolwin::{self, Kind, MODAL_MIN_HEIGHT, MODAL_MIN_WIDTH};
 use unicode_width::UnicodeWidthStr;
@@ -11,6 +12,8 @@ impl App {
     pub(super) fn tool_window(&self) -> Option<Kind> {
         if self.du.is_some() {
             Some(Kind::DiskUsage)
+        } else if self.faillog.is_some() {
+            Some(Kind::FailureLog)
         } else if self.monitor.is_some() {
             Some(Kind::Monitor)
         } else if self.docker.is_some() {
@@ -78,6 +81,7 @@ impl App {
             Kind::Services => self.services.as_mut().map(|p| &mut p.full),
             Kind::Cron => self.cron.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
+            Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
         }
     }
 
@@ -91,6 +95,7 @@ impl App {
             Some(Kind::Services) => self.services.as_ref().is_some_and(|p| p.full),
             Some(Kind::Cron) => self.cron.as_ref().is_some_and(|p| p.full),
             Some(Kind::Git) => self.git.as_ref().is_some_and(|p| p.full),
+            Some(Kind::FailureLog) => self.faillog.as_ref().is_some_and(|p| p.full),
             None => return false,
         };
         asked || self.no_room_around()
@@ -188,7 +193,10 @@ impl App {
                 // a window with a menu opens it, as before; the Git diff
                 // has none either
                 if self.compare.is_some()
-                    || matches!(self.tool_window(), Some(Kind::DiskUsage | Kind::Monitor))
+                    || matches!(
+                        self.tool_window(),
+                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog)
+                    )
                 {
                     let jobs = self.jobs_keys();
                     self.status = Some(crate::tr!("{jobs}: 작업 목록", "{jobs}: jobs"));
@@ -262,14 +270,21 @@ impl App {
     /// The keys of a log inside a window: the follow view's, but `f` is the
     /// window's size as in the list, and no key goes anywhere else.
     fn handle_tool_log_key(&mut self, key: KeyEvent) {
-        // a held Enter would start stream after stream on a log that fails
-        // at once (where the terminal tells a repeat from a press)
         if key.code == KeyCode::Enter
-            && key.kind != KeyEventKind::Repeat
             && key.modifiers.is_empty()
             && self.tool_log().is_some_and(|l| l.ended() && !l.typing())
         {
-            self.follow_tool_log_again();
+            // A held Enter would start stream after stream on a log that fails
+            // at once. Most terminals send its repeats as presses.
+            let now = (self.mono)();
+            let held = key.kind == KeyEventKind::Repeat
+                || self
+                    .tool_log_enter
+                    .is_some_and(|last| now.saturating_duration_since(last) < HELD_GAP);
+            self.tool_log_enter = Some(now);
+            if !held {
+                self.follow_tool_log_again();
+            }
             return;
         }
         let typing = self.tool_log().is_some_and(FollowPane::typing);
@@ -310,6 +325,7 @@ impl App {
             Kind::Services => self.handle_services_key(key),
             Kind::Cron => self.handle_cron_key(key),
             Kind::Git => self.handle_git_key(key),
+            Kind::FailureLog => self.handle_faillog_key(key),
         }
     }
 
@@ -335,6 +351,9 @@ impl App {
                 .git
                 .as_ref()
                 .map_or_else(String::new, |p| p.hint(width, menu)),
+            Kind::FailureLog => {
+                crate::fail_view::hint(width, self.faillog.as_ref().is_some_and(|p| p.inside()))
+            }
         }
     }
 
@@ -375,6 +394,10 @@ impl App {
         if !full {
             crate::dialog::clear(frame, area);
         }
+        if kind == Kind::FailureLog {
+            self.draw_faillog(frame, area, &hint);
+            return;
+        }
         let theme = &self.theme;
         match kind {
             Kind::DiskUsage => {
@@ -413,6 +436,7 @@ impl App {
                     crate::git_view::render(frame, area, p, theme, &hint);
                 }
             }
+            Kind::FailureLog => {}
         }
     }
 }

@@ -150,6 +150,7 @@ impl App {
             || self.cron_form.is_some()
             || self.git_write.form.is_some()
             || self.git_typing()
+            || self.faillog.as_ref().is_some_and(|p| p.typing())
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }
 

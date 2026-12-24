@@ -152,6 +152,30 @@ source /path/to/hdir/shell/hdir.fish
 
 `:`를 누르면 명령줄이 열립니다. `cd <경로>`, `cd -`, `cd`는 hdir 안에서 처리하고, 그 밖의 명령은 `$SHELL -c`로 실행합니다. Windows에서는 `pwsh -NoProfile -Command`로 실행하고, `cd D:`는 그 드라이브의 루트로 갑니다. `cd`, Ctrl+G, 핫리스트의 폴더·좌우 쌍 이동이 바로 끝나지 않으면(끊긴 네트워크 드라이브, 느린 서버 등) 화면을 멈추지 않고 기다리며, 그동안 키 입력·클릭·붙여넣기가 있으면 이동을 취소하고 그 입력은 평소대로 처리합니다. ssh 연결은 키를 눌러도 계속되며, 비밀번호를 물어야 하면 열어 둔 창(대화상자·명령줄·뷰어 등)이 모두 닫힌 뒤에 터미널에서 묻습니다(그 전에 미리 친 입력은 버립니다). 원격 파일을 내려받은 뒤에 터미널을 쓰는 F4 편집기와 연결 프로그램도 같습니다. 직접 누른 키로 여는 로컬 편집기는 바로 열립니다. 무언가 기다리는 동안에는 상태줄이 알려 주고, 가로막는 창이 바뀌면 다시 알립니다. 연결이 끝났을 때 창이 열려 있거나 그 패널을 그사이에 썼으면 패널을 바꾸지 않고 `:ssh 이름`으로 열라고 알립니다. 원격 패널에서는 그 서버에서 실행합니다.
 
+### 명령줄 완성 (Tab)
+
+`:` 명령줄에서 Tab을 누르면 커서 왼쪽의 단어를 완성합니다. Alt·Ctrl·F키는 필요 없습니다.
+
+- 첫 단어는 별칭, `cd`·`ssh`·`local`, `PATH`의 실행 파일입니다(`|`·`;`·`&&`·`||`·`(`, `sudo`·`env`·`VAR=x` 뒤도 명령 자리이며, 별칭은 줄의 첫 단어에서만). `/`가 들어 있으면 경로입니다. `PATH`의 빈 항목과 상대 경로 항목은 건너뜁니다.
+- 그 밖의 단어와 `<`·`>` 뒤는 활성 패널의 실제 폴더를 기준으로 파일·폴더를 찾습니다(`~/`는 홈). `cd`에는 폴더만 나옵니다. 숨김 파일은 `.`으로 시작할 때만 나옵니다. `$HOME` 같은 변수나 `*`가 든 단어는 완성하지 않습니다.
+- 하나면 바로 넣고 빈칸을 붙입니다(폴더는 `/`만). 여럿이면 공통 부분까지 넣고 목록을 띄웁니다. Tab·Shift+Tab으로 고르고, Enter는 보이는 이름을 고릅니다(그때는 실행하지 않음). Esc는 치던 대로 되돌리고, 다른 키는 고른 채로 이어서 칩니다. 따옴표 안 중간에서 Tab을 누르면 따옴표를 연 채로 뒷부분을 둡니다. 커서가 어떤 상태인지 확실하지 않으면(따옴표 안의 `$(`, `--%` 등) 아무것도 내놓지 않습니다. PowerShell은 따옴표로 시작한 단어를 닫는 따옴표에서 끝내므로, 따옴표 친 폴더를 넣으면 커서를 닫는 따옴표 앞에 둡니다.
+- 공백·따옴표·`$` 등이 든 이름은 셸에 맞게 감싸서 넣고, `-`로 시작하는 이름은 앞에 `./`를 붙이며, 치기 시작한 따옴표를 유지합니다. 안전하게 쓸 수 없는 이름은 내놓지 않습니다: 제어 문자가 든 이름은 bash·zsh·fish·PowerShell에서만, `%`·`!`가 든 이름은 cmd에서 제외, PowerShell의 `[ ]` 이름은 `-LiteralPath` 뒤에서만, UTF-8이 아닌 이름은 항상 제외.
+- macOS·Windows는 정확히 맞는 이름이 없으면 대소문자를 무시합니다. macOS에서는 입력한 한글이 분리형(NFD) 파일 이름과도 맞습니다.
+- 읽기는 뒤에서 하며(`찾는 중…`), 이름만 읽고 파일 내용은 열지 않습니다. `PATH` 목록은 1분 동안 보관합니다. 1.5초 안에 답이 없는 `PATH` 폴더는 빼고 보여 주며(공통 부분만 넣고 빈칸은 붙이지 않음) 다시 기다리지 않습니다. 폴더 하나에서 20,000개까지만 읽습니다.
+- 서버 패널에서는 서버의 경로만 완성합니다(명령 이름과 `~`는 제외). 압축 파일 안에서는 명령줄 자체를 쓸 수 없습니다.
+
+### Tab completion in the command line
+
+In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F keys are needed.
+
+- The first word is an alias, `cd`, `ssh`, `local` or a program in `PATH` (a command also begins after `|`, `;`, `&&`, `||`, `(`, `sudo`, `env`, `VAR=x`; aliases only at the start of the line). With a `/` it is a path. Empty and relative `PATH` entries are skipped.
+- Other words, and the word after `<` or `>`, are files and folders from the active panel's real folder (`~/` is home). `cd` gets folders only. Hidden names appear only after a `.`. Words with variables such as `$HOME` or a `*` are not completed.
+- One match is put in with a blank after it (a folder gets `/` only). With several, the common beginning is put in and a list opens: Tab and Shift+Tab walk it, Enter takes the name shown (without running the line), Esc gives back what you typed, any other key keeps the choice and goes on typing. Inside a quoted word the quote stays open and the rest is kept. Where the state at the cursor is not certain (`$(` inside quotes, `--%` and the like) nothing is offered. PowerShell ends a word that began with a quote at the closing quote, so after a quoted folder the cursor stays before that quote.
+- Names with blanks, quotes, `$` and the like are quoted for the shell in use, a name with a leading `-` gets `./` before it, keeping the quote you began with. A name that cannot be written safely is not offered: control characters only in bash, zsh, fish and PowerShell; no `%` or `!` in cmd; `[ ]` in PowerShell only after `-LiteralPath`; never names that are not UTF-8.
+- On macOS and Windows, case is ignored when nothing matches exactly. On macOS, typed Hangul also matches decomposed (NFD) file names.
+- Reading happens in the background (`Looking…`), names only, never file content. The `PATH` list is kept for a minute. A `PATH` folder that does not answer within 1.5 s is left out (only the common beginning is put in, with no blank) and is not waited for again. At most 20,000 entries of a folder are read.
+- On a server panel only paths on the server are completed (no command names, no `~`). There is no command line inside archives.
+
 ### 여기서 셸 열기
 
 `\` `!`(명령 팔레트 "현재 폴더에서 내 셸 열기", F9 메뉴 "셸 열기")를 누르면 화면을 내리고 **평소 쓰는 내 셸**(`$SHELL`)을 활성 패널의 폴더에서, 같은 터미널에 엽니다. 자동완성·히스토리·프롬프트·별칭이 그대로입니다. `exit`(또는 Ctrl+D, Windows는 `exit`만)로 돌아오면 아무 키도 묻지 않고 바로 패널로 돌아오며 목록과 Git 표시를 다시 읽습니다. 셸의 종료 상태는 마지막 명령의 것이라 알리지 않습니다(서버 패널에서 상태가 255이고 공유 연결(ControlMaster)이 끊긴 것이 확인되면 연결 끊김만 알립니다). 기본 직접 키는 없고 `[keys.bind]`의 `subshell`로 묶을 수 있습니다. 새 터미널 **창**을 여는 Alt+N은 그대로입니다.
@@ -591,27 +615,27 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·모니터·디스크 사용량)
+### 도구 창 (Git·예약 작업·Docker·서비스·모니터·디스크 사용량·실패 기록)
 
-여섯 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
+일곱 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
-- **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
+- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **거르기**: Docker, 서비스, 모니터의 프로세스·포트, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
-- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
+- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
 - **작업 목록**: 도구 창에서도 `\ w`와 Alt+J가 작업 목록(숨긴 작업 창이 있으면 그 창)을 도구 창 위에 엽니다. 닫으면 도구 창으로 돌아옵니다. 필터를 입력하는 동안에는 Alt+J만 되고, 예약 작업의 입력 창에서는 둘 다 안 됩니다.
 - **질문·작업 창**: 덮어쓰기 질문과 작업 창은 도구 창 위에 뜹니다. 필터나 입력 칸에 글자를 치는 동안에는 뜨지 않습니다. 질문이 쓰지 않는 키는 아래 창으로 넘어가지 않습니다.
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
 
-- **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, and the Git lists. `f` is the size key, so press `/` first for a name that starts with it.
+- **Filtering** starts with `/` in Docker, services, the monitor's processes and ports, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor and disk usage open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
-- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
+- **Size**: Git, scheduled jobs and Docker open full screen; services, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
+- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
 
@@ -881,12 +905,26 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 ### 실패 기록
 
-실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다. 목록 화면은 아직 없습니다.
+실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-- 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나입니다. 550건이나 2MB를 넘으면 최신 500건(1MB 이하)으로 줄입니다. 실패가 한꺼번에 몰려 다 적지 못하면 `N건 생략` 한 건을 남기고, 끝낼 때 2초 안에 다 쓰지 못한 것은 알리지 않고 버립니다. 지우려면 파일을 삭제하세요.
-- 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+
+| 키 | 하는 일 |
+|---|---|
+| Enter | 그 건의 전체 내용(줄바꿈, ↑↓·PgUp·PgDn·Home·End로 스크롤). Esc로 목록 |
+| `/` | 거르기 (모든 내용에서 찾음) |
+| `y` / `Y` | 커서의 한 건 / 보이는 전부를 일반 텍스트로 클립보드에 복사 (`clipboard` 설정을 따름. OSC 52는 한도를 넘으면 복사하지 않음) |
+| `d`, Delete, F8 | 커서의 한 건 지우기 (빨간 확인 창, 기본은 취소) |
+| `c` | 거르기와 상관없이 모두 지우기 (빨간 확인 창, 지워질 건수 표시, 기본은 취소). 창이 읽은 뒤에 적힌 것은 남고, 그사이 다른 hdir이 파일을 다시 썼으면 아무것도 지우지 않고 알립니다 |
+| `r` | 다시 읽기 |
+| `f` / Esc | 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
+
+기록이 꺼져 있으면 창이 켜는 법을 알리고, 이미 적은 것은 계속 볼 수 있습니다. 파일을 읽을 수 없거나 깨진 줄이 있으면 그렇게 알리고 읽을 수 있는 것을 보여 줍니다. 깨진 줄은 파일이 줄어들거나(크기 제한) 모두 지울 때까지 남습니다. 읽기가 3초 넘게 걸리면 알리고 `r`로 다시 읽을 수 있습니다(동시에 3개까지). 실패 창 아래에는 자리가 있으면 이 창을 여는 키가 함께 보입니다.
+
+- 위치: 설정 폴더의 `log/failures.jsonl`(`visits.toml` 옆이라 캐시를 비워도 남습니다). 한 줄에 JSON 객체 하나입니다. 550건이나 2MB를 넘으면 최신 500건(1MB 이하)으로 줄입니다. 실패가 한꺼번에 몰려 다 적지 못하면 `N건 생략` 한 건을 남기고, 끝낼 때 2초 안에 다 쓰지 못한 것은 알리지 않고 버립니다.
+- 적는 것: 시각(시간대 차이 포함), hdir 버전, `hdir`인지 `hdir-gui`인지, 작업 종류, 요약, 상세(어떤 파일이 왜, 그 폴더와 대상)와 안내, 서버 이름(연결, 업로드, 원격 삭제, 서버에서 가져오거나 서버 안에서 하는 복사·이동 실패). 긴 글과 상세 줄은 잘라 내고 몇 줄을 뺐는지 적습니다.
 - 적지 않는 것: 비밀번호, 환경 변수, 명령의 본문. 시작하지 못한 프로그램은 인자 없이 프로그램 이름(경로 포함)만 적고, 가릴 수 없으면 `?`로 적습니다. 따옴표 없이 빈칸이 든 경로는 첫 빈칸에서 잘립니다(`C:\Program Files\...`는 `C:\Program`).
-- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 온 그대로 들어가므로, 거기 섞인 것은 걸러지지 않습니다.
+- 파일 이름·경로·서버 이름은 있는 그대로 적힙니다(제어 문자는 바꾸고 긴 것은 자릅니다). `ssh`·`scp`·`rsync` 등이 말한 오류 문장도 들어갑니다. 흔한 형태의 비밀 값은 `***`로 가립니다. URL의 사용자 부분(`scheme://***@host`), 이름이 `pass`·`password`·`passwd`·`passphrase`·`pwd`·`secret`·`token`·`apikey`·`api_key`·`api-key`·`access_key`·`secret_key`·`private_key`·`Authorization`으로 끝나는 것(`MYSQL_PWD`, `--password` 등)에 `=`나 `:`로 준 값, `--password 값`처럼 빈칸으로 준 값, `Bearer`·`Basic` 뒤의 12자 이상 토큰입니다. 파일 이름이나 시스템 오류 이유로 보이는 `:` 뒤의 글은 그대로 둡니다. 모든 형태를 알아볼 수는 없으므로, 기록을 남에게 보내기 전에는 직접 확인하세요.
 - 홈이 네트워크 폴더이면 잠금이 듣지 않을 수 있어, 두 hdir이 동시에 쓸 때 한 건이 빠질 수 있습니다.
 - 파일은 사용자만 읽을 수 있습니다(macOS·Linux: 파일 0600, `log` 폴더 0700). 심볼릭 링크는 따라가지 않고, 쓰지 못해도 따로 알리지 않습니다.
 - 설정 폴더를 dotfiles 저장소나 동기화 폴더에 두었다면 `log/`는 빼 두세요(Windows의 `%APPDATA%`는 도메인 환경의 로밍 프로필에 포함될 수 있습니다).
@@ -896,12 +934,26 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 ### Failure log
 
-What a failure box says is also kept in one file on this computer. It is never sent anywhere. There is no window that lists it yet.
+What a failure box says is also kept in one file on this computer. It is never sent anywhere.
 
-- Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line. Past 550 entries or 2 MB it is cut to the newest 500 (at most 1 MB). When failures come faster than they can be written, one entry `N more not recorded` says how many; what is not written within 2 seconds at quit is dropped without a word. Delete the file to clear it.
-- Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
+**The failure log window** (leader `\ x h`, the F9 menu, the command palette `Failure log`; bind `failure_log` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first: the time (local where it was recorded), the job and the first line of the reason.
+
+| Key | Does |
+|---|---|
+| Enter | All of that entry, wrapped; Up/Down, PageUp/PageDown, Home/End scroll; Esc goes back |
+| `/` | Filter (looks in all of the text) |
+| `y` / `Y` | Copy the entry under the cursor / all that is shown, as plain text (follows the `clipboard` setting; over the OSC 52 limit nothing is copied) |
+| `d`, Delete, F8 | Remove the entry under the cursor (a red question; Cancel is the default) |
+| `c` | Clear all, whatever the filter shows (a red question with the number that will go; Cancel is the default). What was written after the window read the file stays; if another hdir rewrote the file meanwhile, nothing goes and it says so |
+| `r` | Read again |
+| `f` / Esc | Full screen on or off / clear the filter, leave the entry, close |
+
+With the log switched off the window says how to switch it on, and old entries stay readable. A file that cannot be read, or damaged lines in it, are said so and what can be read is shown. Damaged lines stay until the file is cut back (its size limit) or cleared. A read that takes over 3 seconds is said to be slow and `r` starts another (at most 3 at once). The failure box names the keys of this window when there is room.
+
+- Place: `log/failures.jsonl` in the config folder (beside `visits.toml`, so cleaning the cache does not lose it). One JSON object a line. Past 550 entries or 2 MB it is cut to the newest 500 (at most 1 MB). When failures come faster than they can be written, one entry `N more not recorded` says how many; what is not written within 2 seconds at quit is dropped without a word.
+- Written: the time (with the zone offset), the hdir version, `hdir` or `hdir-gui`, the kind of job, the summary, the details (which file, why, its folder and destination) and the note, and the server's name (failed connection, upload, remote delete, and a copy or move from or within a server). Long texts and long lists are cut, and it says how many lines were left out.
 - Not written: passwords, environment variables, the text of a command. A program that did not start is named without its arguments (the folder is kept), or `?` when that cannot be told for sure. An unquoted path with spaces is cut at the first space (`C:\Program Files\...` gives `C:\Program`).
-- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded as they came: nothing in them is filtered.
+- File names, paths and server names are recorded as they are (control characters are replaced, long ones cut). Messages of `ssh`, `scp`, `rsync` and the like are recorded too. Secrets in common forms are shown as `***`: the user part of a URL (`scheme://***@host`), the value given with `=` or `:` to a name ending in `pass`, `password`, `passwd`, `passphrase`, `pwd`, `secret`, `token`, `apikey`, `api_key`, `api-key`, `access_key`, `secret_key`, `private_key` or `Authorization` (`MYSQL_PWD`, `--password` and so on), the word after `--password` and the like, and a token of 12 characters or more after `Bearer` or `Basic`. What looks like a file name or a system error reason after `:` stays. It can not know every form, so look through the log before you send it to anyone.
 - On a network home folder the lock may not work, and two hdir writing at once may lose an entry.
 - Only you can read it (macOS and Linux: file 0600, the `log` folder 0700). A symbolic link is not followed, and nothing is said when it cannot be written.
 - If the config folder is in a dotfiles repository or a synced folder, leave `log/` out (on Windows, `%APPDATA%` may be part of a roaming profile in a domain).

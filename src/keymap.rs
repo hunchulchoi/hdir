@@ -157,6 +157,9 @@ pub enum Action {
     Services,
     /// The scheduled jobs pane (crontab) in a tool window (again: close it). No default key: the leader menu `\ x e` or the palette.
     Cron,
+    /// The window of the failure log (again: close it). No default key: the
+    /// leader menu `\ x h` or the palette.
+    FailureLog,
     /// The Git pane (the changed files of the folder's repository) in a tool
     /// window (again: close it). No default key: the leader menu
     /// `\ x g` or the palette.
