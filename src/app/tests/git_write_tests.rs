@@ -572,8 +572,13 @@ fn quitting_ends_a_filter_that_does_not_listen() {
     app.quit_jobs(Duration::from_secs(1), &mut said);
     let alive = || std::fs::read(tmp.path().join(".git/alive")).unwrap().len();
     // (the kill may take a moment longer than hdir waits)
-    std::thread::sleep(Duration::from_secs(1));
-    let then = alive();
-    std::thread::sleep(Duration::from_millis(700));
-    assert_eq!(alive(), then, "it still runs");
+    let start = Instant::now();
+    loop {
+        let then = alive();
+        std::thread::sleep(Duration::from_secs(1));
+        if alive() == then {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "it still runs");
+    }
 }

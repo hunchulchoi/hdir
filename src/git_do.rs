@@ -352,16 +352,17 @@ impl Writer {
                 asked = Some(now);
                 ask_to_end(&mut child);
             }
-            if let Some((_, at)) = ended {
+            if let Some((code, at)) = ended {
                 if asked.is_some() && !killed && any_left(&child) {
                     continue;
                 }
                 // what a hook left running keeps the pipe, and is let go on
+                // (why it failed is worth a longer wait: on a busy computer
+                // the threads that read come late)
+                let failed = code != Some(0) && asked.is_none();
+                let most = Duration::from_secs(if failed { 5 } else { 1 });
                 let since = *quiet.get_or_insert(now);
-                if eof
-                    || now >= since + Duration::from_millis(200)
-                    || now >= at + Duration::from_secs(1)
-                {
+                if eof || !failed && now >= since + Duration::from_millis(200) || now >= at + most {
                     break;
                 }
             }
@@ -521,26 +522,29 @@ fn moved(order: &Order, now: &Status, top: &Path) -> Vec<String> {
     other.map(|(item, _)| name(&item.change.path)).collect()
 }
 
+/// The folders that `path`, as git writes it, is in.
+fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    ends.map(move |(i, _)| &path[..i])
+}
+
 /// Why hdir does not do `order` at all.
 fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
-    let chosen: HashSet<_> = order
-        .items
-        .iter()
-        .map(|(i, _)| os_bytes(&i.change.path))
-        .collect();
-    // what lies above a changed file that was not chosen
-    let mut above = HashSet::new();
     let section = match order.verb {
         Verb::Stage => Section::Changed,
         Verb::Unstage => Section::Staged,
     };
-    for other in now.items.iter().filter(|i| i.section == section) {
-        let path = os_bytes(&other.change.path);
-        if !chosen.contains(&path) {
-            let ends = (0..path.len()).filter(|&i| path[i] == b'/');
-            above.extend(ends.map(|i| path[..i].to_vec()));
-        }
-    }
+    let of = |i: &&Item| i.section == section;
+    let chosen = order.items.iter().map(|(i, _)| i).filter(of);
+    let chosen: HashSet<_> = chosen.map(|i| os_bytes(&i.change.path)).collect();
+    // the changed files that were not chosen, and what lies above them
+    let others = now
+        .items
+        .iter()
+        .filter(of)
+        .map(|i| os_bytes(&i.change.path));
+    let others: HashSet<_> = others.filter(|path| !chosen.contains(path)).collect();
+    let above: HashSet<&[u8]> = others.iter().flat_map(|path| folders(path)).collect();
     for (item, _) in &order.items {
         if let Some(why) = refusal(item) {
             return Some(why);
@@ -551,9 +555,13 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
             let at = git::on_disk(top, &item.change.path);
             at.is_some_and(|at| at.symlink_metadata().is_ok_and(|m| m.is_dir()))
         };
-        // And a file in place of a folder takes the files of that out.
-        let too = above.contains(&*os_bytes(&item.change.path));
-        if too || order.verb == Verb::Stage && !item.folder && on_disk() {
+        // And a file in place of a folder takes the files of that out, as any
+        // of these does the file.
+        let path = os_bytes(&item.change.path);
+        let swapped = above.contains(&*path)
+            || folders(&path).any(|folder| others.contains(folder))
+            || !of(&item) && others.contains(&*path);
+        if swapped || order.verb == Verb::Stage && !item.folder && on_disk() {
             return Some(crate::tr!(
                 "{}에서 파일과 폴더가 서로 바뀌었습니다. 폴더 안의 파일도 함께 처리되니 터미널에서 하세요",
                 "{} was a file and is a folder now, or the other way: the files of the folder would go with it. Use a terminal",
@@ -1021,6 +1029,26 @@ mod tests {
         assert_eq!(short(d), [" D a/b", " D a/c", "?? a"]);
     }
 
+    #[test]
+    fn a_file_in_a_folder_that_became_a_file_is_not_unstaged_with_it() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "a/b", "1\n");
+        write(d, "a/c", "2\n");
+        commit_all(d, "one");
+        std::fs::remove_dir_all(d.join("a")).unwrap();
+        write(d, "a", "3\n");
+        git(d, &["add", "-A"]);
+        for one in ["a/b", "a"] {
+            let end = unstage(d, &[one]);
+            assert!(matches!(end, End::Refused(_)), "{one}: {end:?}");
+            assert_eq!(short(d), ["A  a", "D  a/b", "D  a/c"]);
+        }
+        // all of them together do nothing that was not asked for
+        assert_eq!(unstage(d, &["a", "a/b", "a/c"]), End::Done(3));
+        assert_eq!(short(d), [" D a/b", " D a/c", "?? a"]);
+    }
+
     /// git's status says the same of both.
     #[cfg(unix)]
     #[test]
@@ -1105,7 +1133,8 @@ mod tests {
             ("https://me:s3cret-word@example.invalid/x", false),
             ("./no-such-tool;s3cret-word=%f", false),
             // an ordinary word, or a short one, behind the name of the file
-            ("./no-such-tool %f correct-horse z9q", false),
+            ("./no-such-tool %f correct-horse", false),
+            ("./no-such-tool %f z9q", false),
             // the shell names one line of it
             (
                 "export TOKEN=s3cret-word\n./no-such-tool --k=s3cret-two (",
@@ -1154,7 +1183,6 @@ mod tests {
     }
 
     /// git is asked first, and tidies up: the next one works.
-    #[cfg(unix)]
     #[test]
     fn stopped_in_a_slow_filter_the_index_is_whole() {
         for (filter, grace) in [
@@ -1210,14 +1238,19 @@ mod tests {
             // (killed, git leaves it; then it is told)
             let there = d.join(".git/index.lock").exists();
             assert_eq!(lock.is_some(), there, "{filter}");
-            if grace > 1000 {
+            if cfg!(unix) && grace > 1000 {
                 assert!(!there);
+            }
+            // (as the user would, told of it)
+            if there {
+                std::fs::remove_file(d.join(".git/index.lock")).unwrap();
+            }
+            if grace > 1000 {
                 assert_eq!(stage_any(d, "a2"), End::Done(1));
             }
         }
     }
 
-    #[cfg(unix)]
     fn stage_any(d: &Path, name: &str) -> End {
         write(d, name, "1\n");
         let o = order(d, Verb::Stage, Section::Untracked, &[name]);
