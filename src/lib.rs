@@ -61,6 +61,7 @@ pub mod git_do;
 pub mod git_forms;
 pub mod git_lists;
 pub mod git_run;
+pub mod git_switch;
 pub mod git_trust;
 pub mod git_view;
 pub mod git_write;

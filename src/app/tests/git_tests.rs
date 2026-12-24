@@ -225,14 +225,21 @@ fn nothing_else_in_the_pane_changes_the_repository() {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
         // (in the changes `t` and `a` do: here no git writes)
-        // (and `c` opens a form in the changes)
-        let keys = if list == 'g' { "tadwm " } else { "tcadwm " };
+        // (`c` opens a form in the changes, `a` a question in the branches)
+        let keys = match list {
+            'g' => "tadwm ",
+            'b' => "tcdum ",
+            _ => "tcadwm ",
+        };
         for c in keys.chars() {
             press(&mut app, KeyCode::Char(c));
             assert!(app.dialog.is_none() && app.compare.is_none(), "{list}{c}");
             assert!(app.git.is_some(), "{list}{c}");
         }
         for n in [2, 6, 7, 8] {
+            if (list, n) == ('b', 7) {
+                continue;
+            }
             press(&mut app, KeyCode::F(n));
             assert!(app.dialog.is_none(), "{list} F{n}");
         }
@@ -1126,4 +1133,24 @@ fn a_held_key_does_not_look_again() {
     drop(go);
     loaded(&mut app);
     assert_eq!(app.status.as_deref(), Some("the first"));
+}
+
+/// Before git 2.34 `gpg.format=ssh` stops every command: its words are shown.
+#[test]
+fn what_an_old_git_says_of_a_setting_is_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_at(tmp.path());
+    let run: crate::git_run::Run = Arc::new(move |_, _, _| {
+        Ok(crate::gitstat::Done {
+            code: Some(128),
+            out: Vec::new(),
+            truncated: false,
+            err: b"fatal: unsupported value for gpg.format: ssh\n".to_vec(),
+        })
+    });
+    app.git_reader = Some(Arc::new(crate::git_run::Reader::new(run, None)));
+    screen(&mut app, 120, 24);
+    app.panel_action(Action::Git);
+    loaded(&mut app);
+    shows(&mut app, 120, 24, "unsupported value for gpg.format: ssh");
 }

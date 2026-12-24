@@ -315,6 +315,69 @@ pub fn head_args(top: &Path) -> Vec<OsString> {
     a
 }
 
+/// The whole name of the branch HEAD is on, also before its first commit.
+/// Fails when it is on none.
+pub fn on_branch_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["symbolic-ref", "-q", "HEAD"]));
+    a
+}
+
+/// `commit name` of the reference with this whole name. Fails without it.
+pub fn ref_args(top: &Path, refname: &[u8]) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["show-ref", "--verify", "--"]));
+    a.push(crate::platform::os_from_bytes(refname.to_vec()));
+    a
+}
+
+/// Says `name` again when a branch may have it. (Another name: git takes it
+/// for a short way to write that.)
+pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["check-ref-format", "--branch", name]));
+    a
+}
+
+/// What is in the folder `path` of `commit`, as a checkout would write it:
+/// with the objects that stand in for others.
+pub fn folder_args(top: &Path, commit: &Oid, path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.retain(|arg| arg != "--no-replace-objects");
+    a.extend(words(["ls-tree", "-z", commit.as_str(), "--"]));
+    let mut path = path.to_owned();
+    path.push("/");
+    a.push(path);
+    a
+}
+
+/// The names of the files in the answer to [`folder_args`].
+pub fn parse_folder(out: &[u8]) -> Vec<String> {
+    let name = |r: &[u8]| {
+        let tab = r.iter().position(|b| *b == b'\t')?;
+        let is_file = r[..tab].split(|b| *b == b' ').nth(1) == Some(b"blob");
+        let last = r[tab + 1..].rsplit(|b| *b == b'/').next();
+        last.filter(|_| is_file).map(text)
+    };
+    records(out, false).filter_map(name).collect()
+}
+
+/// Says something when a branch or a tag has `commit`.
+pub fn holds_args(top: &Path, commit: &Oid) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        commit.as_str(),
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ]));
+    a
+}
+
 /// `commit` as it is stored.
 pub fn commit_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);

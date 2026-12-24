@@ -1,5 +1,5 @@
 //! Changing a repository for the Git pane (HDIR-329, `docs/git.md` §5):
-//! stage and unstage. git runs here as in the user's shell, with hooks and
+//! stage and unstage; the others have files of their own. git runs here as in the user's shell, with hooks and
 //! filters, and only after what they are was said yes to
 //! ([`crate::git_write`]). Everything blocks: for a worker.
 
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::git::{self, Item, Section, Status};
 use crate::git_commit;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
+use crate::git_switch;
 use crate::git_trust::Seal;
 use crate::git_write::{self, Consent};
 use crate::gitstat::{self, RunError};
@@ -27,6 +28,8 @@ pub enum Verb {
     Commit,
     Stage,
     Unstage,
+    /// See [`Order::to`]; it has no items.
+    Switch,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -74,28 +77,42 @@ pub struct Order {
     /// What the user said yes to run just now, to be written down: git's
     /// folder, and the seal.
     pub run: Option<(PathBuf, Seal)>,
+    /// What the user said yes to for this once.
+    pub once: Option<Seal>,
     /// What to commit; with [`Verb::Commit`] and without this, what the form
     /// is to show is read.
     pub commit: Option<git_commit::Commit>,
+    /// Which branch, with [`Verb::Switch`].
+    pub to: Option<git_switch::To>,
 }
 
 impl Order {
     pub fn commit(commit: Option<git_commit::Commit>) -> Order {
         Order {
-            verb: Verb::Commit,
+            commit,
+            ..Order::of(Verb::Commit)
+        }
+    }
+
+    /// One without anything to do it to.
+    pub(crate) fn of(verb: Verb) -> Order {
+        Order {
+            verb,
             items: Vec::new(),
             skipped: 0,
             partial: false,
             folders: Vec::new(),
             downloads: 0,
             run: None,
-            commit,
+            once: None,
+            commit: None,
+            to: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Failed` or `Stopped`.
+/// `Switched`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
@@ -105,6 +122,7 @@ pub enum End {
     /// The commit gets a signature, and may be made in the terminal.
     Sign,
     Committed(Box<git_commit::Made>),
+    Switched(Box<git_switch::Switched>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -227,8 +245,14 @@ impl Writer {
         stop: Stop,
     ) -> Result<End, Trouble> {
         let repo = open(stop)?;
-        if order.verb == Verb::Commit {
-            return self.try_commit(reader, &repo, order, allowed, progress, stop);
+        match order.verb {
+            Verb::Commit => {
+                return self.try_commit(reader, &repo, order, allowed, progress, stop);
+            }
+            Verb::Switch => {
+                return self.try_switch(reader, &repo, order, allowed, progress, stop);
+            }
+            Verb::Stage | Verb::Unstage => {}
         }
         let (status, left_out) = reader.status(&repo, stop)?;
         let moved = moved(order, &status, &repo.top);
@@ -261,7 +285,7 @@ impl Writer {
         let away = match order.verb {
             Verb::Stage => reader.away(&repo, &paths, stop)?,
             // it reads every file whose time changed, not only these
-            Verb::Unstage | Verb::Commit => left_out,
+            Verb::Unstage | Verb::Commit | Verb::Switch => left_out,
         };
         if away > order.downloads {
             return Ok(End::AskDownload(away));
@@ -287,9 +311,6 @@ impl Writer {
         })
     }
 
-    /// Run git until it ends, or is asked to stop: then it may tidy up (kill
-    /// it and `index.lock` stays) for a while. There is no other limit, a
-    /// hook may run tests.
     /// Run git with the terminal, which hdir has left, and wait for it. What
     /// it writes is seen there and not kept.
     pub(crate) fn run_in_terminal(
@@ -322,7 +343,20 @@ impl Writer {
         })
     }
 
+    /// Run git until it ends, or is asked to stop: then it may tidy up (kill
+    /// it and `index.lock` stays) for a while. There is no other limit, a
+    /// hook may run tests.
     pub(crate) fn run(&self, args: &[OsString], progress: &Progress) -> Result<Ran, RunError> {
+        self.run_with(args, &[], progress)
+    }
+
+    /// [`Writer::run`] with these in the environment.
+    pub(crate) fn run_with(
+        &self,
+        args: &[OsString],
+        envs: &[(&str, &str)],
+        progress: &Progress,
+    ) -> Result<Ran, RunError> {
         use std::process::{Command, Stdio};
         let git = self
             .program
@@ -332,6 +366,7 @@ impl Writer {
         cmd.args(args)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -487,6 +522,17 @@ pub(crate) struct Ran {
     pub(crate) stopped: bool,
 }
 
+impl Ran {
+    /// Did git say something that is no mere warning? `only_git`: nobody
+    /// else can have written it.
+    pub(crate) fn tells(&self, only_git: bool) -> bool {
+        let text = String::from_utf8_lossy(&self.said);
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        crate::git_run::told_in(&text).is_some()
+            || only_git && lines.any(|l| !l.starts_with("warning: "))
+    }
+}
+
 #[cfg(unix)]
 fn signal(child: &std::process::Child, signal: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
@@ -586,8 +632,10 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
     let mut args = vec!["-C".into(), top.into()];
     match verb {
         Verb::Stage => args.push("add".into()),
-        // (a commit has arguments of its own)
-        Verb::Unstage | Verb::Commit => args.extend(["reset", "-q"].map(OsString::from)),
+        // (the others have arguments of their own)
+        Verb::Unstage | Verb::Commit | Verb::Switch => {
+            args.extend(["reset", "-q"].map(OsString::from))
+        }
     }
     args.extend([from, "--pathspec-file-nul".into()]);
     args
@@ -634,7 +682,7 @@ fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
     let section = match order.verb {
         Verb::Stage => Section::Changed,
-        Verb::Unstage | Verb::Commit => Section::Staged,
+        Verb::Unstage | Verb::Commit | Verb::Switch => Section::Staged,
     };
     let of = |i: &&Item| i.section == section;
     let chosen = order.items.iter().map(|(i, _)| i).filter(of);
@@ -840,14 +888,8 @@ mod tests {
             .collect();
         assert_eq!(items.len(), names.len(), "{names:?}");
         Order {
-            verb,
             items,
-            skipped: 0,
-            partial: false,
-            folders: Vec::new(),
-            downloads: 0,
-            run: None,
-            commit: None,
+            ..Order::of(verb)
         }
     }
 

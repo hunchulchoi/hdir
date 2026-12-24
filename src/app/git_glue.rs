@@ -179,6 +179,7 @@ impl App {
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
             Outcome::Write(order) => self.start_git_write(*order),
+            Outcome::AskBranch(from) => self.ask_git_branch(&from),
             Outcome::AskStop => self.ask_git_stop(),
         }
     }

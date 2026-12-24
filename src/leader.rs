@@ -316,7 +316,7 @@ impl Cmd {
                     )
             }
             (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7),
-            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c'),
+            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'u'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -950,11 +950,12 @@ fn git_menu() -> Group {
         fk(2, "stage 넣기/빼기", "Stage/unstage"),
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
-        fk(7, "모두 stage", "Stage all"),
+        fk(7, "모두 stage/새 브랜치", "Stage all/new branch"),
         f('0', A::Quit, "닫기", "Close"),
         kk('t', 2, "stage 넣기/빼기", "Stage/unstage"),
-        kk('a', 7, "모두 stage", "Stage all"),
+        kk('a', 7, "모두 stage/새 브랜치", "Stage all/new branch"),
         letter('c', "커밋", "Commit"),
+        letter('u', "브랜치 전환", "Switch branch"),
         letter('g', "변경", "Changes"),
         letter('h', "기록", "History"),
         letter('b', "브랜치", "Branches"),

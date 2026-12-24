@@ -417,6 +417,8 @@ pub enum PendingAction {
     GitEdit(PathBuf),
     /// To stage or unstage with what was asked about: the order has the yes.
     GitWrite(Box<crate::git_do::Order>),
+    /// The name of a new branch, for the repository with this top.
+    GitBranch(PathBuf),
     /// To stop the git that changes the repository.
     GitStop,
     /// An action on a unit listed by the Services pane.
@@ -17167,6 +17169,10 @@ impl App {
                 self.status =
                     Some(crate::i18n::t("취소: 바꾸지 않음", "Cancelled: not changed").into());
             }
+            (PendingAction::GitBranch(top), DialogResult::Submitted(name)) => {
+                self.make_git_branch(&top, name);
+            }
+            (PendingAction::GitBranch(_), _) => {}
             (PendingAction::GitStop, DialogResult::Chosen(0)) => self.stop_git_write(),
             (PendingAction::GitStop, _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
