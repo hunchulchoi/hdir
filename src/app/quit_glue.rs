@@ -73,6 +73,17 @@ impl State {
         self.refused = None;
     }
 
+    /// "Cancel all and quit" waits for its jobs.
+    pub(super) fn cancelling_all(&self) -> bool {
+        matches!(
+            self.refused,
+            Some(Refused::Quit {
+                cancel_all: true,
+                ..
+            })
+        )
+    }
+
     pub(super) fn force(&mut self) {
         self.forced = true;
     }
@@ -313,13 +324,7 @@ impl App {
     /// Ask every job to stop; quit when they have.
     pub(super) fn cancel_all_and_quit(&mut self, cd: bool, ctx: Context) {
         // the waiting ones first: nothing of them may start
-        let waiting: Vec<JobId> = (self.queue.rows().iter())
-            .filter(|j| j.state == tasks::State::Waiting)
-            .map(|j| j.id)
-            .collect();
-        for id in waiting {
-            self.cancel_job_by_id(id);
-        }
+        self.cancel_waiting_jobs();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -352,10 +357,30 @@ impl App {
         });
     }
 
+    fn cancel_waiting_jobs(&mut self) {
+        let waiting: Vec<JobId> = (self.queue.rows().iter())
+            .filter(|j| j.state == tasks::State::Waiting)
+            .map(|j| j.id)
+            .collect();
+        for id in waiting {
+            self.cancel_job_by_id(id);
+        }
+    }
+
+    /// The person closed the window: what it held back goes on.
+    fn close_quit_block(&mut self) {
+        self.quit_block.close();
+        self.pump_queue();
+    }
+
     /// Follow the jobs; true when the screen changed.
     pub(super) fn tick_quit_block(&mut self) -> bool {
         if !self.running {
             return false;
+        }
+        // one asked for earlier that only now reaches the line
+        if self.quit_block.cancelling_all() {
+            self.cancel_waiting_jobs();
         }
         let left = self.blockers();
         let now = (self.mono)();
@@ -442,7 +467,7 @@ impl App {
         // (an empty list is not opened)
         if self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList) {
             if self.any_listed() {
-                self.quit_block.close();
+                self.close_quit_block();
                 self.open_job_list();
             }
             return;
@@ -461,11 +486,11 @@ impl App {
         };
         match code {
             KeyCode::Esc => {
-                self.quit_block.close();
+                self.close_quit_block();
                 self.guard_esc();
             }
             KeyCode::Char('w') if plain && self.any_listed() => {
-                self.quit_block.close();
+                self.close_quit_block();
                 self.open_job_list();
             }
             // either case (the Hangul layout has no capital): nothing else
@@ -516,14 +541,34 @@ impl App {
         if self.any_listed() {
             keys.push(t("w 작업 목록", "w jobs"));
         } else {
-            head.push(t(
-                "이 작업은 기다리면 저절로 끝납니다",
-                "Wait: this finishes by itself",
-            ));
+            // (a hung one may never end by itself)
+            head.push(match refused {
+                Refused::Quit { .. } => t(
+                    "하나씩 취소할 수 없는 작업입니다. 기다리거나 X를 누르세요",
+                    "These cannot be cancelled one by one. Wait, or press X",
+                ),
+                Refused::Update => t(
+                    "하나씩 취소할 수 없는 작업입니다. 기다리세요",
+                    "These cannot be cancelled one by one. Wait",
+                ),
+            });
         }
         head.push("");
         let rows: Vec<String> = self.blockers().iter().map(blocker_line).collect();
-        job_window::render_blockers(frame, frame.area(), title, &head, &rows, &keys, &self.theme);
+        // for a screen with no room for the window
+        let short = match refused {
+            Refused::Quit { .. } => t("작업 중 · Esc · X", "Busy · Esc · X"),
+            Refused::Update => t("작업 중 · Esc", "Busy · Esc"),
+        };
+        job_window::render_blockers(
+            frame,
+            frame.area(),
+            (title, short),
+            &head,
+            &rows,
+            &keys,
+            &self.theme,
+        );
         true
     }
 }

@@ -106,6 +106,53 @@ struct PackJob {
     dest: PathBuf,
 }
 
+/// How making the archive at `dest` ended, in words; `None`: the worker left
+/// without saying.
+fn pack_ending(
+    res: Option<Result<Option<crate::archive_io::PackReport>, String>>,
+    dest: &Path,
+) -> (tasks::State, String) {
+    match res {
+        Some(Ok(Some(report))) => {
+            let name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive");
+            let size = crate::ui::human_size(report.bytes);
+            let entries = report.entries;
+            let skipped = report.skipped;
+            if skipped > 0 {
+                let m = crate::tr!(
+                    "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
+                    "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
+                );
+                (tasks::State::Partial, m)
+            } else {
+                let m = crate::tr!(
+                    "압축 완료: {name} ({size}, {entries}개)",
+                    "Created archive: {name} ({size}, {entries} items)"
+                );
+                (tasks::State::Done, m)
+            }
+        }
+        Some(Ok(None)) => {
+            let m = crate::i18n::t("압축 생성 취소됨", "Archive creation cancelled");
+            (tasks::State::Cancelled, m.into())
+        }
+        Some(Err(e)) => {
+            let m = crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}");
+            (tasks::State::Failed, m)
+        }
+        None => {
+            let m = crate::i18n::t(
+                "압축 작업이 비정상 종료됨",
+                "Archive worker stopped unexpectedly",
+            );
+            (tasks::State::Failed, m.into())
+        }
+    }
+}
+
 /// Background chmod / chown / toggle-exec / symlink job state.
 struct PermJob {
     row: BesideRow,
@@ -7096,11 +7143,24 @@ impl App {
         matches!(self.dialog, Some((_, PendingAction::Quit { .. })))
     }
 
-    /// Queued edit / shell / run / ssh-password work may take the terminal:
-    /// not while the quit question is open, and never once the app is
+    /// Queued edit / shell / run / monitor / ssh-password work may take the
+    /// terminal: not while the quit question, the window of a refused quit
+    /// or update, or "cancel all?" is open, and never once the app is
     /// stopping (the main loop would run it in the pass that ends it).
+    /// None of that work is something the window waits for.
     fn terminal_free(&self) -> bool {
-        self.running && !self.quit_asking()
+        let cancel_all = matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })));
+        self.running && !self.quit_asking() && !self.quit_block.is_open() && !cancel_all
+    }
+
+    /// The person is on the way out, so no job may start: "cancel all and
+    /// quit" waits for its jobs, or "end by force?" is up.
+    fn leaving(&self) -> bool {
+        self.quit_block.cancelling_all()
+            || matches!(
+                self.dialog,
+                Some((Dialog::Choice { .. }, PendingAction::Quit { .. }))
+            )
     }
 
     /// The exit wait: one pass for everything quitting stopped.
@@ -7117,10 +7177,7 @@ impl App {
         self.stop_git_write();
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
-        if let Some(pk) = self.pack.take() {
-            pk.cancel.store(true, Ordering::Relaxed);
-            let _ = pk.rx.recv_timeout(left);
-        }
+        let clean = self.quit_pack(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
@@ -7158,6 +7215,54 @@ impl App {
         }
         self.record_ending(told);
         false
+    }
+
+    /// Stop an archive being made, wait up to `timeout` for it, and say on
+    /// `err` how it ended unless it was all done. `false` = it failed, left
+    /// something out, or was still going.
+    fn quit_pack(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        let Some(pk) = self.pack.take() else {
+            return true;
+        };
+        pk.cancel.store(true, Ordering::Relaxed);
+        let end = match pk.rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                let secs = timeout.as_millis().div_ceil(1000);
+                let _ = writeln!(
+                    err,
+                    "hdir: {}",
+                    crate::tr!(
+                        "압축이 멈추기를 기다리는 중 (최대 {secs}초)…",
+                        "waiting up to {secs} s for the archive to stop…"
+                    )
+                );
+                pk.rx.recv_timeout(timeout)
+            }
+            Err(TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            Ok(r) => Ok(r),
+        };
+        let (text, clean) = match end {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let dest = crate::platform::shown(&pk.dest);
+                let text = crate::tr!(
+                    "압축이 아직 끝나지 않음: {dest} (만들어지지 않았을 수 있고, 같은 폴더에 임시 파일 .tmp*이 남을 수 있음)",
+                    "the archive is not finished yet: {dest} (it may not be made, and a .tmp* file may be left beside it)"
+                );
+                (text, false)
+            }
+            end => {
+                let (state, text) = pack_ending(end.ok(), &pk.dest);
+                match state {
+                    tasks::State::Done => return true,
+                    state => (text, state == tasks::State::Cancelled),
+                }
+            }
+        };
+        let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(&text));
+        if !clean {
+            self.record_failure(&Failure::new(pack_failed_title(), text, Vec::new()));
+        }
+        clean
     }
 
     /// Stop a permission or owner change, wait up to `timeout` for it, and
@@ -7348,10 +7453,38 @@ impl App {
             // wrapped here: a red question cuts a long line in the middle
             let room = self.question_width();
             let mut lines = vec![question.to_string()];
+            let secs = self.longest_quit_wait().as_secs();
+            if secs > 0 {
+                let line = crate::tr!(
+                    "끝내기까지 최대 {secs}초 걸립니다",
+                    "Quitting may take up to {secs} s"
+                );
+                lines.extend(crate::dialog::wrap_line(&line, room));
+            }
             lines.extend(cut.iter().flat_map(|l| crate::dialog::wrap_line(l, room)));
             Dialog::danger_choice(title, lines, t("강제 종료", "Force"), t("취소", "Cancel"))
         };
         (dialog, PendingAction::Quit { cd, ctx })
+    }
+
+    /// The waits of the quit steps that would have something to wait for,
+    /// added up: saving the ssh config, stopping the jobs, the uploads.
+    fn longest_quit_wait(&self) -> Duration {
+        let jobs = self.job.is_some()
+            || self.pack.is_some()
+            || self.perm.is_some()
+            || self.git_write.running()
+            || (self.task_job.is_some() && self.task.is_some())
+            || self.remote_deleting();
+        [
+            (self.server_ui.saving(), 10),
+            (jobs, 5),
+            (self.has_uploads(), FORCED_UPLOAD_WAIT.as_secs()),
+        ]
+        .into_iter()
+        .filter(|(waits, _)| *waits)
+        .map(|(_, secs)| Duration::from_secs(secs))
+        .sum()
     }
 
     /// What quitting now would cut short, one line each; empty when nothing.
@@ -10682,50 +10815,16 @@ impl App {
         let Some(PackJob { row, dest, .. }) = self.pack.take() else {
             return false;
         };
-        let mut left = 0;
-        let (state, msg) = match res {
-            Some(Ok(Some(report))) => {
-                let name = dest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("archive");
-                let size = crate::ui::human_size(report.bytes);
-                let entries = report.entries;
-                let skipped = report.skipped;
-                self.du_changed();
-                self.reload_panel_quiet(0);
-                self.reload_panel_quiet(1);
-                left = skipped;
-                if skipped > 0 {
-                    let m = crate::tr!(
-                        "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
-                        "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
-                    );
-                    (tasks::State::Partial, m)
-                } else {
-                    let m = crate::tr!(
-                        "압축 완료: {name} ({size}, {entries}개)",
-                        "Created archive: {name} ({size}, {entries} items)"
-                    );
-                    (tasks::State::Done, m)
-                }
-            }
-            Some(Ok(None)) => {
-                let m = crate::i18n::t("압축 생성 취소됨", "Archive creation cancelled");
-                (tasks::State::Cancelled, m.into())
-            }
-            Some(Err(e)) => {
-                let m = crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}");
-                (tasks::State::Failed, m)
-            }
-            None => {
-                let m = crate::i18n::t(
-                    "압축 작업이 비정상 종료됨",
-                    "Archive worker stopped unexpectedly",
-                );
-                (tasks::State::Failed, m.into())
-            }
+        let left = match &res {
+            Some(Ok(Some(report))) => report.skipped,
+            _ => 0,
         };
+        if matches!(res, Some(Ok(Some(_)))) {
+            self.du_changed();
+            self.reload_panel_quiet(0);
+            self.reload_panel_quiet(1);
+        }
+        let (state, msg) = pack_ending(res, &dest);
         self.queue.record(
             row.id,
             tasks::Kind::Archive,
@@ -12258,6 +12357,8 @@ impl App {
             self.tick_uploads();
             std::thread::sleep(Duration::from_millis(20));
         }
+        // what has arrived since is not unfinished, and its copy is gone
+        self.tick_uploads();
         let mut notes = std::mem::take(&mut self.failed_copies);
         let mut left = Vec::new();
         for u in &self.uploads {
@@ -12321,7 +12422,7 @@ impl App {
     ) -> bool {
         // ended by force: what hangs does not keep hdir alive
         let timeout = if self.quit_block.forced() {
-            timeout.min(crate::startup::UNASKED_WAIT)
+            timeout.min(FORCED_UPLOAD_WAIT)
         } else {
             timeout
         };
@@ -13774,7 +13875,7 @@ impl App {
     /// may have become free: a job ended, a task ended, a job was added.
     fn pump_queue(&mut self) {
         self.fail_dead_waiting();
-        while !self.quitting && self.job.is_none() && self.task.is_none() {
+        while !self.quitting && !self.leaving() && self.job.is_none() && self.task.is_none() {
             let Some(start) = self.queue.next_start() else {
                 break;
             };
@@ -15732,7 +15833,7 @@ impl App {
     /// permanent delete never waits behind another job and then runs on its
     /// own.
     fn run_permanent_delete(&mut self, targets: Vec<PermTarget>, asked: &[JobId]) {
-        if self.busy() || self.quitting {
+        if self.busy() || self.quitting || self.leaving() {
             self.status = Some(self.perm_busy_msg());
             return;
         }
@@ -16988,6 +17089,8 @@ impl App {
                 self.quit_block.force();
                 self.quit_unless_refused(cd, ctx);
             }
+            // not ended: what the question held back goes on
+            (PendingAction::Quit { .. }, _) => self.pump_queue(),
             (PendingAction::CancelAllQuit { cd, ctx }, DialogResult::Chosen(0)) => {
                 self.cancel_all_and_quit(cd, ctx);
             }
@@ -17977,6 +18080,8 @@ mod goto_glue;
 mod hangul_glue;
 mod jobwin_glue;
 mod quit_glue;
+/// How long an upload is waited for once hdir was ended by force (HDIR-337).
+const FORCED_UPLOAD_WAIT: Duration = Duration::from_secs(10);
 use crate::fail_box::Failure;
 use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;

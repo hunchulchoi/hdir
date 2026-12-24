@@ -336,12 +336,12 @@ The help box (F1, in the viewer too) draws framed tables: a table per section wi
 **작업 중 종료**: 끝내면 중간에 끊기는 일이 있으면 `confirm_quit`과 관계없이 끝낼 수 없습니다. 실행 중이거나 대기 중인 작업(복사·이동·삭제 등 작업 큐), 폴더·파일을 바꾸는 백그라운드 작업(휴지통 보내기·복원·비우기, 되돌리기, 이름 바꾸기, 원격 삭제 등), 압축 만들기, 권한·소유자 바꾸기와 링크 만들기, 수정한 원격 파일 업로드, ssh 설정 저장, 예약 작업의 crontab 쓰기가 해당합니다. 목록 읽기·설정 다시 읽기·체크섬 계산처럼 아무것도 바꾸지 않는 작업(원격 폴더 열기·연결, 휴지통 목록 등)만 있을 때는 평소대로 끝납니다.
 
 - 종료 키, 메뉴·명령 팔레트의 종료, `hdir-gui` 창 닫기 모두 "작업이 끝나면 hdir를 끝낼 수 있습니다"라는 창을 열고 남은 작업을 이름으로 보여 줍니다. 질문이 열려 있는 동안 작업이 시작돼도 같은 창으로 바뀝니다. `y`나 종료 키를 다시 눌러도 끝나지 않습니다.
-- 창의 키: `X`(`x`도 같고, 한글 자판의 `ㅌ`도) 모두 취소하고 끝내기, Esc 닫기, `w`(또는 Alt+J) 작업 목록(하나씩 취소). 작업 창에서는 `X`만 모두 취소이고 `x`는 그 작업 하나를 취소합니다. 창이 뜨기 전에 친 키나 누르고 있는 키로는 취소가 시작되지 않습니다. 남은 작업이 모두 작업 목록에 없는 것(업로드, ssh 설정 저장, crontab 쓰기, 백그라운드 작업, git)이면 `w`를 보여 주지 않고 저절로 끝난다고 알립니다. 작업이 모두 끝나면 창은 닫히고, 저절로 끝나지는 않습니다.
-- `X`는 한 번 확인하며 기본값은 "계속하기"입니다. 답하면 대기 작업은 버리고 실행 중인 작업에 취소를 요청한 뒤, 모두 멈추면 끝냅니다. 그 전에 Esc로 창을 닫으면 끝내지 않습니다(취소 요청은 그대로).
+- 창의 키: `X`(`x`도 같고, 한글 자판의 `ㅌ`도) 모두 취소하고 끝내기, Esc 닫기, `w`(또는 Alt+J) 작업 목록(하나씩 취소). 작업 창에서는 `X`만 모두 취소이고 `x`는 그 작업 하나를 취소합니다. 창이 뜨기 전에 친 키나 누르고 있는 키로는 취소가 시작되지 않습니다. 남은 작업이 모두 작업 목록에 없는 것(업로드, ssh 설정 저장, crontab 쓰기, 백그라운드 작업, git)이면 `w`를 보여 주지 않고, 하나씩 취소할 수 없으니 기다리거나 `X`를 누르라고 알립니다(응답 없는 서버나 git 잠금에 걸린 작업은 저절로 끝나지 않을 수 있습니다). 창이 열려 있는 동안에는 대기 중인 편집기·셸·외부 실행·모니터·SSH 비밀번호 입력이 터미널을 가져가지 않고, Esc로 닫으면 이어집니다. 작업이 모두 끝나면 창은 닫히고, 저절로 끝나지는 않습니다.
+- `X`는 한 번 확인하며 기본값은 "계속하기"입니다. 답하면 대기 작업은 버리고 실행 중인 작업에 취소를 요청한 뒤, 모두 멈추면 끝냅니다. 그동안 새 작업은 시작하지 않습니다. 그 전에 Esc로 창을 닫으면 끝내지 않습니다(취소 요청은 그대로).
 - "모두 취소하고 끝내기" 뒤 5초가 지나도 남은 작업이 있으면(응답 없는 서버, 또는 원격 삭제·업로드·crontab 쓰기처럼 취소할 수 없는 작업) 더 막지 않고 빨간 "hdir를 강제로 끝낼까요?" 질문을 띄웁니다. 작업 창이나 목록에서 하나씩 취소한 경우에는, 남은 작업이 모두 취소를 요청한 것이고 5초가 지났을 때 종료 키를 누르면 그 질문이 나옵니다. 취소할 수 없는 작업이 남아 있으면 `X`를 써야 합니다.
 - 덮어쓰기 등 답을 기다리는 작업 때문에 막히면 그 질문을 바로 띄웁니다.
 
-빨간 질문은 무엇이 끊기는지 적고, 버튼은 `강제 종료`와 `취소`이며 처음에는 `취소`가 골라져 있습니다. Enter, 종료 키를 다시 누르는 것, 창 닫기를 다시 하는 것으로는 끝나지 않습니다. ←(또는 `y`)로 `강제 종료`를 고른 뒤 Enter를 눌러야 합니다. 업데이트는 그동안에도 거절됩니다. 강제로 끝내면 파일 작업은 취소를 요청하고 임시 파일을 지울 때까지 최대 5초 기다리며(이미 처리한 파일은 되돌아가지 않음, 같은 서버 안에서 옮기는 작업은 서버에서 계속될 수 있음), 기다리는 동안 한 줄로 알리고 작업이 오류로 끝났으면 그 내용(원본이 `.hdir-bak-*`로 남았다면 그 이름)을 터미널로 돌아온 뒤 출력하며, 압축 만들기, 권한·소유자 바꾸기, 링크 만들기도 멈추도록 요청하고 같은 5초 안에서 기다리며(중간에 멈췄거나 실패했으면 그 내용도 출력, 서버에서 하던 것은 서버에서 계속될 수 있음), 그 밖의 백그라운드 작업은 기다리지 않고, 업로드는 최대 10초 기다린 뒤 못 올린 파일의 수정본을 남깁니다. 시스템 호출에 걸려 멈추지 않는 작업도 기다리는 시간이 지나면 두고 끝냅니다.
+빨간 질문은 무엇이 끊기는지와 끝내기까지 걸릴 수 있는 가장 긴 시간을 적고, 버튼은 `강제 종료`와 `취소`이며 처음에는 `취소`가 골라져 있습니다. Enter, 종료 키를 다시 누르는 것, 창 닫기를 다시 하는 것으로는 끝나지 않습니다. ←(또는 `y`)로 `강제 종료`를 고른 뒤 Enter를 눌러야 합니다. 업데이트는 그동안에도 거절됩니다. 강제로 끝내면 파일 작업은 취소를 요청하고 임시 파일을 지울 때까지 최대 5초 기다리며(이미 처리한 파일은 되돌아가지 않음, 같은 서버 안에서 옮기는 작업은 서버에서 계속될 수 있음), 기다리는 동안 한 줄로 알리고 작업이 오류로 끝났으면 그 내용(원본이 `.hdir-bak-*`로 남았다면 그 이름)을 터미널로 돌아온 뒤 출력하며, 압축 만들기, 권한·소유자 바꾸기, 링크 만들기도 멈추도록 요청하고 같은 5초 안에서 기다리며(중간에 멈췄거나 실패했으면 그 내용도 출력, 서버에서 하던 것은 서버에서 계속될 수 있음), 그 밖의 백그라운드 작업은 기다리지 않고, 업로드는 최대 10초 기다린 뒤 못 올린 파일의 수정본을 남깁니다. 시스템 호출에 걸려 멈추지 않는 작업도 기다리는 시간이 지나면 두고 끝냅니다.
 
 즐겨찾기(F11 / Alt+D, Total Commander의 핫리스트 방식): 첫 줄 "+ 현재 폴더 추가"에서 Enter로 지금 폴더를 추가하고, 목록에서 Enter로 활성 패널을 그 폴더로 옮기며, Delete/F8로 지웁니다. 항목마다 이름(라벨)을 붙일 수 있어, 라벨이 있으면 라벨 뒤에 흐린 `~` 경로가 나오고 없으면 경로만 나옵니다. 목록 안의 키는 다음과 같습니다.
 
@@ -677,11 +677,13 @@ Keys: `a` add, `e` or Enter edit, `t` or Space on/off (off puts `#hdir-off# ` be
 - Two hdir take turns writing; if another one still writes the same crontab after 10 seconds, nothing is written and it says so. When the home or the backup folder is not owned by the running user (`sudo hdir`), backups go to `.cache/hdir/cron-backup` in that user's (root's) own home. There is no lock against `crontab -e` or other programs: what they change between the last check and the install is overwritten, and is not in the backup either.
 - A crontab with a line ending in CR (or the two characters `\r`) or with a NUL byte is read-only: Debian 12 and Ubuntu 24.04 print a CR as `\r`, so writing it back would change it. Fix it with `crontab -e`.
 - Status lines and the failure box name a job by its schedule only, never by comment or command. The pane title says whose crontab it is, and marks root.
-- hdir cannot be quit while a write is under way; after 5 seconds of trying to cancel it asks whether to quit anyway.
+- hdir cannot be quit while a write is under way (see "Quitting while jobs run" below).
 - Empty content is never installed, except when you delete the last job.
 - Lines hdir cannot read (such as `1~5` or `5-1`) are shown read-only.
 - On a server (ssh) panel the crontab of the user you logged in as is edited the same way (system jobs are only read, sudo is never used), with next runs in the server's time. The new text is sent to a 0600 temp file on the server and installed with `crontab <file>` only when all of it arrived and the crontab did not change meanwhile; the backup stays on this computer. When the connection drops or time runs out, hdir says it could not confirm the result: the server may still install it, so read again with `r` in a moment. The same account opened under another name (an alias and an IP, `host` and `host:22`) does not share the lock: two writes at once may overwrite one another.
 - On macOS, if you see "Operation not permitted", allow the terminal (or hdir.app) under System Settings > Privacy & Security > Full Disk Access.
+
+**Quitting while jobs run** ("작업 중 종료" above). While something that quitting would cut short is running or waiting (the job queue, a background job that changes files, an archive being made, a permission or link change, an upload of an edited remote file, saving the ssh config, a crontab write), hdir cannot be quit or updated, whatever `confirm_quit` says. A window names the jobs; `X` cancels them all and quits (it asks once), Esc closes the window, `w` opens the job list. If a job has not stopped 5 seconds after it was told to, a red question asks whether to end hdir by force (Cancel by default). Signals end hdir without asking, and so do Quit from the macOS Dock and log-out for `hdir-gui`: running file jobs are cancelled and waiting ones dropped.
 
 ### Git 창
 

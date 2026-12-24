@@ -257,11 +257,12 @@ pub fn render(frame: &mut Frame, area: Rect, face: &Face, log: &mut Log, theme: 
 }
 
 /// The window of a refused quit or update: `head`, one line for each job in
-/// `rows` (those that do not fit are counted), and the keys.
+/// `rows` (those that do not fit are counted), and the keys. A screen with no
+/// room for it gets `short` on its last line.
 pub fn render_blockers(
     frame: &mut Frame,
     area: Rect,
-    title: &str,
+    (title, short): (&str, &str),
     head: &[&str],
     rows: &[String],
     keys: &[&str],
@@ -269,6 +270,13 @@ pub fn render_blockers(
 ) {
     let width = area.width.saturating_sub(4).min(MAX_WIDTH);
     if width < 20 || area.height < 5 {
+        if area.width > 0 && area.height > 0 {
+            let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            let style = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
+            let text = Text::from(fit_width(short, usize::from(area.width)));
+            crate::dialog::clear(frame, row);
+            frame.render_widget(Paragraph::new(vec![text]).style(style), row);
+        }
         return;
     }
     let w = usize::from(width - 4);

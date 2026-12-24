@@ -793,7 +793,11 @@ fn work_the_job_list_does_not_have_offers_no_list() {
         let shot = screen(&mut app);
         assert!(refused(&mut app), "{what}");
         assert!(!shot.contains("w 작업 목록"), "{what}: {shot}");
-        assert!(shot.contains("저절로 끝납니다"), "{what}: {shot}");
+        assert!(
+            shot.contains("하나씩 취소할 수 없는 작업입니다"),
+            "{what}: {shot}"
+        );
+        assert!(shot.contains("X를 누르세요"), "{what}: {shot}");
         press(&mut app, KeyCode::Char('w'));
         press(&mut app, KeyCode::Char('ㅈ'));
         hit(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
@@ -809,7 +813,7 @@ fn the_list_is_offered_when_one_of_the_jobs_is_on_it() {
     f10(&mut app);
     let shot = screen(&mut app);
     assert!(shot.contains("w 작업 목록"), "{shot}");
-    assert!(!shot.contains("저절로 끝납니다"), "{shot}");
+    assert!(!shot.contains("하나씩 취소할 수 없는"), "{shot}");
     press(&mut app, KeyCode::Char('w'));
     assert!(app.job_list.is_some());
 }
@@ -889,11 +893,13 @@ fn ending_by_force_does_not_wait_minutes_for_an_upload() {
     force(&mut app);
     assert!(!app.running);
     let mut out = Vec::new();
-    let began = Instant::now();
-    assert!(!app.quit_uploads(Duration::from_secs(600), &mut || None, &mut out));
-    assert!(began.elapsed() < Duration::from_secs(300));
+    // (the wait asked for is printed; `until` ends it at once)
+    let mut now = || Some(Instant::now());
+    assert!(!app.quit_uploads(Duration::from_secs(600), &mut now, &mut out));
     let said = String::from_utf8(out).unwrap();
     assert!(said.contains("메모 1.txt"), "{said}");
+    assert_eq!(crate::app::FORCED_UPLOAD_WAIT, Duration::from_secs(10));
+    assert!(said.contains("최대 10초"), "{said}");
 }
 
 #[test]
@@ -921,4 +927,215 @@ fn both_red_questions_can_be_answered_on_a_small_screen() {
             }
         });
     }
+}
+
+/// Every kind of work that waits for the terminal, and its readiness.
+fn terminal_wanted(app: &mut App) -> [bool; 5] {
+    [
+        app.has_pending_edit(),
+        app.has_pending_shell(),
+        app.has_pending_run(),
+        app.has_pending_monitor(),
+        app.has_pending_master(),
+    ]
+}
+
+fn queue_terminal_work(app: &mut App) {
+    queue_every_pending_action(app);
+    app.pending_monitor = Some(MonitorJob {
+        argv: vec!["top".into()],
+        ..Default::default()
+    });
+}
+
+#[test]
+fn nothing_takes_the_terminal_over_the_window_and_esc_lets_it_go_on() {
+    for window in ["refused", "cancelling", "update"] {
+        let (_t, mut app) = app_with(false);
+        let (_tx, _cancel) = perm(&mut app);
+        queue_terminal_work(&mut app);
+        match window {
+            "update" => app.refuse_update(),
+            _ => f10(&mut app),
+        }
+        if window == "cancelling" {
+            cancel_all(&mut app);
+        }
+        assert_eq!(terminal_wanted(&mut app), [false; 5], "{window}");
+        // what waits for the terminal is not what is waited for
+        assert_eq!(app.blockers().len(), 1, "{window}");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(terminal_wanted(&mut app), [true; 5], "{window}");
+    }
+}
+
+#[test]
+fn work_waiting_for_the_terminal_alone_locks_nobody_in() {
+    let (_t, mut app) = app_with(false);
+    queue_terminal_work(&mut app);
+    f10(&mut app);
+    assert!(!app.running);
+}
+
+/// Asked from the job window, no refusal window under the question.
+#[test]
+fn nothing_takes_the_terminal_over_the_cancel_all_question() {
+    let (tmp, mut app) = fixture_job();
+    start_conflict(&mut app, &tmp);
+    app.dialog = None;
+    app.pending_conflict = None;
+    app.ask_open = None;
+    app.job_window_after = Some(Duration::ZERO);
+    assert!(app.show_job_window(1));
+    queue_terminal_work(&mut app);
+    press(&mut app, KeyCode::Char('X'));
+    assert!(app.dialog.is_some());
+    assert_eq!(terminal_wanted(&mut app), [false; 5]);
+    app.job.as_ref().unwrap().handle.cancel();
+}
+
+#[test]
+fn no_job_starts_after_cancel_all() {
+    let (tmp, mut app, _fake) = fixture_trash();
+    fake_clock(&mut app);
+    app.settings.confirm_quit = false;
+    let file = tmp.path().join("남길 'a b'.txt");
+    fs::write(&file, "x").unwrap();
+    let (tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    // a job asked for earlier comes to the queue only now
+    app.queue_trash(vec![file.clone()], &[]);
+    assert!(app.task.is_none(), "it does not start");
+    app.tick();
+    assert_eq!(app.queue.waiting(), 0, "it is dropped");
+    tx.send(Ok(PermEnd::Cancelled("x".into()))).unwrap();
+    app.tick();
+    assert!(!app.running);
+    assert!(file.exists());
+}
+
+#[test]
+fn jobs_start_again_once_the_wish_to_quit_is_taken_back() {
+    let (tmp, mut app, _fake) = fixture_trash();
+    fake_clock(&mut app);
+    app.settings.confirm_quit = false;
+    let file = tmp.path().join("a b.txt");
+    fs::write(&file, "x").unwrap();
+    let (_tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    press(&mut app, KeyCode::Esc);
+    app.queue_trash(vec![file], &[]);
+    assert!(app.task.is_some());
+}
+
+/// The `quit_jobs` lines for an archive that ends as `end`.
+fn quit_with_pack(
+    end: Option<Result<Option<crate::archive_io::PackReport>, String>>,
+) -> (bool, String) {
+    let (_t, mut app) = app_with(false);
+    let tx = pack(&mut app);
+    let _kept = match end {
+        Some(end) => {
+            tx.send(end).unwrap();
+            Some(tx)
+        }
+        None => Some(tx),
+    };
+    app.quit(false);
+    let mut out = Vec::new();
+    let clean = app.quit_jobs(Duration::from_millis(100), &mut out);
+    (clean, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn quitting_says_how_an_archive_ended() {
+    let report = |skipped| crate::archive_io::PackReport {
+        bytes: 1,
+        entries: 1,
+        skipped,
+    };
+    let (clean, said) = quit_with_pack(Some(Ok(Some(report(0)))));
+    assert!(clean && said.is_empty(), "{said}");
+    let (clean, said) = quit_with_pack(Some(Ok(Some(report(2)))));
+    assert!(!clean && said.contains("건너뜀 2개"), "{said}");
+    let (clean, said) = quit_with_pack(Some(Ok(None)));
+    assert!(clean && said.contains("압축 생성 취소됨"), "{said}");
+    let (clean, said) = quit_with_pack(Some(Err("디스크 가득".into())));
+    assert!(
+        !clean && said.contains("압축 생성 실패: 디스크 가득"),
+        "{said}"
+    );
+    let (clean, said) = quit_with_pack(None);
+    assert!(!clean && said.contains("아직 끝나지 않음"), "{said}");
+    assert!(said.contains("x.zip"), "{said}");
+}
+
+#[test]
+fn an_upload_that_has_arrived_is_not_reported_as_unfinished() {
+    let (_t, mut app) = app_with(false);
+    let tx = upload(&mut app);
+    tx.send(UploadDone {
+        result: Ok(()),
+        unchanged: false,
+        kept: None,
+    })
+    .unwrap();
+    let report = app.finish_uploads(Duration::ZERO, &mut || None);
+    assert!(
+        !report.failed && report.notes.is_empty(),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn a_screen_too_small_for_the_window_still_has_a_line() {
+    for (w, h) in [(19, 10), (40, 4)] {
+        let (_t, mut app) = app_with(false);
+        let _tx = perm(&mut app);
+        f10(&mut app);
+        let shot = draw_text(&mut app, w, h);
+        assert!(
+            shot.contains("작업 중") && shot.contains("Esc"),
+            "{w}x{h}\n{shot}"
+        );
+    }
+}
+
+#[test]
+fn the_red_question_names_the_longest_wait() {
+    let (_t, mut app) = app_with(false);
+    let _a = perm(&mut app);
+    let _b = upload(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    app.tick();
+    advance(5001);
+    app.tick();
+    assert!(forced(&app));
+    let shot = screen(&mut app);
+    assert!(shot.contains("끝내기까지 최대 15초"), "{shot}");
+}
+
+#[test]
+fn a_job_held_back_by_the_red_question_starts_after_cancel() {
+    let (tmp, mut app, _fake) = fixture_trash();
+    fake_clock(&mut app);
+    let file = tmp.path().join("a b.txt");
+    fs::write(&file, "x").unwrap();
+    let (tx, _cancel) = perm(&mut app);
+    app.cancel_job_by_id(900);
+    app.tick();
+    advance(5001);
+    app.tick();
+    f10(&mut app);
+    assert!(forced(&app));
+    app.queue_trash(vec![file], &[]);
+    assert!(app.task.is_none(), "not while the question is up");
+    drop(tx);
+    advance(1000);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.task.is_some());
 }
