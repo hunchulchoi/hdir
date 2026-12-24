@@ -206,7 +206,7 @@ fn changes(
     ask: &[&str],
     stop: Stop,
 ) -> Result<Vec<git::Raw>, Trouble> {
-    let out = whole(reader, &git::raw_args(&repo.top, ask), stop)?;
+    let out = whole(reader, &reader.raw_args(repo, ask), stop)?;
     git::parse_raw(&out).ok_or_else(|| Trouble::Failed(format!("git {}", ask[0])))
 }
 
@@ -443,11 +443,20 @@ impl Writer {
             }
             let other = dropped(&ran.text()).filter(|gone| gone != oid);
             Ok(other.map(|gone| {
-                refused(&crate::tr!(
-                    "다른 stash가 버려짐 · 되살리기: git stash store {} (그사이 다른 프로그램이 목록을 바꿈)",
-                    "Another stash was dropped · to get it back: git stash store {} (another program changed the list meanwhile)",
+                let why = crate::tr!(
+                    "다른 stash가 버려짐 · 되살리기: git stash store {}",
+                    "another stash was dropped · to get it back: git stash store {}",
                     gone.short()
-                ))
+                );
+                let how = t(
+                    "그사이 다른 프로그램이 stash 목록을 바꿨습니다. 버리려던 stash는 목록에 있습니다.",
+                    "Another program changed the list meanwhile. The stash that was to go is still in it.",
+                );
+                End::Failed {
+                    said: vec![why.clone(), how.into()],
+                    record: why.clone(),
+                    why,
+                }
             }))
         };
         // (after something was changed no error may look as if nothing was)
@@ -951,6 +960,53 @@ mod tests {
         let said = format!("warning: x\nDropped stash@{{0}} ({id})\n");
         assert_eq!(dropped(&said).unwrap().as_str(), id);
         assert_eq!(dropped("Dropped"), None);
+    }
+
+    /// `apply -q` does not look into the submodules, with the gitlink changed
+    /// or not, and with a conflict: a plain `status` is the bait.
+    #[test]
+    fn a_submodule_runs_nothing_of_its_own_when_a_stash_is_taken_out() {
+        for case in ["clean", "conflict", "gitlink"] {
+            let Some(tmp) = one() else { return };
+            let d = tmp.path();
+            let sub = d.join("sub");
+            write(&sub, "s", "1\n");
+            git(&sub, &["init", "-q", "-b", "main"]);
+            commit_all(&sub, "one");
+            commit_all(d, "with sub");
+            write(d, "a", "22\n");
+            if case == "gitlink" {
+                write(&sub, "s", "2\n");
+                commit_all(&sub, "two");
+                git(d, &["add", "sub"]);
+            }
+            git(d, &["stash", "push", "-q", "-m", "x"]);
+            if case == "conflict" {
+                write(d, "a", "333\n");
+                commit_all(d, "three");
+            }
+            let bait = d.join(".git/bait");
+            let to = bait.to_string_lossy().replace('\\', "/");
+            let program = format!("#!/bin/sh\necho x >> '{to}'\n");
+            for name in [".git/f.sh", "sub/.git/hooks/post-index-change"] {
+                write(d, name, &program);
+                #[cfg(unix)]
+                {
+                    let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                    std::fs::set_permissions(d.join(name), run).unwrap();
+                }
+            }
+            let at = d.join(".git/f.sh").to_string_lossy().replace('\\', "/");
+            git(&sub, &["config", "core.fsmonitor", &at]);
+            write(&sub, "s", "333\n");
+            let _ = std::fs::remove_file(&bait);
+            let end = carry(d, Act::Take(list(d).remove(0)), false);
+            assert!(!bait.exists(), "{case}: {end:?}");
+            let done = well(end);
+            assert_eq!(done.conflicts, usize::from(case == "conflict"), "{case}");
+            git(d, &["status"]);
+            assert!(bait.exists(), "{case}: the bait does not work");
+        }
     }
 
     /// git leaves a repository inside this one where it is, and says so.

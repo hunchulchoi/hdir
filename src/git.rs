@@ -341,8 +341,8 @@ pub fn check_name_args(top: &Path, name: &str) -> Vec<OsString> {
 
 /// Asks with `ask` for changed paths, as `--raw -z` tells them: with the
 /// objects that stand in for others, as a write uses them.
-pub fn raw_args(top: &Path, ask: &[&str]) -> Vec<OsString> {
-    let mut a = read_args(top, &[]);
+pub fn raw_args(top: &Path, filters: &[String], ask: &[&str]) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
     a.retain(|arg| arg != "--no-replace-objects");
     a.extend(words([ask[0], "--raw", "-z", "--no-renames"]));
     a.extend(words(["--ignore-submodules=all", "--no-abbrev"]));

@@ -211,7 +211,6 @@ fn with_ill(
             (stopped(), Some(vec![left_behind(&lock)]))
         }
         Some(End::Trouble(why)) => (after_it(&text, &why.text()), None),
-        Some(End::Refused(why)) => (after_it(&text, &why), None),
         Some(_) => (stopped(), None),
     }
 }
@@ -1088,7 +1087,6 @@ impl App {
                 format!("{text}. {}", left_behind(&lock))
             }
             End::Trouble(why) => after_it(&text, &why.text()),
-            End::Refused(why) => after_it(&text, &why),
             _ => text,
         })
     }
@@ -1160,8 +1158,6 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
-            // (another stash may be gone: how to get it back)
-            Some(End::Refused(why)) if job.order.verb == Verb::Stash => why,
             // (it may have come after a part was done)
             Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
                 format!("{}: {}", failed_title(job.order.verb), why.text())

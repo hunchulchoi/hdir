@@ -1663,6 +1663,15 @@ fn changes_are_stashed_taken_out_and_dropped() {
     write(d, "new", "1\n");
     let mut app = open(d);
     stashes(&mut app);
+    shows(&mut app, 40, 24, "u 꺼내기");
+    // Hangul is told of, and does nothing
+    for key in ['ㅁ', 'ㅇ', 'ㅕ'] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.hangul_notice.is_some(), "{key}");
+        assert!(app.dialog.is_none() && !app.git_write.running(), "{key}");
+        app.hangul_notice = None;
+        super::git_pane::later(&mut app);
+    }
     press(&mut app, KeyCode::Char('a'));
     super::git_pane::later(&mut app);
     typed(&mut app, "한글 w");
@@ -1690,6 +1699,7 @@ fn changes_are_stashed_taken_out_and_dropped() {
         stand_on(&mut app, "old");
         press(&mut app, key);
         shows(&mut app, 80, 24, "버릴까요");
+        shows(&mut app, 40, 24, "버릴까요");
         super::git_pane::later(&mut app);
         press(&mut app, KeyCode::Enter);
         assert_eq!(stashed(d), 1);

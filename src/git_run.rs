@@ -313,7 +313,7 @@ pub struct Repo {
     /// The user's filter drivers, switched off while reading.
     filters: Vec<String>,
     /// In a cloud folder: files are asked about before git reads them.
-    pub(crate) synced: bool,
+    synced: bool,
 }
 
 impl Repo {
@@ -502,6 +502,11 @@ impl Reader {
             gitcloud::tracked_away(&repo.top, &listed, 0, ask, b)
         })?;
         Ok(away.len())
+    }
+
+    /// See [`git::raw_args`].
+    pub(crate) fn raw_args(&self, repo: &Repo, ask: &[&str]) -> Vec<OsString> {
+        git::raw_args(&repo.top, &repo.filters, ask)
     }
 
     /// Asks for the files of the folder `path` that are not tracked, one
