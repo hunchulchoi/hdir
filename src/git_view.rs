@@ -903,7 +903,7 @@ impl GitPane {
     }
 
     /// Opens the repository, for a worker.
-    pub fn opens(&self) -> impl Fn(Stop) -> Result<Repo, Trouble> + Send + 'static {
+    pub fn opens(&self) -> impl Fn(Stop) -> Result<Repo, Trouble> + Send + 'static + use<> {
         let opener = self.opener.clone();
         move |stop| opener.open(stop)
     }

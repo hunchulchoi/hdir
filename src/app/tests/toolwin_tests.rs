@@ -1464,3 +1464,15 @@ fn toolwin_a_resize_changes_the_size_shown_and_not_the_one_kept() {
         }
     });
 }
+
+#[test]
+fn toolwin_the_commit_form_gets_its_own_editor_and_nothing_else_does() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        queue_terminal_work(&mut e.app);
+        assert_eq!(takes_the_terminal(&e.app), [false; 4]);
+        // as the form's editor button leaves it
+        e.app.git_write.editing = Some(tempfile::tempdir().unwrap());
+        assert_eq!(takes_the_terminal(&e.app), [true, false, false, false]);
+    });
+}

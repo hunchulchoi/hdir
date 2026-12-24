@@ -299,6 +299,14 @@ pub fn staged_args(top: &Path) -> Vec<OsString> {
     a
 }
 
+/// `name <mail> time zone` of who makes a commit here. Fails when git is not
+/// told a name.
+pub fn author_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["var", "GIT_AUTHOR_IDENT"]));
+    a
+}
+
 /// Where HEAD is: the commit, and the branch by its whole name. Fails
 /// before the first commit.
 pub fn head_args(top: &Path) -> Vec<OsString> {
