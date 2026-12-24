@@ -1,0 +1,622 @@
+//! HDIR-337: while a job runs, quitting and updating are refused and the
+//! job window says what is left.
+
+use super::*;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const HEAD: &str = "작업이 끝나면 hdir를 끝낼 수 있습니다";
+
+thread_local! {
+    static NOW_MS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn advance(ms: u64) {
+    NOW_MS.with(|n| n.set(n.get() + ms));
+}
+
+fn fake_mono() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+}
+
+fn app_with(confirm_quit: bool) -> (TempDir, App) {
+    let (tmp, mut app) = fixture();
+    app.settings.confirm_quit = confirm_quit;
+    app.mono = fake_mono;
+    (tmp, app)
+}
+
+fn perm(app: &mut App) -> (mpsc::Sender<PermResult>, Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.perm = Some(PermJob {
+        row: BesideRow {
+            id: 900,
+            what: "a b.txt".into(),
+        },
+        cancel: Arc::clone(&cancel),
+        rx,
+    });
+    (tx, cancel)
+}
+
+type PackTx = mpsc::Sender<Result<Option<crate::archive_io::PackReport>, String>>;
+
+fn pack(app: &mut App) -> PackTx {
+    let (tx, rx) = mpsc::channel();
+    app.pack = Some(PackJob {
+        row: BesideRow {
+            id: 901,
+            what: "묶음 'x'.zip".into(),
+        },
+        cancel: Arc::new(AtomicBool::new(false)),
+        rx,
+        dest: PathBuf::from("x.zip"),
+    });
+    tx
+}
+
+fn task(app: &mut App, kind: BgKind) -> mpsc::Sender<BgResult> {
+    let (tx, rx) = mpsc::channel();
+    app.task = Some(BgTask { rx, kind });
+    tx
+}
+
+fn upload(app: &mut App) -> mpsc::Sender<UploadDone> {
+    let (tx, rx) = mpsc::channel();
+    app.uploads.push(Upload {
+        rx,
+        name: "메모 1.txt".into(),
+        session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+            crate::testutil::fail(1, "")
+        })),
+        remote: PathBuf::from("/srv/메모 1.txt"),
+        local: PathBuf::from("메모 1.txt"),
+        abandon: Arc::new(AtomicBool::new(false)),
+        edited: true,
+        editor_status: String::new(),
+    });
+    tx
+}
+
+fn screen(app: &mut App) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let buf = t.backend().buffer().clone();
+    (0..30)
+        .map(|y| {
+            let mut row = String::new();
+            let mut skip = 0;
+            for x in 0..100 {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let s = buf[(x, y)].symbol();
+                skip = s.width().saturating_sub(1);
+                row.push_str(s);
+            }
+            row + "\n"
+        })
+        .collect()
+}
+
+fn hit(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    press_mods(app, code, mods);
+}
+
+fn f10(app: &mut App) {
+    press(app, KeyCode::F(10));
+}
+
+fn quit_question(app: &App) -> bool {
+    matches!(app.dialog, Some((_, PendingAction::Quit { .. })))
+}
+
+fn refused(app: &mut App) -> bool {
+    app.running && !quit_question(app) && screen(app).contains(HEAD)
+}
+
+/// `X` in the window, move to yes, answer it.
+fn cancel_all(app: &mut App) {
+    press(app, KeyCode::Char('X'));
+    press(app, KeyCode::Left);
+    advance(1000);
+    press(app, KeyCode::Enter);
+}
+
+fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn every_quit_key_is_refused_while_a_job_runs() {
+    let keys = [
+        (KeyCode::F(10), KeyModifiers::NONE),
+        (KeyCode::Char('q'), KeyModifiers::NONE),
+        (KeyCode::Char('0'), KeyModifiers::ALT),
+        (KeyCode::F(10), KeyModifiers::SHIFT),
+        (KeyCode::Char('x'), KeyModifiers::CONTROL),
+    ];
+    for confirm_quit in [false, true] {
+        for (k, m) in keys {
+            let (_t, mut app) = app_with(confirm_quit);
+            let (_tx, cancel) = perm(&mut app);
+            hit(&mut app, k, m);
+            assert!(refused(&mut app), "{k:?} confirm={confirm_quit}");
+            // neither the old second key nor `y` gets out
+            hit(&mut app, k, m);
+            press(&mut app, KeyCode::Char('y'));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.running, "{k:?}");
+            assert!(
+                !cancel.load(Ordering::Relaxed),
+                "nothing is stopped unasked"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_trash_view_the_palette_and_the_menu_are_refused_too() {
+    let (_t, mut app) = app_with(false);
+    let _tx = perm(&mut app);
+    app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+    hit(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    assert!(refused(&mut app), "trash view");
+    for action in [Action::Quit, Action::QuitNoCd] {
+        let (_t, mut app) = app_with(false);
+        let _tx = perm(&mut app);
+        app.panel_action(action);
+        assert!(refused(&mut app), "{action:?}: menu / palette / leader");
+    }
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app) = app_with(false);
+        app.palette_paste_gap = Duration::ZERO;
+        app.palette_settle = Duration::ZERO;
+        let _tx = perm(&mut app);
+        app.panel_action(Action::CommandPalette);
+        for c in "Quit".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.running && app.palette.is_none() && !quit_question(&app));
+        assert!(screen(&mut app).contains("after the jobs finish"));
+    });
+}
+
+#[test]
+fn every_cutting_job_is_named_in_the_window() {
+    let named = |app: &mut App, want: &str| {
+        f10(app);
+        assert!(refused(app), "{want}");
+        let shot = screen(app);
+        assert!(shot.contains(want), "{want}: {shot}");
+    };
+    let (_t, mut app) = app_with(false);
+    let _a = perm(&mut app);
+    let _b = pack(&mut app);
+    let _c = upload(&mut app);
+    named(&mut app, "권한·링크 a b.txt");
+    let shot = screen(&mut app);
+    assert!(shot.contains("압축 묶음 'x'.zip"), "{shot}");
+    assert!(shot.contains("원격 업로드 메모 1.txt"), "{shot}");
+    for (kind, want) in [
+        (BgKind::Undo, "되돌리기"),
+        (BgKind::TrashPurge { panel: 0 }, "휴지통 비우기"),
+        (BgKind::TrashRestore { panel: 0 }, "휴지통 복원"),
+        (
+            BgKind::RemoteDelete {
+                panel: 0,
+                cwd: PathBuf::new(),
+                paths: vec![],
+            },
+            "원격 삭제",
+        ),
+    ] {
+        let (_t, mut app) = app_with(false);
+        let _tx = task(&mut app, kind);
+        named(&mut app, want);
+    }
+}
+
+#[test]
+fn waiting_jobs_are_named_too() {
+    let (tmp, mut app) = fixture_job();
+    start_conflict(&mut app, &tmp);
+    app.dialog = None;
+    app.pending_conflict = None;
+    app.ask_open = None;
+    focus_and_copy(&mut app, "b.txt");
+    assert_eq!(app.queue.waiting(), 1);
+    f10(&mut app);
+    assert!(refused(&mut app));
+    let shot = screen(&mut app);
+    assert!(
+        shot.contains("#1 복사") && shot.contains("#2 복사"),
+        "{shot}"
+    );
+    assert!(shot.contains("대기"), "{shot}");
+    app.job.as_ref().unwrap().handle.cancel();
+}
+
+fn focus_and_copy(app: &mut App, name: &str) {
+    let i = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap();
+    app.panels[0].cursor = i;
+    press(app, KeyCode::F(5));
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn work_that_loses_nothing_does_not_block() {
+    for confirm_quit in [false, true] {
+        for what in ["reload", "list", "checksum"] {
+            let (_t, mut app) = app_with(confirm_quit);
+            let (_ctx, crx) = mpsc::channel();
+            let _tx = match what {
+                "reload" => Some(task(&mut app, BgKind::ConfigReload)),
+                "list" => Some(task(&mut app, BgKind::TrashList { panel: 0 })),
+                _ => {
+                    app.checksum = Some(ChecksumJob {
+                        row: BesideRow::default(),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        rx: crx,
+                    });
+                    None
+                }
+            };
+            f10(&mut app);
+            assert!(!screen(&mut app).contains(HEAD), "{what}");
+            if confirm_quit {
+                assert!(quit_question(&app), "{what}: the plain question");
+                press(&mut app, KeyCode::Enter);
+            }
+            assert!(!app.running, "{what} {confirm_quit}");
+        }
+    }
+}
+
+#[test]
+fn the_close_button_is_refused_every_time() {
+    for confirm_quit in [false, true] {
+        let (_t, mut app) = app_with(confirm_quit);
+        let _tx = perm(&mut app);
+        for _ in 0..3 {
+            app.request_quit();
+            assert!(refused(&mut app), "{confirm_quit}");
+        }
+    }
+}
+
+#[test]
+fn a_close_over_an_input_keeps_what_was_typed() {
+    for open in ["dialog", "command line", "filter"] {
+        let (_t, mut app) = app_with(false);
+        let _tx = perm(&mut app);
+        match open {
+            "dialog" => press(&mut app, KeyCode::F(7)),
+            "command line" => {
+                app.set_mode(crate::config::Mode::Dev);
+                press(&mut app, KeyCode::Char(':'));
+            }
+            _ => app.open_filter(),
+        }
+        press(&mut app, KeyCode::Char('새'));
+        let typed = |app: &App| {
+            (
+                app.dialog.clone(),
+                app.cmdline.clone(),
+                app.filter_input.clone(),
+            )
+        };
+        let before = typed(&app);
+        app.request_quit();
+        assert!(refused(&mut app), "{open}");
+        press(&mut app, KeyCode::Down);
+        assert!(
+            refused(&mut app),
+            "{open}: it stays until the window is closed"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(typed(&app), before, "{open}");
+        assert!(app.running && !screen(&mut app).contains(HEAD), "{open}");
+    }
+}
+
+#[test]
+fn a_job_that_starts_while_the_question_is_open_takes_it_back() {
+    // seen by the tick
+    let (_t, mut app) = app_with(true);
+    f10(&mut app);
+    assert!(quit_question(&app));
+    let _tx = perm(&mut app);
+    app.tick();
+    assert!(refused(&mut app));
+    // answered before any tick, by each way there is
+    for answer in ["enter", "y", "f10", "close"] {
+        let (_t, mut app) = app_with(true);
+        f10(&mut app);
+        let _tx = perm(&mut app);
+        match answer {
+            "enter" => press(&mut app, KeyCode::Enter),
+            "y" => press(&mut app, KeyCode::Char('y')),
+            "f10" => f10(&mut app),
+            _ => app.request_quit(),
+        }
+        assert!(refused(&mut app), "{answer}");
+    }
+}
+
+#[test]
+fn cancel_all_asks_once_and_keeps_going_by_default() {
+    let (_t, mut app) = app_with(false);
+    let (_tx, cancel) = perm(&mut app);
+    f10(&mut app);
+    press(&mut app, KeyCode::Char('X'));
+    assert!(app.dialog.is_some(), "it asks");
+    advance(1000);
+    press(&mut app, KeyCode::Enter);
+    assert!(!cancel.load(Ordering::Relaxed), "keep going");
+    assert!(refused(&mut app) && app.dialog.is_none());
+}
+
+#[test]
+fn cancel_all_stops_the_jobs_and_quits_with_the_keys_cd_choice() {
+    for (mods, cd) in [(KeyModifiers::NONE, true), (KeyModifiers::SHIFT, false)] {
+        let (_t, mut app) = app_with(true);
+        let (tx, cancel) = perm(&mut app);
+        hit(&mut app, KeyCode::F(10), mods);
+        cancel_all(&mut app);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.running, "waits for it to stop");
+        tx.send(Ok(PermEnd::Cancelled("chmod: 1".into()))).unwrap();
+        app.tick();
+        assert!(!app.running);
+        assert_eq!(app.cd_on_exit, cd);
+    }
+}
+
+#[test]
+fn cancel_all_drops_the_waiting_jobs() {
+    let (tmp, mut app) = fixture_job();
+    app.mono = fake_mono;
+    start_conflict(&mut app, &tmp);
+    app.dialog = None;
+    app.pending_conflict = None;
+    app.ask_open = None;
+    focus_and_copy(&mut app, "b.txt");
+    f10(&mut app);
+    assert!(refused(&mut app));
+    cancel_all(&mut app);
+    assert_eq!(app.queue.waiting(), 0);
+    tick_until(&mut app, "quit", |a| !a.running);
+    assert!(!tmp.path().join("dst/b.txt").exists(), "never started");
+}
+
+#[test]
+fn after_five_seconds_the_red_question_comes() {
+    for kind in ["cancelled", "cannot cancel"] {
+        let (_t, mut app) = app_with(false);
+        let _a = (kind == "cancelled").then(|| perm(&mut app));
+        let _b = (kind != "cancelled").then(|| task(&mut app, BgKind::Undo));
+        f10(&mut app);
+        if kind != "cancelled" {
+            assert!(screen(&mut app).contains("취소할 수 없음"));
+        }
+        cancel_all(&mut app);
+        app.tick();
+        advance(4999);
+        app.tick();
+        assert!(refused(&mut app), "{kind}: still blocking");
+        advance(2);
+        app.tick();
+        assert!(app.running && quit_question(&app), "{kind}");
+        assert!(matches!(
+            app.dialog,
+            Some((Dialog::Confirm { danger: true, .. }, _))
+        ));
+        assert!(!screen(&mut app).contains(HEAD));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.running, "{kind}: the way out");
+    }
+}
+
+#[test]
+fn a_single_cancel_that_hangs_gives_the_red_question_on_the_next_quit() {
+    let (_t, mut app) = app_with(false);
+    let _tx = perm(&mut app);
+    app.cancel_job_by_id(900);
+    app.tick();
+    f10(&mut app);
+    assert!(refused(&mut app));
+    press(&mut app, KeyCode::Esc);
+    advance(5001);
+    app.tick();
+    assert!(app.dialog.is_none(), "nobody asked to quit: no question");
+    f10(&mut app);
+    assert!(quit_question(&app));
+    // a job that starts now is not one that hangs
+    let _new = pack(&mut app);
+    app.tick();
+    assert!(refused(&mut app));
+}
+
+#[test]
+fn esc_takes_back_the_wish_to_quit() {
+    let (_t, mut app) = app_with(false);
+    let (tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    press(&mut app, KeyCode::Esc);
+    tx.send(Ok(PermEnd::Cancelled("x".into()))).unwrap();
+    app.tick();
+    assert!(app.running);
+}
+
+#[test]
+fn the_window_closes_when_the_jobs_end_and_does_not_quit_by_itself() {
+    let (_t, mut app) = app_with(false);
+    let (tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    tx.send(Ok(PermEnd::Done("ok".into()))).unwrap();
+    app.tick();
+    assert!(app.running && !screen(&mut app).contains(HEAD));
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("끝낼 수 있음"))
+    );
+    f10(&mut app);
+    assert!(!app.running);
+}
+
+#[test]
+fn a_job_that_waits_on_a_question_shows_it_at_once() {
+    for close in [false, true] {
+        let (tmp, mut app) = fixture_job();
+        app.settings.confirm_quit = false;
+        start_conflict(&mut app, &tmp);
+        app.question_back_to_waiting();
+        app.ask_put_aside = true;
+        if close {
+            app.request_quit();
+        } else {
+            f10(&mut app);
+        }
+        assert!(app.running);
+        assert!(
+            matches!(app.dialog, Some((_, PendingAction::Conflict))),
+            "close={close}"
+        );
+        // "later" goes back to the window
+        press(&mut app, KeyCode::Esc);
+        assert!(refused(&mut app), "close={close}");
+        app.job.as_ref().unwrap().handle.cancel();
+    }
+}
+
+#[test]
+fn the_job_window_has_the_cancel_all_key() {
+    let (tmp, mut app) = fixture_job();
+    app.mono = fake_mono;
+    start_conflict(&mut app, &tmp);
+    app.dialog = None;
+    app.pending_conflict = None;
+    app.ask_open = None;
+    app.job_window_after = Some(Duration::ZERO);
+    assert!(app.show_job_window(1));
+    let shot = screen(&mut app);
+    assert!(shot.contains("X 모두 취소하고 끝내기"), "{shot}");
+    cancel_all(&mut app);
+    tick_until(&mut app, "quit", |a| !a.running);
+}
+
+#[test]
+fn a_signal_quits_whatever_runs() {
+    let (_t, mut app) = app_with(true);
+    let (_a, cancel) = perm(&mut app);
+    let _b = pack(&mut app);
+    let _c = upload(&mut app);
+    let _d = task(&mut app, BgKind::Undo);
+    f10(&mut app);
+    app.terminate();
+    assert!(!app.running && !app.cd_on_exit);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(app.dialog.is_none() && !screen(&mut app).contains(HEAD));
+}
+
+#[test]
+fn a_quit_key_in_the_job_window_is_refused_too() {
+    for mods in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+        let (tmp, mut app) = fixture_job();
+        app.mono = fake_mono;
+        start_conflict(&mut app, &tmp);
+        app.dialog = None;
+        app.pending_conflict = None;
+        app.ask_open = None;
+        app.job_window_after = Some(Duration::ZERO);
+        assert!(app.show_job_window(1));
+        hit(&mut app, KeyCode::F(10), mods);
+        assert!(refused(&mut app), "{mods:?}");
+        app.job.as_ref().unwrap().handle.cancel();
+    }
+}
+
+#[test]
+fn the_window_keys_work_with_korean_input_on() {
+    let (_t, mut app) = app_with(false);
+    let (_tx, cancel) = perm(&mut app);
+    f10(&mut app);
+    // the key of `x` asks about all, as `X` does, and stops nothing unasked
+    press(&mut app, KeyCode::Char('ㅌ'));
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::CancelAllQuit { .. }))
+    ));
+    assert!(!cancel.load(Ordering::Relaxed));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('ㅈ'));
+    assert!(app.job_list.is_some(), "the key of `w`");
+}
+
+#[test]
+fn a_quit_key_over_a_jobs_question_leaves_it_up_unanswered() {
+    let (tmp, mut app) = fixture_job();
+    start_conflict(&mut app, &tmp);
+    f10(&mut app);
+    assert!(app.running);
+    assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+    assert!(app.job.as_ref().is_some_and(|j| !j.cancelling));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+        "OLD"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(refused(&mut app));
+    app.job.as_ref().unwrap().handle.cancel();
+}
+
+#[test]
+fn the_window_fits_small_screens_in_both_languages() {
+    use crate::i18n::{Lang, with_lang};
+    for (lang, head) in [
+        (Lang::Ko, "작업이 끝나면 hdir를 끝낼 수 있습니다"),
+        (Lang::En, "hdir can quit after the jobs finish"),
+    ] {
+        with_lang(lang, || {
+            for (w, h) in [(80, 24), (40, 15)] {
+                let (_t, mut app) = app_with(false);
+                let _a = perm(&mut app);
+                let _b = pack(&mut app);
+                f10(&mut app);
+                let shot = draw_text(&mut app, w, h);
+                // every word of the head, the jobs and the key: what is
+                // inside the box, its rows joined
+                let flat: String = shot
+                    .lines()
+                    .skip_while(|row| !row.contains('┌'))
+                    .skip(1)
+                    .take_while(|row| !row.contains('└'))
+                    .filter_map(|row| row.split('│').nth(1))
+                    .flat_map(str::chars)
+                    .filter(|c| *c != ' ')
+                    .collect();
+                for want in [head, "a b.txt", "x'.zip", "X ", "Esc"] {
+                    let want: String = want.chars().filter(|c| *c != ' ').collect();
+                    assert!(flat.contains(&want), "{w}x{h} no {want}\n{shot}");
+                }
+            }
+        });
+    }
+}

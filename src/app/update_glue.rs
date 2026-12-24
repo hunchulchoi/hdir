@@ -266,7 +266,14 @@ impl App {
             self.status = Some(restart_msg());
             return;
         }
-        match u.known {
+        let known = u.known;
+        if self.quit_cuts_short() {
+            return self.refuse_update();
+        }
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        match known {
             Some((v, how)) => self.ask_update(v, how),
             None => {
                 u.asked = Some(keys);
@@ -278,6 +285,10 @@ impl App {
     }
 
     fn ask_update(&mut self, version: Version, how: Installed) {
+        // (the answer of a check comes here too)
+        if self.quit_cuts_short() {
+            return self.refuse_update();
+        }
         let Some(u) = &self.update else {
             return;
         };
@@ -334,15 +345,6 @@ impl App {
             .into(),
         );
         lines.extend(commands.iter().map(|c| shown(c)));
-        if self.quit_cuts_short() {
-            lines.push(
-                crate::i18n::t(
-                    "실행 중·대기 작업은 그동안 계속됩니다.",
-                    "Running and waiting jobs go on meanwhile.",
-                )
-                .into(),
-            );
-        }
         // without a path there is nothing to check the result with: the
         // installation is unknown then, and has no commands anyway
         let Some(program) = program else {
@@ -376,6 +378,11 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        // a job may have started since the question was answered
+        if self.pending_update.is_some() && self.quit_cuts_short() {
+            self.pending_update = None;
+            return self.refuse_update();
+        }
         let (Some(job), Some(u)) = (self.pending_update.take(), self.update.as_ref()) else {
             return;
         };

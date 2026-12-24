@@ -407,6 +407,11 @@ pub enum PendingAction {
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
     },
+    /// "Cancel every job and quit?" of the job window (HDIR-337).
+    CancelAllQuit {
+        cd: bool,
+        ctx: Context,
+    },
     /// "Really quit?"; `cd` = the shell follows the active panel when it
     /// ends (the key that opened the question decides, a second quit key
     /// overrides it). `ctx` is the keymap table the question was opened from
@@ -2045,6 +2050,8 @@ pub struct App {
     pub job_window_after: Option<Duration>,
     /// The job window and the lines of the jobs (`app/jobwin_glue.rs`).
     jobwin: jobwin_glue::State,
+    /// A quit or an update refused while jobs run (`app/quit_glue.rs`).
+    quit_block: quit_glue::State,
     /// How often [`App::note_return`] was called.
     #[cfg(test)]
     pub(crate) returns: usize,
@@ -2700,6 +2707,7 @@ impl App {
             ask_guard: Duration::ZERO,
             job_window_after: None,
             jobwin: Default::default(),
+            quit_block: Default::default(),
             #[cfg(test)]
             returns: 0,
             #[cfg(test)]
@@ -6893,6 +6901,10 @@ impl App {
             self.handle_dialog_key(key);
             return;
         }
+        if self.quit_block.is_open() {
+            self.quit_block_key(key);
+            return;
+        }
         if self.jobwin.is_open() {
             self.job_window_key(key);
             return;
@@ -7050,6 +7062,7 @@ impl App {
         }
         self.cd_on_exit = cd;
         self.running = false;
+        self.quit_block.close();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -7259,11 +7272,16 @@ impl App {
         true
     }
 
-    /// A quit key: stop at once when `confirm_quit` is off, else ask.
+    /// A quit key. While a job runs it is refused (HDIR-337); else stop at
+    /// once when `confirm_quit` is off, or ask.
     fn quit_or_ask(&mut self, cd: bool, ctx: Context) {
         self.quit_guard = None;
-        // quitting under work that would be cut short is always asked,
-        // whatever `confirm_quit` says (HDIR-214)
+        if self.quit_refused() {
+            return self.refuse_quit(cd, ctx);
+        }
+        self.quit_block.close();
+        // quitting under a job that does not stop is always asked, whatever
+        // `confirm_quit` says (HDIR-214)
         if self.settings.confirm_quit || self.quit_cuts_short() {
             self.dialog = Some(self.quit_dialog(cd, ctx));
         } else {
@@ -7271,24 +7289,9 @@ impl App {
         }
     }
 
-    /// Work that quitting would cut short: queued or running jobs, a
-    /// background task that changes something, a running delete, an archive
-    /// being made, a permission or owner change, an upload. These are asked about even with
-    /// `confirm_quit = false`; a listing, a reload or a checksum is not.
+    /// Is there work that quitting would cut short ([`App::blockers`])?
     fn quit_cuts_short(&self) -> bool {
-        self.queue.running().is_some()
-            || self.queue.waiting() > 0
-            || self.job.is_some()
-            || (self.task_job.is_some() && self.task.is_some())
-            || self
-                .task
-                .as_ref()
-                .is_some_and(|t| t.kind.changes_something())
-            || self.pack.is_some()
-            || self.perm.is_some()
-            || self.server_ui.saving()
-            || self.has_uploads()
-            || self.cron_writing()
+        !self.blockers().is_empty()
     }
 
     /// "Quit hdir?"; red and naming what is still running when quitting
@@ -8138,9 +8141,30 @@ impl App {
         self.splash = None;
         self.close_hangul_notice();
         if let Some((_, PendingAction::Quit { cd, .. })) = &self.dialog {
-            let cd = *cd;
+            let (cd, ctx) = (*cd, self.close_context());
             self.dialog = None;
-            self.quit(cd);
+            self.quit_unless_refused(cd, ctx);
+            return;
+        }
+        if self.quit_refused() {
+            self.close_again_quits = None;
+            // what is being typed or asked is set aside while the window
+            // shows; a job's question stays on top of it
+            let stays = matches!(
+                self.dialog,
+                Some((
+                    _,
+                    PendingAction::Conflict
+                        | PendingAction::ExtractLarge
+                        | PendingAction::CancelAllQuit { .. }
+                ))
+            );
+            let typing =
+                self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some();
+            if !stays && typing && self.under_quit.is_none() {
+                self.cover_input();
+            }
+            self.refuse_quit(self.cd_on_exit, self.close_context());
             return;
         }
         let jobs = self.quit_cuts_short();
@@ -8215,6 +8239,10 @@ impl App {
     /// The quit question was answered "no": what it covered is back.
     fn uncover_input(&mut self, answered: KeyCode) {
         if self.dialog.is_some() || !self.running {
+            return;
+        }
+        // nor under the window of a refused quit, or what it led to
+        if self.quit_block.is_open() || self.jobwin.is_open() || self.job_list.is_some() {
             return;
         }
         if let Some(u) = self.under_quit.take() {
@@ -14176,7 +14204,7 @@ impl App {
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
         let window = self.tick_job_window();
-        let asking = self.refresh_quit_question();
+        let asking = self.tick_quit_block() | self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
         job || window
             || asking
@@ -15306,7 +15334,7 @@ impl App {
         .iter()
         .rev()
         .fold(0, |bits, &open| (bits << 1) | u32::from(open))
-            | if self.jobwin.is_open() {
+            | if self.jobwin.is_open() || self.quit_block.is_open() {
                 jobwin_glue::WINDOW_BIT
             } else {
                 0
@@ -15324,8 +15352,18 @@ impl App {
     /// Ask a job's question once nothing else has the keyboard. Until then
     /// the worker waits (it can still be cancelled) and the UI goes on.
     fn open_pending_conflict(&mut self) {
-        // the job window does not hold a question back
-        if self.windows_in_the_way() & !jobwin_glue::WINDOW_BIT != 0 || !self.running {
+        // the job window does not hold a question back, nor does what a
+        // refused quit set aside
+        let under = if self.quit_block.is_open() {
+            self.under_quit.take()
+        } else {
+            None
+        };
+        let blocked = self.windows_in_the_way() & !jobwin_glue::WINDOW_BIT != 0;
+        if under.is_some() {
+            self.under_quit = under;
+        }
+        if blocked || !self.running {
             return;
         }
         let Some(id) = self.job.as_ref().map(|j| j.id) else {
@@ -15336,7 +15374,7 @@ impl App {
         let wanted = self.ask_wanted == Some(id);
         let paused = !wanted && self.ask_fresh != Some(id);
         // with its window up the user is looking at this job: no wait
-        let watched = self.jobwin.shows(id) && !self.ask_put_aside;
+        let watched = (self.jobwin.shows(id) || self.quit_block.is_open()) && !self.ask_put_aside;
         if paused && !watched && !self.paused_for_a_question() {
             return;
         }
@@ -16112,7 +16150,7 @@ impl App {
                     let now = (self.mono)();
                     self.ask_put_aside = self.ask_ignore_until.is_none_or(|u| now >= u);
                     self.question_back_to_waiting();
-                    if self.jobwin.is_open() {
+                    if self.jobwin.is_open() || self.quit_block.is_open() {
                         // never on into the window under it, where Del
                         // cancels; nor do the repeats of a key held down
                         self.ask_held = Some(HeldAnswer {
@@ -16331,7 +16369,7 @@ impl App {
         match self.settings.keymap.lookup(ctx, key) {
             Some(a @ (Action::Quit | Action::QuitNoCd)) => {
                 self.dialog = None;
-                self.quit(a == Action::Quit);
+                self.quit_unless_refused(a == Action::Quit, ctx);
                 true
             }
             _ => false,
@@ -16875,9 +16913,19 @@ impl App {
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
             }
-            (PendingAction::Quit { cd, .. }, DialogResult::Confirmed) => self.quit(cd),
+            (PendingAction::Quit { cd, ctx }, DialogResult::Confirmed) => {
+                self.quit_unless_refused(cd, ctx);
+            }
+            (PendingAction::CancelAllQuit { cd, ctx }, DialogResult::Chosen(0)) => {
+                self.cancel_all_and_quit(cd, ctx);
+            }
+            (PendingAction::CancelAllQuit { .. }, _) => {}
             (PendingAction::Update(job), DialogResult::Confirmed) => {
-                self.pending_update = Some(job);
+                if self.quit_cuts_short() {
+                    self.refuse_update();
+                } else {
+                    self.pending_update = Some(job);
+                }
             }
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
@@ -17856,6 +17904,7 @@ mod fetch_glue;
 mod goto_glue;
 mod hangul_glue;
 mod jobwin_glue;
+mod quit_glue;
 use crate::fail_box::Failure;
 use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
@@ -19087,6 +19136,7 @@ mod tests {
             for k in [F10, Q, ALT_0, SHIFT_F10, CTRL_X] {
                 let (_t, mut app) = quiet();
                 let _tx = running_task(&mut app);
+                app.give_up_on_jobs();
                 hit(&mut app, k);
                 assert!(app.running, "{k:?}: asks, does not stop");
                 let (_, danger, _) = asked(&app).expect("the quit question");
@@ -19100,6 +19150,7 @@ mod tests {
         fn confirm_quit_off_still_asks_while_an_upload_runs() {
             let (_t, mut app) = quiet();
             let _tx = running_upload(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             assert!(app.running);
             let (_, danger, text) = asked(&app).expect("the quit question");
@@ -19116,6 +19167,7 @@ mod tests {
                 let (_t, mut app) = quiet();
                 let _task = (!upload).then(|| running_task(&mut app));
                 let _up = upload.then(|| running_upload(&mut app));
+                app.give_up_on_jobs();
                 app.request_quit();
                 assert!(app.running, "upload={upload}: asks first");
                 assert!(asked(&app).is_some_and(|a| a.1), "upload={upload}");
@@ -19141,6 +19193,7 @@ mod tests {
         fn confirm_quit_off_still_asks_while_an_archive_is_made() {
             let (_t, mut app) = quiet();
             let _tx = running_pack(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             assert!(app.running);
             let (_, danger, text) = asked(&app).expect("the quit question");
@@ -19148,6 +19201,7 @@ mod tests {
             assert!(text.contains("압축") || text.contains("archive"), "{text}");
             let (_t, mut app) = quiet();
             let _tx = running_pack(&mut app);
+            app.give_up_on_jobs();
             app.request_quit();
             assert!(app.running && asked(&app).is_some());
         }
@@ -19170,6 +19224,7 @@ mod tests {
                 let (_t, mut app) = fixture();
                 app.settings.confirm_quit = confirm_quit;
                 let (tx, cancel) = running_perm(&mut app);
+                app.give_up_on_jobs();
                 hit(&mut app, Q);
                 assert!(app.running, "{confirm_quit}");
                 let (_, danger, text) = asked(&app).expect("the quit question");
@@ -19185,6 +19240,7 @@ mod tests {
             // yes stops it
             let (_t, mut app) = quiet();
             let (_tx, cancel) = running_perm(&mut app);
+            app.give_up_on_jobs();
             app.request_quit();
             assert!(app.running && asked(&app).is_some());
             app.request_quit();
@@ -19329,6 +19385,7 @@ mod tests {
         fn confirm_quit_off_still_asks_while_a_file_job_runs() {
             let (_t, mut app) = quiet();
             let _dir = running_job(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             assert!(app.running);
             assert!(asked(&app).is_some_and(|a| a.1));
@@ -19338,6 +19395,7 @@ mod tests {
         fn emptying_the_trash_is_named_as_a_delete_that_cannot_be_undone() {
             let (_t, mut app) = quiet();
             let _tx = running_task_of(&mut app, BgKind::TrashPurge { panel: 0 });
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             let (_, danger, text) = asked(&app).expect("the quit question");
             assert!(danger);
@@ -19352,6 +19410,7 @@ mod tests {
             let (_t, mut app) = quiet();
             app.ask_guard = Duration::from_secs(60);
             let _tx = running_task(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             assert!(asked(&app).is_some());
             press(&mut app, KeyCode::Char('y'));
@@ -19507,6 +19566,7 @@ mod tests {
             crate::i18n::with_lang(crate::i18n::Lang::En, || {
                 let (_t, mut app) = fixture();
                 let _task = running_task(&mut app);
+                app.give_up_on_jobs();
                 hit(&mut app, F10);
                 let (_, danger, text) = asked(&app).unwrap();
                 assert!(danger);
@@ -19519,6 +19579,7 @@ mod tests {
         fn a_running_job_makes_it_a_danger_question_that_says_so() {
             let (_t, mut app) = fixture();
             let _dir = running_job(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, F10);
             let (_, danger, text) = asked(&app).unwrap();
             assert!(danger, "{text}");
@@ -19534,6 +19595,7 @@ mod tests {
         fn a_running_background_task_makes_it_a_danger_question_that_says_so() {
             let (_t, mut app) = fixture();
             let _tx = running_task(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, Q);
             let (_, danger, text) = asked(&app).unwrap();
             assert!(danger, "{text}");
@@ -19548,6 +19610,7 @@ mod tests {
         fn edited_remote_files_still_uploading_are_named_with_what_quit_does() {
             let (_t, mut app) = fixture();
             let _tx = running_upload(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, F10);
             let (_, danger, text) = asked(&app).unwrap();
             assert!(danger, "{text}");
@@ -19568,6 +19631,7 @@ mod tests {
             let _dir = running_job(&mut app);
             let _tx = running_task(&mut app);
             let _up = running_upload(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, F10);
             let (_, danger, text) = asked(&app).unwrap();
             assert!(danger);
@@ -19770,6 +19834,7 @@ mod tests {
         fn a_close_request_during_a_conflict_question_is_not_lost_and_not_answered() {
             let (_t, mut app) = fixture();
             let _dir = running_job(&mut app);
+            app.give_up_on_jobs();
             app.dialog = Some((conflict_dialog(Path::new("x"), ""), PendingAction::Conflict));
             app.request_quit();
             assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
@@ -19799,6 +19864,7 @@ mod tests {
         fn a_quit_question_stops_a_job_conflict_dialog_from_replacing_it() {
             let (_t, mut app) = fixture();
             let _dir = blocked_job(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, F10);
             assert!(asked(&app).is_some());
             // the worker asks while the question is open: tick_job holds it back
@@ -19932,11 +19998,13 @@ mod tests {
             assert!(!asked(&app).unwrap().1, "nothing runs yet");
             // a task starts
             let tx = running_task(&mut app);
+            app.give_up_on_jobs();
             app.tick();
             let (cd, danger, text) = asked(&app).unwrap();
             assert!(danger && !cd && text.contains("백그라운드"), "{text}");
             // an upload starts
             let up = running_upload(&mut app);
+            app.give_up_on_jobs();
             app.tick();
             assert!(asked(&app).unwrap().2.contains("올리는 중"));
             // the task ends
@@ -19968,6 +20036,7 @@ mod tests {
             let (_t, mut app) = fixture();
             hit(&mut app, F10);
             let dir = blocked_job(&mut app);
+            app.give_up_on_jobs();
             tick_until(&mut app, "no conflict event", |a| {
                 a.pending_conflict.is_some()
             });
@@ -19998,6 +20067,7 @@ mod tests {
             for (kind, red) in kinds {
                 let (_t, mut app) = fixture();
                 let _tx = running_task_of(&mut app, kind);
+                app.give_up_on_jobs();
                 hit(&mut app, F10);
                 let (_, danger, text) = asked(&app).unwrap();
                 assert_eq!(danger, red, "{text}");
@@ -20011,6 +20081,7 @@ mod tests {
         fn the_warning_texts_say_that_the_job_is_cancelled_and_waited_for() {
             let (_t, mut app) = fixture();
             let _dir = running_job(&mut app);
+            app.give_up_on_jobs();
             hit(&mut app, F10);
             let text = asked(&app).unwrap().2;
             assert!(text.contains("취소") && text.contains("5초"), "{text}");
@@ -20019,6 +20090,7 @@ mod tests {
             crate::i18n::with_lang(crate::i18n::Lang::En, || {
                 let (_t, mut app) = fixture();
                 let _dir = running_job(&mut app);
+                app.give_up_on_jobs();
                 hit(&mut app, F10);
                 let text = asked(&app).unwrap().2;
                 assert!(
@@ -20073,6 +20145,7 @@ mod tests {
                             let (_t, mut app) = fixture();
                             let _dir = (!upload).then(|| running_job(&mut app));
                             let _tx = upload.then(|| running_upload(&mut app));
+                            app.give_up_on_jobs();
                             hit(&mut app, F10);
                             let text = asked(&app).unwrap().2;
                             let (body, hint) = question_box(&mut app, w, h);
@@ -20123,6 +20196,7 @@ mod tests {
             let (_t, mut app) = fixture();
             hit(&mut app, F10);
             let dir = blocked_job(&mut app);
+            app.give_up_on_jobs();
             tick_until(&mut app, "no conflict event", |a| {
                 a.pending_conflict.is_some()
             });
@@ -35959,6 +36033,7 @@ mod tests {
                     rx,
                     kind: BgKind::Undo,
                 });
+                app.give_up_on_jobs();
                 app.request_quit();
                 app.request_quit();
                 perm_delete::later(crate::dialog::SETTLE_MS + 50);
@@ -41864,10 +41939,12 @@ mod tests {
         }
 
         #[test]
-        fn a_close_request_asks_while_jobs_run_even_with_confirm_quit_off() {
+        fn a_close_request_asks_while_jobs_hang_even_with_confirm_quit_off() {
             let (tmp, mut app) = fixture_job();
             app.settings.confirm_quit = false;
             hold_first(&mut app, &tmp);
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             app.request_quit();
             assert!(app.running);
             let (d, _) = app.dialog.as_ref().expect("the quit question");
@@ -41879,10 +41956,12 @@ mod tests {
         }
 
         #[test]
-        fn closing_twice_over_an_open_input_still_asks_while_a_job_runs() {
+        fn closing_twice_over_an_open_input_asks_once_a_job_hangs() {
             for open in ["mkdir", "filter"] {
                 let (tmp, mut app) = fixture_job();
                 hold_first(&mut app, &tmp);
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 match open {
                     "mkdir" => press(&mut app, KeyCode::F(7)),
                     _ => app.open_filter(),
@@ -41913,7 +41992,8 @@ mod tests {
         }
 
         /// Close twice: the quit question is up, nothing has been answered.
-        fn close_twice(app: &mut App) {
+        fn close_twice_once_hung(app: &mut App) {
+            app.give_up_on_jobs();
             app.request_quit();
             app.request_quit();
             assert!(app.running && quit_text(app).is_some());
@@ -41931,7 +42011,7 @@ mod tests {
             let before = app.cmdline.clone();
             assert!(before.is_some());
             for no in [KeyCode::Esc, KeyCode::Char('n')] {
-                close_twice(&mut app);
+                close_twice_once_hung(&mut app);
                 press(&mut app, no);
                 assert!(app.running && app.dialog.is_none());
                 assert_eq!(app.cmdline, before, "text and cursor");
@@ -41945,7 +42025,7 @@ mod tests {
             press(&mut app, KeyCode::F(7));
             type_text(&mut app, "새 폴더");
             let before = app.dialog.clone();
-            close_twice(&mut app);
+            close_twice_once_hung(&mut app);
             press(&mut app, KeyCode::Esc);
             assert_eq!(app.dialog, before);
             // and it still works (a folder is not made while a job runs)
@@ -41965,7 +42045,7 @@ mod tests {
             app.open_filter();
             type_text(&mut app, "b.t");
             let before = app.filter_input.clone();
-            close_twice(&mut app);
+            close_twice_once_hung(&mut app);
             press(&mut app, KeyCode::Esc);
             assert_eq!(app.filter_input, before);
             assert_eq!(app.panels[0].filter(), Some("b.t"));
@@ -41991,7 +42071,7 @@ mod tests {
                 rx,
                 kind: BgKind::Undo,
             });
-            close_twice(&mut app);
+            close_twice_once_hung(&mut app);
             press(&mut app, KeyCode::Esc);
             assert!(matches!(
                 app.dialog,
@@ -42018,7 +42098,7 @@ mod tests {
                 rx,
                 kind: BgKind::Undo,
             });
-            close_twice(app);
+            close_twice_once_hung(app);
             // long after the `y`: only "no" itself is recent
             perm_delete::later(crate::dialog::SETTLE_MS + 50);
             press(app, no);
@@ -42071,7 +42151,7 @@ mod tests {
                     rx,
                     kind: BgKind::Undo,
                 });
-                close_twice(&mut app);
+                close_twice_once_hung(&mut app);
                 // long after the `y`: only "no" itself is recent
                 std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
                 press(&mut app, no);
@@ -42102,6 +42182,7 @@ mod tests {
             fs::write(tmp.path().join("dst/b.txt"), "OLD").unwrap();
             hold_first(&mut app, &tmp);
             confirm(&mut app, KeyCode::F(5), "b.txt");
+            app.give_up_on_jobs();
             app.question_back_to_waiting();
             app.pending_conflict = Some(tmp.path().join("dst/a.txt"));
             wait_question_of(&mut app, 1);
@@ -42189,7 +42270,7 @@ mod tests {
             app.question_back_to_waiting();
             press(&mut app, KeyCode::F(7));
             app.ask_fresh = app.job.as_ref().map(|j| j.id); // may open by itself
-            close_twice(&mut app);
+            close_twice_once_hung(&mut app);
             press(&mut app, KeyCode::Esc);
             assert!(matches!(app.dialog, Some((_, PendingAction::Mkdir { .. }))));
             assert!(app.pending_conflict.is_some(), "still waiting");
@@ -42205,7 +42286,7 @@ mod tests {
                 press(&mut app, KeyCode::F(7));
                 type_text(&mut app, "x");
                 let before = app.dialog.clone();
-                close_twice(&mut app);
+                close_twice_once_hung(&mut app);
                 advance(1000);
                 press(&mut app, no);
                 assert_eq!(app.dialog, before);
@@ -42231,6 +42312,7 @@ mod tests {
         fn closing_twice_over_a_jobs_question_asks_and_keeps_that_question_waiting() {
             let (tmp, mut app) = fixture_job();
             start_conflict(&mut app, &tmp);
+            app.give_up_on_jobs();
             app.request_quit();
             assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
             app.request_quit();
@@ -42906,6 +42988,7 @@ mod tests {
             let (tmp, mut app) = fixture_job();
             hold_first(&mut app, &tmp);
             confirm(&mut app, KeyCode::F(5), "b.txt");
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             assert!(app.running, "asks first");
             match &app.dialog.as_ref().unwrap().0 {
@@ -43085,6 +43168,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.task.is_some());
             // quitting says a running delete is not stopped
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             match &app.dialog.as_ref().unwrap().0 {
                 Dialog::Confirm { message, .. } => {
@@ -43942,6 +44026,8 @@ mod tests {
                 (KeyCode::F(10), KeyModifiers::NONE),
             ] {
                 let (tmp, mut app) = question_at_t0();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 assert!(app.ask_fresh.is_some());
                 press_mods(&mut app, code, mods);
                 assert!(
@@ -44620,6 +44706,7 @@ mod tests {
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::F(8));
             press(&mut app, KeyCode::Enter);
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             press(&mut app, KeyCode::Enter);
             assert!(!app.running);
@@ -45458,6 +45545,8 @@ mod tests {
         #[test]
         fn quitting_with_jobs_is_the_one_red_question_with_the_counts() {
             let (_tmp, mut app) = one_running_one_waiting();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             assert!(app.running, "asks first");
             let (cd, danger, text) = quit_text(&app).expect("the quit question");
@@ -45474,8 +45563,10 @@ mod tests {
         }
 
         #[test]
-        fn confirm_quit_off_still_asks_when_jobs_run_or_wait() {
+        fn confirm_quit_off_still_asks_when_jobs_hang() {
             let (_tmp, mut app) = one_running_one_waiting();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             app.settings.confirm_quit = false;
             for k in [KeyCode::F(10), KeyCode::Char('q')] {
                 press(&mut app, k);
@@ -45535,6 +45626,7 @@ mod tests {
                 rx,
                 kind: BgKind::Undo,
             });
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             assert!(app.running);
             assert!(matches!(app.dialog, Some((_, PendingAction::Quit { .. }))));
@@ -45543,6 +45635,8 @@ mod tests {
         #[test]
         fn a_confirmed_quit_cancels_the_running_job_and_drops_the_waiting_ones() {
             let (tmp, mut app) = one_running_one_waiting();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::Char('q'));
             press(&mut app, KeyCode::Enter);
             assert!(!app.running);
@@ -45561,6 +45655,7 @@ mod tests {
             press(&mut app, KeyCode::F(8));
             press(&mut app, KeyCode::Enter);
             assert!(app.queue.waiting() >= 1);
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             press(&mut app, KeyCode::F(10));
             assert!(!app.running);
@@ -45825,6 +45920,8 @@ mod tests {
         fn an_esc_after_a_pause_cancels_the_job_again_and_n_has_the_same_guard() {
             for k in [KeyCode::Esc, KeyCode::Char('n')] {
                 let (_tmp, mut app) = running_with_guard();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 no_question(&mut app);
                 press(&mut app, KeyCode::F(10));
                 press(&mut app, k);
@@ -45832,6 +45929,8 @@ mod tests {
                 press(&mut app, KeyCode::Esc);
                 assert!(app.job.as_ref().unwrap().cancelling, "{k:?}");
                 let (_tmp, mut app) = running_with_guard();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 no_question(&mut app);
                 press(&mut app, KeyCode::F(10));
                 press(&mut app, k);
@@ -45842,9 +45941,11 @@ mod tests {
         }
 
         #[test]
-        fn typing_q_y_fast_with_jobs_running_does_not_quit_and_f10_f10_still_does() {
+        fn typing_q_y_fast_with_hung_jobs_does_not_quit_and_f10_f10_still_does() {
             for second in ['y', 'q'] {
                 let (_tmp, mut app) = running_with_guard();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 press(&mut app, KeyCode::Char('q'));
                 advance(100);
                 press(&mut app, KeyCode::Char(second));
@@ -45855,6 +45956,8 @@ mod tests {
                 app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
             }
             let (_tmp, mut app) = running_with_guard();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10));
             advance(10);
             press(&mut app, KeyCode::F(10));
@@ -45931,6 +46034,7 @@ mod tests {
             fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
             app.panels[1].reload();
             confirm(&mut app, KeyCode::F(5), "a.txt");
+            app.give_up_on_jobs();
             press(&mut app, KeyCode::F(10)); // before the worker asks
             assert!(quit_text(&app).is_some() || app.dialog.is_some());
             if quit_text(&app).is_none() {
@@ -45957,6 +46061,8 @@ mod tests {
         fn a_quit_key_sends_a_waiting_question_back_and_a_second_one_quits() {
             let key = KeyCode::F(10);
             let (_tmp, mut app) = question_at_t0();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             advance(GUARD + 1);
             press(&mut app, key);
             assert!(quit_text(&app).is_some(), "the quit question is open");
@@ -45974,6 +46080,8 @@ mod tests {
             // types next ("yes ...", Enter) must not confirm it.
             for next in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('q')] {
                 let (_tmp, mut app) = question_at_t0();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Char('q'));
                 assert!(quit_text(&app).is_some(), "{next:?}: q opens it");
@@ -45995,6 +46103,8 @@ mod tests {
         fn esc_and_n_cancel_the_quit_question_even_inside_the_guard() {
             for k in [KeyCode::Esc, KeyCode::Char('n')] {
                 let (_tmp, mut app) = question_at_t0();
+                // the red question: only once the jobs hang (HDIR-337)
+                app.give_up_on_jobs();
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Char('q'));
                 advance(50);
@@ -46008,6 +46118,8 @@ mod tests {
         fn a_quit_key_that_is_no_typing_has_no_guard() {
             // F10 is deliberate: a double tap quits at once
             let (_tmp, mut app) = question_at_t0();
+            // the red question: only once the jobs hang (HDIR-337)
+            app.give_up_on_jobs();
             advance(GUARD + 1);
             press(&mut app, KeyCode::F(10));
             advance(10);
@@ -50970,6 +51082,7 @@ mod tests {
             let root = t.path().to_path_buf();
             app.settings.confirm_quit = false;
             let (_e, release) = held(&mut app, &root, &["f.txt", "g.txt"], "g.txt");
+            app.give_up_on_jobs();
             app.quit_or_ask(true, Context::Panel);
             assert!(app.running, "asked, not quit");
             let Some((d, PendingAction::Quit { .. })) = &app.dialog else {
@@ -51263,6 +51376,9 @@ mod tests {
 
     #[path = "jobwin_tests.rs"]
     mod job_window;
+
+    #[path = "quit_tests.rs"]
+    mod quit_blocked;
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;

@@ -1276,3 +1276,27 @@ fn the_cleanup_question_lists_every_job_and_lifts_them_all() {
     assert_eq!(fake.names().len(), 2, "{:?}", app.status);
     assert!(!d.path().join(DMG).exists());
 }
+
+/// HDIR-337: a cleanup's delete can be stopped, so cancelling all does.
+#[test]
+fn cancel_all_stops_a_cleanup_delete() {
+    let (_d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::F(10));
+    assert!(app.running);
+    let shot = screen_at(&mut app, 100, 30);
+    assert!(!shot.contains("취소할 수 없음"), "{shot}");
+    app.cancel_all_and_quit(true, Context::Panel);
+    let shot = screen_at(&mut app, 100, 30);
+    assert!(shot.contains("취소 중"), "{shot}");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let start = Instant::now();
+    while app.running {
+        assert!(start.elapsed() < Duration::from_secs(30), "never quit");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fake.count(), 1);
+}

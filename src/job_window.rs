@@ -256,6 +256,76 @@ pub fn render(frame: &mut Frame, area: Rect, face: &Face, log: &mut Log, theme: 
     frame.render_widget(Paragraph::new(lines).style(base), text);
 }
 
+/// The window of a refused quit or update: `head`, one line for each job in
+/// `rows` (those that do not fit are counted), and the keys.
+pub fn render_blockers(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    head: &[&str],
+    rows: &[String],
+    keys: &[&str],
+    theme: &Theme,
+) {
+    let width = area.width.saturating_sub(4).min(MAX_WIDTH);
+    if width < 20 || area.height < 5 {
+        return;
+    }
+    let w = usize::from(width - 4);
+    let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    let keys = wrap(&keys, w);
+    // (an empty one stays a row of its own)
+    let mut lines: Vec<String> = Vec::new();
+    for s in head {
+        match crate::dialog::wrap(s, w) {
+            rows if rows.is_empty() => lines.push(String::new()),
+            rows => lines.extend(rows),
+        }
+    }
+    // two borders and the empty row above the keys
+    let fixed = lines.len() + keys.len() + 3;
+    let room = usize::from(area.height).saturating_sub(fixed).max(1);
+    let shown = if rows.len() > room {
+        room - 1
+    } else {
+        rows.len()
+    };
+    lines.extend(rows.iter().take(shown).map(|r| fit_width(&clean(r), w)));
+    if shown < rows.len() {
+        let more = rows.len() - shown;
+        lines.push(crate::tr!("외 {more}개", "and {more} more"));
+    }
+    lines.push(String::new());
+    lines.extend(keys);
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
+    let title_style = base.fg(theme.title);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(title_style)
+        .title(Span::styled(format!(" {title} "), title_style))
+        .style(base);
+    let inner = block.inner(rect);
+    crate::dialog::clear(frame, rect);
+    frame.render_widget(block, rect);
+    let text = Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    );
+    let lines: Vec<Text> = lines.into_iter().map(Text::from).collect();
+    frame.render_widget(Paragraph::new(lines).style(base), text);
+}
+
 fn clean(s: &str) -> String {
     crate::dialog::clean(s)
 }
@@ -342,6 +412,12 @@ fn key_lines(face: &Face, width: usize) -> Vec<String> {
     } else if !face.fixed {
         keys.push(t("x·Del 취소", "x/Del cancel"));
     }
+    // (a narrow window has no room for the long words; it asks anyway)
+    keys.push(if width < 50 {
+        t("X 종료", "X quit")
+    } else {
+        t("X 모두 취소하고 끝내기", "X cancel all and quit")
+    });
     keys.extend([
         t("Esc 숨기기", "Esc hide"),
         t("G·End 따라가기", "G/End follow"),
