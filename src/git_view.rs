@@ -1581,7 +1581,7 @@ impl GitPane {
             items.insert(2, format!("a {}", t("넣기", "stash")));
             items.insert(3, format!("d {}", t("버리기", "drop")));
         }
-        if matches!(what, What::Changes | What::History | What::Branches) {
+        if matches!(what, What::Changes | What::Branches) {
             items.push("m push".into());
         }
         items.extend([
