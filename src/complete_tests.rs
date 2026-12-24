@@ -325,7 +325,7 @@ fn a_real_shell_reads_the_name_back() {
                 .output()
         };
         if run("true").is_err() {
-            eprintln!("{shell} is not installed: skipped");
+            missing(shell);
             continue;
         }
         for name in names {
@@ -374,8 +374,8 @@ fn powershell_takes_curly_quotes_for_quotes() {
         ("echo \u{201C}hi ‸", "hi ", Some('"')),
         ("echo \u{201E}hi ‸", "hi ", Some('"')),
         ("echo \u{2018}a b‸", "a b", Some('\'')),
-        ("echo \u{201A}a\u{2019}/b‸", "a/b", Some('\'')),
-        ("echo \u{201C}a\u{201D}/\"b‸", "a/b", Some('"')),
+        ("echo z\u{201A}a\u{2019}/b‸", "za/b", Some('\'')),
+        ("echo z\u{201C}a\u{201D}/\"b‸", "za/b", Some('"')),
         ("echo \u{201C}a\u{201D}\"b‸", "a\"b", Some('"')),
         ("echo 'a\u{2019}\u{2019}b‸", "a\u{2019}b", Some('\'')),
     ] {
@@ -455,11 +455,168 @@ fn cmd_leaves_out_bangs_and_ends_no_quote_with_a_backslash() {
     assert_eq!(folder_separator("", Dialect::Sh), '/');
 }
 
+/// The shells a CI runner has: a missing one is a failure there.
+fn required(shell: &str, ci: bool, windows: bool) -> bool {
+    let has: &[&str] = if windows {
+        &["powershell", "pwsh", "cmd"]
+    } else {
+        &["sh", "bash"]
+    };
+    ci && has.contains(&shell)
+}
+
+fn missing(shell: &str) {
+    use std::io::Write;
+    assert!(
+        !required(shell, std::env::var_os("CI").is_some(), cfg!(windows)),
+        "{shell} must be on a CI runner"
+    );
+    // (not `eprintln!`, which a passing test keeps to itself)
+    let _ = writeln!(std::io::stderr(), "{shell} is not installed: skipped");
+}
+
+#[test]
+fn a_runner_may_not_lack_its_own_shells() {
+    assert!(required("sh", true, false) && required("bash", true, false));
+    assert!(!required("zsh", true, false) && !required("fish", true, false));
+    for shell in ["powershell", "pwsh", "cmd"] {
+        assert!(required(shell, true, true) && !required(shell, false, true));
+    }
+    assert!(!required("sh", true, true));
+}
+
+/// What stands around the cursor, and the files a program gets when `NAME`
+/// is put in there.
+const AROUND: [(&str, &[&str]); 5] = [
+    ("ab‸cd", &["NAMEcd"]),
+    ("\"ab‸cd\"", &["NAMEcd"]),
+    ("'ab‸cd'", &["NAMEcd"]),
+    ("\"ab‸\" x", &["NAME", "x"]),
+    ("'ab‸' x", &["NAME", "x"]),
+];
+
+/// The same with text after the cursor: the whole line goes to the shell.
+#[test]
+fn a_started_shell_reads_the_line_with_text_after_the_cursor() {
+    let names = [
+        "a b",
+        "it's",
+        "a&b",
+        "%PATH%",
+        "a^b",
+        "a!b",
+        "$x",
+        "$(id)",
+        "a`b",
+        "\u{2019}q\u{2019}",
+        "\u{201C}d\u{201D}",
+        "a;b",
+        "(x)",
+        "한글 파일",
+        "-rf",
+        "plain",
+    ];
+    let shells: &[&str] = if cfg!(windows) {
+        &["powershell", "pwsh", "cmd"]
+    } else {
+        &["sh", "bash", "zsh", "fish", "pwsh"]
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("x"), "X\n").unwrap();
+    for (i, name) in names.iter().enumerate() {
+        std::fs::write(tmp.path().join(name), format!("N{i}\n")).unwrap();
+        std::fs::write(tmp.path().join(format!("{name}cd")), format!("C{i}\n")).unwrap();
+    }
+    for shell in shells {
+        let d = dialect(OsStr::new(shell), false);
+        let read = match d {
+            Dialect::PowerShell => {
+                "function zzcat { foreach ($p in $args) { Get-Content -LiteralPath $p } }; zzcat"
+            }
+            Dialect::Cmd => "type",
+            _ => "cat",
+        };
+        let run = |line: &str| {
+            let argv = crate::cmdline::shell_argv(OsStr::new(shell), line);
+            let mut c = crate::launcher::shell_command(&argv, tmp.path()).unwrap();
+            // no rc files of whoever runs the test
+            if cfg!(unix) {
+                c.env("HOME", tmp.path())
+                    .env_remove("ZDOTDIR")
+                    .env_remove("XDG_CONFIG_HOME");
+            }
+            c.output()
+        };
+        if run("echo ok").is_err() {
+            missing(shell);
+            continue;
+        }
+        let mut wrong = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            for (around, files) in AROUND {
+                if d == Dialect::Cmd && around.starts_with('\'') {
+                    continue;
+                }
+                let marked = format!("{read} {around}");
+                let w = at(&marked, d);
+                let line = marked.replace('‸', "");
+                let put = Put {
+                    word: &w,
+                    dialect: d,
+                };
+                let Some(text) = put.text(name, false) else {
+                    // cmd has no way for these; PowerShell would split a
+                    // quoted word from what follows it
+                    let split = d == Dialect::PowerShell && around == "ab‸cd";
+                    let cmd = d == Dialect::Cmd && name.contains(['%', '!']);
+                    assert!(split || cmd, "{shell}: {name:?} {around}");
+                    continue;
+                };
+                let (line, _) = splice(&line, w.start, w.end, &text, false);
+                let out = run(&line).unwrap();
+                let got: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                let want: Vec<String> = files
+                    .iter()
+                    .map(|f| match *f {
+                        "x" => "X".to_string(),
+                        "NAME" => format!("N{i}"),
+                        _ => format!("C{i}"),
+                    })
+                    .collect();
+                if got != want {
+                    wrong.push(format!(
+                        "{name:?} {around}: `{line}` gave {got:?} {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{shell}: {}", wrong.join("\n"));
+    }
+}
+
+/// PowerShell ends a word that began with a quote at the closing quote.
+#[test]
+fn powershell_starts_a_new_word_after_a_quoted_one() {
+    let d = Dialect::PowerShell;
+    let w = at("cat 'a b'fo‸", d);
+    assert_eq!((w.value.as_str(), w.quote, w.start), ("fo", None, 9));
+    let w = at("cat a'b c'd‸", d);
+    assert_eq!((w.value.as_str(), w.start), ("ab cd", 4));
+    assert_eq!(at("cat 'a b'fo‸", Dialect::Sh).value, "a bfo");
+    // a bare word quoted in front of the rest would be two words
+    assert_eq!(put("cat ab‸cd", "a b", d), None);
+    assert_eq!(put("cat ab‸cd", "abzz", d).as_deref(), Some("abzz"));
+    assert_eq!(put("cat \"ab‸\"cd", "a b", d).as_deref(), Some("\"a b\""));
+}
+
 /// The word put in names a file for the shell hdir starts, the way hdir
 /// starts it. A shell that is missing is named on stderr.
 #[test]
 fn a_started_shell_reads_the_file_named() {
-    use std::io::Write;
     let names = [
         "a b",
         "it's",
@@ -492,6 +649,7 @@ fn a_started_shell_reads_the_file_named() {
             std::fs::write(tmp.path().join(name), format!("MARK{i}")).unwrap();
         }
     }
+    let mut wrong = Vec::new();
     for shell in shells {
         let d = dialect(OsStr::new(shell), false);
         let read = match d {
@@ -501,12 +659,17 @@ fn a_started_shell_reads_the_file_named() {
         };
         let run = |line: &str| {
             let argv = crate::cmdline::shell_argv(OsStr::new(shell), line);
-            crate::launcher::shell_command(&argv, tmp.path())
-                .unwrap()
-                .output()
+            let mut c = crate::launcher::shell_command(&argv, tmp.path()).unwrap();
+            // no rc files of whoever runs the test
+            if cfg!(unix) {
+                c.env("HOME", tmp.path())
+                    .env_remove("ZDOTDIR")
+                    .env_remove("XDG_CONFIG_HOME");
+            }
+            c.output()
         };
         if run("echo ok").is_err() {
-            let _ = writeln!(std::io::stderr(), "{shell} is not installed: skipped");
+            missing(shell);
             continue;
         }
         for (i, name) in names.iter().enumerate() {
@@ -535,14 +698,18 @@ fn a_started_shell_reads_the_file_named() {
                 };
                 // (a folder is named with its file after it)
                 let tail = if folder { "in" } else { "" };
-                let out = run(&format!("{read} {text}{tail}")).unwrap();
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    format!("MARK{i}"),
-                    "{shell}: {name:?} as {text:?}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                // typed where the cursor is left
+                let cut = text.len() - if folder { put.back(&text) } else { 0 };
+                let line = format!("{read} {}{tail}{}", &text[..cut], &text[cut..]);
+                let out = run(&line).unwrap();
+                if String::from_utf8_lossy(&out.stdout).trim() != format!("MARK{i}") {
+                    wrong.push(format!(
+                        "{shell}: {name:?}: `{line}` {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -99,6 +99,8 @@ pub struct Word {
     pub place: Place,
     /// It begins with an unquoted `~`.
     pub tilde: bool,
+    /// The word begins with a quote.
+    pub quoted: bool,
     /// The quote open at the cursor goes on after it: it is left open.
     pub inside: bool,
     /// Only the shell knows what it says (`$X`, a glob), or where the
@@ -233,6 +235,11 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
                 i += 1;
             } else if closes {
                 open = None;
+                // PowerShell ends a word that began with a quote right here
+                let quoted = word.start.and_then(|s| d.quote_of(chars[s])).is_some();
+                if d == Dialect::PowerShell && quoted && next.is_some() {
+                    at.end_word(&mut word);
+                }
             } else {
                 // the cursor stands between an escape and what it takes
                 lost |= escape && next.is_none() && after.is_some();
@@ -377,6 +384,7 @@ pub fn word_at(line: &str, cursor: usize, d: Dialect) -> Word {
         place: at.place(),
         value: word.value,
         quote: word.quote,
+        quoted: chars.get(start).and_then(|c| d.quote_of(*c)).is_some(),
         tilde: word.tilde,
         inside,
         opaque: word.opaque || lost,
@@ -573,9 +581,29 @@ impl Put<'_> {
         };
         let mut body = quote(&rest, d, w.quote, command && head.is_empty(), open)?;
         body.push_str(tail);
+        // PowerShell would read a quote put here and what follows as two
+        if d == Dialect::PowerShell
+            && head.is_empty()
+            && w.continues
+            && !open
+            && !w.quoted
+            && body.starts_with(['\'', '"'])
+        {
+            return None;
+        }
         let call =
             d == Dialect::PowerShell && command && !w.called && body.starts_with(['\'', '"']);
         Some(format!("{}{head}{body}", if call { "& " } else { "" }))
+    }
+}
+
+impl Put<'_> {
+    /// How far before the end of `text`, put in for a folder, the cursor
+    /// goes: PowerShell takes what is typed after a closing quote for
+    /// another word, so it stays inside.
+    pub fn back(&self, text: &str) -> usize {
+        let closed = !self.word.inside && text.ends_with(['\'', '"']);
+        usize::from(self.dialect == Dialect::PowerShell && closed)
     }
 }
 

@@ -383,11 +383,20 @@ fn a_folder_that_does_not_answer_blocks_only_itself() {
     e.app.completion_hang(work);
     assert_eq!(complete(&mut e.app, "cat be"), "cat be");
     assert!(shows(&mut e.app, "answer") || shows(&mut e.app, "응답"));
-    // and the threads have an end
+    // many at once are refused, but not for ever
     let mut e = env();
+    e.app.mono = clock;
     for i in 0..32 {
         e.app.completion_hang(PathBuf::from(format!("/hung{i}")));
     }
+    assert_eq!(complete(&mut e.app, "cat be"), "cat be");
+    LATER.set(10_000);
+    assert_eq!(complete(&mut e.app, "cat be"), "cat beta ");
+    // and the threads have an end
+    for i in 32..64 {
+        e.app.completion_hang(PathBuf::from(format!("/hung{i}")));
+    }
+    LATER.set(20_000);
     assert_eq!(complete(&mut e.app, "cat be"), "cat be");
 }
 
@@ -427,12 +436,14 @@ fn an_enter_right_after_taking_a_choice_does_not_run() {
     complete(&mut e.app, "cat al");
     tab(&mut e.app);
     press(&mut e.app, KeyCode::Enter);
-    for ms in [100, 250, 500] {
+    for ms in [100, 250] {
         LATER.set(ms);
         press(&mut e.app, KeyCode::Enter);
         assert!(!e.app.has_pending_shell(), "{ms}");
+        assert!(shows(&mut e.app, "Enter"), "told why");
     }
-    LATER.set(900);
+    // the time counts from the choice, not from the Enters swallowed since
+    LATER.set(350);
     press(&mut e.app, KeyCode::Enter);
     assert!(e.app.has_pending_shell());
 }
@@ -470,4 +481,21 @@ fn powershell_is_not_offered_a_name_with_a_backslash() {
     assert_eq!(complete(&mut e.app, "cat back"), "cat back");
     e.app.shell_path = "/bin/sh".into();
     assert_eq!(complete(&mut e.app, "cat back"), "cat 'back\\slash' ");
+}
+
+#[test]
+fn powershell_leaves_the_cursor_inside_a_quoted_folder() {
+    let mut e = env();
+    e.app.shell_path = "pwsh".into();
+    assert_eq!(complete(&mut e.app, "cat My"), "cat 'My Docs/'");
+    assert_eq!(e.app.cmdline.as_ref().unwrap().cursor, 13);
+    tab(&mut e.app);
+    assert_eq!(line(&e.app), "cat 'My Docs/in.txt' ");
+    // and typed names go on in it
+    complete(&mut e.app, "cat My");
+    type_str(&mut e.app, "in");
+    assert_eq!(line(&e.app), "cat 'My Docs/in'");
+    e.app.shell_path = "/bin/sh".into();
+    complete(&mut e.app, "cat My");
+    assert_eq!(e.app.cmdline.as_ref().unwrap().cursor, 14);
 }

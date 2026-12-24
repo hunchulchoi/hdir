@@ -2,7 +2,7 @@
 //! the answer is put in the line and several names are shown in a list above
 //! it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, mpsc};
 
 use ratatui::layout::Rect;
@@ -15,9 +15,12 @@ use crate::complete::{self, Cand, Dialect, Fold, Matches, Place, Put, Word};
 use crate::complete_run;
 use crate::search_view::clean;
 
-/// Readers that have not come back, at most: a thread stays with a folder
-/// that does not answer.
+/// Folders read at once, at most.
 const READERS: usize = 32;
+/// A read this old is taken to hang: it holds back its own folder only.
+const STUCK_AFTER: Duration = Duration::from_secs(5);
+/// But a thread stays with it, and those have an end too.
+const THREADS: usize = 64;
 /// An Enter so soon after one that took a choice is that key held down.
 const TOOK_GUARD: Duration = Duration::from_millis(300);
 /// Names shown at a time.
@@ -40,8 +43,8 @@ enum Cut {
     Path,
 }
 
-/// A folder being read: its server (0: here) and its path.
-type Reading = Arc<Mutex<HashSet<(usize, PathBuf)>>>;
+/// A folder being read (its server, 0 for here, and its path) and since when.
+type Reading = Arc<Mutex<HashMap<(usize, PathBuf), Instant>>>;
 
 /// One Tab, waiting to be answered.
 struct Request {
@@ -103,7 +106,7 @@ impl Completion {
     }
 }
 
-fn lock(reading: &Reading) -> std::sync::MutexGuard<'_, HashSet<(usize, PathBuf)>> {
+fn lock(reading: &Reading) -> std::sync::MutexGuard<'_, HashMap<(usize, PathBuf), Instant>> {
     reading.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -184,12 +187,18 @@ impl App {
         if matches!(key.code, KeyCode::Modifier(_)) {
             return c.open.is_some();
         }
+        // (the time counts from the choice: swallowed Enters do not push it on)
         if let Some(took) = c.took_enter.take()
             && key.code == KeyCode::Enter
             && (key.kind == KeyEventKind::Repeat
                 || time.saturating_duration_since(took) < TOOK_GUARD)
         {
-            c.took_enter = Some(time);
+            c.took_enter = Some(took);
+            let why = crate::i18n::t(
+                "이름을 골랐음. Enter를 한 번 더 누르면 실행",
+                "Name taken. Press Enter again to run",
+            );
+            c.note = now.map(|line| (line, why.to_string()));
             return true;
         }
         c.note = None;
@@ -263,6 +272,9 @@ impl App {
         };
         open.selected = Some(next);
         open.shown = open.req.spliced(&text, false);
+        if cand.dir {
+            open.shown.cursor -= open.req.put().back(&text);
+        }
         let shown = open.shown.clone();
         self.set_command_line(&shown);
     }
@@ -366,11 +378,16 @@ impl App {
         );
         let reading = Arc::clone(&self.complete.reading);
         let refused = {
+            let now = (self.mono)();
             let mut busy = lock(&reading);
-            if busy.contains(&place) || busy.len() >= READERS {
+            let fresh = busy
+                .values()
+                .filter(|since| now.saturating_duration_since(**since) < STUCK_AFTER)
+                .count();
+            if busy.contains_key(&place) || fresh >= READERS || busy.len() >= THREADS {
                 true
             } else {
-                busy.insert(place.clone());
+                busy.insert(place.clone(), now);
                 false
             }
         };
@@ -517,7 +534,10 @@ impl App {
             let cand = &matches.items[0];
             let value = value_of(&req.dir, cand, req.dialect);
             if let Some(text) = req.put().text(&value, false) {
-                let line = req.spliced(&text, !cand.dir && !req.word.continues);
+                let mut line = req.spliced(&text, !cand.dir && !req.word.continues);
+                if cand.dir {
+                    line.cursor -= req.put().back(&text);
+                }
                 self.set_command_line(&line);
             }
             return;
@@ -642,7 +662,8 @@ impl App {
     /// A folder whose reader never comes back.
     #[cfg(test)]
     pub(super) fn completion_hang(&mut self, folder: PathBuf) {
-        lock(&self.complete.reading).insert((0, folder));
+        let now = (self.mono)();
+        lock(&self.complete.reading).insert((0, folder), now);
     }
 
     #[cfg(test)]
