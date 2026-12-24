@@ -1598,8 +1598,9 @@ fn packages_installed_is_what_the_search_found_not_the_version_of_the_list() {
         search_for(&mut app, "o");
         let text = draw_text(&mut app, 80, 24);
         assert!(line(&text, "noversion").contains(" 예 "), "{text}");
-        assert!(line(&text, "gone").contains("아니오"), "{text}");
-        assert!(!text.contains("9.9"), "{text}");
+        // (the row alone: the panel behind may say 29.9G free)
+        let gone = line(&text, "gone");
+        assert!(gone.contains("아니오") && !gone.contains("9.9"), "{text}");
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char(' '));
         ask(&mut app, 'I');
