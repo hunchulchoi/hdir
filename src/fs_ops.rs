@@ -1406,6 +1406,7 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path, ctl: &mut dyn OpControl)
 }
 
 /// Delete one entry of a moved source; a folder only when it is empty.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn remove_entry(p: &Path) -> io::Result<()> {
     let remove = || {
         if is_real_dir(p) {
@@ -1422,11 +1423,15 @@ fn remove_entry(p: &Path) -> io::Result<()> {
         .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
         && let Ok(m) = fs::symlink_metadata(p)
         && !m.file_type().is_symlink()
+        && m.permissions().readonly()
     {
         let mut perms = m.permissions();
         perms.set_readonly(false);
         fs::set_permissions(p, perms)?;
-        return remove();
+        // (one that stays all the same is left as it was)
+        return remove().inspect_err(|_| {
+            let _ = fs::set_permissions(p, m.permissions());
+        });
     }
     done
 }
