@@ -6853,6 +6853,7 @@ impl App {
             && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
         self.handle_user_key(key);
+        self.git_question_waits();
         self.keep_tool_size();
         if cancelled {
             self.say_cd_cancelled();

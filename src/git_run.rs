@@ -515,6 +515,11 @@ impl Reader {
         git::untracked_args(&repo.top, &repo.filters, path)
     }
 
+    /// See [`git::ignored_args`].
+    pub(crate) fn ignored_args(&self, repo: &Repo, path: &OsStr) -> Vec<OsString> {
+        git::ignored_args(&repo.top, &repo.filters, path)
+    }
+
     /// `count` commits from `tip` back, after the first `skip`.
     pub fn log(
         &self,
