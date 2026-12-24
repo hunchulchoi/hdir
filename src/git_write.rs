@@ -54,8 +54,11 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
     let all = gitstat::settings(&settings.out);
     let settings = gitstat::refused_settings(&settings.out);
     let at = reader.ok(&gitstat::hooks_args(&repo.top), PLAIN, stop)?;
-    let at = hooks_folder(&repo.top, &at.out)?;
-    let hooks = if are_the_users(&all, &repo.top, &at) {
+    let set = all
+        .iter()
+        .rfind(|s| s.key.eq_ignore_ascii_case(b"core.hookspath"));
+    let at = hooks_folder(&repo.top, &at.out, set)?;
+    let hooks = if set.is_some_and(|set| is_the_users(set, &repo.top, &at)) {
         Vec::new()
     } else if on_another_server(&at, &repo.top) {
         return Err(unsure(t(
@@ -78,9 +81,16 @@ pub fn needs(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<Consent>
 }
 
 /// The folder in the answer `out` to [`gitstat::hooks_args`], told from the
-/// top, where the command ran.
-fn hooks_folder(top: &Path, out: &[u8]) -> Result<PathBuf, Trouble> {
+/// top, where the command ran. `set`: the setting that names it.
+fn hooks_folder(top: &Path, out: &[u8], set: Option<&Setting>) -> Result<PathBuf, Trouble> {
     let at = out.strip_suffix(b"\n").unwrap_or(out);
+    // an older git for Windows (2.33) answers `/server/share` for
+    // `//server/share`: the setting is believed
+    let named = set.and_then(|s| s.value.as_deref()).unwrap_or_default();
+    let at = match named {
+        [b'/' | b'\\', b'/' | b'\\', ..] if cfg!(windows) => named,
+        _ => at,
+    };
     // git for Windows makes a name of its own of such bytes
     if cfg!(windows) && std::str::from_utf8(at).is_err() {
         return Err(unsure(t(
@@ -119,15 +129,9 @@ fn on_another_server(path: &Path, top: &Path) -> bool {
     })
 }
 
-/// Did the user name the hooks folder `at` for every repository, somewhere
-/// outside of this one? Then the hooks are the user's own.
-fn are_the_users(all: &[Setting], top: &Path, at: &Path) -> bool {
-    let Some(set) = all
-        .iter()
-        .rfind(|s| s.key.eq_ignore_ascii_case(b"core.hookspath"))
-    else {
-        return false;
-    };
+/// Did the user name the hooks folder `at`, with `set`, for every
+/// repository, somewhere outside of this one? Then the hooks are the user's.
+fn is_the_users(set: &Setting, top: &Path, at: &Path) -> bool {
     let value = String::from_utf8_lossy(set.value.as_deref().unwrap_or_default());
     // (one that is not whole is looked for from the top of the repository)
     let whole = value.starts_with(['~', '/']) || Path::new(&*value).is_absolute();
@@ -479,6 +483,25 @@ mod tests {
         let r = crate::git_run::testrepo::reader_with(&places);
         let repo = r.open(tmp.path(), &|_| true, NEVER).unwrap();
         assert_eq!(needs(&r, &repo, NEVER).unwrap(), None);
+    }
+
+    /// What git 2.33 for Windows answers: a slash is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_is_known_by_the_setting_when_git_answers_with_less() {
+        let top = Path::new("C:/r");
+        for named in ["//srv/share/h", r"\\srv\share\h"] {
+            let set = |scope: &str| Setting {
+                scope: scope.into(),
+                key: b"core.hookspath".to_vec(),
+                value: Some(named.into()),
+            };
+            let local = set("local");
+            let at = hooks_folder(top, b"/srv/share/h\n", Some(&local)).unwrap();
+            assert!(on_another_server(&at, top), "{named}: {at:?}");
+            assert!(!is_the_users(&local, top, &at));
+            assert!(is_the_users(&set("global"), top, &at), "{named}");
+        }
     }
 
     #[cfg(windows)]
