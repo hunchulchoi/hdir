@@ -15,7 +15,8 @@ fn open(dir: &Path) -> App {
 fn open_with(dir: &Path, reader: crate::git_run::Reader) -> App {
     let mut app = app_at(dir);
     app.git_reader = Some(Arc::new(reader));
-    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
+    // no test waits for what comes after this time
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(3600))));
     screen(&mut app, 120, 24);
     app.panel_action(Action::Git);
     loaded(&mut app);
@@ -564,6 +565,7 @@ fn quitting_ends_a_filter_that_does_not_listen() {
         return;
     };
     let mut said = Vec::new();
+    // (long before git's own time is up, see [`open_with`])
     app.quit_jobs(Duration::from_secs(1), &mut said);
     let alive = || std::fs::read(tmp.path().join(".git/alive")).unwrap().len();
     // (the kill may take a moment longer than hdir waits)
