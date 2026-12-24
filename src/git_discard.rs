@@ -4,16 +4,18 @@
 //! is left as it is.
 //!
 //! Not by `git restore`: that runs the hooks of the repository, which may be
-//! the very files it puts back. `checkout-index` with the hooks off runs none
-//! (only filters, which are asked about), and leaves a file that is there
-//! (measured with git 2.43 and 2.54).
+//! the very files it puts back. `checkout-index` with the hooks off runs no
+//! file of the hooks folder (filters, and the `hook.*` settings that newer
+//! ones have, are asked about when they are the repository's), and leaves a
+//! file that is there (measured with git 2.43 and 2.54).
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use crate::git::{self, Item, Section};
 use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, locked, moved, name, not_done};
-use crate::git_do::{refused, said_too_much};
+use crate::git_do::{Ran, refused, said_too_much};
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_stash::on_the_way;
 use crate::git_write;
@@ -36,9 +38,11 @@ pub struct Discarded {
     pub items: usize,
     /// So many files and folders are in the trash now.
     pub trashed: usize,
-    /// These could not go there, and are as they were: the first reason.
+    /// So many of these were not found there when hdir looked.
+    pub unseen: usize,
+    /// These could not go there, and git did not write them: the first reason.
     pub kept: Option<(usize, String)>,
-    /// These are in the trash, but git did not write them again.
+    /// git did not write these again, or was stopped while it did.
     pub missing: Vec<String>,
     pub ill: Option<End>,
 }
@@ -112,15 +116,74 @@ fn chunks(paths: &[OsString]) -> Vec<&[OsString]> {
     all
 }
 
-fn args(repo: &Repo, paths: &[OsString]) -> Vec<OsString> {
+/// Without it a file that a sparse checkout leaves out, but that was there,
+/// does not come back, and is in no list then (measured).
+const SPARSE: &str = "--ignore-skip-worktree-bits";
+
+/// With no `paths` git does nothing: does it know the options?
+fn args(repo: &Repo, sparse: bool, paths: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
     args.extend(["-c", "core.hooksPath=/dev/null"].map(OsString::from));
-    args.extend(["checkout-index", "-u", "--"].map(OsString::from));
+    args.extend(["checkout-index", "-u"].map(OsString::from));
+    args.extend(sparse.then(|| SPARSE.into()));
+    args.push("--".into());
     args.extend(paths.iter().cloned());
     args
 }
 
 impl Writer {
+    /// Have git write `paths`, which are not there. It ends at the first one
+    /// that it cannot write (measured): the others are tried without that.
+    /// Also those that it may have written only in part.
+    fn put_back(
+        &self,
+        (repo, sparse): (&Repo, bool),
+        paths: Vec<OsString>,
+        end_of: impl Fn(Ran) -> End,
+        progress: &Progress,
+    ) -> (Vec<OsString>, Option<End>) {
+        // (no sense in trying each of thousands when all of them fail)
+        const MOST: usize = 64;
+        let mut left: Vec<Vec<OsString>> = chunks(&paths).into_iter().map(<[_]>::to_vec).collect();
+        left.reverse();
+        let (mut ill, mut failed) = (None, 0);
+        while let Some(paths) = left.pop() {
+            let ran = match self.run(&args(repo, sparse, &paths), progress) {
+                Ok(ran) if ran.code == Some(0) && !ran.stopped => continue,
+                Ok(ran) => ran,
+                Err(why) => return (Vec::new(), Some(End::Trouble(why.into()))),
+            };
+            if ran.stopped {
+                return (paths, Some(end_of(ran)));
+            }
+            let end = end_of(ran);
+            if matches!(end, End::Locked(..)) {
+                return (Vec::new(), Some(end));
+            }
+            ill.get_or_insert(end);
+            failed += 1;
+            if failed == MOST {
+                break;
+            }
+            let gone = |path: &OsString| {
+                let at = git::on_disk(&repo.top, path);
+                at.is_some_and(|at| at.symlink_metadata().is_err())
+            };
+            let many = paths.len() > 1;
+            let rest: Vec<OsString> = paths.into_iter().filter(gone).collect();
+            if many && !rest.is_empty() {
+                let (one, two) = rest.split_at(rest.len().div_ceil(2));
+                left.extend(
+                    [two, one]
+                        .into_iter()
+                        .filter(|p| !p.is_empty())
+                        .map(<[_]>::to_vec),
+                );
+            }
+        }
+        (Vec::new(), ill)
+    }
+
     pub(crate) fn try_discard(
         &self,
         reader: &Reader,
@@ -139,6 +202,15 @@ impl Writer {
                 .into(),
             ));
         };
+        if crate::platform::on_another_computer(&repo.top) {
+            return Ok(End::Refused(
+                t(
+                    "네트워크 드라이브에는 휴지통이 없어 버리지 않습니다. 터미널에서 하세요",
+                    "A network drive has no trash, so nothing is discarded there. Use a terminal",
+                )
+                .into(),
+            ));
+        }
         let (status, _) = reader.status(repo, stop)?;
         let gone = moved(order, &status, &repo.top);
         if !gone.is_empty() {
@@ -162,7 +234,13 @@ impl Writer {
                     name(&path)
                 )));
             };
-            if item.folder {
+            // (the trash would take the look-alike)
+            if let Err(why) = crate::platform::plain_only(&at) {
+                return Ok(End::Refused(why));
+            }
+            // (a junction is a folder for git, but only the link goes)
+            let is_link = at.symlink_metadata().is_ok_and(|m| m.is_symlink());
+            if item.folder && !is_link {
                 let new = files(reader, &reader.untracked_args(repo, &path), stop)?;
                 let ignored = files(reader, &reader.ignored_args(repo, &path), stop)?;
                 let inner = new.iter().chain(&ignored);
@@ -203,6 +281,18 @@ impl Writer {
         if let Some(end) = locked(&lock).filter(|_| !again.is_empty()) {
             return Ok(end);
         }
+        let mut sparse = true;
+        if !again.is_empty() {
+            // before anything goes: does this git do it at all?
+            let mut ran = self.run(&args(repo, sparse, &[]), progress)?;
+            if ran.code == Some(129) {
+                sparse = false;
+                ran = self.run(&args(repo, sparse, &[]), progress)?;
+            }
+            if ran.code != Some(0) || ran.stopped {
+                return Ok(not_done(&lock, ran, &commands));
+            }
+        }
         if stop() {
             return Err(Trouble::Stopped);
         }
@@ -210,15 +300,22 @@ impl Writer {
         let mut kept: Option<(usize, String)> = None;
         let mut trashed = 0;
         let mut left = Vec::new();
+        let mut unseen = 0;
         if !there.is_empty() {
-            for (path, result) in trash.delete(&there) {
+            let went = crate::trash::delete_tracked(&**trash, &there);
+            unseen = went.lost;
+            for (path, result) in went.results {
                 let still = path.symlink_metadata().is_ok();
                 let why = match result {
                     Ok(()) if !still => {
                         trashed += 1;
                         continue;
                     }
-                    Ok(()) => t("휴지통으로 옮겨지지 않음", "it did not go to the trash").into(),
+                    Ok(()) => t(
+                        "휴지통으로 옮긴 뒤에도 그 자리에 있음",
+                        "it is still there after the move to the trash",
+                    )
+                    .into(),
                     Err(why) => why,
                 };
                 kept.get_or_insert((0, why)).0 += 1;
@@ -226,25 +323,23 @@ impl Writer {
             }
         }
         again.retain(|(_, at)| !left.contains(at));
-        let paths: Vec<OsString> = again.iter().map(|(path, _)| path.clone()).collect();
-        let mut ill = None;
-        for paths in chunks(&paths) {
-            match self.run(&args(repo, paths), progress) {
-                Ok(ran) if ran.code == Some(0) && !ran.stopped => {}
-                Ok(ran) => ill = Some(not_done(&lock, ran, &commands)),
-                Err(why) => ill = Some(End::Trouble(why.into())),
-            }
-            if ill.is_some() {
-                break;
-            }
+        // (a stop until now was too late: the files are to come back. From
+        // here on one ends a filter that hangs)
+        if !progress.kill.load(Ordering::SeqCst) {
+            progress.stop.store(false, Ordering::SeqCst);
         }
+        let paths: Vec<OsString> = again.iter().map(|(path, _)| path.clone()).collect();
+        let end_of = |ran| not_done(&lock, ran, &commands);
+        let (part, ill) = self.put_back((repo, sparse), paths, end_of, progress);
         let missing = again
             .iter()
-            .filter(|(_, at)| at.symlink_metadata().is_err());
+            .filter(|(path, at)| part.contains(path) || at.symlink_metadata().is_err());
         let missing: Vec<String> = missing.map(|(path, _)| name(path)).collect();
         Ok(End::Discarded(Box::new(Discarded {
             items: order.items.len() - left.len() - missing.len(),
             trashed,
+            // (what stayed after all is not looked for)
+            unseen: unseen.min(trashed),
             kept,
             missing,
             ill,
@@ -259,6 +354,7 @@ mod tests {
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::git_trust::Seal;
     use crate::gitstat::testgit::git;
+    use crate::trash::TrashBackend;
     use crate::trash::fake::FakeTrash;
     use std::path::Path;
     use std::sync::Arc;
@@ -302,15 +398,181 @@ mod tests {
         order: &Order,
         yes: &dyn Fn(&Seal) -> bool,
     ) -> End {
+        carry_to(
+            dir,
+            Arc::clone(trash) as _,
+            order,
+            yes,
+            &Progress::default(),
+        )
+    }
+
+    fn carry_to(
+        dir: &Path,
+        trash: Arc<dyn TrashBackend>,
+        order: &Order,
+        yes: &dyn Fn(&Seal) -> bool,
+        progress: &Progress,
+    ) -> End {
         let r = reader();
-        let writer = Writer::alone(Duration::from_secs(20)).with_trash(Arc::clone(trash) as _);
+        let writer = Writer::alone(Duration::from_secs(20)).with_trash(trash);
         writer.carry_out(
             &r,
             &|stop| r.open(dir, &|_| true, stop),
             order,
             yes,
-            &Progress::default(),
+            progress,
         )
+    }
+
+    type Delete = Box<dyn Fn(&[PathBuf]) + Send + Sync>;
+
+    /// A trash that says all went well, whatever it did.
+    struct Says(Delete);
+
+    impl TrashBackend for Says {
+        fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+            (self.0)(paths);
+            paths.iter().map(|p| (p.clone(), Ok(()))).collect()
+        }
+        fn list(&self) -> Result<Vec<crate::trash::TrashEntry>, String> {
+            Ok(Vec::new())
+        }
+        fn restore(&self, _: &[crate::trash::TrashEntry]) -> crate::trash::RestoreResult {
+            unreachable!()
+        }
+        fn purge(&self, _: &[crate::trash::TrashEntry]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn open_os_trash(&self) -> Result<(), String> {
+            unreachable!()
+        }
+        fn supports_view(&self) -> bool {
+            true
+        }
+    }
+
+    /// Discard `a` with such a trash.
+    fn with_trash(dir: &Path, progress: &Progress, delete: Delete) -> Discarded {
+        let mut order = order(dir, &["a"]);
+        let trash = Arc::new(Says(delete));
+        let go = |order: &Order| carry_to(dir, Arc::clone(&trash) as _, order, &|_| true, progress);
+        order.discard = Some(asked(go(&order)));
+        match go(&order) {
+            End::Discarded(done) => *done,
+            end => panic!("{end:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trash_is_not_believed() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "a", "mine\n");
+        // nothing went
+        let done = with_trash(d, &Progress::default(), Box::new(|_| {}));
+        assert_eq!((done.trashed, done.kept.map(|k| k.0)), (0, Some(1)));
+        assert_eq!(read(d, "a"), "mine");
+        // it is gone, but not in the trash: that is not said
+        let gone = |paths: &[PathBuf]| paths.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        let done = with_trash(d, &Progress::default(), Box::new(gone));
+        assert_eq!((done.trashed, done.unseen), (1, 1));
+        assert_eq!(read(d, "a"), "1");
+    }
+
+    /// Asked to stop while the files go to the trash: they come back.
+    #[test]
+    fn a_stop_during_the_move_leaves_no_file_out() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "a", "mine\n");
+        let progress = Arc::new(Progress::default());
+        let asked = Arc::clone(&progress);
+        let done = with_trash(
+            d,
+            &progress,
+            Box::new(move |paths| {
+                asked.stop.store(true, Ordering::SeqCst);
+                std::fs::remove_file(&paths[0]).unwrap();
+            }),
+        );
+        assert!(done.missing.is_empty() && done.ill.is_none(), "{done:?}");
+        assert_eq!(read(d, "a"), "1");
+    }
+
+    /// git gives up at the first file that a filter fails for.
+    #[test]
+    fn the_files_after_a_bad_one_come_back() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, ".git/info/attributes", "a filter=f\n");
+        for name in ["a", "b", "d/x"] {
+            write(d, name, "mine\n");
+        }
+        let order = order(d, &[]);
+        git(d, &["config", "filter.f.smudge", "false"]);
+        git(d, &["config", "filter.f.required", "true"]);
+        let done = agree(d, &Arc::new(FakeTrash::new()), order);
+        assert_eq!((done.items, done.missing), (2, vec!["a".to_string()]));
+        assert!(matches!(done.ill, Some(End::Failed { .. })));
+        assert_eq!((read(d, "b"), read(d, "d/x")), ("1".into(), "1".into()));
+    }
+
+    #[test]
+    fn a_file_that_a_sparse_checkout_leaves_out_comes_back() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        git(d, &["sparse-checkout", "set", "--no-cone", "a", "b"]);
+        write(d, "d/x", "mine\n");
+        let order = order(d, &["d/x"]);
+        assert_eq!(order.items.len(), 1);
+        let done = agree(d, &Arc::new(FakeTrash::new()), order);
+        assert!(done.missing.is_empty() && done.ill.is_none(), "{done:?}");
+        assert_eq!(read(d, "d/x"), "1");
+    }
+
+    /// Windows reads `a.` as `a`, which git has.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_windows_misreads_is_not_discarded() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        let exact = std::fs::canonicalize(d).unwrap();
+        let mut name = exact.into_os_string();
+        name.push("\\a.");
+        std::fs::write(&name, "other").unwrap();
+        let order = order(d, &["a."]);
+        assert_eq!(order.items.len(), 1);
+        let trash = Arc::new(FakeTrash::new());
+        let end = carry(d, &trash, &order, &|_| true);
+        assert!(matches!(end, End::Refused(_) | End::Moved(_)), "{end:?}");
+        assert_eq!(read(d, "a"), "1");
+        // (nothing else can remove the folder)
+        std::fs::remove_file(&name).unwrap();
+    }
+
+    /// Only the junction goes, and only that is named.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_junction_leads_to_stays() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        let away = tempfile::tempdir().unwrap();
+        write(away.path(), "t", "mine\n");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&d.join("jj"), away.path()])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let order = order(d, &["jj"]);
+        assert_eq!(order.items.len(), 1);
+        let trash = Arc::new(FakeTrash::new());
+        let plan = asked(carry(d, &trash, &order, &|_| true));
+        assert_eq!(plan.files, [OsString::from("jj")]);
+        agree(d, &trash, order);
+        assert_eq!(read(away.path(), "t"), "mine");
+        assert!(d.join("jj").symlink_metadata().is_err());
     }
 
     /// Say yes to what it asks.

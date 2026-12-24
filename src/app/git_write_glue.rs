@@ -81,6 +81,7 @@ impl Writing {
 /// It is for the commit form, and changes nothing.
 fn reads(order: &Order) -> bool {
     order.verb == Verb::Commit && order.commit.is_none()
+        || order.verb == Verb::Discard && order.discard.is_none()
 }
 
 /// `3개`, or the name when it is one.
@@ -149,19 +150,37 @@ fn switched(done: &Switched) -> String {
 }
 
 /// What was discarded, and what was not.
-fn discarded(done: &Discarded) -> String {
-    let mut text = match done.trashed {
-        0 => crate::tr!("버림: {}개", "Discarded: {}", done.items),
-        _ => crate::tr!(
+fn discarded(order: &Order, done: &Discarded) -> String {
+    let mut text = match (done.trashed, done.unseen) {
+        (0, _) => crate::tr!("버림: {}개", "Discarded: {}", done.items),
+        (_, 0) => crate::tr!(
             "버림: {}개 · 버린 내용은 휴지통에 있음",
             "Discarded: {} · what was there is in the trash",
             done.items
         ),
+        (_, n) => crate::tr!(
+            "버림: {}개 · {n}개는 휴지통에서 찾지 못함: 직접 확인하세요",
+            "Discarded: {} · {n} not found in the trash: look there yourself",
+            done.items
+        ),
     };
+    if order.skipped > 0 {
+        text += &crate::tr!(
+            " · {}개는 버릴 수 없는 것이라 그대로 둠",
+            " · {} that cannot be discarded stay",
+            order.skipped
+        );
+    }
+    if order.partial {
+        text += t(
+            " · 목록이 잘려 보이는 것만 함",
+            " · only those shown, the list was cut",
+        );
+    }
     if let Some((files, _)) = &done.kept {
         text += &crate::tr!(
-            " · {files}개는 휴지통에 넣지 못해 그대로 둠",
-            " · {files} could not go to the trash and stay"
+            " · {files}개는 휴지통에 넣지 못해 되돌리지 않음",
+            " · {files} could not go to the trash and were not put back"
         );
     }
     if !done.missing.is_empty() {
@@ -176,8 +195,8 @@ fn discarded(done: &Discarded) -> String {
 
 fn not_back() -> &'static str {
     t(
-        "되돌리지 못한 파일(내용은 휴지통에 있음). 목록에서 d로 다시 해 보세요:",
-        "Files that did not come back (what they held is in the trash). Try d again in the list:",
+        "되돌리지 못했거나 덜 쓴 파일(있던 내용은 휴지통에서 찾으세요). 목록에서 d로 다시 해 보세요:",
+        "Files that did not come back, or not whole (look in the trash for what they held). Try d again in the list:",
     )
 }
 
@@ -406,12 +425,7 @@ impl App {
         let elsewhere = self.git_write.asks.as_ref().is_some_and(|(_, top, _)| {
             !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top)
         });
-        // (a filter that is typed in the pane, or its menu, is no other window)
-        if self.git_write.asks.is_some()
-            && (elsewhere || self.windows_in_the_way() != 0 && !self.git_typing())
-        {
-            self.git_write.late = true;
-        }
+        self.git_question_waits();
         if self.git_write.asks.is_some()
             && !elsewhere
             && self.windows_in_the_way() == 0
@@ -467,6 +481,20 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    /// A question of git that waits while another window is open is not asked
+    /// later. (After each key too: one may open and close between two ticks.)
+    pub(super) fn git_question_waits(&mut self) {
+        let Some((_, top, _)) = &self.git_write.asks else {
+            return;
+        };
+        let elsewhere =
+            !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top);
+        // (a filter that is typed in the pane, or its menu, is no other window)
+        if elsewhere || self.windows_in_the_way() != 0 && !self.git_typing() {
+            self.git_write.late = true;
+        }
     }
 
     pub(super) fn signs_waiting(&self) -> bool {
@@ -636,14 +664,19 @@ impl App {
             }
             End::Discarded(done) => {
                 title = t("버린 뒤", "After discarding");
-                let (text, mut said) = with_ill(title, discarded(&done), done.ill, &mut kept);
+                let (text, mut said) =
+                    with_ill(title, discarded(order, &done), done.ill, &mut kept);
                 if let Some((_, why)) = &done.kept {
                     said.get_or_insert_default().push(why.clone());
                 }
                 if !done.missing.is_empty() {
                     let said = said.get_or_insert_default();
                     said.push(not_back().into());
-                    said.extend(done.missing.iter().take(20).map(|name| format!("  {name}")));
+                    const NAMED: usize = 20;
+                    said.extend(done.missing.iter().take(NAMED).map(|n| format!("  {n}")));
+                    if let Some(more) = done.missing.len().checked_sub(NAMED).filter(|n| *n > 0) {
+                        said.push(crate::tr!("  외 {more}개", "  and {more} more"));
+                    }
                 }
                 (text, said)
             }
@@ -999,14 +1032,19 @@ impl App {
                 .collect()
         };
         let files = shown(&plan.files);
-        let mut message = crate::dialog::wrap_line(
-            &crate::tr!(
+        // (one line: the window wraps it and never leaves any of it out)
+        let mut message = vec![match plan.ignored.len() {
+            0 => crate::tr!(
                 "파일 {}개의 변경을 버릴까요? 지금 내용은 휴지통으로 갑니다.",
                 "Discard the changes of {} files? What they hold now goes to the trash.",
                 files.len()
             ),
-            room,
-        );
+            n => crate::tr!(
+                "파일 {}개의 변경과 git이 무시하는 파일 {n}개를 버릴까요? 지금 내용은 휴지통으로 갑니다.",
+                "Discard the changes of {} files, and {n} that git ignores? What they hold now goes to the trash.",
+                files.len()
+            ),
+        }];
         let list = |files: &[String], most: usize, message: &mut Vec<String>| {
             let named = push_names(message, files, room, most);
             if let Some(more) = files.len().checked_sub(named).filter(|n| *n > 0) {
@@ -1016,10 +1054,9 @@ impl App {
         // (first, as a low screen gives up the last lines)
         if !plan.ignored.is_empty() {
             message.extend(crate::dialog::wrap_line(
-                &crate::tr!(
-                    "폴더 안의 git이 무시하는 파일 {}개도 함께 갑니다:",
-                    "With the folders go {} files that git ignores:",
-                    plan.ignored.len()
+                t(
+                    "폴더와 함께 가는, git이 무시하는 파일:",
+                    "Ignored by git, they go with the folders:",
                 ),
                 room,
             ));
@@ -1265,7 +1302,7 @@ impl App {
             Some(End::Discarded(done)) => {
                 let title = t("버린 뒤", "After discarding");
                 let well = done.kept.is_none() && done.missing.is_empty();
-                let text = discarded(&done);
+                let text = discarded(&job.order, &done);
                 match self.quit_ill(title, text.clone(), done.ill) {
                     Some(text) => text,
                     None if well => return true,
@@ -1288,6 +1325,11 @@ impl App {
             None if job.order.commit.is_some() => t(
                 "git이 제시간에 멈추지 않음: 커밋이 생겼을 수 있으니 git log로 확인하세요. 저장소에 index.lock이 남을 수 있음",
                 "git did not stop in time: there may be a commit, look with git log. An index.lock may be left in the repository",
+            )
+            .into(),
+            None if job.order.verb == Verb::Discard => t(
+                "버리는 일이 제시간에 끝나지 않음: 휴지통으로 간 파일이 되돌아오지 않았을 수 있으니 git status와 휴지통을 확인하세요",
+                "The discard did not end in time: files may be in the trash and not put back, look at git status and the trash",
             )
             .into(),
             None => t(

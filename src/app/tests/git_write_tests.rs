@@ -1869,8 +1869,8 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     for key in [KeyCode::Char('d'), KeyCode::F(8)] {
         press(&mut app, key);
         done(&mut app);
-        for w in [40, 80, 120] {
-            shows(&mut app, w, 24, "버릴까요");
+        for (w, h) in [(40, 24), (80, 24), (120, 24), (40, 14)] {
+            shows(&mut app, w, h, "버릴까요");
         }
         super::git_pane::later(&mut app);
         press(&mut app, KeyCode::Enter);
@@ -1890,7 +1890,7 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     hit(&mut app, 'd');
     let shown = screen(&mut app, 80, 24);
     assert!(
-        shown.contains("무시하는 파일 1개") && shown.contains("new/.env"),
+        shown.contains("무시하는 파일 1개를 버릴까요") && shown.contains("new/.env"),
         "{shown}"
     );
     yes(&mut app);
@@ -1904,4 +1904,24 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     stand_on(&mut app, "b · stage됨");
     press(&mut app, KeyCode::Char('d'));
     assert!(says(&app).contains("먼저 t"), "{}", says(&app));
+}
+
+/// hdir ends while the files are on their way to the trash.
+#[test]
+fn quitting_in_the_middle_of_a_discard_tells_where_to_look() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    let trash = Arc::new(crate::trash::fake::FakeTrash::new());
+    let gate = Arc::new(AtomicBool::new(false));
+    *trash.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    app.trash = Arc::clone(&trash) as _;
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 'd');
+    yes(&mut app);
+    let mut said = Vec::new();
+    assert!(!app.quit_git_write(Instant::now(), &mut said));
+    gate.store(true, Ordering::SeqCst);
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("git status와 휴지통"), "{said}");
 }

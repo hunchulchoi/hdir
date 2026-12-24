@@ -996,6 +996,7 @@ impl GitPane {
             return Outcome::None;
         };
         let (mut items, mut refusal) = (Vec::new(), None);
+        let chosen = page.chosen().len();
         for i in page.chosen() {
             match git_discard::refusal(&status.items[i]) {
                 Some(why) => refusal = Some(why),
@@ -1006,7 +1007,11 @@ impl GitPane {
             (Some(why), true) => Outcome::Notice(why),
             (None, true) => Outcome::None,
             // (below a heading: the others stay as they are)
-            _ => Outcome::Write(Box::new(Order::discard(items))),
+            _ => Outcome::Write(Box::new(Order {
+                skipped: chosen - items.len(),
+                partial: page.heading().is_some() && status.cut,
+                ..Order::discard(items)
+            })),
         }
     }
 
