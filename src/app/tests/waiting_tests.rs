@@ -215,9 +215,13 @@ fn a_program_for_a_downloaded_file_waits_for_the_window_too() {
 fn the_note_names_the_view_in_the_way_and_is_said_again_when_it_changes() {
     let (_t, mut app, _f) = env_with(false);
     submit(&mut app, "ssh prod");
+    // a log follow that covers the screen (a tool window holds nothing back)
     app.term_width = 50;
-    press_mods(&mut app, KeyCode::Char('b'), KeyModifiers::ALT);
-    assert!(app.du.is_some());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.follow = Some(FollowPane::with_follower(
+        app.panels[0].cwd.join("a.log"),
+        crate::follow_src::Follower::detached(rx),
+    ));
     let start = Instant::now();
     while app.pending_master.is_empty() {
         app.tick();
@@ -226,7 +230,7 @@ fn the_note_names_the_view_in_the_way_and_is_said_again_when_it_changes() {
     }
     app.tick();
     let note = app.status.clone().unwrap_or_default();
-    assert!(note.contains("디스크 사용량"), "{note}");
+    assert!(note.contains("로그"), "{note}");
     app.status = None;
     app.tick();
     assert!(app.status.is_none(), "{:?}", app.status);
@@ -235,13 +239,13 @@ fn the_note_names_the_view_in_the_way_and_is_said_again_when_it_changes() {
     app.tick();
     let note = app.status.clone().unwrap_or_default();
     assert!(
-        note.contains("비밀번호") && !note.contains("디스크 사용량"),
+        note.contains("비밀번호") && !note.contains("로그"),
         "{note}"
     );
     press(&mut app, KeyCode::Esc);
     app.tick();
     let note = app.status.clone().unwrap_or_default();
-    assert!(note.contains("디스크 사용량"), "{note}");
+    assert!(note.contains("로그"), "{note}");
     press(&mut app, KeyCode::Esc);
     assert!(app.has_pending_master(), "{:?}", app.status);
     run_master_ok(&mut app);

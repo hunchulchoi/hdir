@@ -12,16 +12,16 @@ thread_local! {
     static NOW_MS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn advance(ms: u64) {
+pub(super) fn advance(ms: u64) {
     NOW_MS.with(|n| n.set(n.get() + ms));
 }
 
-fn fake_mono() -> Instant {
+pub(super) fn fake_mono() -> Instant {
     static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
 }
 
-fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+pub(super) fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(30);
     while !ok(app) {
         assert!(std::time::Instant::now() < end, "timed out: {what}");
@@ -32,7 +32,7 @@ fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
 
 /// Waits for the worker to get there, then ticks once: the app must have seen
 /// the job before the fake clock moves, or the job is born after it.
-fn wait_reached(app: &mut App, reached: &AtomicBool) {
+pub(super) fn wait_reached(app: &mut App, reached: &AtomicBool) {
     let end = std::time::Instant::now() + Duration::from_secs(30);
     while !reached.load(Ordering::SeqCst) {
         assert!(
@@ -45,13 +45,13 @@ fn wait_reached(app: &mut App, reached: &AtomicBool) {
 }
 
 /// Holds the worker inside its first chunk until opened (or dropped).
-struct Gate {
+pub(super) struct Gate {
     open: Arc<AtomicBool>,
-    reached: Arc<AtomicBool>,
+    pub(super) reached: Arc<AtomicBool>,
 }
 
 impl Gate {
-    fn hook(app: &mut App) -> Gate {
+    pub(super) fn hook(app: &mut App) -> Gate {
         let gate = Gate {
             open: Arc::default(),
             reached: Arc::default(),
@@ -66,7 +66,7 @@ impl Gate {
         gate
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.open.store(true, Ordering::SeqCst);
     }
 }
@@ -713,39 +713,36 @@ fn a_held_del_that_put_the_question_away_does_not_go_on_to_cancel() {
 }
 
 #[test]
-fn a_tool_window_with_the_keys_is_not_covered_and_the_status_says_how_to_look() {
-    for open in [Action::DiskUsage, Action::Monitor, Action::FollowLog] {
-        let (_t, mut app, gate) = held();
-        let i = app.panels[0]
-            .entries
-            .iter()
-            .position(|e| e.name == "b.txt")
-            .unwrap();
-        app.panels[0].cursor = i;
-        app.panel_action(open);
-        let focused =
-            |a: &App| a.du_takes_keys() || a.monitor_takes_keys() || a.follow_takes_keys();
-        if !focused(&app) {
-            press(&mut app, KeyCode::Tab);
-        }
-        assert!(focused(&app), "{open:?} has no focus");
-        advance(AFTER * 4);
-        assert!(app.tick(), "{open:?}: the hint is drawn");
-        assert_eq!(app.job_window(), None, "{open:?}");
-        let text = draw_text(&mut app, 120, 30);
-        assert!(
-            text.contains("작업 #1 진행 중: ") && text.contains("\\ w"),
-            "{open:?}\n{text}"
-        );
-        // back on the panel it opens, and the hint goes
+fn a_log_follow_with_the_keys_is_not_covered_and_the_status_says_how_to_look() {
+    let (_t, mut app, gate) = held();
+    let i = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .unwrap();
+    app.panels[0].cursor = i;
+    app.panel_action(Action::FollowLog);
+    let focused = |a: &App| a.follow_takes_keys();
+    if !focused(&app) {
         press(&mut app, KeyCode::Tab);
-        assert!(!focused(&app));
-        advance(GUARD);
-        app.tick();
-        assert!(app.job_window().is_some(), "{open:?}");
-        assert!(!draw_text(&mut app, 120, 30).contains("진행 중: "));
-        end(&mut app, &gate);
     }
+    assert!(focused(&app), "no focus");
+    advance(AFTER * 4);
+    assert!(app.tick(), "the hint is drawn");
+    assert_eq!(app.job_window(), None);
+    let text = draw_text(&mut app, 120, 30);
+    assert!(
+        text.contains("작업 #1 진행 중: ") && text.contains("\\ w"),
+        "{text}"
+    );
+    // back on the panel it opens, and the hint goes
+    press(&mut app, KeyCode::Tab);
+    assert!(!focused(&app));
+    advance(GUARD);
+    app.tick();
+    assert!(app.job_window().is_some());
+    assert!(!draw_text(&mut app, 120, 30).contains("진행 중: "));
+    end(&mut app, &gate);
 }
 
 #[test]

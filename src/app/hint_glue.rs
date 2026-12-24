@@ -33,8 +33,7 @@ impl App {
             || self.menu.is_some()
             || self.splash.is_some()
             || self.follow_takes_keys()
-            || self.du_takes_keys()
-            || self.monitor_takes_keys();
+            || self.tool_window().is_some();
         if typing {
             return None;
         }
@@ -94,7 +93,8 @@ impl App {
         if self.follow_takes_keys() {
             return Some(Context::Follow);
         }
-        if self.du_takes_keys() || self.monitor_takes_keys() {
+        // a tool window has its own keys: no table of the panels'
+        if self.tool_window().is_some() {
             return None;
         }
         if self.trash_views[self.active].is_some() {

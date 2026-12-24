@@ -155,6 +155,7 @@ pub mod term;
 pub mod testutil;
 pub mod theme;
 pub mod third;
+pub mod toolwin;
 pub mod transfer;
 pub mod trash;
 pub mod tree;

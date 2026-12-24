@@ -10,6 +10,7 @@ use crate::i18n::t;
 use crate::services::{Op, Scope};
 use crate::services_run::{Answer, LocalTransport, RemoteTransport, Transport};
 use crate::services_view::{self, Outcome, Reply};
+use crate::toolwin::Kind;
 
 /// What a new app uses for this computer's systemd: the real CLI, except in
 /// a test build, where nothing may start the real one.
@@ -26,28 +27,8 @@ pub(super) fn default_local() -> Option<Arc<dyn Transport>> {
 }
 
 impl App {
-    /// The pane is on screen: it hides while a journal follow has its place.
-    fn services_visible(&self) -> bool {
-        self.services.is_some() && self.follow.is_none()
-    }
-
-    /// Full screen: asked for, or the window is too narrow for two halves.
-    pub(super) fn services_full(&self) -> bool {
-        self.services_visible()
-            && self
-                .services
-                .as_ref()
-                .is_some_and(|p| p.full || (self.no_side() && !self.follow_makes_way()))
-    }
-
-    /// The pane has the keys: full screen, or the focus is on it.
-    pub(super) fn services_takes_keys(&self) -> bool {
-        self.services_visible()
-            && (self.services_full() || self.services.as_ref().is_some_and(|p| p.focused))
-    }
-
-    /// The pane in the other panel's place (on the active panel's host), or
-    /// close it (and the journal that hides it).
+    /// The window over the panels (on the active panel's host), or close it
+    /// (and the journal that hides it).
     pub(super) fn toggle_services(&mut self) {
         if self.services.take().is_some() {
             self.follow = None;
@@ -78,31 +59,8 @@ impl App {
         self.close_cron();
         self.git = None;
         let mut pane = ServicesPane::open(transport, self.settings.services.scope);
-        pane.focused = true;
+        pane.full = self.tool_sizes.full(Kind::Services);
         self.services = Some(pane);
-    }
-
-    /// While the focus is on the file panel and the pane is beside it: Tab,
-    /// and the arrow towards the pane, move the focus to the pane.
-    pub(super) fn services_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.services_visible() || self.services.as_ref().is_none_or(|p| p.focused) {
-            return false;
-        }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
-        if towards && let Some(p) = self.services.as_mut() {
-            p.focused = true;
-        }
-        towards
     }
 
     pub(super) fn handle_services_key(&mut self, key: KeyEvent) {
@@ -140,12 +98,6 @@ impl App {
     fn services_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::Close => self.services = None,
-            Outcome::Unfocus => {
-                if let Some(pane) = self.services.as_mut() {
-                    pane.focused = false;
-                    pane.full = false;
-                }
-            }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { unit, scope } => self.open_services_logs(scope, &unit),
             Outcome::Ask {
@@ -301,27 +253,6 @@ impl App {
             }
             Err(why) => self.status = Some(why),
         }
-    }
-
-    /// Where the pane is drawn this frame: full screen, the half beside the
-    /// panel, or nowhere (a journal follow has the place); and its key hint.
-    pub(super) fn services_layout(
-        &self,
-        area: ratatui::layout::Rect,
-        notice: &Option<String>,
-    ) -> (bool, Option<ratatui::layout::Rect>, String) {
-        let full = self.services_full();
-        let rect =
-            (self.services_visible() && !full && !(self.no_side() && self.follow_makes_way()))
-                .then(|| ui::follow_area(self.mode, area, self.active));
-        let width = rect.unwrap_or(area).width.saturating_sub(3);
-        let menu = self.settings.leader.keys.first().copied();
-        let hint = services_view::hint(&self.settings.keymap, width.into(), menu);
-        let hint = match (notice, full) {
-            (Some(n), true) => format!("{n} · {hint}"),
-            _ => hint,
-        };
-        (full, rect, hint)
     }
 }
 
