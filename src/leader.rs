@@ -315,7 +315,7 @@ impl Cmd {
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
                     )
             }
-            (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7),
+            (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7 | 8),
             (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'w'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
@@ -952,12 +952,14 @@ fn git_menu() -> Group {
         f('3', A::View, "전체 화면", "Full screen"),
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
-        fk(7, "모두 stage/새 브랜치", "Stage all/new branch"),
+        fk(7, "모두 stage/추가", "Stage all/add"),
+        fk(8, "stash 버리기", "Drop stash"),
         f('0', A::Quit, "닫기", "Close"),
         kk('t', 2, "stage 넣기/빼기", "Stage/unstage"),
-        kk('a', 7, "모두 stage/새 브랜치", "Stage all/new branch"),
+        kk('a', 7, "모두 stage/추가", "Stage all/add"),
         letter('c', "커밋", "Commit"),
-        letter('w', "브랜치 전환", "Switch branch"),
+        letter('w', "전환/꺼내기", "Switch/take out"),
+        kk('d', 8, "stash 버리기", "Drop stash"),
         letter('g', "변경", "Changes"),
         letter('h', "기록", "History"),
         letter('b', "브랜치", "Branches"),

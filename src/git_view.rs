@@ -21,6 +21,7 @@ use crate::git::{self, Commit, Oid, Section, Side, Status};
 use crate::git_do::{self, Order, Verb};
 use crate::git_lists::{self, Data, Head, Key, Tone, What};
 use crate::git_run::{Doing, Listed, Reader, Refused, Repo, Stop, Trouble};
+use crate::git_stash::Act;
 use crate::git_switch::{self, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
@@ -47,6 +48,11 @@ pub enum Outcome {
     Write(Box<Order>),
     /// Ask for the name of a new branch, which starts at the one named here.
     AskBranch(String),
+    /// Ask for the message of a new stash; `true`: there are files that are
+    /// not tracked.
+    AskStash(bool),
+    /// Ask whether to drop this one.
+    AskDrop(Box<git::Stash>),
     /// Ask whether to stop the git that is changing the repository.
     AskStop,
 }
@@ -843,7 +849,7 @@ impl GitPane {
 
     /// Show the list of the letter `tab`; pressed again, the one that the
     /// others were entered from.
-    fn choose(&mut self, tab: usize) {
+    pub fn choose(&mut self, tab: usize) {
         if tab == self.tab {
             self.tabs[tab].truncate(1);
         }
@@ -965,12 +971,62 @@ impl GitPane {
         self.not_yet()
     }
 
-    /// `w`: check out the branch under the cursor.
+    /// The stash under the cursor. `Err`: why nothing is done with it now.
+    fn stash(&self) -> Result<&git::Stash, Outcome> {
+        if let Some(why) = self.not_yet() {
+            return Err(why);
+        }
+        let page = self.here();
+        match (page.selected(), &page.data) {
+            (Some(i), Some(Data::Stashes(list))) => Ok(&list.items[i]),
+            _ => Err(Outcome::None),
+        }
+    }
+
+    /// `d`: drop the stash under the cursor.
+    fn discard(&self) -> Outcome {
+        if self.here().what != What::Stashes {
+            return notice(
+                "버리기는 stash 목록(s)에서만 됨",
+                "Only a stash can be dropped, in the list (s)",
+            );
+        }
+        match self.stash() {
+            Ok(stash) => Outcome::AskDrop(Box::new(stash.clone())),
+            Err(why) => why,
+        }
+    }
+
+    /// `a` in the stashes: put the changes away.
+    fn new_stash(&self) -> Outcome {
+        if let Some(why) = self.not_yet() {
+            return why;
+        }
+        let Some(status) = self.status() else {
+            return Outcome::None;
+        };
+        let new = |i: &git::Item| i.section == Section::Untracked;
+        if status.items.is_empty() && !status.cut {
+            return notice("stash에 넣을 변경이 없음", "No changes to stash");
+        }
+        Outcome::AskStash(status.cut || status.items.iter().any(new))
+    }
+
+    /// `w`: check out the branch under the cursor, or take the stash out.
     fn switch(&self) -> Outcome {
+        if self.here().what == What::Stashes {
+            return match self.stash() {
+                Ok(stash) => {
+                    let act = Act::Take(stash.clone());
+                    Outcome::Write(Box::new(Order::stash(act)))
+                }
+                Err(why) => why,
+            };
+        }
         if self.here().what != What::Branches {
             return notice(
-                "브랜치 전환은 브랜치 목록(b)에서만 됨",
-                "Branches are switched in their list (b)",
+                "브랜치 전환은 브랜치 목록(b), 꺼내기는 stash 목록(s)에서만 됨",
+                "Switch in the branches (b), take out in the stashes (s)",
             );
         }
         if let Some(why) = self.not_yet() {
@@ -1179,9 +1235,11 @@ impl GitPane {
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
             KeyCode::Char('a') | KeyCode::F(7) => match self.here().what {
                 What::Branches => self.new_branch(),
+                What::Stashes => self.new_stash(),
                 _ => self.stage_all(),
             },
             KeyCode::Char('w') => self.switch(),
+            KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
             KeyCode::Char('c') => self.commit(),
             KeyCode::Char('f') => self.act(Action::View),
             KeyCode::Char('x') => Outcome::Close,
@@ -1470,6 +1528,11 @@ impl GitPane {
         if *what == What::Branches {
             items.insert(1, format!("w {}", t("전환", "switch")));
             items.insert(2, format!("a {}", t("새 브랜치", "new branch")));
+        }
+        if *what == What::Stashes {
+            items.insert(1, format!("w {}", t("꺼내기", "take out")));
+            items.insert(2, format!("a {}", t("넣기", "stash")));
+            items.insert(3, format!("d {}", t("버리기", "drop")));
         }
         items.extend([
             format!("/ {}", t("거르기", "filter")),

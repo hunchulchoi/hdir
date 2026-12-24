@@ -115,7 +115,12 @@ fn refused(why: &str) -> End {
 }
 
 /// `Ok(None)`: there is no such branch.
-fn at(reader: &Reader, repo: &Repo, name: &[u8], stop: Stop) -> Result<Option<Oid>, Trouble> {
+pub(crate) fn at(
+    reader: &Reader,
+    repo: &Repo,
+    name: &[u8],
+    stop: Stop,
+) -> Result<Option<Oid>, Trouble> {
     match reader.ok(&git::ref_args(&repo.top, name), PLAIN, stop) {
         Err(Trouble::Failed(_)) => Ok(None),
         done => Ok(Oid::parse(
@@ -235,7 +240,7 @@ fn hooks_change(at: &Path, top: &Path) -> bool {
 /// What to ask about, as [`git_write::judge`] says it. Hooks that may come
 /// with the files of `new` cannot be shown before, and are not known the next
 /// time either: the yes is for this once ([`Order::once`]).
-fn judge(
+pub(crate) fn judge(
     reader: &Reader,
     repo: &Repo,
     new: Option<&Oid>,
@@ -348,7 +353,7 @@ impl Writer {
 
 /// git tells of a file it could not write in words alone, and those are in
 /// the user's language otherwise. (This goes before `LC_ALL` there.)
-const ENGLISH: [(&str, &str); 1] = [("LANGUAGE", "en")];
+pub(crate) const ENGLISH: [(&str, &str); 1] = [("LANGUAGE", "en")];
 
 /// What came of it. The hook after a switch runs when it is done, and git
 /// ends as that does: only HEAD tells.

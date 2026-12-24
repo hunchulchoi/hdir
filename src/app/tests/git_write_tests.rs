@@ -363,8 +363,8 @@ fn a_submodule_and_the_other_lists_say_why_not() {
     for list in ['h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
-        // (`a` in the branches makes one)
-        for c in ['t', 'a'].into_iter().filter(|c| (list, *c) != ('b', 'a')) {
+        // (`a` in the branches and the stashes makes one)
+        for c in ['t', 'a'].into_iter().filter(|c| list == 'h' || *c != 'a') {
             press(&mut app, KeyCode::Char(c));
             assert!(says(&app).contains("변경 목록"), "{list}{c} {}", says(&app));
             assert!(!app.git_write.running());
@@ -1638,4 +1638,78 @@ fn the_hint_and_the_menu_have_the_branch_keys() {
     press(&mut app, KeyCode::Char('w'));
     done(&mut app);
     assert_eq!(on(tmp.path()), "other");
+}
+
+fn stashes(app: &mut App) {
+    press(app, KeyCode::Char('s'));
+    loaded(app);
+}
+
+fn stashed(dir: &Path) -> usize {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir).args(["stash", "list"]);
+    let out = cmd.output().unwrap().stdout;
+    String::from_utf8(out).unwrap().lines().count()
+}
+
+#[test]
+fn changes_are_stashed_taken_out_and_dropped() {
+    let Some(tmp) = three() else { return };
+    let d = tmp.path();
+    write(d, "new", "1\n");
+    let mut app = open(d);
+    stashes(&mut app);
+    press(&mut app, KeyCode::Char('a'));
+    super::git_pane::later(&mut app);
+    typed(&mut app, "한글 w");
+    press(&mut app, KeyCode::Enter);
+    // there is an untracked file: that one too?
+    for w in [120, 80, 40] {
+        let shown = screen(&mut app, w, 24);
+        assert!(shown.contains("추적 안 하는"), "{shown}");
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert_eq!(says(&app), "stash에 넣음: 한글 w");
+    assert_eq!(short(d), ["?? new"]);
+    assert_eq!(stashed(d), 1);
+    stand_on(&mut app, "한글 w");
+    hit(&mut app, 'w');
+    assert!(says(&app).contains("꺼냄"), "{}", says(&app));
+    assert_eq!((short(d).len(), stashed(d)), (4, 0));
+    // dropping one asks, and Cancel comes first
+    git(d, &["stash", "push", "-q", "-m", "old"]);
+    press(&mut app, KeyCode::Char('r'));
+    loaded(&mut app);
+    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+        stand_on(&mut app, "old");
+        press(&mut app, key);
+        shows(&mut app, 80, 24, "버릴까요");
+        super::git_pane::later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(stashed(d), 1);
+    }
+    press(&mut app, KeyCode::Char('d'));
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("git stash apply"), "{}", says(&app));
+    assert_eq!(stashed(d), 0);
+}
+
+#[test]
+fn a_conflict_shows_the_changes_and_keeps_the_stash() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    write(d, "a", "mine\n");
+    git(d, &["stash", "push", "-q", "-m", "x"]);
+    git(d, &["switch", "-q", "other"]);
+    let mut app = open(d);
+    stashes(&mut app);
+    shows(&mut app, 160, 24, "w 꺼내기 · a 넣기 · d 버리기");
+    stand_on(&mut app, "stash@{0}");
+    hit(&mut app, 'w');
+    assert!(says(&app).contains("충돌 1개"), "{}", says(&app));
+    assert_eq!(stashed(d), 1);
+    shows(&mut app, 120, 24, "충돌 (1)");
 }

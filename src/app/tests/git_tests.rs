@@ -221,10 +221,11 @@ fn nothing_else_in_the_pane_changes_the_repository() {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
         // (in the changes `t` and `a` do: here no git writes)
-        // (`c` opens a form in the changes, `a` a question in the branches)
+        // (`c` opens a form in the changes, `a` a question in the branches and
+        // the stashes)
         let keys = match list {
             'g' => "tadwm ",
-            'b' => "tcdwm ",
+            'b' | 's' => "tcdwm ",
             _ => "tcadwm ",
         };
         for c in keys.chars() {
@@ -233,7 +234,7 @@ fn nothing_else_in_the_pane_changes_the_repository() {
             assert!(app.git.is_some(), "{list}{c}");
         }
         for n in [2, 6, 7, 8] {
-            if (list, n) == ('b', 7) {
+            if n == 7 && matches!(list, 'b' | 's') {
                 continue;
             }
             press(&mut app, KeyCode::F(n));

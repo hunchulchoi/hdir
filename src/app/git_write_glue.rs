@@ -8,6 +8,7 @@ use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
+use crate::git_stash::{Act, Stashed};
 use crate::git_switch::{Switched, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::git_write::Consent;
@@ -114,6 +115,7 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Unstage => t("stage에서 빼지 못함", "Not unstaged"),
         Verb::Commit => t("커밋하지 못함", "Not committed"),
         Verb::Switch => t("전환하지 못함", "Not switched"),
+        Verb::Stash => t("stash를 쓰지 못함", "Stash failed"),
     }
 }
 
@@ -141,7 +143,58 @@ fn switched(done: &Switched) -> String {
     text
 }
 
-/// `text`, and what went wrong after the switch.
+/// What was done with the stash.
+fn stashed(order: &Order, done: &Stashed) -> String {
+    let hash = done.oid.short();
+    match &order.stash {
+        Some(Act::Push { message, .. }) if message.is_empty() => {
+            crate::tr!("stash에 넣음: {hash}", "Stashed: {hash}")
+        }
+        Some(Act::Push { message, .. }) => {
+            crate::tr!("stash에 넣음: {message}", "Stashed: {message}")
+        }
+        // (the way back, for as long as git keeps it)
+        Some(Act::Drop(_)) | None => crate::tr!(
+            "stash 버림 · 되살리기: git stash apply {hash}",
+            "Dropped · to get it back: git stash apply {hash}"
+        ),
+        Some(Act::Take(_)) if done.conflicts > 0 => crate::tr!(
+            "꺼내다 충돌 {}개: 여기서 푸세요. stash는 목록에 남겨 둠",
+            "Taken out with {} conflicts: resolve them. The stash stays in the list",
+            done.conflicts
+        ),
+        Some(Act::Take(_)) if done.kept => t(
+            "stash를 꺼냄 · 목록에도 남아 있음",
+            "Taken out · the stash is still in the list",
+        )
+        .into(),
+        Some(Act::Take(stash)) => crate::tr!("stash를 꺼냄: {}", "Taken out: {}", stash.message),
+    }
+}
+
+/// The status line and the lines of the box for what was done, but not
+/// `ill`. `kept`: see [`App::git_write_ended`].
+fn with_ill(
+    title: &str,
+    text: String,
+    ill: Option<End>,
+    kept: &mut Option<String>,
+) -> (String, Option<Vec<String>>) {
+    let stopped = || crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it");
+    match ill {
+        None => (text, None),
+        Some(End::Failed { why, said, record }) => {
+            *kept = Some(format!("{title}: {record}"));
+            (after_it(&text, &why), Some(said))
+        }
+        Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
+            (stopped(), Some(vec![left_behind(&lock)]))
+        }
+        Some(_) => (stopped(), None),
+    }
+}
+
+/// `text`, and what went wrong after it.
 fn after_it(text: &str, why: &str) -> String {
     crate::tr!(
         "{text} · 문제가 있음: {why}",
@@ -276,6 +329,7 @@ impl App {
                 }
                 (_, Verb::Commit) => t("커밋하는 중", "committing"),
                 (_, Verb::Switch) => t("전환하는 중", "switching"),
+                (_, Verb::Stash) => t("stash하는 중", "stashing"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -413,10 +467,10 @@ impl App {
             }
             pane.reload();
         }
-        if order.verb == Verb::Switch
+        if matches!(order.verb, Verb::Switch | Verb::Stash)
             && matches!(
                 end,
-                End::Switched(_) | End::Failed { .. } | End::Stopped { .. }
+                End::Switched(_) | End::Stashed(_) | End::Failed { .. } | End::Stopped { .. }
             )
         {
             // the files of the panels are others now, also when git gave up
@@ -450,7 +504,7 @@ impl App {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage | Verb::Commit | Verb::Switch => {
+                    Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash => {
                         crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
                     }
                 };
@@ -480,22 +534,25 @@ impl App {
             End::Switched(done) => {
                 title = t("전환한 뒤", "After the switch");
                 let text = switched(&done);
-                match done.ill {
-                    None => (text, None),
-                    Some(End::Failed { why, said, record }) => {
-                        kept = Some(format!("{title}: {record}"));
-                        (after_it(&text, &why), Some(said))
-                    }
-                    Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => (
-                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
-                        Some(vec![left_behind(&lock)]),
-                    ),
-                    Some(_) => (
-                        crate::tr!("{text} · 그 뒤 멈춤", "{text} · stopped after it"),
-                        None,
-                    ),
-                }
+                with_ill(title, text, done.ill, &mut kept)
             }
+            End::Stashed(done) => {
+                title = t("stash 뒤", "After the stash");
+                if done.conflicts > 0
+                    && let Some(pane) = self.git.as_mut().filter(|p| p.top() == Some(&top))
+                {
+                    pane.choose(0);
+                }
+                with_ill(title, stashed(order, &done), done.ill, &mut kept)
+            }
+            End::Moved(names) if order.verb == Verb::Stash => (
+                crate::tr!(
+                    "{title}: 그 stash가 목록에 없어 다시 읽음: {}",
+                    "{title}: that stash is not in the list, which is read again: {}",
+                    names.join(", ")
+                ),
+                None,
+            ),
             End::Moved(names) if order.verb == Verb::Switch => (
                 crate::tr!(
                     "{title}: 목록을 읽은 뒤 브랜치가 바뀌어 다시 읽음. 보고 다시 누르세요: {}",
@@ -749,6 +806,74 @@ impl App {
         self.dialog = Some((dialog, PendingAction::GitBranch(top)));
     }
 
+    pub(super) fn ask_git_stash(&mut self, new_files: bool) {
+        let Some(top) = self.git.as_ref().and_then(GitPane::top).cloned() else {
+            return;
+        };
+        let dialog = Dialog::input_optional(
+            t("stash에 넣기", "Stash the changes"),
+            t("메시지 (비워도 됨):", "Message (may be empty):"),
+            "",
+        );
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitStash(top, new_files)));
+    }
+
+    pub(super) fn ask_git_stash_what(&mut self, top: PathBuf, message: String) {
+        let text = t(
+            "추적 안 하는 파일도 넣을까요? 넣으면 폴더에서 사라지고, 꺼내면 돌아옵니다.",
+            "The files that are not tracked too? They leave the folder until the stash is taken out.",
+        );
+        let options = [
+            t("추적하는 파일만", "Tracked only"),
+            t("추적 안 하는 파일도", "Untracked too"),
+            t("취소", "Cancel"),
+        ];
+        let dialog = Dialog::choice(
+            t("stash에 넣기", "Stash the changes"),
+            crate::dialog::wrap_line(text, self.question_width()),
+            options.map(String::from).into(),
+        );
+        self.dialog = Some((dialog, PendingAction::GitStashWhat(top, message)));
+    }
+
+    pub(super) fn make_git_stash(&mut self, top: &Path, message: String, untracked: bool) {
+        if self
+            .git
+            .as_ref()
+            .and_then(GitPane::top)
+            .map(PathBuf::as_path)
+            != Some(top)
+        {
+            return;
+        }
+        let message = message.trim().to_string();
+        self.start_git_write(Order::stash(Act::Push { message, untracked }));
+    }
+
+    pub(super) fn ask_git_drop(&mut self, stash: crate::git::Stash) {
+        let room = self.question_width();
+        let mut message = crate::dialog::wrap_line(
+            t(
+                "이 stash를 버릴까요? 한동안은 해시로 되살릴 수 있습니다.",
+                "Drop this stash? For a while it can be brought back by its hash.",
+            ),
+            room,
+        );
+        let what = crate::compare_view::sanitize(&stash.message);
+        message.push(crate::dialog::middle(&format!("  {what}"), room));
+        message.push(format!("  {}", stash.oid.short()));
+        let dialog = Dialog::danger_choice(
+            t("stash 버리기", "Drop a stash"),
+            message,
+            t("버리기", "Drop"),
+            t("취소", "Cancel"),
+        );
+        self.status = None;
+        let order = Order::stash(Act::Drop(stash));
+        self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
+    }
+
     pub(super) fn make_git_branch(&mut self, top: &Path, name: String) {
         if self
             .git
@@ -778,8 +903,8 @@ impl App {
         }
         if let Some(commit) = &consent.with {
             message.extend(wrapped(&crate::tr!(
-                "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 전환하면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
-                "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run right after the switch. The yes is for this once."
+                "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 파일이 바뀌면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
+                "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run once the files change. The yes is for this once."
             )));
         }
         // (a low screen gives up the last lines first)
@@ -879,6 +1004,20 @@ impl App {
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
 
+    /// What to say of `text`, which was done as hdir quits; `None`: all is well.
+    fn quit_ill(&mut self, title: &str, text: String, ill: Option<End>) -> Option<String> {
+        Some(match ill? {
+            End::Failed { why, record, .. } => {
+                self.record_failure(&to_keep(title, format!("{title}: {record}")));
+                after_it(&text, &why)
+            }
+            End::Locked(lock, _) | End::Stopped { lock: Some(lock) } => {
+                format!("{text}. {}", left_behind(&lock))
+            }
+            _ => text,
+        })
+    }
+
     /// hdir quits: git gets to tidy up. False when it did not in time.
     pub(super) fn quit_git_write(&mut self, end: Instant, err: &mut dyn std::io::Write) -> bool {
         let Some(job) = self.git_write.job.take() else {
@@ -931,18 +1070,20 @@ impl App {
             }
             // (also when it did not come to git: the text is gone with hdir)
             Some(_) if job.order.commit.is_some() => not_made().into(),
-            Some(End::Switched(done)) => match &done.ill {
-                None => return true,
-                Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
-                    format!("{}. {}", switched(&done), left_behind(lock))
+            Some(End::Switched(done)) => {
+                let title = t("전환한 뒤", "After the switch");
+                match self.quit_ill(title, switched(&done), done.ill) {
+                    Some(text) => text,
+                    None => return true,
                 }
-                Some(End::Failed { why, record, .. }) => {
-                    let title = t("전환한 뒤", "After the switch");
-                    self.record_failure(&to_keep(title, format!("{title}: {record}")));
-                    after_it(&switched(&done), why)
+            }
+            Some(End::Stashed(done)) => {
+                let title = t("stash 뒤", "After the stash");
+                match self.quit_ill(title, stashed(&job.order, &done), done.ill) {
+                    Some(text) => text,
+                    None => return true,
                 }
-                Some(_) => switched(&done),
-            },
+            }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None if job.order.commit.is_some() => t(
