@@ -1,0 +1,605 @@
+//! HDIR-337: while work that quitting would cut short is under way, quitting
+//! and updating are refused, and a window names what is left.
+
+use super::*;
+use crate::job_window;
+use std::collections::HashMap;
+
+/// A job asked to stop that has not by then no longer blocks quitting: it is
+/// asked about instead, as a dead server would keep hdir open for good.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+/// What tells one piece of work from another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum BlockId {
+    /// A job of the queue, running or waiting.
+    Queue(JobId),
+    /// A file job the queue does not list.
+    Job,
+    Task,
+    Pack(JobId),
+    Perm(JobId),
+    Server,
+    /// A git that changes a repository (HDIR-329).
+    Git,
+    Upload(PathBuf),
+    Cron,
+}
+
+/// One piece of work that quitting would cut short.
+pub(super) struct Blocker {
+    id: BlockId,
+    name: String,
+    waiting: bool,
+    cancellable: bool,
+    cancelling: bool,
+    asking: bool,
+    /// The job list has it too.
+    listed: bool,
+}
+
+/// What was refused.
+#[derive(Debug, Clone, Copy)]
+enum Refused {
+    Quit {
+        cd: bool,
+        ctx: Context,
+        /// "Cancel all and quit" was answered yes.
+        cancel_all: bool,
+    },
+    Update,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    refused: Option<Refused>,
+    /// When each job was first seen to have been asked to stop.
+    stops: HashMap<BlockId, Instant>,
+    /// The rows last looked at, to tell when to redraw.
+    rows: Vec<String>,
+    /// The cancel keys do nothing until then: they were typed before the
+    /// window was there, or are held since.
+    guard: Option<Instant>,
+    /// "End by force" was chosen.
+    forced: bool,
+}
+
+impl State {
+    pub(super) fn is_open(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.refused = None;
+    }
+
+    /// "Cancel all and quit" waits for its jobs.
+    pub(super) fn cancelling_all(&self) -> bool {
+        matches!(
+            self.refused,
+            Some(Refused::Quit {
+                cancel_all: true,
+                ..
+            })
+        )
+    }
+
+    pub(super) fn force(&mut self) {
+        self.forced = true;
+    }
+
+    pub(super) fn forced(&self) -> bool {
+        self.forced
+    }
+}
+
+fn task_name(kind: &BgKind) -> &'static str {
+    use crate::i18n::t;
+    match kind {
+        BgKind::Trash => t("휴지통으로 보내기", "Move to trash"),
+        BgKind::Undo => t("되돌리기", "Undo"),
+        BgKind::Mkdir { .. } | BgKind::RemoteMkdir { .. } => t("새 폴더 만들기", "New folder"),
+        BgKind::NewFile { .. } => t("새 파일 만들기", "New file"),
+        BgKind::Rename { .. } | BgKind::RemoteRename { .. } => t("이름 바꾸기", "Rename"),
+        BgKind::MultiRename { .. } | BgKind::MultiRenameIn { .. } => {
+            t("이름 일괄 변경", "Batch rename")
+        }
+        BgKind::RemoteDelete { .. } => t("원격 삭제", "Delete on the server"),
+        BgKind::ThemeSave { .. } => t("설정 저장", "Saving the settings"),
+        BgKind::TrashRestore { .. } => t("휴지통 복원", "Restore from trash"),
+        BgKind::TrashPurge { .. } => t("휴지통 비우기", "Emptying the trash"),
+        _ => t("백그라운드 작업", "Background task"),
+    }
+}
+
+impl App {
+    /// Work that quitting would cut short: queued or running jobs, a
+    /// background task that changes something, a running delete, an archive
+    /// being made, a permission or owner change, an upload, a write of the
+    /// ssh config or the crontab. A listing, a reload or a checksum is not.
+    pub(super) fn blockers(&self) -> Vec<Blocker> {
+        use tasks::State as Is;
+        let t = crate::i18n::t;
+        let row = |id: BlockId, name: String| Blocker {
+            listed: matches!(id, BlockId::Queue(_) | BlockId::Pack(_) | BlockId::Perm(_)),
+            id,
+            name,
+            waiting: false,
+            cancellable: false,
+            cancelling: false,
+            asking: false,
+        };
+        let mut out = Vec::new();
+        let (mut job_listed, mut task_listed) = (false, false);
+        for j in self.queue.rows() {
+            if !matches!(j.state, Is::Running | Is::Waiting) {
+                continue;
+            }
+            let (id, label) = (j.id, j.meta.kind.label());
+            let mut name = format!("#{id} {label} {}", ui::tail_width(&j.meta.from, 24));
+            if !j.meta.to.is_empty() {
+                name.push_str(&format!(" → {}", ui::tail_width(&j.meta.to, 30)));
+            }
+            let mut b = row(BlockId::Queue(id), name);
+            b.waiting = j.state == Is::Waiting;
+            b.cancellable = b.waiting;
+            if let Some(job) = self.job.as_ref().filter(|job| job.id == id) {
+                job_listed = true;
+                b.cancellable = true;
+                b.cancelling = job.cancelling;
+                b.asking = self.waits_for_answer(id);
+            }
+            // a cleanup's move to the trash looks between its items
+            if let Some(d) = self.cleanup_delete.as_ref().filter(|d| d.id() == id) {
+                b.cancellable = true;
+                b.cancelling = d.cancelling();
+            }
+            task_listed |= self.task_job == Some(id) && self.task.is_some();
+            out.push(b);
+        }
+        if let Some(job) = self.job.as_ref().filter(|_| !job_listed) {
+            let mut b = row(BlockId::Job, t("파일 작업", "File job").into());
+            b.cancellable = true;
+            b.cancelling = job.cancelling;
+            out.push(b);
+        }
+        if let Some(task) = self.task.as_ref().filter(|task| {
+            !task_listed && (self.task_job.is_some() || task.kind.changes_something())
+        }) {
+            out.push(row(BlockId::Task, task_name(&task.kind).into()));
+        }
+        let beside = [
+            (self.pack.as_ref()).map(|j| {
+                (
+                    BlockId::Pack(j.row.id),
+                    &j.row,
+                    &j.cancel,
+                    tasks::Kind::Archive,
+                )
+            }),
+            (self.perm.as_ref()).map(|j| {
+                (
+                    BlockId::Perm(j.row.id),
+                    &j.row,
+                    &j.cancel,
+                    tasks::Kind::Perm,
+                )
+            }),
+        ];
+        for (id, job, cancel, kind) in beside.into_iter().flatten() {
+            let mut b = row(id, format!("{} {}", kind.label(), job.what));
+            b.cancellable = true;
+            b.cancelling = cancel.load(Ordering::Relaxed);
+            out.push(b);
+        }
+        if let Some(stopping) = self.git_write.stopping() {
+            let name = t("git 저장소 바꾸기", "git changing the repository");
+            let mut b = row(BlockId::Git, name.into());
+            b.cancellable = true;
+            b.cancelling = stopping;
+            out.push(b);
+        }
+        if self.server_ui.saving() {
+            let name = t("ssh 설정 저장", "Saving the ssh config");
+            out.push(row(BlockId::Server, name.into()));
+        }
+        for u in &self.uploads {
+            let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
+            out.push(row(BlockId::Upload(u.local.clone()), name));
+        }
+        if self.cron_writing() {
+            let name = t("crontab 쓰기", "Writing the crontab");
+            out.push(row(BlockId::Cron, name.into()));
+        }
+        out
+    }
+
+    /// Has all that is left been asked to stop, and not done so in time?
+    fn gave_up(&self, left: &[Blocker]) -> bool {
+        let now = (self.mono)();
+        !left.is_empty()
+            && left.iter().all(|b| {
+                (self.quit_block.stops.get(&b.id))
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= STOP_LIMIT)
+            })
+    }
+
+    /// May quitting not even be asked about now?
+    pub(super) fn quit_refused(&self) -> bool {
+        let left = self.blockers();
+        !left.is_empty() && !self.gave_up(&left)
+    }
+
+    /// Quit, unless a job has started since the question was put.
+    pub(super) fn quit_unless_refused(&mut self, cd: bool, ctx: Context) {
+        if self.quit_refused() {
+            self.refuse_quit(cd, ctx);
+        } else {
+            self.quit(cd);
+        }
+    }
+
+    pub(super) fn refuse_quit(&mut self, cd: bool, ctx: Context) {
+        let cancel_all = matches!(
+            self.quit_block.refused,
+            Some(Refused::Quit {
+                cancel_all: true,
+                ..
+            })
+        );
+        self.quit_block.forced = false;
+        if !self.quit_block.is_open() {
+            self.guard_cancel_keys();
+        }
+        self.quit_block.refused = Some(Refused::Quit {
+            cd,
+            ctx,
+            cancel_all,
+        });
+        self.show_blocking_question();
+    }
+
+    fn guard_cancel_keys(&mut self) {
+        self.quit_block.guard = (!self.ask_guard.is_zero()).then(|| (self.mono)() + self.ask_guard);
+    }
+
+    /// Is one of these in the job list?
+    fn any_listed(&self) -> bool {
+        self.blockers().iter().any(|b| b.listed)
+    }
+
+    pub(super) fn refuse_update(&mut self) {
+        // a quit that waits for its jobs stays
+        if !self.quit_block.is_open() {
+            self.quit_block.refused = Some(Refused::Update);
+        }
+        self.show_blocking_question();
+    }
+
+    /// A job that blocks because it asks something: its question, at once.
+    fn show_blocking_question(&mut self) {
+        let asks = self.blockers().iter().any(|b| b.asking && !b.cancelling);
+        let Some(id) = self.job.as_ref().map(|j| j.id).filter(|_| asks) else {
+            return;
+        };
+        if self.dialog.is_some() {
+            return;
+        }
+        self.ask_wanted = Some(id);
+        self.ask_put_aside = false;
+        self.open_pending_conflict();
+        // (nothing typed just before answers it)
+        if self.dialog.is_some() && !self.ask_guard.is_zero() {
+            self.ask_ignore_until = Some((self.mono)() + self.ask_guard);
+        }
+    }
+
+    pub(super) fn ask_cancel_all(&mut self, cd: bool, ctx: Context) {
+        if self.blockers().is_empty() {
+            return;
+        }
+        let t = crate::i18n::t;
+        let lines = vec![
+            t(
+                "모든 작업을 취소하고 hdir를 끝낼까요?",
+                "Cancel every job and quit hdir?",
+            )
+            .to_string(),
+            t(
+                "이미 처리한 것은 되돌아가지 않습니다.",
+                "What is already done is not undone.",
+            )
+            .into(),
+        ];
+        let dialog = Dialog::danger_choice(
+            t("모두 취소", "Cancel all"),
+            lines,
+            // (both fit a 40 column screen; the question says "and quit")
+            t("모두 취소", "Cancel all"),
+            t("계속하기", "Keep going"),
+        );
+        self.dialog = Some((dialog, PendingAction::CancelAllQuit { cd, ctx }));
+    }
+
+    /// Ask every job to stop; quit when they have.
+    pub(super) fn cancel_all_and_quit(&mut self, cd: bool, ctx: Context) {
+        // the waiting ones first: nothing of them may start
+        self.cancel_waiting_jobs();
+        if let Some(job) = self.job.as_mut() {
+            job.handle.cancel();
+            job.cancelling = true;
+            self.pending_conflict = None;
+            self.pending_large = None;
+        }
+        if let Some(pk) = &self.pack {
+            pk.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(pm) = &self.perm {
+            pm.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(d) = &self.cleanup_delete {
+            d.cancel();
+        }
+        self.stop_git_write();
+        let left = self.blockers();
+        if left.is_empty() {
+            return self.quit(cd);
+        }
+        // what cannot be cancelled gets the same time
+        let now = (self.mono)();
+        for b in left {
+            self.quit_block.stops.entry(b.id).or_insert(now);
+        }
+        self.quit_block.refused = Some(Refused::Quit {
+            cd,
+            ctx,
+            cancel_all: true,
+        });
+    }
+
+    fn cancel_waiting_jobs(&mut self) {
+        let waiting: Vec<JobId> = (self.queue.rows().iter())
+            .filter(|j| j.state == tasks::State::Waiting)
+            .map(|j| j.id)
+            .collect();
+        for id in waiting {
+            self.cancel_job_by_id(id);
+        }
+    }
+
+    /// The person closed the window: what it held back goes on.
+    fn close_quit_block(&mut self) {
+        self.quit_block.close();
+        self.pump_queue();
+    }
+
+    /// Follow the jobs; true when the screen changed.
+    pub(super) fn tick_quit_block(&mut self) -> bool {
+        if !self.running {
+            return false;
+        }
+        // one asked for earlier that only now reaches the line
+        if self.quit_block.cancelling_all() {
+            self.cancel_waiting_jobs();
+        }
+        let left = self.blockers();
+        let now = (self.mono)();
+        self.quit_block
+            .stops
+            .retain(|id, _| left.iter().any(|b| b.id == *id));
+        for b in left.iter().filter(|b| b.cancelling) {
+            self.quit_block.stops.entry(b.id.clone()).or_insert(now);
+        }
+        // a job started under the quit question
+        if let Some((_, PendingAction::Quit { cd, ctx })) = self.dialog
+            && !left.is_empty()
+            && !self.gave_up(&left)
+        {
+            self.dialog = None;
+            self.quit_guard = None;
+            self.refuse_quit(cd, ctx);
+            return true;
+        }
+        let rows: Vec<String> = left.iter().map(blocker_line).collect();
+        let changed = std::mem::replace(&mut self.quit_block.rows, rows) != self.quit_block.rows;
+        let Some(refused) = self.quit_block.refused else {
+            return false;
+        };
+        match refused {
+            Refused::Quit {
+                cd,
+                cancel_all: true,
+                ..
+            } if left.is_empty() => {
+                self.quit(cd);
+                true
+            }
+            _ if left.is_empty() => {
+                self.quit_block.close();
+                let free = match refused {
+                    Refused::Update => crate::i18n::t(
+                        "작업이 끝남: 이제 업데이트할 수 있음",
+                        "The jobs are over: you can update now",
+                    ),
+                    Refused::Quit { .. } => crate::i18n::t(
+                        "작업이 끝남: 이제 끝낼 수 있음",
+                        "The jobs are over: you can quit now",
+                    ),
+                };
+                self.status = Some(match self.status.take() {
+                    Some(said) => format!("{said} · {free}"),
+                    None => free.into(),
+                });
+                self.uncover_input(KeyCode::Null);
+                true
+            }
+            Refused::Quit {
+                cd,
+                ctx,
+                cancel_all: true,
+            } if self.dialog.is_none() && self.gave_up(&left) => {
+                self.quit_block.close();
+                self.dialog = Some(self.quit_dialog(cd, ctx));
+                // a key on its way is no answer
+                if !self.ask_guard.is_zero() {
+                    self.quit_guard = Some(now + self.ask_guard);
+                }
+                true
+            }
+            _ => changed,
+        }
+    }
+
+    pub(super) fn quit_block_key(&mut self, key: KeyEvent) {
+        let Some(refused) = self.quit_block.refused else {
+            return;
+        };
+        if matches!(key.code, KeyCode::Modifier(_)) || self.ask_repeat {
+            return;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctx = match refused {
+            Refused::Quit { ctx, .. } => ctx,
+            Refused::Update => self.close_context(),
+        };
+        // (an empty list is not opened)
+        if self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList) {
+            if self.any_listed() {
+                self.close_quit_block();
+                self.open_job_list();
+            }
+            return;
+        }
+        if let Some(a @ (Action::Quit | Action::QuitNoCd)) = self.settings.keymap.lookup(ctx, &key)
+        {
+            if key.kind == KeyEventKind::Press {
+                self.quit_or_ask(a == Action::Quit, ctx);
+            }
+            return;
+        }
+        // the window's letters, typed with the Korean input source on
+        let code = match key.code {
+            KeyCode::Char(c) if plain => KeyCode::Char(jobwin_glue::window_letter(c).unwrap_or(c)),
+            code => code,
+        };
+        match code {
+            KeyCode::Esc => {
+                self.close_quit_block();
+                self.guard_esc();
+            }
+            KeyCode::Char('w') if plain && self.any_listed() => {
+                self.close_quit_block();
+                self.open_job_list();
+            }
+            // either case (the Hangul layout has no capital): nothing else
+            // here uses the letter
+            KeyCode::Char('x' | 'X') if plain && key.kind == KeyEventKind::Press => {
+                let now = (self.mono)();
+                if self.quit_block.guard.is_some_and(|until| now < until) {
+                    self.guard_cancel_keys();
+                } else if let Refused::Quit { cd, ctx, .. } = refused {
+                    self.ask_cancel_all(cd, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The window of a refused quit or update; false when there is none.
+    pub(super) fn draw_quit_block(&self, frame: &mut Frame) -> bool {
+        let Some(refused) = self.quit_block.refused else {
+            return false;
+        };
+        let t = crate::i18n::t;
+        let (title, mut head, mut keys) = match refused {
+            Refused::Quit { cancel_all, .. } => {
+                let mut head = vec![t(
+                    "작업이 끝나면 hdir를 끝낼 수 있습니다",
+                    "hdir can quit after the jobs finish",
+                )];
+                if cancel_all {
+                    head.push(t(
+                        "취소하는 중: 멈추면 끝냅니다 (5초가 넘으면 다시 묻습니다)",
+                        "Cancelling: quits when they stop (asks again after 5 s)",
+                    ));
+                }
+                let all = t("X 모두 취소하고 끝내기", "X cancel all and quit");
+                (t("종료", "Quit"), head, vec![all])
+            }
+            Refused::Update => (
+                t("업데이트", "Update hdir"),
+                vec![t(
+                    "작업이 끝나면 업데이트할 수 있습니다",
+                    "hdir can update after the jobs finish",
+                )],
+                Vec::new(),
+            ),
+        };
+        keys.push(t("Esc 닫기", "Esc close"));
+        if self.any_listed() {
+            keys.push(t("w 작업 목록", "w jobs"));
+        } else {
+            // (a hung one may never end by itself)
+            head.push(match refused {
+                Refused::Quit { .. } => t(
+                    "하나씩 취소할 수 없는 작업입니다. 기다리거나 X를 누르세요",
+                    "These cannot be cancelled one by one. Wait, or press X",
+                ),
+                Refused::Update => t(
+                    "하나씩 취소할 수 없는 작업입니다. 기다리세요",
+                    "These cannot be cancelled one by one. Wait",
+                ),
+            });
+        }
+        head.push("");
+        let rows: Vec<String> = self.blockers().iter().map(blocker_line).collect();
+        // for a screen with no room for the window
+        let short = match refused {
+            Refused::Quit { .. } => t("작업 중 · Esc · X", "Busy · Esc · X"),
+            Refused::Update => t("작업 중 · Esc", "Busy · Esc"),
+        };
+        job_window::render_blockers(
+            frame,
+            frame.area(),
+            (title, short),
+            &head,
+            &rows,
+            &keys,
+            &self.theme,
+        );
+        true
+    }
+}
+
+fn blocker_line(b: &Blocker) -> String {
+    let t = crate::i18n::t;
+    let note = if b.cancelling {
+        t("취소 중…", "cancelling…")
+    } else if b.asking {
+        t("질문에 답을 기다림", "waits for an answer")
+    } else if b.waiting {
+        t("대기", "waiting")
+    } else if !b.cancellable {
+        t("취소할 수 없음", "cannot be cancelled")
+    } else {
+        ""
+    };
+    if note.is_empty() {
+        b.name.clone()
+    } else {
+        format!("{} · {note}", b.name)
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// As if every job had been asked to stop and had hung past the limit.
+    pub(super) fn give_up_on_jobs(&mut self) {
+        let long_ago = (self.mono)().checked_sub(STOP_LIMIT).unwrap();
+        for b in self.blockers() {
+            self.quit_block.stops.insert(b.id, long_ago);
+        }
+    }
+}

@@ -248,6 +248,19 @@ impl App {
         self.cleanup_rescan = false;
     }
 
+    /// Close the view; a move to the trash that runs goes on, and the status
+    /// line says so.
+    fn leave_cleanup(&mut self) {
+        self.close_cleanup();
+        if self.cleanup_delete.is_some() {
+            let keys = self.jobs_keys();
+            self.status = Some(crate::tr!(
+                "휴지통 이동은 계속됨 · 취소는 작업 창·목록({keys})에서 x·Del",
+                "Still moving to the trash · x/Del in the job window or list ({keys}) cancels"
+            ));
+        }
+    }
+
     pub(super) fn handle_cleanup_key(&mut self, key: KeyEvent) {
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
             && self.open_leader(&key, Context::Cleanup)
@@ -274,14 +287,11 @@ impl App {
         match out {
             Outcome::None => {}
             Outcome::Escape => {
-                if let Some(d) = &self.cleanup_delete {
-                    d.cancel();
-                    self.status = Some(t("취소 중…", "Cancelling…").into());
-                } else if !self.cleanup.as_mut().is_some_and(CleanupView::stop_rescan) {
-                    self.close_cleanup();
+                if !self.cleanup.as_mut().is_some_and(CleanupView::stop_rescan) {
+                    self.leave_cleanup();
                 }
             }
-            Outcome::Close => self.close_cleanup(),
+            Outcome::Close => self.leave_cleanup(),
             Outcome::Jump(path) => {
                 self.close_cleanup();
                 self.go_to_found(&path);

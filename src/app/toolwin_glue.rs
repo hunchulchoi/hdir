@@ -109,6 +109,7 @@ impl App {
         self.tool_window().is_some()
             && (self.pane_typing()
                 || self.cron_form.is_some()
+                || self.git_write.form.is_some()
                 || self.dialog.is_some()
                 || self.git.as_ref().is_some_and(GitPane::asks))
     }
@@ -119,6 +120,8 @@ impl App {
             && self.dialog.is_none()
             && !self.jobwin.is_open()
             && self.cron_form.is_none()
+            && self.git_write.form.is_none()
+            && !self.quit_block.is_open()
             && self.palette.is_none()
             && self.job_list.is_none()
     }

@@ -605,7 +605,11 @@ fn quitting_during_a_write_asks_first() {
         app.request_quit();
         assert!(app.running, "closed={closed}");
         let shown = screen(&mut app, 120, 24);
-        assert!(shown.contains("crontab에 쓰는 중"), "{shown}");
+        assert!(
+            shown.contains("작업이 끝나면 hdir를 끝낼 수 있습니다"),
+            "{shown}"
+        );
+        assert!(shown.contains("crontab 쓰기"), "{shown}");
         assert!(!shown.contains("secretCMD") || !closed, "{shown}");
     }
 }

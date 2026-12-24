@@ -884,3 +884,131 @@ fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
         }
     });
 }
+
+/// The Git window with something staged and the commit form open in it.
+fn commit_form() -> Env {
+    let mut e = env();
+    for args in [
+        &["config", "user.name", "t"][..],
+        &["config", "user.email", "t@t"],
+        &["add", "a.txt"],
+    ] {
+        crate::gitstat::testgit::git(e.src.path(), args);
+    }
+    e.app.git_writer = Some(Arc::new(crate::git_do::Writer::alone(Duration::from_secs(
+        3600,
+    ))));
+    draw_text(&mut e.app, 120, 40);
+    e.app.panel_action(Action::Git);
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Char('c'));
+    tick_until(&mut e.app, "the form", |a| a.git_write.form.is_some());
+    e
+}
+
+#[test]
+fn toolwin_the_commit_form_takes_every_key_and_esc_closes_it_first() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        let full = e.app.tool_full();
+        for key in [
+            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
+            KeyCode::Char('w'),
+            KeyCode::Char('/'),
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::F(3),
+        ] {
+            press(&mut e.app, key);
+            assert!(e.app.git_write.form.is_some(), "{key:?}");
+            assert!(
+                e.app.leader.is_none() && e.app.job_list.is_none(),
+                "{key:?}"
+            );
+            assert_eq!(e.app.tool_full(), full, "{key:?}");
+            assert_eq!(e.app.active, 0, "{key:?}");
+        }
+        e.app
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+        assert!(e.app.job_list.is_none(), "Alt+J");
+        let title = &e.app.git_write.form.as_ref().unwrap().form.draft().title;
+        assert!(title.starts_with("f\\w/"), "{title}");
+        press(&mut e.app, KeyCode::Esc);
+        // (a message that was typed is asked about before it is dropped)
+        if e.app.dialog.is_some() {
+            press(&mut e.app, KeyCode::Esc);
+        }
+        assert!(e.app.git_write.form.is_none() || e.app.dialog.is_none());
+        assert_eq!(e.app.tool_window(), Some(Kind::Git));
+        assert_eq!(e.app.tool_full(), full);
+    });
+}
+
+#[test]
+fn toolwin_terminal_work_waits_while_the_commit_form_is_open() {
+    with_lang(Lang::Ko, || {
+        let mut e = commit_form();
+        queue_terminal_work(&mut e.app);
+        assert_eq!(takes_the_terminal(&e.app), [false; 4]);
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.git_write.form.is_none());
+        assert_eq!(takes_the_terminal(&e.app), [true; 4]);
+    });
+}
+
+const REFUSED: &str = "작업이 끝나면 hdir를 끝낼 수 있습니다";
+
+#[test]
+fn toolwin_the_quit_windows_lie_over_a_modal_and_take_the_keys_first() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::Services, Kind::Monitor, Kind::DiskUsage] {
+            let (mut e, gate) = over_a_job(kind);
+            assert!(!e.app.tool_full(), "{kind:?}");
+            e.app.request_quit();
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains(REFUSED), "{kind:?}\n{text}");
+            queue_terminal_work(&mut e.app);
+            assert_eq!(takes_the_terminal(&e.app), [false; 4], "{kind:?}");
+            for c in ['f', '/', 'q', '\\'] {
+                press(&mut e.app, KeyCode::Char(c));
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {c}");
+                assert!(!e.app.tool_full(), "{kind:?} {c}");
+                assert_eq!(filter_of(&e.app, kind), "", "{kind:?} {c}");
+                assert!(e.app.job_list.is_none(), "{kind:?} {c}");
+            }
+            // the red question
+            advance(1000);
+            press(&mut e.app, KeyCode::Char('X'));
+            assert!(e.app.dialog.is_some(), "{kind:?}");
+            let text = draw_text(&mut e.app, 120, 40);
+            assert!(text.contains("모든 작업을 취소하고"), "{kind:?}\n{text}");
+            assert_eq!(takes_the_terminal(&e.app), [false; 4], "{kind:?}");
+            press(&mut e.app, KeyCode::Char('f'));
+            assert!(!e.app.tool_full() && e.app.dialog.is_some(), "{kind:?}");
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.dialog.is_none(), "{kind:?}");
+            assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
+            // the job keys are the refusal window's own
+            if draw_text(&mut e.app, 120, 40).contains(REFUSED) {
+                alt_j(&mut e.app);
+                assert!(e.app.job_list.is_some(), "{kind:?}");
+                assert!(
+                    !draw_text(&mut e.app, 120, 40).contains(REFUSED),
+                    "{kind:?}"
+                );
+                press(&mut e.app, KeyCode::Esc);
+            }
+            e.app.request_quit();
+            alt_j(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+            assert!(
+                !draw_text(&mut e.app, 120, 40).contains(REFUSED),
+                "{kind:?}"
+            );
+            drop(gate);
+        }
+    });
+}

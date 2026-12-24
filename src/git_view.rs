@@ -944,13 +944,21 @@ impl GitPane {
         self.order(&changed, true)
     }
 
+    /// `c`: read what a commit would hold, for its form.
+    fn commit(&self) -> Outcome {
+        match self.not_now() {
+            Some(why) => why,
+            None => Outcome::Write(Box::new(Order::commit(None))),
+        }
+    }
+
     /// Why nothing can be staged now: the list is not one of files to stage,
     /// or not what it says.
     fn not_now(&self) -> Option<Outcome> {
         if self.here().what != What::Changes {
             return Some(notice(
-                "stage는 변경 목록(g)에서만 됨",
-                "Staging only in the changes (g)",
+                "stage와 커밋은 변경 목록(g)에서만 됨",
+                "Staging and commits only in the changes (g)",
             ));
         }
         if self.writing.is_some() {
@@ -1005,6 +1013,7 @@ impl GitPane {
             folders: Vec::new(),
             downloads: 0,
             run: None,
+            commit: None,
         }))
     }
 
@@ -1136,6 +1145,7 @@ impl GitPane {
             }
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
             KeyCode::Char('a') | KeyCode::F(7) => self.stage_all(),
+            KeyCode::Char('c') => self.commit(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
@@ -1410,6 +1420,7 @@ impl GitPane {
             };
             items.insert(2, format!("t {verb}"));
             items.insert(3, format!("a {}", t("모두 stage", "stage all")));
+            items.insert(4, format!("c {}", t("커밋", "commit")));
             items.push(format!("e {}", t("편집", "edit")));
             if page.heading().is_some() {
                 items.remove(1);
