@@ -36,7 +36,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
         run: cargo fmt --check
-      # what is shipped for Linux has no window
+      # tests/shell_pwsh.rs skips itself without pwsh; here it must run
+      - name: pwsh is there
+        run: pwsh -NoProfile -Command 'exit 0'
+      # the packages for Linux are built without the gui feature: check both
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: clippy (gui)
