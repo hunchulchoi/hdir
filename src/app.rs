@@ -17000,6 +17000,7 @@ impl App {
             Vec::new()
         };
         let update_mark = self.update_mark();
+        let favorites = self.favorites.marks();
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -17038,6 +17039,7 @@ impl App {
                 self.settings.columns.get(self.panels[0].col_set),
                 self.settings.columns.get(self.panels[1].col_set),
             ],
+            favorites: Some(&favorites),
             third: (third_w > 0).then_some(ui::ThirdView {
                 width: third_w,
                 commands_only: quick || self.third_remote(),
@@ -17179,6 +17181,7 @@ impl App {
                     searching: find.searching,
                 });
             }
+            tree.favorites = favorites.clone();
             crate::tree::render(frame, tree, &self.theme, &hint, self.icons_on, &footer);
         } else if let Some(scr) = self.screen.as_mut().filter(|s| !s.is_modal()) {
             screen::render(frame, scr, &self.theme);
@@ -51126,6 +51129,9 @@ mod tests {
 
     #[path = "cloud_preview_tests.rs"]
     mod cloud_preview;
+
+    #[path = "fav_mark_tests.rs"]
+    mod fav_mark;
 
     #[path = "fail_tests.rs"]
     mod failed_work;

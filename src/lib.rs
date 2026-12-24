@@ -43,6 +43,7 @@ pub mod du_view;
 pub mod editor;
 pub mod fail_box;
 pub mod failure_log;
+pub mod favmark;
 pub mod feed;
 pub mod fetcher;
 pub mod follow;
