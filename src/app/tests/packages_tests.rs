@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::i18n::{Lang, with_lang};
+use crate::packages::Manager;
 use crate::packages_run::fake::Fake as FakeBrew;
 use crate::testutil::FakeStreamCmd;
 
@@ -1137,7 +1138,6 @@ fn packages_i_types_a_line_and_only_enter_searches() {
         // letters of commands, Hangul and the leader key are text
         keys(&mut app, "u d\\ㅇ한");
         assert!(app.hangul_notice.is_none() && app.leader.is_none());
-        std::thread::sleep(Duration::from_millis(20));
         app.tick();
         assert!(searches(&fake).is_empty() && !asking(&app));
         let text = draw_text(&mut app, 80, 24);
@@ -1526,4 +1526,113 @@ fn packages_an_install_on_a_server_names_it_and_without_a_terminal_is_copied() {
         );
         assert!(shell.log().is_empty() && !app.has_pending_run());
     });
+}
+
+/// A paste arrives as keys read in a burst: its line break ends nothing and
+/// what follows it is dropped. In raw mode a line feed is Ctrl+J.
+#[test]
+fn packages_a_pasted_line_break_neither_searches_nor_runs_the_rest() {
+    with_lang(Lang::Ko, || {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let feed = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for line_break in [enter, feed] {
+            let (fake, shell, _t, mut app) = searching();
+            press(&mut app, KeyCode::Char('i'));
+            let asked = fake.asked();
+            app.burst = true;
+            keys(&mut app, "rip");
+            app.handle_key(line_break);
+            keys(&mut app, "rm\\x I");
+            app.handle_key(line_break);
+            // the tail of a paste may be read on its own
+            app.burst = false;
+            keys(&mut app, "r");
+            assert_eq!(fake.asked(), asked, "{line_break:?}");
+            assert!(app.packages.is_some() && app.leader.is_none() && !asking(&app));
+            assert!(draw_text(&mut app, 80, 24).contains("검색: rip_"));
+            later();
+            press(&mut app, KeyCode::Enter);
+            answered(&mut app);
+            assert_eq!(found(&app).len(), 3);
+            assert!(shell.log().is_empty());
+        }
+    });
+}
+
+#[test]
+fn packages_r_and_m_wait_for_a_search() {
+    use std::sync::atomic::Ordering::SeqCst;
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        *fake.managers.lock().unwrap() = Ok(vec![Manager::Brew, Manager::Apt]);
+        press(&mut app, KeyCode::Char('r'));
+        read(&mut app);
+        for searched_before in [false, true] {
+            if searched_before {
+                search_for(&mut app, "");
+            }
+            fake.hold.store(true, SeqCst);
+            press(&mut app, KeyCode::Char('i'));
+            if !searched_before {
+                keys(&mut app, "rip");
+            }
+            press(&mut app, KeyCode::Enter);
+            for c in ['r', 'm'] {
+                press(&mut app, KeyCode::Char(c));
+                assert!(pane(&app).searching() && !pane(&app).loading(), "{c}");
+                line(&draw_text(&mut app, 80, 24), "검색 중 (Esc 취소)");
+            }
+            fake.hold.store(false, SeqCst);
+            answered(&mut app);
+        }
+    });
+}
+
+#[test]
+fn packages_installed_is_what_the_search_found_not_the_version_of_the_list() {
+    with_lang(Lang::Ko, || {
+        let fake = FakeBrew::brew(&[("noversion", ""), ("gone", "9.9")], &[]);
+        *fake.found.lock().unwrap() = out(0, "gone\nnoversion\n", "");
+        *fake.listed.lock().unwrap() = "noversion\n".into();
+        let (_f, _s, _t, mut app) = changing_with(fake);
+        search_for(&mut app, "o");
+        let text = draw_text(&mut app, 80, 24);
+        assert!(line(&text, "noversion").contains(" 예 "), "{text}");
+        assert!(line(&text, "gone").contains("아니오"), "{text}");
+        assert!(!text.contains("9.9"), "{text}");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        ask(&mut app, 'I');
+        let text = draw_text(&mut app, 80, 24);
+        line(&text, "$ brew install --formula -- gone");
+        line(&text, "이미 설치되어 뺌: noversion");
+    });
+}
+
+#[test]
+fn packages_chosen_rows_the_filter_hides_are_counted_in_the_title() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = searching();
+        for results in [false, true] {
+            if results {
+                search_for(&mut app, "rip");
+            }
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::Char(' '));
+            let title = |app: &App| crate::packages_view::title_text(pane(app), 200);
+            assert!(!title(&app).contains("숨김"), "{}", title(&app));
+            keys(&mut app, "/zzz");
+            assert!(title(&app).contains("선택 2, 숨김 2"), "{}", title(&app));
+            press(&mut app, KeyCode::Esc);
+        }
+    });
+}
+
+#[test]
+fn packages_backspace_on_an_empty_search_line_keeps_it_open() {
+    let (_f, _s, _t, mut app) = searching();
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Backspace);
+    keys(&mut app, "r");
+    assert!(pane(&app).typing() && !pane(&app).loading());
 }

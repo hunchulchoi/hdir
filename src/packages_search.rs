@@ -222,6 +222,7 @@ pub fn order(found: Vec<Found>, text: &str) -> Results {
     let all = found.len();
     if all > MAX_FOUND {
         found.truncate(MAX_FOUND);
+        found.shrink_to_fit();
         notes.push(crate::tr!(
             "{all}개 중 {MAX_FOUND}개만 표시: 검색어를 더 입력하세요",
             "Showing {MAX_FOUND} of {all}: type more to narrow it down"
@@ -468,6 +469,7 @@ dtc.aarch64: Device Tree Compiler\n";
         let r = order(all, "tree");
         assert_eq!(r.found.len(), MAX_FOUND);
         assert_eq!(r.total, MAX_FOUND + 6);
+        assert!(r.found.capacity() < r.total, "the rest is let go");
         assert_eq!(r.found[0].id, "tree");
         assert_eq!(r.notes.len(), 1);
     }

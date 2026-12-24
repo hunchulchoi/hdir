@@ -123,7 +123,9 @@ struct Searched {
     total: usize,
     notes: Vec<String>,
     error: Option<String>,
-    /// What is installed could not be read.
+    /// What the search found to be installed.
+    there: HashSet<Id>,
+    /// What is installed could not be read, or not all of it.
     unknown: bool,
     rows: Vec<Package>,
     selected: HashSet<Id>,
@@ -131,6 +133,26 @@ struct Searched {
     cursor: usize,
     top: usize,
     details: bool,
+}
+
+/// Whether a found package is installed, as the search saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum There {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl Searched {
+    fn there(&self, p: &Package) -> There {
+        if self.there.contains(&id_of(p)) {
+            There::Yes
+        } else if self.unknown {
+            There::Unknown
+        } else {
+            There::No
+        }
+    }
 }
 
 /// Which package: the manager's own name for it, and what it is.
@@ -359,6 +381,7 @@ impl PackagesPane {
                 total: 0,
                 notes: Vec::new(),
                 error: None,
+                there: HashSet::new(),
                 unknown: false,
                 rows: std::mem::take(&mut self.rows),
                 selected: std::mem::take(&mut self.selected),
@@ -368,6 +391,13 @@ impl PackagesPane {
                 details: self.details,
             },
         };
+        aside.there = results
+            .found
+            .iter()
+            .filter(|f| f.installed)
+            .map(|f| (f.kind, f.id.clone()))
+            .collect();
+        // only what to write for an installed one
         let versions: HashMap<Id, &str> = aside
             .rows
             .iter()
@@ -377,11 +407,8 @@ impl PackagesPane {
             .found
             .into_iter()
             .map(|f| {
-                let installed = match versions.get(&(f.kind, f.id.clone())) {
-                    Some(version) => (*version).to_string(),
-                    None if f.installed => t("예", "yes").into(),
-                    None => String::new(),
-                };
+                let version = versions.get(&(f.kind, f.id.clone()));
+                let installed = version.map_or_else(String::new, |v| (*v).to_string());
                 Package {
                     name: f.name,
                     id: f.id,
@@ -427,6 +454,11 @@ impl PackagesPane {
         self.typing = false;
         self.hush();
         self.rebuild(None);
+    }
+
+    /// The search is being typed.
+    pub fn search_line(&self) -> bool {
+        self.prompt.is_some()
     }
 
     pub fn searching(&self) -> bool {
@@ -485,11 +517,10 @@ impl PackagesPane {
         if verb != Verb::Install && self.not_in_results() {
             return;
         }
-        self.hush();
-        if self.searching.is_some() {
-            self.said = vec![t("검색 중 (Esc 취소)", "Searching (Esc cancels)").into()];
+        if self.wait_for_search() {
             return;
         }
+        self.hush();
         if verb == Verb::Install && self.searched.is_none() {
             let how = t(
                 "설치는 i로 검색한 결과에서 I",
@@ -522,9 +553,11 @@ impl PackagesPane {
                 return;
             }
         }
-        if verb == Verb::Install {
+        if let Some(found) = &self.searched
+            && verb == Verb::Install
+        {
             upgraded.retain(|p| {
-                let there = !p.installed.is_empty();
+                let there = found.there(p) == There::Yes;
                 if there {
                     current.push(p.id.clone());
                 }
@@ -684,12 +717,21 @@ impl PackagesPane {
         self.held_back = false;
     }
 
+    /// Only Esc ends a search: its results would land on another list.
+    fn wait_for_search(&mut self) -> bool {
+        if self.searching.is_none() {
+            return false;
+        }
+        self.hush();
+        self.said = vec![t("검색 중 (Esc 취소)", "Searching (Esc cancels)").into()];
+        true
+    }
+
     /// Read again, unless a reading is on its way.
     fn reload(&mut self) {
-        if self.not_in_results() {
+        if self.wait_for_search() || self.not_in_results() {
             return;
         }
-        self.searching = None;
         // what waits to be asked was made from the list that goes
         self.working = None;
         self.ready = None;
@@ -700,10 +742,9 @@ impl PackagesPane {
     }
 
     fn next_manager(&mut self) {
-        if self.not_in_results() || !self.several() {
+        if self.wait_for_search() || self.not_in_results() || !self.several() {
             return;
         }
-        self.searching = None;
         let at = self.managers.iter().position(|&m| Some(m) == self.manager);
         self.manager = Some(self.managers[(at.unwrap_or(0) + 1) % self.managers.len()]);
         self.clear_list();
@@ -763,6 +804,13 @@ impl PackagesPane {
     pub fn selected_count(&self) -> usize {
         let marked = |p: &&Package| self.selected.contains(&id_of(p));
         self.rows.iter().filter(marked).count()
+    }
+
+    /// How many of the marked rows the filter does not show.
+    pub fn hidden_selected_count(&self) -> usize {
+        let marked = |p: &Package| self.selected.contains(&id_of(p));
+        let shown = self.order.iter().filter(|&&i| marked(&self.rows[i]));
+        self.selected_count() - shown.count()
     }
 
     pub fn current(&self) -> Option<&Package> {
@@ -916,10 +964,9 @@ impl PackagesPane {
                     self.search(text);
                 }
             }
+            // only Esc and Enter close it: what is typed next is not a key
             KeyCode::Backspace => {
-                if text.pop().is_none() {
-                    self.prompt = None;
-                }
+                text.pop();
             }
             KeyCode::Char(c) if plain && !c.is_control() => text.push(c),
             // Ctrl and F keys act
@@ -1143,7 +1190,11 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
     }
     let n = p.selected_count();
     if n > 0 {
-        parts.push(crate::tr!("선택 {n}", "{n} selected"));
+        let hidden = p.hidden_selected_count();
+        parts.push(match hidden {
+            0 => crate::tr!("선택 {n}", "{n} selected"),
+            _ => crate::tr!("선택 {n}, 숨김 {hidden}", "{n} selected, {hidden} hidden"),
+        });
     }
     if !p.filter.is_empty() {
         let filter = sanitize(&p.filter);
@@ -1290,13 +1341,19 @@ fn found_cols(width: usize) -> (usize, usize, usize) {
     (name, installed, rest - name - installed)
 }
 
-/// A row of the results; `unknown`: what is installed was not read.
-fn found_row(p: &Package, selected: bool, unknown: bool, width: usize) -> String {
-    let installed = match p.installed.as_str() {
-        "" if unknown => "?",
-        "" => t("아니오", "no"),
-        version => version,
-    };
+/// What "installed" says of a found package: its version where one is
+/// known.
+fn there_text(p: &Package, there: There) -> &str {
+    match there {
+        There::Yes if !p.installed.is_empty() => &p.installed,
+        There::Yes => t("예", "yes"),
+        There::No => t("아니오", "no"),
+        There::Unknown => "?",
+    }
+}
+
+fn found_row(p: &Package, selected: bool, there: There, width: usize) -> String {
+    let installed = there_text(p, there);
     let mark = if selected { '*' } else { ' ' };
     let cells = [
         p.name.as_str(),
@@ -1369,11 +1426,10 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
 }
 
 /// What a search tells of a package.
-fn found_lines(p: &Package, unknown: bool, width: usize) -> Vec<String> {
-    let installed = match p.installed.as_str() {
-        "" if unknown => t("알 수 없음", "unknown").into(),
-        "" => t("아니오", "no").into(),
-        version => sanitize(version),
+fn found_lines(p: &Package, there: There, width: usize) -> Vec<String> {
+    let installed = match there {
+        There::Unknown => t("알 수 없음", "unknown").into(),
+        _ => sanitize(there_text(p, there)),
     };
     let usable = if p.usable {
         t("예", "yes")
@@ -1491,7 +1547,6 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         .map(|(n, warns)| text_line(n, if *warns { warning } else { base }))
         .collect();
     let results = pane.searched.is_some();
-    let unknown = pane.searched.as_ref().is_some_and(|s| s.unknown);
     let (third, cols) = if results {
         (t("설명", "Description"), found_cols(w))
     } else {
@@ -1510,8 +1565,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     let mut body = room.saturating_sub(lines.len());
     let details = match pane.current() {
         Some(p) if pane.details => {
-            let mut d = if results {
-                found_lines(p, unknown, w)
+            let mut d = if let Some(found) = &pane.searched {
+                found_lines(p, found.there(p), w)
             } else {
                 detail_lines(p, pane.checked, pane.held_back, w)
             };
@@ -1535,21 +1590,21 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let p = &pane.rows[pane.order[pos]];
         let selected = pane.selected.contains(&id_of(p));
+        let there = pane.searched.as_ref().map(|s| s.there(p));
         let style = if pos == pane.cursor {
             Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
         } else if selected {
             base.fg(theme.selected)
         } else if !p.usable {
             base.fg(theme.hidden)
-        } else if p.available.is_some() || (results && !p.installed.is_empty()) {
+        } else if p.available.is_some() || there == Some(There::Yes) {
             base.fg(theme.exec)
         } else {
             base
         };
-        let text = if results {
-            found_row(p, selected, unknown, w)
-        } else {
-            row_text(p, selected, pane.checked && !pane.held_back, w)
+        let text = match there {
+            Some(there) => found_row(p, selected, there, w),
+            None => row_text(p, selected, pane.checked && !pane.held_back, w),
         };
         lines.push(Line::styled(text, style));
     }
