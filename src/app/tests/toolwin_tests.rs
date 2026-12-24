@@ -822,7 +822,7 @@ fn queue_terminal_work(app: &mut App) {
         listed: true,
     });
     app.pending_shell = Some(ShellJob {
-        cmd: "ls".into(),
+        cmd: Some("ls".into()),
         cwd: cwd.clone(),
         session: None,
     });

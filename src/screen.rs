@@ -604,6 +604,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::OpenIde => ("현재 폴더를 IDE로 열기", "Open folder in IDE"),
         Action::OpenTerminal => ("현재 폴더로 새 터미널 열기", "Open new terminal here"),
+        Action::Subshell => (
+            "현재 폴더에서 내 셸 열기 (exit로 돌아옴)",
+            "Open a shell here (exit comes back)",
+        ),
         Action::CopyPathMenu => (
             "경로 복사 메뉴 (절대·상대·이름·원격)",
             "Copy path menu (absolute, relative, name, remote)",

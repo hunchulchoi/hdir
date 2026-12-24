@@ -192,6 +192,9 @@ pub enum Action {
     OpenIde,
     /// Open a new terminal window at the active panel's folder.
     OpenTerminal,
+    /// The user's own shell in the active panel's folder, in this terminal;
+    /// `exit` comes back.
+    Subshell,
     /// Open a menu to copy paths in another format (absolute, relative, name, remote host:/path) and separator.
     CopyPathMenu,
     /// Folder compare: plan a copy to the right / to the left, skip a row,

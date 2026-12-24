@@ -50,7 +50,7 @@ pub fn offer(action: Action) -> Offer {
         | SystemMonitor | Docker | Services | Cron | Git | FailureLog | CycleColumns | CopyPath
         | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
         | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList
-        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu
+        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell | CopyPathMenu
         | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
@@ -94,6 +94,7 @@ pub const ORDER: &[Action] = &{
         CompareChecksum,
         OpenIde,
         OpenTerminal,
+        Subshell,
         CopyPathMenu,
         MultiRename,
         // selecting
@@ -580,6 +581,7 @@ mod tests {
             CompareChecksum,
             OpenIde,
             OpenTerminal,
+            Subshell,
             CopyPathMenu,
             DirToRight,
             DirToLeft,

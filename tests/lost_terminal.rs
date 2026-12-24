@@ -156,6 +156,11 @@ fn spawn(mut cmd: Command, ignore_hup: bool) -> Pty {
                 libc::SIG_DFL
             };
             libc::signal(libc::SIGHUP, hup);
+            // a test run in the background of a script inherits these ignored,
+            // and hdir and its shell keep what they inherit
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
             Ok(())
         });
     }
@@ -1296,4 +1301,315 @@ fn a_config_folder_that_does_not_answer_does_not_keep_hdir_from_starting() {
     }
     let all = std::fs::read_dir(home.path(".config/hdir")).unwrap();
     assert_eq!(all.count(), 4, "nothing else was written");
+}
+
+// ---- HDIR-349: a shell that has the terminal for a while ----
+
+/// `\ !` typed on hdir's screen; `after` comes in the same write as the `!`.
+fn open_the_shell(p: &mut Pty, after: &[u8]) {
+    p.send(b"\\");
+    p.wait_text("Shell here");
+    p.send(&[b"!", after].concat());
+}
+
+/// hdir with `shell` as the person's shell, the shell opened.
+fn open_shell(home: &Home, shell: &Path, ignore_hup: bool) -> Pty {
+    let mut cmd = home.hdir("cwd");
+    cmd.env("SHELL", shell);
+    let mut p = spawn(cmd, ignore_hup).drawn();
+    open_the_shell(&mut p, b"");
+    p
+}
+
+/// A script that waits for the file `go` (a minute at most: nothing is left
+/// behind by a test that fails).
+fn until_go(home: &Home) -> String {
+    format!(
+        "n=0; while [ ! -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done",
+        home.path("go").display()
+    )
+}
+
+fn create(home: &Home, name: &str) {
+    std::fs::write(home.path(name), "").unwrap();
+}
+
+/// hdir's screen is drawn again after the shell's banner.
+fn back(p: &mut Pty) {
+    p.wait_for("hdir's screen again", |p| {
+        let seen = String::from_utf8_lossy(&p.seen);
+        seen.rsplit_once("comes back")
+            .is_some_and(|(_, after)| after.contains(DRAWN))
+    });
+}
+
+/// Back on hdir's screen, alive and answering: then quit.
+fn quits_after_the_shell(p: &mut Pty, home: &Home) {
+    back(p);
+    assert!(p.running(), "ended with the shell");
+    p.send(b"q");
+    p.ended_cleanly(home);
+}
+
+#[test]
+fn a_shell_gets_the_folder_and_its_mark_and_hdir_comes_back() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "printf '%s|%s' \"$HDIR_SUBSHELL\" \"$(pwd)\" > '{}'; exit 3",
+            home.path("told").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    quits_after_the_shell(&mut p, &home);
+    let told = std::fs::read_to_string(home.path("told")).unwrap();
+    assert!(told.starts_with("1|"), "{told}");
+    assert!(told.ends_with("/work"), "{told}");
+}
+
+/// An interactive shell makes itself the foreground group; one that is killed
+/// leaves it so, and hdir must take the terminal back.
+#[test]
+fn a_shell_that_is_killed_leaves_the_terminal_to_hdir() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        "exec /bin/bash --norc --noprofile -i -c 'kill -9 $$'",
+    );
+    let mut p = open_shell(&home, &shell, false);
+    quits_after_the_shell(&mut p, &home);
+}
+
+/// A real interactive bash at its prompt.
+fn bash_prompt(home: &Home) -> Pty {
+    for rc in [".bash_profile", ".bashrc"] {
+        std::fs::write(home.path(rc), "PS1='sub$ '\n").unwrap();
+    }
+    let mut p = open_shell(home, Path::new("/bin/bash"), false);
+    p.wait_text("sub$ ");
+    p
+}
+
+#[test]
+fn ctrl_c_and_ctrl_z_belong_to_the_shell() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    let mut p = bash_prompt(&home);
+    // each waits for output, which the echo of what was typed is not
+    p.send(b"sh -c 'echo rea''dy1; exec sleep 100'\r");
+    p.wait_text("ready1");
+    p.send(b"\x03");
+    p.send(b"echo do''ne1\r");
+    p.wait_text("done1");
+    p.send(
+        b"sh -c 'trap \"echo co''nt; exit\" CONT; echo rea''dy2; while :; do sleep 0.1; done'\r",
+    );
+    p.wait_text("ready2");
+    p.send(b"\x1a");
+    p.wait_text("Stopped");
+    assert!(p.running(), "hdir ended");
+    // said once it has the terminal again
+    p.send(b"fg\r");
+    p.wait_text("cont\r");
+    p.send(b"sh -c 'echo rea''dy3; exec sleep 100'\r");
+    p.wait_text("ready3");
+    p.send(b"\x1c");
+    p.send(b"echo do''ne2\r");
+    p.wait_text("done2");
+    p.send(b"exit\r");
+    quits_after_the_shell(&mut p, &home);
+}
+
+/// Nothing above hdir's shell could bring a stopped one back.
+#[test]
+fn a_shell_that_suspends_itself_goes_on() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    let mut p = bash_prompt(&home);
+    p.send(b"suspend -f\r");
+    p.send(b"echo do''ne1\r");
+    p.wait_text("done1");
+    p.send(b"exit\r");
+    quits_after_the_shell(&mut p, &home);
+}
+
+/// Stopped from elsewhere while one of its jobs has the terminal (an editor
+/// in the shell), the shell is continued and the job keeps the keys.
+#[test]
+fn a_stopped_shell_does_not_take_the_terminal_from_its_job() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    // the job stops its own shell and speaks once that one goes on
+    let job = home.script(
+        "job",
+        "kill -STOP $PPID; \
+         while ps -o state= -p $PPID | grep -q T; do sleep 0.05; done; \
+         echo rea''dy; read line; echo got-$line",
+    );
+    let mut p = bash_prompt(&home);
+    p.send(format!("{}\r", job.display()).as_bytes());
+    p.wait_text("ready");
+    p.send(b"ping\r");
+    p.wait_text("got-ping");
+    p.send(b"exit\r");
+    quits_after_the_shell(&mut p, &home);
+}
+
+#[test]
+fn a_shell_that_stops_itself_again_and_again_goes_on() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "kill -STOP $$; kill -STOP $$; kill -STOP $$; : > '{}'",
+            home.path("done").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    quits_after_the_shell(&mut p, &home);
+    assert!(home.path("done").exists());
+}
+
+/// A shell without job control shares hdir's group: a Ctrl+Z reaches both,
+/// and hdir must not be stopped with it. hdir runs here as the job of a shell
+/// (its group is not orphaned, where a stop would be dropped).
+#[test]
+fn ctrl_z_in_a_shell_without_job_control_stops_nothing_for_good() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "trap ': > \"{}\"' CONT; printf shell-is-on; {}; : > '{}'",
+            home.path("continued").display(),
+            until_go(&home),
+            home.path("done").display()
+        ),
+    );
+    let mut cmd = Command::new("/bin/bash");
+    home.env(&mut cmd);
+    cmd.env("SHELL", shell)
+        .args(["--norc", "--noprofile", "-c"])
+        .args(["set -m; \"$@\"; echo wrapper-said-$?; exit 0", "wrapper"])
+        .arg(env!("CARGO_BIN_EXE_hdir"))
+        .arg("--cwd-file")
+        .arg(home.path("cwd"))
+        .arg(home.path("work"));
+    let mut p = spawn(cmd, false).drawn();
+    open_the_shell(&mut p, b"");
+    p.wait_text("shell-is-on");
+    p.send(b"\x1a");
+    p.wait_for("the shell continued", |_| home.path("continued").exists());
+    create(&home, "go");
+    back(&mut p);
+    assert!(home.path("done").exists());
+    p.send(b"q");
+    // the first status the shell above hears of is that of the end
+    p.wait_text("wrapper-said-0");
+    assert!(!String::from_utf8_lossy(&p.seen).contains("wrapper-said-1"));
+}
+
+/// Ignored when hdir started, it stays ignored in the shell.
+#[test]
+fn an_ignored_sigquit_stays_ignored_in_the_shell() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!("kill -QUIT $$; : > '{}'", home.path("survived").display()),
+    );
+    let mut cmd = Command::new("/bin/sh");
+    home.env(&mut cmd);
+    cmd.env("SHELL", shell)
+        .args(["-c", "trap '' QUIT; exec \"$@\"", "wrapper"])
+        .arg(env!("CARGO_BIN_EXE_hdir"))
+        .arg("--cwd-file")
+        .arg(home.path("cwd"))
+        .arg(home.path("work"));
+    let mut p = spawn(cmd, false).drawn();
+    open_the_shell(&mut p, b"");
+    quits_after_the_shell(&mut p, &home);
+    assert!(home.path("survived").exists());
+}
+
+/// What is typed or pasted beyond `exit` is not hdir's to run.
+#[test]
+fn what_follows_exit_does_not_reach_hdir() {
+    let home = Home::new();
+    let shell = home.script("shell-here", "printf shell-is-on; read line");
+    let mut p = open_shell(&home, &shell, false);
+    p.wait_text("shell-is-on");
+    // `q` would quit (no question is asked here)
+    p.send(b"exit\rq");
+    stays_after_the_shell(&mut p, &home);
+}
+
+/// Nor is what was typed ahead before the shell was up.
+#[test]
+fn what_is_typed_ahead_of_the_shell_does_not_reach_hdir() {
+    let home = Home::new();
+    let shell = home.script("shell-here", ":");
+    let mut p = start_with(&home, &shell);
+    open_the_shell(&mut p, b"q");
+    stays_after_the_shell(&mut p, &home);
+}
+
+fn start_with(home: &Home, shell: &Path) -> Pty {
+    let mut cmd = home.hdir("cwd");
+    cmd.env("SHELL", shell);
+    spawn(cmd, false).drawn()
+}
+
+/// Back, and still there a while later: then quit.
+fn stays_after_the_shell(p: &mut Pty, home: &Home) {
+    back(p);
+    // there is nothing to wait for: a key that got through would end it
+    p.drain(Duration::from_secs(1));
+    assert!(p.running(), "a key meant for the shell reached hdir");
+    p.send(b"q");
+    p.ended_cleanly(home);
+}
+
+#[test]
+fn a_sigterm_during_a_shell_ends_hdir_after_it() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!(
+            "printf shell-is-on; {}; : > '{}'",
+            until_go(&home),
+            home.path("shell-ended").display()
+        ),
+    );
+    let mut p = open_shell(&home, &shell, false);
+    p.wait_text("shell-is-on");
+    p.signal(libc::SIGTERM);
+    create(&home, "go");
+    p.ended_cleanly(&home);
+    assert!(home.path("shell-ended").exists(), "the shell was cut short");
+}
+
+#[test]
+fn a_terminal_closed_under_a_shell_ends_hdir_after_it() {
+    let home = Home::new();
+    let shell = home.script(
+        "shell-here",
+        &format!("trap '' HUP; printf shell-is-on; {}", until_go(&home)),
+    );
+    let mut p = open_shell(&home, &shell, true);
+    p.wait_text("shell-is-on");
+    p.close();
+    create(&home, "go");
+    p.ended_cleanly(&home);
 }

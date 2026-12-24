@@ -128,7 +128,7 @@ pub fn program_name(command: &str) -> String {
 }
 
 /// A name ending in one of these is given a secret.
-const SECRET_ENDS: [&str; 14] = [
+const SECRET_ENDS: [&str; 17] = [
     "pass",
     "passwd",
     "password",
@@ -140,8 +140,11 @@ const SECRET_ENDS: [&str; 14] = [
     "api_key",
     "api-key",
     "access_key",
+    "access-key",
     "secret_key",
+    "secret-key",
     "private_key",
+    "private-key",
     "authorization",
 ];
 const MASK: &str = "***";
@@ -1698,6 +1701,7 @@ mod tests {
             ),
             // ssh and rsync
             ("SSHPASS=s3cret rsync -a a b", "SSHPASS=*** rsync -a a b"),
+            ("--secret-key s3cret failed", "--secret-key *** failed"),
             (
                 "password: s3cret, open failed (os error 5)",
                 "password: ***, open failed (os error 5)",
