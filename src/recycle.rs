@@ -118,14 +118,14 @@ impl Limit {
     }
 }
 
-/// What goes into the bins in one go: more than one takes would push the
-/// first ones out again.
+/// What goes into the bins in one go, in one call or several: more than one
+/// takes would push the first ones out again.
 #[derive(Default)]
-struct Load(HashMap<String, u64>);
+pub struct Load(HashMap<String, u64>);
 
 impl Load {
     /// Does the item at `path` go in with the others?
-    fn add(&mut self, path: &Path, limit: Limit) -> Result<(), String> {
+    pub fn add(&mut self, path: &Path, limit: Limit) -> Result<(), String> {
         let size = size_until(path, limit.bytes)?;
         if size >= limit.bytes {
             return Err(crate::tr!(
@@ -151,11 +151,11 @@ impl Load {
 /// and with the `limit` of the bin there. An answer for each.
 fn what_fits(
     paths: &[PathBuf],
+    load: &mut Load,
     exact: impl Fn(&Path) -> Result<PathBuf, String>,
     limit: impl Fn(&Path) -> Result<Limit, String>,
     shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
-    let mut load = Load::default();
     let checked = paths.iter().map(|path| {
         let path = exact(path)?;
         load.add(&path, limit(&path)?)?;
@@ -317,7 +317,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Limit, Watch, all, for_the_shell, no_device, what_fits};
+    use super::{Fate, Limit, Load, Watch, all, for_the_shell, no_device, what_fits};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
@@ -470,8 +470,12 @@ mod win {
 
     /// Move each of `paths` to the Recycle Bin. What cannot go there is not
     /// deleted. Blocking.
-    pub fn recycle(paths: &[PathBuf]) -> Vec<(PathBuf, std::result::Result<(), String>)> {
-        what_fits(paths, exact, limit, recycle_exact)
+    /// `load`: what went before in the same run.
+    pub fn recycle(
+        paths: &[PathBuf],
+        load: &mut Load,
+    ) -> Vec<(PathBuf, std::result::Result<(), String>)> {
+        what_fits(paths, load, exact, limit, recycle_exact)
     }
 
     /// How many bytes the bin for `path` takes. Windows notes it for the user
@@ -722,15 +726,34 @@ mod tests {
             assert_eq!(got, ["a", "c", "d"].map(on));
             vec![Ok(()); 3]
         };
-        let done = what_fits(&paths, |path| Ok(path.into()), limit, shell);
+        let mut load = Load::default();
+        let done = what_fits(&paths, &mut load, |path| Ok(path.into()), limit, shell);
         let ok: Vec<bool> = done.iter().map(|(_, result)| result.is_ok()).collect();
         // (with `e` it would be just the limit)
         assert_eq!(ok, [true, false, true, true, false]);
         assert!(done[1].1.as_ref().unwrap_err().contains("함께 지우는"));
+        // and with what went in the call before
+        let shell = |got: &[PathBuf]| vec![Ok(()); got.len()];
+        let one = &paths[4..];
+        let done = what_fits(one, &mut load, |path| Ok(path.into()), limit, shell);
+        assert!(done[0].1.is_err());
+        let done = what_fits(
+            one,
+            &mut Load::default(),
+            |path| Ok(path.into()),
+            limit,
+            shell,
+        );
+        assert_eq!(done[0].1, Ok(()));
         // no limit at all: nothing goes
         let none = |_: &Path| Err("not known".to_string());
-        let shell = |got: &[PathBuf]| vec![Ok(()); got.len()];
-        let done = what_fits(&paths, |path| Ok(path.into()), none, shell);
+        let done = what_fits(
+            &paths,
+            &mut Load::default(),
+            |path| Ok(path.into()),
+            none,
+            shell,
+        );
         assert!(done.iter().all(|(_, result)| result.is_err()));
     }
 
@@ -751,7 +774,13 @@ mod tests {
             assert_eq!(got, ["a", "b", "used"].map(on));
             vec![Ok(()), Ok(()), Err("in use".into())]
         };
-        let done = what_fits(&paths, exact, |_| Ok(takes(100)), shell);
+        let done = what_fits(
+            &paths,
+            &mut Load::default(),
+            exact,
+            |_| Ok(takes(100)),
+            shell,
+        );
         assert!(done.iter().map(|(path, _)| path).eq(&paths));
         let of = |i: usize| done[i].1.as_ref().map_err(String::as_str);
         assert_eq!((of(0), of(3)), (Ok(&()), Ok(&())));
@@ -968,7 +997,10 @@ mod tests {
         #[cfg(windows)]
         {
             let tmp = tempfile::tempdir().unwrap();
-            let done = win::recycle(&[tmp.path().join("nul"), tmp.path().join("con.txt")]);
+            let done = win::recycle(
+                &[tmp.path().join("nul"), tmp.path().join("con.txt")],
+                &mut Load::default(),
+            );
             assert!(done.iter().all(|(_, r)| r.is_err()), "{done:?}");
         }
     }

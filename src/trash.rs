@@ -130,6 +130,16 @@ pub struct PurgeReport {
 pub trait TrashBackend: Send + Sync {
     /// Move `paths` to the OS trash; one result per path.
     fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)>;
+    /// The same for a run that deletes in several calls: `load` is what went
+    /// in the ones before, so that the last do not push the first ones out
+    /// (only the bin of Windows has a limit).
+    fn delete_after(
+        &self,
+        paths: &[PathBuf],
+        _load: &mut crate::recycle::Load,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        self.delete(paths)
+    }
     /// Newest first. Only meaningful when [`supports_view`](Self::supports_view).
     fn list(&self) -> Result<Vec<TrashEntry>, String>;
     /// Cheap identity listing (no per-entry metadata), for matching only.
@@ -648,9 +658,18 @@ impl TrashBackend for SystemTrash {
         // not by the `trash` crate: where there is no bin, the Shell deletes
         // for good that way, and says that all went well
         #[cfg(windows)]
-        return crate::recycle::recycle(paths);
+        return self.delete_after(paths, &mut Default::default());
         #[cfg(not(windows))]
         delete_with(paths, to_the_trash, |p| to_the_trash(&[p.to_path_buf()]))
+    }
+
+    #[cfg(windows)]
+    fn delete_after(
+        &self,
+        paths: &[PathBuf],
+        load: &mut crate::recycle::Load,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        crate::recycle::recycle(paths, load)
     }
 
     #[cfg(target_os = "linux")]
