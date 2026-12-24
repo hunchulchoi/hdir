@@ -74,7 +74,8 @@ fn size_until(path: &Path, enough: u64) -> Result<u64, String> {
     let (mut size, mut left) = (0u64, vec![path.to_path_buf()]);
     while let Some(folder) = left.pop() {
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            // (Windows gives this with the list: no call for each file)
+            // (Windows gives this with the list: no call for each file. It
+            // may be behind for one that is being written)
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -101,12 +102,13 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// The least that Windows gives a bin by itself, of `total` bytes: it is
-    /// 10% of the first 40 GB and 5% of the rest (seen on three volumes).
+    /// What Windows gives a new bin on a volume of `total` bytes: 10% of the
+    /// first 40 GB and 5% of the rest (to the MB what it noted for three).
     fn guess(volume: String, total: u64) -> Limit {
+        let first = total.min(40 << 30);
         Limit {
             volume,
-            bytes: total / 20,
+            bytes: first / 10 + (total - first) / 20,
             guessed: true,
         }
     }
@@ -158,12 +160,14 @@ fn what_fits(
     paths: &[PathBuf],
     load: &mut Load,
     exact: impl Fn(&Path) -> Result<PathBuf, String>,
-    limit: impl Fn(&Path) -> Result<Limit, String>,
+    limit: impl Fn(&Path) -> Result<Option<Limit>, String>,
     shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
     let checked = paths.iter().map(|path| {
         let path = exact(path)?;
-        load.add(&path, limit(&path)?)?;
+        if let Some(limit) = limit(&path)? {
+            load.add(&path, limit)?;
+        }
         Ok(path)
     });
     let checked: Vec<Result<PathBuf, String>> = checked.collect();
@@ -484,31 +488,30 @@ mod win {
     }
 
     /// How many bytes the bin for `path` takes. Windows notes it for the user
-    /// when it makes the bin: before that it is guessed.
-    pub fn limit(path: &Path) -> std::result::Result<Limit, String> {
-        let root = path.parent().and_then(root);
-        let space = root.as_deref().and_then(space);
-        let name = root.as_deref().and_then(volume);
-        if let Some(name) = &name
-            && let Some(bytes) = noted(name)
-        {
-            return Ok(Limit {
-                volume: name.clone(),
-                bytes,
-                guessed: false,
-            });
-        }
-        match (root, space) {
-            (Some(root), Some(total)) => {
-                let name = name.unwrap_or_else(|| String::from_utf16_lossy(&root));
-                Ok(Limit::guess(name, total))
-            }
-            _ => Err(t(
+    /// when it makes the bin: before that it is guessed. None for a volume
+    /// without a name, a share: the Shell refuses there by itself, and to
+    /// measure a folder over the network takes long.
+    pub fn limit(path: &Path) -> std::result::Result<Option<Limit>, String> {
+        let unknown = || {
+            t(
                 "휴지통의 한도를 알 수 없어 그대로 둠",
                 "Left as it was: how much the trash takes is not known",
             )
-            .into()),
+            .to_string()
+        };
+        let root = path.parent().and_then(root).ok_or_else(unknown)?;
+        let Some(volume) = volume(&root) else {
+            return Ok(None);
+        };
+        if let Some(bytes) = noted(&volume) {
+            return Ok(Some(Limit {
+                volume,
+                bytes,
+                guessed: false,
+            }));
         }
+        let total = space(&root).ok_or_else(unknown)?;
+        Ok(Some(Limit::guess(volume, total)))
     }
 
     /// The limit in the properties of the Recycle Bin.
@@ -712,8 +715,16 @@ mod tests {
     #[test]
     fn the_limit_is_told_and_that_it_is_a_guess() {
         let limit = Limit::guess("v".into(), 100 << 30);
-        assert_eq!((limit.bytes, limit.guessed), (5 << 30, true));
-        assert!(limit.text().contains("5.0 GB로 추정"));
+        assert_eq!((limit.bytes, limit.guessed), (7 << 30, true));
+        assert!(limit.text().contains("7.0 GB로 추정"));
+        // as Windows noted them, in MB
+        for (total, noted) in [
+            (509_719_080_960, 0x66f1),
+            (160_939_618_304, 0x25fa),
+            (161_059_172_352, 0x25ff),
+        ] {
+            assert_eq!(Limit::guess("v".into(), total).bytes >> 20, noted);
+        }
         assert_eq!(takes(3 << 29).text(), "한도 1.5 GB");
     }
 
@@ -728,8 +739,8 @@ mod tests {
         let paths = ["a", "b", "c", "d", "e"].map(on);
         // `d` lies on another volume
         let limit = |path: &Path| match path.ends_with("d") {
-            true => Ok(Limit::guess("w".into(), 2000)),
-            false => Ok(takes(100)),
+            true => Ok(Some(Limit::guess("w".into(), 2000))),
+            false => Ok(Some(takes(100))),
         };
         let shell = |got: &[PathBuf]| {
             assert_eq!(got, ["a", "c", "d"].map(on));
@@ -754,7 +765,17 @@ mod tests {
             shell,
         );
         assert_eq!(done[0].1, Ok(()));
-        // no limit at all: nothing goes
+        // a share: the Shell is asked, and nothing is measured
+        let gone = [on("not there")];
+        let done = what_fits(
+            &gone,
+            &mut load,
+            |path| Ok(path.into()),
+            |_| Ok(None),
+            shell,
+        );
+        assert_eq!(done[0].1, Ok(()));
+        // not to be known: nothing goes
         let none = |_: &Path| Err("not known".to_string());
         let done = what_fits(
             &paths,
@@ -787,7 +808,7 @@ mod tests {
             &paths,
             &mut Load::default(),
             exact,
-            |_| Ok(takes(100)),
+            |_| Ok(Some(takes(100))),
             shell,
         );
         assert!(done.iter().map(|(path, _)| path).eq(&paths));
@@ -841,7 +862,7 @@ mod tests {
         let exact = tmp.path().canonicalize().unwrap();
         assert_eq!(of(&exact), Some(plain.clone()));
         let total = win::space(&win::root(&exact).unwrap()).unwrap();
-        let limit = win::limit(&exact.join("a")).unwrap();
+        let limit = win::limit(&exact.join("a")).unwrap().unwrap();
         assert_eq!(limit.volume, plain);
         assert!(0 < limit.bytes && limit.bytes <= total, "{limit:?}");
         // there is no such place

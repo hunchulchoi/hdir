@@ -166,7 +166,7 @@ fn the_limit_of_the_bin_is_known() {
             .1
             .is_ok()
     );
-    let limit = hdir::recycle::limit(&file).expect("a limit");
+    let limit = hdir::recycle::limit(&file).unwrap().expect("a limit");
     assert!(!limit.guessed && limit.bytes > 1 << 20, "{limit:?}");
 }
 
