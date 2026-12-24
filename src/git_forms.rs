@@ -412,7 +412,8 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         (&info, 2),
     ] {
         if most == 1 {
-            notes.push(crate::dialog::middle(text, room));
+            // (its start is the name)
+            notes.push(crate::ui::fit_width(&sanitize(text), room));
         } else if !text.is_empty() {
             let lines = crate::dialog::wrap_line(&sanitize(text), room);
             notes.extend(lines.into_iter().take(most));

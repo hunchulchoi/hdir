@@ -1275,7 +1275,7 @@ fn what_changed_before_the_terminal_is_asked_about_after_it() {
     write(tmp.path(), hook, "#!/bin/sh\nexit 0\n");
     may_run(&tmp.path().join(hook));
     app.run_monitor(|f| Ok(f()));
-    done(&mut app);
+    wait_for(&mut app, "the question", |a| a.dialog.is_some());
     assert_eq!(subjects(tmp.path()), "one\n");
     yes(&mut app);
     wait_for(&mut app, "the terminal again", |a| a.has_pending_monitor());
