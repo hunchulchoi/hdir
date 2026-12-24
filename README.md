@@ -240,7 +240,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다).
 
-**한글 입력 상태**: 명령 키를 받는 곳에 한글이 들어오면(`ㅇ`, `ㅂ`, `가` 등) 아무것도 실행·응답하지 않고 안내 창을 띄웁니다. 영문으로 바꿔 다시 누르면 됩니다(Esc·Enter·Space는 창만 닫고, 다른 키는 창을 닫고 그대로 동작합니다. 확인 창 위에서는 닫기만 합니다). 글자를 입력하는 곳과, 글자가 필터를 여는 창(Docker·서비스·프로세스·포트)에서는 한글이 그대로 글자입니다. Ctrl/Alt와 함께 온 자모는 같은 자리의 영문 조합으로 동작합니다. 설정 파일에 한글 키를 묶었으면 그 설정을 따릅니다. 끄려면 `hangul_notice = false`.
+**한글 입력 상태**: 명령 키를 받는 곳에 한글이 들어오면(`ㅇ`, `ㅂ`, `가` 등) 아무것도 실행·응답하지 않고 안내 창을 띄웁니다. 영문으로 바꿔 다시 누르면 됩니다(Esc·Enter·Space는 창만 닫고, 다른 키는 창을 닫고 그대로 동작합니다. 확인 창 위에서는 닫기만 합니다). 글자를 입력하는 곳에서는 한글이 그대로 글자입니다. 글자가 필터를 여는 창(Docker·서비스·프로세스·포트)에서도 그대로 글자이지만, 필터를 입력하는 중이 아닐 때 그 창의 명령 키 자리(`ㄹ`=`f` 크기, Docker·서비스·포트의 `ㄱ`=`r` 새로고침, Docker·서비스의 리더 키, vim 프리셋의 커서 키)에서 온 한글은 안내 창을 띄웁니다. 필터 입력은 Enter·Esc나 글자가 아닌 이동·기능 키로 끝나며, 이동·기능 키로 끝내면 적어 둔 필터는 그대로 적용됩니다. Ctrl/Alt와 함께 온 자모는 같은 자리의 영문 조합으로 동작합니다. 설정 파일에 한글 키를 묶었으면 그 설정을 따릅니다. 끄려면 `hangul_notice = false`.
 
 #### 다른 화면의 메뉴
 
@@ -611,7 +611,7 @@ Docker 창(리더 키 `\ x k`, 명령 팔레트 `Docker 컨테이너`, `[keys.bi
 
 ### Docker containers pane
 
-Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` under `[keys.bind]`; no default key): lists containers in a tool window. On a server (ssh) panel it is that server's docker, otherwise this computer's. A worker thread runs `docker ps -a --no-trunc --format '{{json .}}'` every 3 seconds, so the screen never waits. It shares its place with the system monitor, disk usage and log follow panes.
+Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` under `[keys.bind]`; no default key): lists containers in a tool window. On a server (ssh) panel it is that server's docker, otherwise this computer's. A worker thread runs `docker ps -a --no-trunc --format '{{json .}}'` every 3 seconds, so the screen never waits.
 
 - A row has the ID (12 characters), name, image, status and ports. Running rows use the theme's executable colour, paused and restarting ones the symlink colour, stopped ones the hidden-file colour and `unhealthy` the error colour. The default sort puts running containers first.
 - Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter (`q` included, `r` and `f` excepted) filters by name, image, ID, ports or status (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, image, created) and direction; `r` refreshes; `f` switches the size; Esc clears the filter, then closes.
@@ -630,7 +630,7 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
 
 ### systemd 서비스 창
 
-서비스 창(리더 키 `\ x u`, 명령 팔레트 `systemd 서비스`, `[keys.bind]`의 `services`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 systemd 서비스(유닛) 목록을 보여 줍니다. 활성 패널이 서버(ssh) 패널이면 그 서버의, 아니면 이 컴퓨터의 것을 씁니다(이 컴퓨터는 Linux만, `systemctl`이 없으면 이유를 창 안에 보여 줍니다). 3초마다 작업 스레드에서 `systemctl list-units --type=service --all --no-legend --no-pager --plain`(`LC_ALL=C SYSTEMD_COLORS=0`)을 실행해 갱신하므로 화면은 멈추지 않습니다. 도커·시스템 모니터·디스크 사용량·로그 따라가기 창과 같은 자리를 씁니다.
+서비스 창(리더 키 `\ x u`, 명령 팔레트 `systemd 서비스`, `[keys.bind]`의 `services`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 systemd 서비스(유닛) 목록을 보여 줍니다. 활성 패널이 서버(ssh) 패널이면 그 서버의, 아니면 이 컴퓨터의 것을 씁니다(이 컴퓨터는 Linux만, `systemctl`이 없으면 이유를 창 안에 보여 줍니다). 3초마다 작업 스레드에서 `systemctl list-units --type=service --all --no-legend --no-pager --plain`(`LC_ALL=C SYSTEMD_COLORS=0`)을 실행해 갱신하므로 화면은 멈추지 않습니다.
 
 - 줄마다 유닛, ACTIVE/SUB, LOAD, 설명이 나옵니다. 실행 중은 테마의 실행 파일 색, 시작·종료 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `failed`는 오류 색입니다. 기본 정렬은 failed가 맨 위, 다음이 실행 중입니다.
 - **F6 범위**: 시스템 유닛과 사용자 유닛(`systemctl --user`)을 오갑니다. 제목에 범위와 서버가 나옵니다. 사용자 세션 버스가 없으면 `systemctl`의 오류를 그대로 보여 줍니다.
@@ -647,7 +647,7 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
 
 ### systemd services pane
 
-Services pane (leader `\ x u`, command palette `systemd services`, bind `services` under `[keys.bind]`; no default key): lists systemd services (units) in a tool window. On a server (ssh) panel it is that server's systemd, otherwise this computer's (Linux only; without `systemctl` the pane says why). A worker thread runs `systemctl list-units --type=service --all --no-legend --no-pager --plain` (with `LC_ALL=C SYSTEMD_COLORS=0`) every 3 seconds, so the screen never waits. It shares its place with the Docker, system monitor, disk usage and log follow panes.
+Services pane (leader `\ x u`, command palette `systemd services`, bind `services` under `[keys.bind]`; no default key): lists systemd services (units) in a tool window. On a server (ssh) panel it is that server's systemd, otherwise this computer's (Linux only; without `systemctl` the pane says why). A worker thread runs `systemctl list-units --type=service --all --no-legend --no-pager --plain` (with `LC_ALL=C SYSTEMD_COLORS=0`) every 3 seconds, so the screen never waits.
 
 - A row has the unit, ACTIVE/SUB, LOAD and the description. Running rows use the theme's executable colour, starting and stopping ones the symlink colour, stopped ones the hidden-file colour and `failed` the error colour. The default sort puts failed units first, then running ones.
 - **F6, scope**: switches between system units and user units (`systemctl --user`). The title names the scope and the server. Without a user session bus the pane shows `systemctl`'s own error.

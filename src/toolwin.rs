@@ -1,6 +1,7 @@
 //! The six tool windows over both panels: which there are, the size each
 //! opens in and where the smaller one goes.
 
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 
 /// Narrower than this a tool window is always the whole screen.
@@ -65,6 +66,27 @@ pub fn modal_rect(area: Rect) -> Rect {
         area,
         ninety(area.width, MODAL_MAX_WIDTH),
         ninety(area.height, MODAL_MAX_HEIGHT),
+    )
+}
+
+/// A key that moves or acts and is no text of a filter: it ends the typing
+/// (what was typed stays applied) and does its own job.
+pub fn ends_typing(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
     )
 }
 

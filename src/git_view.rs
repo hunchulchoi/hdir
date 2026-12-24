@@ -1093,9 +1093,13 @@ impl GitPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let own = if self.typing {
-            self.typing_key(&key, plain)
-        } else if plain {
+        if self.typing
+            && let Some(out) = self.typing_key(&key, plain)
+        {
+            return out;
+        }
+        // a key that ended the typing is the pane's again
+        let own = if !self.typing && plain {
             self.command_key(&key)
         } else {
             None
@@ -1127,7 +1131,10 @@ impl GitPane {
                 let filter = format!("{}{c}", self.here().filter);
                 self.here_mut().set_filter(filter);
             }
-            _ => return None,
+            code => {
+                self.typing &= !crate::toolwin::ends_typing(code);
+                return None;
+            }
         }
         Some(Outcome::None)
     }

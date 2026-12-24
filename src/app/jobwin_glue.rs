@@ -339,6 +339,7 @@ impl App {
             || !self.calm()
             || self.is_connecting()
             || self.leader.is_some()
+            || self.tool_lead.is_some()
             || self.hangul_notice.is_some()
             || self.splash.is_some()
             || !self.fail_box.is_empty();

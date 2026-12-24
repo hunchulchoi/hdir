@@ -849,3 +849,17 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert!(cmd.remote_cmds()[0].contains("[ -r /proc/stat ]"));
     }
 }
+
+#[test]
+fn a_folder_that_cannot_be_entered_keeps_the_monitor_open_with_the_reason() {
+    let (t, mut app, spy) = env_with(snap());
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    let here = app.panels[0].cwd.clone();
+    // the folder is gone between the lookup and the move
+    app.go_to_process_dir(0, t.path().join("gone"));
+    wait_status(&mut app, "no message", |a| {
+        a.status.is_some() && a.panels[0].loading.is_none()
+    });
+    assert_eq!(app.panels[0].cwd, here);
+    assert!(app.monitor.is_some(), "a refused move keeps the window");
+}

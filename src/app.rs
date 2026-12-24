@@ -1018,6 +1018,10 @@ fn view_name(windows: u32) -> Option<&'static str> {
     (windows == 1).then(|| crate::i18n::t("로그", "log"))
 }
 
+/// The bits of `windows_in_the_way` that are a filter being typed: in the log
+/// follow, and in a tool window.
+const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
+
 /// An upload of an edited remote file running on a worker.
 struct Upload {
     rx: Receiver<UploadDone>,
@@ -2259,9 +2263,9 @@ pub struct App {
     /// How many keys of the leader menu's way to the jobs a tool window has
     /// had (`None`: none under way).
     tool_lead: Option<usize>,
-    /// The panel load a jump out of disk usage started: the window closes
-    /// when it has arrived.
-    du_jump: Option<u64>,
+    /// The panel load a jump out of a tool window (disk usage, the monitor)
+    /// started: that window closes when it has arrived.
+    window_jump: Option<(crate::toolwin::Kind, u64)>,
     /// The Docker containers window. It is out of sight while a log follow
     /// (the logs of one of its containers) is open.
     pub docker: Option<DockerPane>,
@@ -2847,7 +2851,7 @@ impl App {
             monitor_tab: monitor_view::Tab::default(),
             tool_sizes: Default::default(),
             tool_lead: None,
-            du_jump: None,
+            window_jump: None,
             docker: None,
             docker_local: docker_glue::default_local(),
             services: None,
@@ -6921,6 +6925,8 @@ impl App {
         }
         self.held_no = None;
         if self.tool_jobs_key(&key) {
+            // a key all the same: the job just confirmed waits for a pause too
+            self.ask_fresh = None;
             return;
         }
         if self.leader.is_some() && self.leader_key(key) {
@@ -9009,6 +9015,11 @@ impl App {
                 "{view} 화면을 닫으면 계속",
                 "close the {view} view to go on"
             ),
+            None if windows & !TYPING_BITS == 0 => crate::i18n::t(
+                "필터 입력을 끝내면 계속: Enter·Esc",
+                "goes on when the filter input ends: Enter or Esc",
+            )
+            .to_string(),
             None => crate::i18n::t("창을 닫으면 계속", "close the window to go on").to_string(),
         };
         self.status = Some(format!("{what} ({close})"));
@@ -11867,7 +11878,7 @@ impl App {
     /// Alt+B: measure the active panel's folder in a window over the panels,
     /// or close it.
     fn toggle_du(&mut self) {
-        self.du_jump = None;
+        self.window_jump = None;
         if self.du.take().is_some() {
             return;
         }
@@ -11962,7 +11973,9 @@ impl App {
                     None => self.go_to_found(&path),
                 }
                 // nothing started: refused, and the status says why
-                self.du_jump = loading(self).filter(|id| Some(*id) != before);
+                self.window_jump = loading(self)
+                    .filter(|id| Some(*id) != before)
+                    .map(|id| (crate::toolwin::Kind::DiskUsage, id));
             }
             du_view::Outcome::Delete(path) => match pane.session().cloned() {
                 // a server has no trash: the same question as F8 in its panel
@@ -14110,8 +14123,13 @@ impl App {
                 changed = true;
                 // it covers the panel it went to: a move that failed leaves
                 // it open, with the reason in its footer
-                if self.du_jump.take_if(|l| *l == id).is_some() && !failed {
-                    self.du = None;
+                if let Some((kind, _)) = self.window_jump.take_if(|(_, l)| *l == id)
+                    && !failed
+                {
+                    match kind {
+                        crate::toolwin::Kind::Monitor => self.monitor = None,
+                        _ => self.du = None,
+                    }
                 }
                 self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
@@ -15376,7 +15394,8 @@ impl App {
             self.jump.is_some(),
             self.palette.is_some(),
             self.dir_jump.is_some(),
-            self.compare.is_some(),
+            // the diff over the Git window is a view inside it
+            self.compare.is_some() && self.git.is_none(),
             self.dircmp.is_some(),
             self.cleanup.is_some(),
             self.rename.is_some(),
@@ -15473,6 +15492,7 @@ impl App {
             && !self.ask_put_aside
             // drawn over the panels or taking keys first, though `calm`
             && self.leader.is_none()
+            && self.tool_lead.is_none()
             && self.hangul_notice.is_none()
             && self.splash.is_none()
             && self.fail_box.is_empty()
@@ -17231,6 +17251,9 @@ impl App {
         let spared = self.esc_hint();
         let status_text = self.status_with_notice(spared.as_deref().or(self.status.as_deref()));
         let status_view = status_text.clone().or_else(|| self.leader_status_hint());
+        let held_in_diff = (self.compare.is_some() && self.git.is_some())
+            .then(|| self.status_with_notice(None))
+            .flatten();
         let jump_preview = if self.jump.is_some() && quick {
             preview_view.clone()
         } else {
@@ -17438,8 +17461,10 @@ impl App {
                     "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
                 )
             };
-            // the way to the jobs, half gone: what it waits for
+            // the way to the jobs, half gone: what it waits for; else what
+            // waits for the user, as the window itself would say
             let waits = self.tool_lead.and(self.status.as_deref());
+            let waits = waits.or(held_in_diff.as_deref());
             crate::compare_view::render(frame, cv, &self.theme, waits.unwrap_or(hint));
         } else if let Some(dv) = self.dircmp.as_mut() {
             let hint = crate::i18n::t(

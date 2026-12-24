@@ -110,8 +110,7 @@ impl App {
             && (self.pane_typing()
                 || self.cron_form.is_some()
                 || self.git_write.form.is_some()
-                || self.dialog.is_some()
-                || self.git.as_ref().is_some_and(GitPane::asks))
+                || self.dialog.is_some())
     }
 
     /// A tool window is what the next key goes to.
@@ -155,8 +154,16 @@ impl App {
             }
             _ => None,
         };
+        let way = self
+            .settings
+            .leader
+            .menu_for(Context::Panel)
+            .and_then(|m| m.path_to(crate::leader::Cmd::Action(Action::JobList)))
+            .unwrap_or_default();
         let Some(matched) = matched else {
+            // with no way to the jobs the key is the window's
             if let Some(c) = typed
+                && !way.is_empty()
                 && self.settings.leader.is_leader(c)
                 && !self.pane_typing()
             {
@@ -173,12 +180,6 @@ impl App {
             }
             return false;
         };
-        let way = self
-            .settings
-            .leader
-            .menu_for(Context::Panel)
-            .and_then(|m| m.path_to(crate::leader::Cmd::Action(Action::JobList)))
-            .unwrap_or_default();
         let taken_by_the_menu = matched == 0
             && typed.is_some_and(|c| {
                 self.leader.as_ref().is_some_and(|(ctx, _)| {

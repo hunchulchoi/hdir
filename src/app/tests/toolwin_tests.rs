@@ -138,7 +138,10 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
     match kind {
         Kind::Docker | Kind::Services => e.app.follow.is_some(),
         Kind::Git => draw_text(&mut e.app, 120, 40).contains("Esc 위로"),
-        Kind::DiskUsage => e.app.du.as_ref().is_some_and(|p| p.root != e.src.path()),
+        Kind::DiskUsage => {
+            let top = src_dir(e);
+            e.app.du.as_ref().is_some_and(|p| p.root != top)
+        }
         Kind::Cron => e.app.cron_form.is_some(),
         Kind::Monitor => false,
     }
@@ -583,24 +586,31 @@ fn toolwin_backslash_without_a_menu_takes_the_next_key() {
     });
 }
 
-/// Disk usage in `sub`, its rows read.
+/// The repository as the panels hold it: canonical, which on Windows is the
+/// long name of a temp folder given by its short one.
+fn src_dir(e: &Env) -> PathBuf {
+    crate::platform::canonicalize(e.src.path()).unwrap()
+}
+
+/// Disk usage in `sub`, its rows read. The row is found by its name: the
+/// order by size is the file system's.
 fn du_in_sub() -> Env {
     let mut e = open_at(Kind::DiskUsage, 120, 40);
-    let sub = e.src.path().join("sub");
-    // `.git` is the biggest, `sub` is found by name
-    for _ in 0..8 {
-        press(&mut e.app, KeyCode::Enter);
-        settle(&mut e.app);
-        if e.app.du.as_ref().is_some_and(|p| p.root == sub) {
-            return e;
-        }
-        if e.app.du.as_ref().is_some_and(|p| p.root != e.src.path()) {
-            press(&mut e.app, KeyCode::Backspace);
-            settle(&mut e.app);
+    let sub = src_dir(&e).join("sub");
+    let selected = |e: &Env| e.app.du.as_ref().and_then(DuPane::selected_path);
+    let rows = e.app.du.as_ref().map_or(0, |p| p.rows().len());
+    press(&mut e.app, KeyCode::Home);
+    for _ in 1..rows {
+        if selected(&e).as_ref() == Some(&sub) {
+            break;
         }
         press(&mut e.app, KeyCode::Down);
     }
-    panic!("sub was not found");
+    assert_eq!(selected(&e), Some(sub.clone()), "no row for sub");
+    press(&mut e.app, KeyCode::Enter);
+    settle(&mut e.app);
+    assert_eq!(e.app.du.as_ref().map(|p| p.root.clone()), Some(sub));
+    e
 }
 
 fn panel_loaded(app: &mut App) {
@@ -613,7 +623,7 @@ fn toolwin_disk_usage_closes_once_the_panel_has_moved() {
         let mut e = du_in_sub();
         press(&mut e.app, KeyCode::Char('o'));
         panel_loaded(&mut e.app);
-        assert_eq!(e.app.panels[0].cwd, e.src.path().join("sub"));
+        assert_eq!(e.app.panels[0].cwd, src_dir(&e).join("sub"));
         assert_eq!(e.app.tool_window(), None);
     });
 }
@@ -625,7 +635,7 @@ fn toolwin_disk_usage_stays_and_says_why_when_the_move_is_refused() {
         fs::remove_dir_all(e.src.path().join("sub")).unwrap();
         press(&mut e.app, KeyCode::Char('o'));
         panel_loaded(&mut e.app);
-        assert_eq!(e.app.panels[0].cwd, e.src.path());
+        assert_eq!(e.app.panels[0].cwd, src_dir(&e));
         assert_eq!(e.app.tool_window(), Some(Kind::DiskUsage));
         let why = e.app.status.clone().expect("a reason");
         let text = draw_text(&mut e.app, 120, 40);
@@ -990,15 +1000,14 @@ fn toolwin_the_quit_windows_lie_over_a_modal_and_take_the_keys_first() {
             assert!(e.app.dialog.is_none(), "{kind:?}");
             assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
             // the job keys are the refusal window's own
-            if draw_text(&mut e.app, 120, 40).contains(REFUSED) {
-                alt_j(&mut e.app);
-                assert!(e.app.job_list.is_some(), "{kind:?}");
-                assert!(
-                    !draw_text(&mut e.app, 120, 40).contains(REFUSED),
-                    "{kind:?}"
-                );
-                press(&mut e.app, KeyCode::Esc);
-            }
+            assert!(draw_text(&mut e.app, 120, 40).contains(REFUSED), "{kind:?}");
+            alt_j(&mut e.app);
+            assert!(e.app.job_list.is_some(), "{kind:?}");
+            assert!(
+                !draw_text(&mut e.app, 120, 40).contains(REFUSED),
+                "{kind:?}"
+            );
+            press(&mut e.app, KeyCode::Esc);
             e.app.request_quit();
             alt_j(&mut e.app);
             assert!(e.app.job_list.is_some(), "{kind:?}");
@@ -1035,5 +1044,218 @@ fn toolwin_the_job_keys_work_in_the_git_diff_and_say_so() {
         press(&mut e.app, KeyCode::Esc);
         assert!(e.app.compare.is_none());
         assert_eq!(e.app.tool_window(), Some(Kind::Git));
+    });
+}
+
+#[test]
+fn toolwin_an_idle_trust_screen_holds_nothing_back() {
+    with_lang(Lang::Ko, || {
+        let mut e = env();
+        crate::gitstat::testgit::git(e.src.path(), &["config", "strange.key", "1"]);
+        draw_text(&mut e.app, 120, 40);
+        e.app.panel_action(Action::Git);
+        settle(&mut e.app);
+        assert!(e.app.git.as_ref().unwrap().asks());
+        queue_terminal_work(&mut e.app);
+        assert_eq!(takes_the_terminal(&e.app), [true; 4]);
+    });
+}
+
+/// The windows with a filter, and what to type so that rows stay.
+const FILTERS: [(Kind, MonitorTab, &str); 5] = [
+    (Kind::Docker, MonitorTab::Processes, "w"),
+    (Kind::Services, MonitorTab::Processes, "s"),
+    (Kind::Monitor, MonitorTab::Processes, "a"),
+    (Kind::Monitor, MonitorTab::Ports, "1"),
+    (Kind::Git, MonitorTab::Processes, "a"),
+];
+
+fn filtering(kind: Kind, tab: MonitorTab, text: &str) -> Env {
+    let mut e = env();
+    draw_text(&mut e.app, 120, 40);
+    e.app.monitor_tab = tab;
+    e.app.panel_action(action(kind));
+    settle(&mut e.app);
+    type_text(&mut e.app, &format!("/{text}"));
+    assert!(e.app.pane_typing(), "{kind:?} {tab:?}");
+    e
+}
+
+#[test]
+fn toolwin_table_a_key_that_is_no_text_ends_the_typing_and_keeps_the_filter() {
+    with_lang(Lang::Ko, || {
+        for (kind, tab, text) in FILTERS {
+            for key in [
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::PageUp,
+                KeyCode::PageDown,
+                KeyCode::Home,
+                KeyCode::End,
+                KeyCode::Delete,
+                KeyCode::F(8),
+                KeyCode::Tab,
+            ] {
+                let mut e = filtering(kind, tab, text);
+                press(&mut e.app, key);
+                assert!(!e.app.pane_typing(), "{kind:?} {tab:?} {key:?}");
+                let kept = match (kind, tab) {
+                    (Kind::Monitor, MonitorTab::Ports) => e
+                        .app
+                        .monitor
+                        .as_ref()
+                        .map(|p| p.ports_filter().to_string())
+                        .unwrap_or_default(),
+                    _ => filter_of(&e.app, kind),
+                };
+                assert_eq!(kept, text, "{kind:?} {tab:?} {key:?}");
+            }
+            // letters and Backspace are the filter's still
+            let mut e = filtering(kind, tab, text);
+            press(&mut e.app, KeyCode::Char('z'));
+            press(&mut e.app, KeyCode::Backspace);
+            assert!(e.app.pane_typing(), "{kind:?} {tab:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_the_waiting_note_says_how_a_filter_lets_go() {
+    with_lang(Lang::Ko, || {
+        let mut e = filtering(Kind::Docker, MonitorTab::Processes, "w");
+        queue_terminal_work(&mut e.app);
+        e.app.tick();
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("필터 입력을 끝내면"), "{said}");
+        assert!(said.contains("Enter") && said.contains("Esc"), "{said}");
+    });
+}
+
+#[test]
+fn toolwin_the_help_names_f_for_the_size() {
+    with_lang(Lang::Ko, || {
+        let rows = crate::screen::pane_section().rows;
+        let keys: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::help_table::Row::Pair { key, text } => Some((key.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            keys.iter()
+                .any(|(k, t)| k == "f" && t.contains("전체 화면")),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|(k, t)| k == "+" || t.contains("F3")),
+            "{keys:?}"
+        );
+    });
+}
+
+#[test]
+fn toolwin_table_the_panels_key_list_is_not_shown_over_it() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let e = open_at(kind, 120, 40);
+            assert_eq!(e.app.hint_context(), None, "{kind:?}");
+            assert_eq!(e.app.dispatch_context(), None, "{kind:?}");
+        }
+        // the control chords for Enter still reach the window
+        for (kind, tab, text) in FILTERS {
+            let mut e = filtering(kind, tab, text);
+            e.app
+                .handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+            assert!(!e.app.pane_typing(), "{kind:?} {tab:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_nothing_pops_up_half_way_to_the_jobs() {
+    with_lang(Lang::Ko, || {
+        for kind in [Kind::DiskUsage, Kind::Monitor] {
+            let (mut e, gate) = over_a_job(kind);
+            press(&mut e.app, KeyCode::Char('\\'));
+            advance(AFTER * 4);
+            e.app.tick();
+            assert_eq!(e.app.job_window(), None, "{kind:?}");
+            gate.release();
+            tick_until(&mut e.app, "asks or waits", |a| {
+                a.pending_conflict.is_some() || asks(a)
+            });
+            advance(1001);
+            e.app.tick();
+            assert!(!asks(&e.app), "{kind:?}");
+            press(&mut e.app, KeyCode::Esc);
+            advance(1001);
+            e.app.tick();
+            assert!(asks(&e.app), "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_menu_with_no_way_to_the_jobs_leaves_backslash_alone() {
+    with_lang(Lang::Ko, || {
+        let cfg = tempfile::tempdir().unwrap();
+        fs::write(
+            cfg.path().join("config.toml"),
+            "[keys.leader]\nw = \"none\"\n",
+        )
+        .unwrap();
+        for kind in [Kind::DiskUsage, Kind::Monitor] {
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            draw_text(&mut e.app, 120, 40);
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            press(&mut e.app, KeyCode::Char('\\'));
+            press(&mut e.app, KeyCode::Char('f'));
+            if kind == Kind::DiskUsage {
+                assert!(e.app.tool_full(), "`f` was eaten");
+            } else {
+                // any character is the process filter
+                assert_eq!(filter_of(&e.app, kind), "\\f", "{kind:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn toolwin_a_question_and_the_job_window_open_over_the_git_diff() {
+    with_lang(Lang::Ko, || {
+        let diff = |e: &mut Env| {
+            press(&mut e.app, KeyCode::Enter);
+            tick_until(&mut e.app, "the diff is up", |a| a.compare.is_some());
+        };
+        let (mut e, gate) = over_a_job(Kind::Git);
+        diff(&mut e);
+        advance(AFTER);
+        e.app.tick();
+        assert!(e.app.job_window().is_some());
+        drop(gate);
+
+        let (mut e, gate) = over_a_job(Kind::Git);
+        diff(&mut e);
+        press(&mut e.app, KeyCode::Down);
+        gate.release();
+        tick_until(&mut e.app, "asks or waits", |a| {
+            a.pending_conflict.is_some() || asks(a)
+        });
+        // the user was just there: it waits, and the diff says so
+        assert!(!asks(&e.app));
+        let text = draw_text(&mut e.app, 120, 40);
+        assert!(text.contains("덮어쓸지"), "{text}");
+        advance(1001);
+        e.app.tick();
+        assert!(asks(&e.app));
+        advance(401);
+        press(&mut e.app, KeyCode::Esc);
+        assert!(!asks(&e.app), "the question has the keys");
+        assert!(e.app.compare.is_some(), "the diff stays under it");
     });
 }

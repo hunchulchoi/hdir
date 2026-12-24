@@ -11,6 +11,7 @@ impl App {
     /// Alt+M: the monitor over the panels (on the tab it had last), or close
     /// it.
     pub(super) fn toggle_monitor(&mut self) {
+        self.window_jump = None;
         if self.monitor.take().is_some() {
             return;
         }
@@ -144,10 +145,10 @@ impl App {
     }
 
     /// Panel `idx` (the one that asked) goes to `dir`, and the window that
-    /// covers it closes. A panel on a server,
+    /// covers it closes once the folder is read. A panel on a server,
     /// in an archive or in the trash view is left as it is: moving it would
     /// take it off its place.
-    fn go_to_process_dir(&mut self, idx: usize, dir: PathBuf) {
+    pub(super) fn go_to_process_dir(&mut self, idx: usize, dir: PathBuf) {
         let why = if self.panels[idx].location.is_remote() {
             Some(crate::i18n::t(
                 "이 패널은 서버에 있어 이동하지 않음",
@@ -170,8 +171,11 @@ impl App {
             self.status = Some(why.into());
             return;
         }
-        self.monitor = None;
         self.go_local_dir_focus(idx, dir, None);
+        self.window_jump = self.panels[idx]
+            .loading
+            .as_ref()
+            .map(|r| (crate::toolwin::Kind::Monitor, r.id));
         self.report_missing = Some(idx);
     }
 }

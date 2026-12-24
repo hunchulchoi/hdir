@@ -180,6 +180,11 @@ impl MonitorPane {
         self.typing
     }
 
+    #[cfg(test)]
+    pub(crate) fn ports_filter(&self) -> &str {
+        self.ports.filter()
+    }
+
     /// The pids of the process list as it shows.
     pub fn shown_pids(&self) -> Vec<u32> {
         let Some(snap) = &self.snap else {
@@ -323,6 +328,7 @@ impl MonitorPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        self.typing &= !crate::toolwin::ends_typing(key.code);
         if self.typing {
             match key.code {
                 KeyCode::Esc => {

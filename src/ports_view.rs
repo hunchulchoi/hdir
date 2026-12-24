@@ -361,7 +361,10 @@ impl PortsPane {
                 self.set_filter(f);
             }
             KeyCode::Char(c) if plain && !c.is_control() => self.push_filter(c),
-            _ => return None,
+            code => {
+                self.typing &= !crate::toolwin::ends_typing(code);
+                return None;
+            }
         }
         Some(Outcome::None)
     }
