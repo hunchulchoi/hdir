@@ -152,7 +152,10 @@ impl App {
         if self.job_list.is_some() {
             return true;
         }
-        if self.server_ui.form.is_some() || self.cron_form.is_some() {
+        if self.server_ui.form.is_some()
+            || self.cron_form.is_some()
+            || self.git_write.form.is_some()
+        {
             return false;
         }
         if let Some(v) = &self.alias_view {

@@ -647,26 +647,32 @@ fn what_a_hook_writes_is_shown_and_not_kept_on_the_disk() {
 #[test]
 fn what_git_itself_says_is_kept_where_nothing_else_runs() {
     use std::os::unix::fs::PermissionsExt;
-    let Some(tmp) = three() else { return };
-    let d = tmp.path();
-    let objects = d.join(".git/objects");
-    let all: Vec<_> = (std::fs::read_dir(&objects).unwrap())
-        .map(|e| e.unwrap().path())
-        .chain([objects.clone()])
-        .collect();
-    let set = |mode| {
-        for dir in &all {
-            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+    // its words begin with `error:` for the one, with `fatal:` for the other
+    for (folder, below, says) in [
+        (".git/objects", true, "insufficient permission"),
+        (".git", false, "Unable to create"),
+    ] {
+        let Some(tmp) = three() else { return };
+        let d = tmp.path();
+        let folder = d.join(folder);
+        let mut all = vec![folder.clone()];
+        if below {
+            all.extend((std::fs::read_dir(&folder).unwrap()).map(|e| e.unwrap().path()));
         }
-    };
-    set(0o555);
-    // (root may write all the same)
-    let root = std::fs::write(objects.join("x"), "").is_ok();
-    let told = (!root).then(|| failed(d));
-    set(0o755);
-    if let Some((shown, kept)) = told {
-        assert!(shown.contains("permission"), "{shown}");
-        assert!(kept.contains("permission"), "{kept}");
+        let set = |mode| {
+            for dir in &all {
+                std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+            }
+        };
+        set(0o555);
+        // (root may write all the same)
+        let root = std::fs::write(folder.join("x"), "").is_ok();
+        let told = (!root).then(|| failed(d));
+        set(0o755);
+        if let Some((shown, kept)) = told {
+            assert!(shown.contains(says), "{shown}");
+            assert!(kept.contains(says), "{kept}");
+        }
     }
 }
 
@@ -685,6 +691,7 @@ fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
         folders: Vec::new(),
         downloads: 0,
         run: None,
+        commit: None,
     };
     let work = |_: &Order, _: &crate::git_do::Progress| End::Failed {
         why: "TOKEN=abc".into(),
@@ -701,4 +708,114 @@ fn a_failure_that_comes_as_hdir_quits_is_told_and_kept() {
     let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
     let kept = std::fs::read_to_string(kept).unwrap();
     assert!(kept.contains("code 9") && !kept.contains("TOKEN"), "{kept}");
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+/// `a` of [`three`] staged, somebody to commit as, and the pane open.
+fn to_commit() -> Option<(TempDir, App)> {
+    let tmp = three()?;
+    let d = tmp.path();
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@t"]);
+    git(d, &["add", "a"]);
+    let app = open(d);
+    Some((tmp, app))
+}
+
+fn subjects(dir: &Path) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.envs(alone()).arg("-C").arg(dir);
+    let out = cmd.args(["log", "--format=%s"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `c`, and the form that comes.
+fn form(app: &mut App) {
+    press(app, KeyCode::Char('c'));
+    wait_for(app, "the form", |a| a.git_write.form.is_some());
+}
+
+#[test]
+fn c_opens_a_form_and_its_button_commits() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    let shown = screen(&mut app, 80, 24);
+    assert!(shown.contains("파일 1개 · main"), "{shown}");
+    // (from here on the clock stands still)
+    super::git_pane::later(&mut app);
+    // letters are text here, Hangul too, and open no menu
+    typed(&mut app, "한글 x\\q");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    // too soon after the key before
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_some());
+    super::git_pane::later(&mut app);
+    // nor one of several that were read at once
+    app.burst = true;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_some());
+    app.burst = false;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.git_write.form.is_none() && app.git_write.running());
+    done(&mut app);
+    assert!(says(&app).contains("커밋함: "), "{}", says(&app));
+    assert!(says(&app).contains("파일 1개"), "{}", says(&app));
+    assert_eq!(subjects(tmp.path()), "한글 x\\q\none\n");
+    assert_eq!(short(tmp.path()), [" M b", " M c"]);
+    // the text went with it
+    git(tmp.path(), &["add", "b"]);
+    form(&mut app);
+    assert!(!screen(&mut app, 80, 24).contains("한글 x"));
+}
+
+#[test]
+fn what_was_typed_is_there_again_after_escape_and_after_a_hook_said_no() {
+    let Some((tmp, mut app)) = to_commit() else {
+        return;
+    };
+    let hook = tmp.path().join(".git/hooks/pre-commit");
+    write(
+        tmp.path(),
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\necho 'not so' >&2\nexit 1\n",
+    );
+    may_run(&hook);
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("훅: pre-commit"));
+    typed(&mut app, "first try");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.git_write.form.is_none() && app.git.is_some());
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("first try"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    done(&mut app);
+    // the hook is asked about
+    yes(&mut app);
+    done(&mut app);
+    assert!(says(&app).contains("not so"), "{}", says(&app));
+    assert!(!app.fail_box.is_empty());
+    assert_eq!(subjects(tmp.path()), "one\n");
+    app.fail_box.clear();
+    form(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("first try"));
+}
+
+#[test]
+fn with_nothing_staged_there_is_no_form_but_the_reason() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    hit(&mut app, 'c');
+    assert!(app.git_write.form.is_none());
+    assert!(says(&app).contains("stage된 파일이 없음"), "{}", says(&app));
 }

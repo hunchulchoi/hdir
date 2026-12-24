@@ -29,6 +29,7 @@ impl App {
             || self.splash.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.git_write.form.is_some()
         {
             return None;
         }
