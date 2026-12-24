@@ -734,6 +734,8 @@ mod tests {
             git(d, &["config", "gpg.format", "openpgp"]);
             assert_eq!(carry(d, &order(d, "t", ""), true), End::Sign, "{key}");
         }
+        // (git before 2.34 stops at `ssh`, whatever it is to do)
+        git(d, &["config", "gpg.format", "openpgp"]);
         assert_eq!(ask(d, &["log", "--format=%s"]), "one");
     }
 
