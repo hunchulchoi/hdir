@@ -36410,7 +36410,7 @@ mod tests {
                 // Left, a quiet moment, Enter deletes
                 thread_local! {
                     static BASE: Instant = Instant::now();
-                    static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+                    static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
                 }
                 fn mono() -> Instant {
                     BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
@@ -52448,7 +52448,7 @@ mod tests {
             // Left, a quiet moment, Enter deletes
             thread_local! {
                 static BASE: Instant = Instant::now();
-                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
             }
             fn mono() -> Instant {
                 BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))

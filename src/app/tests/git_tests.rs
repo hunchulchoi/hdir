@@ -8,9 +8,11 @@ use crate::gitstat::testgit::git;
 use crate::testutil::{FakeCmd, ok, session};
 
 pub(super) fn later(app: &mut App) {
+    // (hours after what the real clock showed until now: on a slow computer
+    // that is some seconds, and the two must not come close)
     thread_local! {
         static BASE: Instant = Instant::now();
-        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
     }
     fn mono() -> Instant {
         BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
