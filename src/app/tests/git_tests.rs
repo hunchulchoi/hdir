@@ -213,12 +213,17 @@ fn nothing_else_in_the_pane_changes_the_repository() {
     let before = state();
     let mut app = open(tmp.path());
     let hint = screen(&mut app, 200, 24);
-    assert!(!hint.contains("커밋") && hint.contains("t stage"), "{hint}");
+    assert!(
+        hint.contains("c 커밋") && hint.contains("t stage"),
+        "{hint}"
+    );
     for list in ['g', 'h', 'b', 's'] {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
         // (in the changes `t` and `a` do: here no git writes)
-        for c in "tcadwm ".chars() {
+        // (and `c` opens a form in the changes)
+        let keys = if list == 'g' { "tadwm " } else { "tcadwm " };
+        for c in keys.chars() {
             press(&mut app, KeyCode::Char(c));
             assert!(app.dialog.is_none() && app.compare.is_none(), "{list}{c}");
             assert!(app.git.is_some(), "{list}{c}");

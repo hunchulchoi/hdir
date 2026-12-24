@@ -158,7 +158,7 @@ fn the_app_draws_it_on_a_very_small_screen() {
     for want in [
         // what (the route is what → where) and where to
         "a.txt",
-        "/dst",
+        "dst ",
         "x·Del 취소",
         "Esc 숨기기",
         "G·End 따라가기",

@@ -276,6 +276,37 @@ pub fn changes_args(top: &Path, parent: Option<&Oid>, commit: &Oid) -> Vec<OsStr
     a
 }
 
+/// What is staged, by the index alone: no file is read, so none has to be
+/// left out (see [`status_args`]) and none is missing from it.
+pub fn staged_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words([
+        // (`--no-relative` came with git 2.28)
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        "--no-renames",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        // (in git's own order, whatever `diff.orderFile` says)
+        "-O/dev/null",
+        "--",
+    ]));
+    a
+}
+
+/// Where HEAD is: the commit, and the branch by its whole name. Fails
+/// before the first commit.
+pub fn head_args(top: &Path) -> Vec<OsString> {
+    let mut a = read_args(top, &[]);
+    a.extend(words(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]));
+    a
+}
+
 /// `commit` as it is stored.
 pub fn commit_args(top: &Path, commit: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);

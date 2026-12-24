@@ -114,6 +114,11 @@ fn key_is_inert(key: &str) -> bool {
                 | "autocrlf"
                 | "eol"
                 | "safecrlf"
+                // how git shows a path, a hash or a blank: what is read here
+                // has `-z`, whole hashes, and no diff
+                | "quotepath"
+                | "abbrev"
+                | "whitespace"
                 // [`base_args`] sets it to none
                 | "hookspath"
         ),
@@ -2215,6 +2220,9 @@ mod tests {
             "fetch.prune",
             "commit.gpgsign",
             "core.hookspath",
+            "core.quotepath",
+            "core.abbrev",
+            "core.whitespace",
         ];
         for k in ok {
             assert!(key_is_inert(k), "{k}");
@@ -2253,6 +2261,9 @@ mod tests {
             "fetch.recursesubmodules",
             "commit.template",
             "gpg.program",
+            // `%gd` of a stash may be a date then
+            "log.date",
+            "status.showuntrackedfiles",
             "",
         ];
         for k in bad {
