@@ -821,3 +821,45 @@ fn with_nothing_staged_there_is_no_form_but_the_reason() {
     assert!(app.git_write.form.is_none());
     assert!(says(&app).contains("stage된 파일이 없음"), "{}", says(&app));
 }
+
+#[test]
+fn a_tab_in_a_paste_is_text_and_leaves_the_field_no_more() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    typed(&mut app, "x");
+    press(&mut app, KeyCode::Enter);
+    app.burst = true;
+    typed(&mut app, "if a {");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    typed(&mut app, "b");
+    app.burst = false;
+    let open = app.git_write.form.as_ref().unwrap();
+    assert_eq!(open.form.draft().body, "if a {\n        b");
+}
+
+#[test]
+fn the_form_waits_until_the_pane_has_the_keys_and_then_has_them_all() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    press(&mut app, KeyCode::Char('c'));
+    press(&mut app, KeyCode::Tab);
+    assert!(!app.git_takes_keys());
+    wait_for(&mut app, "git", |a| !a.git_write.running());
+    for _ in 0..3 {
+        app.tick_git_write();
+        assert!(app.git_write.form.is_none());
+    }
+    press(&mut app, KeyCode::Tab);
+    wait_for(&mut app, "the form", |a| a.git_write.form.is_some());
+    // it counts as a window: nothing else opens over it
+    assert!(app.windows_but_git() > 0);
+    press(&mut app, KeyCode::F(10));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none() && app.dialog.is_none());
+    assert!(app.git_write.form.is_some());
+}

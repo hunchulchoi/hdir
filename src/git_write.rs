@@ -101,14 +101,25 @@ pub fn judge(
 }
 
 /// The hooks that git runs for a commit.
-const OF_A_COMMIT: [&str; 6] = [
+const OF_A_COMMIT: [&str; 7] = [
     "pre-commit",
     "prepare-commit-msg",
     "commit-msg",
     "post-commit",
     "post-index-change",
     "reference-transaction",
+    // (it may tidy up at the end)
+    "pre-auto-gc",
 ];
+
+fn of_a_commit(name: &str) -> bool {
+    if !cfg!(windows) {
+        return OF_A_COMMIT.contains(&name);
+    }
+    // git finds them in any case, and programs too
+    let name = name.to_lowercase();
+    OF_A_COMMIT.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+}
 
 /// The hooks a commit would run, to show, wherever they are; and whether it
 /// would be signed. Blocking.
@@ -135,7 +146,7 @@ pub fn for_a_commit(
         Err(Trouble::Stopped) => return Err(Trouble::Stopped),
         Err(_) => vec![t("(훅 폴더를 읽지 못함)", "(the hooks folder was not read)").into()],
     };
-    names.retain(|n| OF_A_COMMIT.contains(&n.as_str()) || n.starts_with('('));
+    names.retain(|n| of_a_commit(n) || n.starts_with('('));
     // git 2.54 has hooks in the settings too
     for s in &all {
         let key = String::from_utf8_lossy(&s.key);
@@ -152,11 +163,12 @@ pub fn for_a_commit(
     Ok((names, signs))
 }
 
-/// As git reads a setting that is on or off; the key alone is on.
+/// A setting that is on or off, as git reads it: the key alone is on, and
+/// so is a number (`0x1`, `1k`). What is not known to be off is on here.
 fn is_true(value: Option<&[u8]>) -> bool {
     let Some(value) = value else { return true };
     let value = String::from_utf8_lossy(value).trim().to_lowercase();
-    matches!(&*value, "true" | "yes" | "on") || value.parse().is_ok_and(|n: i64| n != 0)
+    !matches!(&*value, "" | "false" | "no" | "off" | "0")
 }
 
 /// The folder in the answer `out` to [`gitstat::hooks_args`], told from the

@@ -102,13 +102,7 @@ pub enum End {
     Done(usize),
     /// The form for a commit may open, with this.
     Form(Box<git_commit::Ready>),
-    /// `files`: with those a hook added (`None`: not known). Not `clean`: git
-    /// did not end well, but there is a commit that was not there before.
-    Committed {
-        hash: Option<String>,
-        files: Option<usize>,
-        clean: bool,
-    },
+    Committed(Box<git_commit::Made>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.

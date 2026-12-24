@@ -3,7 +3,7 @@
 //! it and has the commit made.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -254,7 +254,7 @@ impl CommitForm {
             (KeyCode::Up, _) => self.field = Field::Body,
             (KeyCode::Left | KeyCode::Right, Field::Commit) => self.field = Field::Cancel,
             (KeyCode::Left | KeyCode::Right, Field::Cancel) => self.field = Field::Commit,
-            (KeyCode::Enter, _) if !settled => {}
+            (KeyCode::Enter, _) if !settled || key.kind == KeyEventKind::Repeat => {}
             (KeyCode::Enter, Field::Commit) => return self.commit(),
             (KeyCode::Enter, Field::Cancel) => return Event::Cancel,
             _ => {}

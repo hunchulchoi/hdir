@@ -5,7 +5,7 @@
 use super::docker_glue::no_docker_by_env;
 use super::git_glue::push_names;
 use super::*;
-use crate::git_commit::{Commit, Ready, Seen};
+use crate::git_commit::{Commit, Made, Ready, Seen};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_trust::{self, Kind, Seal};
@@ -193,7 +193,18 @@ impl App {
             pane.writing = says;
             changed = true;
         }
-        if self.git_write.asks.is_some() && self.windows_but_git() == 0 && self.leader.is_none() {
+        // the form takes every key: it waits until the pane has them again
+        let elsewhere = match &self.git_write.asks {
+            Some((job, End::Form(_))) => {
+                !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(&job.top)
+            }
+            _ => false,
+        };
+        if self.git_write.asks.is_some()
+            && !elsewhere
+            && self.windows_but_git() == 0
+            && self.leader.is_none()
+        {
             let (job, end) = self.git_write.asks.take().expect("it is there");
             let order = job.order;
             match end {
@@ -242,11 +253,12 @@ impl App {
         let mut kept = None;
         let (status, said) = match end {
             End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) => return,
-            End::Committed { hash, files, clean } => {
-                if clean {
+            End::Committed(made) => {
+                if made.clean || made.ours {
                     self.git_write.drafts.remove(&job.top);
                 }
-                (committed(hash, files, clean), None)
+                let lock = made.lock.as_ref().map(|lock| vec![left_behind(lock)]);
+                (committed(&made, order), lock)
             }
             End::Done(files) => {
                 let what = what(order, files);
@@ -304,6 +316,9 @@ impl App {
                 kept = Some(format!("{title}: {record}"));
                 (format!("{title}: {why}"), Some(said))
             }
+            End::Stopped { lock } if order.verb == Verb::Commit => {
+                (not_made().into(), lock.map(|lock| vec![left_behind(&lock)]))
+            }
             End::Stopped { lock } => (
                 // (stopped in the last hook, the change is made already)
                 t(
@@ -360,6 +375,18 @@ impl App {
         // keys that queued up, or were pasted: this Enter was not meant for it
         let on_text = matches!(open.form.field(), Field::Title | Field::Body);
         if burst && key.code == KeyCode::Enter && !on_text {
+            return;
+        }
+        // a tab in a paste comes as the key: it is text
+        if burst && key.code == KeyCode::Tab && on_text {
+            let blanks = if open.form.field() == Field::Body {
+                4
+            } else {
+                1
+            };
+            for _ in 0..blanks {
+                open.form.key(KeyCode::Char(' ').into(), now);
+            }
             return;
         }
         let event = open.form.key(key, now);
@@ -507,6 +534,17 @@ impl App {
                 self.record_failure(&to_keep(title, format!("{title}: {record}")));
                 format!("{title}: {why}")
             }
+            Some(End::Committed(made)) => {
+                let text = committed(&made, &job.order);
+                match &made.lock {
+                    Some(lock) => format!("{text}. {}", left_behind(lock)),
+                    None => text,
+                }
+            }
+            Some(End::Stopped { lock }) if job.order.verb == Verb::Commit => match lock {
+                Some(lock) => format!("{}. {}", not_made(), left_behind(&lock)),
+                None => not_made().into(),
+            },
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None => t(
@@ -520,18 +558,35 @@ impl App {
     }
 }
 
-/// What to say of a commit that is there now.
-fn committed(hash: Option<String>, files: Option<usize>, clean: bool) -> String {
-    let hash = hash.unwrap_or_default();
-    if !clean {
-        return crate::tr!(
-            "커밋 {hash}이(가) 생겼지만 git이 정상으로 끝나지 않음. 기록(h)에서 확인하세요",
+fn not_made() -> &'static str {
+    t("멈춤: 커밋하지 않음", "Stopped: nothing was committed")
+}
+
+/// What to say of a commit that is there now, and where it is not what the
+/// form showed.
+fn committed(made: &Made, order: &Order) -> String {
+    let unread = || t("(해시를 읽지 못함)", "(its hash was not read)").to_string();
+    let hash = made.hash.clone().unwrap_or_else(unread);
+    let mut text = if made.clean {
+        crate::tr!("커밋함: {hash}", "Committed: {hash}")
+    } else {
+        crate::tr!(
+            "새 커밋 {hash}이(가) 있지만 git이 정상으로 끝나지 않음. 기록(h)에서 확인하세요",
             "There is a new commit {hash}, but git did not end well. Look in the history (h)"
-        );
-    }
-    let mut text = crate::tr!("커밋함: {hash}", "Committed: {hash}");
-    if let Some(files) = files {
+        )
+    };
+    if let Some(files) = made.files {
         text += &crate::tr!(" · 파일 {files}개", " · {files} files");
+        let shown = order.commit.as_ref().map(|c| c.seen.staged.len());
+        if let Some(shown) = shown.filter(|n| *n != files) {
+            text += &crate::tr!(" (폼에서는 {shown}개)", " (the form showed {shown})");
+        }
+    }
+    if let Some(branch) = &made.branch {
+        text += &crate::tr!(
+            " · 폼과 다른 브랜치: {branch}",
+            " · not the branch of the form: {branch}"
+        );
     }
     text
 }
