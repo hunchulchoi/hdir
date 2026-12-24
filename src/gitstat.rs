@@ -191,6 +191,13 @@ pub fn settings_args(dir: &Path) -> Vec<OsString> {
     a
 }
 
+/// Arguments that tell the path in `user.signingKey`, as git understands it.
+pub fn signing_key_args(dir: &Path) -> Vec<OsString> {
+    let mut a = plain_args(dir);
+    a.extend(["config", "--type=path", "--get", "user.signingKey"].map(OsString::from));
+    a
+}
+
 /// Arguments that tell where git looks for hooks, from `dir`. (Not with
 /// [`base_args`], which name another place.)
 pub fn hooks_args(dir: &Path) -> Vec<OsString> {

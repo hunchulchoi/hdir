@@ -978,6 +978,7 @@ fn quitting_without_an_answer_says_that_there_may_be_a_commit() {
         head: None,
         staged: Vec::new(),
         author: None,
+        key: None,
     };
     let draft = Default::default();
     for (commit, told) in [
@@ -1056,6 +1057,7 @@ fn a_commit_that_is_not_what_the_form_showed_is_told_so() {
         head: None,
         staged: Vec::new(),
         author: None,
+        key: None,
     };
     let draft = Default::default();
     let order = Order::commit(Some(Commit {

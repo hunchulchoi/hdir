@@ -128,13 +128,78 @@ fn of_a_commit(name: &str) -> bool {
     OF_A_COMMIT.contains(&bare.unwrap_or(&name))
 }
 
-/// The hooks a commit would run, to show, wherever they are; and whether it
-/// would be signed. Blocking.
+/// What the repository itself, not the user, says to sign with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    /// `user.signingKey` as it is written.
+    value: String,
+    /// It is for ssh, which has a file in it or the key itself.
+    ssh: bool,
+}
+
+impl Key {
+    /// To show: of a key that is written out only its kind and its end.
+    pub fn shown(&self) -> String {
+        let value = crate::compare_view::sanitize(&self.value);
+        let literal = value.strip_prefix("key::");
+        let Some(key) = literal.or(value.starts_with("ssh-").then_some(&*value)) else {
+            return value;
+        };
+        let mut words = key.split_whitespace();
+        let kind = words.next().unwrap_or_default();
+        let blob: Vec<char> = words.next().unwrap_or_default().chars().collect();
+        let end: String = blob[blob.len().saturating_sub(8)..].iter().collect();
+        let mark = if literal.is_some() { "key::" } else { "" };
+        format!("{mark}{kind} …{end}")
+    }
+
+    /// Why git is not to be started with it: ssh would open what is no file.
+    /// It is only looked at here. (`None` also for one on another server,
+    /// which [`judge`] has asked about: looking there tells who the user is.)
+    pub fn no_file(
+        &self,
+        reader: &Reader,
+        repo: &Repo,
+        stop: Stop,
+    ) -> Result<Option<String>, Trouble> {
+        let literal = self.value.starts_with("key::") || self.value.starts_with("ssh-");
+        if !self.ssh || literal || on_another_server(Path::new(&self.value), &repo.top) {
+            return Ok(None);
+        }
+        // (git knows what `~` is)
+        let done = reader.ok(&gitstat::signing_key_args(&repo.top), PLAIN, stop)?;
+        let at = done.out.strip_suffix(b"\n").unwrap_or(&done.out).to_vec();
+        let at = repo.top.join(of_the_shell(os_from_bytes(at)));
+        if std::fs::metadata(&at).is_ok_and(|m| m.is_file()) {
+            return Ok(None);
+        }
+        let shown = self.shown();
+        Ok(Some(crate::tr!(
+            "커밋하지 않음: 저장소 설정의 서명 열쇠가 없거나 보통 파일이 아님: {shown}",
+            "Not committed: the key to sign with in the repository's settings is missing or not a plain file: {shown}"
+        )))
+    }
+}
+
+/// `/c/x` is `c:/x` to the programs that come with git for Windows.
+fn of_the_shell(path: std::ffi::OsString) -> PathBuf {
+    if cfg!(windows)
+        && let Some([b'/', drive, b'/', rest @ ..]) = path.to_str().map(str::as_bytes)
+        && drive.is_ascii_alphabetic()
+    {
+        let rest = String::from_utf8_lossy(rest);
+        return format!("{}:/{rest}", char::from(*drive)).into();
+    }
+    path.into()
+}
+
+/// The hooks a commit would run, to show, wherever they are; whether it
+/// would be signed; and the repository's own key for that. Blocking.
 pub fn for_a_commit(
     reader: &Reader,
     repo: &Repo,
     stop: Stop,
-) -> Result<(Vec<String>, bool), Trouble> {
+) -> Result<(Vec<String>, bool, Option<Key>), Trouble> {
     let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
     let all = gitstat::settings(&done.out);
     let last = |key: &[u8]| all.iter().rfind(|s| s.key.eq_ignore_ascii_case(key));
@@ -167,7 +232,12 @@ pub fn for_a_commit(
         }
     }
     let signs = last(b"commit.gpgsign").is_some_and(|s| is_true(s.value.as_deref()));
-    Ok((names, signs))
+    let key = last(b"user.signingkey").filter(|s| signs && is_the_repositorys(s));
+    let key = key.map(|s| Key {
+        value: String::from_utf8_lossy(s.value.as_deref().unwrap_or_default()).into_owned(),
+        ssh: last(b"gpg.format").is_some_and(|s| s.value.as_deref() == Some(b"ssh")),
+    });
+    Ok((names, signs, key))
 }
 
 /// A setting that is on or off, as git reads it: the key alone is on, and
@@ -231,8 +301,12 @@ fn on_another_server(path: &Path, top: &Path) -> bool {
 fn key_on_a_server(set: &Setting, top: &Path) -> bool {
     let value = String::from_utf8_lossy(set.value.as_deref().unwrap_or_default());
     set.key.eq_ignore_ascii_case(b"user.signingkey")
-        && !matches!(&set.scope[..], b"global" | b"system")
+        && is_the_repositorys(set)
         && on_another_server(Path::new(&*value), top)
+}
+
+fn is_the_repositorys(set: &Setting) -> bool {
+    !matches!(&set.scope[..], b"global" | b"system")
 }
 
 /// Did the user name the hooks folder `at`, with `set`, for every

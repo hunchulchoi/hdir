@@ -23,6 +23,8 @@ pub struct Seen {
     pub staged: Vec<Change>,
     /// `name <mail>`; `None`: git knows no name, and will say so.
     pub author: Option<String>,
+    /// The repository's own choice of the key that signs.
+    pub key: Option<git_write::Key>,
 }
 
 /// For the form.
@@ -153,6 +155,7 @@ impl Seen {
             head: status.head,
             staged,
             author: None,
+            key: None,
         })
     }
 
@@ -166,6 +169,9 @@ impl Seen {
         let new = now.staged.iter().filter(|c| !self.staged.contains(c));
         if self.author != now.author {
             moved.push(t("작성자", "the author").into());
+        }
+        if self.key != now.key {
+            moved.push(t("서명 열쇠", "the key to sign with").into());
         }
         for change in gone.chain(new) {
             let name = crate::compare_view::sanitize(&change.path.to_string_lossy());
@@ -248,7 +254,8 @@ impl Writer {
             Err(why) => return Ok(End::Refused(why)),
         };
         seen.author = author(reader, repo, stop)?;
-        let (hooks, signs) = git_write::for_a_commit(reader, repo, stop)?;
+        let (hooks, signs, key) = git_write::for_a_commit(reader, repo, stop)?;
+        seen.key = key;
         let Some(commit) = &order.commit else {
             return Ok(End::Form(Box::new(Ready { seen, hooks, signs })));
         };
@@ -265,6 +272,11 @@ impl Writer {
             && !allowed(&consent.seal)
         {
             return Ok(End::AskRun(Box::new(consent)));
+        }
+        if let Some(key) = &seen.key
+            && let Some(why) = key.no_file(reader, repo, stop)?
+        {
+            return Ok(End::Refused(why));
         }
         let lock = repo.own.join("index.lock");
         if let Some(end) = locked(&lock) {
@@ -605,7 +617,9 @@ mod tests {
         assert_eq!(carry(d, &o, false), End::Sign);
         // what names no program is not asked about
         git(d, &["config", "gpg.format", "ssh"]);
-        git(d, &["config", "user.signingKey", "~/.ssh/id.pub"]);
+        write(d, ".git/id.pub", "x");
+        git(d, &["config", "user.signingKey", ".git/id.pub"]);
+        o = order(d, "t", "");
         assert_eq!(carry(d, &o, false), End::Sign);
         #[cfg(windows)]
         {
@@ -613,10 +627,12 @@ mod tests {
                 d,
                 &["config", "user.signingKey", "//server.invalid/x/id.pub"],
             );
+            o = order(d, "t", "");
             assert!(matches!(carry(d, &o, false), End::AskRun(_)));
         }
         git(d, &["config", "--unset", "user.signingKey"]);
         git(d, &["config", "--unset", "gpg.format"]);
+        o = order(d, "t", "");
         for key in [
             "gpg.program",
             "gpg.openpgp.program",
@@ -630,6 +646,93 @@ mod tests {
                 assert!(matches!(carry(d, &o, false), End::AskRun(_)), "{key}");
             }
             git(d, &["config", "--unset", key]);
+        }
+        assert_eq!(ask(d, &["log", "--format=%s"]), "one");
+    }
+
+    /// The user's own key is no news; what the repository chose is told, and
+    /// another one since the form is noticed.
+    #[test]
+    fn a_key_that_the_repository_chose_is_told() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        let key = |r: &Reader| {
+            let repo = r.open(d, &|_| true, &|| false).unwrap();
+            let (_, _, key) = git_write::for_a_commit(r, &repo, &|| false).unwrap();
+            key.map(|k| k.shown())
+        };
+        let mine = tempfile::tempdir().unwrap();
+        let places = mine.path().join("config");
+        std::fs::write(&places, "[user]\n\tsigningKey = mine\n").unwrap();
+        let r = crate::git_run::testrepo::reader_with(&places);
+        git(d, &["config", "commit.gpgsign", "true"]);
+        assert_eq!(key(&r), None);
+        let before = order(d, "t", "");
+        git(d, &["config", "user.signingKey", "theirs"]);
+        assert_eq!(key(&r).as_deref(), Some("theirs"));
+        match carry(d, &before, true) {
+            End::Moved(what) => assert_eq!(what, ["서명 열쇠"]),
+            end => panic!("{end:?}"),
+        }
+        git(d, &["config", "extensions.worktreeConfig", "true"]);
+        git(d, &["config", "--worktree", "user.signingKey", "this tree"]);
+        assert_eq!(key(&r).as_deref(), Some("this tree"));
+        for (value, want) in [
+            (
+                "key::ssh-ed25519 AAAAC3Nz12345678 me@x",
+                "key::ssh-ed25519 …12345678",
+            ),
+            ("ssh-rsa AAAAB3Nz12345678", "ssh-rsa …12345678"),
+        ] {
+            git(d, &["config", "--worktree", "user.signingKey", value]);
+            assert_eq!(key(&r).as_deref(), Some(want));
+        }
+        // it does not matter where nothing is signed
+        git(d, &["config", "commit.gpgsign", "false"]);
+        assert_eq!(key(&r), None);
+    }
+
+    #[test]
+    fn a_key_that_is_no_file_is_refused_before_anything_runs() {
+        let Some(tmp) = staged() else { return };
+        let d = tmp.path();
+        git(d, &["config", "commit.gpgsign", "true"]);
+        write(d, ".git/keys/id.pub", "x");
+        let mut all = vec![
+            (".git/keys/id.pub", true),
+            (".git/keys", false),
+            (".git/gone", false),
+            ("~/hdir-has-no-such-key", false),
+            ("key::ssh-ed25519 AAAA", true),
+        ];
+        #[cfg(unix)]
+        {
+            let fifo = std::ffi::CString::new(d.join(".git/fifo").to_str().unwrap()).unwrap();
+            // SAFETY: a path that ends in NUL.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            all.push((".git/fifo", false));
+        }
+        let whole = d.join(".git/keys/id.pub");
+        all.push((whole.to_str().unwrap(), true));
+        for (key, good) in all {
+            git(d, &["config", "gpg.format", "ssh"]);
+            git(d, &["config", "user.signingKey", key]);
+            let mut o = order(d, "t", "");
+            let end = carry(d, &o, true);
+            if good {
+                assert_eq!(end, End::Sign, "{key}");
+                continue;
+            }
+            for place in [Place::Worker, Place::NoTerminal, Place::Terminal] {
+                o.commit.as_mut().unwrap().place = place;
+                match carry(d, &o, true) {
+                    End::Refused(why) => assert!(why.contains(key), "{why}"),
+                    end => panic!("{key}: {end:?}"),
+                }
+            }
+            // gpg has a name there, no file
+            git(d, &["config", "gpg.format", "openpgp"]);
+            assert_eq!(carry(d, &order(d, "t", ""), true), End::Sign, "{key}");
         }
         assert_eq!(ask(d, &["log", "--format=%s"]), "one");
     }

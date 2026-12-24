@@ -495,6 +495,7 @@ impl App {
         // (the window has no terminal to give)
         form.editor = !self.batch_login;
         form.signs = signs;
+        form.key = seen.key.as_ref().map(crate::git_write::Key::shown);
         self.status = None;
         self.git_write.form = Some(Open { form, seen, top });
     }

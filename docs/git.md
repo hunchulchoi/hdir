@@ -270,7 +270,7 @@
 - 먼저 작업 스레드가 모두 확인하고 훅과 서명 프로그램을 묻는다. 그다음 화면을 내리고 **처음부터 다시 확인한 뒤** 커밋한다. 터미널을 넘기기까지 얼마나 걸릴지 모르기 때문이다. 그 사이 친 키는 git을 시작하기 직전에 버린다. git이 시작한 뒤 훅이 도는 동안 친 키는 버리지 못해, 스스로 비우지 않는 서명 프로그램에는 들어갈 수 있다. git을 시작하기 전에 누른 Ctrl-C는 커밋을 그만둔다.
 - git은 같은 `Writer`로 실행한다. 새 세션(Windows에서는 창 없이 띄우기), 파이프, `GIT_TERMINAL_PROMPT=0`, `GPG_TTY` 지우기만 뺀다. 출력은 터미널에만 보이고 기록에는 종료 코드만 남는다. 커밋이 생겼는지는 여기서도 HEAD로 안다. 잘 끝나지 않으면 키를 누를 때까지 화면을 남긴다. Windows에서는 그동안 Ctrl-C가 hdir를 끝내지 않게 잡아 둔다. git보다 오래 사는 훅이 터미널에 쓰는 것은 막지 못한다.
 - `hdir-gui`는 작업 스레드에서 서명한다. `GPG_TTY`를 지워, hdir를 띄운 터미널에 묻지 못하게 한다.
-- 저장소 자체 설정의 `user.signingkey`, `gpg.format`, `commit.gpgsign`, `tag.gpgsign`, `gpg.ssh.allowedSignersFile`는 실행할 것을 정하지 않아 묻지 않는다. `gpg.program`, `gpg.<형식>.program`, `gpg.ssh.defaultKeyCommand`는 프로그램이라 묻는다. Windows에서 `user.signingkey`가 다른 서버의 파일(`//server/share/…`)이면 커밋 전에 묻는다: 여는 것만으로 그 서버에 사용자가 누구인지 알린다.
+- 저장소 자체 설정의 `user.signingkey`, `gpg.format`, `commit.gpgsign`, `tag.gpgsign`, `gpg.ssh.allowedSignersFile`는 실행할 것을 정하지 않아 묻지 않는다. 다만 저장소가 고른 `user.signingkey`는 폼에 "열쇠: … (저장소 설정)"으로 보이고, 폼을 연 뒤 바뀌었으면 커밋하지 않는다. ssh 서명에서 그것이 보통 파일이 아니면(폴더, FIFO, 없음) git을 시작하기 전에 거절한다. `gpg.program`, `gpg.<형식>.program`, `gpg.ssh.defaultKeyCommand`는 프로그램이라 묻는다. Windows에서 `user.signingkey`가 다른 서버의 파일(`//server/share/…`)이면 커밋 전에 묻는다: 여는 것만으로 그 서버에 사용자가 누구인지 알린다.
 - 시험은 gpg 대신 스크립트를 `gpg.program`에 넣어 한다. 진짜 키와 pinentry는 손으로 확인한다.
 
 ### 그 밖의 경우

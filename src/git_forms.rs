@@ -218,6 +218,8 @@ pub struct CommitForm {
     pub author: Option<String>,
     /// It gets a signature.
     pub signs: bool,
+    /// The key for it that the repository, not the user, chose.
+    pub key: Option<String>,
     /// There is a terminal for the user's editor, and for signing.
     pub editor: bool,
     /// Why it is not committed yet; stays until the text changes.
@@ -239,6 +241,7 @@ impl CommitForm {
             hooks,
             author: None,
             signs: false,
+            key: None,
             editor: false,
             error: None,
             last_ms: now,
@@ -411,16 +414,26 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         ),
         false => "",
     };
+    // (who chose it is not cut away)
+    let key = form.key.as_ref().map(|key| {
+        let (label, whose) = (t("열쇠: ", "Key: "), t(" (저장소 설정)", " (repository)"));
+        let room = room.saturating_sub(label.width() + whose.width());
+        format!("{label}{}{whose}", crate::dialog::middle(key, room))
+    });
     for (text, most) in [
         (form.error.as_deref().unwrap_or_default(), 3),
         (alone, 3),
         (&author, 1),
+        (key.as_deref().unwrap_or_default(), 1),
         (&info, 2),
     ] {
+        if text.is_empty() {
+            continue;
+        }
         if most == 1 {
             // (its start is the name)
             notes.push(crate::ui::fit_width(&sanitize(text), room));
-        } else if !text.is_empty() {
+        } else {
             let mut lines = crate::dialog::wrap_line(&sanitize(text), room);
             if lines.len() > most {
                 // (the cut is seen)
@@ -885,6 +898,17 @@ mod tests {
             }
         }
         f.editor = true;
+        assert!(!drawn(&mut f, 80, 24).contains("열쇠"));
+        f.key = Some(format!("~/{}/work_key", "folder".repeat(20)));
+        for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
+            let shown = drawn(&mut f, w, h);
+            let line = shown.lines().find(|l| l.contains("열쇠: ~/")).unwrap();
+            assert!(line.contains("work_key (저장소 설정)"), "{w}x{h}\n{shown}");
+            assert!(shown.contains("[ 커밋 ]") && shown.contains("본문의 글"));
+            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
+            let line = shown.lines().find(|l| l.contains("Key: ~/")).unwrap();
+            assert!(line.contains("work_key (repository)"), "{w}x{h}\n{shown}");
+        }
         f.hooks = vec!["pre-commit".into(); 9];
         let shown = drawn(&mut f, 40, 14);
         let hooks = shown.lines().rfind(|line| line.contains("pre-commit"));
