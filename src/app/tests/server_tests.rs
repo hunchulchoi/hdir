@@ -360,7 +360,7 @@ fn the_form_is_drawn_over_the_screen_and_takes_the_keys() {
 
 #[test]
 fn the_help_names_the_keys() {
-    let help = crate::screen::location_help_lines().join("\n");
+    let help = crate::help_table::to_lines(&[crate::screen::location_section()]).join("\n");
     for k in ["Tab", "Delete", "F4"] {
         assert!(help.contains(k), "{k}\n{help}");
     }

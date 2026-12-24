@@ -608,7 +608,7 @@ fn the_palette_and_the_leader_menu_offer_it_without_a_key_of_its_own() {
         );
         assert!(crate::palette::ORDER.contains(&Action::Update));
         assert_eq!(Action::from_name("update"), Some(Action::Update));
-        let help = crate::screen::help_lines(&km);
+        let help = crate::help_table::to_lines(&crate::screen::help_sections(&km));
         assert!(help.iter().any(|l| l.contains("check = false")), "{help:?}");
     });
 }
