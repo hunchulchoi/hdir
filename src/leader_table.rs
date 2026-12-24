@@ -172,16 +172,12 @@ fn cell(buf: &mut Buffer, x: u16, y: u16, grid: &Grid, item: &(String, String), 
     buf.set_string(label_x, y, fit_width(&label, room), paint.base);
 }
 
-/// Draw the table in the middle of the screen. `false` when it does not fit
-/// and nothing was drawn.
-pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme: &Theme) -> bool {
-    let area = frame.area();
-    let title = format!(" {title} ");
-    let hint = format!(" {hint} ");
-    let min_width = title.width().max(hint.width()) + 2;
-    let Some(grid) = layout(bands, min_width, (area.width, area.height)) else {
-        return false;
-    };
+/// Where the table with this title and hint stands on a screen of `area`;
+/// `None` when it does not fit.
+fn place(bands: &[Band], title: &str, hint: &str, area: Rect) -> Option<(Grid, Rect)> {
+    // each has a blank on both sides, and a corner on both sides of those
+    let min_width = title.width().max(hint.width()) + 4;
+    let grid = layout(bands, min_width, (area.width, area.height))?;
     // `layout` keeps both inside the screen
     let (width, height) = (grid.width() as u16, grid.height() as u16);
     let rect = Rect::new(
@@ -190,6 +186,74 @@ pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme:
         width,
         height,
     );
+    Some((grid, rect))
+}
+
+/// One screen line of the table, top to bottom.
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Top,
+    /// The line with the name of this band.
+    Name(usize),
+    /// A line between two rows of entries.
+    Rule,
+    /// Row `1` of the entries of band `0`.
+    Items(usize, usize),
+    Bottom,
+}
+
+fn rows_of(grid: &Grid) -> Vec<Row> {
+    let mut out = vec![Row::Top];
+    for (i, &rows) in grid.band_rows.iter().enumerate() {
+        if grid.band_rows.len() > 1 {
+            out.push(Row::Name(i));
+        }
+        for row in 0..rows {
+            if row > 0 && grid.row_lines {
+                out.push(Row::Rule);
+            }
+            out.push(Row::Items(i, row));
+        }
+    }
+    out.push(Row::Bottom);
+    out
+}
+
+/// The place of each entry of the table (between its border lines), band
+/// after band in menu order; `None` when the table does not fit and the
+/// compact list is drawn.
+pub fn cells(bands: &[Band], title: &str, hint: &str, area: Rect) -> Option<Vec<Rect>> {
+    let (grid, rect) = place(bands, title, hint, area)?;
+    let counts: Vec<usize> = bands
+        .iter()
+        .map(|b| b.items.len())
+        .filter(|&n| n > 0)
+        .collect();
+    let step = grid.cell_w as u16 + 1;
+    let mut out = Vec::new();
+    for (y, row) in (rect.y..).zip(rows_of(&grid)) {
+        let Row::Items(band, row) = row else { continue };
+        let first = row * grid.columns;
+        for column in 0..grid.columns.min(counts[band].saturating_sub(first)) {
+            let x = rect.x + 1 + column as u16 * step;
+            out.push(Rect::new(x, y, grid.cell_w as u16, 1));
+        }
+    }
+    Some(out)
+}
+
+/// Draw the table in the middle of the screen. `false` when it does not fit
+/// and nothing was drawn.
+pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme: &Theme) -> bool {
+    let area = frame.area();
+    let (Some((grid, rect)), Some(places)) = (
+        place(bands, title, hint, area),
+        cells(bands, title, hint, area),
+    ) else {
+        return false;
+    };
+    let title = format!(" {title} ");
+    let hint = format!(" {hint} ");
     let paint = Paint::of(theme);
     let line = paint.base;
     let bands: Vec<&Band> = bands.iter().filter(|b| !b.items.is_empty()).collect();
@@ -197,44 +261,42 @@ pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme:
     crate::dialog::clear(frame, rect);
     let buf = frame.buffer_mut();
     buf.set_style(rect, paint.base);
-    let mut y = rect.y;
-    let top = if named {
-        ["┌", "─", "┐"]
-    } else {
-        ["┌", "┬", "┐"]
-    };
-    rule(buf, rect, y, &grid, top, line);
-    inset(buf, rect, rect.x + 1, y, &title, paint.title);
-    y += 1;
     let step = grid.cell_w as u16 + 1;
-    for (i, (band, &rows)) in bands.iter().zip(&grid.band_rows).enumerate() {
-        if named {
-            // the first one opens the columns, the others cross them
-            let joint = if i == 0 { "┬" } else { "┼" };
-            rule(buf, rect, y, &grid, ["├", joint, "┤"], line);
-            let name = format!(" {} ", band.name);
-            inset(buf, rect, rect.x + 2, y, &name, paint.title);
-            y += 1;
-        }
-        for row in 0..rows {
-            if row > 0 && grid.row_lines {
-                rule(buf, rect, y, &grid, ["├", "┼", "┤"], line);
-                y += 1;
+    for (y, row) in (rect.y..).zip(rows_of(&grid)) {
+        match row {
+            Row::Top => {
+                let top = if named {
+                    ["┌", "─", "┐"]
+                } else {
+                    ["┌", "┬", "┐"]
+                };
+                rule(buf, rect, y, &grid, top, line);
+                inset(buf, rect, rect.x + 1, y, &title, paint.title);
             }
-            let mut x = rect.x;
-            for column in 0..grid.columns {
-                buf.set_string(x, y, "│", line);
-                if let Some(item) = band.items.get(row * grid.columns + column) {
-                    cell(buf, x + 1, y, &grid, item, &paint);
+            Row::Name(i) => {
+                // the first one opens the columns, the others cross them
+                let joint = if i == 0 { "┬" } else { "┼" };
+                rule(buf, rect, y, &grid, ["├", joint, "┤"], line);
+                let name = format!(" {} ", bands[i].name);
+                inset(buf, rect, rect.x + 2, y, &name, paint.title);
+            }
+            Row::Rule => rule(buf, rect, y, &grid, ["├", "┼", "┤"], line),
+            Row::Items(..) => {
+                let mut x = rect.x;
+                for _ in 0..=grid.columns {
+                    buf.set_string(x, y, "│", line);
+                    x += step;
                 }
-                x += step;
             }
-            buf.set_string(x, y, "│", line);
-            y += 1;
+            Row::Bottom => {
+                rule(buf, rect, y, &grid, ["└", "┴", "┘"], line);
+                inset(buf, rect, rect.x + 1, y, &hint, paint.base);
+            }
         }
     }
-    rule(buf, rect, y, &grid, ["└", "┴", "┘"], line);
-    inset(buf, rect, rect.x + 1, y, &hint, paint.base);
+    for (item, at) in bands.iter().flat_map(|b| &b.items).zip(places) {
+        cell(buf, at.x, at.y, &grid, item, &paint);
+    }
     true
 }
 

@@ -9,6 +9,8 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};
 use crate::leader_table::Band;
 use crate::panel::SortKey;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 /// What a menu entry does.
@@ -103,11 +105,16 @@ pub enum NavKey {
     Char(char),
     Esc,
     Backspace,
-    /// The left arrow: back, like Backspace.
+    /// The arrows move the highlight; see [`Nav::press`].
     Left,
-    /// The right, up and down arrows: they do nothing in the menu.
-    Arrow,
-    /// Anything else (a function key, Enter, an Alt chord...).
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    /// Runs or opens the highlighted entry.
+    Enter,
+    /// Anything else (a function key, Tab, an Alt chord...).
     Other,
 }
 
@@ -128,6 +135,79 @@ pub enum Step {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nav {
     pub path: Vec<char>,
+    /// The key of the highlighted entry; `None` until an arrow is pressed.
+    pub at: Option<char>,
+    /// The screen the menu was drawn on last (width, height): the arrows
+    /// move over the entries as they stand there.
+    pub screen: (u16, u16),
+}
+
+/// An arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The entries the menu shows on a screen of this size, in reading order,
+/// each with its place. The same layout as [`render`] draws.
+pub fn cells(nav: &Nav, root: &Group, leader: char, area: Rect) -> Vec<(char, Rect)> {
+    let title = nav.title(root, leader);
+    let hint = hint(nav, leader);
+    let group = nav.group(root);
+    let bands = bands(group);
+    let first = |k: &str| k.chars().next().unwrap_or_default();
+    let mut out: Vec<(char, Rect)> = match crate::leader_table::cells(&bands, &title, &hint, area) {
+        Some(places) => bands
+            .iter()
+            .flat_map(|b| &b.items)
+            .map(|(k, _)| first(k))
+            .zip(places)
+            .collect(),
+        None => {
+            let (fkeys, others) = compact_rows(group);
+            let head = (fkeys_tag(), fkeys.as_slice());
+            crate::key_hints::box_cells(area, &title, &hint, head, &others)
+                .into_iter()
+                .filter_map(|(i, place)| {
+                    let (k, _) = fkeys.iter().chain(&others).nth(i)?;
+                    Some((first(k), place))
+                })
+                .collect()
+        }
+    };
+    out.sort_by_key(|(_, r)| (r.y, r.x));
+    out
+}
+
+/// The entry next to `from` as drawn: left and right along its row, up and
+/// down to the closest one of the next row.
+pub fn neighbour(cells: &[(char, Rect)], from: char, dir: Dir) -> Option<char> {
+    let &(_, at) = cells.iter().find(|c| c.0 == from)?;
+    // twice the middle, so that it stays a whole number
+    let middle = |r: &Rect| 2 * u32::from(r.x) + u32::from(r.width);
+    let near = |r: &Rect| middle(r).abs_diff(middle(&at));
+    let found = match dir {
+        Dir::Left => cells
+            .iter()
+            .filter(|(_, r)| r.y == at.y && r.x < at.x)
+            .max_by_key(|(_, r)| r.x),
+        Dir::Right => cells
+            .iter()
+            .filter(|(_, r)| r.y == at.y && r.x > at.x)
+            .min_by_key(|(_, r)| r.x),
+        Dir::Up => cells
+            .iter()
+            .filter(|(_, r)| r.y < at.y)
+            .min_by_key(|(_, r)| (at.y - r.y, near(r), r.x)),
+        Dir::Down => cells
+            .iter()
+            .filter(|(_, r)| r.y > at.y)
+            .min_by_key(|(_, r)| (r.y - at.y, near(r), r.x)),
+    };
+    found.map(|c| c.0)
 }
 
 pub const DEFAULT_KEYS: [char; 2] = ['\\', '₩'];
@@ -1019,33 +1099,118 @@ impl Default for Leader {
 }
 
 impl Nav {
-    /// Take a key: enter a group, go back, or finish.
+    /// Take a key: move the highlight, enter a group, go back, or finish.
     pub fn press(&mut self, root: &Group, leader: &[char], key: NavKey) -> Step {
         match key {
             NavKey::Char(c) if leader.contains(&c) => Step::Close,
             NavKey::Esc | NavKey::Backspace => {
-                if self.path.pop().is_some() {
+                if self.back() {
                     Step::Stay
                 } else {
                     Step::Close
                 }
             }
-            // back too, but never out of the menu
-            NavKey::Left => {
-                self.path.pop();
+            NavKey::Left
+            | NavKey::Right
+            | NavKey::Up
+            | NavKey::Down
+            | NavKey::Home
+            | NavKey::End => {
+                self.move_to(root, leader, key);
                 Step::Stay
             }
-            NavKey::Arrow => Step::Stay,
+            NavKey::Enter => {
+                let cells = self.drawn(root, leader);
+                match self.highlighted(&cells) {
+                    Some(c) => match self.group(root).get(c).map(|i| &i.node) {
+                        Some(Node::Cmd(cmd)) => Step::Run(*cmd),
+                        Some(Node::Group(_)) => {
+                            self.open(root, leader, c);
+                            Step::Stay
+                        }
+                        None => Step::Stay,
+                    },
+                    None => Step::Stay,
+                }
+            }
             NavKey::Char(c) => match self.group(root).get(c).map(|i| &i.node) {
                 Some(Node::Cmd(cmd)) => Step::Run(*cmd),
                 Some(Node::Group(_)) => {
                     self.path.push(c);
+                    self.at = None;
                     Step::Stay
                 }
                 None => Step::Unknown,
             },
             NavKey::Other => Step::Unknown,
         }
+    }
+
+    /// An arrow, Home or End. Left never closes the menu.
+    fn move_to(&mut self, root: &Group, leader: &[char], key: NavKey) {
+        let cells = self.drawn(root, leader);
+        let first = cells.first().map(|c| c.0);
+        let at = self.highlighted(&cells);
+        let next = at.and_then(|at| {
+            let dir = match key {
+                NavKey::Left => Dir::Left,
+                NavKey::Right => Dir::Right,
+                NavKey::Up => Dir::Up,
+                _ => Dir::Down,
+            };
+            neighbour(&cells, at, dir)
+        });
+        match key {
+            NavKey::Home => self.at = first.or(self.at),
+            NavKey::End => self.at = cells.last().map(|c| c.0).or(self.at),
+            // nothing to the left: back to the menu above
+            NavKey::Left if next.is_none() && !self.path.is_empty() => {
+                self.back();
+            }
+            _ => match (at, next) {
+                (None, _) => self.at = first.or(self.at),
+                (Some(_), Some(next)) => self.at = Some(next),
+                // nothing to the right of a submenu: open it
+                (Some(at), None) if key == NavKey::Right => {
+                    if matches!(
+                        self.group(root).get(at).map(|i| &i.node),
+                        Some(Node::Group(_))
+                    ) {
+                        self.open(root, leader, at);
+                    }
+                }
+                (Some(_), None) => {}
+            },
+        }
+    }
+
+    /// Open the submenu `c` with the arrows: its first entry is highlighted.
+    fn open(&mut self, root: &Group, leader: &[char], c: char) {
+        self.path.push(c);
+        self.at = None;
+        self.at = self.drawn(root, leader).first().map(|c| c.0);
+    }
+
+    /// One level up; `false` at the top. Whoever was using the arrows finds
+    /// the highlight on the submenu that was left.
+    fn back(&mut self) -> bool {
+        let Some(left) = self.path.pop() else {
+            return false;
+        };
+        self.at = self.at.map(|_| left);
+        true
+    }
+
+    /// The entries as they stand on the screen drawn last.
+    fn drawn(&self, root: &Group, leader: &[char]) -> Vec<(char, Rect)> {
+        let lead = leader.first().copied().unwrap_or(DEFAULT_KEYS[0]);
+        let area = Rect::new(0, 0, self.screen.0, self.screen.1);
+        cells(self, root, lead, area)
+    }
+
+    /// The highlighted entry, if it is one of those drawn.
+    fn highlighted(&self, cells: &[(char, Rect)]) -> Option<char> {
+        self.at.filter(|at| cells.iter().any(|c| c.0 == *at))
     }
 
     /// The group on screen.
@@ -1291,8 +1456,43 @@ fn bands(group: &Group) -> Vec<Band> {
     ]
 }
 
+/// The line at the bottom of the box.
+fn hint(nav: &Nav, leader: char) -> String {
+    if nav.path.is_empty() {
+        t(
+            "키/↑↓←→ Enter 실행 · Esc 닫기",
+            "key or ↑↓←→ Enter · Esc closes",
+        )
+        .to_string()
+    } else {
+        crate::tr!(
+            "↑↓←→ Enter · Esc 이전 · {leader} 닫기",
+            "↑↓←→ Enter · Esc up · {leader} closes"
+        )
+    }
+}
+
+fn fkeys_tag() -> &'static str {
+    t("F키", "F keys")
+}
+
+/// `(key, label)` pairs.
+type Rows = Vec<(String, String)>;
+
+/// The compact list's two parts: the F keys and the rest.
+fn compact_rows(group: &Group) -> (Rows, Rows) {
+    let row = |i: &Item| (i.key.to_string(), i.text());
+    let (fkeys, others): (Vec<&Item>, Vec<&Item>) = group.items.iter().partition(|i| i.fkey);
+    (
+        fkeys.into_iter().map(row).collect(),
+        others.into_iter().map(row).collect(),
+    )
+}
+
 /// Draw the menu popup: a table in the middle of the screen, or on a screen
-/// too small for it the compact list over the bottom.
+/// too small for it the compact list over the bottom. The highlighted entry
+/// gets the cursor's colours, and a line under it for where colours are not
+/// seen.
 pub fn render(
     frame: &mut ratatui::Frame,
     nav: &Nav,
@@ -1300,35 +1500,33 @@ pub fn render(
     leader: char,
     theme: &crate::theme::Theme,
 ) {
-    let hint = if nav.path.is_empty() {
-        t("키를 누르면 실행 · Esc 닫기", "a key runs it · Esc closes").to_string()
-    } else {
-        crate::tr!(
-            "← Esc 이전 메뉴 · {leader} 닫기",
-            "← Esc back · {leader} closes"
-        )
-    };
-    let hint = hint.as_str();
+    let hint = hint(nav, leader);
     let title = nav.title(root, leader);
     let group = nav.group(root);
-    let bands = bands(group);
-    if crate::leader_table::render(frame, &title, hint, &bands, theme) {
-        return;
+    if !crate::leader_table::render(frame, &title, &hint, &bands(group), theme) {
+        let (fkeys, others) = compact_rows(group);
+        crate::key_hints::render_box_with_head(
+            frame,
+            &title,
+            &hint,
+            (fkeys_tag(), &fkeys),
+            &others,
+            t("항목 없음", "No entries"),
+            theme,
+        );
     }
-    let row = |i: &Item| (i.key.to_string(), i.text());
-    let (fkeys, others): (Vec<&Item>, Vec<&Item>) = group.items.iter().partition(|i| i.fkey);
-    crate::key_hints::render_box_with_head(
-        frame,
-        &title,
-        hint,
-        (
-            t("F키", "F keys"),
-            &fkeys.into_iter().map(row).collect::<Vec<_>>(),
-        ),
-        &others.into_iter().map(row).collect::<Vec<_>>(),
-        t("항목 없음", "No entries"),
-        theme,
-    );
+    let Some(at) = nav.at else { return };
+    let area = frame.area();
+    if let Some((_, place)) = cells(nav, root, leader, area)
+        .into_iter()
+        .find(|c| c.0 == at)
+    {
+        let style = Style::default()
+            .fg(theme.cursor_fg)
+            .bg(theme.cursor_bg)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        frame.buffer_mut().set_style(place, style);
+    }
 }
 
 /// The help page section of the panel menu: every leader key.
@@ -1354,6 +1552,13 @@ pub fn help_lines_for(l: &Leader, ctx: Context) -> Vec<String> {
             )
         ),
     ];
+    out.push(format!(
+        "  {}",
+        t(
+            "↑↓←→로 고르고 Enter로 실행해도 됨 (Home/End: 처음/끝)",
+            "Or pick with ↑↓←→ and run with Enter (Home/End: first/last)",
+        )
+    ));
     if menu.items.iter().any(|i| i.fkey) {
         out.push(format!(
             "  {}",
@@ -2043,14 +2248,304 @@ mod tests {
         assert!(nav.path.is_empty());
     }
 
+    // ---- the arrows ----
+
+    const SIZES: [(u16, u16); 4] = [(120, 40), (80, 24), (60, 18), (40, 15)];
+
+    fn on(w: u16, h: u16) -> Nav {
+        Nav {
+            screen: (w, h),
+            ..Nav::default()
+        }
+    }
+
+    fn shown(nav: &Nav, root: &Group) -> Vec<(char, Rect)> {
+        cells(nav, root, '\\', Rect::new(0, 0, nav.screen.0, nav.screen.1))
+    }
+
+    /// Every menu and submenu of the defaults.
+    fn every_group(f: &mut dyn FnMut(Context, &Group, Vec<char>)) {
+        for (ctx, _) in MENUS {
+            let root = Leader::default_menu(ctx).unwrap();
+            f(ctx, &root, Vec::new());
+            for it in &root.items {
+                if matches!(it.node, Node::Group(_)) {
+                    f(ctx, &root, vec![it.key]);
+                }
+            }
+        }
+    }
+
     #[test]
-    fn the_other_arrows_do_nothing_at_any_level() {
+    fn every_drawn_entry_is_reached_from_every_other_with_the_arrows() {
+        for (w, h) in SIZES {
+            every_group(&mut |ctx, root, path| {
+                let nav = Nav {
+                    path: path.clone(),
+                    ..on(w, h)
+                };
+                let cells = shown(&nav, root);
+                assert!(!cells.is_empty(), "{w}x{h} {ctx:?} {path:?}");
+                for &(from, _) in &cells {
+                    let mut seen = HashSet::from([from]);
+                    let mut todo = vec![from];
+                    while let Some(c) = todo.pop() {
+                        for d in [Dir::Up, Dir::Down, Dir::Left, Dir::Right] {
+                            if let Some(n) = neighbour(&cells, c, d)
+                                && seen.insert(n)
+                            {
+                                todo.push(n);
+                            }
+                        }
+                    }
+                    assert_eq!(seen.len(), cells.len(), "{w}x{h} {ctx:?} {path:?} {from}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_table_that_fits_shows_every_entry_once_in_reading_order() {
+        every_group(&mut |ctx, root, path| {
+            let nav = Nav {
+                path: path.clone(),
+                ..on(120, 40)
+            };
+            let cells = shown(&nav, root);
+            let keys: HashSet<char> = cells.iter().map(|c| c.0).collect();
+            assert_eq!(cells.len(), nav.group(root).items.len(), "{ctx:?} {path:?}");
+            assert_eq!(keys.len(), cells.len());
+            assert!(
+                cells
+                    .windows(2)
+                    .all(|p| (p[0].1.y, p[0].1.x) < (p[1].1.y, p[1].1.x))
+            );
+        });
+    }
+
+    fn at(x: u16, y: u16) -> Rect {
+        Rect::new(x, y, 8, 1)
+    }
+
+    #[test]
+    fn neighbours_are_in_the_same_row_or_the_nearest_in_the_next() {
+        // a b c
+        // d e
+        //
+        // f
+        let cells = [
+            ('a', at(0, 0)),
+            ('b', at(10, 0)),
+            ('c', at(20, 0)),
+            ('d', at(0, 1)),
+            ('e', at(10, 1)),
+            ('f', at(0, 3)),
+        ];
+        let n = |c, d| neighbour(&cells, c, d);
+        assert_eq!(n('a', Dir::Right), Some('b'));
+        assert_eq!(n('c', Dir::Right), None);
+        assert_eq!(n('c', Dir::Left), Some('b'));
+        assert_eq!(n('a', Dir::Left), None);
+        assert_eq!(n('c', Dir::Down), Some('e'), "the closest of a short row");
+        assert_eq!(n('e', Dir::Down), Some('f'), "over a band's line");
+        assert_eq!(n('f', Dir::Down), None);
+        assert_eq!(n('f', Dir::Up), Some('d'));
+        assert_eq!(n('a', Dir::Up), None);
+    }
+
+    #[test]
+    fn nothing_is_highlighted_at_first_and_enter_then_does_nothing() {
         let root = panel();
-        let mut nav = Nav::default();
-        assert_eq!(press(&mut nav, &root, NavKey::Arrow), Step::Stay);
+        let mut nav = on(80, 24);
+        assert_eq!(nav.at, None);
+        assert_eq!(press(&mut nav, &root, NavKey::Enter), Step::Stay);
+        assert_eq!((nav.at, nav.path.len()), (None, 0));
+    }
+
+    #[test]
+    fn the_first_arrow_highlights_the_top_left_entry() {
+        let root = panel();
+        for k in [NavKey::Up, NavKey::Down, NavKey::Left, NavKey::Right] {
+            let mut nav = on(80, 24);
+            assert_eq!(press(&mut nav, &root, k), Step::Stay);
+            assert_eq!(nav.at, Some('1'), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_first_and_last_entry() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        press(&mut nav, &root, NavKey::End);
+        assert_eq!(nav.at, Some(shown(&nav, &root).last().unwrap().0));
+        press(&mut nav, &root, NavKey::Home);
+        assert_eq!(nav.at, Some('1'));
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_command() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        press(&mut nav, &root, NavKey::Down);
+        press(&mut nav, &root, NavKey::Right);
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Enter),
+            Step::Run(Cmd::Action(Action::Rename))
+        );
+    }
+
+    #[test]
+    fn enter_and_right_open_a_submenu_with_its_first_entry_highlighted() {
+        let root = panel();
+        for k in [NavKey::Enter, NavKey::Right] {
+            let mut nav = on(80, 24);
+            // the last entry: a submenu with nothing to its right
+            press(&mut nav, &root, NavKey::End);
+            assert_eq!(nav.at, Some('r'), "{k:?}");
+            assert_eq!(press(&mut nav, &root, k), Step::Stay);
+            assert_eq!((nav.path.as_slice(), nav.at), (&['r'][..], Some('l')));
+        }
+    }
+
+    #[test]
+    fn right_moves_before_it_opens_a_submenu() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        nav.at = Some('s');
+        press(&mut nav, &root, NavKey::Right);
+        assert_eq!((nav.path.len(), nav.at), (0, Some('e')));
+    }
+
+    #[test]
+    fn a_submenu_opened_by_its_letter_has_no_highlight() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        press(&mut nav, &root, NavKey::Down);
         press(&mut nav, &root, NavKey::Char('s'));
-        assert_eq!(press(&mut nav, &root, NavKey::Arrow), Step::Stay);
-        assert_eq!(nav.path, vec!['s']);
+        assert_eq!(nav.at, None);
+        assert_eq!(press(&mut nav, &root, NavKey::Enter), Step::Stay);
+        press(&mut nav, &root, NavKey::Left);
+        assert_eq!((nav.path.len(), nav.at), (0, None));
+    }
+
+    #[test]
+    fn going_back_highlights_the_submenu_left_when_the_arrows_were_used() {
+        let root = panel();
+        for k in [NavKey::Left, NavKey::Esc, NavKey::Backspace] {
+            let mut nav = on(80, 24);
+            nav.at = Some('s');
+            press(&mut nav, &root, NavKey::Enter);
+            assert_eq!(press(&mut nav, &root, k), Step::Stay, "{k:?}");
+            assert_eq!((nav.path.len(), nav.at), (0, Some('s')), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn left_in_a_submenu_moves_left_before_it_goes_back() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        press(&mut nav, &root, NavKey::Char('s'));
+        press(&mut nav, &root, NavKey::Down);
+        press(&mut nav, &root, NavKey::Right);
+        assert_eq!(nav.at, Some('s'), "the second entry of Sort");
+        press(&mut nav, &root, NavKey::Left);
+        assert_eq!((nav.path.len(), nav.at), (1, Some('n')));
+        press(&mut nav, &root, NavKey::Left);
+        assert_eq!((nav.path.len(), nav.at), (0, Some('s')));
+    }
+
+    #[test]
+    fn left_at_the_top_never_closes() {
+        let root = panel();
+        let mut nav = on(80, 24);
+        for _ in 0..3 {
+            assert_eq!(press(&mut nav, &root, NavKey::Left), Step::Stay);
+        }
+        assert_eq!(nav.at, Some('1'));
+    }
+
+    #[test]
+    fn the_highlight_is_the_same_entry_after_the_size_changes() {
+        let root = panel();
+        let mut nav = on(120, 40);
+        nav.at = Some('m');
+        nav.screen = (80, 24);
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Enter),
+            Step::Run(Cmd::Action(Action::Monitor))
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_not_drawn_is_not_run() {
+        let root = panel();
+        let mut nav = on(40, 8);
+        let drawn: HashSet<char> = shown(&nav, &root).iter().map(|c| c.0).collect();
+        let hidden = root.items.iter().find(|i| !drawn.contains(&i.key)).unwrap();
+        nav.at = Some(hidden.key);
+        assert_eq!(press(&mut nav, &root, NavKey::Enter), Step::Stay);
+        press(&mut nav, &root, NavKey::Down);
+        assert!(drawn.contains(&nav.at.unwrap()));
+    }
+
+    /// The screen with the menu on it.
+    fn buffer(nav: &Nav, root: &Group, theme: &crate::theme::Theme) -> ratatui::buffer::Buffer {
+        let (w, h) = nav.screen;
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, nav, root, '\\', theme)).unwrap();
+        t.backend().buffer().clone()
+    }
+
+    #[test]
+    fn exactly_the_highlighted_entry_has_the_cursor_style() {
+        use ratatui::style::Modifier;
+        for name in crate::theme::builtin_names() {
+            let theme = crate::theme::builtin(name).unwrap();
+            for (w, h) in SIZES {
+                let root = panel();
+                let mut nav = on(w, h);
+                let plain = buffer(&nav, &root, &theme);
+                assert!(
+                    plain
+                        .content
+                        .iter()
+                        .all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
+                    "{name}"
+                );
+                for (key, rect) in shown(&nav, &root) {
+                    nav.at = Some(key);
+                    let buf = buffer(&nav, &root, &theme);
+                    let mut text = String::new();
+                    for y in 0..h {
+                        let mut x = 0;
+                        while x < w {
+                            let cell = &buf[(x, y)];
+                            let inside = rect.contains((x, y).into());
+                            assert_eq!(
+                                cell.modifier.contains(Modifier::UNDERLINED),
+                                inside,
+                                "{name} {w}x{h} {key} at {x},{y}"
+                            );
+                            if inside {
+                                assert_eq!(cell.bg, theme.cursor_bg, "{name}");
+                                assert_eq!(cell.fg, theme.cursor_fg, "{name}");
+                                text.push_str(cell.symbol());
+                            } else {
+                                assert_eq!(*cell, plain[(x, y)], "{name} {key}");
+                            }
+                            // the cell behind a wide character is not sent
+                            x += u16::try_from(cell.symbol().width().max(1)).unwrap();
+                        }
+                    }
+                    let item = root.get(key).unwrap();
+                    let start: String = item.text().chars().take(1).collect();
+                    assert!(
+                        text.trim_start().starts_with(key) && text.contains(&start),
+                        "{w}x{h} {key}: '{text}'"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2083,6 +2578,7 @@ mod tests {
     #[test]
     fn help_lists_the_menu_and_is_empty_when_off() {
         let text = help_lines(&Leader::default()).join("\n");
+        assert!(text.contains("\u{2191}\u{2193}\u{2190}\u{2192}"), "{text}");
         assert!(text.contains("\\ m"), "{text}");
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
@@ -2154,10 +2650,7 @@ mod tests {
             assert!(text.contains("n Name"), "{text}");
             assert!(text.contains("r Reverse"), "{text}");
             assert!(!text.contains("Monitor"), "only the group: {text}");
-            assert!(
-                text.contains("\u{2190} Esc back \u{b7} \\ closes"),
-                "{text}"
-            );
+            assert!(text.contains("Esc up \u{b7} \\ closes"), "{text}");
             assert!(text.contains('\u{2534}'), "the same table: {text}");
         });
     }
@@ -2171,13 +2664,13 @@ mod tests {
         for (lang, top, sub) in [
             (
                 Lang::Ko,
-                "키를 누르면 실행 · Esc 닫기",
-                "← Esc 이전 메뉴 · , 닫기",
+                "키/↑↓←→ Enter 실행 · Esc 닫기",
+                "↑↓←→ Enter · Esc 이전 · , 닫기",
             ),
             (
                 Lang::En,
-                "a key runs it · Esc closes",
-                "← Esc back · , closes",
+                "key or ↑↓←→ Enter · Esc closes",
+                "↑↓←→ Enter · Esc up · , closes",
             ),
         ] {
             with_lang(lang, || {
@@ -2208,11 +2701,11 @@ mod tests {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         for (lang, want) in [
-            (Lang::Ko, "← Esc 이전 메뉴 · \\ 닫기"),
-            (Lang::En, "← Esc back · \\ closes"),
+            (Lang::Ko, "↑↓←→ Enter · Esc 이전 · \\ 닫기"),
+            (Lang::En, "↑↓←→ Enter · Esc up · \\ closes"),
         ] {
             with_lang(lang, || {
-                for (w, h) in [(80, 24), (60, 18), (80, 14)] {
+                for (w, h) in [(80, 24), (60, 18), (80, 14), (40, 24), (40, 15)] {
                     for (ctx, _) in MENUS {
                         let root = l.menu_for(ctx).unwrap();
                         for it in &root.items {
@@ -2221,6 +2714,25 @@ mod tests {
                                 assert!(text.contains(want), "{w}x{h} {ctx:?}\n{text}");
                             }
                         }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_top_hint_fits_at_80x24_60x18_and_40_columns() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        for (lang, want) in [
+            (Lang::Ko, "키/↑↓←→ Enter 실행 · Esc 닫기"),
+            (Lang::En, "key or ↑↓←→ Enter · Esc closes"),
+        ] {
+            with_lang(lang, || {
+                for (w, h) in [(80, 24), (60, 18), (40, 24), (40, 15)] {
+                    for (ctx, _) in MENUS {
+                        let text = screen(&l, ctx, "", w, h);
+                        assert!(text.contains(want), "{w}x{h} {ctx:?}\n{text}");
                     }
                 }
             });
@@ -2300,7 +2812,7 @@ mod tests {
                 text.contains("m System monitor") || text.contains("m Monitor"),
                 "{text}"
             );
-            assert!(text.contains("a key runs it"), "{text}");
+            assert!(text.contains("key or"), "{text}");
             let text = squeeze(&draw(160, 24, &Nav::default(), &sixty).join("\n"));
             for it in &sixty.items {
                 let want = format!("{} {}", it.key, it.text());
@@ -2793,6 +3305,7 @@ d = "none"
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         let nav = Nav {
             path: path.chars().collect(),
+            ..Nav::default()
         };
         let theme = crate::theme::builtin("mdir").unwrap();
         term.draw(|f| render(f, &nav, l.menu_for(ctx).unwrap(), '\\', &theme))

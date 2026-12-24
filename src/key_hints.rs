@@ -537,21 +537,25 @@ fn flow<'a>(
     lines
 }
 
-/// [`render_box`] with a compact block above the columns: `head` is its tag
-/// and its `(key, label)` pairs, set side by side.
-pub fn render_box_with_head(
-    frame: &mut Frame,
+/// Where the parts of a box of [`render_box_with_head`] go.
+struct Plan<'a> {
+    rect: Rect,
+    head_lines: Vec<Vec<&'a (String, String)>>,
+    arranged: Arranged,
+    /// The hint, with the count of what did not fit.
+    hint: String,
+}
+
+fn plan<'a>(
+    area: Rect,
     title: &str,
     hint: &str,
-    head: (&str, &[(String, String)]),
+    (tag, head): (&str, &'a [(String, String)]),
     items: &[(String, String)],
     empty_note: &str,
-    theme: &Theme,
-) {
-    let area = frame.area();
+) -> Option<Plan<'a>> {
     let inner_w = usize::from(area.width.saturating_sub(2));
     let mut max_rows = usize::from(area.height.saturating_sub(3)).min(MAX_ROWS);
-    let (tag, head) = head;
     let mut head_lines = flow(tag, head, inner_w);
     head_lines.truncate(max_rows);
     max_rows -= head_lines.len();
@@ -566,8 +570,7 @@ pub fn render_box_with_head(
         .max()
         .unwrap_or(0);
     let arranged = arrange(items, inner_w, max_rows);
-    let empty = items.is_empty() && head.is_empty();
-    let (content_w, rows) = if empty {
+    let (content_w, rows) = if items.is_empty() && head.is_empty() {
         (empty_note.width(), 1)
     } else {
         (
@@ -575,16 +578,100 @@ pub fn render_box_with_head(
             arranged.rows + head_lines.len(),
         )
     };
-    let title = format!(" {title} ");
     let mut hint = hint.to_string();
     if arranged.hidden > 0 {
         hint = format!("+{} · {hint}", arranged.hidden);
     }
     let hint = format!(" {hint} ");
-    let min_inner = title.width().max(hint.width()).saturating_sub(2);
-    let Some(rect) = popup_rect(area, content_w, rows, min_inner) else {
+    // the title and hint are written between the corners
+    let min_inner = (title.width() + 2).max(hint.width());
+    let rect = popup_rect(area, content_w, rows, min_inner)?;
+    Some(Plan {
+        rect,
+        head_lines,
+        arranged,
+        hint,
+    })
+}
+
+/// The place of each `(key, label)` [`render_box_with_head`] draws: the
+/// index counts through `head.1`, then `items`. What is not drawn has none.
+pub fn box_cells(
+    area: Rect,
+    title: &str,
+    hint: &str,
+    head: (&str, &[(String, String)]),
+    items: &[(String, String)],
+) -> Vec<(usize, Rect)> {
+    let Some(plan) = plan(area, title, hint, head, items, "") else {
+        return Vec::new();
+    };
+    let inner = Block::default().borders(Borders::ALL).inner(plan.rect);
+    let mut out = Vec::new();
+    let mut put = |i: usize, x: usize, row: usize, w: usize| {
+        let at = |v: usize| u16::try_from(v).unwrap_or(u16::MAX);
+        let place = Rect::new(
+            inner.x.saturating_add(at(x)),
+            inner.y.saturating_add(at(row)),
+            at(w),
+            1,
+        )
+        .intersection(inner);
+        if !place.is_empty() {
+            out.push((i, place));
+        }
+    };
+    let mut i = 0;
+    for (row, line) in plan.head_lines.iter().enumerate() {
+        let mut x = head.0.width();
+        for (k, v) in line {
+            let w = k.width() + 1 + v.width();
+            put(i, x + GAP, row, w);
+            x += GAP + w;
+            i += 1;
+        }
+    }
+    let (mut i, mut x) = (head.1.len(), 0);
+    for column in &plan.arranged.columns {
+        for row in 0..column.items.len() {
+            put(i, x, plan.head_lines.len() + row, column.width);
+            i += 1;
+        }
+        x += column.width + GAP;
+    }
+    out
+}
+
+/// [`render_box`] with a compact block above the columns: `head` is its tag
+/// and its `(key, label)` pairs, set side by side.
+pub fn render_box_with_head(
+    frame: &mut Frame,
+    title: &str,
+    hint: &str,
+    head: (&str, &[(String, String)]),
+    items: &[(String, String)],
+    empty_note: &str,
+    theme: &Theme,
+) {
+    let title = format!(" {title} ");
+    let Some(Plan {
+        rect,
+        head_lines,
+        arranged,
+        hint,
+    }) = plan(
+        frame.area(),
+        &title[1..title.len() - 1],
+        hint,
+        head,
+        items,
+        empty_note,
+    )
+    else {
         return;
     };
+    let (tag, head) = head;
+    let empty = items.is_empty() && head.is_empty();
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let accent = Style::default().fg(theme.title).bg(theme.dialog_bg);
     let block = Block::default()
