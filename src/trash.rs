@@ -1,7 +1,8 @@
 //! Trash support built only on the operating system's own trash.
 //!
 //! hdir keeps no trash store of its own: F8 hands paths to the `trash` crate
-//! (macOS: Finder, so "Put Back" works), and on Linux the freedesktop trash is
+//! (macOS: the Finder, so "Put Back" works, but only on the home's disk: on one
+//! that can have no trash it deletes for good), and on Linux the freedesktop trash is
 //! listed / restored / purged through `trash::os_limited`. Everything sits
 //! behind [`TrashBackend`] so the app logic can be tested with a fake.
 
@@ -534,6 +535,59 @@ fn name_in_info(info: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// May the Finder take the item, by the devices of the item, its folder and
+/// the trash in the home? It gives "Put Back", but on a disk that can have no
+/// trash it deletes for good without a word.
+#[cfg(target_os = "macos")]
+fn by_finder(item: Option<u64>, parent: Option<u64>, trash: Option<u64>) -> bool {
+    trash.is_some() && item == trash && parent == trash
+}
+
+/// The way for `path`: the Finder, or the system's own call, which refuses
+/// where there is no trash.
+#[cfg(target_os = "macos")]
+fn way_for(path: &Path) -> trash::macos::DeleteMethod {
+    use std::os::unix::fs::MetadataExt;
+    use trash::macos::DeleteMethod;
+    let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
+    let trash = dirs::home_dir()
+        .and_then(|h| h.join(".Trash").symlink_metadata().ok())
+        .filter(|m| m.is_dir())
+        .map(|m| m.dev());
+    match by_finder(dev(path), path.parent().and_then(dev), trash) {
+        true => DeleteMethod::Finder,
+        false => DeleteMethod::NsFileManager,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let (finder, system): (Vec<&PathBuf>, Vec<&PathBuf>) = paths
+        .iter()
+        .partition(|p| matches!(way_for(p), DeleteMethod::Finder));
+    let mut ctx = trash::TrashContext::default();
+    if !finder.is_empty() {
+        ctx.set_delete_method(DeleteMethod::Finder);
+        ctx.delete_all(finder).map_err(|e| e.to_string())?;
+    }
+    if !system.is_empty() {
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete_all(system).map_err(|e| {
+            crate::tr!(
+                "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
+                "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|e| e.to_string())
+}
+
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
 
@@ -543,11 +597,7 @@ pub fn system_store() -> Arc<dyn TrashBackend> {
 
 impl TrashBackend for SystemTrash {
     fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
-        delete_with(
-            paths,
-            |ps| trash::delete_all(ps).map_err(|e| e.to_string()),
-            |p| trash::delete(p).map_err(|e| e.to_string()),
-        )
+        delete_with(paths, to_the_trash, |p| to_the_trash(&[p.to_path_buf()]))
     }
 
     #[cfg(target_os = "linux")]
@@ -1228,6 +1278,109 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_disk_of_the_home_trash_is_left_to_the_finder() {
+        assert!(super::by_finder(Some(1), Some(1), Some(1)));
+        for (item, parent, trash) in [
+            (Some(2), Some(2), Some(1)),
+            // a disk mounted there, and a folder on another disk
+            (Some(2), Some(1), Some(1)),
+            (Some(1), Some(2), Some(1)),
+            // not known
+            (None, Some(1), Some(1)),
+            (Some(1), None, Some(1)),
+            (Some(1), Some(1), None),
+            (None, None, None),
+        ] {
+            assert!(
+                !super::by_finder(item, parent, trash),
+                "{item:?} {parent:?} {trash:?}"
+            );
+        }
+    }
+
+    /// A disk of its own (an image), detached with the test's end.
+    #[cfg(target_os = "macos")]
+    struct Disk(tempfile::TempDir);
+
+    #[cfg(target_os = "macos")]
+    impl Disk {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let run = |cmd: &mut std::process::Command| {
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            let (image, at) = (tmp.path().join("d.dmg"), tmp.path().join("disk"));
+            std::fs::create_dir(&at).unwrap();
+            let tool = || std::process::Command::new("/usr/bin/hdiutil");
+            run(tool()
+                .args(["create", "-quiet", "-size", "10m", "-fs", "HFS+"])
+                .args(["-volname", "hdir-test"])
+                .arg(&image));
+            run(tool()
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .args([&at, &image]));
+            Self(tmp)
+        }
+
+        fn at(&self) -> PathBuf {
+            self.0.path().join("disk")
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(self.at())
+                .status();
+        }
+    }
+
+    /// The Finder deletes for good there, and says that all went well.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disk_that_can_have_no_trash_keeps_its_files() {
+        use super::TrashBackend;
+        let disk = Disk::new();
+        // (a file where the folder of the trash would be)
+        std::fs::write(disk.at().join(".Trashes"), "x").unwrap();
+        let (a, b) = (disk.at().join("a"), disk.at().join("b"));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        for paths in [vec![a.clone()], vec![a.clone(), b.clone()]] {
+            let done = super::SystemTrash.delete(&paths);
+            assert_eq!(done.len(), paths.len());
+            for (path, end) in done {
+                let why = end.unwrap_err();
+                assert!(
+                    why.contains("휴지통이 없") || why.contains("no trash"),
+                    "{why}"
+                );
+                assert!(path.exists(), "{path:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_disk_with_a_trash_takes_files_in() {
+        use super::TrashBackend;
+        let disk = Disk::new();
+        let file = disk.at().join("a");
+        std::fs::write(&file, "1").unwrap();
+        let done = super::SystemTrash.delete(std::slice::from_ref(&file));
+        assert!(done[0].1.is_ok(), "{done:?}");
+        assert!(file.symlink_metadata().is_err());
+        // (its folder may not be listed, but a name in it may be asked for)
+        let uid = unsafe { libc::getuid() };
+        let kept = disk.at().join(format!(".Trashes/{uid}/a"));
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "1");
+    }
+
     #[test]
     fn select_all_in_the_trash_view_takes_every_item_and_again_clears() {
         let mut v = TrashView::new(PathBuf::from("/prev"));
