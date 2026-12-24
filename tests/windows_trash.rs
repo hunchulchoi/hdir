@@ -152,6 +152,32 @@ fn a_junction_goes_and_what_it_leads_to_stays() {
     assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "mine");
 }
 
+/// The file is sparse: it takes no room. It is refused before the Shell gets
+/// it, so nothing is deleted, and nothing in the bin has to make room.
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn what_is_larger_than_the_bin_stays() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("large");
+    let file = t.path().join(ours.name("a"));
+    let limit = hdir::recycle::limit(&file.canonicalize().unwrap_or(file.clone()))
+        .expect("a bin was used on this disk before");
+    std::fs::write(&file, "").unwrap();
+    let made = std::process::Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let open = std::fs::File::options().write(true).open(&file).unwrap();
+    open.set_len(limit).unwrap();
+    drop(open);
+    let went = hdir::trash::delete_tracked(&*system_store(), std::slice::from_ref(&file));
+    assert!(went.results[0].1.is_err(), "{went:?}");
+    assert_eq!(file.metadata().unwrap().len(), limit);
+    assert!(ours.items().is_empty());
+}
+
 /// The Shell hides the extension of shortcuts; they come back with it, and
 /// not over another of that name.
 #[test]

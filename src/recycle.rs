@@ -7,7 +7,8 @@
 //! go to the bin, and stops when the sink says no.
 //!
 //! Not known this way: an item larger than the bin takes. The Shell says of
-//! one, too, that it can go there.
+//! one, too, that it can go there. So it is measured before, against the
+//! limit that Windows keeps for the user and the volume.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -51,6 +52,44 @@ impl Fate {
             Fate::Failed(why) => return Err(why),
         };
         Err(why.into())
+    }
+}
+
+/// The size of what is at `path`, with all that a folder holds, but only
+/// until it is `enough`. Links are not followed. What cannot be read is not
+/// counted.
+fn size_until(path: &Path, enough: u64) -> u64 {
+    let (mut size, mut left) = (0u64, vec![path.to_path_buf()]);
+    while let Some(at) = left.pop() {
+        let Ok(meta) = at.symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            let inside = std::fs::read_dir(&at).into_iter().flatten().flatten();
+            left.extend(inside.map(|entry| entry.path()));
+        } else if meta.is_file() {
+            size = size.saturating_add(meta.len());
+        }
+        if size >= enough {
+            break;
+        }
+    }
+    size
+}
+
+/// Does the item at `path` go into a bin that takes `limit` bytes? With no
+/// limit known the Shell is asked, as before.
+///
+/// How Windows counts is not known, so this is the size that a program reads,
+/// which is not less than what a sparse or compressed file takes on the disk.
+fn fits(path: &Path, limit: Option<u64>) -> Result<(), String> {
+    match limit {
+        Some(limit) if size_until(path, limit) >= limit => Err(crate::tr!(
+            "휴지통 한도({:.1} GB)보다 커서 그대로 둠",
+            "Left as it was: larger than the trash takes ({:.1} GB)",
+            limit as f64 / f64::from(1 << 30)
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -180,8 +219,7 @@ fn for_the_shell(path: &str) -> String {
     }
 }
 
-#[cfg(windows)]
-pub use win::recycle;
+use super::{Fate, Watch, all, fits, for_the_shell, no_device};
 
 #[cfg(windows)]
 mod win {
@@ -355,7 +393,13 @@ mod win {
     /// Move each of `paths` to the Recycle Bin. What cannot go there is not
     /// deleted. Blocking.
     pub fn recycle(paths: &[PathBuf]) -> Vec<(PathBuf, std::result::Result<(), String>)> {
-        let exact: Vec<_> = paths.iter().map(|path| exact(path)).collect();
+        let exact: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let path = exact(path)?;
+                fits(&path, limit(&path)).map(|()| path)
+            })
+            .collect();
         let good: Vec<PathBuf> = exact.iter().flatten().cloned().collect();
         let mut done = recycle_exact(&good).into_iter();
         let result = |exact| match exact {
@@ -364,6 +408,57 @@ mod win {
         };
         let results: Vec<_> = exact.into_iter().map(result).collect();
         paths.iter().cloned().zip(results).collect()
+    }
+
+    /// How many bytes the bin for `path` takes, if the user has one there
+    /// already: Windows notes the limit when it makes the bin.
+    pub fn limit(path: &Path) -> Option<u64> {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+        };
+        let key = HSTRING::from(format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+            volume(path.parent()?)?
+        ));
+        let (mut megabytes, mut size) = (0u32, 4u32);
+        // SAFETY: both names end in a NUL, `size` is the size of the number,
+        // and nothing else than a number of that size is taken.
+        let ended = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                windows_sys::w!("MaxCapacity"),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut megabytes).cast(),
+                &mut size,
+            )
+        };
+        (ended == 0).then_some(u64::from(megabytes) << 20)
+    }
+
+    /// The volume that `folder` lies on: `{dc30e11f-…}`.
+    pub(super) fn volume(folder: &Path) -> Option<String> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+        };
+        let folder = HSTRING::from(folder);
+        let mut root = vec![0u16; folder.len() + 2];
+        let mut name = [0u16; 64];
+        // SAFETY: the names end in a NUL (the first call writes one), and the
+        // lengths are those of the buffers.
+        let found = unsafe {
+            GetVolumePathNameW(folder.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+                && GetVolumeNameForVolumeMountPointW(
+                    root.as_ptr(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                ) != 0
+        };
+        let end = name.iter().position(|&unit| unit == 0)?;
+        let name = String::from_utf16(&name[..end]).ok().filter(|_| found)?;
+        let name = name.strip_prefix(r"\\?\Volume")?;
+        Some(name.trim_end_matches('\\').into())
     }
 
     /// Where `path` is. The folder is followed, the item itself is not: it
@@ -453,6 +548,76 @@ mod tests {
         assert!(goes_to_the_bin(0x282));
         assert!(!goes_to_the_bin(0x202));
         assert!(!goes_to_the_bin(0x2));
+    }
+
+    #[test]
+    fn what_the_bin_cannot_take_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, dir) = (tmp.path().join("a"), tmp.path().join("d"));
+        std::fs::write(&file, [0; 100]).unwrap();
+        std::fs::create_dir_all(dir.join("in/deep")).unwrap();
+        for name in ["x", "in/y", "in/deep/z"] {
+            std::fs::write(dir.join(name), [0; 40]).unwrap();
+        }
+        for (path, size) in [(&file, 100), (&dir, 120)] {
+            assert_eq!(size_until(path, u64::MAX), size);
+            assert_eq!(fits(path, Some(size + 1)), Ok(()));
+            for limit in [size, size - 1, 0] {
+                let said = fits(path, Some(limit)).unwrap_err();
+                assert!(said.contains("그대로 둠"), "{said}");
+            }
+            // no bin was made there yet
+            assert_eq!(fits(path, None), Ok(()));
+        }
+        assert!(size_until(&dir, 40) < 120, "it goes on for nothing");
+        let said = fits(&file, Some(0)).unwrap_err();
+        assert!(said.contains("0.0 GB"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_link_leads_to_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a"), [0; 100]).unwrap();
+        let dir = tmp.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        for to in ["../a", ".."] {
+            std::os::unix::fs::symlink(to, dir.join(format!("to{}", to.len()))).unwrap();
+        }
+        assert_eq!(size_until(&dir, u64::MAX), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_a_junction_leads_to_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, all) = (tmp.path().join("d"), tmp.path().join("all"));
+        for dir in [&dir, &all] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(dir.join("a"), [0; 100]).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&all.join("to"), &dir])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(size_until(&all, u64::MAX), 0);
+    }
+
+    /// The name is the one under which Windows keeps the limit. (Whether it
+    /// has one here is not asked: a new user has no bin.)
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_has_a_volume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = win::volume(tmp.path()).unwrap();
+        assert!(plain.starts_with('{') && plain.ends_with('}'), "{plain}");
+        assert_eq!(plain.len(), 38);
+        let exact = tmp.path().canonicalize().unwrap();
+        assert_eq!(win::volume(&exact), Some(plain));
+        assert_eq!(win::volume(Path::new(r"\\?\UNC\no.invalid\x")), None);
+        let _ = win::limit(&exact.join("a"));
     }
 
     /// A shell for which `flags` and `ends` say what happens to each path.
