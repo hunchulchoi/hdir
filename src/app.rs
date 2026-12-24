@@ -35,6 +35,7 @@ use crate::cron_view::{CronForm, CronPane};
 use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
+use crate::git_view::GitPane;
 use crate::monitor_view::{self, MonitorPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
@@ -361,6 +362,9 @@ pub enum PendingAction {
     },
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
+    /// To open a repository with unknown settings: git's folder of it, and
+    /// which settings were shown.
+    GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),
     /// An action on a unit listed by the Services pane.
     ServiceOp {
         op: crate::services::Op,
@@ -1258,6 +1262,9 @@ pub struct EditJob {
     pub argv: Vec<OsString>,
     pub panel: usize,
     pub name: OsString,
+    /// The file is one of the panel's: the cursor goes back to it. (Another
+    /// one, from the Git pane, may only have the name of one.)
+    pub listed: bool,
 }
 
 /// Whether icons are on for `mode`: a front end's own answer for `auto`,
@@ -2154,6 +2161,10 @@ pub struct App {
     /// crontabs are kept.
     pub cron_local: Option<Arc<dyn crate::cron_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
+    /// The Git pane, in the inactive panel's half.
+    pub git: Option<GitPane>,
+    /// What it reads repositories with (`None`: the real git, not used yet).
+    pub git_reader: Option<Arc<crate::git_run::Reader>>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -2704,6 +2715,8 @@ impl App {
             cron_orphans: Vec::new(),
             cron_local: cron_glue::default_local(),
             cron_backups: cron_glue::default_backups(),
+            git: None,
+            git_reader: git_glue::default_reader(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -4862,6 +4875,7 @@ impl App {
             || self.docker_takes_keys()
             || self.services_takes_keys()
             || self.cron_takes_keys()
+            || self.git_takes_keys()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
@@ -6695,6 +6709,7 @@ impl App {
             || self.docker_full()
             || self.services_full()
             || self.cron_full()
+            || self.git_full()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
@@ -6862,6 +6877,13 @@ impl App {
         }
         if self.cron_takes_keys() {
             self.handle_cron_key(key);
+            return;
+        }
+        if self.git_takes_keys() {
+            self.handle_git_key(key);
+            return;
+        }
+        if self.git_focus_key(&key) {
             return;
         }
         if self.cron_focus_key(&key) {
@@ -8148,6 +8170,7 @@ impl App {
             || self.docker_full()
             || self.services_full()
             || self.cron_full()
+            || self.git_full()
             || self.cron_form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
@@ -8907,6 +8930,7 @@ impl App {
             result = r;
             out
         });
+        self.reload_git();
         self.reload_both();
         if let Err(e) = &result
             && outcome.is_ok()
@@ -9278,6 +9302,7 @@ impl App {
             Action::Docker => self.toggle_docker(),
             Action::Services => self.toggle_services(),
             Action::Cron => self.toggle_cron(),
+            Action::Git => self.toggle_git(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),
             Action::Update => self.open_update(),
@@ -9445,7 +9470,12 @@ impl App {
                 self.waiting_edit = Some(WaitingEdit {
                     ticket,
                     from_viewer,
-                    job: EditJob { argv, panel, name },
+                    job: EditJob {
+                        argv,
+                        panel,
+                        name,
+                        listed: true,
+                    },
                     ctx: RemoteEditCtx {
                         session,
                         remote,
@@ -9471,11 +9501,9 @@ impl App {
         }
         // the cursor goes back to the entry by its key: in a list that is
         // the path below the searched folder, not the bare name
-        let Some(name) = self
-            .active_panel()
-            .key_of(path)
-            .or_else(|| path.file_name().map(OsString::from))
-        else {
+        let key = self.active_panel().key_of(path);
+        let listed = key.is_some();
+        let Some(name) = key.or_else(|| path.file_name().map(OsString::from)) else {
             return;
         };
         self.server_ui.editing = false;
@@ -9494,6 +9522,7 @@ impl App {
                     argv,
                     panel: self.active,
                     name,
+                    listed,
                 });
             }
             Err(e) => self.status = Some(e),
@@ -9540,6 +9569,8 @@ impl App {
             Some(OtherView::Services)
         } else if self.cron.is_some() {
             Some(OtherView::Cron)
+        } else if self.git.is_some() {
+            Some(OtherView::Git)
         } else {
             self.quick_live().then_some(OtherView::QuickView)
         }
@@ -9589,6 +9620,7 @@ impl App {
             && self.docker.is_none()
             && self.services.is_none()
             && self.cron.is_none()
+            && self.git.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -11230,6 +11262,7 @@ impl App {
             || self.docker.is_some()
             || self.services.is_some()
             || self.cron.is_some()
+            || self.git.is_some()
         {
             return 0;
         }
@@ -11451,6 +11484,7 @@ impl App {
                         self.docker = None;
                         self.services = None;
                         self.close_cron();
+                        self.git = None;
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -11543,6 +11577,7 @@ impl App {
         self.docker = None;
         self.services = None;
         self.close_cron();
+        self.git = None;
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -11700,9 +11735,10 @@ impl App {
         if let Some(path) = self.viewer.as_ref().map(|v| v.path.clone()) {
             self.start_viewer_load(path); // show what the editor saved
         }
+        self.reload_git();
         // a late editor: the panel may have moved on since the key, and a
         // file of the same name elsewhere is not the one that was edited
-        let focus = remote.as_ref().is_none_or(|ctx| {
+        let focus = remote.as_ref().map_or(job.listed, |ctx| {
             let p = &self.panels[job.panel];
             p.location
                 .session()
@@ -12632,6 +12668,7 @@ impl App {
                 self.reload_after_op(i, focus);
             }
         }
+        self.reload_git();
         let name = job.name.to_string_lossy();
         if let Some(why) = not_started {
             self.tell_not_started(&job.label, &why);
@@ -13802,6 +13839,7 @@ impl App {
             | self.tick_docker()
             | self.tick_services()
             | self.tick_cron()
+            | self.tick_git()
             | self.tick_cleanup()
             | self.tick_update()
             | self.tick_hints()
@@ -14935,6 +14973,7 @@ impl App {
             self.server_ui.form.is_some(),
             self.cron_form.is_some(),
             self.cron_full(),
+            self.git_full(),
         ]
         .iter()
         .rev()
@@ -14943,7 +14982,8 @@ impl App {
 
     /// A filter is being typed in a pane beside the panel.
     fn pane_typing(&self) -> bool {
-        (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
+        self.git_typing()
+            || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
             || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
             || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
     }
@@ -16336,6 +16376,12 @@ impl App {
                 self.run_cron_write(*change)
             }
             (PendingAction::CronDelete(_), _) => {}
+            (PendingAction::GitTrust(yes), DialogResult::Chosen(0)) => {
+                if let Some(pane) = self.git.as_mut() {
+                    pane.trust(yes.0, yes.1);
+                }
+            }
+            (PendingAction::GitTrust(_), _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
@@ -16757,6 +16803,7 @@ impl App {
         let (services_full, services_rect, services_hint) =
             self.services_layout(frame.area(), &notice);
         let (cron_full, cron_rect, cron_hint) = self.cron_layout(frame.area(), &notice);
+        let (git_full, git_rect, git_hint) = self.git_layout(frame.area(), &notice);
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -16907,6 +16954,8 @@ impl App {
             crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
         } else if let (true, Some(pane)) = (cron_full, self.cron.as_mut()) {
             crate::cron_view::render(frame, frame.area(), pane, &self.theme, &cron_hint);
+        } else if let (true, Some(pane)) = (git_full, self.git.as_mut()) {
+            crate::git_view::render(frame, frame.area(), pane, &self.theme, &git_hint);
         } else {
             let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
             ui::draw_hosted(frame, &view, host, &self.owners);
@@ -16931,6 +16980,10 @@ impl App {
                     &host,
                     &self.theme,
                 );
+            }
+            if let (Some(rect), Some(pane)) = (git_rect, self.git.as_mut()) {
+                crate::git_view::render(frame, rect, pane, &self.theme, &git_hint);
+                ui::draw_side_path(frame, self.mode, self.active, "Git", "", &self.theme);
             }
             if let (Some(rect), Some(pane)) = (cron_rect, self.cron.as_mut()) {
                 crate::cron_view::render(frame, rect, pane, &self.theme, &cron_hint);
@@ -17403,6 +17456,7 @@ use crate::fail_box::Failure;
 use fail_glue::pack_failed_title;
 use hangul_glue::HangulNotice;
 mod cron_glue;
+mod git_glue;
 mod hint_glue;
 mod leader_glue;
 mod location_glue;
@@ -18234,6 +18288,7 @@ mod tests {
             argv: vec!["vim".into(), "a b.txt".into()],
             panel: 0,
             name: "a b.txt".into(),
+            listed: true,
         });
         app.pending_shell = Some(ShellJob {
             cmd: "ls".into(),
@@ -18300,6 +18355,7 @@ mod tests {
             argv: vec!["vim".into()],
             panel: 0,
             name: "a b.txt".into(),
+            listed: true,
         });
         app.waiting_edit = Some(WaitingEdit {
             ticket: 0,
@@ -18308,6 +18364,7 @@ mod tests {
                 argv: vec!["vim".into()],
                 panel: 0,
                 name: "a b.txt".into(),
+                listed: true,
             },
             ctx: RemoteEditCtx {
                 session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
@@ -19638,6 +19695,7 @@ mod tests {
                 argv: vec!["ed".into()],
                 panel: 0,
                 name: "f.txt".into(),
+                listed: true,
             });
             app.pending_shell = Some(ShellJob {
                 cmd: "ls".into(),
@@ -19873,6 +19931,7 @@ mod tests {
                 argv: vec!["ed".into()],
                 panel: 0,
                 name: "f.txt".into(),
+                listed: true,
             });
             app.pending_shell = Some(ShellJob {
                 cmd: "ls".into(),
@@ -50705,6 +50764,8 @@ mod tests {
 
     #[path = "cron_tests.rs"]
     mod cron_pane;
+    #[path = "git_tests.rs"]
+    mod git_pane;
 
     #[path = "goto_tests.rs"]
     mod goto_path;
@@ -50834,6 +50895,9 @@ mod tests {
             assert_eq!(paths.len(), 1);
             let text = format!("{message:?}");
             assert!(text.contains("OneDrive"), "{text}");
+            // the folder has a random name, which may have any letters in it
+            let folder = t.path().file_name().unwrap().to_str().unwrap();
+            let text = text.replace(folder, "");
             for size in ["0B", " 0 ", "bytes", "바이트"] {
                 assert!(!text.contains(size), "{text}");
             }

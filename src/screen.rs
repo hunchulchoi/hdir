@@ -530,6 +530,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",
             "Scheduled jobs (view, add, edit, switch crontab entries)",
         ),
+        Action::Git => (
+            "Git (바뀐 파일·diff 보기)",
+            "Git (changed files and their diffs)",
+        ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
@@ -648,6 +652,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Docker => "Docker",
         Context::Services => t("서비스", "Services"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
+        Context::Git => "Git",
         Context::Favorites => t("즐겨찾기", "Favorites"),
         Context::Aliases => t("별칭", "Aliases"),
         Context::Locations => t("드라이브·서버", "Drives & servers"),

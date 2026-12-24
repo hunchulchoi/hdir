@@ -221,7 +221,7 @@ impl App {
             let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
             return !typing && (refresh || leader || cursor);
         }
-        true
+        !self.git_typing()
     }
 
     /// The box, over everything; at the top while a question is open.

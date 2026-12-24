@@ -113,8 +113,16 @@ pub fn remember(dir: &Path, own: &Path, seal: &Seal) -> Result<(), String> {
             value(&r.look)
         ));
     }
-    crate::config::make_dir(dir)?;
-    crate::config::write_through(&file(dir), &text)
+    let file = file(dir);
+    crate::config::make_dir(dir)
+        .and_then(|()| crate::config::write_through(&file, &text))
+        .map_err(|why| {
+            crate::tr!(
+                "{} 쓰기 실패: {why}",
+                "could not write {}: {why}",
+                file.display()
+            )
+        })
 }
 
 #[cfg(test)]

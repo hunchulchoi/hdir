@@ -98,6 +98,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.git = None;
         let mut pane = CronPane::open(runner, self.cron_backups.clone());
         pane.focused = true;
         self.cron = Some(pane);

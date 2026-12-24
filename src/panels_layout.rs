@@ -62,6 +62,7 @@ pub enum OtherView {
     Docker,
     Services,
     Cron,
+    Git,
 }
 
 /// Where the [`OtherView`] is drawn.
@@ -214,7 +215,7 @@ fn split(screen: Mode, body: Rect) -> [Rect; 2] {
 mod tests {
     use super::*;
 
-    const VIEWS: [OtherView; 7] = [
+    const VIEWS: [OtherView; 8] = [
         OtherView::QuickView,
         OtherView::Follow,
         OtherView::DiskUsage,
@@ -222,14 +223,16 @@ mod tests {
         OtherView::Docker,
         OtherView::Services,
         OtherView::Cron,
+        OtherView::Git,
     ];
-    const PANES: [OtherView; 6] = [
+    const PANES: [OtherView; 7] = [
         OtherView::Follow,
         OtherView::DiskUsage,
         OtherView::Monitor,
         OtherView::Docker,
         OtherView::Services,
         OtherView::Cron,
+        OtherView::Git,
     ];
 
     fn body(width: u16) -> Rect {
