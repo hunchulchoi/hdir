@@ -6701,7 +6701,8 @@ impl App {
                 self.cancel_cd_on_click()
             }
             // a key let go is activity too: a red question counts it
-            Event::Key(_) => {
+            Event::Key(key) => {
+                self.window_key_released(key.code);
                 self.note_release();
                 false
             }

@@ -3520,6 +3520,8 @@ struct Seen<'a> {
     /// The item of the file being copied. Lines about folders and links may
     /// come in between: they are not about a copy.
     copying: Option<OsString>,
+    /// The items named by something inside them.
+    folders: std::collections::HashSet<OsString>,
 }
 
 impl<'a> Seen<'a> {
@@ -3528,6 +3530,7 @@ impl<'a> Seen<'a> {
             names: names.iter().map(OsString::as_os_str).collect(),
             tops: Vec::new(),
             copying: None,
+            folders: Default::default(),
         }
     }
 
@@ -3547,6 +3550,9 @@ impl<'a> Seen<'a> {
         }
         if !self.names.contains(top.as_os_str()) {
             return false;
+        }
+        if !link && rel.contains('/') {
+            self.folders.insert(top.clone());
         }
         self.tops.retain(|t| *t != top);
         self.tops.push(top.clone());
@@ -3607,16 +3613,21 @@ fn arrived(
     spec: &TransferSpec,
     names: &std::collections::HashSet<OsString>,
 ) -> std::collections::HashSet<OsString> {
-    let whole = || {
-        if names.is_empty() {
-            return None;
-        }
-        let from = stamps(&spec.src, &spec.src_dir, names)?;
-        let mut to = stamps(&spec.dst, &spec.dest_dir, names)?;
-        to.retain(|n, stamp| from.get(n) == Some(stamp));
-        Some(to.into_keys().collect())
-    };
-    whole().unwrap_or_default()
+    looked_up(spec, names).unwrap_or_default()
+}
+
+/// [`arrived`], with `None` when a side does not answer.
+fn looked_up(
+    spec: &TransferSpec,
+    names: &std::collections::HashSet<OsString>,
+) -> Option<std::collections::HashSet<OsString>> {
+    if names.is_empty() {
+        return Some(Default::default());
+    }
+    let from = stamps(&spec.src, &spec.src_dir, names)?;
+    let mut to = stamps(&spec.dst, &spec.dest_dir, names)?;
+    to.retain(|n, stamp| from.get(n) == Some(stamp));
+    Some(to.into_keys().collect())
 }
 
 /// Names that are one name on a disk that ignores case or the way a letter is
@@ -3748,8 +3759,11 @@ fn try_rsync_with_bin(
             Some(RsyncEvent::Item(rel)) => {
                 let before = seen.copying.clone();
                 if seen.line(&rel) {
-                    // rsync is on the next item: the one before is through
-                    if let Some(done) = before.filter(|b| Some(b) != seen.copying.as_ref())
+                    // rsync is on the next item: the one before is through.
+                    // A folder waits for the end: whether it arrived cannot
+                    // be looked up, should the run not end well
+                    if let Some(done) = before
+                        .filter(|b| Some(b) != seen.copying.as_ref() && !seen.folders.contains(b))
                         && let Some(i) = spec.names.iter().position(|n| *n == done)
                         && told.insert(done)
                     {
@@ -3799,12 +3813,25 @@ fn try_rsync_with_bin(
     // has arrived.
     let cancelled = matches!(outcome, RunOutcome::Cancelled);
     let mut completed = seen.completed(cancelled);
-    if cancelled || matches!(outcome, RunOutcome::Partial { .. }) {
+    if cancelled {
         let there = arrived(spec, &completed);
         completed.retain(|n| there.contains(n));
     }
+    // What is at the destination after a run that did not end well, asked
+    // once: of the items to report, and of those told as copied.
+    let ended_badly = matches!(
+        outcome,
+        RunOutcome::Partial { .. } | RunOutcome::Failed { .. }
+    );
+    let mut there = None;
+    if matches!(outcome, RunOutcome::Partial { .. }) {
+        let asked = completed.union(&told).cloned().collect();
+        there = looked_up(spec, &asked);
+        completed.retain(|n| there.as_ref().is_some_and(|t| t.contains(n)));
+    }
     if matches!(outcome, RunOutcome::Failed { .. }) {
         completed.clear(); // the report says that nothing is known to be done
+        there = looked_up(spec, &told);
     }
     let done_sources: Vec<PathBuf> = spec
         .names
@@ -3813,16 +3840,20 @@ fn try_rsync_with_bin(
         .filter(|(n, _)| completed.contains(*n))
         .map(|(_, s)| s.clone())
         .collect();
+    // A line told as copied stands unless the item is seen not to be there:
+    // then it is failed too, after it. With no answer nothing is taken back.
     for (n, s) in spec.names.iter().zip(&sources) {
-        if completed.contains(n) {
-            if !told.contains(n) {
-                ctl.on_line(Mark::Done, s);
-            }
+        let done = completed.contains(n);
+        if done {
             ctl.on_item_done(s);
-        } else if matches!(
-            outcome,
-            RunOutcome::Partial { .. } | RunOutcome::Failed { .. }
-        ) {
+        }
+        if !told.contains(n) {
+            if done {
+                ctl.on_line(Mark::Done, s);
+            } else if ended_badly {
+                ctl.on_line(Mark::Failed, s);
+            }
+        } else if !done && there.as_ref().is_some_and(|t| !t.contains(n)) {
             ctl.on_line(Mark::Failed, s);
         }
     }
@@ -10597,33 +10628,59 @@ mod rsync_transfer_tests {
         }
     }
 
-    /// An rsync that names and sends a.txt and b.txt, then exits `code`.
-    fn two_files_rsync(code: i32) -> Vec<String> {
+    /// How the fake server answers when asked what is there.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Server {
+        Lists,
+        Silent,
+    }
+
+    /// The lines and progress of a download of `names` through an rsync that
+    /// names and sends the files `sent`, leaves `whole` as whole copies and
+    /// exits `code`.
+    fn rsync_log(
+        names: &[&str],
+        sent: &[&str],
+        whole: &[&str],
+        code: i32,
+        server: Server,
+    ) -> Vec<String> {
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("dst");
         fs::create_dir(&dst).unwrap();
-        let line = "printf '  100 100%%  1.00MB/s  0:00:00\\n'\n";
-        let bin = write_script(
-            tmp.path(),
-            "fake-rsync",
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\nprintf 'sending incremental file list\\n'\nprintf 'a.txt\\n'\n{line}printf 'b.txt\\n'\n{line}exit {code}\n"
-            ),
+        let mut script = String::from(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\nfor d; do :; done\nprintf 'sending incremental file list\\n'\n",
         );
-        let cmd = FakeCmd::new(|argv| CmdOutput {
-            code: Some(0),
-            stdout: if argv.join(" ").contains("rsync --version") {
-                b"rsync  version 3.2.7  protocol version 31\n".to_vec()
-            } else {
-                b"1:2\n".to_vec()
-            },
-            stderr: Vec::new(),
+        for name in sent {
+            script.push_str(&format!(
+                "printf '{name}\\n'\nprintf '  100 100%%  1.00MB/s  0:00:00\\n'\n"
+            ));
+        }
+        for name in whole {
+            script.push_str(&format!(
+                "head -c 100 /dev/zero > \"$d/{name}\"\nTZ=UTC0 touch -t 197001010016.40 \"$d/{name}\"\n"
+            ));
+        }
+        script.push_str(&format!("exit {code}\n"));
+        let bin = write_script(tmp.path(), "fake-rsync", &script);
+        let rows: Vec<(String, u64, u64)> =
+            sent.iter().map(|n| (n.to_string(), 100, 1000)).collect();
+        let cmd = FakeCmd::new(move |argv| {
+            if !argv.join(" ").contains("find .") {
+                return said(0, VERSION);
+            }
+            if server == Server::Silent {
+                return said(255, "");
+            }
+            let rows: Vec<(&str, u64, u64)> =
+                rows.iter().map(|(n, s, t)| (n.as_str(), *s, *t)).collect();
+            listing(&rows)
         });
         let spec = TransferSpec {
             kind: JobKind::Copy,
             src: Side::Remote(fake_session(cmd)),
             src_dir: PathBuf::from("/srv/proj"),
-            names: vec![OsString::from("a.txt"), OsString::from("b.txt")],
+            names: names.iter().map(OsString::from).collect(),
             dst: Side::Local,
             dest_dir: dst,
             trash: Arc::new(crate::trash::FakeTrash::new()),
@@ -10642,10 +10699,22 @@ mod rsync_transfer_tests {
         log.0
     }
 
+    /// The marks `name` got, in order.
+    fn marks_of(log: &[String], name: &str) -> Vec<String> {
+        let end = format!(" /srv/proj/{name}");
+        log.iter()
+            .filter_map(|l| l.strip_suffix(&end))
+            .filter(|w| *w != "bytes")
+            .map(str::to_string)
+            .collect()
+    }
+
+    const AB: [&str; 2] = ["a.txt", "b.txt"];
+
     #[test]
     fn rsync_gives_a_line_as_each_item_completes() {
         assert_eq!(
-            two_files_rsync(0),
+            rsync_log(&AB, &AB, &AB, 0, Server::Lists),
             [
                 "bytes /srv/proj/a.txt",
                 "Done /srv/proj/a.txt",
@@ -10657,18 +10726,52 @@ mod rsync_transfer_tests {
 
     #[test]
     fn rsync_that_did_not_end_well_gives_a_failed_line_for_each_unfinished_source() {
-        // 23: part of it; 12: the run failed
+        // 23: part of it; 12: the run failed. a.txt was told as copied and is
+        // there whole: it is not failed afterwards
         for code in [23, 12] {
-            let log = two_files_rsync(code);
-            for name in ["a.txt", "b.txt"] {
-                let line = format!("Failed /srv/proj/{name}");
-                assert_eq!(
-                    log.iter().filter(|l| **l == line).count(),
-                    1,
-                    "{code} {name}: {log:?}"
-                );
-            }
+            let log = rsync_log(&AB, &AB, &["a.txt"], code, Server::Lists);
+            assert_eq!(marks_of(&log, "a.txt"), ["Done"], "{code}: {log:?}");
+            assert_eq!(marks_of(&log, "b.txt"), ["Failed"], "{code}: {log:?}");
         }
+    }
+
+    #[test]
+    fn an_item_told_as_copied_that_did_not_arrive_is_failed_afterwards() {
+        // the line is out and stays; the failure is what is true now
+        for code in [23, 12] {
+            let log = rsync_log(&AB, &AB, &[], code, Server::Lists);
+            assert_eq!(
+                marks_of(&log, "a.txt"),
+                ["Done", "Failed"],
+                "{code}: {log:?}"
+            );
+            assert_eq!(marks_of(&log, "b.txt"), ["Failed"], "{code}: {log:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_what_is_there_fails_nothing_told_as_copied() {
+        for code in [23, 12] {
+            let log = rsync_log(&AB, &AB, &AB, code, Server::Silent);
+            assert_eq!(marks_of(&log, "a.txt"), ["Done"], "{code}: {log:?}");
+            assert_eq!(marks_of(&log, "b.txt"), ["Failed"], "{code}: {log:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_told_before_the_end_as_it_cannot_be_looked_up() {
+        let names = ["dir", "b.txt"];
+        for code in [23, 12] {
+            let log = rsync_log(&names, &["dir/f.txt", "b.txt"], &[], code, Server::Lists);
+            let of_dir: Vec<&String> = log
+                .iter()
+                .filter(|l| l.ends_with(" /srv/proj/dir"))
+                .collect();
+            assert_eq!(of_dir, ["Failed /srv/proj/dir"], "{code}: {log:?}");
+        }
+        // all well: its line comes, once
+        let log = rsync_log(&names, &["dir/f.txt", "b.txt"], &[], 0, Server::Lists);
+        assert_eq!(marks_of(&log, "dir"), ["Done"], "{log:?}");
     }
 
     #[test]

@@ -1105,6 +1105,26 @@ fn del_held_across_the_close_of_the_window_opens_no_question() {
 }
 
 #[test]
+fn del_let_go_where_releases_are_told_is_a_new_press_at_once() {
+    let (_t, mut app, gate) = held();
+    let cfg = config_with("[keys.bind]\ndelete = [\"F8\", \"Delete\"]\n");
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    settled(&mut app);
+    press(&mut app, KeyCode::Delete);
+    assert!(cancelling(&app));
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Delete,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )));
+    end(&mut app, &gate);
+    assert_eq!(app.job_window(), None);
+    advance(100);
+    press(&mut app, KeyCode::Delete);
+    assert!(app.dialog.is_some(), "not swallowed as a repeat");
+}
+
+#[test]
 fn what_waits_behind_the_window_is_named_in_it() {
     let (_t, mut app, gate) = held();
     settled(&mut app);
