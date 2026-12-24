@@ -329,10 +329,16 @@ fn installed(
     r: &dyn Runner,
     manager: Manager,
     cancel: &AtomicBool,
-) -> Result<HashSet<(String, Kind)>, PackagesError> {
-    let read = |argv: &[String]| answer(r, argv, READ_TIMEOUT, &[0], cancel);
+) -> Result<(HashSet<(String, Kind)>, bool), PackagesError> {
+    // whether any list was cut: what is not in it is then not known
+    let mut short = false;
+    let mut read = |argv: &[String]| {
+        let out = answer(r, argv, READ_TIMEOUT, &[0], cancel);
+        short |= out.as_ref().is_ok_and(|out| cut(out));
+        out
+    };
     let ids = |list: Vec<Package>| list.into_iter().map(|p| (p.id, p.kind)).collect();
-    match manager {
+    let there = match manager {
         Manager::Brew => {
             let mut there = HashSet::new();
             for kind in [Kind::Formula, Kind::Cask] {
@@ -340,11 +346,12 @@ fn installed(
                 let names = String::from_utf8_lossy(&out);
                 there.extend(names.lines().map(|l| (l.trim().to_string(), kind)));
             }
-            Ok(there)
+            there
         }
-        Manager::Apt => Ok(ids(parse_apt_installed(&read(&apt_installed_args())?)?)),
-        Manager::Dnf => Ok(ids(parse_rpm_installed(&read(&dnf_installed_args())?)?)),
-    }
+        Manager::Apt => ids(parse_apt_installed(&read(&apt_installed_args())?)?),
+        Manager::Dnf => ids(parse_rpm_installed(&read(&dnf_installed_args())?)?),
+    };
+    Ok((there, short))
 }
 
 /// Why a dry run did not tell what it removes.
@@ -453,12 +460,23 @@ pub fn search(
         return stop;
     }
     match installed(r, manager, cancel) {
-        Ok(there) => {
+        Ok((there, short)) => {
             for f in &mut results.found {
                 f.installed = there.contains(&(f.id.clone(), f.kind));
             }
+            if short {
+                results.installed_unknown = true;
+                results.notes.push(
+                    t(
+                        "설치 목록이 잘림: 설치 여부를 다 알 수 없음",
+                        "The installed list was cut: not all is known to be installed or not",
+                    )
+                    .into(),
+                );
+            }
         }
         Err(e) => {
+            results.installed_unknown = true;
             let why = e.message();
             results.notes.push(crate::tr!(
                 "설치 여부를 확인하지 못함: {why}",
@@ -762,6 +780,11 @@ pub(crate) mod fake {
         pub stopped: AtomicUsize,
         pub asked: Mutex<Vec<String>>,
         pub host: Option<String>,
+        /// `brew search --formula`, `--cask` and `apt-cache search`.
+        pub found: Mutex<CmdOutput>,
+        pub casks: Mutex<CmdOutput>,
+        /// `brew list --formula`.
+        pub listed: Mutex<String>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -807,6 +830,9 @@ pub(crate) mod fake {
                 stopped: AtomicUsize::new(0),
                 asked: Mutex::default(),
                 host: None,
+                found: Mutex::new(out(0, "", "")),
+                casks: Mutex::new(out(0, "", "")),
+                listed: Mutex::new(installed.iter().map(|(n, _)| format!("{n}\n")).collect()),
             })
         }
 
@@ -837,6 +863,9 @@ pub(crate) mod fake {
                 return out(0, "/x\n", "");
             }
             self.asked.lock().unwrap().push(line.clone());
+            if argv[0] == "apt-cache" {
+                return copy(&self.found.lock().unwrap());
+            }
             if argv[0] == "dpkg-query" {
                 return out(0, &self.apt.lock().unwrap(), "");
             }
@@ -860,10 +889,13 @@ pub(crate) mod fake {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if argv[1] == "info" {
-                copy(&self.installed.lock().unwrap())
-            } else {
-                copy(&self.outdated.lock().unwrap())
+            match argv[1].as_str() {
+                "info" => copy(&self.installed.lock().unwrap()),
+                "search" if argv[2] == "--cask" => copy(&self.casks.lock().unwrap()),
+                "search" => copy(&self.found.lock().unwrap()),
+                "list" if argv[2] == "--formula" => out(0, &self.listed.lock().unwrap(), ""),
+                "list" => out(0, "", ""),
+                _ => copy(&self.outdated.lock().unwrap()),
             }
         }
 
@@ -1386,7 +1418,6 @@ mod tests {
         use super::*;
         use crate::session::{Cmd, Stream, SystemCmd};
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
         struct Sh {
@@ -1402,9 +1433,7 @@ mod tests {
             fn program(&self, sub: &str, name: &str, body: &str) {
                 let d = self.dir.path().join(sub);
                 std::fs::create_dir_all(&d).unwrap();
-                let p = d.join(name);
-                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                crate::testutil::write_script(&d.join(name), &format!("#!/bin/sh\n{body}\n"));
             }
         }
 
@@ -1814,6 +1843,22 @@ mod tests {
         ]);
         let got = look(&r, Manager::Apt, "tree").unwrap();
         assert_eq!(got.found.len(), 1);
+        assert_eq!(got.notes.len(), 1);
+        assert!(got.installed_unknown, "not the same as not installed");
+    }
+
+    #[test]
+    fn an_installed_list_that_was_cut_leaves_the_rest_unknown() {
+        let long = format!("a\n{}", "x\n".repeat(OUTPUT_CAP / 2));
+        let r = Script::new(vec![
+            ("search --formula", out(0, "a\nb\n", "")),
+            ("search --cask", out(1, "", NONE)),
+            ("list --formula", out(0, &long, "")),
+            ("list --cask", out(0, "", "")),
+        ]);
+        let got = look(&r, Manager::Brew, "a").unwrap();
+        assert!(got.installed_unknown);
+        assert!(got.found[0].installed, "what was read is known");
         assert_eq!(got.notes.len(), 1);
     }
 

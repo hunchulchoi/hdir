@@ -18,10 +18,7 @@ pub enum Change {
     /// Given the whole list.
     UpgradeAll(Listing),
     Remove(Vec<Package>),
-    Install {
-        id: String,
-        kind: Kind,
-    },
+    Install(Vec<Package>),
     Refresh,
 }
 
@@ -280,9 +277,10 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
             };
             steps.commands.push(words(refresh));
         }
-        Change::Install { id, kind } => {
-            check(manager, id)?;
-            steps.commands = named(manager, Act::Install, &[(id, *kind)]);
+        Change::Install(list) => {
+            let chosen = chosen(manager, list)?;
+            let targets: Vec<_> = chosen.iter().map(|p| (&p.id, p.kind)).collect();
+            steps.commands = named(manager, Act::Install, &targets);
         }
         Change::Upgrade(list) => {
             let chosen = chosen(manager, list)?;
@@ -369,11 +367,10 @@ pub fn also_removed(
     removed: Vec<String>,
 ) -> Result<Vec<String>, Refused> {
     let chosen: HashSet<&str> = match change {
-        Change::Remove(list) | Change::Upgrade(list) => {
+        Change::Remove(list) | Change::Upgrade(list) | Change::Install(list) => {
             list.iter().map(|p| p.id.as_str()).collect()
         }
         Change::UpgradeAll(all) => all.packages.iter().map(|p| p.id.as_str()).collect(),
-        Change::Install { id, .. } => HashSet::from([id.as_str()]),
         Change::Refresh => HashSet::new(),
     };
     // apt removes on an upgrade too: what was chosen is then removed all
@@ -580,10 +577,7 @@ mod tests {
             ]
         );
         for (kind, word) in [(Kind::Formula, "--formula"), (Kind::Cask, "--cask")] {
-            let ch = Change::Install {
-                id: "x".into(),
-                kind,
-            };
+            let ch = Change::Install(vec![p("x", kind)]);
             assert_eq!(
                 lines(&run(Manager::Brew, ch)),
                 [format!("brew install {word} -- x")]
@@ -605,10 +599,7 @@ mod tests {
             lines(&run(Manager::Apt, Change::Remove(l))),
             [format!("{APT} remove -- g++- lib.c6:i386-")]
         );
-        let ch = Change::Install {
-            id: "tree".into(),
-            kind: Kind::System,
-        };
+        let ch = Change::Install(vec![s("tree")]);
         assert_eq!(
             lines(&run(Manager::Apt, ch)),
             [format!("{APT} install -- tree+")]
@@ -634,10 +625,7 @@ mod tests {
             lines(&run(Manager::Dnf, Change::Remove(l))),
             ["sudo dnf remove -- a.noarch b.x86_64"]
         );
-        let ch = Change::Install {
-            id: "c.aarch64".into(),
-            kind: Kind::System,
-        };
+        let ch = Change::Install(vec![s("c.aarch64")]);
         assert_eq!(
             lines(&run(Manager::Dnf, ch)),
             ["sudo dnf install -- c.aarch64"]
@@ -664,8 +652,21 @@ mod tests {
     }
 
     #[test]
+    fn several_are_installed_formulae_and_casks_apart() {
+        let ch = Change::Install(vec![f("a"), c("z"), f("b")]);
+        assert_eq!(
+            lines(&run(Manager::Brew, ch)),
+            ["brew install --formula -- a b", "brew install --cask -- z"]
+        );
+    }
+
+    #[test]
     fn nothing_chosen_is_refused() {
-        for ch in [Change::Upgrade(vec![]), Change::Remove(vec![])] {
+        for ch in [
+            Change::Upgrade(vec![]),
+            Change::Remove(vec![]),
+            Change::Install(vec![]),
+        ] {
             for m in [Manager::Brew, Manager::Apt, Manager::Dnf] {
                 assert_eq!(commands(m, &ch, None), Err(Refused::Nothing));
             }
@@ -692,10 +693,7 @@ mod tests {
             assert_eq!(commands(m, &Change::Upgrade(vec![pk.clone()]), None), want);
             pk.name = "n".into();
             assert_eq!(commands(m, &Change::Remove(vec![pk]), None), want);
-            let ch = Change::Install {
-                id: id.into(),
-                kind: Kind::Formula,
-            };
+            let ch = Change::Install(vec![f(id)]);
             assert_eq!(commands(m, &ch, None), want);
         }
         let mut shown_only = f("fine");
@@ -889,10 +887,7 @@ mod tests {
             previews(Manager::Apt, all(vec![s("a")])),
             ["apt-get -s upgrade --with-new-pkgs"]
         );
-        let install = Change::Install {
-            id: "a".into(),
-            kind: Kind::System,
-        };
+        let install = Change::Install(vec![s("a")]);
         assert_eq!(
             previews(Manager::Apt, install),
             [format!("apt-get -s {P} install -- a+")]

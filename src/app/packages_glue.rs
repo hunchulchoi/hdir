@@ -75,7 +75,42 @@ impl App {
         self.packages = Some(pane);
     }
 
+    /// A paste into the search line comes as keys read in a burst, and only
+    /// its first line is taken: the line break ends nothing, and what follows
+    /// it must not act on the window. As the alias form, a key soon after the
+    /// one dropped before is still that paste. Esc always gets through.
+    fn packages_paste_drops(&mut self, key: &KeyEvent) -> bool {
+        let now = (self.mono)();
+        if let Some(at) = self.packages_pasted {
+            let since = now.saturating_duration_since(at);
+            let fresh =
+                since < self.palette_paste_gap || (self.burst && since < self.palette_settle);
+            if fresh && key.code != KeyCode::Esc {
+                self.packages_pasted = Some(now);
+                return true;
+            }
+            self.packages_pasted = None;
+        }
+        // a line feed is Ctrl+J in raw mode
+        let line_break = key.code == KeyCode::Enter
+            || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL);
+        if self.burst
+            && line_break
+            && self
+                .packages
+                .as_ref()
+                .is_some_and(PackagesPane::search_line)
+        {
+            self.packages_pasted = Some(now);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn handle_packages_key(&mut self, key: KeyEvent) {
+        if self.packages_paste_drops(&key) {
+            return;
+        }
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
             && !self.packages.as_ref().is_some_and(PackagesPane::typing)

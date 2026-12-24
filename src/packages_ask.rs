@@ -19,6 +19,7 @@ pub enum Verb {
     Upgrade,
     UpgradeAll,
     Remove,
+    Install,
     Refresh,
 }
 
@@ -34,7 +35,8 @@ pub struct Ask {
     /// What the terminal runs for each command of `steps`.
     pub argv: Vec<Vec<OsString>>,
     pub also: AlsoRemoved,
-    /// Chosen for an upgrade and left out: there is no newer version.
+    /// Chosen and left out: an upgrade of what has no newer version, an
+    /// install of what is already installed.
     pub current: Vec<String>,
 }
 
@@ -84,9 +86,12 @@ pub fn work_out(
     })
 }
 
-/// What was chosen and has nothing to upgrade to.
+/// What was chosen and has nothing to upgrade to, or to install.
 fn current_part(ask: &Ask) -> Option<Part> {
-    let head = t("새 버전이 없어 뺌:", "No newer version, left out:");
+    let head = match ask.verb {
+        Verb::Install => t("이미 설치되어 뺌:", "Already installed, left out:"),
+        _ => t("새 버전이 없어 뺌:", "No newer version, left out:"),
+    };
     (!ask.current.is_empty()).then(|| Part::names(head, &ask.current))
 }
 
@@ -298,6 +303,7 @@ pub fn words_of(verb: Verb) -> (&'static str, &'static str) {
             t("업그레이드", "Upgrade"),
         ),
         Verb::Remove => (t("패키지 삭제", "Remove packages"), t("삭제", "Remove")),
+        Verb::Install => (t("패키지 설치", "Install packages"), t("설치", "Install")),
         Verb::Refresh => (
             t("패키지 색인 새로 받기", "Refresh the package index"),
             t("새로 받기", "Refresh"),
