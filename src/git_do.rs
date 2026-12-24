@@ -26,21 +26,24 @@ pub enum Verb {
     Unstage,
 }
 
-/// A file as it was when the list was read: another content since then is
-/// not what the user saw.
+/// A file as it was when the list was read, or where a link led: another
+/// content since then is not what the user saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
     size: u64,
     modified: Option<SystemTime>,
+    link: Option<PathBuf>,
 }
 
 impl Stamp {
     /// Of the file `path` of the repository, itself when it is a link.
     pub fn of(top: &Path, path: &OsStr) -> Option<Stamp> {
-        let meta = std::fs::symlink_metadata(git::on_disk(top, path)?).ok()?;
-        meta.is_file().then(|| Stamp {
+        let at = git::on_disk(top, path)?;
+        let meta = std::fs::symlink_metadata(&at).ok()?;
+        (!meta.is_dir()).then(|| Stamp {
             size: meta.len(),
             modified: meta.modified().ok(),
+            link: std::fs::read_link(&at).ok(),
         })
     }
 }
@@ -298,12 +301,13 @@ impl Writer {
         })?;
         #[cfg(windows)]
         let job = crate::preview_hook::contain_running(&child);
-        let (tx, rx) = mpsc::channel();
+        // (a full one holds up who writes faster than it is read)
+        let (tx, rx) = mpsc::sync_channel(16);
         listen(child.stdout.take().expect("stdout is piped"), tx.clone());
         listen(child.stderr.take().expect("stderr is piped"), tx);
         let mut said = Vec::new();
         let (mut asked, mut killed) = (None::<Instant>, false);
-        let (mut ended, mut quiet) = (None, None::<Instant>);
+        let (mut ended, mut quiet, mut eof) = (None, None::<Instant>, false);
         loop {
             match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(chunk) => {
@@ -312,13 +316,9 @@ impl Writer {
                         progress.say(line);
                     }
                     quiet = None;
-                    // (one that never stops writing does not hold it for ever)
-                    if ended.is_none() {
-                        continue;
-                    }
                 }
-                Err(RecvTimeoutError::Disconnected) if ended.is_some() => break,
                 Err(RecvTimeoutError::Disconnected) => {
+                    eof = true;
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -331,20 +331,28 @@ impl Writer {
                     Err(e) => return Err(RunError::NotStarted(e.to_string())),
                 }
             }
-            if let Some((_, at)) = ended {
-                // what a hook left running keeps the pipe, and is let go on
-                let since = *quiet.get_or_insert(now);
-                if now >= since + Duration::from_millis(200) || now >= at + Duration::from_secs(1) {
-                    break;
-                }
-            } else if let Some(at) = asked {
+            if let Some(at) = asked {
+                // (a hook may go on when git itself has ended)
                 if !killed && now >= at + self.grace {
                     end_now(&mut child);
                     killed = true;
                 }
-            } else if progress.stop.load(Ordering::SeqCst) {
+            } else if ended.is_none() && progress.stop.load(Ordering::SeqCst) {
                 asked = Some(now);
                 ask_to_end(&mut child);
+            }
+            if let Some((_, at)) = ended {
+                if asked.is_some() && !killed && any_left(&child) {
+                    continue;
+                }
+                // what a hook left running keeps the pipe, and is let go on
+                let since = *quiet.get_or_insert(now);
+                if eof
+                    || now >= since + Duration::from_millis(200)
+                    || now >= at + Duration::from_secs(1)
+                {
+                    break;
+                }
             }
         }
         #[cfg(windows)]
@@ -369,12 +377,26 @@ struct Ran {
 #[cfg(unix)]
 fn signal(child: &std::process::Child, signal: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: plain syscall; the group was made for the child, which is
-        // not waited for yet, so its id is not another's.
+        // SAFETY: plain syscall. The group was made for the child; its id is
+        // not given to another as long as the child or any of the group is
+        // there, and with none of them there is nobody to signal.
         unsafe {
             libc::kill(-pid, signal);
         }
     }
+}
+
+/// Does anything git started still run, after git itself ended?
+#[cfg(unix)]
+fn any_left(child: &std::process::Child) -> bool {
+    // SAFETY: as in `signal`; the signal 0 only asks.
+    libc::pid_t::try_from(child.id()).is_ok_and(|pid| unsafe { libc::kill(-pid, 0) == 0 })
+}
+
+/// (All of it was ended at once.)
+#[cfg(not(unix))]
+fn any_left(_: &std::process::Child) -> bool {
+    false
 }
 
 fn ask_to_end(child: &mut std::process::Child) {
@@ -394,7 +416,7 @@ fn end_now(child: &mut std::process::Child) {
 }
 
 /// Send what comes from `pipe`, on a thread that nobody waits for.
-fn listen(mut pipe: impl std::io::Read + Send + 'static, tx: mpsc::Sender<Vec<u8>>) {
+fn listen(mut pipe: impl std::io::Read + Send + 'static, tx: mpsc::SyncSender<Vec<u8>>) {
     std::thread::spawn(move || {
         let mut buf = [0; 4096];
         while let Ok(n) = pipe.read(&mut buf) {
@@ -495,11 +517,15 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
         .iter()
         .map(|(i, _)| os_bytes(&i.change.path))
         .collect();
-    // the chosen ones that are above a staged file that is not
+    // what lies above a changed file that was not chosen
     let mut above = HashSet::new();
-    for other in now.items.iter().filter(|i| i.section == Section::Staged) {
+    let section = match order.verb {
+        Verb::Stage => Section::Changed,
+        Verb::Unstage => Section::Staged,
+    };
+    for other in now.items.iter().filter(|i| i.section == section) {
         let path = os_bytes(&other.change.path);
-        if order.verb == Verb::Unstage && !chosen.contains(&path) {
+        if !chosen.contains(&path) {
             let ends = (0..path.len()).filter(|&i| path[i] == b'/');
             above.extend(ends.map(|i| path[..i].to_vec()));
         }
@@ -514,14 +540,12 @@ fn refused(order: &Order, now: &Status, top: &Path) -> Option<String> {
             let at = git::on_disk(top, &item.change.path);
             at.is_some_and(|at| at.symlink_metadata().is_ok_and(|m| m.is_dir()))
         };
-        let too = match order.verb {
-            Verb::Stage => !item.folder && on_disk(),
-            Verb::Unstage => above.contains(&*os_bytes(&item.change.path)),
-        };
-        if too {
+        // And a file in place of a folder takes the files of that out.
+        let too = above.contains(&*os_bytes(&item.change.path));
+        if too || order.verb == Verb::Stage && !item.folder && on_disk() {
             return Some(crate::tr!(
-                "{}은(는) 파일이었다가 폴더로 바뀌었습니다. 안의 파일도 함께 처리되니 터미널에서 하세요",
-                "{} was a file and is a folder now: the files in it would go with it. Use a terminal",
+                "{}에서 파일과 폴더가 서로 바뀌었습니다. 폴더 안의 파일도 함께 처리되니 터미널에서 하세요",
+                "{} was a file and is a folder now, or the other way: the files of the folder would go with it. Use a terminal",
                 name(&item.change.path)
             ));
         }
@@ -839,6 +863,16 @@ mod tests {
         };
         assert!(lock.ends_with("index.lock") && age < Duration::from_secs(600));
         assert_eq!(std::fs::read(&lock).unwrap(), b"another's");
+        // git is not even started: this one would find none
+        let (r, o) = (reader(), order(d, Verb::Stage, Section::Untracked, &["a"]));
+        let end = Writer::none().carry_out(
+            &r,
+            &|stop| r.open(d, &|_| true, stop),
+            &o,
+            &|_| true,
+            &Progress::default(),
+        );
+        assert!(matches!(end, End::Locked(..)), "{end:?}");
         assert_eq!(short(d), ["?? a"]);
     }
 
@@ -957,6 +991,40 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_became_a_file_does_not_take_its_files_out() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        write(d, "a/b", "1\n");
+        write(d, "a/c", "2\n");
+        commit_all(d, "one");
+        std::fs::remove_dir_all(d.join("a")).unwrap();
+        write(d, "a", "3\n");
+        let end = stage(d, Section::Untracked, &["a"]);
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert_eq!(short(d), [" D a/b", " D a/c", "?? a"]);
+    }
+
+    /// git's status says the same of both.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_elsewhere_now_is_not_staged() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        let point = |to: &str| {
+            let _ = std::fs::remove_file(d.join("l"));
+            std::os::unix::fs::symlink(to, d.join("l")).unwrap();
+        };
+        point("first");
+        commit_all(d, "one");
+        point("other");
+        let seen = order(d, Verb::Stage, Section::Changed, &["l"]);
+        point("wrong");
+        assert_eq!(run(d, &seen), End::Moved(vec!["l".into()]));
+        point("other");
+        assert_eq!(stage(d, Section::Changed, &["l"]), End::Done(1));
+    }
+
+    #[test]
     fn a_conflict_stays_one() {
         let Some(tmp) = repo() else { return };
         let d = tmp.path();
@@ -1008,6 +1076,7 @@ mod tests {
     /// what is said here is also written to the record of failures.
     #[test]
     fn a_failure_does_not_tell_the_values_that_were_hidden() {
+        let long = format!("TOKEN=s3cret-word ./no-such-tool {}", "x".repeat(6000));
         for (command, named) in [
             ("TOKEN=s3cret-word ./no-such-tool", true),
             (
@@ -1018,6 +1087,13 @@ mod tests {
             ("TOKEN=s3cret-word;./no-such-tool", false),
             ("https://me:s3cret-word@example.invalid/x", false),
             ("./no-such-tool;s3cret-word=%f", false),
+            // the shell names one line of it
+            (
+                "export TOKEN=s3cret-word\n./no-such-tool --k=s3cret-two (",
+                false,
+            ),
+            // git names its start only
+            (long.as_str(), false),
         ] {
             let Some(tmp) = repo() else { return };
             let d = tmp.path();
@@ -1040,8 +1116,13 @@ mod tests {
             };
             let all = format!("{why}\n{}", said.join("\n"));
             assert!(!all.contains("s3cret"), "{all}");
+            if command.contains('\n') || command.len() > 4000 {
+                continue;
+            }
             assert!(all.contains("숨김"), "{all}");
-            assert!(!named || all.contains("no-such-tool"), "{all}");
+            // where the program can be told, it is
+            let told = "'./no-such-tool (이 저장소 안) (앞의 변수는 숨김)'";
+            assert_eq!(all.contains(told), named, "{all}");
         }
     }
 
@@ -1051,8 +1132,13 @@ mod tests {
     fn stopped_in_a_slow_filter_the_index_is_whole() {
         for (filter, grace) in [
             ("echo > ../began; sleep 60; cat", 20_000),
-            // one that does not listen
-            ("trap '' TERM; echo > ../began; sleep 60; cat", 300),
+            // one that never stops writing
+            ("echo > ../began; yes >&2", 20_000),
+            // one that does not listen, also when git has ended
+            (
+                "trap '' TERM; echo > ../began; for i in $(seq 600); do echo >> ../alive; sleep 0.1; done",
+                300,
+            ),
         ] {
             let Some(tmp) = repo() else { return };
             let d = &tmp.path().join("r");
@@ -1086,6 +1172,10 @@ mod tests {
                 work.join().unwrap()
             });
             assert!(started.elapsed() < Duration::from_secs(50), "{filter}");
+            let alive = || std::fs::read(tmp.path().join("alive")).ok();
+            let then = alive();
+            std::thread::sleep(Duration::from_millis(700));
+            assert_eq!(alive(), then, "it still runs");
             let End::Stopped { lock } = end else {
                 panic!("{filter}: {end:?}");
             };

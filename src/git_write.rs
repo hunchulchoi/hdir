@@ -288,20 +288,43 @@ pub fn without_commands(
         // a program and nothing else (`cat`) is shown as it is
         .filter(|v| !matches!(program(v), Some((p, false, _)) if p == *v))
         .collect();
-    // one may be the start of another
+    // git cuts what it says at 4 kB: such a one is not found again
+    if commands.iter().any(|c| c.len() > 2000) {
+        return Err(unsure(t(
+            "설정에 적힌 명령이 너무 긺",
+            "a command in the settings is too long",
+        )));
+    }
+    // (one may be the start of another)
     commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let mut text = text.to_string();
     for command in &commands {
         text = text.replace(command.as_str(), &told(command, &repo.top));
     }
-    // the shell got it with the name of the file in place of `%f`
+    // the shell may name one line of it, or a word, and it got the name of
+    // the file in place of `%f`
+    let mut parts: Vec<&str> = Vec::new();
+    for command in &commands {
+        let named = program(command).map(|(p, ..)| p);
+        let words = command
+            .split(|c: char| c.is_whitespace() || ";&|()<>\"'`".contains(c))
+            .flat_map(|w| w.split("%f"));
+        // (`clean` is a word of any text)
+        parts.extend(words.filter(|w| {
+            named.as_deref() != Some(*w) && !w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        }));
+        parts.extend(command.lines().flat_map(|l| l.split("%f")).filter(|l| {
+            let l = l.trim();
+            l.contains(char::is_whitespace) || l.contains('=')
+        }));
+    }
+    let mut parts: Vec<&str> = parts.into_iter().map(str::trim).collect();
+    parts.retain(|p| p.len() >= 4);
+    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts.dedup();
     let hidden = t("(값 숨김)", "(value hidden)");
-    for part in commands.iter().flat_map(|c| c.split("%f")) {
-        let part = part.trim();
-        // (a quote alone, or a word of any text)
-        if part.len() >= 4 && !is_plain(part) {
-            text = text.replace(part, hidden);
-        }
+    for part in parts {
+        text = text.replace(part, hidden);
     }
     Ok(text)
 }

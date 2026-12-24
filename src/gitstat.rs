@@ -607,6 +607,28 @@ pub fn run_until(
     keep_err: bool,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Done, RunError> {
+    run_with_grace(
+        program,
+        args,
+        (timeout, cap),
+        envs,
+        keep_err,
+        stopped,
+        GRACE,
+    )
+}
+
+/// [`run_until`]; `grace`: how long the end of the output may come after the
+/// end of the process.
+fn run_with_grace(
+    program: &OsStr,
+    args: &[OsString],
+    (timeout, cap): (Duration, usize),
+    envs: &[(OsString, OsString)],
+    keep_err: bool,
+    stopped: &dyn Fn() -> bool,
+    grace: Duration,
+) -> Result<Done, RunError> {
     use std::process::{Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
     if stopped() {
@@ -695,7 +717,7 @@ pub fn run_until(
         }
         match exited {
             Some(_) if eof => break,
-            Some(at) if gave_up(now, at, end, idle) => {
+            Some(at) if gave_up(now, at, end, idle, grace) => {
                 // a stray child still holds the pipe: end it
                 crate::preview_hook::kill_pids(&[pid]);
                 return Err(RunError::NoEnd);
@@ -742,8 +764,8 @@ const SHORT_GRACE: Duration = Duration::from_secs(1);
 /// `exited`? `end`: when all the time given is over. What has arrived is
 /// read first (`idle`: nothing came just now), but a child that goes on
 /// writing does not hold the answer for ever.
-fn gave_up(now: Instant, exited: Instant, end: Instant, idle: bool) -> bool {
-    let over = (exited + GRACE).min(end);
+fn gave_up(now: Instant, exited: Instant, end: Instant, idle: bool, grace: Duration) -> bool {
+    let over = (exited + grace).min(end);
     now >= over && (idle || now >= over + SHORT_GRACE)
 }
 
@@ -1508,7 +1530,8 @@ mod tests {
     fn the_end_of_an_answer_may_come_two_seconds_late() {
         let args = [os("-c"), os("sleep 2 & echo hi")];
         let limits = (Duration::from_secs(50), 1000);
-        let r = run_until(OsStr::new("sh"), &args, limits, &[], true, &|| false);
+        let grace = Duration::from_secs(45);
+        let r = run_with_grace(OsStr::new("sh"), &args, limits, &[], true, &|| false, grace);
         let done = r.unwrap();
         assert_eq!((done.code, &done.out[..]), (Some(0), &b"hi\n"[..]));
         // what it says of an error is not waited for that long: the answer
@@ -2864,14 +2887,14 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         // git ended at 900 of 1000: at the limit there is still something
-        assert!(!gave_up(at(1000), at(900), at(1000), false));
-        assert!(gave_up(at(1000), at(900), at(1000), true));
+        assert!(!gave_up(at(1000), at(900), at(1000), false, GRACE));
+        assert!(gave_up(at(1000), at(900), at(1000), true, GRACE));
         // with time left, five seconds after its end
-        assert!(!gave_up(at(5000), at(100), at(9000), true));
-        assert!(gave_up(at(5100), at(100), at(9000), true));
+        assert!(!gave_up(at(5000), at(100), at(9000), true, GRACE));
+        assert!(gave_up(at(5100), at(100), at(9000), true, GRACE));
         // a stray child that goes on writing does not hold it for ever
-        assert!(!gave_up(at(1999), at(900), at(1000), false));
-        assert!(gave_up(at(2000), at(900), at(1000), false));
+        assert!(!gave_up(at(1999), at(900), at(1000), false, GRACE));
+        assert!(gave_up(at(2000), at(900), at(1000), false, GRACE));
     }
 
     /// (what the tests above call a late answer)

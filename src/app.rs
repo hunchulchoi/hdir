@@ -6984,6 +6984,8 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
+        // (it tidies up while the others are waited for)
+        self.stop_git_write();
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
         if let Some(pk) = self.pack.take() {
