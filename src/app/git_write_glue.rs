@@ -380,7 +380,14 @@ impl App {
         };
         job.stop();
         let left = end.saturating_duration_since(Instant::now());
-        let lock = match job.wait(left.max(PERM_STOP_MIN)) {
+        // it is ended by force while there is still a moment to see that
+        let last = Duration::from_millis(500);
+        let ended = job.wait(left.saturating_sub(last).max(PERM_STOP_MIN));
+        let ended = ended.or_else(|| {
+            job.kill();
+            job.wait(last)
+        });
+        let lock = match ended {
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
             Some(_) => return true,
             None => t(

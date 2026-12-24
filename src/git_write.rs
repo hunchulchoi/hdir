@@ -299,7 +299,9 @@ pub fn without_commands(
     commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let mut text = text.to_string();
     for command in &commands {
-        text = text.replace(command.as_str(), &told(command, &repo.top));
+        let told = told(command, &repo.top);
+        text = text.replace(command.as_str(), &told);
+        text = without_expanded(&text, command, &told);
     }
     // the shell may name one line of it, or a word, and it got the name of
     // the file in place of `%f`
@@ -327,6 +329,30 @@ pub fn without_commands(
         text = text.replace(part, hidden);
     }
     Ok(text)
+}
+
+/// `text` with `told` in place of `command` as the shell got it: with the
+/// name of a file for each `%f`.
+fn without_expanded(text: &str, command: &str, told: &str) -> String {
+    let mut pieces = command.split("%f");
+    let first = pieces.next().unwrap_or_default();
+    let rest: Vec<&str> = pieces.collect();
+    if rest.is_empty() || first.trim().is_empty() {
+        return text.to_string();
+    }
+    let (mut out, mut left) = (String::new(), text);
+    while let Some(at) = left.find(first) {
+        let mut end = at + first.len();
+        let whole = rest.iter().all(|piece| {
+            let found = left[end..].find(piece);
+            end += found.map_or(0, |i| i + piece.len());
+            found.is_some()
+        });
+        out += &left[..at];
+        out += if whole { told } else { first };
+        left = &left[if whole { end } else { at + first.len() }..];
+    }
+    out + left
 }
 
 /// Is the value of `key` a command line git runs?

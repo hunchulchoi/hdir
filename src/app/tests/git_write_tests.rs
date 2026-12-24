@@ -399,10 +399,15 @@ fn a_list_that_is_not_read_yet_or_failed_stages_nothing() {
 /// that fails leaves it running.
 #[cfg(unix)]
 fn slow() -> Option<(TempDir, App)> {
+    let wait = "echo 'half way' >&2; touch .git/began; for i in $(seq 1200); do [ -e .git/go ] && break; sleep 0.05; done; cat";
+    slow_with(wait)
+}
+
+#[cfg(unix)]
+fn slow_with(wait: &str) -> Option<(TempDir, App)> {
     let tmp = three()?;
     let d = tmp.path();
     write(d, ".git/info/attributes", "a filter=slow\n");
-    let wait = "echo 'half way' >&2; touch .git/began; for i in $(seq 1200); do [ -e .git/go ] && break; sleep 0.05; done; cat";
     git(d, &["config", "filter.slow.clean", wait]);
     let mut app = open(d);
     press(&mut app, KeyCode::Enter);
@@ -552,4 +557,23 @@ fn the_hint_tells_the_keys_at_every_width() {
     let shown = screen(&mut app, 40, 24);
     assert!(shown.contains("t stage · Esc 닫기"), "{shown}");
     assert!(!shown.contains("차이 보기"), "{shown}");
+}
+
+/// Nothing of it is left behind when hdir is gone.
+#[cfg(unix)]
+#[test]
+fn quitting_ends_a_filter_that_does_not_listen() {
+    let stubborn = "trap '' TERM; touch .git/began; \
+        for i in $(seq 600); do echo >> .git/alive; sleep 0.1; done";
+    let Some((tmp, mut app)) = slow_with(stubborn) else {
+        return;
+    };
+    let mut said = Vec::new();
+    app.quit_jobs(Duration::from_secs(1), &mut said);
+    let alive = || std::fs::read(tmp.path().join(".git/alive")).unwrap().len();
+    // (the kill may take a moment longer than hdir waits)
+    std::thread::sleep(Duration::from_secs(1));
+    let then = alive();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(alive(), then, "it still runs");
 }

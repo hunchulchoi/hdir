@@ -106,6 +106,8 @@ pub enum End {
 #[derive(Default)]
 pub struct Progress {
     pub stop: AtomicBool,
+    /// hdir ends now: what was asked to stop has no more time.
+    pub kill: AtomicBool,
     /// The last line that git or a hook wrote.
     line: Mutex<String>,
 }
@@ -249,12 +251,20 @@ impl Writer {
             end
         } else {
             let text = String::from_utf8_lossy(&ran.said);
-            // (not told at all when it is not known what to hide)
-            let text = git_write::without_commands(reader, &repo, &text, &|| false);
-            let text = text.unwrap_or_default();
-            End::Failed {
-                why: crate::git_run::reason_in(text.as_bytes(), ran.code),
-                said: said(text.as_bytes()),
+            match git_write::without_commands(reader, &repo, &text, &|| false) {
+                Ok(text) => End::Failed {
+                    why: crate::git_run::reason_in(text.as_bytes(), ran.code),
+                    said: said(text.as_bytes()),
+                },
+                // it is not known what to hide
+                Err(why) => End::Failed {
+                    why: crate::git_run::reason_in(b"", ran.code),
+                    said: vec![crate::tr!(
+                        "git의 출력은 비밀이 있을 수 있어 숨김: {}",
+                        "What git said is hidden, it may hold a secret: {}",
+                        why.text()
+                    )],
+                },
             }
         })
     }
@@ -333,7 +343,8 @@ impl Writer {
             }
             if let Some(at) = asked {
                 // (a hook may go on when git itself has ended)
-                if !killed && now >= at + self.grace {
+                let over = now >= at + self.grace || progress.kill.load(Ordering::SeqCst);
+                if !killed && over {
                     end_now(&mut child);
                     killed = true;
                 }
@@ -377,9 +388,9 @@ struct Ran {
 #[cfg(unix)]
 fn signal(child: &std::process::Child, signal: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: plain syscall. The group was made for the child; its id is
-        // not given to another as long as the child or any of the group is
-        // there, and with none of them there is nobody to signal.
+        // SAFETY: plain syscall. The group was made for the child, and its id
+        // is not given to another as long as any of the group is there. That
+        // was so within the last turn of the loop (`any_left`).
         unsafe {
             libc::kill(-pid, signal);
         }
@@ -644,6 +655,12 @@ impl Job {
 
     pub fn stop(&self) {
         self.progress.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Do not wait for it to tidy up any longer.
+    pub fn kill(&self) {
+        self.stop();
+        self.progress.kill.store(true, Ordering::SeqCst);
     }
 
     pub fn stopping(&self) -> bool {
@@ -1087,6 +1104,8 @@ mod tests {
             ("TOKEN=s3cret-word;./no-such-tool", false),
             ("https://me:s3cret-word@example.invalid/x", false),
             ("./no-such-tool;s3cret-word=%f", false),
+            // an ordinary word, or a short one, behind the name of the file
+            ("./no-such-tool %f correct-horse z9q", false),
             // the shell names one line of it
             (
                 "export TOKEN=s3cret-word\n./no-such-tool --k=s3cret-two (",
@@ -1116,10 +1135,18 @@ mod tests {
             };
             let all = format!("{why}\n{}", said.join("\n"));
             assert!(!all.contains("s3cret"), "{all}");
+            assert!(
+                !all.contains("correct-horse") && !all.contains("z9q"),
+                "{all}"
+            );
+            if command.len() > 4000 {
+                assert!(all.contains("너무 긺"), "{all}");
+            }
             if command.contains('\n') || command.len() > 4000 {
                 continue;
             }
-            assert!(all.contains("숨김"), "{all}");
+            let marks = ["숨김", "./no-such-tool (이 저장소 안)"];
+            assert!(marks.iter().any(|m| all.contains(m)), "{all}");
             // where the program can be told, it is
             let told = "'./no-such-tool (이 저장소 안) (앞의 변수는 숨김)'";
             assert_eq!(all.contains(told), named, "{all}");
