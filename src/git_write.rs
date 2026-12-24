@@ -285,8 +285,8 @@ pub fn without_commands(
         .filter(|s| is_command(&String::from_utf8_lossy(&s.key)))
         .filter_map(|s| s.value.as_ref())
         .map(|v| String::from_utf8_lossy(v).trim().to_string())
-        // (`cat`: nothing to hide, and a word of any text)
-        .filter(|v| v.contains(char::is_whitespace))
+        // a program and nothing else (`cat`) is shown as it is
+        .filter(|v| !matches!(program(v), Some((p, false, _)) if p == *v))
         .collect();
     // one may be the start of another
     commands.sort_by_key(|c| std::cmp::Reverse(c.len()));
@@ -298,7 +298,8 @@ pub fn without_commands(
     let hidden = t("(값 숨김)", "(value hidden)");
     for part in commands.iter().flat_map(|c| c.split("%f")) {
         let part = part.trim();
-        if part.contains(['=', ' ']) {
+        // (a quote alone, or a word of any text)
+        if part.len() >= 4 && !is_plain(part) {
             text = text.replace(part, hidden);
         }
     }

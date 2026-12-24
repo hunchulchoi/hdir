@@ -970,6 +970,7 @@ mod tests {
         commit_all(d, "three");
         let mut merge = std::process::Command::new("git");
         merge.envs(gitstat::testgit::alone()).arg("-C").arg(d);
+        merge.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
         let merged = merge.args(["merge", "-q", "other"]).output().unwrap();
         assert!(!merged.status.success());
         let end = stage(d, Section::Conflict, &["a"]);
@@ -1007,9 +1008,16 @@ mod tests {
     /// what is said here is also written to the record of failures.
     #[test]
     fn a_failure_does_not_tell_the_values_that_were_hidden() {
-        for command in [
-            "TOKEN=s3cret-word ./no-such-tool",
-            "TOKEN=s3cret-word ./no-such-tool --in %f --key=s3cret-too",
+        for (command, named) in [
+            ("TOKEN=s3cret-word ./no-such-tool", true),
+            (
+                "TOKEN=s3cret-word ./no-such-tool --in %f --key=s3cret-too",
+                true,
+            ),
+            // without a space in them
+            ("TOKEN=s3cret-word;./no-such-tool", false),
+            ("https://me:s3cret-word@example.invalid/x", false),
+            ("./no-such-tool;s3cret-word=%f", false),
         ] {
             let Some(tmp) = repo() else { return };
             let d = tmp.path();
@@ -1032,10 +1040,8 @@ mod tests {
             };
             let all = format!("{why}\n{}", said.join("\n"));
             assert!(!all.contains("s3cret"), "{all}");
-            assert!(
-                all.contains("숨김") && all.contains("no-such-tool"),
-                "{all}"
-            );
+            assert!(all.contains("숨김"), "{all}");
+            assert!(!named || all.contains("no-such-tool"), "{all}");
         }
     }
 

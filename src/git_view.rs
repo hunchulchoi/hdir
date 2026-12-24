@@ -43,7 +43,7 @@ pub enum Outcome {
     /// Ask whether to open the repository all the same.
     AskTrust(Refused),
     /// Stage or unstage these.
-    Write(Order),
+    Write(Box<Order>),
     /// Ask whether to stop the git that is changing the repository.
     AskStop,
 }
@@ -995,7 +995,7 @@ impl GitPane {
             Some(why) if !group || items.is_empty() => return Outcome::Notice(why),
             _ => {}
         }
-        Outcome::Write(Order {
+        Outcome::Write(Box::new(Order {
             verb,
             skipped: all - items.len(),
             partial: group && status.cut,
@@ -1003,7 +1003,7 @@ impl GitPane {
             folders: Vec::new(),
             downloads: 0,
             run: None,
-        })
+        }))
     }
 
     /// `order` was carried out here: the cursor goes on to the next file.

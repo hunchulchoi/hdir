@@ -234,7 +234,7 @@ impl App {
                 self.dialog = Some((dialog, PendingAction::GitEdit(path)));
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
-            Outcome::Write(order) => self.start_git_write(order),
+            Outcome::Write(order) => self.start_git_write(*order),
             Outcome::AskStop => self.ask_git_stop(),
         }
     }
