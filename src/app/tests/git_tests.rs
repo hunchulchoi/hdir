@@ -227,7 +227,7 @@ fn nothing_else_in_the_pane_changes_the_repository() {
         // the stashes)
         let keys = match list {
             'g' => "tadwm ",
-            'b' | 's' => "tcdwm ",
+            'b' | 's' => "tcdum ",
             _ => "tcadwm ",
         };
         for c in keys.chars() {

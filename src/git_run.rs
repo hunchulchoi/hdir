@@ -313,7 +313,7 @@ pub struct Repo {
     /// The user's filter drivers, switched off while reading.
     filters: Vec<String>,
     /// In a cloud folder: files are asked about before git reads them.
-    synced: bool,
+    pub(crate) synced: bool,
 }
 
 impl Repo {

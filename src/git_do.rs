@@ -481,7 +481,26 @@ impl Writer {
 }
 
 #[cfg(test)]
+/// (the second line of the warning about line ends in git before 2.37)
+fn harmless(line: &str) -> bool {
+    let ends = "The file will have its original line endings in your working directory";
+    line.starts_with("warning: ") || line.starts_with(ends)
+}
+
 impl Ran {
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.said)
+    }
+
+    /// Leave out the lines with `what` in them.
+    pub(crate) fn forget(&mut self, what: &str) {
+        let text = self.text().into_owned();
+        if text.contains(what) {
+            let kept: Vec<&str> = text.lines().filter(|l| !l.contains(what)).collect();
+            self.said = kept.join("\n").into_bytes();
+        }
+    }
+
     pub(crate) fn ended(code: Option<i32>, said: &str, stopped: bool) -> Ran {
         Ran {
             code,
@@ -538,8 +557,7 @@ impl Ran {
     pub(crate) fn tells(&self, only_git: bool) -> bool {
         let text = String::from_utf8_lossy(&self.said);
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-        crate::git_run::told_in(&text).is_some()
-            || only_git && lines.any(|l| !l.starts_with("warning: "))
+        crate::git_run::told_in(&text).is_some() || only_git && lines.any(|l| !harmless(l))
     }
 }
 

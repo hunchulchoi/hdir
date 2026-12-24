@@ -2,13 +2,16 @@
 //! changes away, take them out again, drop one. The list belongs to all work
 //! trees, and the places in it move: a stash is told by its commit.
 
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 use crate::git::{self, Oid, Section, Stash};
 use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, locked, not_done};
 use crate::git_run::{Doing, Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_switch::{ENGLISH, at, judge};
 use crate::i18n::t;
+use crate::platform::os_from_bytes;
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub struct Stashed {
     pub conflicts: usize,
     /// It was taken out, and is in the list all the same.
     pub kept: bool,
+    /// That is so because it has a version that was staged only.
+    pub staged: bool,
     /// Not all is well: git failed on the way, was stopped, or told of a
     /// file that it could not write.
     pub ill: Option<End>,
@@ -52,7 +57,12 @@ fn refused(why: &str) -> End {
 }
 
 fn args(repo: &Repo, words: &[&str]) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into(), "stash".into()];
+    let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
+    // no submodule is touched, and no file put elsewhere than it says
+    for config in ["submodule.recurse=false", "merge.directoryRenames=false"] {
+        args.extend(["-c".into(), config.into()]);
+    }
+    args.push("stash".into());
     args.extend(words.iter().map(OsString::from));
     args
 }
@@ -81,6 +91,219 @@ fn has_submodule(reader: &Reader, repo: &Repo, stop: Stop) -> Result<bool, Troub
         None => true,
     };
     Ok(done.truncated || submodules.iter().any(there))
+}
+
+/// What stands at `path` (as git names it): `Some(true)` a folder,
+/// `Some(false)` anything else, also what cannot be looked at.
+fn stands(top: &Path, path: &[u8]) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Some(at) = git::on_disk(top, &os_from_bytes(path.to_vec())) else {
+        return Some(false);
+    };
+    match at.symlink_metadata() {
+        Ok(meta) => Some(meta.is_dir()),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => None,
+        Err(_) => Some(false),
+    }
+}
+
+/// So many files are looked at in a folder that stands in the way.
+const MOST: usize = 10_000;
+
+/// Is there nothing but tracked files in the folder `path`?
+fn only_tracked(top: &Path, path: &[u8], tracked: &HashSet<Vec<u8>>) -> bool {
+    let (mut folders, mut left) = (vec![path.to_vec()], MOST);
+    while let Some(folder) = folders.pop() {
+        let at = git::on_disk(top, &os_from_bytes(folder.clone()));
+        let Some(Ok(list)) = at.map(std::fs::read_dir) else {
+            return false;
+        };
+        for entry in list {
+            let Ok(entry) = entry else { return false };
+            let Some(now) = left.checked_sub(1) else {
+                return false;
+            };
+            left = now;
+            let mut name = folder.clone();
+            name.push(b'/');
+            name.extend_from_slice(&crate::platform::os_bytes(&entry.file_name()));
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(name),
+                Ok(_) if tracked.contains(&name) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// The file on the way to `path`, where there should be a folder.
+fn on_the_way(top: &Path, path: &[u8], fine: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+    let slashes = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    let mut folders = slashes.map(|(i, _)| &path[..i]);
+    let file = folders.find(|p| stands(top, p) == Some(false) && !fine(p));
+    file.map(<[u8]>::to_vec)
+}
+
+/// The names in an answer with a NUL behind each.
+fn names(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|name| !name.is_empty())
+}
+
+struct Files {
+    tracked: HashSet<Vec<u8>>,
+}
+
+impl Files {
+    fn read(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Files, Trouble> {
+        let out = whole(reader, &git::tracked_args(&repo.top, &[]), stop)?;
+        let paths = git::parse_tracked(&out).0;
+        let tracked = names(&paths).map(<[u8]>::to_vec);
+        Ok(Files {
+            tracked: tracked.collect(),
+        })
+    }
+
+    /// Would git remove something that is in no stash, or in no commit, to
+    /// have a file (or nothing) at `path`? What it is.
+    fn lost_at(&self, top: &Path, path: &[u8]) -> Option<Vec<u8>> {
+        let tracked = |path: &[u8]| self.tracked.contains(path);
+        let folder = || !only_tracked(top, path, &self.tracked);
+        let here = stands(top, path) == Some(true) && folder();
+        let way = || on_the_way(top, path, tracked);
+        here.then(|| path.to_vec()).or_else(way)
+    }
+}
+
+/// All that git answers to `args`.
+fn whole(reader: &Reader, args: &[OsString], stop: Stop) -> Result<Vec<u8>, Trouble> {
+    let done = reader.ok(args, WIDE, stop)?;
+    match done.truncated {
+        true => Err(Trouble::Failed(
+            t(
+                "파일이 너무 많아 확인하지 못함. 터미널에서 git stash 하세요",
+                "too many files to look at: use git stash in a terminal",
+            )
+            .into(),
+        )),
+        false => Ok(done.out),
+    }
+}
+
+fn changes(
+    reader: &Reader,
+    repo: &Repo,
+    ask: &[&str],
+    stop: Stop,
+) -> Result<Vec<git::Raw>, Trouble> {
+    let out = whole(reader, &git::raw_args(&repo.top, ask), stop)?;
+    git::parse_raw(&out).ok_or_else(|| Trouble::Failed(format!("git {}", ask[0])))
+}
+
+fn shown(path: &[u8]) -> String {
+    crate::compare_view::sanitize(&String::from_utf8_lossy(path))
+}
+
+/// `git stash push` puts the files back as they are in the commit: what
+/// stands in their place goes, without a word (measured). Why it is not done.
+fn push_loses(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Option<End>, Trouble> {
+    let marked = whole(reader, &git::marked_args(&repo.top), stop)?;
+    let assumed = names(&marked).find(|r| r[0].is_ascii_lowercase());
+    if let Some(path) = assumed.and_then(|r| r.get(2..)) {
+        return Ok(Some(refused(&crate::tr!(
+            "stash에 넣지 않음: git에 '바뀌지 않은 것으로 보기'(assume-unchanged)로 표시한 파일의 변경은 stash에 들어가지 않고 사라집니다: {}",
+            "Not stashed: changes of a file marked assume-unchanged would be lost, not stashed: {}",
+            shown(path)
+        ))));
+    }
+    let files = Files::read(reader, repo, stop)?;
+    let mut all = changes(reader, repo, &["diff-index", "HEAD"], stop)?;
+    all.extend(changes(reader, repo, &["diff-files"], stop)?);
+    for change in all {
+        let lost = if change.new.0 == b"160000" {
+            Some(change.path.clone())
+        } else if change.gone() {
+            files.lost_at(&repo.top, &change.path)
+        } else {
+            None
+        };
+        if let Some(path) = lost {
+            return Ok(Some(refused(&crate::tr!(
+                "stash에 넣지 않음: 커밋에 있는 파일의 자리에 다른 것이 있어 잃게 됩니다. 옮기거나 stage(t)하거나 커밋하세요: {}",
+                "Not stashed: something else stands where the commit has a file, and would be lost. Move, stage (t) or commit it: {}",
+                shown(&path)
+            ))));
+        }
+    }
+    Ok(None)
+}
+
+/// `git stash apply` writes over files that git ignores, without a word, and
+/// stops half way at others that are not tracked (measured). Why it is not
+/// done.
+fn take_loses(
+    reader: &Reader,
+    repo: &Repo,
+    stash: &Stash,
+    stop: Stop,
+) -> Result<Option<End>, Trouble> {
+    let files = Files::read(reader, repo, stop)?;
+    let ask = ["diff-tree", "-r", stash.base.as_str(), stash.oid.as_str()];
+    let brings = changes(reader, repo, &ask, stop)?;
+    let brings = brings.iter().filter(|change| !change.gone());
+    let mut lost = brings.filter_map(|change| {
+        let tracked = files.tracked.contains(&change.path);
+        if change.new.0 == b"160000" && tracked {
+            return None;
+        }
+        let file = stands(&repo.top, &change.path) == Some(false) && !tracked;
+        let other = || files.lost_at(&repo.top, &change.path);
+        file.then(|| change.path.clone()).or_else(other)
+    });
+    let mut lost = lost.next();
+    if let Some(untracked) = stash.untracked.as_ref().filter(|_| lost.is_none()) {
+        let out = whole(reader, &git::names_args(&repo.top, untracked), stop)?;
+        lost = names(&out).find_map(|path| {
+            let here = stands(&repo.top, path).map(|_| path.to_vec());
+            here.or_else(|| on_the_way(&repo.top, path, |_| false))
+        });
+    }
+    Ok(lost.map(|path| {
+        refused(&crate::tr!(
+            "꺼내지 않음: stash에 있는 파일의 자리에 git이 관리하지 않는 것이 있습니다. 먼저 옮기세요: {}",
+            "Not taken out: something that git does not track stands where the stash has a file. Move it first: {}",
+            shown(&path)
+        ))
+    }))
+}
+
+/// Does the stash have a staged version of a file that is neither in its
+/// commit nor among its changes? `apply` leaves it out.
+fn has_staged_only(
+    reader: &Reader,
+    repo: &Repo,
+    stash: &Stash,
+    stop: Stop,
+) -> Result<bool, Trouble> {
+    let base = stash.base.as_str();
+    let index = format!("{}^2", stash.oid.as_str());
+    let staged = changes(reader, repo, &["diff-tree", "-r", base, &index], stop)?;
+    let files = changes(
+        reader,
+        repo,
+        &["diff-tree", "-r", base, stash.oid.as_str()],
+        stop,
+    )?;
+    let files: HashMap<_, _> = files.into_iter().map(|c| (c.path, c.new)).collect();
+    let only = |c: &git::Raw| !c.gone() && files.get(&c.path) != Some(&c.new);
+    Ok(staged.iter().any(only))
+}
+
+/// The commit that git says it dropped.
+fn dropped(text: &str) -> Option<Oid> {
+    let line = text.lines().rfind(|l| l.starts_with("Dropped "))?;
+    let hash = line.rsplit_once('(')?.1.strip_suffix(')')?;
+    Oid::parse(hash.as_bytes())
 }
 
 impl Writer {
@@ -126,18 +349,36 @@ impl Writer {
             if let Some(doing) = repo.doing().filter(|d| *d != Doing::Bisect) {
                 return Ok(End::Refused(in_the_middle(doing)));
             }
-            let (status, away) = reader.status(repo, stop)?;
+            let (status, mut away) = reader.status(repo, stop)?;
             if status.items.iter().any(|i| i.section == Section::Conflict) {
                 return Ok(refused(t(
                     "충돌한 파일이 있어 stash를 쓸 수 없음. 먼저 푸세요",
                     "There are files with conflicts: resolve them first",
                 )));
             }
+            if matches!(
+                act,
+                Act::Push {
+                    untracked: true,
+                    ..
+                }
+            ) && repo.synced
+            {
+                let new = whole(reader, &reader.untracked_args(repo, OsStr::new("")), stop)?;
+                let new = names(&new).filter(|path| !path.ends_with(b"/"));
+                let new: Vec<_> = new.map(|p| os_from_bytes(p.to_vec())).collect();
+                away += reader.away(repo, &new, stop)?;
+            }
             if away > order.downloads {
                 return Ok(End::AskDownload(away));
             }
         }
-        let (consent, commands) = judge(reader, repo, brings.as_ref(), stop)?;
+        // (its files that were not tracked are in a commit of their own)
+        let more = match act {
+            Act::Take(stash) => stash.untracked.as_ref(),
+            _ => None,
+        };
+        let (consent, commands) = judge(reader, repo, brings.as_ref(), more, stop)?;
         if let Some(consent) = consent
             && order.once.as_ref() != Some(&consent.seal)
             && (consent.with.is_some() || !allowed(&consent.seal))
@@ -148,24 +389,52 @@ impl Writer {
         if let Some(end) = locked(&lock).filter(|_| brings.is_some()) {
             return Ok(end);
         }
+        let staged = match act {
+            Act::Take(stash) => {
+                if let Some(end) = take_loses(reader, repo, stash, stop)? {
+                    return Ok(end);
+                }
+                has_staged_only(reader, repo, stash, stop)?
+            }
+            Act::Push { .. } => {
+                if let Some(end) = push_loses(reader, repo, stop)? {
+                    return Ok(end);
+                }
+                false
+            }
+            Act::Drop(_) => false,
+        };
         let run = |args: &[OsString]| self.run_with(args, &ENGLISH, progress);
         let never: Stop = &|| false;
-        let drop = |oid: &Oid| -> Result<Option<End>, Trouble> {
+        let try_drop = |oid: &Oid| -> Result<Option<End>, Trouble> {
             let Some(place) = place(reader, repo, oid, never)? else {
                 return Ok(None);
             };
-            let ran = run(&args(repo, &["drop", "-q", &place]))?;
-            let gone = ran.code == Some(0) && !ran.stopped;
-            Ok((!gone).then(|| not_done(&lock, ran, &commands)))
+            // (without `-q` it says which one)
+            let ran = run(&args(repo, &["drop", &place]))?;
+            if ran.code != Some(0) || ran.stopped {
+                return Ok(Some(not_done(&lock, ran, &commands)));
+            }
+            let other = dropped(&ran.text()).filter(|gone| gone != oid);
+            Ok(other.map(|gone| {
+                refused(&crate::tr!(
+                    "그사이 다른 프로그램이 목록을 바꿔 다른 stash가 버려졌습니다. 되살리기: git stash store {}",
+                    "another program changed the list meanwhile, and another stash was dropped. To get it back: git stash store {}",
+                    gone.as_str()
+                ))
+            }))
         };
+        // (after something was changed no error may look as if nothing was)
+        let drop = |oid: &Oid| try_drop(oid).unwrap_or_else(|why| Some(End::Trouble(why)));
         let done = |oid: &Oid, ill: Option<End>| Stashed {
             oid: oid.clone(),
             conflicts: 0,
             kept: false,
+            staged: false,
             ill,
         };
         let end = match act {
-            Act::Drop(stash) => match drop(&stash.oid)? {
+            Act::Drop(stash) => match drop(&stash.oid) {
                 Some(ill) => return Ok(ill),
                 None => done(&stash.oid, None),
             },
@@ -176,12 +445,46 @@ impl Writer {
                 if !message.is_empty() {
                     words.extend(["-m", message.as_str()]);
                 }
-                let ran = run(&args(repo, &words))?;
+                let mut ran = run(&args(repo, &words))?;
+                // (said when a folder took the place of a file, and all is well)
+                ran.forget("appears as both a file and as a directory");
                 let well = ran.code == Some(0) && !ran.stopped;
-                let now = at(reader, repo, b"refs/stash", never)?;
+                let now = match at(reader, repo, b"refs/stash", never) {
+                    Ok(now) if now.is_some() || before.is_none() => now,
+                    not_read => {
+                        let why = not_read.err().map(|e| e.text()).unwrap_or_default();
+                        return Ok(End::Failed {
+                            why: t(
+                                "stash 목록을 읽지 못해 결과를 모름",
+                                "the list could not be read, so it is not known what came of it",
+                            )
+                            .into(),
+                            said: vec![
+                                t(
+                                    "변경이 stash에 들어갔을 수 있습니다. 목록(s)을 다시 읽어(r) 보세요.",
+                                    "The changes may be in the stash: read the list (s) again (r).",
+                                )
+                                .into(),
+                                why.clone(),
+                            ],
+                            record: why,
+                        });
+                    }
+                };
+                // (all work trees have one list: is the new one from here?)
+                let ours = |now: &Oid| match reader.stashes(repo, never) {
+                    Ok(list) => {
+                        let new = list.items.iter().find(|s| s.oid == *now);
+                        new.is_none_or(|new| Some(&new.base) == brings.as_ref())
+                    }
+                    Err(_) => true,
+                };
                 let ill = !well || ran.tells(commands.only_git);
                 let ill = ill.then(|| not_done(&lock, ran, &commands));
-                match (now.filter(|now| before.as_ref() != Some(now)), ill) {
+                match (
+                    now.filter(|now| before.as_ref() != Some(now) && ours(now)),
+                    ill,
+                ) {
                     (Some(new), ill) => done(&new, ill),
                     (None, Some(ill)) => return Ok(ill),
                     // (git ends well then)
@@ -196,11 +499,21 @@ impl Writer {
             Act::Take(stash) => {
                 let ran = run(&args(repo, &["apply", "-q", stash.oid.as_str()]))?;
                 let well = ran.code == Some(0) && !ran.stopped;
-                if well && !ran.tells(commands.only_git) {
+                // (what it writes when all is well is not the same in each
+                // git: "Auto-merging", "Already up to date.")
+                if well && !ran.tells(false) {
+                    if staged {
+                        let done = done(&stash.oid, None);
+                        return Ok(End::Stashed(Box::new(Stashed {
+                            kept: true,
+                            staged,
+                            ..done
+                        })));
+                    }
                     // (asked to stop only now: it stays, which is told)
                     let ill = match stop() {
                         true => Some(End::Stopped { lock: None }),
-                        false => drop(&stash.oid)?,
+                        false => drop(&stash.oid),
                     };
                     let kept = ill.is_some();
                     let done = done(&stash.oid, ill);
@@ -211,6 +524,10 @@ impl Writer {
                     let all = status.items.iter();
                     all.filter(|i| i.section == Section::Conflict).count()
                 });
+                // (a conflict is no failure to show; these are)
+                let more = ran.stopped
+                    || lock.symlink_metadata().is_ok()
+                    || ran.text().contains("could not restore untracked files");
                 let mut ill = not_done(&lock, ran, &commands);
                 if !well && conflicts == 0 {
                     if let End::Failed { said, .. } = &mut ill {
@@ -227,8 +544,7 @@ impl Writer {
                 Stashed {
                     conflicts,
                     kept: true,
-                    // (a conflict is no failure to show)
-                    ..done(&stash.oid, (conflicts == 0).then_some(ill))
+                    ..done(&stash.oid, (conflicts == 0 || more).then_some(ill))
                 }
             }
         };
@@ -250,7 +566,6 @@ mod tests {
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::git_trust::Seal;
     use crate::gitstat::testgit::{alone, git};
-    use std::path::Path;
     use std::time::Duration;
 
     const NEVER: Stop = &|| false;
@@ -446,11 +761,19 @@ mod tests {
             carry(d, Act::Take(stash.clone()), true),
             End::AskRun(_)
         ));
+        // a hook that was not tracked is named too
+        write(d, "hk/post-checkout", "x");
+        write(d, "a", "22\n");
+        git(d, &["stash", "push", "-q", "-u", "-m", "y"]);
+        match carry(d, Act::Take(list(d).remove(0)), true) {
+            End::AskRun(c) => assert_eq!(c.with.unwrap().hooks.unwrap(), ["post-checkout"]),
+            end => panic!("{end:?}"),
+        }
         // dropping one writes no file of the work tree
         well(carry(d, Act::Drop(stash), false));
     }
 
-    /// The bait first: git runs it, also with `-q`.
+    /// (What git would run there was measured by hand.)
     #[test]
     fn a_submodule_keeps_changes_from_being_stashed() {
         let Some(tmp) = one() else { return };
@@ -467,5 +790,138 @@ mod tests {
         // one that is not checked out has nothing to run
         std::fs::rename(sub.join(".git"), d.join(".git/away")).unwrap();
         well(carry(d, push("x", false), false));
+    }
+
+    /// Each of these is gone after `git stash push`, and in no stash.
+    #[test]
+    fn what_a_push_would_lose_keeps_it_from_being_done() {
+        let lose: [(&str, &dyn Fn(&Path)); 5] = [
+            ("a folder for a file", &|d| {
+                std::fs::remove_file(d.join("a")).unwrap();
+                write(d, "a/x", "mine");
+            }),
+            ("a file for a folder", &|d| {
+                std::fs::remove_dir_all(d.join("d")).unwrap();
+                write(d, "d", "mine");
+            }),
+            ("an ignored one", &|d| {
+                write(d, ".git/info/exclude", "x\n");
+                std::fs::remove_file(d.join("a")).unwrap();
+                write(d, "a/x", "mine");
+            }),
+            ("a repository for a file", &|d| {
+                std::fs::remove_file(d.join("a")).unwrap();
+                write(d, "a/x", "mine");
+                git(&d.join("a"), &["init", "-q", "-b", "main"]);
+                commit_all(&d.join("a"), "inner");
+            }),
+            ("assume unchanged", &|d| {
+                git(d, &["update-index", "--assume-unchanged", "a"]);
+                write(d, "a", "mine");
+            }),
+        ];
+        for (name, make) in lose {
+            for untracked in [false, true] {
+                let Some(tmp) = one() else { return };
+                let d = tmp.path();
+                write(d, "d/x", "1\n");
+                commit_all(d, "two");
+                make(d);
+                write(d, "b", "changed\n");
+                let end = carry(d, push("x", untracked), true);
+                assert!(why(end).contains("넣지 않음"), "{name}");
+                assert!(list(d).is_empty(), "{name}");
+                assert_eq!(read(d, "b"), "changed", "{name}");
+                let mine = ["a", "a/x", "d"].iter().map(|f| d.join(f));
+                let mine = mine.filter_map(|f| std::fs::read_to_string(f).ok());
+                assert!(mine.into_iter().any(|text| text == "mine"), "{name}");
+            }
+        }
+    }
+
+    /// `a` becomes `a/x`: with all of it staged nothing is lost.
+    #[test]
+    fn a_file_that_became_a_folder_comes_back_when_it_was_staged() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        std::fs::remove_file(d.join("a")).unwrap();
+        write(d, "a/x", "mine\n");
+        git(d, &["add", "-A"]);
+        let done = well(carry(d, push("x", false), false));
+        assert!(done.ill.is_none(), "{done:?}");
+        assert!(d.join("a").is_file());
+        well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert_eq!(read(d, "a/x"), "mine");
+    }
+
+    /// git writes over a file that it ignores without a word.
+    #[test]
+    fn a_file_in_the_place_of_a_stashed_one_keeps_it_from_being_taken_out() {
+        for (new, ignored) in [("x.log", true), ("x.log", false), ("x.log/in", true)] {
+            for untracked in [false, true] {
+                let Some(tmp) = one() else { return };
+                let d = tmp.path();
+                write(d, "x.log", "stashed\n");
+                write(d, "a", "22\n");
+                if !untracked {
+                    git(d, &["add", "x.log"]);
+                }
+                well(carry(d, push("x", untracked), false));
+                assert!(!d.join("x.log").exists());
+                if ignored {
+                    write(d, ".git/info/exclude", "x.log\n");
+                }
+                write(d, new, "mine\n");
+                let end = carry(d, Act::Take(list(d).remove(0)), true);
+                assert!(why(end).contains("x.log"), "{new} {ignored} {untracked}");
+                assert_eq!(read(d, new), "mine");
+                assert_eq!(read(d, "a"), "1", "nothing was changed");
+                assert_eq!(list(d).len(), 1);
+            }
+        }
+    }
+
+    /// git says "Already up to date." or "Auto-merging" then.
+    #[test]
+    fn a_stash_that_git_talks_about_is_dropped_all_the_same() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "new", "1\n");
+        well(carry(d, push("x", true), false));
+        let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(!done.kept && done.ill.is_none(), "{done:?}");
+        assert!(list(d).is_empty() && read(d, "new") == "1");
+        let lines = |first: &str, last: &str| format!("{first}\n{}{last}\n", "-\n".repeat(20));
+        write(d, "a", &lines("1", "1"));
+        commit_all(d, "long");
+        write(d, "a", &lines("2", "1"));
+        well(carry(d, push("y", false), false));
+        write(d, "a", &lines("1", "2"));
+        commit_all(d, "other end");
+        let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(!done.kept && done.ill.is_none(), "{done:?}");
+        assert_eq!(read(d, "a"), lines("2", "2").trim_end());
+    }
+
+    #[test]
+    fn a_version_that_was_staged_only_keeps_the_stash() {
+        let Some(tmp) = one() else { return };
+        let d = tmp.path();
+        write(d, "a", "staged\n");
+        git(d, &["add", "a"]);
+        write(d, "a", "22\n");
+        well(carry(d, push("x", false), false));
+        let done = well(carry(d, Act::Take(list(d).remove(0)), false));
+        assert!(done.kept && done.staged && done.ill.is_none(), "{done:?}");
+        assert_eq!(read(d, "a"), "22");
+        assert_eq!(list(d).len(), 1);
+    }
+
+    #[test]
+    fn the_dropped_commit_is_read() {
+        let id = "a".repeat(40);
+        let said = format!("warning: x\nDropped stash@{{0}} ({id})\n");
+        assert_eq!(dropped(&said).unwrap().as_str(), id);
+        assert_eq!(dropped("Dropped"), None);
     }
 }

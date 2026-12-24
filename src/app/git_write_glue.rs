@@ -29,6 +29,9 @@ pub(super) struct Writing {
     pub(super) job: Option<Job>,
     /// It ended, and there is something to ask once nothing else is open.
     asks: Option<(Order, PathBuf, End)>,
+    /// Another window was open since it ended: a question is not asked any
+    /// more, nobody would know what it is about.
+    late: bool,
     /// The commit form, over the pane.
     pub(super) form: Option<Open>,
     /// What was typed for a commit that is not made yet, by the top of the
@@ -163,6 +166,11 @@ fn stashed(order: &Order, done: &Stashed) -> String {
             "Taken out with {} conflicts: resolve them. The stash stays in the list",
             done.conflicts
         ),
+        Some(Act::Take(_)) if done.staged => t(
+            "stash를 꺼냄 · 따로 stage해 둔 내용은 stash에만 있어 목록에 남겨 둠",
+            "Taken out · it stays in the list: a version that was only staged is in the stash alone",
+        )
+        .into(),
         Some(Act::Take(_)) if done.kept => t(
             "stash를 꺼냄 · 목록에도 남아 있음",
             "Taken out · the stash is still in the list",
@@ -188,8 +196,12 @@ fn with_ill(
             (after_it(&text, &why), Some(said))
         }
         Some(End::Locked(lock, _) | End::Stopped { lock: Some(lock) }) => {
+            // (no name or message that was typed goes into the record)
+            *kept = Some(format!("{title}: index.lock"));
             (stopped(), Some(vec![left_behind(&lock)]))
         }
+        Some(End::Trouble(why)) => (after_it(&text, &why.text()), None),
+        Some(End::Refused(why)) => (after_it(&text, &why), None),
         Some(_) => (stopped(), None),
     }
 }
@@ -341,13 +353,16 @@ impl App {
             pane.writing = says;
             changed = true;
         }
-        // the form takes every key: it waits until the pane has them again
-        let elsewhere = match &self.git_write.asks {
-            Some((_, top, End::Form(_) | End::Sign)) => {
-                !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top)
-            }
-            _ => false,
-        };
+        // another tool window is over the pane: it waits until that is closed
+        let elsewhere = self.git_write.asks.as_ref().is_some_and(|(_, top, _)| {
+            !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top)
+        });
+        // (a filter that is typed in the pane, or its menu, is no other window)
+        if self.git_write.asks.is_some()
+            && (elsewhere || self.windows_in_the_way() != 0 && !self.git_typing())
+        {
+            self.git_write.late = true;
+        }
         if self.git_write.asks.is_some()
             && !elsewhere
             && self.windows_in_the_way() == 0
@@ -364,6 +379,21 @@ impl App {
                         )
                         .into(),
                     );
+                }
+                End::AskFolders(_) | End::AskDownload(_) | End::AskRun(_)
+                    if self.git_write.late =>
+                {
+                    let what = match order.verb {
+                        Verb::Stage => t("stage하지 않음", "Not staged"),
+                        Verb::Unstage => t("stage에서 빼지 않음", "Not unstaged"),
+                        Verb::Commit => t("커밋하지 않음", "Not committed"),
+                        Verb::Switch => t("전환하지 않음", "Not switched"),
+                        Verb::Stash => t("stash하지 않음", "Stash not changed"),
+                    };
+                    self.status = Some(crate::tr!(
+                        "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
+                        "{what}: there was a question, but another window was open. Try again"
+                    ));
                 }
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
@@ -456,6 +486,7 @@ impl App {
             End::AskRun(_) | End::AskFolders(_) | End::AskDownload(_) | End::Form(_) | End::Sign
         ) {
             self.git_write.asks = Some((order, top, end));
+            self.git_write.late = false;
             return None;
         }
         let order = &order;
@@ -470,7 +501,11 @@ impl App {
         if matches!(order.verb, Verb::Switch | Verb::Stash)
             && matches!(
                 end,
-                End::Switched(_) | End::Stashed(_) | End::Failed { .. } | End::Stopped { .. }
+                End::Switched(_)
+                    | End::Stashed(_)
+                    | End::Failed { .. }
+                    | End::Stopped { .. }
+                    | End::Trouble(_)
             )
         {
             // the files of the panels are others now, also when git gave up
@@ -911,18 +946,23 @@ impl App {
                 "훅 폴더를 저장소가 정했거나 훅이 작업 폴더의 파일이라, 파일이 바뀌면 커밋 {commit}의 훅이 바로 실행될 수 있습니다. 이번 한 번만 허용합니다.",
                 "The repository says where the hooks are, or they are files of the work tree: those of commit {commit} may run once the files change. The yes is for this once."
             )));
-            if with.hooks.is_empty() {
-                message.extend(wrapped(t(
+            match &with.hooks {
+                None => message.extend(wrapped(t(
                     "그 커밋에 어떤 훅이 있는지는 미리 알 수 없습니다.",
                     "Which hooks that commit has is not known before.",
-                )));
-            } else {
-                message.extend(wrapped(&crate::tr!(
-                    "{commit}의 훅 폴더에 있는 파일 {}개:",
-                    "Files in the hooks folder of {commit} ({}):",
-                    with.hooks.len()
-                )));
-                push_names(&mut message, &[with.hooks.join(", ")], room, 2);
+                ))),
+                Some(hooks) if hooks.is_empty() => message.extend(wrapped(t(
+                    "그 커밋의 훅 폴더에는 파일이 없습니다.",
+                    "That commit has no files in the hooks folder.",
+                ))),
+                Some(hooks) => {
+                    message.extend(wrapped(&crate::tr!(
+                        "{commit}의 훅 폴더에 있는 파일 {}개:",
+                        "Files in the hooks folder of {commit} ({}):",
+                        hooks.len()
+                    )));
+                    push_names(&mut message, &[hooks.join(", ")], room, 2);
+                }
             }
         }
         // (a low screen gives up the last lines first)
@@ -1033,6 +1073,8 @@ impl App {
             End::Locked(lock, _) | End::Stopped { lock: Some(lock) } => {
                 format!("{text}. {}", left_behind(&lock))
             }
+            End::Trouble(why) => after_it(&text, &why.text()),
+            End::Refused(why) => after_it(&text, &why),
             _ => text,
         })
     }
@@ -1104,6 +1146,10 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
+            // (it may have come after a part was done)
+            Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
+                format!("{}: {}", failed_title(job.order.verb), why.text())
+            }
             Some(_) => return true,
             None if job.order.commit.is_some() => t(
                 "git이 제시간에 멈추지 않음: 커밋이 생겼을 수 있으니 git log로 확인하세요. 저장소에 index.lock이 남을 수 있음",

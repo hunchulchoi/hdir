@@ -234,41 +234,75 @@ fn hooks_change(at: &Path, top: &Path) -> bool {
     }
 }
 
-/// The files that `commit` has in the folder of the hooks `at`, to show. Only
-/// what its path says: empty when it leads there in another way.
+/// The files that `commit` has in the folder of the hooks `at`, to show.
+/// `None`: not known, as the path may lead there in another way (a link, a
+/// name spelled in another way).
 fn hooks_of(
     reader: &Reader,
     repo: &Repo,
     commit: &Oid,
     at: &Path,
     stop: Stop,
-) -> Result<Vec<String>, Trouble> {
+) -> Result<Option<Vec<String>>, Trouble> {
+    use std::path::Component::Normal;
     let Ok(rel) = at.strip_prefix(&repo.top) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let plain = |c: std::path::Component| matches!(c, std::path::Component::Normal(_));
-    let parts: Vec<_> = rel.components().collect();
-    if parts.is_empty() || !parts.iter().all(|c| plain(*c)) {
-        return Ok(Vec::new());
+    let (mut here, mut path) = (repo.top.clone(), OsString::new());
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        let (Normal(name), Some(text)) = (part, part.as_os_str().to_str()) else {
+            return Ok(None);
+        };
+        here.push(name);
+        // (a folder that is a link now may stay one)
+        if here.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+            return Ok(None);
+        }
+        parts.push(text);
     }
-    let parts: Vec<&std::ffi::OsStr> = parts.iter().map(|c| c.as_os_str()).collect();
-    let path = parts.join(std::ffi::OsStr::new("/"));
-    let mut names = match reader.ok(&git::folder_args(&repo.top, commit, &path), PLAIN, stop) {
-        Err(Trouble::Stopped) => return Err(Trouble::Stopped),
-        Ok(done) if !done.truncated => git::parse_folder(&done.out),
-        _ => Vec::new(),
-    };
-    names.retain(|name| !name.ends_with(".sample"));
-    Ok(names)
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    for depth in 0..=parts.len() {
+        let list = match reader.ok(&git::folder_args(&repo.top, commit, &path), PLAIN, stop) {
+            Err(Trouble::Stopped) => return Err(Trouble::Stopped),
+            Ok(done) if !done.truncated => git::parse_folder(&done.out),
+            _ => return Ok(None),
+        };
+        let Some(part) = parts.get(depth) else {
+            let files = list.into_iter().filter(|(kind, _)| kind == "blob");
+            let hooks = files.map(|(_, name)| name);
+            return Ok(Some(hooks.filter(|n| !n.ends_with(".sample")).collect()));
+        };
+        match list.iter().find(|(_, name)| name == part) {
+            Some((kind, _)) if kind == "tree" => {}
+            Some(_) => return Ok(None),
+            None => {
+                let plain = part.is_ascii() && !part.contains('~') && !part.ends_with(['.', ' ']);
+                let other = list
+                    .iter()
+                    .any(|(_, name)| name.eq_ignore_ascii_case(part) || !name.is_ascii());
+                return Ok((plain && !other).then(Vec::new));
+            }
+        }
+        if !path.is_empty() {
+            path.push("/");
+        }
+        path.push(part);
+    }
+    Ok(None)
 }
 
 /// What to ask about, as [`git_write::judge`] says it. Hooks that may come
 /// with the files of `new` cannot be shown before, and are not known the next
-/// time either: the yes is for this once ([`Order::once`]).
+/// time either: the yes is for this once ([`Order::once`]). `more`: a commit
+/// whose files come beside those.
 pub(crate) fn judge(
     reader: &Reader,
     repo: &Repo,
     new: Option<&Oid>,
+    more: Option<&Oid>,
     stop: Stop,
 ) -> Result<(Option<Consent>, Commands), Trouble> {
     let (consent, mut commands) = git_write::judge(reader, repo, stop)?;
@@ -280,7 +314,17 @@ pub(crate) fn judge(
         return Ok((consent, commands));
     };
     commands.only_git = false;
-    let hooks = hooks_of(reader, repo, new, &at, stop)?;
+    let mut hooks = hooks_of(reader, repo, new, &at, stop)?;
+    if let Some(more) = more {
+        // (one that is not known: neither is the whole)
+        let more = hooks_of(reader, repo, more, &at, stop)?;
+        hooks = hooks.zip(more).map(|(mut all, more)| {
+            all.extend(more);
+            all.sort();
+            all.dedup();
+            all
+        });
+    }
     let mut consent = consent.unwrap_or_else(|| Consent {
         own: repo.own.clone(),
         seal: Seal::of_write(&repo.own, &[], &at, &[]),
@@ -357,7 +401,7 @@ impl Writer {
         if away > order.downloads {
             return Ok(End::AskDownload(away));
         }
-        let (consent, commands) = judge(reader, repo, plan.brings.as_ref(), stop)?;
+        let (consent, commands) = judge(reader, repo, plan.brings.as_ref(), None, stop)?;
         if let Some(consent) = consent
             && order.once.as_ref() != Some(&consent.seal)
             && (consent.with.is_some() || !allowed(&consent.seal))
@@ -823,11 +867,25 @@ mod tests {
             end => panic!("{end:?}"),
         };
         let now = vec!["pre-push".to_string()];
-        assert_eq!(asked("other"), (vec!["post-checkout".into()], now.clone()));
-        assert_eq!(asked("none"), (Vec::new(), now));
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(asked("other"), (names(&["post-checkout"]), now.clone()));
+        assert_eq!(asked("none"), (names(&[]), now));
         // also those of a commit that stands in for it
         git(d, &["replace", "none", "other"]);
-        assert_eq!(asked("none").0, ["post-checkout"]);
+        assert_eq!(asked("none").0, names(&["post-checkout"]));
+        // spelled in another way, which may be the same folder here
+        let at = |path: &str| {
+            let reader = reader();
+            let repo = reader.probe(d, &|| false).unwrap().unwrap();
+            let id = Oid::parse(ask(d, &["rev-parse", "other"]).as_bytes()).unwrap();
+            hooks_of(&reader, &repo, &id, &repo.top.join(path), &|| false).unwrap()
+        };
+        assert_eq!(at("tools/hk"), names(&["post-checkout"]));
+        assert_eq!(at("tools/none"), names(&[]));
+        assert_eq!(at("nowhere/none"), names(&[]));
+        for path in ["Tools/hk", "tools/HK", "tools/훅", "TOOLS~1/hk", ""] {
+            assert_eq!(at(path), None, "{path}");
+        }
     }
 
     #[test]

@@ -1014,7 +1014,7 @@ impl GitPane {
         Outcome::AskStash(status.cut || status.items.iter().any(new))
     }
 
-    /// `w`: check out the branch under the cursor, or take the stash out.
+    /// `u`: check out the branch under the cursor, or take the stash out.
     fn switch(&self) -> Outcome {
         if self.here().what == What::Stashes {
             return match self.stash() {
@@ -1246,7 +1246,7 @@ impl GitPane {
                 What::Stashes => self.new_stash(),
                 _ => self.stage_all(),
             },
-            KeyCode::Char('w') => self.switch(),
+            KeyCode::Char('u') => self.switch(),
             KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
             KeyCode::Char('c') => self.commit(),
             KeyCode::Char('f') => {
@@ -1530,11 +1530,11 @@ impl GitPane {
             }
         }
         if *what == What::Branches {
-            items.insert(1, format!("w {}", t("전환", "switch")));
+            items.insert(1, format!("u {}", t("전환", "switch")));
             items.insert(2, format!("a {}", t("새 브랜치", "new branch")));
         }
         if *what == What::Stashes {
-            items.insert(1, format!("w {}", t("꺼내기", "take out")));
+            items.insert(1, format!("u {}", t("꺼내기", "take out")));
             items.insert(2, format!("a {}", t("넣기", "stash")));
             items.insert(3, format!("d {}", t("버리기", "drop")));
         }

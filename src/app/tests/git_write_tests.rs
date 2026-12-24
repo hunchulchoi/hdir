@@ -1530,28 +1530,28 @@ fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
     let d = tmp.path();
     let mut app = open(d);
     // only in their own list
-    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('u'));
     assert!(says(&app).contains("브랜치 목록"), "{}", says(&app));
     branches(&mut app);
     stand_on(&mut app, "main · ");
-    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('u'));
     assert!(says(&app).contains("이미"), "{}", says(&app));
     // (the window covers the panels)
     let shows_there = |a: &App| a.panels[0].entries.iter().any(|e| e.name == "there");
     assert!(!shows_there(&app));
     stand_on(&mut app, "other · ");
     // Hangul is told of, and does nothing
-    press(&mut app, KeyCode::Char('ㅈ'));
+    press(&mut app, KeyCode::Char('ㅕ'));
     assert!(app.hangul_notice.is_some() && !app.git_write.running());
     super::git_pane::later(&mut app);
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     assert_eq!(says(&app), "전환함: other");
     assert_eq!(on(d), "other");
     wait_for(&mut app, "the panel", |a| shows_there(a));
     // a panel in a folder that the other branch does not have
     app.panels[0].cwd = d.join("there/deep");
     stand_on(&mut app, "main · ");
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     assert_eq!(on(d), "main");
     let top = d.to_path_buf();
     wait_for(&mut app, "the folder above", |a| a.panels[0].cwd == top);
@@ -1565,7 +1565,7 @@ fn changes_that_would_be_overwritten_are_named() {
     let mut app = open(d);
     branches(&mut app);
     stand_on(&mut app, "other · ");
-    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('u'));
     wait_for(&mut app, "the box", |a| a.fail_box_visible());
     let shown = screen(&mut app, 120, 30);
     assert!(shown.contains("전환하지 못함"), "{shown}");
@@ -1612,7 +1612,7 @@ fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
     let mut app = open(d);
     branches(&mut app);
     stand_on(&mut app, "other · ");
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     let shown = screen(&mut app, 80, 30);
     assert!(shown.contains("훅 폴더를 저장소가 정했거나"), "{shown}");
     assert!(shown.contains("훅 폴더에 있는 파일 1개"), "{shown}");
@@ -1622,7 +1622,7 @@ fn hooks_of_the_other_branch_are_asked_about_with_its_commit() {
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none(), "Cancel comes first");
     assert_eq!(on(d), "main");
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     yes(&mut app);
     done(&mut app);
     // (one question, not for ever)
@@ -1635,11 +1635,11 @@ fn the_hint_and_the_menu_have_the_branch_keys() {
     let Some(tmp) = two_branches() else { return };
     let mut app = open(tmp.path());
     branches(&mut app);
-    shows(&mut app, 160, 24, "w 전환 · a 새 브랜치");
-    shows(&mut app, 40, 24, "w 전환");
+    shows(&mut app, 160, 24, "u 전환 · a 새 브랜치");
+    shows(&mut app, 40, 24, "u 전환");
     stand_on(&mut app, "other · ");
     press(&mut app, KeyCode::Char('\\'));
-    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('u'));
     done(&mut app);
     assert_eq!(on(tmp.path()), "other");
 }
@@ -1679,7 +1679,7 @@ fn changes_are_stashed_taken_out_and_dropped() {
     assert_eq!(short(d), ["?? new"]);
     assert_eq!(stashed(d), 1);
     stand_on(&mut app, "한글 w");
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     assert!(says(&app).contains("꺼냄"), "{}", says(&app));
     assert_eq!((short(d).len(), stashed(d)), (4, 0));
     // dropping one asks, and Cancel comes first
@@ -1710,9 +1710,9 @@ fn a_conflict_shows_the_changes_and_keeps_the_stash() {
     git(d, &["switch", "-q", "other"]);
     let mut app = open(d);
     stashes(&mut app);
-    shows(&mut app, 160, 24, "w 꺼내기 · a 넣기 · d 버리기");
+    shows(&mut app, 160, 24, "u 꺼내기 · a 넣기 · d 버리기");
     stand_on(&mut app, "stash@{0}");
-    hit(&mut app, 'w');
+    hit(&mut app, 'u');
     assert!(says(&app).contains("충돌 1개"), "{}", says(&app));
     assert_eq!(stashed(d), 1);
     shows(&mut app, 120, 24, "충돌 (1)");
@@ -1735,7 +1735,7 @@ fn a_panel_leaves_a_folder_that_is_a_file_on_the_other_branch() {
         app.panels[0].cwd = d.join(folder);
         branches(&mut app);
         stand_on(&mut app, "other · ");
-        hit(&mut app, 'w');
+        hit(&mut app, 'u');
         assert_eq!(on(d), "other");
         let top = d.to_path_buf();
         wait_for(&mut app, "the folder above", |a| a.panels[0].cwd == top);
@@ -1763,4 +1763,29 @@ fn a_form_that_closes_before_its_editor_starts_takes_it_along() {
     assert!(!app.has_pending_edit() && app.git_write.editing.is_none());
     form(&mut app);
     assert_eq!(text_of(&app).0, "one", "the text is kept");
+}
+
+/// Asked minutes later, nobody would know what a question is about.
+#[test]
+fn a_question_that_another_window_kept_waiting_is_dropped_and_told() {
+    let Some(tmp) = two_branches() else { return };
+    let d = tmp.path();
+    git(d, &["config", "core.hooksPath", "there"]);
+    let mut app = open(d);
+    branches(&mut app);
+    stand_on(&mut app, "other · ");
+    press(&mut app, KeyCode::Char('u'));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(app.job_list.is_some());
+    wait_for(&mut app, "git", |a| !a.git_write.running());
+    app.tick();
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.job_list.is_none());
+    wait_for(&mut app, "the line", |a| says(a).contains("전환하지 않음"));
+    assert!(app.dialog.is_none());
+    assert_eq!(on(d), "main");
+    // with no window between it asks
+    hit(&mut app, 'u');
+    assert!(app.dialog.is_some());
 }
