@@ -163,7 +163,7 @@ pub fn no_file(path: &Path, e: &std::io::Error) -> bool {
 }
 
 /// Why `config.toml` gave no config.
-enum Unread {
+pub enum Unread {
     Io(std::io::Error),
     /// The first line of the parser's message.
     Parse(String),
@@ -899,15 +899,12 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     settings_from(dir, read_config(dir))
 }
 
-/// [`load_settings`] for a reload while hdir runs: a file that can not be
-/// parsed (or is not UTF-8) gives `Err` with the reason, and the settings in
-/// force are to stay.
-pub fn reload_settings(dir: Option<&Path>) -> Result<Settings, String> {
-    match read_config(dir) {
-        Err(Unread::Parse(why)) => Err(why),
-        Err(Unread::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => Err(e.to_string()),
-        read => Ok(settings_from(dir, read)),
-    }
+/// [`load_settings`] for a reload while hdir runs: a file that is there but
+/// can not be read or parsed gives `Err`, and the settings in force are to
+/// stay.
+pub fn reload_settings(dir: Option<&Path>) -> Result<Settings, Unread> {
+    let config = read_config(dir)?;
+    Ok(settings_from(dir, Ok(config)))
 }
 
 fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {

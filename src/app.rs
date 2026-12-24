@@ -1763,8 +1763,8 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
-    /// A reload of a config that can not be parsed, with the reason.
-    SettingsKept(String),
+    /// A reload of a config that can not be read or parsed.
+    SettingsKept(config::Unread),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -3179,13 +3179,19 @@ impl App {
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
     }
 
-    /// A reload found a config that can not be parsed: nothing changes but
-    /// the warnings, which say so once.
-    fn keep_settings(&mut self, why: &str) {
-        let note = crate::tr!(
-            "config: config.toml 해석 실패, 지금 설정을 그대로 씀: {why}",
-            "config: config.toml could not be parsed, keeping the current settings: {why}"
-        );
+    /// A reload found a config that can not be read or parsed: nothing
+    /// changes but the warnings, which say so once.
+    fn keep_settings(&mut self, why: config::Unread) {
+        let note = match why {
+            config::Unread::Io(e) => crate::tr!(
+                "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",
+                "config: could not read config.toml, keeping the current settings: {e}"
+            ),
+            config::Unread::Parse(why) => crate::tr!(
+                "config: config.toml 해석 실패, 지금 설정을 그대로 씀: {why}",
+                "config: config.toml could not be parsed, keeping the current settings: {why}"
+            ),
+        };
         let settings = &mut self.settings;
         if let Some(old) = settings.kept_note.replace(note.clone()) {
             settings.warnings.retain(|w| *w != old);
@@ -15318,7 +15324,7 @@ impl App {
                     }),
                 );
             }
-            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(&why),
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(why),
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -19131,6 +19137,70 @@ mod tests {
             assert!(st.contains("keeping the current settings"), "{st}");
             assert_own_settings(&mut app);
         }
+    }
+
+    /// Reload with the config as it is on disk now, which can not be read.
+    fn assert_kept_unread(app: &mut App) {
+        app.reload_config();
+        settle_task(app);
+        let st = app.status.clone().unwrap();
+        assert!(
+            st.starts_with(
+                "Config warning: config: could not read config.toml, keeping the current settings: "
+            ),
+            "{st}"
+        );
+        assert_own_settings(app);
+    }
+
+    #[test]
+    fn reload_keeps_the_settings_when_the_config_is_a_folder() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        fs::remove_file(cfg.path().join("config.toml")).unwrap();
+        fs::create_dir(cfg.path().join("config.toml")).unwrap();
+        assert_kept_unread(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_for_a_file_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        let file = cfg.path().join("config.toml");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        // (root reads it all the same)
+        if fs::read(&file).is_ok() {
+            return;
+        }
+        assert_kept_unread(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_for_a_link_to_a_file_that_is_gone() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        let file = cfg.path().join("config.toml");
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(cfg.path().join("gone.toml"), &file).unwrap();
+        assert_kept_unread(&mut app);
+    }
+
+    #[test]
+    fn a_read_error_is_said_in_korean_and_a_first_start_uses_the_defaults() {
+        let cfg = tempfile::tempdir().unwrap();
+        fs::create_dir(cfg.path().join("config.toml")).unwrap();
+        let (_t, mut app) = fixture();
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert_eq!(app.theme.name, "mdir");
+        let w = app.settings.warnings.join("\n");
+        assert!(w.contains("읽기 실패") && !w.contains("그대로"), "{w}");
+        app.reload_config();
+        settle_task(&mut app);
+        let note = &app.settings.warnings[0];
+        assert!(
+            note.starts_with("config: config.toml 읽기 실패, 지금 설정을 그대로 씀: "),
+            "{note}"
+        );
     }
 
     #[test]
