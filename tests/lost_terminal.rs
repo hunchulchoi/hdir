@@ -63,6 +63,7 @@ impl Home {
             .env("LANG", "en_US.UTF-8")
             .env("SHELL", "/bin/sh")
             .env("HDIR_NO_UPDATE_CHECK", "1")
+            .env("HDIR_NO_PACKAGES", "1")
             .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.path(".config"))
             .env("XDG_DATA_HOME", self.path("data"))
@@ -81,6 +82,16 @@ impl Home {
             .arg(self.path("work"));
         cmd
     }
+}
+
+#[test]
+fn hdir_is_started_without_package_managers() {
+    let home = Home::new();
+    let cmd = home.hdir("cwd");
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "HDIR_NO_PACKAGES" && v.is_some_and(|v| !v.is_empty()))
+    );
 }
 
 /// A child on a pty of its own. Dropping it kills the child, so no test

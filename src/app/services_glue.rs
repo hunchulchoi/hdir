@@ -55,6 +55,7 @@ impl App {
         self.du = None;
         self.monitor = None;
         self.docker = None;
+        self.packages = None;
         self.close_cron();
         self.git = None;
         let mut pane = ServicesPane::open(transport, self.settings.services.scope);

@@ -76,6 +76,7 @@ pub struct Leader {
     pub cleanup: Group,
     pub docker: Group,
     pub services: Group,
+    pub packages: Group,
     pub cron: Group,
     pub git: Group,
     pub favorites: Group,
@@ -84,7 +85,7 @@ pub struct Leader {
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 12] = [
+pub const MENUS: [(Context, &str); 13] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -92,6 +93,7 @@ pub const MENUS: [(Context, &str); 12] = [
     (Context::Cleanup, "keys.leader_cleanup"),
     (Context::Docker, "keys.leader_docker"),
     (Context::Services, "keys.leader_services"),
+    (Context::Packages, "keys.leader_packages"),
     (Context::Cron, "keys.leader_cron"),
     (Context::Git, "keys.leader_git"),
     (Context::Favorites, "keys.leader_favorites"),
@@ -307,6 +309,19 @@ impl Cmd {
             }
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
+            (Context::Packages, Cmd::Letter(c)) => {
+                matches!(
+                    c,
+                    '/' | 's' | '<' | '>' | '=' | 'm' | 'r' | 'y' | 'u' | 'U' | 'd' | 'R'
+                )
+            }
+            (Context::Packages, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Packages | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
+                    )
+            }
             (Context::Cron, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 7 | 8),
             (Context::Cron, Cmd::Action(a)) => {
                 moves(a)
@@ -567,6 +582,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::SystemMonitor => ("시스템 모니터", "System monitor"),
         A::Docker => ("Docker", "Docker"),
         A::Services => ("서비스", "Services"),
+        A::Packages => ("패키지", "Packages"),
         A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
@@ -773,6 +789,7 @@ fn panel_menu() -> Group {
                 act('b', A::SystemMonitor),
                 act('k', A::Docker),
                 act('u', A::Services),
+                act('a', A::Packages),
                 act('e', A::Cron),
                 act('g', A::Git),
                 act('h', A::FailureLog),
@@ -946,6 +963,24 @@ fn services_menu() -> Group {
     ])
 }
 
+fn packages_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('0', A::Quit, "닫기", "Close"),
+        named('l', A::Enter, "자세히", "Details"),
+        letter('/', "거르기", "Filter"),
+        letter('s', "정렬", "Sort"),
+        letter('m', "다음 관리자", "Next manager"),
+        letter('r', "다시 읽기", "Read again"),
+        letter('y', "이름 복사", "Copy the name"),
+        letter('u', "업그레이드", "Upgrade"),
+        letter('U', "전부 업그레이드", "Upgrade all"),
+        letter('d', "삭제", "Remove"),
+        letter('R', "색인 새로 받기", "Refresh the index"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
 fn git_menu() -> Group {
     use Action as A;
     root(vec![
@@ -1043,6 +1078,7 @@ impl Leader {
             Context::Cleanup => Some(cleanup_menu()),
             Context::Docker => Some(docker_menu()),
             Context::Services => Some(services_menu()),
+            Context::Packages => Some(packages_menu()),
             Context::Cron => Some(cron_menu()),
             Context::Git => Some(git_menu()),
             Context::Favorites => Some(favorites_menu()),
@@ -1063,6 +1099,7 @@ impl Leader {
             Context::Cleanup => Some(&self.cleanup),
             Context::Docker => Some(&self.docker),
             Context::Services => Some(&self.services),
+            Context::Packages => Some(&self.packages),
             Context::Cron => Some(&self.cron),
             Context::Git => Some(&self.git),
             Context::Favorites => Some(&self.favorites),
@@ -1080,6 +1117,7 @@ impl Leader {
             Context::Cleanup => &mut self.cleanup,
             Context::Docker => &mut self.docker,
             Context::Services => &mut self.services,
+            Context::Packages => &mut self.packages,
             Context::Cron => &mut self.cron,
             Context::Git => &mut self.git,
             Context::Favorites => &mut self.favorites,
@@ -1110,6 +1148,7 @@ impl Default for Leader {
             cleanup: cleanup_menu(),
             docker: docker_menu(),
             services: services_menu(),
+            packages: packages_menu(),
             cron: cron_menu(),
             git: git_menu(),
             favorites: favorites_menu(),
@@ -1434,6 +1473,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_cleanup.as_ref(),
         cfg.leader_docker.as_ref(),
         cfg.leader_services.as_ref(),
+        cfg.leader_packages.as_ref(),
         cfg.leader_cron.as_ref(),
         cfg.leader_git.as_ref(),
         cfg.leader_favorites.as_ref(),
@@ -1616,6 +1656,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
         (Context::Cleanup, t("다운로드 정리", "Cleanup")),
         (Context::Docker, "Docker"),
         (Context::Services, t("서비스", "Services")),
+        (Context::Packages, t("패키지", "Packages")),
         (Context::Cron, t("예약 작업", "Scheduled jobs")),
         (Context::Git, "Git"),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
@@ -2918,7 +2959,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 18] = [
+    const SCREENS: [(Context, Context); 19] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -2926,6 +2967,7 @@ mod tests {
         (Context::Cleanup, Context::Panel),
         (Context::Docker, Context::Panel),
         (Context::Services, Context::Panel),
+        (Context::Packages, Context::Panel),
         (Context::Cron, Context::Panel),
         (Context::Git, Context::Panel),
         (Context::Favorites, Context::Menu),
@@ -2974,9 +3016,11 @@ mod tests {
                 (A::ItemDown, "favorites only: in their menu"),
                 (A::Edit, "the drives and servers list only: in its menu"),
             ],
-            Context::Docker | Context::Services | Context::Cron | Context::Git => {
-                &[(A::View, "a tool window's size key is `f` alone")]
-            }
+            Context::Docker
+            | Context::Services
+            | Context::Packages
+            | Context::Cron
+            | Context::Git => &[(A::View, "a tool window's size key is `f` alone")],
             _ => &[],
         }
     }
@@ -3050,6 +3094,7 @@ mod tests {
         vec![
             screen!("docker_view.rs", Context::Docker, &[], &[]),
             screen!("services_view.rs", Context::Services, &[], &[]),
+            screen!("packages_view.rs", Context::Packages, &[], &[]),
             screen!("cron_view.rs", Context::Cron, &[], &[]),
             screen!("git_view.rs", Context::Git, &[], &[]),
             screen!(

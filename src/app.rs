@@ -38,6 +38,7 @@ use crate::follow_view::{self, FollowPane};
 use crate::git_view::GitPane;
 use crate::help_table;
 use crate::monitor_view::{self, MonitorPane};
+use crate::packages_view::PackagesPane;
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
@@ -303,6 +304,10 @@ pub enum PendingAction {
     },
     /// Run the commands that install a newer hdir.
     Update(update_glue::UpdateJob),
+    /// Run the commands that change packages (HDIR-340).
+    Packages(Box<packages_glue::PackagesJob>),
+    /// The commands a front end without a terminal shows: `y` copies them.
+    PackagesCopy(String),
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -2303,6 +2308,13 @@ pub struct App {
     /// The systemd services window (units, journal, start / stop /
     /// restart).
     pub services: Option<ServicesPane>,
+    /// The installed packages window.
+    pub packages: Option<PackagesPane>,
+    /// How this computer's package manager is reached; tests put a fake here
+    /// (a test build starts with one that has none). `None`: the real ones.
+    pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
+    /// Held once by each package reader still alive.
+    packages_readers: Arc<()>,
     /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
@@ -2339,6 +2351,8 @@ pub struct App {
     update: Option<Box<update_glue::Updates>>,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
+    /// Commands on packages for the terminal (HDIR-340).
+    pending_packages: Option<packages_glue::PackagesJob>,
     /// Key presses so far: a question that arrives late does not open under
     /// someone who went on typing.
     keys_seen: u64,
@@ -2895,6 +2909,9 @@ impl App {
             docker_local: docker_glue::default_local(),
             services: None,
             services_local: services_glue::default_local(),
+            packages: None,
+            packages_local: packages_glue::default_local(),
+            packages_readers: Arc::default(),
             cron: None,
             cron_form: None,
             cron_orphans: Vec::new(),
@@ -2912,6 +2929,7 @@ impl App {
             pending_run: None,
             update: None,
             pending_update: None,
+            pending_packages: None,
             keys_seen: 0,
             cmdline: None,
             filter_input: None,
@@ -6813,6 +6831,7 @@ impl App {
         any |= self.pending_monitor.take().is_some();
         any |= self.pending_run.take().is_some();
         any |= self.pending_update.take().is_some();
+        any |= self.pending_packages.take().is_some();
         for job in std::mem::take(&mut self.pending_master) {
             self.connecting[job.idx] = None;
             any = true;
@@ -7282,6 +7301,7 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
+        self.stop_package_readers();
         // (it tidies up while the others are waited for)
         self.stop_git_write();
         let clean = self.quit_job(timeout, err);
@@ -9807,7 +9827,14 @@ impl App {
         use Action as A;
         if matches!(
             action,
-            A::Git | A::Cron | A::Docker | A::Services | A::Monitor | A::DiskUsage | A::FollowLog
+            A::Git
+                | A::Cron
+                | A::Docker
+                | A::Services
+                | A::Packages
+                | A::Monitor
+                | A::DiskUsage
+                | A::FollowLog
         ) {
             self.faillog = None;
         }
@@ -10040,6 +10067,7 @@ impl App {
             Action::SystemMonitor => self.open_system_monitor(),
             Action::Docker => self.toggle_docker(),
             Action::Services => self.toggle_services(),
+            Action::Packages => self.toggle_packages(),
             Action::Cron => self.toggle_cron(),
             Action::FailureLog => self.toggle_faillog(),
             Action::Git => self.toggle_git(),
@@ -12185,6 +12213,7 @@ impl App {
                         self.monitor = None;
                         self.docker = None;
                         self.services = None;
+                        self.packages = None;
                         self.close_cron();
                         self.git = None;
                         self.follow = Some(FollowPane::open_on(session, path));
@@ -12267,6 +12296,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.packages = None;
         self.close_cron();
         self.git = None;
         let cwd = self.active_panel().cwd.clone();
@@ -13294,8 +13324,10 @@ impl App {
     }
 
     pub fn has_pending_run(&self) -> bool {
-        ((self.pending_run.is_some() || self.pending_update.is_some()) && self.terminal_free())
-            || self.run_is_late()
+        let queued = self.pending_run.is_some()
+            || self.pending_update.is_some()
+            || self.pending_packages.is_some();
+        (queued && self.terminal_free()) || self.run_is_late()
     }
 
     /// [`edit_is_late`](Self::edit_is_late) for the program on a downloaded
@@ -13320,6 +13352,8 @@ impl App {
             (job, None)
         } else if let Some((_, job)) = self.waiting_run.take_if(|_| late) {
             (job, Some(Arc::clone(&self.discard_input)))
+        } else if self.pending_packages.is_some() {
+            return self.run_packages(suspend);
         } else {
             return self.run_update(suspend);
         };
@@ -14623,6 +14657,7 @@ impl App {
             | self.tick_monitor()
             | self.tick_docker()
             | self.tick_services()
+            | self.tick_packages()
             | self.tick_cron()
             | self.tick_faillog()
             | self.tick_git()
@@ -15806,6 +15841,7 @@ impl App {
             || self.faillog_typing()
             || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
             || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
+            || (self.packages_takes_keys() && self.packages.as_ref().is_some_and(|p| p.typing()))
             || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
             || self.tool_log().is_some_and(FollowPane::typing)
     }
@@ -16900,6 +16936,12 @@ impl App {
                 "Terminal too small to confirm: make the window bigger"
             ));
         }
+        // nor one about packages that was not made for this screen
+        if result == DialogResult::Chosen(0)
+            && matches!(&self.dialog, Some((_, PendingAction::Packages(job))) if self.packages_unseen(job))
+        {
+            result = DialogResult::Pending;
+        }
         if result == DialogResult::Pending {
             return;
         }
@@ -17424,6 +17466,12 @@ impl App {
                     self.pending_update = Some(job);
                 }
             }
+            (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
+            (PendingAction::Packages(_), _) => {}
+            (PendingAction::PackagesCopy(commands), DialogResult::Chosen(0)) => {
+                self.copy_packages(&commands)
+            }
+            (PendingAction::PackagesCopy(_), _) => {}
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
@@ -18438,6 +18486,7 @@ mod hint_glue;
 mod leader_glue;
 mod location_glue;
 mod monitor_glue;
+mod packages_glue;
 mod server_glue;
 mod services_glue;
 mod start_glue;
@@ -51975,6 +52024,9 @@ mod tests {
 
     #[path = "toolwin_tests.rs"]
     mod toolwin_tests;
+
+    #[path = "packages_tests.rs"]
+    mod packages_window;
 
     #[path = "faillog_tests.rs"]
     mod faillog_tests;

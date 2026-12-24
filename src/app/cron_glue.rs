@@ -79,6 +79,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.packages = None;
         self.git = None;
         let mut pane = CronPane::open(runner, self.cron_backups.clone());
         pane.full = self.tool_sizes.full(Kind::Cron);

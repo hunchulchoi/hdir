@@ -23,6 +23,7 @@ impl App {
         self.monitor = None;
         self.docker = None;
         self.services = None;
+        self.packages = None;
         self.close_cron();
         self.git = None;
         let mut pane = FailPane::new(self.config_dir.clone(), Arc::clone(&self.faillog_threads));

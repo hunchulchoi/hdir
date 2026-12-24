@@ -611,6 +611,19 @@ pub fn run_streamed(
     timeout: Duration,
     cap: usize,
 ) -> Result<CmdOutput, String> {
+    run_streamed_tail(session, script, closed, timeout, cap, 0)
+}
+
+/// [`run_streamed`], where a stderr over the cap keeps its last `tail` bytes
+/// in place of the last ones under it (a script's own last line).
+pub fn run_streamed_tail(
+    session: &Arc<RemoteSession>,
+    script: &[u8],
+    closed: &AtomicBool,
+    timeout: Duration,
+    cap: usize,
+    tail: usize,
+) -> Result<CmdOutput, String> {
     use std::io::Read;
     if closed.load(Ordering::SeqCst) {
         return Err(crate::session::cancelled_msg().to_string());
@@ -618,7 +631,7 @@ pub fn run_streamed(
     let stream = session.follow_stream(script).map_err(|e| e.message())?;
     // each reader hands over what it has read so far as it goes, so a
     // pipe held open after the end costs at most the grace
-    let read = |mut r: Box<dyn Read + Send>| {
+    let read = |mut r: Box<dyn Read + Send>, tail: usize| {
         let got = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let keep = Arc::clone(&got);
@@ -629,14 +642,18 @@ pub fn run_streamed(
                     break;
                 }
                 let mut out = keep.lock().unwrap_or_else(|e| e.into_inner());
-                let room = cap.saturating_sub(out.len());
-                out.extend_from_slice(&buf[..n.min(room)]);
+                out.extend_from_slice(&buf[..n]);
+                let over = out.len().saturating_sub(cap);
+                if over > 0 {
+                    let from = cap - tail.min(cap);
+                    out.drain(from..from + over);
+                }
             }
             let _ = done_tx.send(());
         });
         (got, done_rx)
     };
-    let (out, err) = (read(stream.stdout), read(stream.stderr));
+    let (out, err) = (read(stream.stdout, 0), read(stream.stderr, tail));
     let deadline = Instant::now() + timeout;
     let code = loop {
         if let Some(code) = stream.handle.wait_for(Duration::from_millis(20)) {

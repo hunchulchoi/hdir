@@ -16,6 +16,7 @@ fn both_programs_print_the_same_version_line() {
     for program in programs {
         let out = std::process::Command::new(program)
             .arg("--version")
+            .env("HDIR_NO_PACKAGES", "1")
             .output()
             .unwrap();
         assert!(out.status.success(), "{program}");
