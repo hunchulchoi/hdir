@@ -952,6 +952,8 @@ enum Ticket {
     Run(u64),
 }
 
+/// The bit of the Git pane in full screen, the one after all others.
+const GIT_WINDOW: u32 = 29;
 /// The viewer's bit of `App::windows_in_the_way`.
 const VIEWER_WINDOW: u32 = 1 << 5;
 
@@ -1959,6 +1961,7 @@ pub struct App {
     undo_refused: bool,
     /// Programs that did not start, noted by the threads that start them.
     launch_failures: Arc<std::sync::Mutex<Vec<Failure>>>,
+    pub(crate) failure_log: crate::failure_log::Writer,
     /// Every item the running permission change could not do.
     perm_failed: Arc<std::sync::Mutex<Vec<String>>>,
     pub job: Option<RunningJob>,
@@ -2619,6 +2622,7 @@ impl App {
             hangul_notice: None,
             fail_box: Default::default(),
             launch_failures: Default::default(),
+            failure_log: Default::default(),
             undo_refused: false,
             perm_failed: Default::default(),
             job: None,
@@ -6991,22 +6995,26 @@ impl App {
                 crate::compare_view::sanitize(&p.replace('\n', " "))
             );
         }
+        let mut told = problems;
         if over {
+            self.record_ending(told);
             return clean;
         }
         // the file job's own timeout message is already out; a delete that
         // is still going gets its line
         if (self.task_job.is_some() && self.task.is_some()) || self.remote_deleting() {
-            let _ = writeln!(
-                err,
-                "hdir: {}: {}",
+            let left = format!(
+                "{}: {}",
                 crate::tr!("작업이 끝나기 전에 종료함", "quit before a job ended"),
                 crate::i18n::t(
                     "삭제가 일부만 끝났을 수 있음",
                     "a delete may be only partly done"
                 )
             );
+            let _ = writeln!(err, "hdir: {left}");
+            told.push(left);
         }
+        self.record_ending(told);
         false
     }
 
@@ -7063,6 +7071,10 @@ impl App {
             rows.append(&mut log);
         }
         fail_glue::say_rows(err, rows.iter().map(String::as_str));
+        if !clean {
+            let title = fail_glue::perm_failed_title();
+            self.record_failure(&Failure::new(title, head, rows));
+        }
         clean
     }
 
@@ -7076,6 +7088,7 @@ impl App {
             return true;
         };
         job.handle.cancel();
+        let (id, kind) = (job.id, job.kind);
         if !job.handle.is_finished() {
             let secs = timeout.as_millis().div_ceil(1000);
             let _ = writeln!(
@@ -7090,25 +7103,20 @@ impl App {
         let start = Instant::now();
         while !job.handle.is_finished() {
             if start.elapsed() >= timeout {
-                if job.kind == JobKind::Delete {
-                    let _ = writeln!(
-                        err,
-                        "hdir: {}",
-                        crate::i18n::t(
-                            "영구 삭제가 아직 진행 중: 일부는 이미 지워졌고 나머지는 남아 있을 수 있음",
-                            "the permanent delete is still running: some items are already gone and the rest may be left"
-                        )
-                    );
-                    return false;
-                }
-                let _ = writeln!(
-                    err,
-                    "hdir: {}",
+                let why = if kind == JobKind::Delete {
+                    crate::i18n::t(
+                        "영구 삭제가 아직 진행 중: 일부는 이미 지워졌고 나머지는 남아 있을 수 있음",
+                        "the permanent delete is still running: some items are already gone and the rest may be left"
+                    )
+                    .to_string()
+                } else {
                     crate::tr!(
                         "파일 작업이 아직 끝나지 않음: 임시 파일(.hdir-tmp-*, .hdir-bak-*, 서버의 .hdir-xfer.*)이 남을 수 있고, 옮기던 항목이 그 안에 있을 수 있음",
                         "the file job is still running: temporary files (.hdir-tmp-*, .hdir-bak-*, .hdir-xfer.* on the server) may be left, and an item being moved may be in them"
                     )
-                );
+                };
+                let _ = writeln!(err, "hdir: {why}");
+                self.record_quit_running(id, &why);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -7116,11 +7124,12 @@ impl App {
         let mut clean = true;
         for ev in job.handle.try_events() {
             if let JobEvent::Finished { report } = ev {
-                let (lines, ok) = quit_report(&report, job.kind);
+                let (lines, ok) = quit_report(&report, kind);
                 clean &= ok;
                 for l in lines {
                     let _ = writeln!(err, "hdir: {l}");
                 }
+                self.record_quit_job((id, kind), &report, ok);
             }
         }
         clean
@@ -9102,7 +9111,7 @@ impl App {
         }
         if outcome.is_ok() {
             match &result {
-                Err(e) => self.tell_not_started(&job.label, e),
+                Err(e) => self.tell_item_not_started(&job.label, e),
                 // (130 and no code at all: the user broke it off)
                 Ok(code) if job.action && *code > 0 && *code != 130 => {
                     let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
@@ -9115,7 +9124,7 @@ impl App {
                 // the monitor itself was not there
                 Ok(code) if job.done.is_none() && launcher::shell_could_not_start(*code) => {
                     let why = crate::tr!("종료 코드 {code}", "Exit code {code}");
-                    self.tell_not_started(&job.label, &why);
+                    self.tell_item_not_started(&job.label, &why);
                 }
                 Ok(_) => {}
             }
@@ -10094,11 +10103,7 @@ impl App {
             None => msg,
         };
         if matches!(state, tasks::State::Failed | tasks::State::Partial) {
-            let mut failure = Failure::new(
-                crate::i18n::t("권한·소유자·링크 작업 실패", "Permission/owner/link failed"),
-                msg.clone(),
-                details,
-            );
+            let mut failure = Failure::new(fail_glue::perm_failed_title(), msg.clone(), details);
             if state == tasks::State::Partial {
                 failure = failure.note(crate::i18n::t(
                     "일부만 처리되었을 수 있음",
@@ -11955,6 +11960,7 @@ impl App {
                     );
                     // the kept copy is named again at exit
                     failure.said_at_exit = d.kept.is_some();
+                    failure.server = Some(session.name.clone());
                     failures.push(failure);
                     crate::tr!(
                         "업로드 실패: {name}: {e}{kept}",
@@ -12009,8 +12015,13 @@ impl App {
             std::thread::sleep(Duration::from_millis(20));
         }
         let mut notes = std::mem::take(&mut self.failed_copies);
+        let mut left = Vec::new();
         for u in &self.uploads {
-            u.abandon.store(true, Ordering::SeqCst);
+            if !u.abandon.swap(true, Ordering::SeqCst) {
+                left.push(fail_glue::unfinished_upload(
+                    &u.name, &u.session, &u.remote, &u.local,
+                ));
+            }
             notes.push(crate::tr!(
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}",
@@ -12019,6 +12030,9 @@ impl App {
                 crate::search_view::clean(&u.session.target.host),
                 crate::search_view::clean(&u.remote.display().to_string())
             ));
+        }
+        for failure in &left {
+            self.record_failure(failure);
         }
         UploadReport {
             failed: !notes.is_empty(),
@@ -14376,7 +14390,11 @@ impl App {
                         .note(crate::i18n::t(
                             "일부는 이미 지워졌을 수 있음",
                             "Part of it may already be deleted",
-                        )),
+                        ))
+                        .on(self.panels[panel]
+                            .location
+                            .session()
+                            .map(|s| s.name.clone())),
                     );
                 }
                 self.status = Some(match res {
@@ -14960,7 +14978,7 @@ impl App {
         self.reload_both();
         let label = self.queue.get(job.id).map_or("", |j| j.meta.kind.label());
         if let Some(failure) = fail_glue::job_failure(job.kind, label, &report, &status) {
-            self.tell_failure(failure);
+            self.tell_failure(failure.on(host));
         }
         self.status = Some(status);
         self.pump_queue();
@@ -14989,6 +15007,12 @@ impl App {
     /// The windows that have the screen or the keyboard, a bit for each. The
     /// lowest bits are the full screen views, in the order of [`view_name`].
     fn windows_in_the_way(&self) -> u32 {
+        self.windows_but_git() | u32::from(self.git_full()) << GIT_WINDOW
+    }
+
+    /// [`Self::windows_in_the_way`] without the Git pane in full screen: what
+    /// is in the way of the pane itself.
+    fn windows_but_git(&self) -> u32 {
         [
             self.follow_full(),
             self.du_full(),
@@ -15019,7 +15043,6 @@ impl App {
             self.server_ui.form.is_some(),
             self.cron_form.is_some(),
             self.cron_full(),
-            self.git_full(),
         ]
         .iter()
         .rev()
@@ -50929,6 +50952,13 @@ mod tests {
             press_mods(app, KeyCode::Char('b'), ALT);
         }
 
+        /// The count was started. It may be over in the very tick that started
+        /// it, so `running` alone does not tell.
+        fn du_started(app: &App) -> bool {
+            let pane = app.du.as_ref().expect("opened");
+            pane.running() || !pane.rows().is_empty()
+        }
+
         fn settle_du(app: &mut App) {
             let start = Instant::now();
             while app.du.as_ref().is_some_and(DuPane::running) {
@@ -51036,10 +51066,13 @@ mod tests {
             }
             assert_eq!(app.props.counting_workers(), crate::du_view::MAX_LIVE);
             open(&mut app);
-            assert!(!app.du.as_ref().expect("opened").running());
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(release);
             let start = Instant::now();
-            while !app.du.as_ref().unwrap().running() {
+            while !du_started(&app) {
                 assert!(start.elapsed() < Duration::from_secs(20), "still waiting");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -51057,10 +51090,13 @@ mod tests {
                 app.props.count_threads.add(Arc::downgrade(token));
             }
             open(&mut app);
-            assert!(!app.du.as_ref().expect("opened").running());
+            for _ in 0..5 {
+                assert!(!du_started(&app), "it did not wait");
+                app.tick();
+            }
             drop(held);
             app.tick();
-            assert!(app.du.as_ref().unwrap().running());
+            assert!(du_started(&app));
             settle_du(&mut app);
         }
 

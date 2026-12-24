@@ -80,9 +80,12 @@ fn on(app: &mut App, row: &str) {
 /// Tab on the row and wait for its actions.
 #[track_caller]
 fn actions(app: &mut App) -> Vec<String> {
-    let list = items(app);
     press(app, KeyCode::Tab);
-    until(app, |a| items(a) != list);
+    // (the list itself may still change meanwhile: the drives come late)
+    until(app, |a| {
+        let kind = a.menu.as_ref().map(|m| &m.kind);
+        matches!(kind, Some(MenuKind::ServerActions { .. }))
+    });
     items(app)
 }
 

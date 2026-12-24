@@ -145,6 +145,9 @@ impl App {
             Step::Stay => self.leader = Some((ctx, nav)),
             Step::Run(cmd) => {
                 self.run_leader(ctx, cmd);
+                if let Some(pane) = self.git.as_mut() {
+                    pane.asked_by = Some(key.code);
+                }
                 self.guard_new_question(key.code);
             }
             Step::Close => {}

@@ -17,8 +17,82 @@ impl App {
     /// Every failure that gets a box comes through here. The status line is
     /// the caller's, as before.
     pub(super) fn tell_failure(&mut self, failure: Failure) {
+        self.record_failure(&failure);
         let now = (self.mono)();
         self.fail_box.push(failure, now);
+    }
+
+    /// The line of [`crate::failure_log`]; not while the settings that may
+    /// turn it off are unread.
+    pub(super) fn record_failure(&mut self, failure: &Failure) {
+        if self.settings.failure_log
+            && !self.start.settings
+            && let Some(dir) = &self.config_dir
+        {
+            self.failure_log.record(dir, failure);
+        }
+    }
+
+    /// The name of job `id` and the server it read from.
+    fn job_named(&self, id: JobId) -> (&str, Option<String>) {
+        self.queue.get(id).map_or_else(
+            || (crate::i18n::t("파일 작업", "File job"), None),
+            |j| (j.meta.kind.label(), j.meta.host.clone()),
+        )
+    }
+
+    /// The record of a job whose end only the terminal is told as hdir
+    /// quits; `clean` as [`App::quit_job`] takes it.
+    pub(super) fn record_quit_job(
+        &mut self,
+        (id, kind): (JobId, JobKind),
+        report: &OpReport,
+        clean: bool,
+    ) {
+        if clean && report.warnings.is_empty() {
+            return;
+        }
+        let status = match kind {
+            JobKind::Delete => delete_summary(report),
+            _ => job_summary(kind, report),
+        };
+        let (label, host) = self.job_named(id);
+        if let Some(failure) = job_failure(kind, label, report, &status) {
+            self.record_failure(&failure.on(host));
+        }
+    }
+
+    /// The same for a job that did not stop in time.
+    pub(super) fn record_quit_running(&mut self, id: JobId, why: &str) {
+        let (label, host) = self.job_named(id);
+        let title = crate::tr!("{label} 실패", "{label} failed");
+        self.record_failure(&Failure::new(title, why, Vec::new()).on(host));
+    }
+
+    /// What else the end of hdir says went wrong.
+    pub(super) fn record_ending(&mut self, problems: Vec<String>) {
+        if problems.is_empty() {
+            return;
+        }
+        let n = problems.len();
+        self.record_failure(&Failure::new(
+            crate::i18n::t("종료하며 실패", "Failed while quitting"),
+            crate::tr!("{n}건", "{n} reported"),
+            problems,
+        ));
+    }
+
+    /// Wait (at most `max`) for the failures to be written.
+    pub fn flush_failure_log(&self, max: Duration) -> bool {
+        self.failure_log.flush(max)
+    }
+
+    /// [`Self::tell_not_started`] for what is no command line: a file, a
+    /// container or a server.
+    pub(super) fn tell_item_not_started(&mut self, what: &str, why: &str) {
+        let mut failure = not_started(what, why);
+        failure.command = None;
+        self.tell_failure(failure);
     }
 
     /// The box is on screen: there is one and nothing else is in front. A
@@ -105,11 +179,7 @@ impl App {
 
     /// The box for an operation on one item (`what`) that failed with `why`.
     pub(super) fn tell_item_failure(&mut self, title: &str, what: &str, why: &str) {
-        self.tell_failure(Failure::new(
-            title,
-            crate::tr!("대상: {what}", "Item: {what}"),
-            vec![why.to_string()],
-        ));
+        self.tell_failure(item_failure(title, what, why));
     }
 
     /// A login to the server of panel `idx` failed with `why`; one the user
@@ -119,11 +189,8 @@ impl App {
             return;
         }
         let host = self.connect_host[idx].clone();
-        self.tell_item_failure(
-            crate::i18n::t("서버 연결 실패", "Connection failed"),
-            &host,
-            why,
-        );
+        let title = crate::i18n::t("서버 연결 실패", "Connection failed");
+        self.tell_failure(item_failure(title, &host, why).on(Some(host.clone())));
     }
 
     /// An editor or program that could not be started.
@@ -150,6 +217,31 @@ impl App {
     }
 }
 
+/// The title of a box about permissions, owners and links.
+pub(super) fn perm_failed_title() -> &'static str {
+    crate::i18n::t("권한·소유자·링크 작업 실패", "Permission/owner/link failed")
+}
+
+/// An upload still running when hdir gives up on it.
+pub(super) fn unfinished_upload(
+    name: &str,
+    session: &RemoteSession,
+    remote: &Path,
+    local: &Path,
+) -> Failure {
+    let details = vec![
+        crate::tr!("편집한 복사본: {}", "Edited copy: {}", local.display()),
+        crate::tr!(
+            "원격 대상: {}:{}",
+            "Remote target: {}:{}",
+            session.target.host,
+            remote.display()
+        ),
+    ];
+    let title = crate::i18n::t("업로드가 끝나지 않음", "Upload not finished");
+    Failure::new(title, name, details).on(Some(session.name.clone()))
+}
+
 /// Item lines printed at exit, bounded.
 pub(super) fn say_rows<'a>(err: &mut dyn std::io::Write, rows: impl Iterator<Item = &'a str>) {
     let mut more = 0;
@@ -165,12 +257,22 @@ pub(super) fn say_rows<'a>(err: &mut dyn std::io::Write, rows: impl Iterator<Ite
     }
 }
 
-fn not_started(what: &str, why: &str) -> Failure {
+fn item_failure(title: &str, what: &str, why: &str) -> Failure {
     Failure::new(
-        crate::i18n::t("프로그램 실행 실패", "Program not started"),
+        title,
         crate::tr!("대상: {what}", "Item: {what}"),
         vec![why.to_string()],
     )
+}
+
+fn not_started(what: &str, why: &str) -> Failure {
+    let mut failure = Failure::new(
+        crate::i18n::t("프로그램 실행 실패", "Program not started"),
+        crate::tr!("대상: {what}", "Item: {what}"),
+        vec![why.to_string()],
+    );
+    failure.command = Some(what.to_string());
+    failure
 }
 
 /// [`App::tell_not_started`] from a thread.
@@ -625,5 +727,221 @@ mod tests {
         settle(&mut app);
         let f = app.fail_box.waiting().next().expect("a box");
         assert_eq!(f.details.len(), 2, "{f:?}");
+    }
+
+    // ---- the record (HDIR-342) ----
+
+    /// An app given a config folder, and that folder.
+    fn recording() -> (TempDir, TempDir, App) {
+        let (tmp, mut app) = app();
+        let cfg = tempfile::tempdir().unwrap();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        app.mono = mono;
+        (tmp, cfg, app)
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    fn recorded(app: &App, cfg: &TempDir) -> Vec<crate::failure_log::Entry> {
+        assert!(app.flush_failure_log(LONG));
+        crate::failure_log::read(cfg.path())
+    }
+
+    #[test]
+    fn a_failure_box_is_recorded() {
+        let (_t, cfg, mut app) = recording();
+        fail_mkdir(&mut app);
+        let got = recorded(&app, &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].title.contains("실패") && got[0].program == "hdir");
+        assert!(format!("{:?}", got[0]).contains("adir"));
+    }
+
+    #[test]
+    fn nothing_is_recorded_when_it_is_off_or_the_settings_are_not_read() {
+        let (_t, cfg, mut app) = recording();
+        app.settings.failure_log = false;
+        fail_mkdir(&mut app);
+        assert_eq!(recorded(&app, &cfg), []);
+        app.settings.failure_log = true;
+        app.start.settings = true;
+        app.tell_failure(Failure::new("t", "s", vec![]));
+        assert_eq!(recorded(&app, &cfg), []);
+        assert!(!crate::failure_log::folder(cfg.path()).exists());
+    }
+
+    #[test]
+    fn a_program_that_did_not_start_is_recorded_without_its_arguments() {
+        let (_t, cfg, mut app) = recording();
+        app.tell_not_started("sshpass -p s3cret ssh 'a b'", "no such file");
+        app.tell_not_started("TOKEN=s3cret run", "TOKEN=s3cret run: no");
+        let noted = std::sync::Mutex::new(Vec::new());
+        note_not_started(&noted, "tool --key s3cret", "no");
+        app.launch_failures = Arc::new(noted);
+        app.take_launch_failures();
+        app.tell_item_not_started("계획 문서 = 1.txt", "no");
+        let got: Vec<_> = recorded(&app, &cfg)
+            .into_iter()
+            .map(|e| (e.summary, e.details.join("|")))
+            .collect();
+        let want = [
+            ("대상: 계획 문서 = 1.txt", "no"),
+            ("대상: tool", "no"),
+            ("대상: ?", "?: no"),
+            ("대상: sshpass", "no such file"),
+        ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        // the box is as before
+        let first = app.fail_box.waiting().next().unwrap();
+        assert!(first.summary.contains("s3cret"), "{first:?}");
+    }
+
+    #[test]
+    fn a_connection_failure_names_the_server() {
+        let (_t, cfg, mut app) = recording();
+        app.connect_host[0] = "서버.example".into();
+        app.tell_connect_failure(0, "refused");
+        assert_eq!(
+            recorded(&app, &cfg)[0].server.as_deref(),
+            Some("서버.example")
+        );
+    }
+
+    #[test]
+    fn a_failure_just_before_the_end_is_written() {
+        let (_t, cfg, mut app) = recording();
+        app.tell_failure(Failure::new("마지막", "s", vec![]));
+        app.terminate();
+        assert_eq!(crate::startup::finish(&mut app, None, Ok(())), 0);
+        // (the end does not wait for a slow disk: the test does)
+        assert!(app.flush_failure_log(LONG));
+        assert_eq!(crate::failure_log::read(cfg.path())[0].title, "마지막");
+    }
+
+    // ---- told on the terminal at the end ----
+
+    fn quit_and_read(app: &mut App, cfg: &TempDir) -> Vec<crate::failure_log::Entry> {
+        app.terminate();
+        app.quit_jobs(LONG, &mut Vec::new());
+        recorded(app, cfg)
+    }
+
+    fn copy_job(app: &mut App, src: PathBuf, dest: PathBuf) {
+        let handle = crate::job::JobHandle::spawn(crate::job::JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![src],
+            dest_dir: dest,
+        });
+        app.job = Some(RunningJob {
+            handle,
+            view: ProgressView::new(JobKind::Copy),
+            kind: JobKind::Copy,
+            id: 0,
+            cancelling: false,
+            src_panel: 0,
+            src_cwd: PathBuf::new(),
+            src_server: None,
+        });
+        let start = Instant::now();
+        while !app.job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_job_that_failed_as_hdir_ends_is_recorded_once() {
+        let (t, cfg, mut app) = recording();
+        copy_job(&mut app, t.path().join("없는 'a'"), t.path().join("adir"));
+        let got = quit_and_read(&mut app, &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].title.contains("실패") && !got[0].details.is_empty(),
+            "{got:?}"
+        );
+
+        // one that was boxed before is not said again
+        let (t, cfg, mut app) = recording();
+        copy_job(&mut app, t.path().join("없음"), t.path().join("adir"));
+        settle(&mut app);
+        assert_eq!(quit_and_read(&mut app, &cfg).len(), 1);
+    }
+
+    #[test]
+    fn a_job_that_ended_well_as_hdir_ends_is_not_recorded() {
+        let (t, cfg, mut app) = recording();
+        copy_job(
+            &mut app,
+            t.path().join("한글 it's.txt"),
+            t.path().join("adir"),
+        );
+        assert_eq!(quit_and_read(&mut app, &cfg), []);
+    }
+
+    #[test]
+    fn a_job_that_does_not_stop_is_recorded() {
+        let (t, cfg, mut app) = recording();
+        let root = crate::platform::canonicalize(t.path()).unwrap();
+        let path = root.join("한글 it's.txt");
+        let target = crate::permdel::Target {
+            kind: crate::permdel::Kind::File,
+            record: crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok(),
+            listing_stale: false,
+            path,
+        };
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let (held, inside) = (Arc::clone(&release), Arc::clone(&entered));
+        app.perm_delete_hook = Some(Arc::new(move |_| {
+            inside.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            while !held.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+        app.run_permanent_delete(vec![target], &[]);
+        // told to stop only once it is held: it could stop before that
+        let start = Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(60), "never began");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.terminate();
+        app.quit_job(Duration::ZERO, &mut Vec::new());
+        release.store(true, Ordering::SeqCst);
+        let got = recorded(&app, &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].summary.contains("영구 삭제가 아직"), "{got:?}");
+    }
+
+    #[test]
+    fn what_else_the_end_says_on_the_terminal_is_recorded() {
+        let (_t, cfg, mut app) = recording();
+        app.spawn_perm("…".into(), "chmod".into(), |_| Err("거부 a b".into()));
+        app.quit_problems.push("휴지통 실패 x".into());
+        let got = quit_and_read(&mut app, &cfg);
+        let text = format!("{got:?}");
+        assert_eq!(got.len(), 2, "{text}");
+        assert!(
+            text.contains("거부 a b") && text.contains("휴지통 실패 x"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_upload_left_unfinished_is_recorded_once() {
+        let (_t, cfg, mut app) = recording();
+        app.upload_that_ends_after(Duration::from_secs(3600));
+        app.terminate();
+        for _ in 0..2 {
+            app.quit_uploads(Duration::from_millis(30), &mut || None, &mut Vec::new());
+        }
+        let got = recorded(&app, &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].server.is_some() && got[0].summary == "a b.txt",
+            "{got:?}"
+        );
+        assert!(format!("{got:?}").contains("/srv/a b.txt"));
     }
 }

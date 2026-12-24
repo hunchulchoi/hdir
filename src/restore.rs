@@ -487,7 +487,7 @@ pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
     }
 }
 
-fn sweep_folder(dir: &Path, of: &str, now: std::time::SystemTime) {
+pub(crate) fn sweep_folder(dir: &Path, of: &str, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
