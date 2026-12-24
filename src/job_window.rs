@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 /// Lines kept, on the worker's side and in the window.
@@ -23,6 +24,8 @@ pub enum Mark {
     Done,
     Skipped,
     Failed,
+    /// A folder whose new files may not be on the disk.
+    Unsure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +79,85 @@ impl Sink {
     #[cfg(test)]
     pub fn stop(&self) {
         self.off.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The longest time left that is shown: 99 hours.
+const MAX_LEFT: f64 = 99.0 * 3600.0;
+
+/// The pace of a job so far: what a byte costs and what a file costs, learned
+/// from how long the stretches between drawings took. By bytes alone the time
+/// left stood still with thousands of small files to go.
+#[derive(Debug, Default)]
+pub struct Pace {
+    /// `[seconds, bytes, files]` at the last sample.
+    last: [f64; 3],
+    /// Sums of products over the stretches, of the same three.
+    sums: [[f64; 3]; 3],
+}
+
+impl Pace {
+    /// The job has done `bytes` and `files` after `busy`.
+    pub fn note(&mut self, busy: Duration, bytes: u64, files: u64) {
+        let now = [busy.as_secs_f64(), bytes as f64, files as f64];
+        if now[0] - self.last[0] >= 1.0 {
+            self.sums = self.with(now);
+            self.last = now;
+        }
+    }
+
+    /// The sums with the stretch from the last sample to `now`.
+    fn with(&self, now: [f64; 3]) -> [[f64; 3]; 3] {
+        let mut sums = self.sums;
+        for (i, row) in sums.iter_mut().enumerate() {
+            for (j, sum) in row.iter_mut().enumerate() {
+                *sum += (now[i] - self.last[i]) * (now[j] - self.last[j]);
+            }
+        }
+        sums
+    }
+
+    /// Seconds left after `busy`, with `(bytes, files)` done and left.
+    ///
+    /// Fits `time = a * bytes + b * files` to the stretches, in units of the
+    /// whole so far. A weak pull towards "half each" decides when they all
+    /// had the same mix and the two cannot be told apart.
+    pub fn left(&self, busy: Duration, done: (u64, u64), left: (u64, u64)) -> Option<u64> {
+        let now = [busy.as_secs_f64(), done.0 as f64, done.1 as f64];
+        let [t, bytes, files] = now;
+        if t <= 0.0 || (bytes == 0.0 && files == 0.0) || left == (0, 0) {
+            return None;
+        }
+        let s = self.with(now);
+        let unit = |i: usize, j: usize| {
+            let scale = now[i] * now[j];
+            if scale > 0.0 { s[i][j] / scale } else { 0.0 }
+        };
+        let (bb, bf, ff) = (unit(1, 1), unit(1, 2), unit(2, 2));
+        let (bt, ft) = (unit(1, 0), unit(2, 0));
+        let (a, b) = if bytes == 0.0 {
+            (0.0, 1.0)
+        } else if files == 0.0 {
+            (1.0, 0.0)
+        } else {
+            let pull = 0.001 * (bb + ff) / 2.0;
+            let (bb, ff) = (bb + pull, ff + pull);
+            let (bt, ft) = (bt + pull / 2.0, ft + pull / 2.0);
+            let det = bb * ff - bf * bf;
+            let (a, b) = ((bt * ff - ft * bf) / det, (ft * bb - bt * bf) / det);
+            // neither costs less than nothing
+            if a < 0.0 {
+                (0.0, (ft / ff).max(0.0))
+            } else if b < 0.0 {
+                ((bt / bb).max(0.0), 0.0)
+            } else {
+                (a, b)
+            }
+        };
+        let part = |left: u64, done: f64| if done > 0.0 { left as f64 / done } else { 0.0 };
+        let secs = t * (a * part(left.0, bytes) + b * part(left.1, files));
+        // past all reason: nothing is said
+        (secs.is_finite() && secs <= MAX_LEFT).then(|| secs.ceil().max(1.0) as u64)
     }
 }
 
@@ -346,6 +428,10 @@ fn log_line(line: &Line, done: &str, width: usize, base: Style, theme: &Theme) -
             crate::i18n::t("건너뜀", "skipped").to_string(),
             base.fg(theme.hidden),
         ),
+        Mark::Unsure => (
+            crate::i18n::t("디스크에 없을 수 있음", "may not be on disk").to_string(),
+            base.fg(theme.error),
+        ),
         Mark::Failed => (
             crate::i18n::t("실패", "failed").to_string(),
             base.fg(theme.error),
@@ -525,6 +611,65 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::fs;
     use std::time::{Duration, Instant};
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn about(got: Option<u64>, want: u64) {
+        let got = got.expect("a time");
+        assert!(
+            got.abs_diff(want) * 5 <= want,
+            "{got} s, expected about {want} s"
+        );
+    }
+
+    #[test]
+    fn many_small_files_left_take_their_time_though_their_bytes_are_nothing() {
+        let mut p = Pace::default();
+        p.note(secs(10), 1 << 30, 1);
+        p.note(secs(20), (1 << 30) + 5000, 1001);
+        about(
+            p.left(secs(20), ((1 << 30) + 5000, 1001), (20_000, 4000)),
+            40,
+        );
+    }
+
+    #[test]
+    fn a_big_file_after_many_small_ones_goes_by_its_bytes() {
+        let mut p = Pace::default();
+        p.note(secs(10), 1 << 20, 1000);
+        p.note(secs(20), (1 << 30) + (1 << 20), 1001);
+        about(
+            p.left(secs(20), ((1 << 30) + (1 << 20), 1001), (1 << 30, 1)),
+            10,
+        );
+    }
+
+    #[test]
+    fn the_same_mix_takes_the_same_time() {
+        let p = Pace::default();
+        about(p.left(secs(10), (100 << 20, 100), (200 << 20, 200)), 20);
+        // empty files: by the files alone
+        about(p.left(secs(10), (0, 100), (0, 300)), 30);
+        about(p.left(secs(10), (1000, 0), (3000, 0)), 30);
+    }
+
+    #[test]
+    fn a_time_past_all_reason_is_not_shown() {
+        let p = Pace::default();
+        assert_eq!(p.left(secs(10), (1, 1), (u64::MAX, 0)), None);
+        assert_eq!(p.left(secs(3600), (0, 1), (0, 100)), None);
+        assert_eq!(p.left(secs(3600), (0, 1), (0, 99)), Some(356_400));
+    }
+
+    #[test]
+    fn nothing_to_go_by_or_nothing_left_gives_no_time() {
+        let p = Pace::default();
+        assert_eq!(p.left(secs(10), (0, 0), (5, 5)), None);
+        assert_eq!(p.left(secs(10), (5, 5), (0, 0)), None);
+        assert_eq!(p.left(secs(0), (5, 5), (5, 5)), None);
+    }
 
     fn run(spec: JobSpec) -> (Batch, crate::fs_ops::OpReport) {
         let h = JobHandle::spawn(spec);
