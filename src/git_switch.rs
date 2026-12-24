@@ -563,8 +563,8 @@ mod tests {
     fn a_branch_of_a_remote_gets_one_that_follows_it() {
         let Some(tmp) = two() else { return };
         let d = tmp.path();
-        for remote in ["up", "up/stream"] {
-            let fetch = format!("+refs/heads/*:refs/remotes/{remote}/*");
+        for (remote, what) in [("up", "main"), ("up/stream", "*")] {
+            let fetch = format!("+refs/heads/{what}:refs/remotes/{remote}/{what}");
             git(d, &["config", &format!("remote.{remote}.url"), "/none"]);
             git(d, &["config", &format!("remote.{remote}.fetch"), &fetch]);
         }

@@ -221,14 +221,21 @@ fn nothing_else_in_the_pane_changes_the_repository() {
         press(&mut app, KeyCode::Char(list));
         loaded(&mut app);
         // (in the changes `t` and `a` do: here no git writes)
-        // (and `c` opens a form in the changes)
-        let keys = if list == 'g' { "tadwm " } else { "tcadwm " };
+        // (`c` opens a form in the changes, `a` a question in the branches)
+        let keys = match list {
+            'g' => "tadwm ",
+            'b' => "tcdwm ",
+            _ => "tcadwm ",
+        };
         for c in keys.chars() {
             press(&mut app, KeyCode::Char(c));
             assert!(app.dialog.is_none() && app.compare.is_none(), "{list}{c}");
             assert!(app.git.is_some(), "{list}{c}");
         }
         for n in [2, 6, 7, 8] {
+            if (list, n) == ('b', 7) {
+                continue;
+            }
             press(&mut app, KeyCode::F(n));
             assert!(app.dialog.is_none(), "{list} F{n}");
         }

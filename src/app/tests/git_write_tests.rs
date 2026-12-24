@@ -1539,6 +1539,7 @@ fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
     // Hangul is told of, and does nothing
     press(&mut app, KeyCode::Char('ㅈ'));
     assert!(app.hangul_notice.is_some() && !app.git_write.running());
+    super::git_pane::later(&mut app);
     hit(&mut app, 'w');
     assert_eq!(says(&app), "전환함: other");
     assert_eq!(on(d), "other");
@@ -1566,7 +1567,7 @@ fn changes_that_would_be_overwritten_are_named() {
     wait_for(&mut app, "the box", |a| a.fail_box_visible());
     let shown = screen(&mut app, 120, 30);
     assert!(shown.contains("전환하지 못함"), "{shown}");
-    assert!(shown.contains("git stash"), "{shown}");
+    assert!(shown.contains("stash 하세요"), "{shown}");
     assert_eq!(on(d), "main");
 }
 
