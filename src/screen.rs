@@ -46,14 +46,6 @@ struct Filtered {
     matches: usize,
 }
 
-/// Result of [`filter_help`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelpFilter {
-    pub lines: Vec<String>,
-    /// Matching rows (a matching header counts as one).
-    pub matches: usize,
-}
-
 fn fold_char(c: char) -> char {
     let mut it = c.to_lowercase();
     match (it.next(), it.next()) {
@@ -84,21 +76,6 @@ pub fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// [`help_table::filter`] over plain help lines.
-pub fn filter_help(lines: &[String], query: &str) -> HelpFilter {
-    if query.is_empty() {
-        return HelpFilter {
-            lines: lines.to_vec(),
-            matches: lines.iter().filter(|l| !l.trim().is_empty()).count(),
-        };
-    }
-    let (sections, matches) = help_table::filter(&help_table::parse(lines), query);
-    HelpFilter {
-        lines: help_table::to_lines(&sections),
-        matches,
-    }
-}
-
 impl TextScreen {
     pub fn new(title: &str, lines: Vec<String>, footer: String) -> Self {
         Self {
@@ -115,27 +92,15 @@ impl TextScreen {
         }
     }
 
-    /// A help window: a box over the screen that filters as you type.
-    pub fn help(title: &str, lines: Vec<String>, footer: String) -> Self {
-        Self {
-            modal: true,
-            sections: help_table::parse(&lines),
-            ..Self::new(title, lines, footer)
-        }
-    }
-
-    /// A page of tables, as the help box (`modal`) or a full screen.
+    /// A page of tables: the help box (`modal`, a box over the screen that
+    /// filters as you type) or a full screen.
     pub fn table(title: &str, sections: Vec<Section>, footer: String, modal: bool) -> Self {
+        let lines = help_table::to_lines(&sections);
         Self {
             modal,
-            ..Self::new(title, help_table::to_lines(&sections), footer)
+            sections,
+            ..Self::new(title, lines, footer)
         }
-        .with_sections(sections)
-    }
-
-    fn with_sections(mut self, sections: Vec<Section>) -> Self {
-        self.sections = sections;
-        self
     }
 
     pub fn is_modal(&self) -> bool {
@@ -346,7 +311,7 @@ pub fn help_rect(area: Rect) -> Rect {
     crate::dialog::centered(area, w, h)
 }
 
-/// Draw a [`TextScreen::help`] as a box over whatever is already on screen.
+/// Draw a modal [`TextScreen::table`] as a box over whatever is already on screen.
 pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let rect = help_rect(frame.area());
     if rect.width == 0 || rect.height == 0 {
@@ -1153,12 +1118,6 @@ fn rule_section() -> Section {
     )
 }
 
-/// One row: the syntax padded to the key column, always with a gap.
-#[cfg(test)]
-fn rule_help_row(syntax: &str, what: &str) -> String {
-    help_table::pair_line(syntax, what)
-}
-
 fn pairs(title: &str, rows: &[(&str, &str)]) -> Section {
     Section {
         title: title.to_string(),
@@ -1563,65 +1522,78 @@ mod tests {
 
     // ---- help modal: search ----
 
-    fn sample() -> Vec<String> {
-        [
-            "[Panel]",
-            "  F5, Alt+5                 복사",
-            "  Ctrl+G                    Go to path",
-            "",
-            "[Dialog]",
-            "  Enter                     확인",
-            "  F7                        새 폴더",
+    fn section(title: &str, rows: &[(&str, &str)]) -> Section {
+        pairs(title, rows)
+    }
+
+    fn sample() -> Vec<Section> {
+        vec![
+            section("Panel", &[("F5, Alt+5", "복사"), ("Ctrl+G", "Go to path")]),
+            section("Dialog", &[("Enter", "확인"), ("F7", "새 폴더")]),
         ]
-        .iter()
-        .map(ToString::to_string)
-        .collect()
     }
 
     fn help_screen() -> TextScreen {
-        TextScreen::help("Help", sample(), "footer".into())
+        TextScreen::table("Help", sample(), "footer".into(), true)
+    }
+
+    /// A help box of `n` notes, `row00` on.
+    fn rows_screen(n: usize) -> TextScreen {
+        let notes = Section {
+            title: String::new(),
+            rows: (0..n).map(|i| Row::Note(format!("row{i:02}"))).collect(),
+        };
+        TextScreen::table("h", vec![notes], String::new(), true)
+    }
+
+    /// The help box after typing `query`.
+    fn found(query: &str) -> TextScreen {
+        let mut s = help_screen();
+        query.chars().for_each(|c| s.type_char(c));
+        s
     }
 
     #[test]
     fn filter_keeps_the_section_header_of_each_match() {
-        let f = filter_help(&sample(), "복사");
-        assert_eq!(f.lines, vec!["[Panel]", "  F5, Alt+5                 복사"]);
-        assert_eq!(f.matches, 1);
+        let s = found("복사");
+        assert_eq!(s.shown(), ["[Panel]", "  F5, Alt+5                 복사"]);
+        assert_eq!(s.match_count(), Some(1));
     }
 
     #[test]
     fn filter_is_case_insensitive_and_matches_key_names() {
         for q in ["ctrl+g", "CTRL+G", "Ctrl+g"] {
-            let f = filter_help(&sample(), q);
-            assert_eq!(f.lines.len(), 2, "{q}");
-            assert!(f.lines[1].contains("Ctrl+G"));
+            let s = found(q);
+            assert_eq!(s.shown().len(), 2, "{q}");
+            assert!(s.shown()[1].contains("Ctrl+G"));
         }
-        let f = filter_help(&sample(), "f7");
-        assert_eq!(f.lines[0], "[Dialog]");
-        assert!(f.lines[1].contains("F7"));
+        let s = found("f7");
+        assert_eq!(s.shown()[0], "[Dialog]");
+        assert!(s.shown()[1].contains("F7"));
     }
 
     #[test]
     fn filter_separates_sections_with_a_blank_line() {
-        let f = filter_help(&sample(), "e");
-        assert!(f.lines.contains(&String::new()), "{:?}", f.lines);
-        let blank = f.lines.iter().position(String::is_empty).unwrap();
-        assert_eq!(f.lines[blank + 1], "[Dialog]");
+        let s = found("e");
+        let shown = s.shown();
+        let blank = shown.iter().position(String::is_empty).unwrap();
+        assert_eq!(shown[blank + 1], "[Dialog]", "{shown:?}");
     }
 
     #[test]
     fn filter_with_no_match_is_empty_and_an_empty_query_keeps_everything() {
-        let f = filter_help(&sample(), "zzzz");
-        assert!(f.lines.is_empty());
-        assert_eq!(f.matches, 0);
-        let all = filter_help(&sample(), "");
-        assert_eq!(all.lines, sample());
+        let mut s = found("zzzz");
+        assert!(s.shown().is_empty());
+        assert_eq!(s.match_count(), Some(0));
+        s.clear_query();
+        assert_eq!(s.shown(), help_table::to_lines(&sample()));
+        assert_eq!(s.match_count(), None);
     }
 
     #[test]
     fn a_matching_header_brings_its_whole_section() {
-        let f = filter_help(&sample(), "dialog");
-        assert_eq!(f.lines.len(), 3, "{:?}", f.lines);
+        let s = found("dialog");
+        assert_eq!(s.shown().len(), 3, "{:?}", s.shown());
     }
 
     #[test]
@@ -1643,7 +1615,7 @@ mod tests {
         assert_eq!(s.scroll, 0);
         assert_eq!(s.shown().len(), 2);
         s.backspace();
-        assert_eq!(s.shown().len(), sample().len());
+        assert_eq!(s.shown(), help_table::to_lines(&sample()));
         assert!(!s.clear_query());
         s.type_char('F');
         assert!(s.clear_query());
@@ -1652,11 +1624,7 @@ mod tests {
 
     #[test]
     fn scroll_is_clamped_after_filtering() {
-        let mut s = TextScreen::help(
-            "h",
-            (0..30).map(|i| format!("  row{i}")).collect(),
-            String::new(),
-        );
+        let mut s = rows_screen(30);
         s.rows = 5;
         s.apply(Action::End);
         assert_eq!(s.scroll, 25);
@@ -1670,9 +1638,10 @@ mod tests {
 
     #[test]
     fn plain_screens_ignore_typing() {
-        let mut s = TextScreen::new("t", sample(), String::new());
+        let lines = help_table::to_lines(&sample());
+        let mut s = TextScreen::new("t", lines.clone(), String::new());
         s.type_char('x');
-        assert_eq!(s.shown().len(), sample().len());
+        assert_eq!(s.shown(), lines);
         assert!(!s.is_modal());
     }
 
@@ -1807,11 +1776,7 @@ mod tests {
 
     #[test]
     fn the_box_scrolls_the_filtered_list_and_survives_tiny_areas() {
-        let mut s = TextScreen::help(
-            "h",
-            (0..60).map(|i| format!("  row{i:02}")).collect(),
-            String::new(),
-        );
+        let mut s = rows_screen(60);
         let buf = draw_modal(&mut s, 60, 20);
         // (under the table's top border)
         assert!(row_text(&buf, 3).contains("row00"));
@@ -1886,7 +1851,7 @@ mod en_tests {
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
                 for (syntax, what) in rule_help_rows() {
-                    let line = rule_help_row(syntax, what);
+                    let line = help_table::pair_line(syntax, what);
                     let rest = line.strip_prefix(&format!("  {syntax}")).unwrap();
                     assert!(rest.starts_with(' '), "{line:?}");
                     assert!(rest.ends_with(what) && !rest.trim_start().is_empty());

@@ -146,16 +146,13 @@ fn parse_line(source: &Source, line: &str, out: &mut Vec<Row>) {
             }
             out.extend(entries.iter().map(|(k, text)| pair(&k.to_string(), text)));
         }
-        Source::Other => match body.split_once("  ") {
-            Some((key, text)) if !key.is_empty() => out.push(pair(key, text.trim_start())),
-            _ => out.push(note()),
-        },
+        Source::Other => out.push(note()),
     }
 }
 
-/// Sections from plain help lines: `[name]` headers, then the lines of each.
-/// Meant for the leader menu's strings; the other pages give their pairs as
-/// data.
+/// Sections from the leader menu's help lines: `[name]` headers, then the
+/// lines of each. A line of another kind is a note; the other pages give
+/// their pairs as data.
 pub fn parse(lines: &[String]) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
     let mut source = Source::Other;
@@ -321,9 +318,16 @@ impl Shape {
         };
         let key_long = pairs().map(|p| p.0).max().unwrap_or(0).max(1);
         let text_long = pairs().map(|p| p.1).max().unwrap_or(0);
+        // no more cells side by side than some run of pairs can fill
+        let longest_run = sections
+            .iter()
+            .flat_map(|s| s.rows.split(|r| matches!(r, Row::Note(_))))
+            .map(<[Row]>::len)
+            .max()
+            .unwrap_or(0);
         // a pair takes its two cells, a blank each side of both, two borders
         let beside = key_long.min(KEY_BESIDE) + text_long.clamp(8, TEXT_BESIDE) + 6;
-        let across = ((width - 1) / beside).clamp(1, MAX_ACROSS);
+        let across = ((width - 1) / beside).min(longest_run).clamp(1, MAX_ACROSS);
         let key_w = if across > 1 {
             // wider where the meanings have room to spare
             let pair = (width - 1) / across - 6;
@@ -421,13 +425,17 @@ fn wide(shape: &Shape, text: &str, part: Part, row: usize, query: &str, out: &mu
     }
 }
 
-/// Pairs side by side, filled column by column.
+/// Pairs side by side, filled column by column; the columns differ by one
+/// row at most, so that none stays empty while there are pairs enough.
 fn cells(shape: &Shape, pairs: &[(usize, &str, &str)], query: &str, out: &mut Vec<Drawn>) {
     let across = shape.text_w.len();
-    let height = pairs.len().div_ceil(across);
-    for y in 0..height {
+    let (base, longer) = (pairs.len() / across, pairs.len() % across);
+    for y in 0..pairs.len().div_ceil(across) {
         let row: Vec<_> = (0..across)
-            .map(|x| pairs.get(x * height + y).copied())
+            .map(|x| {
+                let rows = base + usize::from(x < longer);
+                (y < rows).then(|| pairs[x * base + x.min(longer) + y])
+            })
             .collect();
         // each cell's text, its lines and its matches
         let contents: Vec<_> = row
@@ -758,6 +766,45 @@ mod tests {
         assert!(texts(&layout(&src, 128, ""))[1].contains(keys));
     }
 
+    /// Columns of the cells of the pair lines, and which of them have text.
+    fn filled(lines: &[String]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::new();
+        for l in lines.iter().filter(|l| l.starts_with('│')) {
+            let cells: Vec<&str> = l.trim_matches('│').split('│').collect();
+            if cells.len() > 1 {
+                out.resize(cells.len(), false);
+                for (used, cell) in out.iter_mut().zip(cells) {
+                    *used |= !cell.trim().is_empty();
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_search_leaves_no_column_empty() {
+        with_lang(Lang::Ko, || {
+            let (kept, _) = filter(&whole_help(), "압축");
+            let most = kept.iter().map(|s| s.rows.len()).max().unwrap();
+            let lines = texts(&layout(&kept, inner_width(163, 49), "압축"));
+            let cols = filled(&lines);
+            assert!(cols.len() / 2 <= most, "{most}: {lines:#?}");
+            assert!(cols.iter().all(|&u| u), "{lines:#?}");
+        });
+    }
+
+    #[test]
+    fn no_more_pairs_across_than_a_section_has() {
+        let of = |n: usize| {
+            let rows = (0..n).map(|i| pair("k", &i.to_string())).collect();
+            let src = [section("One", rows), section("Two", vec![pair("z", "z")])];
+            filled(&texts(&layout(&src, 128, "")))
+        };
+        for (hits, across) in [(1, 1), (2, 2), (3, 3), (4, 3), (7, 3)] {
+            assert_eq!(of(hits), vec![true; across * 2], "{hits}");
+        }
+    }
+
     #[test]
     fn pairs_fill_column_by_column_and_sections_share_a_border() {
         let src = [
@@ -800,7 +847,11 @@ mod tests {
     fn a_note_goes_across_the_table() {
         let src = [section(
             "T",
-            vec![Row::Note("plain words".into()), pair("a", "b")],
+            vec![
+                Row::Note("plain words".into()),
+                pair("a", "b"),
+                pair("c", "d"),
+            ],
         )];
         let lines = texts(&layout(&src, 40, ""));
         assert_eq!(lines[1].matches('│').count(), 2, "{lines:#?}");
