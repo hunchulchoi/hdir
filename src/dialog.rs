@@ -59,6 +59,9 @@ pub enum Dialog {
         message: Vec<String>,
         options: Vec<String>,
         selected: usize,
+        /// Option 0 is picked by `y` only, as in a red question, without
+        /// the red ([`Dialog::yes_by_y`]).
+        y_only: bool,
         /// Red style: option 0 is the destructive one. `y` only highlights
         /// it, `n` cancels, other letters put the highlight back on Cancel
         /// ([`Dialog::danger_choice`]).
@@ -168,6 +171,7 @@ impl Dialog {
             options,
             selected,
             danger: false,
+            y_only: false,
             last_key_ms: None,
             guarded: None,
             exact: Vec::new(),
@@ -186,6 +190,7 @@ impl Dialog {
             options: vec![delete.to_string(), cancel.to_string()],
             selected: 1,
             danger: true,
+            y_only: false,
             last_key_ms: None,
             guarded: None,
             exact: Vec::new(),
@@ -193,6 +198,16 @@ impl Dialog {
             cut: Vec::new(),
             spare: Vec::new(),
         }
+    }
+
+    /// The keys of a red question, without the red: no first letter picks a
+    /// button; `y` moves to option 0 (Enter then answers), `n` cancels, any
+    /// other letter moves to the last button.
+    pub fn yes_by_y(mut self) -> Self {
+        if let Dialog::Choice { y_only, .. } = &mut self {
+            *y_only = true;
+        }
+        self
     }
 
     /// The message lines at `lines` (names, paths) are cut in the middle when
@@ -340,11 +355,13 @@ impl Dialog {
                 options,
                 selected,
                 danger,
+                y_only,
                 wrap,
                 guarded,
                 ..
             } => {
                 let n = options.len();
+                let strict = *danger || *y_only;
                 // Ctrl/Alt/Super + a letter is some other command (Ctrl+Y is
                 // the compare keys), never an answer
                 let combo = key
@@ -355,13 +372,13 @@ impl Dialog {
                     // moves to the delete button (pasted text arrives as
                     // plain keys, so one letter must not delete); Enter then
                     // confirms. `n` cancels at once.
-                    KeyCode::Char(_) if *danger && combo => {}
-                    KeyCode::Char('y' | 'Y') if *danger => *selected = 0,
-                    KeyCode::Char('n' | 'N') if *danger => return DialogResult::Cancelled,
+                    KeyCode::Char(_) if strict && combo => {}
+                    KeyCode::Char('y' | 'Y') if strict => *selected = 0,
+                    KeyCode::Char('n' | 'N') if strict => return DialogResult::Cancelled,
                     // anything else typed (a letter, a space, a digit) puts the
                     // highlight back on Cancel: pasted text must not leave it
                     // on Delete for the Enter that ends the paste
-                    KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
+                    KeyCode::Char(_) if strict => *selected = n.saturating_sub(1),
                     // Enter on Delete right after other keys is a paste or a
                     // held key, not a decision: it changes nothing
                     KeyCode::Enter
@@ -905,6 +922,15 @@ fn plain_plan(
     base: Style,
     colors: &Colors,
 ) -> (u16, Vec<Line<'static>>) {
+    // a question answered by `y` says its keys, as a red one does
+    let hints = match dialog {
+        Dialog::Choice {
+            options,
+            y_only: true,
+            ..
+        } => Some(danger_hints(options.first().map_or("", String::as_str))),
+        _ => None,
+    };
     let title_w = match dialog {
         Dialog::Input { title, .. }
         | Dialog::Choice { title, .. }
@@ -927,7 +953,8 @@ fn plain_plan(
                 .max(buttons)
         }
     }
-    .max(title_w);
+    .max(title_w)
+    .max(hints.as_ref().map_or(0, |h| h[0].width()));
     let max_w = (area.width as usize).saturating_sub(4);
     let box_w = (content_w + 4).max(40).min(max_w) as u16;
     let inner_w = (box_w as usize).saturating_sub(4);
@@ -1007,6 +1034,12 @@ fn plain_plan(
             .map(|m| Line::styled(m.clone(), base))
             .chain([Line::styled("", base)])
             .chain(buttons_lines(options, *selected, base, inner_w, colors))
+            .chain(
+                hints
+                    .iter()
+                    .filter_map(|h| h.iter().find(|h| h.width() <= inner_w))
+                    .flat_map(|h| [Line::styled("", base), Line::styled(h.clone(), base)]),
+            )
             .collect(),
     };
     (box_w, lines)
