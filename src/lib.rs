@@ -19,6 +19,8 @@ pub mod clock;
 pub mod cloud;
 pub mod cmdline;
 pub mod compare_view;
+pub mod complete;
+pub mod complete_run;
 pub mod config;
 pub mod cron;
 pub mod cron_run;

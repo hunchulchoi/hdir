@@ -2328,6 +2328,8 @@ pub struct App {
     /// The open quick-filter input (it edits the active panel's filter).
     pub filter_input: Option<FilterInput>,
     pub cmd_history: History,
+    /// Tab in the command line.
+    pub complete: complete_glue::Completion,
     pending_shell: Option<ShellJob>,
     /// A system monitor (btop, htop, top) waits for the terminal.
     pending_monitor: Option<MonitorJob>,
@@ -2890,6 +2892,7 @@ impl App {
             filter_input: None,
             rename: None,
             cmd_history: History::default(),
+            complete: complete_glue::Completion::new(std::env::var_os("PATH")),
             pending_shell: None,
             pending_monitor: None,
             monitor_env: crate::sysmon::Env::system(),
@@ -8489,6 +8492,9 @@ impl App {
     }
 
     fn handle_cmdline_key(&mut self, key: KeyEvent) {
+        if self.complete_key(key) {
+            return;
+        }
         let Some(line) = self.cmdline.as_mut() else {
             return;
         };
@@ -14374,6 +14380,7 @@ impl App {
             | self.tick_cleanup()
             | self.tick_update()
             | self.tick_hints()
+            | self.tick_complete()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
@@ -17747,6 +17754,7 @@ impl App {
             );
             crate::palette::render(frame, p, &self.theme, &hint);
         }
+        self.draw_completion(frame);
         self.draw_job_window(frame);
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
@@ -18193,6 +18201,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
 }
 
 mod cleanup_glue;
+mod complete_glue;
 mod docker_glue;
 mod fail_glue;
 mod fetch_glue;
