@@ -286,9 +286,12 @@ fn rule(
         let mut spans = vec![(format!("{}─ ", ends.0), Part::Frame)];
         let hits = match_ranges(title, query);
         marked(&mut spans, title, (0, title.len()), &hits, Part::Title);
-        // `┌─ ` before the name, a blank after it
-        let rest: String = line[title.width() + 4..].iter().collect();
-        spans.push((format!(" {rest}"), Part::Frame));
+        // `┌─ ` before the name; a blank after it, unless a border is there
+        let after = title.width() + 3;
+        if line[after] == '─' {
+            line[after] = ' ';
+        }
+        spans.push((line[after..].iter().collect(), Part::Frame));
         spans
     };
     Drawn {
@@ -442,6 +445,8 @@ pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
         let below = matches!(blocks.first(), Some(Block::Cells(_)));
         let title = if fits { s.title.as_str() } else { "" };
         out.push(rule(&shape, ends, above, below, title, query));
+        // a section without rows leaves nothing for the next rule to join
+        above = false;
         let mut before: Option<&Block> = None;
         for block in &blocks {
             let is_cells = matches!(block, Block::Cells(_));
@@ -606,7 +611,11 @@ mod tests {
         let mut at = 0;
         for sec in src {
             assert!(is_rule(&lines[at]), "{:?}", lines[at]);
-            let inset = lines[at].contains(&format!("─ {} ", sec.title));
+            // after the name: a blank, or the border that stands there
+            let inset = !sec.title.is_empty()
+                && lines[at]
+                    .split_once(&format!("─ {}", sec.title))
+                    .is_some_and(|(_, rest)| rest.starts_with([' ', '┬', '┼', '┴']));
             at += 1;
             // whether what was last read goes across the table
             let mut wide = None;
@@ -1114,6 +1123,219 @@ mod tests {
             assert_eq!(!bottom.contains('/'), want.len() <= body.len());
             s.apply(Action::End);
             assert_eq!(s.scroll, want.len().saturating_sub(body.len()));
+        });
+    }
+
+    /// Every rule of a drawn table page has a junction exactly where a
+    /// vertical line of the line above or below meets it; only the columns of
+    /// its own section name are exempt.
+    fn joined(lines: &[Drawn], what: &str) {
+        // a character a column, a wide one followed by fillers
+        let grid: Vec<Vec<char>> = lines
+            .iter()
+            .map(|l| {
+                text_of(l)
+                    .chars()
+                    .flat_map(|c| {
+                        let w = UnicodeWidthStr::width(c.to_string().as_str());
+                        std::iter::once(c).chain(std::iter::repeat_n('\0', w.saturating_sub(1)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let is_rule = |l: &[char]| matches!(l.first(), Some('┌' | '├' | '└'));
+        for (i, line) in grid.iter().enumerate() {
+            if !is_rule(line) {
+                continue;
+            }
+            let mut named = Vec::new();
+            let mut x = 0;
+            for (text, part) in &lines[i].spans {
+                if matches!(part, Part::Title | Part::Hit) {
+                    named.extend(x..x + text.width());
+                }
+                x += text.width();
+            }
+            let bar = |j: Option<usize>, x: usize| {
+                j.and_then(|j| grid.get(j))
+                    .is_some_and(|l| !is_rule(l) && l[x] == '│')
+            };
+            for x in (1..line.len() - 1).filter(|x| !named.contains(x)) {
+                let allowed: &[char] = match (bar(i.checked_sub(1), x), bar(Some(i + 1), x)) {
+                    (true, true) => &['┼'],
+                    (true, false) => &['┴'],
+                    (false, true) => &['┬'],
+                    // `─ ` before the name and the blank after it
+                    (false, false) => &['─', ' '],
+                };
+                assert!(
+                    allowed.contains(&line[x]),
+                    "{what}: line {i} column {x}: {:?}\n{}",
+                    line[x],
+                    texts(&lines[i.saturating_sub(1)..(i + 2).min(lines.len())]).join("\n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_vertical_line_has_its_junction_and_no_junction_stands_alone() {
+        for lang in LANGS {
+            with_lang(lang, || {
+                let km = Keymap::preset("mdir").unwrap();
+                let pages = [
+                    whole_help(),
+                    page_with(&users_menu()),
+                    crate::screen::viewer_help_sections(&km, Vec::new()),
+                    crate::screen::key_settings_sections(None, false, "mdir", &km),
+                ];
+                for src in &pages {
+                    // every narrow width, then steps: the names change places
+                    for width in (MIN_TABLE..60).chain((60..=170).step_by(7)) {
+                        for query in ["", "docker", "F5", "복사", "Git", "a"] {
+                            let (kept, _) = filter(src, query);
+                            let kept = if query.is_empty() { src } else { &kept };
+                            joined(&layout(kept, width, query), &format!("{width} {query}"));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn junctions_hold_around_names_of_any_length_and_empty_sections() {
+        for len in 1..50 {
+            let name = "n".repeat(len);
+            let rows = || vec![pair("a", "b"), pair("c", "d")];
+            let src = [
+                section("One", rows()),
+                section(&name, rows()),
+                section(&name, Vec::new()),
+                section("", vec![Row::Note("words".into())]),
+                section(&name, vec![Row::Note("words".into()), pair("e", "f")]),
+                section("", Vec::new()),
+                section("Last", rows()),
+            ];
+            for width in MIN_TABLE..=100 {
+                joined(&layout(&src, width, ""), &format!("{len} at {width}"));
+            }
+        }
+    }
+
+    #[test]
+    fn at_the_narrowest_table_widths_nothing_is_lost() {
+        for lang in LANGS {
+            with_lang(lang, || {
+                for l in [Leader::default(), users_menu()] {
+                    let src = page_with(&l);
+                    for width in 30..=37 {
+                        read_back(&src, &texts(&layout(&src, width, "")));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_korean_query_splitting_the_marks_keeps_one_width() {
+        with_lang(Lang::Ko, || {
+            let src = whole_help();
+            for query in ["한", "파일 ", "동", "로 이동", "ㅎ"] {
+                let (kept, _) = filter(&src, query);
+                for width in 25..=170 {
+                    for l in layout(&kept, width, query) {
+                        assert_eq!(text_of(&l).width(), width, "{query:?} {width} {l:?}");
+                    }
+                }
+            }
+            // one that has to be split over two lines
+            let src = [section("T", vec![pair("k", &"가나다라 ".repeat(12))])];
+            for width in 30..=60 {
+                let d = layout(&src, width, "라 가나");
+                assert!(d.iter().all(|l| text_of(l).width() == width), "{width}");
+                assert!(d.iter().flat_map(|l| &l.spans).any(|s| s.1 == Part::Hit));
+            }
+        });
+    }
+
+    #[test]
+    fn a_new_width_while_searching_keeps_the_search_and_the_place() {
+        use crate::keymap::Action;
+        with_lang(Lang::En, || {
+            let mut s = screen();
+            draw(&mut s, 80, 24);
+            for c in "file".chars() {
+                s.type_char(c);
+            }
+            for _ in 0..3 {
+                s.apply(Action::PageDown);
+            }
+            let (kept, _) = filter(&whole_help(), "file");
+            let narrow = layout(&kept, inner_width(80, 24), "file");
+            let top = narrow[s.scroll].rows.clone();
+            assert!(s.scroll > 0 && !top.is_empty());
+            let (body, bottom) = draw(&mut s, 163, 20);
+            let wide = layout(&kept, inner_width(163, 20), "file");
+            assert!(wide.len() > body.len(), "{}", wide.len());
+            assert_eq!(body, texts(&wide)[s.scroll..s.scroll + body.len()]);
+            let in_view = &wide[s.scroll..s.scroll + body.len()];
+            assert!(in_view.iter().any(|l| l.rows.contains(&top[0])));
+            let at = format!(" {}/{} ", s.scroll + body.len(), wide.len());
+            assert!(bottom.contains(&at), "{at}: {bottom}");
+        });
+    }
+
+    #[test]
+    fn a_cleared_search_is_the_whole_page_from_the_top() {
+        use crate::keymap::Action;
+        with_lang(Lang::Ko, || {
+            let mut s = screen();
+            draw(&mut s, 120, 40);
+            s.type_char('복');
+            s.type_char('사');
+            s.apply(Action::End);
+            assert!(s.clear_query());
+            assert_eq!((s.scroll, s.match_count()), (0, None));
+            let (body, bottom) = draw(&mut s, 120, 40);
+            let page = texts(&layout(&whole_help(), inner_width(120, 40), ""));
+            assert_eq!(body, page[..body.len()]);
+            let at = format!(" {}/{} ", body.len(), page.len());
+            assert!(bottom.contains(&at), "{at}: {bottom}");
+        });
+    }
+
+    #[test]
+    fn scrolling_across_the_border_of_table_and_plain_list_keeps_the_row() {
+        use crate::keymap::Action;
+        with_lang(Lang::En, || {
+            // inner 30 is the narrowest table, 29 the widest plain list
+            assert_eq!((inner_width(32, 24), inner_width(31, 24)), (30, 29));
+            let mut s = screen();
+            draw(&mut s, 32, 24);
+            for _ in 0..4 {
+                s.apply(Action::PageDown);
+            }
+            let row = |s: &TextScreen, width: usize| {
+                let page = layout(&whole_help(), width, "");
+                page[s.scroll..]
+                    .iter()
+                    .flat_map(|l| l.rows.first())
+                    .next()
+                    .copied()
+                    .unwrap()
+            };
+            let top = row(&s, 30);
+            for (w, width) in [(31, 29), (32, 30), (31, 29)] {
+                let (body, _) = draw(&mut s, w, 24);
+                let page = texts(&layout(&whole_help(), width, ""));
+                let want = &page[s.scroll..s.scroll + body.len()];
+                let squeezed = |v: &[String]| v.iter().map(|l| squeeze(l)).collect::<Vec<_>>();
+                assert_eq!(squeezed(&body), squeezed(want), "{width}");
+                assert_eq!(row(&s, width), top, "{width}");
+                s.apply(Action::CursorDown);
+                s.apply(Action::CursorUp);
+            }
         });
     }
 }

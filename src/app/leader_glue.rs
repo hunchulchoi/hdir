@@ -295,13 +295,11 @@ impl App {
                 )
                 .into(),
             );
-            match sections.last_mut() {
-                Some(last) => last.rows.push(note),
-                None => sections.push(Section {
-                    title: String::new(),
-                    rows: vec![note],
-                }),
-            }
+            // of its own: it is not about the section before it
+            sections.push(Section {
+                title: String::new(),
+                rows: vec![note],
+            });
         }
     }
 }
