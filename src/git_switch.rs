@@ -31,6 +31,8 @@ pub struct Switched {
     pub made: bool,
     /// The commit that was left, when no branch has it.
     pub left: Option<Oid>,
+    /// Folders of the panels that this branch does not have.
+    pub gone: Vec<PathBuf>,
     /// Not all is well: a hook after it failed, git was stopped there, or it
     /// said something (a file that it could not write).
     pub ill: Option<End>,
@@ -43,6 +45,18 @@ struct Plan {
     /// The commit whose files come (a new branch here writes none).
     brings: Option<Oid>,
     args: Vec<OsString>,
+}
+
+/// The highest folder that is missing on the way to `dir`. Blocking.
+pub fn missing(dir: &Path) -> Option<PathBuf> {
+    let gone = |p: &&Path| {
+        let meta = p.symlink_metadata();
+        meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    dir.ancestors()
+        .take_while(gone)
+        .last()
+        .map(Path::to_path_buf)
 }
 
 /// Why hdir does not switch to `branch` at all.
@@ -425,6 +439,7 @@ fn after(reader: &Reader, repo: &Repo, plan: &Plan, to: &To, ran: Ran, commands:
             name: String::from_utf8_lossy(short(&plan.head)).into_owned(),
             made: !matches!(to, To::Branch(branch) if !branch.remote),
             left: None,
+            gone: Vec::new(),
             ill,
         })),
     }
@@ -494,6 +509,7 @@ mod tests {
             name: name.into(),
             made,
             left: None,
+            gone: Vec::new(),
             ill: None,
         }))
     }

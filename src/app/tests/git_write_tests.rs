@@ -1507,6 +1507,7 @@ fn two_branches() -> Option<TempDir> {
     git(d, &["switch", "-q", "-c", "other"]);
     write(d, "a", "22\n");
     write(d, "there/b", "1\n");
+    write(d, "there/deep/c", "1\n");
     commit_all(d, "two");
     git(d, &["switch", "-q", "main"]);
     Some(tmp)
@@ -1547,7 +1548,7 @@ fn w_switches_to_the_branch_and_the_panel_shows_its_files() {
         screen(a, 120, 24).contains("there")
     });
     // a panel in a folder that the other branch does not have
-    app.panels[0].cwd = d.join("there");
+    app.panels[0].cwd = d.join("there/deep");
     stand_on(&mut app, "main · ");
     hit(&mut app, 'w');
     assert_eq!(on(d), "main");

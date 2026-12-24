@@ -193,6 +193,11 @@ impl App {
             .yes
             .extend(order.run.iter().map(|r| r.1.clone()));
         let (yes, folder) = (self.git_write.yes.clone(), self.config_dir.clone());
+        let here = self
+            .panels
+            .iter()
+            .filter(|p| p.location.session().is_none());
+        let shown: Vec<PathBuf> = here.map(|p| p.cwd.clone()).collect();
         Some(move |order: &Order, progress: &crate::git_do::Progress| {
             // (not kept: it is asked again the next time hdir runs)
             if let (Some(folder), Some((own, seal))) = (&folder, &order.run) {
@@ -202,7 +207,14 @@ impl App {
                 let kept = |f: &PathBuf| git_trust::load(f, Kind::Write).contains(seal);
                 yes.contains(seal) || folder.as_ref().is_some_and(kept)
             };
-            writer.carry_out(&reader, &open, order, &allowed, progress)
+            let mut end = writer.carry_out(&reader, &open, order, &allowed, progress);
+            if let End::Switched(done) = &mut end {
+                let gone = shown
+                    .iter()
+                    .filter_map(|dir| crate::git_switch::missing(dir));
+                done.gone = gone.collect();
+            }
+            end
         })
     }
 
@@ -402,6 +414,9 @@ impl App {
         {
             // the files of the panels are others now, also when git gave up
             // on the way
+            if let End::Switched(done) = &end {
+                self.follow_removed(None, &done.gone);
+            }
             self.reload_both();
         }
         let mut title = failed_title(order.verb);
