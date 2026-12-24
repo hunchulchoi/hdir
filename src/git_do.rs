@@ -137,6 +137,8 @@ pub struct Progress {
     pub stop: AtomicBool,
     /// hdir ends now: what was asked to stop has no more time.
     pub kill: AtomicBool,
+    /// Asked right before git gets the terminal; false: not any more.
+    pub ready: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     /// The last line that git or a hook wrote.
     line: Mutex<String>,
 }
@@ -188,6 +190,8 @@ impl Writer {
         let mut envs = gitstat::testgit::alone();
         // (tests read what it says)
         envs.push(("LC_ALL".into(), "C".into()));
+        // (as in a shell: no worker may hand it on)
+        envs.push(("GPG_TTY".into(), "here".into()));
         Writer {
             envs,
             grace,
@@ -288,12 +292,23 @@ impl Writer {
     /// hook may run tests.
     /// Run git with the terminal, which hdir has left, and wait for it. What
     /// it writes is seen there and not kept.
-    pub(crate) fn run_in_terminal(&self, args: &[OsString]) -> Result<Ran, RunError> {
+    pub(crate) fn run_in_terminal(
+        &self,
+        args: &[OsString],
+        progress: &Progress,
+    ) -> Result<Ran, RunError> {
         let git = (self.program.and_then(|find| find())).ok_or(RunError::Missing)?;
         let mut cmd = std::process::Command::new(git);
         cmd.args(args).envs(self.envs.iter().map(|(k, v)| (k, v)));
         for name in gitstat::LEAD_ELSEWHERE {
             cmd.env_remove(name);
+        }
+        if progress.ready.as_ref().is_some_and(|ready| !ready()) {
+            return Ok(Ran {
+                code: None,
+                said: Vec::new(),
+                stopped: true,
+            });
         }
         let ended = cmd.status().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => RunError::Missing,
@@ -302,8 +317,8 @@ impl Writer {
         Ok(Ran {
             code: ended.code(),
             said: Vec::new(),
-            // (Ctrl-C there)
-            stopped: matches!(ended.code(), None | Some(130)),
+            // (Ctrl-C there; the last is what Windows says)
+            stopped: matches!(ended.code(), None | Some(130 | -1_073_741_510)),
         })
     }
 

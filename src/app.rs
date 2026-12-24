@@ -2555,6 +2555,8 @@ pub struct App {
     /// Throws away what was typed ahead, before a password prompt, editor or
     /// program that starts long after its key.
     pub discard_input: Arc<dyn Fn() + Send + Sync>,
+    /// Was hdir, or what has its terminal, asked to end?
+    pub interrupted: fn() -> bool,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -3034,6 +3036,11 @@ impl App {
                 Arc::new(|| {})
             } else {
                 Arc::new(crate::term::discard_typed)
+            },
+            interrupted: if cfg!(test) {
+                || false
+            } else {
+                crate::term::termination_requested
             },
             cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
             cd_lookup: Arc::new(cmdline::reach),

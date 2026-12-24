@@ -186,21 +186,19 @@ impl Draft {
         // (a tab does not show in the form)
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = text.replace('\t', "    ");
-        let mut text: String = (text.chars())
+        let text: String = (text.chars())
             .filter(|c| *c == '\n' || !c.is_control())
             .collect();
-        let cut = text.len() > MOST;
-        if cut {
-            let end = (0..=MOST).rev().find(|at| text.is_char_boundary(*at));
-            text.truncate(end.unwrap_or(0));
-        }
         let mut lines = text.split_inclusive('\n');
         let title = lines.by_ref().find(|line| !line.trim().is_empty());
         let body: String = lines.collect();
-        let draft = Draft {
+        let mut draft = Draft {
             title: title.unwrap_or_default().trim().into(),
             body: body.trim_start_matches('\n').trim_end().into(),
         };
+        // (as the form counts)
+        let cut = shorten(&mut draft.title, MOST);
+        let cut = shorten(&mut draft.body, MOST - draft.title.len()) || cut;
         (draft, cut)
     }
 }
@@ -407,7 +405,7 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     let room = inside.saturating_sub(2);
     let mut notes: Vec<String> = Vec::new();
     for (text, most) in [
-        (form.error.as_deref().unwrap_or_default(), 2),
+        (form.error.as_deref().unwrap_or_default(), 3),
         (&author, 1),
         (&info, 2),
     ] {
@@ -415,8 +413,14 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
             // (its start is the name)
             notes.push(crate::ui::fit_width(&sanitize(text), room));
         } else if !text.is_empty() {
-            let lines = crate::dialog::wrap_line(&sanitize(text), room);
-            notes.extend(lines.into_iter().take(most));
+            let mut lines = crate::dialog::wrap_line(&sanitize(text), room);
+            if lines.len() > most {
+                // (the cut is seen)
+                let last = lines[most - 1..].concat();
+                lines.truncate(most - 1);
+                lines.push(crate::ui::fit_width(&last, room));
+            }
+            notes.extend(lines);
         }
     }
     // the frame, the title, the word above the text, the buttons
@@ -522,6 +526,16 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         .style(base)
         .scroll((skip as u16, 0));
     frame.render_widget(text, area);
+}
+
+/// Cut `text` to `most` bytes; true if there was more.
+fn shorten(text: &mut String, most: usize) -> bool {
+    let long = text.len() > most;
+    if long {
+        let end = (0..=most).rev().find(|at| text.is_char_boundary(*at));
+        text.truncate(end.unwrap_or(0));
+    }
+    long
 }
 
 #[cfg(test)]
@@ -664,6 +678,8 @@ mod tests {
         ] {
             assert_eq!(Draft::parse(text), (want, false), "{text:?}");
         }
+        let full = draft("t", &"x".repeat(MOST - 1));
+        assert_eq!(Draft::parse(&full.message()), (full, false));
         let (long, cut) = Draft::parse(&format!("t\n\n{}", "가".repeat(MOST)));
         assert!(cut && long.body.len() <= MOST && long.body.ends_with('가'));
     }
@@ -827,6 +843,10 @@ mod tests {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
         }
+        f.hooks = vec!["pre-commit".into(); 9];
+        let shown = drawn(&mut f, 40, 14);
+        let hooks = shown.lines().rfind(|line| line.contains("pre-commit"));
+        assert!(hooks.unwrap().contains('…'), "{shown}");
         for (w, h) in [(1, 1), (10, 3), (20, 6)] {
             drawn(&mut f, w, h);
         }

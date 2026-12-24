@@ -282,7 +282,7 @@ impl Writer {
             file.map_err(|e| Trouble::Failed(crate::tr!("임시 파일: {e}", "temporary file: {e}")))?;
         let args = args(&repo.top, &file);
         let ran = match commit.place {
-            Place::Terminal => self.run_in_terminal(&args),
+            Place::Terminal => self.run_in_terminal(&args, progress),
             _ => self.run(&args, progress),
         };
         drop(file);

@@ -30,11 +30,15 @@ pub(super) struct Writing {
     /// The commit form, over the pane.
     pub(super) form: Option<Open>,
     /// What was typed for a commit that is not made yet, by the top of the
-    /// repository. Kept while hdir runs, never written to the disk.
+    /// repository. Kept while hdir runs. (On the disk only for git and the
+    /// editor, and where [`App::run_commit_editor`] could not take it.)
     drafts: HashMap<PathBuf, Draft>,
     /// A commit that is signed, to be made once the terminal is free, and the
     /// top of its repository.
     pub(super) sign: Option<(Order, PathBuf)>,
+    /// What came of it when hdir has to end right after it, and whether all
+    /// is well: the screen never shows it.
+    last: Option<(String, bool)>,
     /// The folder of the file that an editor has the text of the form in, or
     /// is to get; it goes with this.
     pub(super) editing: Option<tempfile::TempDir>,
@@ -51,7 +55,7 @@ pub(super) struct Open {
 
 impl Writing {
     pub(super) fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.sign.is_some()
     }
 
     /// A git runs that may change the repository. (For the commit form it is
@@ -301,9 +305,17 @@ impl App {
             return;
         };
         let launcher = Arc::clone(&self.launcher);
+        let (discard, interrupted) = (Arc::clone(&self.discard_input), self.interrupted);
+        let mut progress = crate::git_do::Progress::default();
+        // what was typed while all was looked at again is no password
+        progress.ready = Some(Box::new(move || {
+            discard();
+            !interrupted()
+        }));
+        let held = crate::term::ChildInterrupts::hold();
         let mut end = None;
         let outcome = suspend(&mut || {
-            let came = work(&order, &crate::git_do::Progress::default());
+            let came = work(&order, &progress);
             // what was said there goes with the screen: let it be read
             let well = match &came {
                 End::Committed(made) => made.clean,
@@ -316,8 +328,16 @@ impl App {
             end = Some(came);
             Ok(())
         });
+        drop(held);
         match (outcome, end) {
-            (_, Some(end)) => self.git_write_ended(order, top, end),
+            (_, Some(end)) => {
+                let well = matches!(&end, End::Committed(made) if made.clean);
+                self.git_write_ended(order, top, end);
+                if interrupted() {
+                    let status = self.status.clone();
+                    self.git_write.last = status.map(|status| (status, well));
+                }
+            }
             (Err(e), None) => {
                 let why = crate::tr!("터미널 전환 실패: {e}", "Terminal not switched: {e}");
                 self.status = Some(why);
@@ -511,7 +531,10 @@ impl App {
         let Some(open) = self.git_write.form.as_mut() else {
             return;
         };
-        let before = Draft::parse(&open.form.draft().message()).0;
+        let file = dir.path().join(TEXT_FILE);
+        let given = open.form.draft().message();
+        let before = Draft::parse(&given).0;
+        let mut whole = true;
         let mut note = None;
         let text = match outcome {
             Err(e) => Err(crate::tr!(
@@ -523,7 +546,8 @@ impl App {
                 "{why}. 글은 그대로 둠",
                 "{why}. The text is as it was"
             )),
-            Ok(Ok(())) => read_text(&dir.path().join(TEXT_FILE)).map(|(draft, cut)| {
+            Ok(Ok(())) => read_text(&file).map(|(draft, cut)| {
+                whole = !cut;
                 if cut {
                     note = Some(t(
                         "64 KiB가 넘어 뒤를 잘랐음",
@@ -538,9 +562,20 @@ impl App {
                 draft
             }),
         };
+        whole &= text.is_ok();
         open.form.edited(text, now);
         if let Some(note) = note {
             open.form.error = Some(note.into());
+        }
+        // what the form does not have is not thrown away
+        if !whole && std::fs::read(&file).is_ok_and(|saved| saved != given.as_bytes()) {
+            let _ = dir.keep();
+            let why = open.form.error.take().unwrap_or_default();
+            let file = file.display();
+            open.form.error = Some(crate::tr!(
+                "{why}. 편집한 글: {file}",
+                "{why}. What was edited: {file}"
+            ));
         }
         let (top, draft) = (open.top.clone(), open.form.draft());
         self.git_write.drafts.insert(top, draft);
@@ -709,7 +744,14 @@ impl App {
     /// hdir quits: git gets to tidy up. False when it did not in time.
     pub(super) fn quit_git_write(&mut self, end: Instant, err: &mut dyn std::io::Write) -> bool {
         let Some(job) = self.git_write.job.take() else {
-            return true;
+            let last = self.git_write.last.take();
+            // (it was to be made in the terminal next)
+            let never = (self.git_write.sign.take()).map(|_| (not_made().to_string(), false));
+            let Some((text, well)) = last.or(never) else {
+                return true;
+            };
+            let _ = writeln!(err, "hdir: {text}");
+            return well;
         };
         job.stop();
         let left = end.saturating_duration_since(Instant::now());

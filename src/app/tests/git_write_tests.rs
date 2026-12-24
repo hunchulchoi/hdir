@@ -1177,12 +1177,23 @@ fn an_editor_that_failed_or_saved_no_text_changes_nothing() {
     for (bytes, end, told) in [
         (&b"other"[..], Err("code 1".into()), "code 1"),
         (&b"\xff\xfe"[..], Ok(()), "UTF-8"),
+        (&b"t\n"[..], Err("code 2".into()), "code 2"),
         (&b"t\n"[..], Ok(()), "--wait"),
     ] {
         in_the_editor(&mut app, saves(bytes, end));
         assert_eq!(text_of(&app), ("t".into(), String::new()), "{told}");
         let error = app.git_write.form.as_ref().unwrap().form.error.clone();
-        assert!(error.unwrap().contains(told), "{told}");
+        let error = error.unwrap();
+        assert!(error.contains(told), "{error}");
+        // what was written and not taken is still there
+        let kept = error
+            .split_once("편집한 글: ")
+            .map(|(_, file)| PathBuf::from(file));
+        assert_eq!(kept.is_some(), bytes != b"t\n", "{error}");
+        if let Some(file) = kept {
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
     }
 }
 
@@ -1317,6 +1328,54 @@ fn a_signature_that_fails_keeps_the_text_and_waits_for_a_key() {
     let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
     let kept = std::fs::read_to_string(kept).unwrap();
     assert!(!kept.contains("TOKEN") && !kept.contains("mine"), "{kept}");
+}
+
+/// Ctrl+C while all was looked at again: git is not started. What was typed
+/// till then is dropped, and hdir says what came of it when it has to end.
+#[test]
+fn an_interrupt_before_git_has_the_terminal_makes_no_commit() {
+    let Some((tmp, _conf, mut app)) = to_sign(SIGNS) else {
+        return;
+    };
+    app.launcher = Arc::new(NoKey(Default::default()));
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&dropped);
+    app.discard_input = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    app.interrupted = || true;
+    app.run_monitor(|f| Ok(f()));
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(subjects(tmp.path()), "one\n");
+    let mut err = Vec::new();
+    assert!(!app.quit_git_write(Instant::now(), &mut err));
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("커밋"), "{err}");
+}
+
+/// Nothing else is staged between the last question and the terminal, and
+/// who quits then is told that there is no commit.
+#[test]
+fn a_commit_that_waits_for_the_terminal_holds_up_the_next_git() {
+    let Some((tmp, _conf, mut app)) = to_sign(SIGNS) else {
+        return;
+    };
+    commit_now(&mut app);
+    done(&mut app);
+    yes(&mut app);
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    let before = short(tmp.path());
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.git_write.job.is_none());
+    assert_eq!(short(tmp.path()), before);
+    let mut err = Vec::new();
+    assert!(!app.quit_git_write(Instant::now(), &mut err));
+    assert!(!err.is_empty());
+    assert_eq!(subjects(tmp.path()), "one\n");
 }
 
 /// The window: a signer that asks nothing works, and none gets a terminal.

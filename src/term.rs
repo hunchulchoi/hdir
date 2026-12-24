@@ -349,6 +349,44 @@ pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
 
+/// While this is alive a Ctrl+C in the console is for the program that has
+/// it: Windows would end hdir too. Elsewhere [`install_signal_handlers`] does
+/// that all the time.
+pub struct ChildInterrupts(());
+
+impl ChildInterrupts {
+    pub fn hold() -> Self {
+        #[cfg(windows)]
+        // SAFETY: the function lives as long as hdir. (What children inherit
+        // is only the switch that ignores it, which this does not touch.)
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1)
+        };
+        ChildInterrupts(())
+    }
+}
+
+impl Drop for ChildInterrupts {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: as in `hold`.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 0)
+        };
+    }
+}
+
+/// Runs on a thread of its own. 1: nothing else is done about it.
+#[cfg(windows)]
+unsafe extern "system" fn on_ctrl(event: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    let interrupt = matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT);
+    if interrupt {
+        STOP_INT.store(true, Ordering::SeqCst);
+    }
+    interrupt.into()
+}
+
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
     fn enable_raw(&mut self) -> io::Result<()>;
