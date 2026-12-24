@@ -38,14 +38,35 @@
 | 관리자 | 설치됨 | 새 버전 | 검색 |
 |---|---|---|---|
 | brew | `brew info --json=v2 --installed` | `brew outdated --json=v2` | `brew search --formula`, `--cask` |
-| apt | `dpkg-query -W -f=...` | `apt-get -s upgrade`의 `Inst` 줄 | `apt-cache search` |
-| dnf | `rpm -qa --qf ...` | `dnf -q check-update` | `dnf -q search` |
+| apt | `dpkg-query -W -f=...` | `apt list --upgradable` | `apt-cache search` |
+| dnf | `rpm -qa --qf ...` | `dnf -q --setopt=*.skip_if_unavailable=False check-update` | `dnf -q search` |
 | winget | `winget list` | 같은 표의 Available 열 | `winget search` |
 
 - 새 버전을 읽지 못해도 목록은 보이고, 그 이유를 창에 적는다. "업데이트 없음"으로 보이지 않게 한다.
 - brew: 읽을 때 `HOMEBREW_NO_AUTO_UPDATE=1`. `PATH`의 절대 경로 폴더, 그다음 `update::BREW_PREFIXES`의 `bin`에서 찾는다. 상대 경로 폴더는 찾지 않는다. 연 폴더의 `brew`를 실행하지 않기 위해서다.
 - 새 버전은 `outdated` 명령의 답만 믿는다. `info`의 `outdated`와 `versions.stable`에는 리비전(`_1`)이 없다.
-- 확인할 것 (해당 PR에서): dnf의 종료 코드 100은 "업데이트 있음"이다. `apt-get -s upgrade`는 보류되거나 새 의존성이 필요한 것을 뺀다. winget의 표는 화면 폭으로 줄을 맞추고, 앞뒤에 안내 줄이 붙으며, 머리말이 번역될 수 있다.
+- 관리자 찾기: brew는 프로그램 하나, apt는 `apt-get`과 `dpkg-query`, dnf는 `dnf`와 `rpm`이 모두 있어야 한다. macOS는 brew가 처음, Linux는 시스템의 것이 처음이다. 서버에서는 한 번의 왕복으로 찾는다.
+- apt와 dnf는 이 컴퓨터에서도 `LC_ALL=C`로 읽는다. 서버에서는 모든 낱말을 따옴표로 싸고, 출력은 16 MiB까지만 받고, 취소하면 서버의 명령도 끝난다. 연결이 끊기면 그 이유를 알리는 오류이지 "관리자 없음"이 아니다.
+- apt의 설치됨: 상태가 `installed`(트리거 대기 포함)인 것만. 이름은 시스템 아키텍처와 `all`은 `libc6`, 그 밖은 `libc6:i386`이고 명령에도 이대로 넣는다. 고정(pinned)은 같은 조회의 `${db:Status-Want}`가 `hold`인 것이다. `apt-mark showhold`와 같은 목록이라 명령을 따로 실행하지 않는다.
+- dnf의 설치됨: `gpg-pubkey`는 뺀다. 여러 버전이 설치된 패키지(kernel)는 여러 줄이고, 새 버전은 마지막 줄에만 표시한다.
+- dnf의 종료 코드 100은 "업데이트 있음", 0은 없음이다. `-y`를 붙이지 않고 stdin을 닫아, 질문하거나 키를 들이지 않는다. 시간 제한은 180초다.
+- 알아보지 못한 새 버전 줄이 있으면 창에 몇 줄인지 적는다.
+
+### 잰 것 (2026-12-24, 일회용 컨테이너: apt 2.8.3, dnf 4.14, dnf 5.4)
+
+| apt 명령 | 빠뜨리는 것 |
+|---|---|
+| `apt-get -s upgrade` | 보류, 새 의존성이 필요한 것, 다른 것을 지워야 하는 것, 단계 배포(phasing)로 미뤄진 것 |
+| `apt-get -s --with-new-pkgs upgrade` | 보류, 지워야 하는 것 |
+| `apt-get -s dist-upgrade` | 보류 |
+| `apt list --upgradable` | 없음 |
+
+- 그래서 `apt list`를 쓴다. "stable CLI가 아니다"라는 경고가 stderr에 나오지만 종료 코드는 0이고, root가 아니어도 된다. 소스 목록이 깨졌으면 100과 `E:` 줄이다. 형식이 바뀌어 읽지 못하는 줄은 안내가 된다.
+- apt의 색인을 한 번도 받지 않았으면 `apt list`는 종료 코드 0에 빈 목록이다. 창은 "업데이트 없음"으로 보인다(F8로 받는다).
+- `skip_if_unavailable=1`인 저장소에 접속하지 못하면 `dnf -q check-update`는 stderr에 아무 말 없이 그 저장소를 뺀다. 그래서 먼저 `--setopt=*.skip_if_unavailable=False`로 묻고, 실패하면 이 옵션 없이 다시 물어 "읽지 못한 저장소가 있음"을 함께 적는다.
+- `dnf check-update`는 `Obsoleting Packages`(dnf5는 `Obsoleting packages`) 아래를 읽지 않는다. dnf5는 첫 줄이 `Upgrades`다. dnf 4의 긴 이름 줄바꿈은 터미널이 아닐 때 재현되지 않았지만, 들여쓴 줄은 앞 줄에 잇는다.
+- dnf의 `versionlock`과 `exclude`로 막은 업데이트는 `check-update`에 나오지 않는다. 고정 표시도 하지 않는다.
+- 남은 확인 (해당 PR에서): winget의 표는 화면 폭으로 줄을 맞추고, 앞뒤에 안내 줄이 붙으며, 머리말이 번역될 수 있다.
 
 ## 3. 바꾸기
 
@@ -62,6 +83,9 @@
 관리자가 출력한 이름은 믿지 않는다. 관리자마다 허용하는 글자를 검사하고, 통과하지 못한 패키지는 보이기만 하고 명령에 넣지 않는다.
 
 - brew: `[A-Za-z0-9@+._-]`, 조각 하나 또는 셋(`user/tap/name`). 조각은 `-`나 `.`으로 시작하지 않는다.
+- apt: `name` 또는 `name:arch`. 이름은 `[A-Za-z0-9+._-]`이고 글자나 숫자로 시작하며 `-`로 끝나지 않는다(`apt-get install x-`는 삭제다).
+- dnf: `name.arch`, `[A-Za-z0-9+._-]`, 글자, 숫자, `_`로 시작한다.
+- 모든 필드의 제어 문자는 공백으로 바꾸고 300자에서 자른다. 10만 줄까지만 읽는다.
 - winget은 `--id <ID> --exact --source winget`으로 부른다. 표에서 잘린(`…`) ID는 쓰지 않는다.
 
 ## 5. 파일과 PR

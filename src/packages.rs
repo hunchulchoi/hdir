@@ -1,11 +1,14 @@
 //! The packages window's model (HDIR-340, `docs/packages.md`): the packages
-//! of a package manager as its own commands print them, and those commands.
-//! Homebrew only so far.
+//! of a package manager (brew, apt, dnf) as its own commands print them, and
+//! those commands.
 //!
 //! Everything here is pure. Commands are full argv lists, the program first;
 //! running them is [`crate::packages_run`]. What a package manager prints is
-//! untrusted: [`valid_brew_name`] is checked before a name goes into a
-//! command, and a package whose name fails it is shown but never acted on.
+//! untrusted: [`valid_brew_name`] and its like are checked before a name
+//! goes into a command, and a package whose name fails it is shown but never
+//! acted on.
+
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -18,6 +21,8 @@ use crate::services::MISSING_CODE;
 pub enum Kind {
     Formula,
     Cask,
+    /// apt's and dnf's.
+    System,
 }
 
 /// An installed package.
@@ -78,6 +83,299 @@ impl PackagesError {
 /// The longest name, version or description that is kept.
 const MAX_FIELD: usize = 300;
 
+/// A package manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manager {
+    Brew,
+    Apt,
+    Dnf,
+}
+
+impl Manager {
+    /// The name shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Manager::Brew => "brew",
+            Manager::Apt => "apt",
+            Manager::Dnf => "dnf",
+        }
+    }
+}
+
+/// The programs [`managers`] asks about.
+pub const PROGRAMS: [&str; 5] = ["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
+
+/// The managers that are there, `have` telling which programs are. The
+/// first is the one to open with: brew on macOS, else the system's own.
+pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
+    let apt = (have("apt-get") && have("dpkg-query")).then_some(Manager::Apt);
+    let dnf = (have("dnf") && have("rpm")).then_some(Manager::Dnf);
+    let mut found: Vec<Manager> = apt.into_iter().chain(dnf).collect();
+    if have("brew") {
+        let at = if macos { 0 } else { found.len() };
+        found.insert(at, Manager::Brew);
+    }
+    found
+}
+
+/// The most lines of an output that are read.
+pub const MAX_LINES: usize = 100_000;
+
+/// The lines of an output, no more than [`MAX_LINES`].
+fn lines(out: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(out);
+    text.lines().take(MAX_LINES).map(str::to_string).collect()
+}
+
+/// `dpkg-query` for every package it knows of. A tab is in no field before
+/// the description, which is last.
+pub fn apt_installed_args() -> Vec<String> {
+    words(&[
+        "dpkg-query",
+        "-W",
+        "-f=${db:Status-Status}\\t${db:Status-Want}\\t${Package}\\t\
+${Architecture}\\t${Version}\\t${binary:Summary}\\n",
+    ])
+}
+
+/// Every installed package with a newer version, the held ones and those
+/// needing others among them (`apt-get -s upgrade` leaves those out).
+pub fn apt_upgradable_args() -> Vec<String> {
+    words(&["apt", "list", "--upgradable"])
+}
+
+/// `rpm` for every installed package.
+pub fn dnf_installed_args() -> Vec<String> {
+    words(&[
+        "rpm",
+        "-qa",
+        "--qf",
+        "%{NAME}\\t%{EPOCH}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\t%{SUMMARY}\\n",
+    ])
+}
+
+/// The updates. `strict`: a repository that cannot be read is a failure;
+/// without it dnf leaves one marked `skip_if_unavailable` out and, with
+/// `-q`, says nothing. Never `-y`: no key is imported unasked.
+pub fn dnf_check_args(strict: bool) -> Vec<String> {
+    let mut a = words(&["dnf", "-q"]);
+    if strict {
+        a.push("--setopt=*.skip_if_unavailable=False".into());
+    }
+    a.push("check-update".into());
+    a
+}
+
+/// Whether `id` may go into an `apt-get` command: `name` or `name:arch`.
+/// A last `-` would mean "remove this" to `apt-get install`.
+pub fn valid_apt_name(id: &str) -> bool {
+    let (name, arch) = match id.split_once(':') {
+        Some((n, a)) => (n, Some(a)),
+        None => (id, None),
+    };
+    id.len() <= MAX_FIELD
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
+        && arch.is_none_or(|a| {
+            !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Whether `id` (`name.arch`) may go into a `dnf` command.
+pub fn valid_dnf_name(id: &str) -> bool {
+    id.len() <= MAX_FIELD
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
+}
+
+/// The installed packages of the answer to [`apt_installed_args`].
+pub fn parse_apt_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
+    let lines = lines(out);
+    let rows: Vec<[&str; 6]> = lines
+        .iter()
+        .filter_map(|l| {
+            let mut f = l.splitn(6, '\t');
+            Some([
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+            ])
+        })
+        .collect();
+    // dpkg is always there, in the system's own architecture
+    let native = rows
+        .iter()
+        .find(|r| r[0] == "installed" && r[2] == "dpkg")
+        .map(|r| r[3]);
+    let packages: Vec<Package> = rows
+        .iter()
+        // a trigger still to run is an installed package all the same
+        .filter(|r| matches!(r[0], "installed" | "triggers-pending" | "triggers-awaited"))
+        .filter(|r| !r[2].is_empty())
+        .map(|&[_, want, name, arch, version, summary]| {
+            let id = if arch == "all" || Some(arch) == native {
+                name.to_string()
+            } else {
+                format!("{name}:{arch}")
+            };
+            Package {
+                name: field(&id),
+                id: field(&id),
+                kind: Kind::System,
+                installed: field(version),
+                available: None,
+                description: field(summary),
+                pinned: want == "hold",
+                usable: valid_apt_name(&id),
+            }
+        })
+        .collect();
+    if packages.is_empty() {
+        return Err(PackagesError::Unreadable);
+    }
+    Ok(packages)
+}
+
+/// Mark the packages that the answer to [`apt_upgradable_args`] names:
+/// `name/suites version arch [upgradable from: old]`. How many lines were
+/// not understood or name nothing installed.
+pub fn mark_apt_upgradable(packages: &mut [Package], out: &[u8]) -> usize {
+    let at = by_id(packages);
+    let mut unread = 0;
+    for line in lines(out) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Listing") || line.starts_with("N:") {
+            continue;
+        }
+        let found = line.split_once('/').and_then(|(name, rest)| {
+            let mut w = rest.split_whitespace().skip(1);
+            let (version, arch) = (w.next()?, w.next()?);
+            if w.next() != Some("[upgradable") {
+                return None;
+            }
+            // as `parse_apt_installed` names it
+            let i = at.get(&format!("{name}:{arch}")).or_else(|| at.get(name))?;
+            Some((*i.last()?, field(version)))
+        });
+        match found {
+            Some((i, version)) => packages[i].available = Some(version),
+            None => unread += 1,
+        }
+    }
+    unread
+}
+
+/// Where each id is in the list.
+fn by_id(packages: &[Package]) -> HashMap<String, Vec<usize>> {
+    let mut at: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, p) in packages.iter().enumerate() {
+        at.entry(p.id.clone()).or_default().push(i);
+    }
+    at
+}
+
+/// The answer to [`dnf_installed_args`]. A package installed in several
+/// versions (a kernel) is several rows.
+pub fn parse_rpm_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
+    let lines = lines(out);
+    let rows: Vec<[&str; 6]> = lines
+        .iter()
+        .filter_map(|l| {
+            let mut f = l.splitn(6, '\t');
+            Some([
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+                f.next()?,
+            ])
+        })
+        .collect();
+    // rpm itself is of the system's own architecture
+    let native = rows.iter().find(|r| r[0] == "rpm").map(|r| r[4]);
+    let packages: Vec<Package> = rows
+        .iter()
+        // a signing key, not a package
+        .filter(|r| !r[0].is_empty() && r[0] != "gpg-pubkey")
+        .map(|&[name, epoch, version, release, arch, summary]| {
+            let id = format!("{name}.{arch}");
+            let shown = if arch == "noarch" || Some(arch) == native {
+                name
+            } else {
+                &id
+            };
+            let epoch = match epoch {
+                "(none)" | "0" => String::new(),
+                e => format!("{e}:"),
+            };
+            Package {
+                name: field(shown),
+                id: field(&id),
+                kind: Kind::System,
+                installed: field(&format!("{epoch}{version}-{release}")),
+                available: None,
+                description: field(summary),
+                pinned: false,
+                usable: valid_dnf_name(&id),
+            }
+        })
+        .collect();
+    if packages.is_empty() {
+        return Err(PackagesError::Unreadable);
+    }
+    Ok(packages)
+}
+
+/// Mark the packages that `dnf check-update` names: `name.arch version
+/// repository`, which may go on indented lines. How many of them were not
+/// understood or name nothing installed.
+pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    for line in lines(out) {
+        // what follows is what replaces what, not updates
+        if line.to_ascii_lowercase().starts_with("obsoleting") {
+            break;
+        }
+        // dnf 4's note about a kernel; dnf5's heading
+        if line.starts_with("Security:") || line.trim() == "Upgrades" {
+            continue;
+        }
+        let found = line.split_whitespace().map(str::to_string);
+        match records.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => last.extend(found),
+            _ if line.trim().is_empty() => {}
+            _ => records.push(found.collect()),
+        }
+    }
+    let at = by_id(packages);
+    let mut unread = 0;
+    for r in records {
+        let found = match r.as_slice() {
+            [id, version, _repo] => at.get(id).map(|i| (i, field(version))),
+            _ => None,
+        };
+        match found {
+            // of several installed, the last is the newest install
+            Some((i, version)) => {
+                if let Some(&i) = i.last() {
+                    packages[i].available = Some(version);
+                }
+            }
+            None => unread += 1,
+        }
+    }
+    unread
+}
+
 /// Whether `id` may go into a `brew` command: `name` or `user/tap/name`, of
 /// `[A-Za-z0-9@+._-]`, no part starting with `-` (an option) or `.` (a path).
 pub fn valid_brew_name(id: &str) -> bool {
@@ -118,8 +416,18 @@ fn brew_lists(out: &[u8]) -> Result<[(Kind, Vec<Value>); 2], PackagesError> {
     ])
 }
 
+/// A field as it is shown: cut, its control characters (a terminal would
+/// obey them) made spaces.
+fn field(s: &str) -> String {
+    let plain: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clip(&plain, MAX_FIELD)
+}
+
 fn text(v: &Value) -> String {
-    clip(v.as_str().unwrap_or(""), MAX_FIELD)
+    field(v.as_str().unwrap_or(""))
 }
 
 /// The linked version of a formula, else the last one installed.
@@ -140,8 +448,8 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
     for (kind, list) in brew_lists(out)? {
         for v in &list {
             let (name, full, installed) = match kind {
-                Kind::Formula => ("name", "full_name", formula_version(v)),
                 Kind::Cask => ("token", "full_token", text(&v["installed"])),
+                _ => ("name", "full_name", formula_version(v)),
             };
             let name = text(&v[name]);
             // checked uncut: a cut name is another package's
@@ -151,7 +459,7 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
             }
             packages.push(Package {
                 name,
-                id: clip(id, MAX_FIELD),
+                id: field(id),
                 kind,
                 installed,
                 available: None,
@@ -200,18 +508,19 @@ pub fn sort(packages: &mut [Package]) {
     });
 }
 
-/// What a finished command that failed means: the first `Error:` line, else
-/// the first line.
+/// What a finished command that failed means: the first `Error:` line (apt:
+/// `E:`), else the first line that is no warning.
 pub fn classify(code: Option<i32>, stderr: &str) -> PackagesError {
     if code == Some(MISSING_CODE) {
         return PackagesError::Missing;
     }
     let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let said = lines()
-        .find(|l| l.starts_with("Error:"))
+        .find(|l| l.starts_with("Error:") || l.starts_with("E:"))
+        .or_else(|| lines().find(|l| !l.starts_with("WARNING:")))
         .or_else(|| lines().next());
     PackagesError::Other(match (said, code) {
-        (Some(l), _) => clip(l, MAX_FIELD),
+        (Some(l), _) => field(l),
         (None, Some(c)) => crate::tr!("종료 코드 {c}", "exit code {c}"),
         (None, None) => t("실행하지 못함", "could not run").into(),
     })
@@ -436,5 +745,281 @@ pub(crate) mod tests {
         );
         assert!(matches!(classify(Some(3), ""), PackagesError::Other(m) if m.contains('3')));
         assert!(matches!(classify(None, ""), PackagesError::Other(m) if !m.is_empty()));
+    }
+
+    #[test]
+    fn managers_are_found_by_their_programs_the_systems_own_first() {
+        let have = |l: &'static [&'static str]| move |p: &str| l.contains(&p);
+        let all = &["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
+        use Manager::{Apt, Brew, Dnf};
+        assert_eq!(managers(have(all), true), [Brew, Apt, Dnf]);
+        assert_eq!(managers(have(all), false), [Apt, Dnf, Brew]);
+        // half of a manager is none
+        assert_eq!(managers(have(&["apt-get", "rpm"]), false), []);
+        assert_eq!(managers(have(&["dpkg-query", "dnf"]), false), []);
+        assert_eq!([Brew, Apt, Dnf].map(Manager::name), ["brew", "apt", "dnf"]);
+    }
+
+    #[test]
+    fn apt_and_dnf_are_asked_without_questions() {
+        assert_eq!(
+            apt_installed_args(),
+            [
+                "dpkg-query",
+                "-W",
+                "-f=${db:Status-Status}\\t${db:Status-Want}\\t${Package}\\t\
+${Architecture}\\t${Version}\\t${binary:Summary}\\n"
+            ]
+        );
+        assert_eq!(apt_upgradable_args(), ["apt", "list", "--upgradable"]);
+        assert_eq!(
+            dnf_installed_args(),
+            [
+                "rpm",
+                "-qa",
+                "--qf",
+                "%{NAME}\\t%{EPOCH}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\t%{SUMMARY}\\n"
+            ]
+        );
+        assert_eq!(dnf_check_args(false), ["dnf", "-q", "check-update"]);
+        assert_eq!(
+            dnf_check_args(true),
+            [
+                "dnf",
+                "-q",
+                "--setopt=*.skip_if_unavailable=False",
+                "check-update"
+            ]
+        );
+    }
+
+    /// `dpkg-query` as Ubuntu 24.04 prints it (arm64, with i386 added).
+    pub(crate) const DPKG: &str = "\
+installed\tinstall\tdpkg\tarm64\t1.22.6ubuntu6.7\tDebian package management system
+installed\tinstall\tadduser\tall\t3.137ubuntu1\tadd and remove users and groups
+installed\tinstall\tlibc6\tarm64\t2.39-0ubuntu8.13\tGNU C Library: Shared libraries
+installed\tinstall\tlibc6\ti386\t2.39-0ubuntu8.13\tGNU C Library: Shared libraries
+installed\thold\theld\tall\t1.0\ta held\tpackage
+config-files\tdeinstall\tgone\tall\t1.0\tremoved
+not-installed\tunknown\tnever\t\t\t
+triggers-pending\tinstall\tman-db\tarm64\t2.12\tmanual
+";
+
+    /// `apt list --upgradable` of apt 2.8.
+    pub(crate) const APT_LIST: &str = "\
+Listing...
+held/unknown 2.0 all [upgradable from: 1.0]
+libc6/noble-updates,noble-security 2.39-0ubuntu8.14 i386 [upgradable from: 2.39-0ubuntu8.13]
+adduser/noble-updates 1:3.138 all [upgradable from: 3.137ubuntu1]
+";
+
+    fn ids(l: &[Package]) -> Vec<&str> {
+        l.iter().map(|p| p.id.as_str()).collect()
+    }
+
+    #[test]
+    fn dpkg_s_installed_packages_are_read_with_their_architecture() {
+        let l = parse_apt_installed(DPKG.as_bytes()).unwrap();
+        assert_eq!(
+            ids(&l),
+            ["dpkg", "adduser", "libc6", "libc6:i386", "held", "man-db"],
+            "removed ones are not installed"
+        );
+        let p = named(&l, "libc6:i386");
+        assert_eq!(
+            (p.kind, p.installed.as_str()),
+            (Kind::System, "2.39-0ubuntu8.13")
+        );
+        assert!(p.usable && !p.pinned && p.available.is_none());
+        let h = named(&l, "held");
+        assert!(h.pinned);
+        assert_eq!(h.description, "a held package", "a tab in it is no field");
+    }
+
+    #[test]
+    fn without_the_native_architecture_every_name_says_its_own() {
+        let l = parse_apt_installed(b"installed\tinstall\tx\tarm64\t1\td\n").unwrap();
+        assert_eq!(ids(&l), ["x:arm64"]);
+    }
+
+    #[test]
+    fn apt_s_newer_versions_are_marked_by_name_and_architecture() {
+        let mut l = parse_apt_installed(DPKG.as_bytes()).unwrap();
+        assert_eq!(mark_apt_upgradable(&mut l, APT_LIST.as_bytes()), 0);
+        assert_eq!(named(&l, "held").available.as_deref(), Some("2.0"));
+        assert_eq!(named(&l, "adduser").available.as_deref(), Some("1:3.138"));
+        assert_eq!(
+            named(&l, "libc6:i386").available.as_deref(),
+            Some("2.39-0ubuntu8.14")
+        );
+        assert_eq!(named(&l, "libc6").available, None);
+    }
+
+    #[test]
+    fn a_line_of_apt_that_is_not_understood_or_matched_is_counted() {
+        let mut l = parse_apt_installed(DPKG.as_bytes()).unwrap();
+        let out = "Listing...\n\nN: There is 1 additional version\nsomething new\n\
+nobody/x 2 all [upgradable from: 1]\n";
+        assert_eq!(mark_apt_upgradable(&mut l, out.as_bytes()), 2);
+    }
+
+    /// `rpm -qa` as Rocky 9 prints it, a second architecture and kernel added.
+    pub(crate) const RPM: &str = "\
+rpm\t(none)\t4.16.1.3\t45.el9\taarch64\tThe RPM package management system
+tzdata\t(none)\t2026f\t1.el9_8\tnoarch\tTimezone data
+openssl\t1\t3.5.1\t1.el9\taarch64\tUtilities
+glibc\t0\t2.34\t200.el9\ti686\tThe GNU libc libraries
+kernel\t(none)\t5.14.0\t1.el9\taarch64\tThe Linux kernel
+kernel\t(none)\t5.14.0\t2.el9\taarch64\tThe Linux kernel
+gpg-pubkey\t(none)\t350d275d\t6279464b\t(none)\tRocky release key
+";
+
+    /// `dnf -q check-update` of dnf 4, with a wrapped name.
+    pub(crate) const CHECK: &str = "
+openssl.aarch64                      1:3.5.10-1.el9_9                 baseos   
+python3-a-very-long-name.noarch
+                                     2.0-1                            appstream
+glibc.i686                           2.34-290.el9_9.3
+                                                                      baseos
+kernel.aarch64                       5.14.0-3.el9                     baseos
+Security: kernel-core-5.14.0-3.el9.aarch64 is an installed security update
+Security: kernel-core-5.14.0-1.el9.aarch64 is the currently running version
+Obsoleting Packages
+tzdata.noarch                        9.9-1                            baseos
+    tzdata.noarch                    2026f-1.el9_8                    @System
+";
+
+    #[test]
+    fn rpm_s_packages_are_read_with_epoch_and_architecture() {
+        let l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        assert_eq!(
+            ids(&l),
+            [
+                "rpm.aarch64",
+                "tzdata.noarch",
+                "openssl.aarch64",
+                "glibc.i686",
+                "kernel.aarch64",
+                "kernel.aarch64"
+            ]
+        );
+        assert_eq!(named(&l, "openssl").installed, "1:3.5.1-1.el9");
+        assert_eq!(named(&l, "tzdata").installed, "2026f-1.el9_8");
+        let g = named(&l, "glibc.i686");
+        assert_eq!(g.installed, "2.34-200.el9", "epoch 0 is not shown");
+        assert_eq!((g.kind, g.usable), (Kind::System, true));
+    }
+
+    #[test]
+    fn dnf_s_updates_are_read_wrapped_or_not_and_obsoletes_are_left_out() {
+        let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        // the long name is installed by nobody
+        assert_eq!(mark_dnf_updates(&mut l, CHECK.as_bytes()), 1);
+        assert_eq!(
+            named(&l, "openssl").available.as_deref(),
+            Some("1:3.5.10-1.el9_9")
+        );
+        assert_eq!(
+            named(&l, "glibc.i686").available.as_deref(),
+            Some("2.34-290.el9_9.3")
+        );
+        assert_eq!(named(&l, "tzdata").available, None);
+        // one update, however many kernels are installed: the last one's
+        let kernels: Vec<_> = l.iter().filter(|p| p.name == "kernel").collect();
+        assert_eq!(kernels[0].available, None);
+        assert_eq!(kernels[1].available.as_deref(), Some("5.14.0-3.el9"));
+    }
+
+    #[test]
+    fn dnf5_s_headings_are_no_packages() {
+        let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        let out = "Upgrades\nopenssl.aarch64 1:4.0-1 updates\nObsoleting packages\n\
+tzdata.noarch 9-1 updates\n";
+        assert_eq!(mark_dnf_updates(&mut l, out.as_bytes()), 0);
+        assert!(named(&l, "openssl").available.is_some());
+        assert_eq!(named(&l, "tzdata").available, None);
+    }
+
+    #[test]
+    fn what_dnf_says_that_is_no_package_is_counted() {
+        let mut l = parse_rpm_installed(RPM.as_bytes()).unwrap();
+        let out = "Updating Subscription Management repositories.\nopenssl.aarch64 1:4.0-1\n";
+        assert_eq!(mark_dnf_updates(&mut l, out.as_bytes()), 2);
+        assert!(l.iter().all(|p| p.available.is_none()));
+    }
+
+    #[test]
+    fn output_of_dpkg_or_rpm_without_a_package_is_unreadable() {
+        for bad in ["", "dpkg-query: error: x\n", "a\tb\n"] {
+            assert_eq!(
+                parse_apt_installed(bad.as_bytes()),
+                Err(PackagesError::Unreadable),
+                "{bad}"
+            );
+            assert_eq!(
+                parse_rpm_installed(bad.as_bytes()),
+                Err(PackagesError::Unreadable),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_of_apt_and_dnf_that_are_safe_in_a_command() {
+        for ok in ["a", "g++", "libc6:i386", "libstdc++6", "0ad", "x.y-z"] {
+            assert!(valid_apt_name(ok), "{ok}");
+        }
+        // apt-get reads a last `-` as "remove this"
+        for bad in [
+            "", "-o", "a-", "a-:i386", "a:", ":i386", "a:b:c", "a b", "a;b", "a=1", "a/b", "a*",
+            "./a.deb", ".a", "+a", "한글",
+        ] {
+            assert!(!valid_apt_name(bad), "{bad}");
+        }
+        for ok in ["bash.aarch64", "gtk+.noarch", "A_b-c.x86_64"] {
+            assert!(valid_dnf_name(ok), "{ok}");
+        }
+        for bad in [
+            "", "-y", "a b", "a;b", "a*", "/a", "a:1", ".a", "@g", "$(x)",
+        ] {
+            assert!(!valid_dnf_name(bad), "{bad}");
+        }
+        assert!(!valid_apt_name(&"a".repeat(MAX_FIELD + 1)));
+        assert!(!valid_dnf_name(&"a".repeat(MAX_FIELD + 1)));
+    }
+
+    #[test]
+    fn control_characters_are_taken_out_and_unsafe_names_stay_unusable() {
+        let l =
+            parse_apt_installed(b"installed\tinstall\ta\x1b[2J\tall\t1\td\x07\x1b]0;x\n").unwrap();
+        assert!(!l[0].usable);
+        for f in [&l[0].name, &l[0].id, &l[0].description] {
+            assert!(!f.chars().any(char::is_control), "{f:?}");
+        }
+        let l = parse_rpm_installed(b"-y\t(none)\t1\t1\tnoarch\td\x1b\n").unwrap();
+        assert!(!l[0].usable);
+        assert!(!l[0].description.contains('\x1b'));
+    }
+
+    #[test]
+    fn no_more_lines_than_the_cap_are_read() {
+        let out = "installed\tinstall\ta\tall\t1\td\n".repeat(MAX_LINES + 5);
+        assert_eq!(
+            parse_apt_installed(out.as_bytes()).unwrap().len(),
+            MAX_LINES
+        );
+    }
+
+    #[test]
+    fn apt_s_error_is_said_not_its_warning() {
+        let err = "\nWARNING: apt does not have a stable CLI interface.\n\nE: Malformed entry\n";
+        assert_eq!(
+            classify(Some(100), err),
+            PackagesError::Other("E: Malformed entry".into())
+        );
+        assert_eq!(
+            classify(Some(1), "\nWARNING: apt x\nboom\n"),
+            PackagesError::Other("boom".into())
+        );
     }
 }

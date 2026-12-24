@@ -4,26 +4,36 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
+use crate::monitor_remote::run_streamed;
 use crate::packages::{
-    Listing, PackagesError, brew_installed_args, brew_outdated_args, classify, mark_brew_outdated,
-    parse_brew_installed, sort,
+    Listing, MAX_LINES, Manager, PROGRAMS, PackagesError, apt_installed_args, apt_upgradable_args,
+    brew_installed_args, brew_outdated_args, classify, dnf_check_args, dnf_installed_args,
+    managers, mark_apt_upgradable, mark_brew_outdated, mark_dnf_updates, parse_apt_installed,
+    parse_brew_installed, parse_rpm_installed, sort,
 };
 use crate::services::MISSING_CODE;
-use crate::session::CmdOutput;
+use crate::session::{CmdOutput, RemoteSession};
 
 /// How long a reading command may take (brew is slow on a cold disk).
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// `dnf check-update` may download every repository's index first.
+pub const DNF_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How a package manager is reached. Every command is a full argv.
 pub trait Runner: Send + Sync {
     /// Run `argv` to completion without a terminal. A program that is not
     /// there is the exit code [`MISSING_CODE`].
     fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput;
+    /// The package managers that are there, in the order to offer them.
+    fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
+        Ok(Vec::new())
+    }
     /// The server this is about (`None`: this computer).
     fn host(&self) -> Option<String> {
         None
@@ -88,11 +98,18 @@ fn runs(p: &Path) -> bool {
 
 /// Runs its arguments for reading: from `/` (brew refuses to run in a folder
 /// that is gone, as hdir's own may be), fetching nothing, in plain text.
-const READ_SCRIPT: &str = "cd /; unset HOMEBREW_COLOR; \
+const READ_SCRIPT: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1; \
-export HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; exec \"$@\"";
+export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; exec \"$@\"";
 
 impl Runner for LocalRunner {
+    fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
+        Ok(managers(
+            |p| self.find(p).is_some(),
+            cfg!(target_os = "macos"),
+        ))
+    }
+
     fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         let Some((name, args)) = argv.split_first() else {
             return missing("");
@@ -111,34 +128,196 @@ impl Runner for LocalRunner {
     }
 }
 
-/// The output of a command that ended well, or why it did not.
-fn answer(r: &dyn Runner, argv: &[String], cancel: &AtomicBool) -> Result<Vec<u8>, PackagesError> {
-    let out = r.run(argv, READ_TIMEOUT, cancel);
-    if out.code == Some(0) {
+/// A server's package managers over its ssh session.
+pub struct RemoteRunner {
+    session: Arc<RemoteSession>,
+    /// Where Homebrew's programs are looked for when `PATH` has none.
+    brew_dirs: Vec<String>,
+}
+
+fn quoted(word: &str) -> String {
+    String::from_utf8_lossy(&crate::remote::sh_quote(word.as_bytes())).into_owned()
+}
+
+/// As [`READ_SCRIPT`], on the server.
+const REMOTE_HEAD: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
+HOMEBREW_NO_AUTO_UPDATE=1; HOMEBREW_NO_COLOR=1; \
+export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; ";
+
+impl RemoteRunner {
+    pub fn new(session: Arc<RemoteSession>) -> Self {
+        let brew_dirs = crate::update::BREW_PREFIXES.map(|p| format!("{p}/bin"));
+        RemoteRunner {
+            session,
+            brew_dirs: brew_dirs.into(),
+        }
+    }
+
+    /// The head of every script: `PATH` with Homebrew's folders after the
+    /// person's own.
+    fn head(&self) -> String {
+        let dirs = quoted(&self.brew_dirs.join(":"));
+        format!("{REMOTE_HEAD}PATH=\"${{PATH:+$PATH:}}\"{dirs}; export PATH; ")
+    }
+
+    /// Run `script`, which is stopped on the server when this is stopped
+    /// here (its stdin closes). No exit code: it did not run to its end,
+    /// and stderr says why.
+    fn exec(&self, script: &[u8], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        let began = Instant::now();
+        let ended = |why: String| CmdOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: why.into_bytes(),
+        };
+        match run_streamed(&self.session, script, cancel, limit, OUTPUT_CAP) {
+            // 255 is ssh's own
+            Ok(out) if matches!(out.code, None | Some(255)) => {
+                let said = String::from_utf8_lossy(&out.stderr);
+                let why = said.lines().map(str::trim).find(|l| !l.is_empty());
+                let why = why.unwrap_or("ssh");
+                ended(crate::tr!(
+                    "SSH 연결이 끊김: {why}",
+                    "The SSH connection was lost: {why}"
+                ))
+            }
+            Ok(out) => out,
+            // `run_streamed` words its time limit for actions
+            Err(_) if !cancel.load(Ordering::SeqCst) && began.elapsed() >= limit => {
+                ended(crate::session::timeout_msg().into())
+            }
+            Err(why) => ended(why),
+        }
+    }
+}
+
+impl Runner for RemoteRunner {
+    fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        let program = argv.first().map_or("", String::as_str);
+        let cmd: Vec<String> = argv.iter().map(|a| quoted(a)).collect();
+        let run = crate::remote::until_stdin_closes(cmd.join(" ").as_bytes());
+        let script = format!(
+            "{}command -v {} >/dev/null 2>&1 || {{ echo {} >&2; exit {MISSING_CODE}; }}; {}",
+            self.head(),
+            quoted(program),
+            quoted(&format!("hdir: {program} not found")),
+            String::from_utf8_lossy(&run),
+        );
+        self.exec(script.as_bytes(), limit, cancel)
+    }
+
+    fn managers(&self, cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
+        let script = format!(
+            "{}for p in {}; do command -v \"$p\" >/dev/null 2>&1 && echo \"$p\"; done; uname -s",
+            self.head(),
+            PROGRAMS.join(" "),
+        );
+        let out = self.exec(script.as_bytes(), READ_TIMEOUT, cancel);
+        if out.code != Some(0) {
+            return Err(classify(out.code, &String::from_utf8_lossy(&out.stderr)));
+        }
+        let said = String::from_utf8_lossy(&out.stdout);
+        let have = |p: &str| said.lines().any(|l| l == p);
+        Ok(managers(have, have("Darwin")))
+    }
+
+    fn host(&self) -> Option<String> {
+        Some(self.session.name.clone())
+    }
+}
+
+/// The output of a command that ended with one of `good`, or why it did not.
+fn answer(
+    r: &dyn Runner,
+    argv: &[String],
+    limit: Duration,
+    good: &[i32],
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, PackagesError> {
+    let out = r.run(argv, limit, cancel);
+    if out.code.is_some_and(|c| good.contains(&c)) {
         Ok(out.stdout)
     } else {
         Err(classify(out.code, &String::from_utf8_lossy(&out.stderr)))
     }
 }
 
-/// Homebrew's installed packages, the ones with a newer version marked and
-/// first. Without an answer about newer versions the list has a note: it
-/// must not look as if everything were up to date.
-pub fn fetch_brew(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesError> {
-    let out = answer(r, &brew_installed_args(), cancel)?;
-    let mut packages = parse_brew_installed(&out)?;
+fn unchecked(why: PackagesError) -> String {
+    let why = why.message();
+    crate::tr!(
+        "새 버전을 확인하지 못함: {why}",
+        "Could not check for newer versions: {why}"
+    )
+}
+
+/// The installed packages of `manager`, the ones with a newer version marked
+/// and first. Where the answer about newer versions is missing or partial the
+/// list has a note: it must not look as if everything were up to date.
+pub fn fetch(
+    r: &dyn Runner,
+    manager: Manager,
+    cancel: &AtomicBool,
+) -> Result<Listing, PackagesError> {
+    let (argv, parse): (_, fn(&[u8]) -> _) = match manager {
+        Manager::Brew => (brew_installed_args(), parse_brew_installed),
+        Manager::Apt => (apt_installed_args(), parse_apt_installed),
+        Manager::Dnf => (dnf_installed_args(), parse_rpm_installed),
+    };
+    let out = answer(r, &argv, READ_TIMEOUT, &[0], cancel)?;
+    let mut packages = parse(&out)?;
     let mut notes = Vec::new();
+    if out.len() >= OUTPUT_CAP || out.iter().filter(|&&b| b == b'\n').count() > MAX_LINES {
+        notes.push(crate::tr!(
+            "출력이 너무 커서 잘림: 목록이 모자랄 수 있음",
+            "The output was too long and was cut: the list may be incomplete"
+        ));
+    }
     // the window is closed: nobody waits for the rest
-    if !cancel.load(Ordering::SeqCst) {
-        let marked = answer(r, &brew_outdated_args(), cancel)
-            .and_then(|out| mark_brew_outdated(&mut packages, &out));
-        if let Err(e) = marked {
-            let why = e.message();
-            notes.push(crate::tr!(
-                "새 버전을 확인하지 못함: {why}",
-                "Could not check for newer versions: {why}"
-            ));
+    let closed = || cancel.load(Ordering::SeqCst);
+    let mut unread = 0;
+    if !closed() {
+        match manager {
+            Manager::Brew => {
+                let marked = answer(r, &brew_outdated_args(), READ_TIMEOUT, &[0], cancel)
+                    .and_then(|out| mark_brew_outdated(&mut packages, &out));
+                notes.extend(marked.err().map(unchecked));
+            }
+            Manager::Apt => match answer(r, &apt_upgradable_args(), READ_TIMEOUT, &[0], cancel) {
+                Ok(out) => unread = mark_apt_upgradable(&mut packages, &out),
+                Err(e) => notes.push(unchecked(e)),
+            },
+            Manager::Dnf => {
+                // 100: there are updates
+                let check = |strict| {
+                    let argv = dnf_check_args(strict);
+                    answer(r, &argv, DNF_CHECK_TIMEOUT, &[0, 100], cancel)
+                };
+                let mut updates = check(true);
+                if let Err(e) = &updates
+                    && !closed()
+                {
+                    // the repositories that can be read, if that is enough
+                    let why = e.message();
+                    updates = check(false);
+                    if updates.is_ok() {
+                        notes.push(crate::tr!(
+                            "읽지 못한 저장소가 있어 새 버전이 더 있을 수 있음: {why}",
+                            "A repository could not be read, there may be more updates: {why}"
+                        ));
+                    }
+                }
+                match updates {
+                    Ok(out) => unread = mark_dnf_updates(&mut packages, &out),
+                    Err(e) => notes.push(unchecked(e)),
+                }
+            }
         }
+    }
+    if unread > 0 {
+        notes.push(crate::tr!(
+            "새 버전 {unread}줄을 알아보지 못함: 업데이트가 더 있을 수 있음",
+            "{unread} lines about newer versions were not understood: there may be more updates"
+        ));
     }
     sort(&mut packages);
     Ok(Listing { packages, notes })
@@ -195,7 +374,7 @@ mod tests {
     }
 
     fn go(f: &Fake) -> Result<Listing, PackagesError> {
-        fetch_brew(f, &AtomicBool::new(false))
+        fetch(f, Manager::Brew, &AtomicBool::new(false))
     }
 
     #[test]
@@ -221,7 +400,7 @@ mod tests {
         let f = fake(out(1, "", "Error: broken"), out(0, OUTDATED, ""));
         assert_eq!(go(&f), Err(PackagesError::Other("Error: broken".into())));
         assert_eq!(f.asked.lock().unwrap().len(), 1);
-        let gone = fetch_brew(&Unavailable, &AtomicBool::new(false));
+        let gone = fetch(&Unavailable, Manager::Brew, &AtomicBool::new(false));
         assert_eq!(gone, Err(PackagesError::Missing));
     }
 
@@ -278,11 +457,393 @@ mod tests {
         }
     }
 
+    mod apt_and_dnf {
+        use super::*;
+        use crate::packages::tests::{APT_LIST, CHECK, DPKG, RPM};
+
+        /// Answers in turn and records what was asked.
+        struct Seq {
+            answers: Mutex<std::collections::VecDeque<CmdOutput>>,
+            asked: Mutex<Vec<Vec<String>>>,
+            cancel_at: usize,
+        }
+
+        fn seq(a: Vec<CmdOutput>) -> Seq {
+            Seq {
+                answers: Mutex::new(a.into()),
+                asked: Mutex::default(),
+                cancel_at: 0,
+            }
+        }
+
+        impl Runner for Seq {
+            fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push(argv.to_vec());
+                if asked.len() == self.cancel_at {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                self.answers
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("one too many")
+            }
+        }
+
+        fn get(f: &Seq, m: Manager) -> Result<Listing, PackagesError> {
+            fetch(f, m, &AtomicBool::new(false))
+        }
+
+        fn newer(l: &Listing) -> usize {
+            l.packages.iter().filter(|p| p.available.is_some()).count()
+        }
+
+        #[test]
+        fn apt_s_list_has_the_newer_ones_first() {
+            let f = seq(vec![out(0, DPKG, ""), out(0, APT_LIST, "WARNING: apt x")]);
+            let l = get(&f, Manager::Apt).unwrap();
+            assert_eq!((l.packages.len(), newer(&l)), (6, 3));
+            assert!(l.packages[0].available.is_some());
+            assert!(l.notes.is_empty(), "{:?}", l.notes);
+        }
+
+        #[test]
+        fn dnf_s_exit_100_is_updates_and_0_is_none() {
+            let check = "openssl.aarch64 1:4-1 baseos\n";
+            let f = seq(vec![out(0, RPM, ""), out(100, check, "")]);
+            let l = get(&f, Manager::Dnf).unwrap();
+            assert_eq!((newer(&l), l.notes.len()), (1, 0));
+            let f = seq(vec![out(0, RPM, ""), out(0, "", "")]);
+            let l = get(&f, Manager::Dnf).unwrap();
+            assert_eq!((newer(&l), l.notes.len()), (0, 0));
+            assert_eq!(f.asked.lock().unwrap().len(), 2);
+        }
+
+        #[test]
+        fn an_update_that_is_not_matched_leaves_a_note() {
+            let f = seq(vec![out(0, RPM, ""), out(100, CHECK, "")]);
+            assert_eq!(get(&f, Manager::Dnf).unwrap().notes.len(), 1);
+        }
+
+        #[test]
+        fn a_repository_that_cannot_be_read_is_told_and_the_others_still_count() {
+            let f = seq(vec![
+                out(0, RPM, ""),
+                out(1, "", "Error: Failed to download metadata for repo 'dead'"),
+                out(100, "openssl.aarch64 1:4-1 baseos\n", ""),
+            ]);
+            let l = get(&f, Manager::Dnf).unwrap();
+            assert_eq!(newer(&l), 1);
+            assert!(l.notes[0].contains("'dead'"), "{:?}", l.notes);
+            let asked = f.asked.lock().unwrap();
+            assert_eq!(asked[1], dnf_check_args(true));
+            assert_eq!(asked[2], dnf_check_args(false));
+        }
+
+        #[test]
+        fn no_answer_about_newer_versions_keeps_the_list_and_tells_why() {
+            let no = || out(1, "", "Error: offline");
+            for (m, list, fails) in [
+                (Manager::Dnf, RPM, vec![no(), no()]),
+                (Manager::Apt, DPKG, vec![no()]),
+            ] {
+                let mut answers = vec![out(0, list, "")];
+                answers.extend(fails);
+                let l = get(&seq(answers), m).unwrap();
+                assert!(!l.packages.is_empty());
+                assert_eq!(newer(&l), 0);
+                assert!(
+                    l.notes.len() == 1 && l.notes[0].contains("offline"),
+                    "{:?}",
+                    l.notes
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_list_asks_nothing_more_and_a_closed_window_neither() {
+            for (m, list) in [(Manager::Apt, DPKG), (Manager::Dnf, RPM)] {
+                let f = seq(vec![out(2, "", "E: broken")]);
+                assert!(get(&f, m).is_err());
+                let mut f = seq(vec![out(0, list, "")]);
+                f.cancel_at = 1;
+                get(&f, m).unwrap();
+                assert_eq!(f.asked.lock().unwrap().len(), 1);
+            }
+            // between dnf's two ways of asking too
+            let mut f = seq(vec![out(0, RPM, ""), out(1, "", "Error: x")]);
+            f.cancel_at = 2;
+            get(&f, Manager::Dnf).unwrap();
+        }
+
+        #[test]
+        fn output_that_fills_the_cap_is_said_to_be_cut() {
+            let mut big = DPKG.to_string();
+            big.push_str(&"x".repeat(OUTPUT_CAP - big.len()));
+            let f = seq(vec![out(0, &big, ""), out(0, "Listing...\n", "")]);
+            assert_eq!(get(&f, Manager::Apt).unwrap().notes.len(), 1);
+        }
+    }
+
+    /// A "server" that is `sh` here, with a `PATH` of fakes only.
+    #[cfg(unix)]
+    mod remote {
+        use super::*;
+        use crate::session::{Cmd, Stream, SystemCmd};
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        struct Sh {
+            dir: tempfile::TempDir,
+            /// ssh's own end instead of running anything.
+            dropped: bool,
+            streams: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Sh {
+            fn program(&self, sub: &str, name: &str, body: &str) {
+                let d = self.dir.path().join(sub);
+                std::fs::create_dir_all(&d).unwrap();
+                let p = d.join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        impl Cmd for Sh {
+            fn run(&self, _a: &[OsString]) -> CmdOutput {
+                unreachable!("everything is a stream")
+            }
+            fn run_interactive(&self, _a: &[OsString]) -> CmdOutput {
+                unreachable!()
+            }
+            fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+                self.streams.fetch_add(1, Ordering::SeqCst);
+                let remote = if self.dropped {
+                    OsString::from("echo 'ssh: connect to host web: refused' >&2; exit 255")
+                } else {
+                    argv.last().unwrap().clone()
+                };
+                let mut path = OsString::from("PATH=");
+                path.push(self.dir.path().join("bin"));
+                let mut full: Vec<OsString> = ["/usr/bin/env", "-i"].map(OsString::from).into();
+                full.push(path);
+                full.extend([OsStr::new("/bin/sh"), OsStr::new("-c")].map(OsString::from));
+                full.push(remote);
+                SystemCmd.spawn_stream(&full)
+            }
+        }
+
+        fn server(programs: &[&str], dropped: bool) -> (Arc<Sh>, RemoteRunner) {
+            let sh = Sh {
+                dir: tempfile::tempdir().unwrap(),
+                dropped,
+                streams: 0.into(),
+            };
+            sh.program("bin", "uname", "echo Linux");
+            std::os::unix::fs::symlink("/bin/sh", sh.dir.path().join("bin/sh")).unwrap();
+            for p in programs {
+                sh.program("bin", p, "exit 0");
+            }
+            let sh = Arc::new(sh);
+            let session = RemoteSession::new(
+                "web".into(),
+                crate::remote::SshTarget {
+                    host: "web".into(),
+                    port: None,
+                    control_path: Default::default(),
+                },
+                crate::remote::RemoteOs::Linux,
+                crate::remote::ScpMode::Sftp,
+                sh.clone(),
+            );
+            let mut r = RemoteRunner::new(Arc::new(session));
+            // never the Homebrew of this computer
+            let brew = sh.dir.path().join("brew 한 'x'/bin");
+            r.brew_dirs = vec![brew.to_str().unwrap().into()];
+            (sh, r)
+        }
+
+        fn words(a: &[&str]) -> Vec<String> {
+            a.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn run(r: &RemoteRunner, argv: &[&str]) -> CmdOutput {
+            r.run(&words(argv), READ_TIMEOUT, &AtomicBool::new(false))
+        }
+
+        #[test]
+        fn every_word_reaches_the_server_as_it_is_in_a_plain_locale() {
+            let (sh, r) = server(&[], false);
+            sh.program(
+                "bin",
+                "rpm",
+                r#"printf '%s|' "$LC_ALL" "$HOMEBREW_NO_AUTO_UPDATE" "$PWD" "$@""#,
+            );
+            let odd = ["rpm", "a b", "it's", "$(x);|&", "한글\n", "%{NAME}\\t", "*"];
+            let o = run(&r, &odd);
+            assert_eq!(o.code, Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+            let want = format!("C|1|/|{}|", odd[1..].join("|"));
+            assert_eq!(String::from_utf8_lossy(&o.stdout), want);
+            assert_eq!(r.host().as_deref(), Some("web"));
+        }
+
+        #[test]
+        fn the_exit_status_is_the_program_s_and_a_missing_one_is_127() {
+            let (sh, r) = server(&[], false);
+            sh.program("bin", "dnf", "exit 100");
+            assert_eq!(run(&r, &["dnf"]).code, Some(100));
+            assert_eq!(run(&r, &["rpm"]).code, Some(MISSING_CODE));
+        }
+
+        #[test]
+        fn brew_is_found_where_homebrew_is_when_path_lacks_it() {
+            let (sh, r) = server(&["apt-get", "dpkg-query"], false);
+            sh.program("brew 한 'x'/bin", "brew", "echo here");
+            assert_eq!(run(&r, &["brew"]).stdout, b"here\n");
+            let found = r.managers(&AtomicBool::new(false)).unwrap();
+            assert_eq!(found, [Manager::Apt, Manager::Brew]);
+        }
+
+        #[test]
+        fn the_managers_are_found_in_one_round_trip() {
+            let (sh, r) = server(&["dnf", "rpm", "apt-get", "brew"], false);
+            let found = r.managers(&AtomicBool::new(false)).unwrap();
+            assert_eq!(found, [Manager::Dnf, Manager::Brew]);
+            assert_eq!(sh.streams.load(Ordering::SeqCst), 1);
+            let (sh, r) = server(&["brew", "dnf", "rpm"], false);
+            sh.program("bin", "uname", "echo Darwin");
+            let found = r.managers(&AtomicBool::new(false)).unwrap();
+            assert_eq!(found, [Manager::Brew, Manager::Dnf]);
+            let (_sh, r) = server(&[], false);
+            assert_eq!(r.managers(&AtomicBool::new(false)), Ok(vec![]));
+        }
+
+        #[test]
+        fn a_dropped_connection_says_so_and_is_not_no_manager() {
+            let (_sh, r) = server(&["dnf", "rpm"], true);
+            let said = |e: PackagesError| match e {
+                PackagesError::Other(m) => assert!(m.contains("refused"), "{m}"),
+                other => panic!("{other:?}"),
+            };
+            said(r.managers(&AtomicBool::new(false)).unwrap_err());
+            said(fetch(&r, Manager::Dnf, &AtomicBool::new(false)).unwrap_err());
+        }
+
+        #[test]
+        fn cancel_ends_the_program_on_the_server() {
+            let (sh, r) = server(&[], false);
+            let pid = sh.dir.path().join("pid");
+            // no program of the fake PATH: the shell waits on a builtin
+            sh.program(
+                "bin",
+                "dnf",
+                &format!("echo $$ > '{}'; while :; do :; done", pid.display()),
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (c, p) = (Arc::clone(&cancel), pid.clone());
+            let watch = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                while std::fs::read_to_string(&p).map_or(true, |s| !s.ends_with('\n')) {
+                    assert!(Instant::now() < until, "never started");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                c.store(true, Ordering::SeqCst);
+            });
+            let o = r.run(&words(&["dnf"]), READ_TIMEOUT, &cancel);
+            watch.join().unwrap();
+            assert_eq!(o.code, None);
+            let id: i32 = std::fs::read_to_string(&pid)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            // SAFETY: signal 0 only asks whether the process is there
+            while unsafe { libc::kill(id, 0) } == 0 {
+                assert!(Instant::now() < until, "still running");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn a_slow_server_times_out() {
+            let (sh, r) = server(&[], false);
+            sh.program("bin", "dnf", "read x; while :; do :; done");
+            let o = r.run(
+                &words(&["dnf"]),
+                Duration::from_millis(200),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(o.code, None);
+            assert_eq!(o.stderr, crate::session::timeout_msg().as_bytes());
+        }
+    }
+
+    #[cfg(unix)]
+    mod local_apt {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn folder(programs: &[&str]) -> tempfile::TempDir {
+            let d = tempfile::tempdir().unwrap();
+            for name in programs {
+                let p = d.path().join(name);
+                std::fs::write(&p, "#!/bin/sh\nprintf '%s' \"$LC_ALL\"\n").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            d
+        }
+
+        #[test]
+        fn apt_and_dnf_are_read_in_a_plain_locale() {
+            let d = folder(&["apt", "dpkg-query", "dnf", "rpm"]);
+            let r = LocalRunner::with_dirs(vec![d.path().into()]);
+            for p in ["apt", "dpkg-query", "dnf", "rpm"] {
+                let o = r.run(&[p.to_string()], READ_TIMEOUT, &AtomicBool::new(false));
+                assert_eq!(o.stdout, b"C", "{p}");
+            }
+        }
+
+        #[test]
+        fn the_managers_here_are_found_in_the_folders() {
+            let d = folder(&["apt-get", "dpkg-query", "rpm"]);
+            let r = LocalRunner::with_dirs(vec![d.path().into()]);
+            assert_eq!(r.managers(&AtomicBool::new(false)), Ok(vec![Manager::Apt]));
+        }
+    }
+
+    /// The real ones, read only: `cargo test --lib packages -- --ignored`.
+    #[test]
+    #[ignore = "asks the package managers of this computer"]
+    fn the_real_managers_are_read() {
+        let r = LocalRunner::system();
+        let no = AtomicBool::new(false);
+        for m in r.managers(&no).unwrap() {
+            let l = fetch(&r, m, &no).unwrap();
+            assert!(!l.packages.is_empty());
+            let newer = l.packages.iter().filter(|p| p.available.is_some()).count();
+            println!(
+                "{}: {} packages, {newer} newer, {:?}",
+                m.name(),
+                l.packages.len(),
+                l.notes
+            );
+        }
+    }
+
     /// The real one, read only: `cargo test --lib packages -- --ignored`.
     #[test]
     #[ignore = "asks the Homebrew of this computer"]
     fn the_real_brew_is_read() {
-        let l = fetch_brew(&LocalRunner::system(), &AtomicBool::new(false)).unwrap();
+        let l = fetch(
+            &LocalRunner::system(),
+            Manager::Brew,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(!l.packages.is_empty());
         let odd: Vec<_> = l.packages.iter().filter(|p| !p.usable).collect();
         assert!(odd.is_empty(), "{odd:?}");
