@@ -690,7 +690,7 @@ fn a_follow_up_after_enter() -> (TempDir, App) {
 fn a_held_enter_does_not_answer_the_next_question() {
     let (_tmp, mut app) = a_follow_up_after_enter();
     // the delay before a key repeats, then its repeats
-    advance(500);
+    advance(700);
     press(&mut app, KeyCode::Enter);
     for _ in 0..60 {
         advance(30);
@@ -728,7 +728,7 @@ fn someone_tapping_enter_is_ignored_once_at_most() {
 #[test]
 fn the_same_key_answers_at_once_after_the_repeat_delay() {
     let (_tmp, mut app) = a_follow_up_after_enter();
-    advance(650);
+    advance(800);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
 }

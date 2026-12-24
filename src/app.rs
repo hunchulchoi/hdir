@@ -1370,8 +1370,9 @@ struct ListPos {
     row: usize,
 }
 
-/// A held key starts to repeat within this long of being pressed...
-const REPEAT_DELAY: Duration = Duration::from_millis(600);
+/// A held key starts to repeat within this long of being pressed (X11: 660 ms,
+/// others about 500)...
+const REPEAT_DELAY: Duration = Duration::from_millis(750);
 /// ...and then keeps coming with gaps shorter than this.
 const REPEAT_GAP: Duration = Duration::from_millis(200);
 
@@ -43923,7 +43924,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app);
             for letter in ['o', 'o', 's'] {
-                advance(700); // a person reading the question
+                advance(800); // a person reading the question
                 press(&mut app, KeyCode::Char(letter));
                 let start = Instant::now();
                 while app.job.is_some() && app.dialog.is_none() {
