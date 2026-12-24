@@ -316,7 +316,7 @@ impl Cmd {
                     )
             }
             (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7),
-            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c'),
+            (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'u'),
             (Context::Git, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -603,6 +603,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Pack => ("압축", "Pack"),
         A::OpenIde => ("IDE 열기", "Open IDE"),
         A::OpenTerminal => ("터미널 열기", "Open terminal"),
+        A::Subshell => ("셸 열기", "Shell here"),
         A::ToggleExec => ("실행 권한", "Exec bit"),
         A::MakeSymlink => ("심볼릭 링크", "Symlink"),
         A::NewFile => ("새 파일", "New file"),
@@ -700,6 +701,8 @@ fn panel_menu() -> Group {
         act('j', A::FileJump),
         act('p', A::CommandPalette),
         act('c', A::CommandLine),
+        // the shell escape of less, vim and ftp
+        act('!', A::Subshell),
         act('u', A::Undo),
         act('i', A::Properties),
         act('o', A::OpenWith),
@@ -947,11 +950,12 @@ fn git_menu() -> Group {
         fk(2, "stage 넣기/빼기", "Stage/unstage"),
         f('4', A::Edit, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
-        fk(7, "모두 stage", "Stage all"),
+        fk(7, "모두 stage/새 브랜치", "Stage all/new branch"),
         f('0', A::Quit, "닫기", "Close"),
         kk('t', 2, "stage 넣기/빼기", "Stage/unstage"),
-        kk('a', 7, "모두 stage", "Stage all"),
+        kk('a', 7, "모두 stage/새 브랜치", "Stage all/new branch"),
         letter('c', "커밋", "Commit"),
+        letter('u', "브랜치 전환", "Switch branch"),
         letter('g', "변경", "Changes"),
         letter('h', "기록", "History"),
         letter('b', "브랜치", "Branches"),
@@ -2564,7 +2568,7 @@ mod tests {
     #[test]
     fn an_unknown_key_closes_with_a_note() {
         let root = panel();
-        for k in [NavKey::Char('!'), NavKey::Other, NavKey::Char('가')] {
+        for k in [NavKey::Char('&'), NavKey::Other, NavKey::Char('가')] {
             let mut nav = Nav::default();
             assert_eq!(press(&mut nav, &root, k), Step::Unknown, "{k:?}");
         }
@@ -2775,8 +2779,8 @@ mod tests {
             };
             assert!(at("\u{251c}\u{2500} F키 ") < at("\u{251c}\u{2500} 명령 "));
             assert!(at("\u{251c}\u{2500} 명령 ") < at("\u{251c}\u{2500} 하위 메뉴 "));
-            // 12 rows of entries, 3 band names, the top and the bottom
-            assert_eq!(box_lines(&text), 17, "{text}");
+            // 13 rows of entries, 3 band names, the top and the bottom
+            assert_eq!(box_lines(&text), 18, "{text}");
             // 100x30: 10 rows, with a line between each two
             let text = screen(&l, Context::Panel, "", 100, 30);
             assert_eq!(box_lines(&text), 22, "{text}");

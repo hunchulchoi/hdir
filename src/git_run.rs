@@ -460,6 +460,14 @@ impl Reader {
         Ok((status, left_out.len()))
     }
 
+    /// How many tracked files are not downloaded.
+    pub fn not_here(&self, repo: &Repo, stop: Stop) -> Result<usize, Trouble> {
+        if !repo.synced {
+            return Ok(0);
+        }
+        Ok(self.left_out(repo, stop)?.len())
+    }
+
     /// The tracked files that git must not read now.
     fn left_out(&self, repo: &Repo, stop: Stop) -> Result<Vec<OsString>, Trouble> {
         self.asked(stop, |ask, b| gitcloud::check_repository(&repo.top, ask, b))?;

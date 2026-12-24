@@ -1661,6 +1661,16 @@ pub fn drive_roots() -> Vec<std::path::PathBuf> {
     }
 }
 
+/// Is there surely no folder at `path`: nothing, or a file, there or on the
+/// way? (A link to a folder is one.) Blocking.
+pub fn no_folder(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::metadata(path) {
+        Ok(meta) => !meta.is_dir(),
+        Err(e) => matches!(e.kind(), NotFound | NotADirectory),
+    }
+}
+
 #[cfg(test)]
 mod drive_tests {
     use super::drive_roots_from_mask;

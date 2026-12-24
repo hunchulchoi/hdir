@@ -6,7 +6,7 @@
 //! Two things are not in it, and are up to the commands: a submodule has
 //! settings of its own, which `add` of the submodule, `stash` and `switch`
 //! heed; and hooks that lie in the work tree, or that a link leads to there,
-//! are others after a `switch`.
+//! are others after a `switch` ([`crate::git_switch`]).
 //!
 //! The writing itself is in [`crate::git_do`].
 
@@ -38,6 +38,18 @@ pub struct Consent {
     /// name, and of a known kind of command what it starts (see [`told`]).
     /// Nothing else of a value, it may be a secret.
     pub settings: Vec<String>,
+    /// The commit that may bring other hooks: the yes is for once.
+    pub with: Option<With>,
+}
+
+/// A commit whose files come into the work tree, maybe hooks among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct With {
+    /// In short.
+    pub commit: String,
+    /// The files that it has in the folder of the hooks. Empty: there are
+    /// none, or it is not known which.
+    pub hooks: Vec<String>,
 }
 
 /// The command lines of the settings, the user's own too, as they were
@@ -50,6 +62,114 @@ pub struct Commands {
     /// No hook, filter or other command runs, as far as can be told: what is
     /// written then is git's own.
     pub only_git: bool,
+    /// The folder of the hooks, also when they are the user's own.
+    pub hooks_at: PathBuf,
+    /// A setting of the repository says where they are.
+    pub hooks_named: bool,
+}
+
+/// Where a path leads, for the hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Through the work tree, or to a file of it: a commit can have that.
+    /// Also when it cannot be told.
+    Tree,
+    Elsewhere,
+    /// git, in its own process, would come to another place.
+    Odd,
+}
+
+/// Links are followed by hand, one to nothing too: a switch may put
+/// something there. git's own `.git` at the top is not of the work tree.
+/// Blocking.
+pub fn way(path: &Path, top: &Path) -> Way {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Ok(top) = top.canonicalize() else {
+        return Way::Tree;
+    };
+    // (a commit may have this; the top itself is on the way to `.git` too)
+    let below = |at: &Path| {
+        let first = at.strip_prefix(&top).map(|rel| rel.components().next());
+        matches!(first, Ok(Some(part)) if part.as_os_str() != ".git")
+    };
+    let mut rest: Vec<PathBuf> = Vec::new();
+    let ahead = |rest: &mut Vec<PathBuf>, path: &Path| {
+        rest.extend(
+            path.components()
+                .rev()
+                .map(|c| PathBuf::from(c.as_os_str())),
+        );
+    };
+    ahead(&mut rest, path);
+    let (mut at, mut links) = (PathBuf::new(), 0);
+    while let Some(part) = rest.pop() {
+        if part.as_os_str() == ".." {
+            // (Windows takes these out before it follows a link)
+            if cfg!(windows) {
+                return Way::Tree;
+            }
+            at.pop();
+        } else {
+            at.push(&part);
+        }
+        // (`C:` alone is the folder one is in there, not a place)
+        if !at.has_root() {
+            continue;
+        }
+        // `/proc/self` is another one for each process
+        if cfg!(unix) && at.starts_with("/proc") {
+            return Way::Odd;
+        }
+        match at.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                // (the link itself is a file that git may write)
+                if below(&at) {
+                    return Way::Tree;
+                }
+                links += 1;
+                let Some(to) = std::fs::read_link(&at).ok().filter(|_| links <= 40) else {
+                    return Way::Tree;
+                };
+                // (this computer has a name there too)
+                if on_another_server(&to, &top) {
+                    return Way::Tree;
+                }
+                at.pop();
+                ahead(&mut rest, &to);
+                continue;
+            }
+            // (one name for it: git knows the short ones of Windows, and
+            // other cases)
+            Ok(_) => match at.canonicalize() {
+                Ok(real) if same_place(&real, &top) => at.clone_from(&top),
+                Ok(real) => at = real,
+                Err(_) => return Way::Tree,
+            },
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+            Err(_) => return Way::Tree,
+        }
+        if below(&at) {
+            return Way::Tree;
+        }
+    }
+    match at == top || !at.has_root() {
+        true => Way::Tree,
+        false => Way::Elsewhere,
+    }
+}
+
+/// Are these one folder? (On Linux a disk that does not tell cases apart
+/// takes a name as it is typed.)
+#[cfg(unix)]
+fn same_place(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).ok();
+    a == b || id(a).is_some_and(|a| Some(a) == id(b))
+}
+
+#[cfg(not(unix))]
+fn same_place(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// What git would run of the repository itself in a write (`None`: nothing),
@@ -82,6 +202,8 @@ pub fn judge(
         .iter()
         .rfind(|s| s.key.eq_ignore_ascii_case(b"core.hookspath"));
     let at = hooks_folder(&repo.top, &at.out, set)?;
+    commands.hooks_at.clone_from(&at);
+    commands.hooks_named = set.is_some_and(is_the_repositorys);
     let hooks = if set.is_some_and(|set| is_the_users(set, &repo.top, &at)) {
         Vec::new()
     } else if on_another_server(&at, &repo.top) {
@@ -90,6 +212,7 @@ pub fn judge(
             "the hooks folder is on another computer",
         )));
     } else {
+        same_for_git(&at, &repo.top)?;
         hooks(&at, stop)?
     };
     if settings.is_empty() && hooks.is_empty() {
@@ -102,8 +225,44 @@ pub fn judge(
         hooks_at: at,
         hooks: hooks.into_iter().map(|h| h.name).collect(),
         settings: shown(&settings, &repo.top),
+        with: None,
     };
     Ok((Some(consent), commands))
+}
+
+/// `Err`: hdir would look at other hooks than git runs.
+fn same_for_git(at: &Path, top: &Path) -> Result<(), Trouble> {
+    // (one that is not downloaded is told of when it is read)
+    if !cfg!(unix) || cloud::path_not_downloaded(at) {
+        return Ok(());
+    }
+    let odd = |path: &Path| way(path, top) == Way::Odd;
+    let entry = || {
+        let mut all = std::fs::read_dir(at).into_iter().flatten().flatten();
+        all.any(|e| odd(&e.path()))
+    };
+    if odd(at) || entry() {
+        return Err(unsure(t(
+            "훅 폴더의 경로가 git에는 다른 곳임 (/proc)",
+            "the path of the hooks folder is another place for git (/proc)",
+        )));
+    }
+    Ok(())
+}
+
+/// The names of the remotes in the settings.
+pub fn remotes(reader: &Reader, repo: &Repo, stop: Stop) -> Result<Vec<Vec<u8>>, Trouble> {
+    let done = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+    let name = |s: &Setting| {
+        // (git writes the first and the last part in lower case)
+        let rest = s.key.strip_prefix(b"remote.")?;
+        let name = rest
+            .strip_suffix(b".url")
+            .or(rest.strip_suffix(b".fetch"))?;
+        Some(name.to_vec())
+    };
+    let all = gitstat::settings(&done.out);
+    Ok(all.iter().filter_map(name).collect())
 }
 
 /// The hooks that git runs for a commit.
@@ -210,6 +369,9 @@ pub fn for_a_commit(
         if !ours && on_another_server(&at, &repo.top) {
             // ([`judge`] says why)
             return Ok(Vec::new());
+        }
+        if !ours {
+            same_for_git(&at, &repo.top)?;
         }
         hooks(&at, stop)
     });
@@ -464,6 +626,8 @@ fn commands(settings: &[Setting], top: &Path) -> Commands {
         lines,
         top: top.to_path_buf(),
         only_git,
+        hooks_at: PathBuf::new(),
+        hooks_named: false,
     }
 }
 
@@ -785,6 +949,26 @@ mod tests {
     }
 
     const NEVER: Stop<'static> = &|| false;
+
+    /// `/proc/self/cwd` is the top of the repository for git, not for hdir.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_that_only_git_would_find_stop_every_write() {
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        let r = reader();
+        let refused = || {
+            let repo = r.open(d, &|_| true, NEVER).unwrap();
+            assert!(matches!(needs(&r, &repo, NEVER), Err(Trouble::Unsure(_))));
+        };
+        git(d, &["config", "core.hooksPath", "/proc/self/cwd/hk"]);
+        refused();
+        git(d, &["config", "--unset", "core.hooksPath"]);
+        let hooks = d.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd/x", hooks.join("pre-commit")).unwrap();
+        refused();
+    }
 
     fn asked(dir: &Path) -> Option<Consent> {
         let r = reader();
