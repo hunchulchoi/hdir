@@ -993,6 +993,9 @@ pub(crate) mod fake {
             if line.starts_with("winget list ") {
                 return out(0, &self.winget.lock().unwrap(), "");
             }
+            if line.starts_with("winget search ") {
+                return copy(&self.found.lock().unwrap());
+            }
             if line.starts_with("winget error 0x8A15010C ") {
                 return out(0, "0x8a15010c : X\n설치를 취소했습니다.\n", "");
             }

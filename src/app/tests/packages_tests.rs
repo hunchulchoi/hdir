@@ -859,6 +859,112 @@ fn packages_winget_that_succeeds_opens_no_box() {
     });
 }
 
+/// `I` on the results of a search: what is chosen, one command each.
+#[test]
+fn packages_winget_installs_what_a_search_found() {
+    use crate::packages_winget::tests::made;
+    let fake = FakeBrew::winget(&[&["One", "Made.One", "1", "2"]]);
+    let table = made(
+        &["이름", "장치 ID", "버전", "원본"],
+        &[
+            &["New A", "Made.NewA", "1", "winget"],
+            &["New B", "Made.NewB", "3", "winget"],
+        ],
+    );
+    *fake.found.lock().unwrap() = out(0, &table, "");
+    let (_f, shell, _t, mut app) = changing_with(fake);
+    search_for(&mut app, "new");
+    assert_eq!(found(&app), ["New A", "New B"]);
+    let command = |id| format!("winget install --id {id} --exact --source winget --no-upgrade");
+
+    // the one under the cursor; Enter alone is no
+    ask(&mut app, 'I');
+    let text = draw_text(&mut app, 120, 30);
+    assert!(text.contains("winget install"), "{text}");
+    assert!(text.contains("Made.NewA") && !text.contains("$ winget upgrade"));
+    later();
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.has_pending_run() && shell.log().is_empty());
+
+    // both, by selection
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(pane(&app).selected_count(), 2);
+    ask(&mut app, 'I');
+    yes(&mut app);
+    run(&mut app);
+    let ran = |id| format!("/nonexistent-hdir-test/{}", command(id));
+    assert_eq!(
+        shell.log(),
+        [ran("Made.NewA"), ran("Made.NewB"), "key".to_string()]
+    );
+}
+
+/// The window is gone when the commands end: the result is not lost, and a
+/// window opened since is not told of it.
+#[test]
+fn packages_winget_tells_the_status_line_when_the_window_is_closed() {
+    with_lang(Lang::Ko, || {
+        for (codes, said, fails) in [
+            (vec![], "완료 3, 실패 0", false),
+            (vec![7], "완료 2, 실패 1", true),
+        ] {
+            for again in [false, true] {
+                let (shell, _t, mut app) = winget();
+                shell.codes.lock().unwrap().extend(&codes);
+                ask(&mut app, 'U');
+                yes(&mut app);
+                assert!(app.has_pending_run());
+                app.packages = None;
+                if again {
+                    app.panel_action(Action::Packages);
+                    read(&mut app);
+                }
+                run(&mut app);
+                assert_eq!(ids_run(&shell).len(), 3, "it was answered yes");
+                assert_eq!(app.status.as_deref(), Some(said), "{again}");
+                assert_eq!(app.fail_box_visible(), fails, "{again}");
+                assert_eq!(app.packages.is_some(), again);
+            }
+        }
+    });
+}
+
+/// One entry for the whole run: the counts, and each id with its reason.
+#[test]
+fn packages_winget_records_a_failed_run_once() {
+    with_lang(Lang::Ko, || {
+        let kept = |codes: &[i32]| {
+            let conf = tempfile::tempdir().unwrap();
+            let (shell, _t, mut app) = winget();
+            app.configure(Some(conf.path().to_path_buf()), None);
+            shell.codes.lock().unwrap().extend(codes);
+            ask(&mut app, 'U');
+            yes(&mut app);
+            run(&mut app);
+            read(&mut app);
+            assert!(app.flush_failure_log(Duration::from_secs(60)));
+            crate::failure_log::read(conf.path())
+        };
+        let entries = kept(&[0x8A15_010C_u32 as i32, 7]);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(e.title.starts_with("winget 실패: "), "{}", e.title);
+        assert_eq!(e.summary, "완료 1, 실패 2");
+        assert_eq!(
+            e.details,
+            [
+                "Made.One: 설치를 취소했습니다. (0x8A15010C)",
+                "Made.Zed: 종료 코드 7"
+            ]
+        );
+        assert_eq!((&e.note, &e.server), (&None, &None));
+        // neither a success nor what the person stopped is a failure
+        assert!(kept(&[]).is_empty());
+        assert!(kept(&[0, -1]).is_empty());
+    });
+}
+
 fn one() -> Arc<FakeBrew> {
     FakeBrew::brew(&[("jq", "1")], &[("jq", "2")])
 }
