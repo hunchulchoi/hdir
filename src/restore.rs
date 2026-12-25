@@ -461,15 +461,26 @@ pub fn find(dir: &Path) -> Found {
 /// the end of a run waits for its uploads at most 120 s after the save.
 pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// `.hdir-tmp-<pid>-<n>-last-place.toml`, the name `write_atomic` gives the
-/// saved place's temporary file ([`crate::fs_ops::temp_sibling`]).
-fn is_temp_name(name: &str, of: &str) -> bool {
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix(".hdir-tmp-")
-        .and_then(|rest| rest.strip_suffix(of))
-        .and_then(|rest| rest.strip_suffix('-'))
-        .and_then(|numbers| numbers.split_once('-'))
-        .is_some_and(|(pid, n)| number(pid) && number(n))
+/// How much of a name [`crate::fs_ops::temp_sibling`] keeps in the temporary
+/// one.
+const TEMP_KEEPS: usize = 100;
+
+/// `.hdir-tmp-<pid>-<n>-<kept>`, the name `write_atomic` gives a temporary
+/// file ([`crate::fs_ops::temp_sibling`]); `kept` is the start of the name of
+/// the file being saved.
+fn is_temp_name(name: &OsStr, kept: &OsStr) -> bool {
+    let number = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    name.as_encoded_bytes()
+        .strip_prefix(b".hdir-tmp-")
+        .and_then(|rest| rest.strip_suffix(kept.as_encoded_bytes()))
+        .and_then(|rest| rest.strip_suffix(b"-"))
+        .is_some_and(|numbers| {
+            let mut parts = numbers.split(|&b| b == b'-');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(pid), Some(n), None) if number(pid) && number(n)
+            )
+        })
 }
 
 /// Remove the temporary files that saves of the place left behind: a save
@@ -483,16 +494,17 @@ pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
         && let Ok(real) = place.canonicalize()
         && let (Some(folder), Some(name)) = (real.parent(), real.file_name())
     {
-        sweep_folder(folder, &name.to_string_lossy(), now);
+        sweep_folder(folder, name, now);
     }
 }
 
-pub(crate) fn sweep_folder(dir: &Path, of: &str, now: std::time::SystemTime) {
+pub(crate) fn sweep_folder(dir: &Path, of: impl AsRef<OsStr>, now: std::time::SystemTime) {
+    let kept = crate::platform::truncated_name(of.as_ref(), TEMP_KEEPS);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !is_temp_name(&entry.file_name().to_string_lossy(), of) {
+        if !is_temp_name(&entry.file_name(), &kept) {
             continue;
         }
         // the entry itself, not what a link points at
@@ -1191,6 +1203,52 @@ mod tests {
         for p in &kept {
             assert!(p.exists(), "{p:?}");
         }
+    }
+
+    #[test]
+    fn an_old_temporary_file_of_a_long_name_is_swept() {
+        let t = tempfile::tempdir().unwrap();
+        // 200 bytes each; the second is cut inside a letter on unix
+        for long in ["x".repeat(200), format!("ab{}", "가".repeat(66))] {
+            let left = crate::fs_ops::temp_sibling(&t.path().join(&long));
+            aged(&left, STALE_AFTER * 2);
+            sweep_folder(t.path(), &long, std::time::SystemTime::now());
+            assert!(!left.exists(), "{left:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_users_like_a_long_names_temporary_one_is_not_swept() {
+        let t = tempfile::tempdir().unwrap();
+        let long = "x".repeat(200);
+        let kept = [
+            format!(".hdir-tmp-1-2-{}", "x".repeat(99)),
+            format!(".hdir-tmp-1-2-{}", "x".repeat(101)),
+            format!(".hdir-tmp-my-2-{}", "x".repeat(100)),
+            format!(".hdir-tmp-1-2-3-{}", "x".repeat(100)),
+        ]
+        .map(|n| t.path().join(n));
+        for p in &kept {
+            aged(p, STALE_AFTER * 2);
+        }
+        sweep_folder(t.path(), long, std::time::SystemTime::now());
+        for p in &kept {
+            assert!(p.exists(), "{p:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_leftover_beside_a_linked_file_with_a_long_name_is_swept() {
+        let (cfg, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = other.path().join(format!("공백 '{}", "x".repeat(190)));
+        std::fs::write(&real, "x").unwrap();
+        std::os::unix::fs::symlink(&real, file(cfg.path())).unwrap();
+        let left = crate::fs_ops::temp_sibling(&real);
+        aged(&left, STALE_AFTER * 2);
+        sweep_stale(cfg.path(), std::time::SystemTime::now());
+        assert!(!left.exists(), "{left:?}");
+        assert!(real.exists());
     }
 
     #[test]
