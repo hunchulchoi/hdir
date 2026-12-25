@@ -1031,7 +1031,8 @@ impl Apart {
                 out.companions.push(rel);
                 continue;
             }
-            if is_dir {
+            // (looked at again: a link put there since would lead elsewhere)
+            if is_dir && std::fs::symlink_metadata(&q).ok()?.is_dir() {
                 for (i, e) in std::fs::read_dir(&q).ok()?.enumerate() {
                     if i % crate::platform::LIST_POLL == 0 && stop() {
                         return None;
@@ -9673,7 +9674,7 @@ mod tests {
         let f = mac_host("0 0\n", "0 0\n");
         assert!(up(&f, mac_side(&f)).contains(TOLD_THERE));
 
-        // the commands themselves, the same on every system
+        // the commands themselves, the same on a system that is no Mac
         let meta = TarMeta {
             dot_files: true,
             ..TarMeta::NONE
@@ -9698,6 +9699,26 @@ mod tests {
                 "/s",
             ];
             assert_eq!(here, want.map(OsString::from));
+        }
+    }
+
+    /// Between Macs a `._` file by itself is not carried (HDIR-393): that is an
+    /// error, not a copy that is done.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lone_dot_underscore_file_between_macs_is_not_said_to_be_there() {
+        let t = tempfile::tempdir().unwrap();
+        let src = private_dir(t.path(), "src");
+        fs::write(src.join("._x"), "my own text").unwrap();
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let dest = tempfile::tempdir().unwrap();
+            let server = Side::Remote(crate::testutil::local_session(t.path()));
+            let s = spec(kind, server, &src, &["._x"], Side::Local, dest.path());
+            let r = run(&s, &mut Ctl::new());
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{kind:?}: {r:?}");
+            assert_eq!((r.copied, r.done_sources.len()), (0, 0));
+            assert_eq!(inside(dest.path()), [""; 0]);
+            assert_eq!(fs::read_to_string(src.join("._x")).unwrap(), "my own text");
         }
     }
 
@@ -9958,6 +9979,39 @@ mod tests {
         });
         let stop = AtomicBool::new(true);
         assert_eq!(on_exfat(|| local_count(&d, &stop)), None);
+    }
+
+    /// The kind of an entry comes from the listing: one that is a link by the
+    /// time its turn comes is sent as that, and not looked into.
+    #[test]
+    fn a_folder_that_became_a_link_is_not_entered() {
+        const FOLDERS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+        let t = tempfile::tempdir().unwrap();
+        let src = with_companions(t.path());
+        let outside = private_dir(t.path(), "outside");
+        fs::write(outside.join("secret"), "x").unwrap();
+        for n in FOLDERS {
+            fs::create_dir(src.join("d").join(n)).unwrap();
+        }
+        // the first `._` file of `d` that is looked at makes them all links:
+        // in whatever order they come, some are not entered yet
+        let look: fn(&Path) -> Option<crate::apple_double::Look> = |p| {
+            let d = p.parent().unwrap();
+            for n in FOLDERS {
+                if fs::remove_dir(d.join(n)).is_ok() {
+                    std::os::unix::fs::symlink("../../outside", d.join(n)).unwrap();
+                }
+            }
+            crate::apple_double::exfat_look(p)
+        };
+        let no = AtomicBool::new(false);
+        let tree = crate::apple_double::with_look(look, || {
+            Apart::look(&src, std::ffi::OsStr::new("d"), &no)
+        });
+        let sent = tree.unwrap().sent;
+        assert!(src.join("d/1/secret").exists(), "a link now");
+        assert!(sent.iter().any(|p| p.ends_with("d/1")), "{sent:?}");
+        assert!(!sent.iter().any(|p| p.ends_with("secret")), "{sent:?}");
     }
 
     #[test]
