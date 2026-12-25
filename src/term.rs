@@ -906,10 +906,34 @@ fn gone_error() -> io::Error {
 
 /// Show the cursor before the screen is left for a program. ratatui remembers
 /// one it hid and shows it as the terminal value is dropped; on a terminal
-/// that closed during the program that fails, and its `eprintln!` of it
-/// panics. One that cannot be written to now is gone: no program is started.
-fn cursor_back<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) -> io::Result<()> {
-    terminal.show_cursor().map_err(|_| gone_error())
+/// that is gone that fails, and its `eprintln!` of it panics. So when the
+/// terminal is `gone`, or the cursor cannot be shown now, the value is swapped
+/// for a fresh one and never dropped, and no program is started.
+fn cursor_back<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    gone: bool,
+    backend: impl Fn() -> B,
+) -> io::Result<()> {
+    if !gone && terminal.show_cursor().is_ok() {
+        return Ok(());
+    }
+    // one that asks for nothing: a terminal that is gone is not asked
+    let empty = || {
+        let viewport = ratatui::Viewport::Fixed(ratatui::layout::Rect::ZERO);
+        Terminal::with_options(backend(), ratatui::TerminalOptions { viewport })
+    };
+    // else full screen, so that a terminal that is still there after all is
+    // drawn on as before
+    let fresh = if gone {
+        empty()
+    } else {
+        Terminal::new(backend()).or_else(|_| empty())
+    };
+    if let Ok(fresh) = fresh {
+        // dropping the old one would try the cursor once more
+        std::mem::forget(std::mem::replace(terminal, fresh));
+    }
+    Err(gone_error())
 }
 
 /// Temporarily leave the TUI, run `f` (e.g. `$EDITOR`), then re-enter and clear.
@@ -917,12 +941,10 @@ pub fn suspend<T>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     f: impl FnOnce() -> T,
 ) -> io::Result<T> {
-    // nothing is started for a terminal that is gone
-    if crate::ttyguard::gone() {
-        return Err(gone_error());
-    }
     let new = || Terminal::new(CrosstermBackend::new(io::stdout()));
-    cursor_back(terminal)?;
+    // nothing is started for a terminal that is gone
+    let backend = || CrosstermBackend::new(io::stdout());
+    cursor_back(terminal, crate::ttyguard::gone(), backend)?;
     let (result, fresh) = suspend_with(&mut CrosstermOps, f, new).inspect_err(|_| {
         // (the screen was cleared, and all of it is to be drawn again)
         let _ = reenter(terminal, new);
@@ -1413,8 +1435,83 @@ mod tests {
             },
         )
         .unwrap();
-        let e = cursor_back(&mut terminal).unwrap_err();
+        let backend = || CrosstermBackend::new(Dead);
+        let e = cursor_back(&mut terminal, false, backend).unwrap_err();
         assert_eq!(e.to_string(), "the terminal is gone");
+    }
+
+    /// Counts the tries to show the cursor; once `dead` they fail, as does
+    /// asking for the size.
+    struct Dying {
+        inner: TestBackend,
+        dead: Rc<std::cell::Cell<bool>>,
+        shows: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Backend for Dying {
+        type Error = io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content).map_err(io::Error::other)
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor().map_err(io::Error::other)
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.shows.set(self.shows.get() + 1);
+            if self.dead.get() {
+                return Err(io::Error::other("closed"));
+            }
+            self.inner.show_cursor().map_err(io::Error::other)
+        }
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position().map_err(io::Error::other)
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> io::Result<()> {
+            self.inner.set_cursor_position(p).map_err(io::Error::other)
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear().map_err(io::Error::other)
+        }
+        fn clear_region(&mut self, t: ClearType) -> io::Result<()> {
+            self.inner.clear_region(t).map_err(io::Error::other)
+        }
+        fn size(&self) -> io::Result<Size> {
+            if self.dead.get() {
+                return Err(io::Error::other("closed"));
+            }
+            self.inner.size().map_err(io::Error::other)
+        }
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size().map_err(io::Error::other)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush().map_err(io::Error::other)
+        }
+    }
+
+    /// HDIR-359: the value left behind has no cursor to show as it is
+    /// dropped, whether the terminal was known to be gone or not.
+    #[test]
+    fn a_terminal_that_is_gone_leaves_nothing_for_the_drop_to_do() {
+        for gone in [false, true] {
+            let dead = Rc::new(std::cell::Cell::new(false));
+            let shows = Rc::new(std::cell::Cell::new(0));
+            let backend = || Dying {
+                inner: TestBackend::new(10, 2),
+                dead: Rc::clone(&dead),
+                shows: Rc::clone(&shows),
+            };
+            let mut terminal = Terminal::new(backend()).unwrap();
+            terminal.hide_cursor().unwrap();
+            dead.set(true);
+            assert!(cursor_back(&mut terminal, gone, backend).is_err());
+            let tried = shows.get();
+            drop(terminal);
+            assert_eq!(shows.get(), tried, "gone: {gone}");
+        }
     }
 
     #[test]

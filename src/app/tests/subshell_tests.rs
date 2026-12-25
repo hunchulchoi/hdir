@@ -371,3 +371,63 @@ fn not_in_the_trash_view() {
         );
     }
 }
+
+// ---- HDIR-359: what lies over the panels keeps the keys
+
+/// The shell has no key of its own: one the person bound.
+fn bind_shell(app: &mut App) {
+    let cfg: crate::keymap::KeysConfig = toml::from_str("[bind]\nsubshell = \"Ctrl+F9\"").unwrap();
+    app.settings.keymap = crate::keymap::build(&cfg).0;
+}
+
+fn press_bound(app: &mut App) {
+    press_mods(app, KeyCode::F(9), KeyModifiers::CONTROL);
+}
+
+fn press_leader(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+    press(app, KeyCode::Char('!'));
+}
+
+#[test]
+fn the_bound_key_and_the_leader_open_it_from_the_panels() {
+    for keys in [press_bound, press_leader] {
+        let (_t, mut app) = fixture();
+        let _fake = faked(&mut app);
+        bind_shell(&mut app);
+        keys(&mut app);
+        assert!(app.pending_shell.is_some());
+    }
+}
+
+#[test]
+fn a_dialog_keeps_the_keys_of_the_shell() {
+    // a text field, and a question
+    for open_with in [KeyCode::F(7), KeyCode::F(8)] {
+        let (_t, mut app) = fixture();
+        let fake = faked(&mut app);
+        bind_shell(&mut app);
+        cursor_to(&mut app, "f.txt");
+        press(&mut app, open_with);
+        assert!(app.dialog.is_some(), "{open_with:?}");
+        press_bound(&mut app);
+        press_leader(&mut app);
+        assert!(app.dialog.is_some(), "{open_with:?}");
+        assert!(app.pending_shell.is_none(), "{open_with:?}");
+        assert!(calls(&fake).is_empty());
+    }
+}
+
+#[test]
+fn the_command_palette_keeps_the_keys_of_the_shell() {
+    let (_t, mut app) = fixture();
+    let fake = faked(&mut app);
+    bind_shell(&mut app);
+    press_mods(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert!(app.palette.is_some());
+    press_bound(&mut app);
+    press_leader(&mut app);
+    assert!(app.palette.is_some(), "typed into its query");
+    assert!(app.pending_shell.is_none());
+    assert!(calls(&fake).is_empty());
+}
