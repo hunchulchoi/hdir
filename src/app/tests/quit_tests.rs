@@ -1243,8 +1243,10 @@ fn a_key_on_its_way_does_not_answer_the_question_about_new_work() {
     app.ask_guard = Duration::from_millis(750);
     let _pack = pack(&mut app);
     app.tick();
-    // meant for "force" on the red question
+    // meant for "force" on the red question; the Enter after the dialog's
+    // own settle time, inside the guard
     press(&mut app, KeyCode::Left);
+    advance(400);
     press(&mut app, KeyCode::Enter);
     assert!(says_new_work(&app) && !pack_cancelled(&app));
     advance(1000);

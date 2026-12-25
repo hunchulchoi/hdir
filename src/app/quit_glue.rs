@@ -252,11 +252,11 @@ impl App {
     /// "cancel all" the person still wants to leave, but did not agree to
     /// cancel what came since: the refusal window, and the question again.
     fn refuse_quit_again(&mut self, cd: bool, ctx: Context) {
-        let again = self.quit_block.after_cancel_all;
+        let again = std::mem::take(&mut self.quit_block.after_cancel_all);
         self.refuse_quit(cd, ctx);
-        // (a job's own question, if it just opened, stays)
+        // (a job's own question, if it just opened, stays: after it, only
+        // the refusal window, and the wish is not kept for later)
         if again && self.dialog.is_none() {
-            self.quit_block.after_cancel_all = false;
             let news = crate::i18n::t(
                 "그사이 새 작업이 생겼습니다.",
                 "New work has appeared since.",
