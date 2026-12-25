@@ -18311,7 +18311,6 @@ fn held_note(n: usize) -> String {
     )
 }
 
-/// Status-bar text for a finished copy/move job.
 #[cfg(test)]
 mod job_summary_tests {
     use super::*;
@@ -18367,8 +18366,20 @@ mod job_summary_tests {
                     with_lang(Lang::Ko, || job_summary(kind, &report)),
                     with_lang(Lang::En, || job_summary(kind, &report)),
                 );
-                assert!(ko.starts_with("디스크에 없을 수 있음"), "{ko}");
-                assert!(en.starts_with("May not be on the disk"), "{en}");
+                if outcome == OpOutcome::Cancelled {
+                    // first that it was cancelled, then the doubt
+                    assert!(
+                        ko.starts_with("취소됨") && ko.contains("디스크에 없을 수 있음"),
+                        "{ko}"
+                    );
+                    assert!(
+                        en.starts_with("Cancelled") && en.contains("may not be on the disk"),
+                        "{en}"
+                    );
+                } else {
+                    assert!(ko.starts_with("디스크에 없을 수 있음"), "{ko}");
+                    assert!(en.starts_with("May not be on the disk"), "{en}");
+                }
                 if let OpOutcome::Failed(why) = &outcome {
                     assert!(ko.contains(why) && en.contains(why), "{ko} / {en}");
                 }
@@ -18377,10 +18388,15 @@ mod job_summary_tests {
     }
 }
 
+/// Status-bar text for a finished copy/move job.
 fn job_summary(kind: JobKind, report: &OpReport) -> String {
     let n = report.copied;
     let mut status = match &report.outcome {
         // never "copied N" for what a power cut or a pulled drive could undo
+        OpOutcome::Cancelled if report.not_on_disk => crate::tr!(
+            "취소됨, 복사한 것이 디스크에 없을 수 있음 (처리 {n}개)",
+            "Cancelled; what was copied may not be on the disk yet ({n} done)"
+        ),
         outcome if report.not_on_disk => {
             let mut s = crate::tr!(
                 "디스크에 없을 수 있음 (처리 {n}개)",
