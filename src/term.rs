@@ -349,6 +349,12 @@ pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
 
+/// Whether a Ctrl+C came since the terminal was handed over (see
+/// [`forget_interrupt`]), to the program that has it or between two.
+pub fn interrupted() -> bool {
+    STOP_INT.load(Ordering::SeqCst)
+}
+
 /// While this is alive a Ctrl+C in the console is for the program that has
 /// it: Windows would end hdir too. Elsewhere [`install_signal_handlers`] does
 /// that all the time.

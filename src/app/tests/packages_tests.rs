@@ -319,6 +319,8 @@ struct Shell {
     code: std::sync::Mutex<i32>,
     /// The codes of the first commands, before `code`.
     codes: std::sync::Mutex<std::collections::VecDeque<i32>>,
+    /// Ctrl+C is pressed during this command (from 1; 0: never).
+    ctrl_c: std::sync::Mutex<usize>,
 }
 
 impl Shell {
@@ -336,6 +338,10 @@ impl Launcher for Shell {
     }
     fn wait_key(&self) {
         self.log.lock().unwrap().push("key".into());
+    }
+    fn interrupted(&self) -> bool {
+        let at = *self.ctrl_c.lock().unwrap();
+        at > 0 && self.cwd.lock().unwrap().len() >= at
     }
     fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
         let words: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
@@ -681,15 +687,20 @@ fn after(
     draw_text(&mut app, 120, 30)
 }
 
-/// winget with three packages to upgrade; `U` answered yes, the commands
-/// ending with `codes`.
-fn winget_all(codes: &[i32]) -> (Arc<Shell>, TempDir, App) {
-    let (_f, shell, t, mut app) = changing_with(FakeBrew::winget(&[
+/// winget with three packages to upgrade.
+fn winget() -> (Arc<Shell>, TempDir, App) {
+    let (_f, shell, t, app) = changing_with(FakeBrew::winget(&[
         &["One", "Made.One", "1", "2"],
         &["Two", "Made.Two", "1", "2"],
         &["Three", "Made.Zed", "1", "2"],
         &["hdir", "hunchulchoi.hdir", "0.1", "0.2"],
     ]));
+    (shell, t, app)
+}
+
+/// `U` answered yes, the commands ending with `codes`.
+fn winget_all(codes: &[i32]) -> (Arc<Shell>, TempDir, App) {
+    let (shell, t, mut app) = winget();
     shell.codes.lock().unwrap().extend(codes);
     ask(&mut app, 'U');
     yes(&mut app);
@@ -740,6 +751,100 @@ fn packages_winget_stops_at_ctrl_c() {
             );
         }
     });
+}
+
+/// The program Ctrl+C stopped may end with any code, or well.
+#[test]
+fn packages_winget_stops_at_ctrl_c_whatever_the_code() {
+    with_lang(Lang::Ko, || {
+        for (code, said) in [
+            (5, "완료 0, 실패 1, 중단하여 시작하지 않음 2"),
+            (0, "완료 1, 실패 0, 중단하여 시작하지 않음 2"),
+        ] {
+            let (shell, _t, mut app) = winget();
+            *shell.ctrl_c.lock().unwrap() = 1;
+            shell.codes.lock().unwrap().push_back(code);
+            ask(&mut app, 'U');
+            yes(&mut app);
+            run(&mut app);
+            read(&mut app);
+            assert_eq!(ids_run(&shell), ["Made.One"], "{code}");
+            assert!(!app.fail_box_visible(), "it was wanted");
+            let text = draw_text(&mut app, 120, 30);
+            assert!(text.contains(said), "{text}");
+        }
+    });
+}
+
+#[test]
+fn packages_winget_changes_what_is_chosen() {
+    for (key, command) in [
+        ('u', "winget upgrade --id Made.One --exact --source winget"),
+        (
+            'd',
+            "winget uninstall --id Made.One --exact --source winget",
+        ),
+        ('R', "winget source update --name winget"),
+    ] {
+        let (shell, _t, mut app) = winget();
+        while app.packages.as_ref().unwrap().current().unwrap().id != "Made.One" {
+            press(&mut app, KeyCode::Down);
+        }
+        ask(&mut app, key);
+        // Enter alone is no
+        later();
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.has_pending_run(), "{key}");
+        ask(&mut app, key);
+        yes(&mut app);
+        run(&mut app);
+        let want = format!("/nonexistent-hdir-test/{command}");
+        assert_eq!(shell.log(), [want, "key".to_string()]);
+    }
+}
+
+#[test]
+fn packages_winget_without_the_terminal_runs_nothing_and_says_so() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget();
+        ask(&mut app, 'U');
+        yes(&mut app);
+        app.run_pending(|_| Err(std::io::Error::other("no tty")));
+        read(&mut app);
+        assert!(shell.log().is_empty() && !app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("명령은 실행하지 않음: no tty"), "{text}");
+        assert!(!text.contains("완료 0"), "{text}");
+
+        // run, and then the screen does not come back
+        ask(&mut app, 'U');
+        yes(&mut app);
+        app.run_pending(|f| {
+            let _ = f();
+            Err(std::io::Error::other("gone"))
+        });
+        read(&mut app);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("완료 3, 실패 0"), "{text}");
+        assert!(text.contains("명령은 실행됨): gone"), "{text}");
+    });
+}
+
+#[test]
+fn packages_winget_in_a_window_shows_every_command_to_copy() {
+    let (shell, _t, mut app) = winget();
+    app.batch_login = true;
+    press(&mut app, KeyCode::Char('U'));
+    wait_for(&mut app, "the commands", |a| a.dialog.is_some());
+    let Some((_, PendingAction::PackagesCopy(text))) = &app.dialog else {
+        panic!("a box to copy from");
+    };
+    let one = |id| format!("winget upgrade --id {id} --exact --source winget");
+    assert_eq!(
+        *text,
+        ["Made.One", "Made.Zed", "Made.Two"].map(one).join("\n")
+    );
+    assert!(shell.log().is_empty());
 }
 
 #[test]

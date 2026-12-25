@@ -269,16 +269,20 @@ fn command_parts(commands: &[Vec<String>]) -> impl Iterator<Item = Part> {
 }
 
 /// winget's commands, one for each package, as one part.
-fn winget_part(commands: &[Vec<String>]) -> Option<Part> {
+fn winget_part(verb: Verb, commands: &[Vec<String>]) -> Option<Part> {
     let ids: Option<Vec<String>> = commands.iter().map(|c| id_of(c).map(sanitize)).collect();
     let ids = ids.filter(|ids| ids.len() > 1)?;
     let mut one = commands[0].clone();
     one[3] = t("이름", "NAME").into();
     let (line, n) = (one.join(" "), ids.len());
-    let head = crate::tr!(
-        "$ {line} ({n}개, 하나씩. 전부는 창의 목록에):",
-        "$ {line} ({n}, one by one; all are in the window's list):"
-    );
+    let head = if verb == Verb::UpgradeAll {
+        crate::tr!(
+            "$ {line} ({n}개, 하나씩. 전부는 창의 목록에):",
+            "$ {line} ({n}, one by one; all are in the window's list):"
+        )
+    } else {
+        crate::tr!("$ {line} ({n}개, 하나씩):", "$ {line} ({n}, one by one):")
+    };
     Some(Part { head, names: ids })
 }
 
@@ -305,16 +309,26 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         return None;
     }
     let mut parts = vec![Part::text(place(ask.host.as_deref()))];
-    match winget_part(&ask.steps.commands) {
+    match winget_part(ask.verb, &ask.steps.commands) {
         Some(all) => parts.push(all),
         None => parts.extend(command_parts(&ask.steps.commands)),
     }
+    // winget removes without a question of its own, and one command is about
+    // one package: which must be seen here
+    let commands = &ask.steps.commands;
+    let whole = ask.manager == Manager::Winget
+        && !commands.is_empty()
+        && (commands.len() == 1 || ask.verb == Verb::Remove);
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
     parts.extend(parts_left_out(&ask.steps, ask.host.is_some()));
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
-        let rows: Vec<String> = parts.iter().flat_map(|p| p.rows(width, each)).collect();
+        let rows = |(i, p): (usize, &Part)| {
+            let most = if whole && i == 1 { usize::MAX } else { each };
+            p.rows(width, most)
+        };
+        let rows: Vec<String> = parts.iter().enumerate().flat_map(rows).collect();
         (rows.len() <= most).then_some(rows)
     })
 }
@@ -432,6 +446,17 @@ mod tests {
                 }
                 assert!(!all.contains("함께 지워지는"), "{all}");
             }
+            // winget does not ask before it removes: all are named, or it
+            // cannot be answered
+            a.verb = Verb::Remove;
+            assert_eq!(lines(&a, 40, 14), None);
+            let all = lines(&a, 72, 30).unwrap().join(" ");
+            assert!(
+                all.contains("Made-Up.Tool20") && !all.contains("외 "),
+                "{all}"
+            );
+            assert!(!all.contains("창의 목록"), "{all}");
+            a.verb = Verb::UpgradeAll;
             // to copy: every one of them
             let whole = whole_lines(&a).join("\n");
             assert_eq!(whole.matches("$ winget upgrade --id Made-Up").count(), 21);
@@ -441,6 +466,14 @@ mod tests {
             let one = lines(&a, 72, 18).unwrap().join(" ");
             assert!(one.contains("--id Made-Up.Tool0 --exact"), "{one}");
             assert!(one.contains("다시 묻지 않고"), "{one}");
+            // its id is never cut
+            let long = "Made-Up.Redistributable.2015Plus.With.A.Name.x64";
+            a.steps.commands[0][3] = long.into();
+            for (width, most) in [(52, 4), (32, 5), (32, 9), (72, 18)] {
+                let got = lines(&a, width, most);
+                let shown = got.is_none_or(|l| l.concat().replace(' ', "").contains(long));
+                assert!(shown, "{width}x{most}");
+            }
         });
     }
 

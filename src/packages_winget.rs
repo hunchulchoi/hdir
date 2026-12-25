@@ -16,8 +16,13 @@ use crate::packages::{Kind, Package, PackagesError, classify, field, lines, word
 pub const NOTHING_FOUND: i32 = 0x8A15_0014_u32 as i32;
 /// The installed version when winget does not know it (not translated).
 pub const UNKNOWN_VERSION: &str = "Unknown";
-/// winget's own end after Ctrl-C, and that of a program Windows ended so.
-const CTRL_C: [i32; 2] = [0x8A15_0005_u32 as i32, 0xC000_013A_u32 as i32];
+/// winget's own end after Ctrl-C, that of a program Windows ended so, and
+/// "Operation aborted" (a download that was stopped).
+const CTRL_C: [i32; 3] = [
+    0x8A15_0005_u32 as i32,
+    0xC000_013A_u32 as i32,
+    0x8000_4004_u32 as i32,
+];
 /// The terms of a source were not agreed to.
 const NOT_AGREED: i32 = 0x8A15_0046_u32 as i32;
 

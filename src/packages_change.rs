@@ -235,7 +235,14 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
                 Act::Remove => "uninstall",
                 Act::Install => "install",
             };
-            let one = |id| words(&["winget", verb, "--id", id, "--exact", "--source", "winget"]);
+            let one = |id| {
+                let mut c = words(&["winget", verb, "--id", id, "--exact", "--source", "winget"]);
+                // it upgrades what is installed already: not asked for
+                if matches!(act, Act::Install) {
+                    c.push("--no-upgrade".into());
+                }
+                c
+            };
             targets.iter().map(|(id, _)| one(id)).collect()
         }
     }
@@ -305,8 +312,11 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
         }
         Change::Install(list) => {
             let chosen = chosen(manager, list)?;
-            let targets: Vec<_> = chosen.iter().map(|p| (&p.id, p.kind)).collect();
-            steps.commands = named(manager, Act::Install, &targets);
+            // Windows cannot replace the running one
+            let ours = |p: &&Package| manager == Manager::Winget && is_hdir(manager, &p.id, p.kind);
+            steps.hdir = chosen.iter().any(ours);
+            let targets = chosen.iter().filter(|p| !ours(p)).map(|p| (&p.id, p.kind));
+            steps.commands = named(manager, Act::Install, &targets.collect::<Vec<_>>());
         }
         Change::Upgrade(list) => {
             let chosen = chosen(manager, list)?;
@@ -713,15 +723,25 @@ mod tests {
             (Change::Install(two.clone()), "install"),
             (all(two), "upgrade"),
         ] {
+            let more = if verb == "install" {
+                " --no-upgrade"
+            } else {
+                ""
+            };
             assert_eq!(preview_commands(Manager::Winget, &change), Ok(vec![]));
             let want =
-                ["Made.One", "Made.Two+"].map(|id| format!("winget {verb} --id {id} {tail}"));
+                ["Made.One", "Made.Two+"].map(|id| format!("winget {verb} --id {id} {tail}{more}"));
             assert_eq!(lines(&run(Manager::Winget, change)), want);
         }
         let refresh = run(Manager::Winget, Change::Refresh);
         assert_eq!(lines(&refresh), ["winget source update --name winget"]);
         let odd = commands(Manager::Winget, &Change::Install(vec![w("Made&One")]), None);
         assert_eq!(odd, Err(Refused::Unusable("Made&One".into())));
+        // a search does not always know that hdir is there
+        let both = Change::Install(vec![w("hunchulchoi.hdir"), w("Made.One")]);
+        let steps = run(Manager::Winget, both);
+        assert!(steps.hdir);
+        assert_eq!(steps.commands.len(), 1);
     }
 
     #[test]

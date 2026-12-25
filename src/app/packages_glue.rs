@@ -292,7 +292,7 @@ impl App {
     }
 
     /// The confirmed commands on the terminal, one after the other; the
-    /// first that fails ends it. Their output stays until a key.
+    /// first that fails ends it (winget: [`Self::run_each`]). Their output stays until a key.
     pub(super) fn run_packages(
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
@@ -386,6 +386,8 @@ impl App {
         let commands = &job.ask.steps.commands;
         let all = commands.len();
         let (mut started, mut done, mut stopped) = (false, 0, false);
+        // the last of `failed` is what Ctrl-C ended
+        let mut stopped_one = false;
         // (what, why)
         let mut failed: Vec<(String, String)> = Vec::new();
         let outcome = suspend(&mut || {
@@ -393,6 +395,11 @@ impl App {
             // what winget says about a code, asked for once
             let mut known: Vec<(i32, Option<String>)> = Vec::new();
             for (i, (argv, command)) in job.ask.argv.iter().zip(commands).enumerate() {
+                // between two commands, or during one that ended well
+                if launcher.interrupted() {
+                    stopped = true;
+                    break;
+                }
                 let line = shown_lines(std::slice::from_ref(command), None).concat();
                 println!("\r\n({}/{all}) {line}", i + 1);
                 discard();
@@ -401,7 +408,9 @@ impl App {
                         done += 1;
                         continue;
                     }
-                    Ok(code) if packages_winget::stopped(code) => (ended(-1, false).1, true),
+                    Ok(code) if launcher.interrupted() || packages_winget::stopped(code) => {
+                        (ended(-1, false).1, true)
+                    }
                     Ok(code) if code < -1 => {
                         if !known.iter().any(|(c, _)| *c == code) {
                             let said = runner.as_deref().and_then(|r| winget_error(r, code));
@@ -424,7 +433,7 @@ impl App {
                 println!("\r\n{}", crate::compare_view::sanitize(&why));
                 failed.push((id_of(command).map_or(line, str::to_string), why));
                 if stop {
-                    stopped = true;
+                    (stopped, stopped_one) = (true, true);
                     break;
                 }
             }
@@ -447,7 +456,8 @@ impl App {
             said.extend(good.take());
             said.push(no_terminal(started, &e));
         }
-        if !failed.is_empty() {
+        // only what the person stopped is no failure to tell
+        if failed.len() > usize::from(stopped_one) {
             let (title, _) = words_of(job.ask.verb);
             let title = crate::tr!("winget 실패: {title}", "winget failed: {title}");
             let details = failed.iter().map(|(what, why)| format!("{what}: {why}"));
