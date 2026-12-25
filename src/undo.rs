@@ -433,8 +433,12 @@ fn apply_with(
                         failed_pairs.push((orig, new));
                     }
                     // Restored but the old place is not clean: a retry would
-                    // only say "already exists", so do not keep the pair.
-                    Err(Restore::Dirty(e)) => errors.push(e),
+                    // only say "already exists", so do not keep the pair for
+                    // a retry. It is back all the same: favorites follow.
+                    Err(Restore::Dirty(e)) => {
+                        errors.push(e);
+                        back.push((new, orig));
+                    }
                 }
             }
             let total = total - other.len();

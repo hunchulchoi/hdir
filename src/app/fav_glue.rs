@@ -60,6 +60,7 @@ impl App {
         let reply = self.fav_reply.clone();
         let pending = Arc::clone(&self.fav_pending);
         let absent = Arc::clone(&self.fav_absent);
+        let unsaved = Arc::clone(&self.fav_unsaved);
         let started = std::thread::Builder::new()
             .name("hdir-favorites".into())
             .spawn(move || {
@@ -99,12 +100,14 @@ impl App {
                         last = sync.save(&dir, absent.load(Ordering::SeqCst), &mut |kept| {
                             let _ = report.send(kept_note(kept));
                         });
-                        // only an IO error is worth another try
-                        if last.is_ok() {
+                        // only an IO error is worth another try; the lock
+                        // has been waited for
+                        if last.is_ok() || sync.locked_out() {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(20 << attempt.min(4)));
                     }
+                    unsaved.store(last.is_err(), Ordering::SeqCst);
                     match last {
                         Ok(None) => {}
                         Ok(Some(Synced { list, skipped })) => {
@@ -188,7 +191,12 @@ impl App {
         }
         self.fav_moves.push(moves);
         if changed {
-            self.refresh_favorites_menu(&old);
+            if self.dialog.is_none() {
+                self.refresh_favorites_menu(&old);
+            } else {
+                // (the oldest one is what the list shows)
+                self.fav_stale.get_or_insert(old);
+            }
         }
         // (not read yet: the file follows when it comes)
         if !self.favorites_unread() || changed {
@@ -199,6 +207,8 @@ impl App {
     /// Another hdir may have changed the file: have it looked at.
     pub(super) fn check_favorites(&mut self) {
         if self.favorites_unread() {
+            // made once the first read is in
+            self.fav_check_wanted = true;
             return;
         }
         let Some(dir) = self.config_dir.clone() else {
@@ -213,6 +223,14 @@ impl App {
     /// Take in the list the worker read. Not under a window that names its
     /// entries, except the list itself, which is drawn again.
     pub(super) fn tick_favorites(&mut self) -> bool {
+        // a list that was left as it was under a dialog
+        let mut redrawn = false;
+        if self.dialog.is_none()
+            && let Some(old) = self.fav_stale.take()
+        {
+            self.refresh_favorites_menu(&old);
+            redrawn = true;
+        }
         while let Ok(reply) = self.fav_replies.try_recv() {
             self.fav_incoming = Some(reply);
         }
@@ -222,15 +240,15 @@ impl App {
                 Some(MenuKind::Favorites)
             );
         if !(listed || self.calm()) {
-            return false;
+            return redrawn;
         }
         // (an answer from before our latest change is out of date)
         let Some(reply) = self.fav_incoming.take().filter(|r| r.seq == self.fav_seq) else {
-            return false;
+            return redrawn;
         };
         self.fav_synced = reply.list.clone();
         if reply.list == self.favorites {
-            return false;
+            return redrawn;
         }
         let old = std::mem::replace(&mut self.favorites, reply.list);
         self.refresh_favorites_menu(&old);

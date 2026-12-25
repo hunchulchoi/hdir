@@ -225,3 +225,137 @@ fn a_check_gives_a_changed_file_once() {
     fs::write(places::favorites_file(cfg), "not toml").unwrap();
     assert_eq!(sync.check(cfg, true), None, "unreadable");
 }
+
+#[test]
+fn a_separator_we_added_above_a_new_entry_stays() {
+    let base = list(vec![dir("/a")]);
+    let mine = list(vec![dir("/a"), HotEntry::Separator, dir("/mine")]);
+    let theirs = list(vec![dir("/a"), dir("/theirs")]);
+    let want = list(vec![
+        dir("/a"),
+        dir("/theirs"),
+        HotEntry::Separator,
+        dir("/mine"),
+    ]);
+    assert_eq!(merge(&base, &mine, &theirs), want);
+}
+
+#[test]
+fn removing_the_entry_beyond_a_separator_is_no_new_order() {
+    let base = list(vec![dir("/a"), dir("/b"), HotEntry::Separator, dir("/x")]);
+    let mine = list(vec![dir("/a"), dir("/b")]);
+    // their separator and order stay
+    let theirs = list(vec![
+        dir("/b"),
+        HotEntry::Separator,
+        dir("/a"),
+        HotEntry::Separator,
+        dir("/x"),
+    ]);
+    let want = list(vec![dir("/b"), HotEntry::Separator, dir("/a")]);
+    assert_eq!(merge(&base, &mine, &theirs), want);
+}
+
+/// What the other hdir does happens while it holds the lock.
+#[test]
+fn a_save_waits_for_the_other_hdir_and_both_entries_stay() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path();
+    places::save_favorites(cfg, &list(vec![dir("/a")])).unwrap();
+    let mut two = One::start(cfg);
+    let (tx, waiting) = std::sync::mpsc::channel();
+    two.sync.waiting = Some(tx);
+    two.sync.wait = Some(Duration::from_secs(30));
+    let held = lock(cfg, Duration::ZERO, &mut || {}).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| two.change(cfg, |l| assert!(l.add(Path::new("/two"), None)), Vec::new()));
+        waiting
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the save waits");
+        // it has not read the file yet
+        places::save_favorites(cfg, &list(vec![dir("/a"), dir("/one")])).unwrap();
+        drop(held);
+    });
+    assert_eq!(
+        on_disk(cfg),
+        list(vec![dir("/a"), dir("/two"), dir("/one")])
+    );
+    assert!(lock_path(cfg).exists(), "kept for the next one");
+}
+
+/// A change of one hdir that adds `p` to an empty list.
+fn adding(p: &str) -> Change {
+    Change {
+        base: Hotlist::default(),
+        mine: list(vec![dir(p)]),
+        moves: Vec::new(),
+    }
+}
+
+#[test]
+fn without_the_lock_nothing_is_written_and_the_next_save_does_it() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path();
+    places::save_favorites(cfg, &list(vec![dir("/a")])).unwrap();
+    let held = lock(cfg, Duration::ZERO, &mut || {}).unwrap();
+    let mut sync = FavSync {
+        wait: Some(Duration::ZERO),
+        ..FavSync::default()
+    };
+    sync.queue(adding("/mine"));
+    assert!(sync.save(cfg, false, &mut |_| {}).is_err());
+    assert!(sync.locked_out());
+    assert_eq!(on_disk(cfg), list(vec![dir("/a")]));
+    drop(held);
+    sync.save(cfg, false, &mut |_| {}).unwrap();
+    assert!(!sync.locked_out());
+    assert_eq!(on_disk(cfg), list(vec![dir("/a"), dir("/mine")]));
+}
+
+/// A lock that cannot be had at all, as in a folder without locks.
+#[test]
+fn a_lock_that_does_not_work_stops_the_write_but_not_an_unrelated_rename() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path();
+    places::save_favorites(cfg, &list(vec![dir("/a")])).unwrap();
+    fs::create_dir(lock_path(cfg)).unwrap();
+    let mut sync = FavSync::default();
+    let nothing = Change {
+        base: Hotlist::default(),
+        mine: Hotlist::default(),
+        moves: vec![moves(&[("/d", "/e")])],
+    };
+    sync.queue(nothing);
+    assert!(matches!(sync.save(cfg, false, &mut |_| {}), Ok(None)));
+    sync.queue(adding("/mine"));
+    assert!(sync.save(cfg, false, &mut |_| {}).is_err());
+    assert_eq!(on_disk(cfg), list(vec![dir("/a")]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_file_is_written_through_and_the_lock_stays_in_the_config_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let (cfg, dots) = (t.path().join("cfg"), t.path().join("dot files"));
+    fs::create_dir(&cfg).unwrap();
+    places::save_favorites(&dots, &list(vec![dir("/a")])).unwrap();
+    let (link, target) = (places::favorites_file(&cfg), places::favorites_file(&dots));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut one = One::start(&cfg);
+    one.change(&cfg, |l| assert!(l.add(Path::new("/b"), None)), Vec::new());
+    assert!(link.is_symlink());
+    assert_eq!(on_disk(&dots), list(vec![dir("/a"), dir("/b")]));
+    assert!(lock_path(&cfg).exists());
+    assert!(!lock_path(&dots).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_move_on_windows_stops_at_whole_names_and_knows_the_long_prefix() {
+    for (stored, from) in [(r"C:\a\b", r"\\?\C:\a\b"), (r"\\?\C:\a\b", r"C:\a\b")] {
+        let mut l = list(vec![dir(stored), dir(r"C:\a\bc"), dir(r"C:\a\b\한 글's")]);
+        assert!(l.retarget(&moves(&[(from, r"C:\x")])), "{stored}");
+        let want = list(vec![dir(r"C:\x"), dir(r"C:\a\bc"), dir(r"C:\x\한 글's")]);
+        assert_eq!(l, want, "{stored}");
+    }
+}

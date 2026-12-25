@@ -189,3 +189,49 @@ fn two_hdir_change_the_list_and_nothing_is_lost_or_brought_back() {
         assert!(got.contains(&at(n)), "{n}: {got:?}");
     }
 }
+
+#[test]
+fn a_save_that_cannot_lock_is_said_and_done_by_the_next_one() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let root = here(&app);
+    let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
+    assert!(app.favorites.add(&root.join("adir"), None));
+    app.save_favorites();
+    assert!(!app.flush_favorites(LONG), "quitting now says so");
+    assert!(on_disk(&cfg).is_empty());
+    tick_until(&mut app, "the message", |a| {
+        a.status.as_deref().is_some_and(|s| s.contains("저장 실패"))
+    });
+    drop(held);
+    add(&mut app, &root.join("bdir"), None);
+    assert_eq!(on_disk(&cfg), [root.join("adir"), root.join("bdir")]);
+}
+
+#[test]
+fn a_move_under_a_dialog_redraws_the_list_once_the_dialog_is_gone() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let root = here(&app);
+    let old = root.join("adir");
+    add(&mut app, &old, None);
+    press(&mut app, KeyCode::F(11));
+    let items = |a: &App| a.menu.as_ref().expect("the list").menu.items.clone();
+    let before = items(&app);
+    app.dialog = Some((
+        Dialog::input_optional("t", "l", ""),
+        PendingAction::FavoriteLabel {
+            target: HotEntry::dir(&old, None),
+            row: 1,
+        },
+    ));
+    app.follow_favorites(vec![(old, root.join("moved"))]);
+    assert_eq!(items(&app), before);
+    app.dialog = None;
+    assert!(app.tick(), "to be drawn");
+    assert!(items(&app)[1].contains("moved"), "{:?}", items(&app));
+}

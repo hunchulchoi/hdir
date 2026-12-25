@@ -2,8 +2,9 @@
 //! put on top of what the file holds now, so what the others did stays.
 //! Everything here blocks: run off the UI thread.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::places::{self, HotEntry, Hotlist};
 
@@ -42,15 +43,39 @@ fn find<'a>(list: &'a Hotlist, e: &HotEntry) -> Option<&'a HotEntry> {
     list.entries().get(list.position_of(e)?)
 }
 
-/// Order and separators of what `list` has in common with `other`.
-fn layout(list: &Hotlist, other: &Hotlist) -> Vec<HotEntry> {
-    let common = list
-        .entries()
-        .iter()
-        .filter(|e| e.is_separator() || other.position_of(e).is_some())
-        .map(bare)
-        .collect();
-    Hotlist::from_entries(common).entries().to_vec()
+/// What `list` has in common with `other`, in order, and whether a separator
+/// is in each gap: above the first one, between two, below the last.
+fn layout(list: &Hotlist, other: &Hotlist) -> (Vec<HotEntry>, Vec<bool>) {
+    let mut common = Vec::new();
+    let mut gaps = vec![false];
+    for e in list.entries() {
+        if e.is_separator() {
+            if let Some(gap) = gaps.last_mut() {
+                *gap = true;
+            }
+        } else if other.position_of(e).is_some() {
+            common.push(bare(e));
+            gaps.push(false);
+        }
+    }
+    (common, gaps)
+}
+
+/// Whether we changed the order or the separators ourselves. An outer
+/// separator counts only when we have it: the one that `base` has there goes
+/// by itself when we remove what is beyond it.
+fn rearranged(base: &Hotlist, mine: &Hotlist) -> bool {
+    let (before, was) = layout(base, mine);
+    let (after, is) = layout(mine, base);
+    let last = after.len();
+    before != after
+        || (0..was.len().min(is.len())).any(|i| {
+            if i == 0 || i == last {
+                is[i] && !was[i]
+            } else {
+                is[i] != was[i]
+            }
+        })
 }
 
 /// What we changed from `base` to `mine`, done to `theirs` as well. Entries
@@ -66,8 +91,7 @@ pub fn merge(base: &Hotlist, mine: &Hotlist, theirs: &Hotlist) -> Hotlist {
     if mine == base {
         return theirs.clone();
     }
-    let reordered = layout(base, mine) != layout(mine, base);
-    let (frame, other) = if reordered {
+    let (frame, other) = if rearranged(base, mine) {
         (mine, theirs)
     } else {
         (theirs, mine)
@@ -156,6 +180,63 @@ pub enum Kept {
     Appeared(PathBuf),
 }
 
+/// How long a save waits for another hdir's to end. Shorter than the wait
+/// for the favorites when hdir ends.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The lock file of the saves, in the config folder (also when
+/// `favorites.toml` is a link). Each user: a file of root's (`sudo`) would
+/// stop the user's own saves. It is never removed: whoever still has the old
+/// one open would not take turns with the next.
+fn lock_path(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let name = format!(".favorites.lock-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let name = ".favorites.lock";
+    dir.join(name)
+}
+
+/// Held from the read of the file to its write, so that two hdir take turns.
+/// Let go when the file is closed. An editor knows nothing of it: that is
+/// what the read is for. (As `cron_run::lock`, with its own errors.)
+/// `waiting` is called each time another has it. Blocking.
+pub(crate) fn lock(dir: &Path, wait: Duration, waiting: &mut dyn FnMut()) -> Result<File, String> {
+    let failed = |e: String| {
+        crate::tr!(
+            "파일을 잠글 수 없음 ({e})",
+            "the file could not be locked ({e})"
+        )
+    };
+    crate::config::make_dir(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(lock_path(&crate::config::real_dir(dir)?))
+        .map_err(|e| failed(e.to_string()))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => waiting(),
+            // (a folder without locks, as on some network drives)
+            Err(TryLockError::Error(e)) => return Err(failed(e.to_string())),
+        }
+        if start.elapsed() >= wait {
+            return Err(
+                crate::i18n::t("다른 hdir이 저장 중", "another hdir is saving").to_string(),
+            );
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
 /// What one running hdir remembers of the file.
 #[derive(Debug, Default)]
 pub struct FavSync {
@@ -168,6 +249,14 @@ pub struct FavSync {
     aside: Option<Vec<u8>>,
     /// Time and length of the file at the last look.
     seen: Option<(Option<SystemTime>, u64)>,
+    /// The last save did not get the lock.
+    locked_out: bool,
+    /// How long to wait for the lock instead of [`LOCK_WAIT`].
+    #[cfg(test)]
+    wait: Option<Duration>,
+    /// Told while a save waits.
+    #[cfg(test)]
+    waiting: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl FavSync {
@@ -198,7 +287,38 @@ impl FavSync {
             && !shares(theirs, &self.wrote)
     }
 
-    /// Write the queued changes. `Ok(None)`: nothing had to be written.
+    /// The last save failed at the lock, which it has waited for already.
+    pub fn locked_out(&self) -> bool {
+        self.locked_out
+    }
+
+    fn take_lock(&self, dir: &Path) -> Result<File, String> {
+        #[cfg(test)]
+        let wait = self.wait.unwrap_or(LOCK_WAIT);
+        #[cfg(not(test))]
+        let wait = LOCK_WAIT;
+        lock(dir, wait, &mut || {
+            #[cfg(test)]
+            if let Some(tx) = &self.waiting {
+                let _ = tx.send(());
+            }
+        })
+    }
+
+    /// The queued moves leave the file as it is.
+    fn nothing_to_follow(&self, file: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(file) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return true;
+        };
+        let loaded = places::parse_favorites_checked(text);
+        loaded.broken || self.applied(&loaded.list) == loaded.list
+    }
+
+    /// Write the queued changes. `Ok(None)`: nothing had to be written. On
+    /// an error they stay queued for the next save.
     pub fn save(
         &mut self,
         dir: &Path,
@@ -211,6 +331,25 @@ impl FavSync {
         // only others' folders to follow: then there is no file to make or repair
         let edits = self.pending.iter().any(Change::edits);
         let file = places::favorites_file(dir);
+        self.locked_out = false;
+        if !edits && matches!(std::fs::metadata(&file), Err(e) if crate::config::no_file(&file, &e))
+        {
+            self.pending.clear();
+            return Ok(None);
+        }
+        // held to the end; without it nothing is written
+        let _lock = match self.take_lock(dir) {
+            Ok(lock) => lock,
+            // (no word of a lock for a rename that is not the file's matter)
+            Err(_) if !edits && self.nothing_to_follow(&file) => {
+                self.pending.clear();
+                return Ok(None);
+            }
+            Err(why) => {
+                self.locked_out = true;
+                return Err(why);
+            }
+        };
         let bytes = match std::fs::read(&file) {
             Ok(b) => Some(b),
             Err(e) if crate::config::no_file(&file, &e) => None,

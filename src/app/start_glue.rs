@@ -353,6 +353,9 @@ impl App {
                 if std::mem::take(&mut self.start.favorites_changed) || followed {
                     self.save_favorites();
                 }
+                if std::mem::take(&mut self.fav_check_wanted) {
+                    self.check_favorites();
+                }
             }
             Part::Aliases(loaded) => {
                 self.start.aliases = false;

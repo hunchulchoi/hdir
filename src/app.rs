@@ -2613,6 +2613,13 @@ pub struct App {
     fav_moves: Vec<crate::favsync::Moves>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The last favorites save failed: said when hdir ends.
+    fav_unsaved: Arc<std::sync::atomic::AtomicBool>,
+    /// The favorites list on screen is of this one: redrawn once no dialog is
+    /// over it.
+    fav_stale: Option<crate::places::Hotlist>,
+    /// A look at the file was asked for before its first read was in.
+    fav_check_wanted: bool,
     /// `favorites.toml` was not there: one that is there at a save and
     /// that hdir did not write is somebody else's (or its drive came back)
     /// and is copied aside.
@@ -3128,6 +3135,9 @@ impl App {
             fav_synced: crate::places::Hotlist::default(),
             fav_moves: Vec::new(),
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fav_unsaved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_stale: None,
+            fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
             place_rx,
@@ -3526,6 +3536,7 @@ impl App {
     /// F11: "add the current folder", then the favorites with their
     /// numbers, labels and separators; the cursor on row `cursor`.
     fn open_favorites(&mut self, cursor: usize) {
+        self.fav_stale = None;
         let mut items = vec![favorites_add_row()];
         let mut notes = vec![String::new()];
         let mut rules = vec![false];
@@ -4135,7 +4146,8 @@ impl App {
     }
 
     /// Wait (at most `max`) for favorites saves still in flight, before
-    /// the program ends. `false` when some did not finish.
+    /// the program ends. `false` when some did not finish, or the last one
+    /// failed.
     pub fn flush_favorites(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
@@ -4147,7 +4159,7 @@ impl App {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        true
+        !self.fav_unsaved.load(Ordering::SeqCst)
     }
 
     // ---- HDIR-215: go back to the last place ----
