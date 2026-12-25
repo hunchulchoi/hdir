@@ -51,7 +51,11 @@ impl OpControl for Ctl {
     }
 }
 
+#[cfg(unix)]
 const NAME: &str = "한글 it's \"q\".txt";
+// (no `"`, `?` or line end in a name there)
+#[cfg(windows)]
+const NAME: &str = "한글 it's -a.txt";
 
 /// An archive holding `entry` with "NEW", and an empty `out/`.
 fn setup(entry: &str) -> (TempDir, PathBuf, PathBuf) {
