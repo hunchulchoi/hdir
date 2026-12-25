@@ -424,7 +424,8 @@ pub enum PendingAction {
     GitEdit(PathBuf),
     /// To stage or unstage with what was asked about: the order has the yes.
     GitWrite(Box<crate::git_do::Order>),
-    /// Push this; the question was made for a screen of this size.
+    /// Push this, or fetch it from another computer; the question was made for
+    /// a screen of this size.
     GitPush(Box<crate::git_do::Order>, (u16, u16)),
     /// Do it with one of these remotes.
     GitRemote(Box<crate::git_do::Order>, Vec<String>),
@@ -16991,7 +16992,7 @@ impl App {
         {
             result = DialogResult::Pending;
         }
-        // nor a push, on a screen that may no longer show where to
+        // nor a push or a fetch, on a screen that may no longer show where
         if result == DialogResult::Chosen(0)
             && let Some((_, PendingAction::GitPush(_, size))) = &self.dialog
             && (self.term_width < size.0 || self.term_height < size.1)
@@ -17431,6 +17432,12 @@ impl App {
             }
             (PendingAction::GitRemote(..) | PendingAction::GitTalk, _) => {
                 self.status = Some(crate::i18n::t("취소", "Cancelled").into());
+            }
+            (PendingAction::GitPush(order, _) | PendingAction::GitWrite(order), _)
+                if order.fetch.is_some() =>
+            {
+                self.status =
+                    Some(crate::i18n::t("취소: 받지 않음", "Cancelled: not fetched").into());
             }
             (PendingAction::GitPush(..), _) => {
                 self.status =
