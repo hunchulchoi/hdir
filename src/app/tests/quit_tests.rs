@@ -1055,6 +1055,7 @@ fn quitting_says_how_an_archive_ended() {
         bytes: 1,
         entries: 1,
         skipped,
+        unsure: None,
     };
     let (clean, said) = quit_with_pack(Some(Ok(Some(report(0)))));
     assert!(clean && said.is_empty(), "{said}");

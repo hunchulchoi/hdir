@@ -326,7 +326,8 @@ impl App {
             // (both fit a 40 column screen; the question says "and quit")
             t("모두 취소", "Cancel all"),
             t("계속하기", "Keep going"),
-        );
+        )
+        .reflow();
         self.dialog = Some((dialog, PendingAction::CancelAllQuit { cd, ctx }));
     }
 

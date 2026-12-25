@@ -141,7 +141,7 @@ impl App {
         let dialog = if op == Op::Start {
             Dialog::choice(title, msg, vec![label.to_string(), cancel.to_string()])
         } else {
-            Dialog::danger_choice(title, msg, label, cancel)
+            Dialog::danger_choice(title, msg, label, cancel).reflow()
         };
         self.status = None;
         self.dialog = Some((dialog, PendingAction::ServiceOp { op, scope, unit }));

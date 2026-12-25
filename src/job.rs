@@ -2276,6 +2276,10 @@ mod transfer_tests {
             if c.ends_with("|| exit 46") {
                 return code(0);
             }
+            // what is to be replaced, as it is when the user is asked
+            if c.contains("printf 'l '") {
+                return ok("7 1\n");
+            }
             if c.starts_with("if [ -L '/dst/a'") {
                 return code(IS_OTHER);
             }

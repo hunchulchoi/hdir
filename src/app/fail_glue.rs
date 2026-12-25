@@ -140,7 +140,7 @@ impl App {
         }
         // quitting is not blocked (`q` only closes the box)
         let context = self.dispatch_context().unwrap_or(Context::Panel);
-        crate::fail_box::closes(key)
+        self.fail_box.owns(key)
             || !matches!(
                 self.settings.keymap.lookup(context, key),
                 Some(Action::Quit | Action::QuitNoCd)
@@ -157,6 +157,9 @@ impl App {
         if self.fail_box.key(key, now, settle) {
             // its repeats are not for what is behind
             self.held_no = Some(key.code);
+            if let Some(folder) = self.fail_box.wants_terminal() {
+                self.open_terminal_at(folder);
+            }
         }
         true
     }
