@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::favsync::{Change, FavSync, Kept, Moves, Synced};
-use crate::places::Hotlist;
+use crate::places::{Follow, Hotlist};
 
 /// Work for the one thread that reads and writes the favorites file.
 pub(super) enum FavJob {
@@ -46,6 +46,19 @@ fn kept_note(kept: Kept) -> String {
                 "favorites.toml appeared meanwhile; kept as {name}"
             )
         }
+    }
+}
+
+/// A favorites dialog holds the paths it was asked about: they follow too.
+fn follow_asked(action: &mut PendingAction, follow: &Follow) {
+    match action {
+        PendingAction::FavoriteLabel { target, .. } => follow.entry(target),
+        PendingAction::FavoriteAdd { path, .. } => follow.path(path),
+        PendingAction::FavoritePairAdd { left, right, .. } => {
+            follow.path(left);
+            follow.path(right);
+        }
+        _ => {}
     }
 }
 
@@ -183,6 +196,12 @@ impl App {
     pub(super) fn follow_favorites(&mut self, moves: Moves) {
         if moves.is_empty() {
             return;
+        }
+        // the open dialog, or the one the quit question covers
+        let follow = Follow::new(&moves);
+        let parked = self.under_quit.as_mut().and_then(|u| u.dialog.as_mut());
+        for (_, action) in self.dialog.iter_mut().chain(parked) {
+            follow_asked(action, &follow);
         }
         let old = self.favorites.clone();
         let changed = self.favorites.retarget(&moves);

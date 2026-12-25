@@ -234,4 +234,106 @@ fn a_move_under_a_dialog_redraws_the_list_once_the_dialog_is_gone() {
     app.dialog = None;
     assert!(app.tick(), "to be drawn");
     assert!(items(&app)[1].contains("moved"), "{:?}", items(&app));
+    assert!(app.flush_favorites(LONG));
+}
+
+/// F11, the first favorite, F2, and the label typed but not yet entered.
+fn type_label(app: &mut App, label: &str) {
+    press(app, KeyCode::F(11));
+    press(app, KeyCode::Down);
+    press(app, KeyCode::F(2));
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::FavoriteLabel { .. }))
+    ));
+    type_str(app, label);
+}
+
+#[test]
+fn a_label_typed_while_its_folder_moved_goes_to_the_moved_one() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let root = here(&app);
+    let (old, moved) = (root.join("adir"), root.join("옮긴 '곳'"));
+    add(&mut app, &old, None);
+    type_label(&mut app, "이름 '하나'");
+    app.follow_favorites(vec![(old, moved.clone())]);
+    press(&mut app, KeyCode::Enter);
+    let want = [HotEntry::dir(&moved, Some("이름 '하나'"))];
+    assert_eq!(app.favorites.entries(), want, "{:?}", app.status);
+    assert!(app.flush_favorites(LONG));
+    let disk = crate::places::load_favorites(Some(cfg.path())).0;
+    assert_eq!(disk.entries(), want);
+}
+
+#[test]
+fn a_label_for_a_favorite_that_is_gone_is_said_not_saved() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let adir = here(&app).join("adir");
+    add(&mut app, &adir, None);
+    type_label(&mut app, "x");
+    app.favorites = Hotlist::default();
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("저장하지 않음")),
+        "{:?}",
+        app.status
+    );
+    assert!(app.menu.is_some(), "back to the list");
+}
+
+/// The quit question parks the dialog that was open.
+#[test]
+fn what_a_parked_favorites_dialog_is_to_add_follows_a_move() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let root = here(&app);
+    let (old, moved) = (root.join("adir"), root.join("moved"));
+    let parked = |a: &App| {
+        let under = a.under_quit.as_ref().expect("covered");
+        under.dialog.as_ref().expect("the dialog").1.clone()
+    };
+    let ask = |a: &mut App, action: PendingAction| {
+        a.dialog = Some((Dialog::input_optional("t", "l", ""), action));
+        a.cover_input();
+    };
+    ask(
+        &mut app,
+        PendingAction::FavoriteAdd {
+            path: old.join("한 글"),
+            row: 0,
+        },
+    );
+    app.follow_favorites(vec![(old.clone(), moved.clone())]);
+    assert_eq!(
+        parked(&app),
+        PendingAction::FavoriteAdd {
+            path: moved.join("한 글"),
+            row: 0,
+        }
+    );
+    ask(
+        &mut app,
+        PendingAction::FavoritePairAdd {
+            left: old.clone(),
+            right: root.join("adir-2"),
+            row: 0,
+        },
+    );
+    app.follow_favorites(vec![(old, moved.clone())]);
+    assert_eq!(
+        parked(&app),
+        PendingAction::FavoritePairAdd {
+            left: moved,
+            right: root.join("adir-2"),
+            row: 0,
+        }
+    );
 }

@@ -210,13 +210,23 @@ impl UndoStack {
     pub fn apply(op: UndoOp) -> UndoApplied {
         match op {
             UndoOp::Trash { .. } => Self::apply_with_store(op, &*crate::trash::system_store()),
-            op => apply_with(op, &|d| fs::create_dir_all(d), None),
+            op => apply_with(
+                op,
+                &|d| fs::create_dir_all(d),
+                None,
+                &crate::fs_ops::move_path_no_overwrite,
+            ),
         }
     }
 
     /// Like [`apply`](Self::apply) with an explicit trash backend.
     pub fn apply_with_store(op: UndoOp, store: &dyn TrashBackend) -> UndoApplied {
-        apply_with(op, &|d| fs::create_dir_all(d), Some(store))
+        apply_with(
+            op,
+            &|d| fs::create_dir_all(d),
+            Some(store),
+            &crate::fs_ops::move_path_no_overwrite,
+        )
     }
 }
 
@@ -281,6 +291,7 @@ fn apply_with(
     op: UndoOp,
     create_dir: &dyn Fn(&Path) -> std::io::Result<()>,
     store: Option<&dyn TrashBackend>,
+    move_back: MoveBack,
 ) -> UndoApplied {
     let done = |message| UndoApplied {
         stranded: Vec::new(),
@@ -426,7 +437,8 @@ fn apply_with(
                     other.push(base(&new));
                     continue;
                 }
-                match restore(&new, &orig, &mut anew) {
+                let recase = &crate::fs_ops::recase;
+                match restore_with(&new, &orig, &mut anew, recase, move_back) {
                     Ok(()) => back.push((new, orig)),
                     Err(Restore::Failed(e)) => {
                         errors.push(e);
@@ -892,8 +904,17 @@ fn first_missing(path: &Path) -> Option<PathBuf> {
 /// Move `current` back to `target`, refusing to overwrite. What had to be
 /// made for it goes to `anew`.
 fn restore(current: &Path, target: &Path, anew: &mut Vec<PathBuf>) -> Result<(), Restore> {
-    restore_with(current, target, anew, &crate::fs_ops::recase)
+    restore_with(
+        current,
+        target,
+        anew,
+        &crate::fs_ops::recase,
+        &crate::fs_ops::move_path_no_overwrite,
+    )
 }
+
+/// How one item is carried back: [`crate::fs_ops::move_path_no_overwrite`].
+type MoveBack<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
 
 /// `recase`: see [`crate::fs_ops::recase`].
 fn restore_with(
@@ -901,6 +922,7 @@ fn restore_with(
     target: &Path,
     anew: &mut Vec<PathBuf>,
     recase: &dyn Fn(&Path, &Path) -> Option<std::io::Result<()>>,
+    move_back: MoveBack,
 ) -> Result<(), Restore> {
     let fail = |m: String| Restore::Failed(m);
     if target.symlink_metadata().is_ok() {
@@ -922,7 +944,7 @@ fn restore_with(
     // Falls back to copy + remove across devices; never overwrites.
     let id = |p| crate::permdel::file_id(p, false).ok();
     let was = id(current);
-    let res = crate::fs_ops::move_path_no_overwrite(current, target).map_err(|e| {
+    let res = move_back(current, target).map_err(|e| {
         match e
             .get_ref()
             .and_then(|x| x.downcast_ref::<crate::fs_ops::CleanupFailed>())
@@ -1147,9 +1169,38 @@ mod tests {
             },
             &deny,
             None,
+            &crate::fs_ops::move_path_no_overwrite,
         );
         let e = r.message.unwrap_err();
         assert!(e.contains("(0/3)"), "{e}");
+    }
+
+    #[test]
+    fn a_move_undone_but_not_cleaned_up_is_still_one_that_came_back() {
+        let t = tempfile::tempdir().unwrap();
+        let (o, n) = (t.path().join("원 래 'o'"), t.path().join("n"));
+        fs::write(&n, "1").unwrap();
+        // as across devices, when the old place cannot be removed
+        let dirty = |from: &Path, to: &Path| -> std::io::Result<()> {
+            fs::copy(from, to)?;
+            Err(std::io::Error::other(crate::fs_ops::CleanupFailed(
+                from.to_path_buf(),
+                "denied".to_string(),
+            )))
+        };
+        let r = apply_with(
+            UndoOp::Move {
+                pairs: vec![(o.clone(), n.clone())],
+                removed_dirs: vec![],
+                marks: Marks::default(),
+            },
+            &|d| fs::create_dir_all(d),
+            None,
+            &dirty,
+        );
+        assert!(r.message.is_err());
+        assert_eq!(r.back, [(n, o)], "favorites follow it");
+        assert_eq!(r.retry, None);
     }
 
     #[test]
@@ -1171,6 +1222,7 @@ mod tests {
             },
             &selective,
             None,
+            &crate::fs_ops::move_path_no_overwrite,
         );
         assert!(good.is_dir());
         assert!(r.message.unwrap_err().contains("(1/2)"));
@@ -1311,11 +1363,13 @@ mod tests {
         fs::write(&old, "").unwrap();
         let go = |answer: fn() -> Option<std::io::Result<()>>| {
             let asked = std::cell::Cell::new(false);
-            let res = restore_with(&now, &old, &mut Vec::new(), &|a, b| {
+            let recase = |a: &Path, b: &Path| {
                 assert_eq!((a, b), (now.as_path(), old.as_path()));
                 asked.set(true);
                 answer()
-            });
+            };
+            let move_back = &crate::fs_ops::move_path_no_overwrite;
+            let res = restore_with(&now, &old, &mut Vec::new(), &recase, move_back);
             assert!(asked.get());
             res.map_err(Restore::into_msg)
         };

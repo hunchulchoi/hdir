@@ -4145,6 +4145,11 @@ impl App {
         self.fav_pending.load(Ordering::SeqCst) > 0
     }
 
+    /// Whether the last favorites save that ended had failed.
+    pub fn favorites_unsaved(&self) -> bool {
+        self.fav_unsaved.load(Ordering::SeqCst)
+    }
+
     /// Wait (at most `max`) for favorites saves still in flight, before
     /// the program ends. `false` when some did not finish, or the last one
     /// failed.
@@ -17636,14 +17641,24 @@ impl App {
                 | PendingAction::FavoriteLabel { row, .. },
                 DialogResult::Cancelled,
             ) => self.open_favorites(row),
-            (PendingAction::FavoriteLabel { target, .. }, DialogResult::Submitted(label)) => {
+            (PendingAction::FavoriteLabel { target, row }, DialogResult::Submitted(label)) => {
                 let at = self.favorites.position_of(&target);
                 match at {
                     Some(i) if self.favorites.set_label(i, Some(&label)) => {
                         self.open_favorites(i + 1);
                         self.save_favorites();
                     }
-                    _ => {}
+                    Some(_) => {}
+                    None => {
+                        self.open_favorites(row.min(self.favorites.len()));
+                        self.status = Some(
+                            crate::i18n::t(
+                                "이름을 붙일 즐겨찾기가 없어져 저장하지 않음",
+                                "Label not saved: that favorite is gone",
+                            )
+                            .into(),
+                        );
+                    }
                 }
             }
             (PendingAction::AliasDelete { name }, DialogResult::Chosen(0)) => {

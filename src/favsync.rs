@@ -180,9 +180,10 @@ pub enum Kept {
     Appeared(PathBuf),
 }
 
-/// How long a save waits for another hdir's to end. Shorter than the wait
-/// for the favorites when hdir ends.
-const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How long a save waits for another hdir's to end (it takes milliseconds).
+/// Under the shortest wait for the favorites when hdir ends, with room left
+/// for the write itself.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(250);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// The lock file of the saves, in the config folder (also when
