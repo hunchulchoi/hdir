@@ -166,6 +166,10 @@ pub fn list_tree_with(
                 continue;
             }
             let path = crate::platform::join_exact(&dir, &name);
+            // it goes with the file it is beside, and is not to be compared
+            if crate::apple_double::is_companion(&path) {
+                continue;
+            }
             let meta = e.metadata().ok();
             let mtime = meta.as_ref().and_then(|m| m.modified().ok());
             let (kind, size) = if ft.is_symlink() {
@@ -1367,5 +1371,66 @@ mod tests {
             p.ends_with("outer/.x") || p.ends_with("shown")
         });
         assert_eq!(out.not_downloaded, 1);
+    }
+
+    // ---- `._` companions, as on exFAT (HDIR-386) ----
+
+    fn on_exfat<T>(f: impl FnOnce() -> T) -> T {
+        crate::apple_double::with_look(crate::apple_double::exfat_look, f)
+    }
+
+    fn companion(root: &Path, rel: &str) {
+        crate::apple_double::write_companion(root.join(rel));
+    }
+
+    /// Companions of a file and a folder, an orphan and the user's own file.
+    fn with_companions() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "한 글 it's", "x", 9_000_000);
+        put(t.path(), "sub/g", "g", 9_000_000);
+        put(t.path(), "mine", "m", 9_000_000);
+        put(t.path(), "._mine", "my own text", 9_000_000);
+        for c in ["._한 글 it's", "._sub", "sub/._g", "._gone"] {
+            companion(t.path(), c);
+        }
+        t
+    }
+
+    #[test]
+    fn a_companion_is_not_listed_but_an_orphan_and_the_users_file_are() {
+        let t = with_companions();
+        let opts = Options {
+            hidden: true,
+            ..Options::default()
+        };
+        let l = on_exfat(|| list(t.path(), opts));
+        assert_eq!(
+            rels(&l),
+            ["._gone", "._mine", "mine", "sub", "sub/g", "한 글 it's"]
+        );
+        assert_eq!((l.skipped, l.blocked.len()), (0, 0));
+        // without hidden files, as before
+        let off = on_exfat(|| list(t.path(), Options::default()));
+        assert_eq!(rels(&off), ["mine", "sub", "sub/g", "한 글 it's"]);
+        assert_eq!((off.skipped, off.blocked.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_copy_with_companions_compares_the_same() {
+        let (l, r) = pair();
+        put(l.path(), "sub/g", "g", 9_000_000);
+        put(r.path(), "sub/g", "g", 9_000_000);
+        companion(r.path(), "._sub");
+        companion(r.path(), "sub/._g");
+        for hidden in [false, true] {
+            let opts = Options {
+                hidden,
+                ..Options::default()
+            };
+            let out = on_exfat(|| go(l.path(), r.path(), opts));
+            let got: Vec<_> = out.rows.iter().map(|r| (r.state, r.why)).collect();
+            assert_eq!(got, [(State::Same, None)], "hidden {hidden}");
+            assert_eq!(out.skipped, 0);
+        }
     }
 }
