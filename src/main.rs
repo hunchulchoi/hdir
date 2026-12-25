@@ -114,10 +114,7 @@ fn run(
         // not answers to it (a paste, a key held down)
         let queued_before_draw = dirty && poll()?;
         if dirty {
-            if let Err(e) = terminal.draw(|f| {
-                app.draw(f);
-                console_symbols::replace(f.buffer_mut(), &wide);
-            }) {
+            if let Err(e) = terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
                 // a terminal that is gone is no error: end as for a signal
                 if ttyguard::gone() {
                     continue;

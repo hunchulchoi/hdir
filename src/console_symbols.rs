@@ -7,13 +7,16 @@
 //! replaced by plain ones in the finished frame. Windows Terminal draws all
 //! of them one cell wide, and nothing is replaced there.
 
+use ratatui::Frame;
 use ratatui::buffer::Buffer;
+
+use crate::app::App;
 
 /// The symbols hdir draws, and the plain one for each: one cell in every
 /// font. A name on the screen is replaced too (`a·b` is shown as `a|b`), so
 /// the plain one is, where one reads well, a character that no file name of
 /// Windows can have.
-pub const PLAIN: [(char, char); 57] = [
+pub const PLAIN: [(char, char); 59] = [
     ('·', '|'),
     ('…', '>'),
     ('⋯', '>'),
@@ -21,7 +24,7 @@ pub const PLAIN: [(char, char); 57] = [
     ('←', '<'),
     ('↑', '^'),
     ('↓', 'v'),
-    ('⇧', '^'),
+    ('⇧', 'S'),
     ('⇄', ':'),
     ('↔', ':'),
     ('↻', '@'),
@@ -30,16 +33,20 @@ pub const PLAIN: [(char, char); 57] = [
     ('▸', '>'),
     ('▲', '^'),
     ('▼', 'v'),
-    ('★', '*'),
+    // (`*` before a name is a selected row)
+    ('★', ':'),
+    ('■', '#'),
     ('●', '*'),
     ('○', 'o'),
     ('•', '*'),
     ('✓', 'v'),
     ('✗', 'x'),
-    ('×', 'x'),
+    ('×', '*'),
     ('≠', '*'),
     ('−', '-'),
     ('—', '-'),
+    // for a byte that is no text
+    ('\u{fffd}', '?'),
     // the same key
     ('₩', '\\'),
     ('─', '-'),
@@ -103,8 +110,15 @@ pub fn wide_here(windows_terminal: bool) -> Vec<(char, char)> {
     Vec::new()
 }
 
+/// Draw the app with the symbols of `wide` replaced: every frame that goes
+/// to the terminal.
+pub fn draw(app: &mut App, frame: &mut Frame, wide: &[(char, char)]) {
+    app.draw(frame);
+    replace(frame.buffer_mut(), wide);
+}
+
 /// Replace the symbols of `wide` in the finished frame.
-pub fn replace(buffer: &mut Buffer, wide: &[(char, char)]) {
+fn replace(buffer: &mut Buffer, wide: &[(char, char)]) {
     if wide.is_empty() {
         return;
     }
@@ -244,11 +258,12 @@ mod tests {
         assert_eq!(b, buffer("3개 | 업데이트 → a>"));
     }
 
-    /// The marks of one column stay apart: of the folder comparison, of git,
-    /// of the services, of the sorting and of the lists that go on.
+    /// The marks of one column stay apart: of the folder comparison, of git, a
+    /// favorite and a selected row, of the sorting and of lists that go on;
+    /// and Shift is no Ctrl in a hint (`⇧Tab`, `^Tab`).
     #[test]
     fn marks_at_the_same_place_stay_different() {
-        for marks in ["→←=≠!?·", "M+R?!·●", "●○×↻", "↑↓", "▲▼", "✓✗", "★ "]
+        for marks in ["→←=≠!?·", "M+R?!·●", "★* ", "↑↓", "▲▼", "✓✗", "⇧^"]
         {
             let shown = |c| PLAIN.iter().find(|(s, _)| *s == c).map_or(c, |(_, p)| *p);
             let all: HashSet<char> = marks.chars().map(shown).collect();

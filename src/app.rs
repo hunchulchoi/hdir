@@ -30085,11 +30085,8 @@ mod tests {
             for _ in 0..2 {
                 terminal
                     .draw(|f| {
-                        app.draw(f);
-                        crate::console_symbols::replace(
-                            f.buffer_mut(),
-                            &crate::console_symbols::PLAIN,
-                        );
+                        let wide = crate::console_symbols::PLAIN;
+                        crate::console_symbols::draw(&mut app, f, &wide);
                     })
                     .unwrap();
                 let shown: String = (terminal.backend().buffer().content.iter())
