@@ -1,0 +1,36 @@
+# hdir's commands with the real winget (HDIR-340): installs, upgrades, pins
+# and removes one small package on a runner that is thrown away. By hand only
+# and no gate: it depends on the network and on what others publish.
+name: winget
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # first: without winget there is nothing to build for. The terms of the
+      # source are agreed to here; hdir itself never agrees to anything
+      - name: winget
+        shell: pwsh
+        run: |
+          winget --version
+          winget list --source winget --accept-source-agreements
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: install, upgrade and remove
+        env:
+          HDIR_TRY_WINGET: "1"
+        run: cargo test --lib for_real_winget -- --ignored --nocapture
