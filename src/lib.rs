@@ -5,6 +5,7 @@ pub mod alias_view;
 pub mod aliases;
 pub mod ansi;
 pub mod app;
+pub mod apple_double;
 pub mod archive;
 pub mod archive_io;
 pub mod assoc;
