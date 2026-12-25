@@ -2638,6 +2638,68 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert!(!file_part(&l).contains("wc -c") && !file_part(&b).contains("wc -c"));
     }
 
+    /// The whole command, with a home made for it: nothing real is at stake if
+    /// a check is broken.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_never_takes_the_home_or_what_is_above_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let homes = t.path().join("홈 it's");
+        let home = homes.join("u");
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        std::fs::write(home.join("docs/f"), "kept").unwrap();
+        std::fs::write(homes.join("other"), "x").unwrap();
+        std::fs::write(home.join("old"), "x").unwrap();
+        std::os::unix::fs::symlink(&homes, t.path().join("link")).unwrap();
+        let delete = |home: &std::path::Path, cwd: &std::path::Path, names: &[&[u8]]| {
+            let c = delete_cmd(cwd.as_os_str().as_bytes(), names);
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&c))
+                .env("HOME", home)
+                .current_dir(t.path())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .code()
+        };
+        let whole = || {
+            assert_eq!(std::fs::read(home.join("docs/f")).unwrap(), b"kept");
+            assert!(homes.join("other").exists() && home.join("old").exists());
+        };
+        let top = "홈 it's".as_bytes();
+        let link = t.path().join("link");
+        let cases: [(&std::path::Path, &[&[u8]]); 5] = [
+            (&homes, &[b"u"]),
+            (t.path(), &[top]),
+            (&link, &[b"u"]),
+            // one of several stops them all
+            (&homes, &[b"other", b"u"]),
+            (&link, &[b"other", b"u"]),
+        ];
+        for (cwd, names) in cases {
+            assert_eq!(delete(&home, cwd, names), Some(DELETE_PROTECTED), "{cwd:?}");
+            whole();
+        }
+        // a home that cannot be told
+        for unknown in ["".as_ref(), t.path().join("gone").as_path()] {
+            let code = delete(unknown, &homes, &[b"other"]);
+            assert_eq!(code, Some(DELETE_NO_HOME), "{unknown:?}");
+            whole();
+        }
+        // a folder that is not there
+        let gone = delete(&home, &t.path().join("no such"), &[b"other"]);
+        assert_eq!(gone, Some(DELETE_NO_CWD));
+        whole();
+        // what may go goes, in the home and beside it, and a link as a link
+        assert_eq!(delete(&home, &home, &[b"old"]), Some(0));
+        assert_eq!(delete(&home, &homes, &[b"other"]), Some(0));
+        assert_eq!(delete(&home, t.path(), &[b"link"]), Some(0));
+        assert!(!home.join("old").exists() && !homes.join("other").exists());
+        assert!(!link.exists() && home.join("docs/f").exists());
+    }
+
     #[test]
     fn delete_cmd_resolves_physical_paths_and_checks_before_rm() {
         let c = s(delete_cmd(b"/srv/it's", &[b"a b", b"-r", b"x\ny"]));

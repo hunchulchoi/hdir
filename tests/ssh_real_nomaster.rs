@@ -50,13 +50,19 @@ struct RemoteDir(Arc<dyn Cmd>, SshTarget, String);
 impl Drop for RemoteDir {
     fn drop(&mut self) {
         let q = String::from_utf8(sh_quote(self.2.as_bytes())).unwrap();
+        let nfd = String::from_utf8(sh_quote(NFD.as_bytes())).unwrap();
+        // (`hd-tree`: a folder only the test on Windows makes)
         let s = format!(
-            "cd -- {q} && rm -f -- 'up.txt' 'down.txt' 'secret.txt' '{NFD}'; cd / && rmdir -- {q}"
+            "cd -- {q} && rm -rf -- up.txt down.txt secret.txt '한글 받기.txt' hd-tree {nfd}; \
+             cd / && rmdir -- {q}"
         );
         let out = self.0.run(&exec_argv(&self.1, s.as_bytes()));
-        // said, not a panic: this may run while a test is failing
+        // said, not a panic, as a test may be failing; past the capture of
+        // passing tests, or nobody would see it
         if out.code != Some(0) {
-            eprintln!("left on the server: {}", self.2);
+            use std::io::Write;
+            let why = String::from_utf8_lossy(&out.stderr);
+            let _ = writeln!(std::io::stderr(), "left on the server: {}: {why}", self.2);
         }
     }
 }

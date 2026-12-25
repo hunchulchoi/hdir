@@ -3029,6 +3029,16 @@ mod tests {
                 delete_args(Path::new("/r"), &[OsString::from("a/b")]).unwrap_err(),
                 "Delete refused: invalid name \"a/b\""
             );
+            // `/..` and the like never reach the server
+            for name in ["", ".", "..", "/", "../x", "a\0b"] {
+                for cwd in ["/", "/r"] {
+                    let e = delete_args(Path::new(cwd), &[OsString::from(name)]).unwrap_err();
+                    assert!(
+                        e.starts_with("Delete refused: invalid name"),
+                        "{name:?} {e}"
+                    );
+                }
+            }
             assert_eq!(
                 remote_dir_info(b"7\n"),
                 Preview::Info("Remote directory · 7 items".into())

@@ -207,7 +207,7 @@ fn lists_real_remote_files_with_odd_names() {
 }
 
 /// Names the file operations test creates (and the cleanup removes by name).
-const OPS_NAMES: [&str; 19] = [
+const OPS_NAMES: [&str; 20] = [
     "open-dir",
     "race.txt",
     "tw",
@@ -227,6 +227,7 @@ const OPS_NAMES: [&str; 19] = [
     "target.txt",
     "ln-to-target",
     "exists.txt",
+    "tmpdir-undo",
 ];
 
 struct OpsTmp {
@@ -254,8 +255,10 @@ impl Drop for OpsTmp {
 #[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
 fn remote_file_operations_round_trip() {
     use hdir::preview::{Limits, Preview};
+    use hdir::remote::{DELETE_PROTECTED, delete_check_cmd};
     use hdir::remote_ops as ops;
     use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
@@ -469,39 +472,31 @@ fn remote_file_operations_round_trip() {
     assert_eq!(ops::resolve_cd(&s, &moved, "..").unwrap(), d);
     assert!(ops::resolve_cd(&s, d, "does-not-exist").is_err());
 
-    // delete: weird names go; the remote home and root are refused
+    // delete: weird names go; the remote home and what is above it are refused
     let names: Vec<OsString> = ["moved dir", "exists.txt"].map(OsString::from).to_vec();
     ops::delete(&s, d, &names).expect("delete");
     assert_eq!(
         run("[ -e 'moved dir' ] || [ -e exists.txt ] || echo gone").trim(),
         "gone"
     );
+    // Only the checks are sent: with the whole command, a fault in them would
+    // delete a real home. (The command itself, on a home made for it:
+    // `a_delete_never_takes_the_home_or_what_is_above_it` in src/remote.rs.)
+    let checked = |cwd: &Path, name: &std::ffi::OsStr| {
+        let (cwd, name) = (cwd.as_os_str().as_bytes(), name.as_bytes());
+        remote(&cmd, &target, &delete_check_cmd(cwd, &[name])).code
+    };
     let home = String::from_utf8(remote(&cmd, &target, b"printf %s \"$HOME\"").stdout).unwrap();
-    let home_path = Path::new(&home);
-    if let (Some(parent), Some(name)) = (home_path.parent(), home_path.file_name()) {
-        assert!(ops::delete(&s, parent, &[name.to_os_string()]).is_err());
-        assert_eq!(
-            run(&format!(
-                "[ -d {} ] && echo kept",
-                String::from_utf8(sh_quote(home.as_bytes())).unwrap()
-            ))
-            .trim(),
-            "kept"
-        );
-    }
+    let home = Path::new(&home);
+    let (parent, name) = (home.parent().unwrap(), home.file_name().unwrap());
+    assert_eq!(checked(parent, name), Some(DELETE_PROTECTED));
     // reaching the home's parent through a symlink in the panel cwd
     run("ln -s \"$(dirname \"$HOME\")\" up-link");
-    if let Some(name) = home_path.file_name() {
-        let via_link = d.join("up-link");
-        let e = ops::delete(&s, &via_link, &[name.to_os_string()]).unwrap_err();
-        assert!(e.contains("삭제 거부"), "{e}");
-        assert_eq!(
-            run("[ -d \"$HOME\" ] && echo kept").trim(),
-            "kept",
-            "home untouched"
-        );
+    assert_eq!(checked(&d.join("up-link"), name), Some(DELETE_PROTECTED));
+    if let (Some(above), Some(name)) = (parent.parent(), parent.file_name()) {
+        assert_eq!(checked(above, name), Some(DELETE_PROTECTED));
     }
-    assert!(ops::delete(&s, Path::new("/"), &[OsString::from("..")]).is_err());
+    assert_eq!(checked(d, "t.txt".as_ref()), Some(0));
 }
 
 /// Answers every conflict with Overwrite and records progress.
