@@ -9,7 +9,7 @@ use crate::git_do::{Allowed, End, Order, Progress, Ran, Verb, Writer, failed};
 use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_switch::ENGLISH;
 use crate::git_write::{self, Commands};
-use crate::gitstat::{self, Setting};
+use crate::gitstat::{self, RunError, Setting};
 use crate::i18n::t;
 
 /// So many commits are named in the question.
@@ -474,6 +474,92 @@ pub(crate) fn no_talk(ran: Ran, commands: &Commands) -> End {
     }
 }
 
+/// A program for ssh to ask with that is not there. (Named whole, in a folder
+/// that only an administrator writes to: one of the repository, or on the
+/// PATH, must not be found by that name.)
+const NOBODY: &str = "/System32/hdir-asks-nobody";
+
+/// What makes the ssh of Windows end where it would ask. It waits for good
+/// at a console that nobody sees, also with `GIT_TERMINAL_PROMPT=0`; the
+/// others end by themselves (measured). `own`: the user has a program that
+/// asks in a window, and it is that one's turn. ssh before 8.4 knows nothing
+/// of this.
+fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
+    let Some(windows) = windows else {
+        return Vec::new();
+    };
+    let mut envs = vec![("SSH_ASKPASS_REQUIRE", "force".to_string())];
+    if !own {
+        let folder = windows.replace('\\', "/");
+        envs.push(("SSH_ASKPASS", folder + NOBODY));
+    }
+    envs
+}
+
+/// Did git or ssh end as it could not ask? They say so in English here. (Not
+/// a server whose key changed or was revoked: that is a warning to read, not
+/// a question.)
+pub(crate) fn wants_an_answer(said: &str) -> bool {
+    !said.contains("HOST IDENTIFICATION HAS CHANGED")
+        && !said.contains("REVOKED HOST KEY")
+        && [
+            "could not read Username",
+            "could not read Password",
+            "terminal prompts disabled",
+            // (a stored login that is no longer good)
+            "Authentication failed for ",
+            "Host key verification failed",
+            // (with the ways to log in; a hook may be denied a file)
+            "Permission denied (publickey",
+            "Permission denied (password",
+            "Permission denied (keyboard-interactive",
+            "Permission denied (gssapi",
+            "Permission denied (hostbased",
+            "Permission denied, please try again",
+        ]
+        .iter()
+        .any(|text| said.contains(text))
+}
+
+/// `said` without the lines about [`NOBODY`], who is our doing. ssh says it
+/// in two; the first alone is of another program that is not there.
+fn without_nobody(said: &str) -> String {
+    let ssh = |line: &str| line.starts_with("ssh_askpass: ");
+    let mut lines = said.lines().peekable();
+    let mut kept = Vec::new();
+    while let Some(line) = lines.next() {
+        let ours =
+            line.starts_with("CreateProcessW failed") && lines.peek().is_some_and(|next| ssh(next));
+        if !(ours || ssh(line) || line.contains(NOBODY)) {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
+}
+
+impl Writer {
+    /// Run a git that talks to a remote where nobody can answer it here. No
+    /// time limit: a window of the user's own helper may be open.
+    pub(crate) fn talk_alone(
+        &self,
+        args: &[OsString],
+        progress: &Progress,
+    ) -> Result<Ran, RunError> {
+        let windows = cfg!(windows)
+            .then(|| std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into()));
+        let own = std::env::var_os("SSH_ASKPASS").is_some_and(|program| !program.is_empty());
+        let nobody = ask_nobody(windows.as_deref(), own);
+        let mut envs = vec![ENGLISH[0], ("GIT_TERMINAL_PROMPT", "0")];
+        envs.extend(nobody.iter().map(|(name, value)| (*name, &**value)));
+        let mut ran = self.run_with(args, &envs, progress)?;
+        // (that it is not there is our doing)
+        if !own && !nobody.is_empty() {
+            ran.rewrite(without_nobody);
+        }
+        Ok(ran)
+    }
+}
+
 /// A refusal in our own words, where it is known.
 fn reason(told: &str) -> String {
     match told.contains("(fetch first)") || told.contains("(non-fast-forward)") {
@@ -522,10 +608,7 @@ impl Writer {
         let mut ran = match push.place {
             Place::Worker => return Ok(End::Sign),
             Place::Terminal => self.in_terminal(&args, progress, true)?,
-            Place::NoTerminal => {
-                let envs = [ENGLISH[0], ("GIT_TERMINAL_PROMPT", "0")];
-                self.run_with(&args, &envs, progress)?
-            }
+            Place::NoTerminal => self.talk_alone(&args, progress)?,
         };
         if !ran.started {
             let why = t("멈춤: push하지 않음", "Stopped: nothing was pushed");
@@ -693,6 +776,52 @@ pub fn without_login(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ssh_of_windows_is_told_to_ask_nobody() {
+        assert!(ask_nobody(None, false).is_empty());
+        let force = ("SSH_ASKPASS_REQUIRE", "force".to_string());
+        assert_eq!(
+            ask_nobody(Some("C:/Windows"), true),
+            std::slice::from_ref(&force)
+        );
+        let nobody = "C:/Windows/System32/hdir-asks-nobody".to_string();
+        let want = [force, ("SSH_ASKPASS", nobody)];
+        assert_eq!(ask_nobody(Some("C:\\Windows"), false), want);
+    }
+
+    /// As git and three kinds of ssh said it when they were measured.
+    #[test]
+    fn it_is_known_when_an_answer_was_wanted() {
+        for said in [
+            "fatal: could not read Username for 'http://h': terminal prompts disabled",
+            "Host key verification failed.\nfatal: Could not read from remote repository.",
+            "nobody@h: Permission denied (publickey,password,keyboard-interactive).",
+            "fatal: Authentication failed for 'http://h/x/'",
+        ] {
+            assert!(wants_an_answer(said), "{said}");
+        }
+        for said in [
+            "ssh: Could not resolve hostname h",
+            "! [rejected] main -> main (fetch first)",
+            "error: cannot open '.git/FETCH_HEAD': Permission denied",
+            "hook: Permission denied (os error 13)",
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
+        ] {
+            assert!(!wants_an_answer(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn what_is_said_of_nobody_is_left_out() {
+        let said = "CreateProcessW failed error:2\nssh_askpass: posix_spawnp: No such file\nHost key verification failed.\nerror: cannot spawn C:/Windows/System32/hdir-asks-nobody: No such file\nfatal: x";
+        assert_eq!(
+            without_nobody(said),
+            "Host key verification failed.\nfatal: x"
+        );
+        let proxy = "CreateProcessW failed error:2\nposix_spawnp: No such file";
+        assert_eq!(without_nobody(proxy), proxy);
+    }
 
     #[test]
     fn an_address_is_a_server_or_a_folder() {

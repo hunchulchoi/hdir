@@ -37,6 +37,19 @@
 //! [`remote_ops::delete`] with its home / `/` protections. On one server a
 //! move is a rename. Progress is per item, sized up front (`du -sk` on the
 //! host, a walk locally).
+//!
+//! A server syncs ([`sync_cmd`]) once per batch: before received items
+//! replace existing ones, and before the sources of a move are deleted.
+//! A sync that fails keeps the old files and the sources. A server without
+//! `sync` still replaces; sources that go to the trash are moved, those that
+//! would be deleted for good stay. After Esc what has arrived is synced (30 s)
+//! and put in place, and no source is deleted.
+//!
+//! What a server replaces must still be what the user agreed to (one that
+//! cannot be identified is not replaced), and a moved source goes only if
+//! what was placed is still there, by [`identity_cmd`] and by its ctime.
+//! Without `mv -T` the replaced files stay in their stages until the renames
+//! are synced.
 
 use crate::job_window::Mark;
 use std::ffi::OsString;
@@ -612,6 +625,33 @@ pub fn acl_plan(has_acls: bool, sender_ok: bool, receiver_ok: bool) -> AclPlan {
 /// Exit code of a tar sender whose source folder is no longer the one the
 /// job started with.
 pub const SRC_MOVED: i32 = 51;
+
+/// [`sync_cmd`]: the server has no `sync`.
+pub const SYNC_MISSING: i32 = 53;
+
+/// How long the server's sync may take.
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The one after Esc, which a second Esc does not stop.
+const SYNC_AFTER_ESC: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Put what was received in `dir` on the server's disk. On Linux, GNU
+/// coreutils syncs that one file system and tells when it fails; any other
+/// `sync` (busybox, old coreutils) syncs everything. The help is asked first,
+/// so that a failure of `sync -f` is not followed by a plain one that
+/// succeeds. Elsewhere `sync` takes everything and nothing is asked.
+pub fn sync_cmd(os: &RemoteOs, dir: &[u8]) -> Vec<u8> {
+    const THERE: &[u8] = b"command -v sync >/dev/null 2>&1 || exit 53; ";
+    if !matches!(os, RemoteOs::Linux) {
+        return cat(&[THERE, b"sync"]);
+    }
+    cat(&[
+        THERE,
+        b"d=",
+        &sh_quote(dir),
+        b"; if [ -r \"$d\" ] && sync --help 2>/dev/null | grep -q -e --file-system; \
+          then sync -f -- \"$d\"; else sync; fi",
+    ])
+}
 
 /// `stat` printing `dev:inode` of the path that follows.
 fn dir_id_fmt(os: &RemoteOs) -> &'static [u8] {
@@ -1245,6 +1285,180 @@ pub fn parse_stage(stdout: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     (!rest.is_empty() && !rest.contains(&b'/')).then(|| (dir.to_vec(), stage.to_vec()))
 }
 
+/// [`placing_cmd`]: what was to be replaced is not what the user agreed to.
+pub const CHANGED_SINCE: i32 = 55;
+/// [`placing_cmd`]: placed; what it replaced is still in the stage.
+pub const OLD_KEPT: i32 = 54;
+
+/// How a received item is put in place on a server.
+#[derive(Default, Clone, Copy)]
+pub struct Placing<'a> {
+    pub replace: bool,
+    /// Without `mv -T`: leave what is replaced in the stage ([`OLD_KEPT`]).
+    pub keep_old: bool,
+    /// Replace only this: the [`identity_cmd`] answer and the name.
+    pub approved: Option<(&'a [u8], &'a [u8])>,
+    /// Its [`ctime_cmd`] answer then; `None`: it could not be read.
+    pub approved_ctime: Option<&'a [u8]>,
+    /// Tell, however it ends, what is at the target then: its inode and
+    /// ctime, ended by a NUL ([`parse_identity`]).
+    pub stamp: bool,
+}
+
+/// `path` without its last name.
+fn parent_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&c| c == b'/') {
+        Some(0) => b"/",
+        Some(i) => &path[..i],
+        None => b".",
+    }
+}
+
+/// [`place_cmd`] with the checks of `how`.
+pub fn placing_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], how: &Placing) -> Vec<u8> {
+    let mut cmd = Vec::new();
+    if how.stamp {
+        // a trap: read after all the body does, whichever way it leaves
+        cmd = cat(&[
+            b"hdir_to=",
+            &sh_quote(to),
+            b"; hdir_after() { printf '%s\\0' \"$(",
+            ctime_cmd(os),
+            b" -- \"$hdir_to\" 2>/dev/null)\"; }; trap hdir_after EXIT; ",
+        ]);
+    }
+    if let Some((approved, name)) = how.approved {
+        cmd = cat(&[
+            &cmd,
+            b"i=$( ",
+            &identity_cmd(os, parent_of(to), name),
+            b" ); [ \"$i\" = ",
+            &sh_quote(approved),
+            format!(" ] || exit {CHANGED_SINCE}; ").as_bytes(),
+        ]);
+    }
+    if let Some(ctime) = how.approved_ctime {
+        cmd = cat(&[
+            &cmd,
+            b"[ \"$(",
+            ctime_cmd(os),
+            b" -- ",
+            &sh_quote(to),
+            b" 2>/dev/null)\" = ",
+            &sh_quote(ctime),
+            format!(" ] || exit {CHANGED_SINCE}; ").as_bytes(),
+        ]);
+    }
+    cat(&[
+        &cmd,
+        &place_body(os, from, to, stage, how.replace, how.keep_old),
+    ])
+}
+
+/// Inode and ctime of one entry: a rewrite that puts size and modification
+/// time back still changes it. A rename and a removed hard link do too, so
+/// it is read after those.
+fn ctime_cmd(os: &RemoteOs) -> &'static [u8] {
+    match os {
+        RemoteOs::Bsd => b"TZ=UTC0 stat -f '%i:%Fc'",
+        RemoteOs::Linux | RemoteOs::Other(_) => b"TZ=UTC0 stat -c '%i:%z'",
+    }
+}
+
+/// What `dir/name` is now: a link's target, or a checksum of the inodes,
+/// sizes and modification times of the tree. A rename does not change it.
+///
+/// With `stat`: `%y` has nanoseconds on GNU and busybox (whose `%.9Y` is
+/// whole seconds). Without it, what `ls` shows (times to the minute).
+pub fn identity_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let stat: &[u8] = match os {
+        RemoteOs::Bsd => b"stat -f '%d:%i:%z:%Fm:%N'",
+        RemoteOs::Linux | RemoteOs::Other(_) => b"stat -c '%d:%i:%s:%y:%n'",
+    };
+    let n = cat(&[b"./", &sh_quote(name)]);
+    cat(&[
+        b"cd -- ",
+        &sh_quote(dir),
+        b" || exit 1; if [ -L ",
+        &n,
+        b" ]; then printf 'l '; readlink ",
+        &n,
+        b"; else export LC_ALL=C TZ=UTC0; s=$(find ",
+        &n,
+        b" -exec ",
+        stat,
+        b" {} + 2>/dev/null) && [ -n \"$s\" ] || s=$(find ",
+        &n,
+        b" -exec ls -lnid {} \\;) || exit 1; [ -n \"$s\" ] || exit 1; \
+          printf '%s\\n' \"$s\" | sort | cksum; fi",
+    ])
+}
+
+/// [`identity_cmd`], [`ctime_cmd`] and [`count_cmd`] in one round trip.
+pub fn recheck_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"( ",
+        &identity_cmd(os, dir, name),
+        b" ); printf '\\0'; ",
+        ctime_cmd(os),
+        b" -- ",
+        &sh_quote(&cat(&[&into_dir(dir), name])),
+        b" 2>/dev/null; printf '\\0'; ( ",
+        &count_cmd(dir, name),
+        b" )",
+    ])
+}
+
+/// What a command printed, without the newlines at its end (as `$(...)`
+/// drops them); `None` when nothing is left.
+fn told(out: &[u8]) -> Option<Vec<u8>> {
+    let end = out.iter().rposition(|&c| c != b'\n')? + 1;
+    Some(out[..end].to_vec())
+}
+
+/// [`told`] of what stands before the first NUL.
+pub fn parse_identity(stdout: &[u8]) -> Option<Vec<u8>> {
+    let end = stdout.iter().position(|&c| c == 0)?;
+    told(&stdout[..end])
+}
+
+/// What [`recheck_cmd`] printed: identity, ctime, entry count.
+pub fn parse_recheck(stdout: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
+    let mut parts = stdout.split(|&c| c == 0);
+    let (id, ctime) = (told(parts.next()?)?, told(parts.next()?)?);
+    let count = std::str::from_utf8(parts.next()?).ok()?;
+    Some((id, ctime, count.trim().parse().ok()?))
+}
+
+/// What the user is asked to replace: [`identity_cmd`], then [`ctime_cmd`]
+/// (which catches a rewrite that put size and modification time back).
+pub fn approval_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"( ",
+        &identity_cmd(os, dir, name),
+        b" ) || exit 1; printf '\\0'; ",
+        ctime_cmd(os),
+        b" -- ",
+        &sh_quote(&cat(&[&into_dir(dir), name])),
+        b" 2>/dev/null; true",
+    ])
+}
+
+/// The identity, and the ctime where it could be read.
+pub fn parse_approval(stdout: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut parts = stdout.split(|&c| c == 0);
+    let id = told(parts.next()?)?;
+    Some((id, parts.next().and_then(told)))
+}
+
+/// Ask a server for the [`identity_cmd`] of `dir/name`; Esc stops it.
+fn identity_of(s: &RemoteSession, dir: &[u8], name: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+    let out = s
+        .exec_cancellable(&identity_cmd(&s.os, dir, name), cancel)
+        .ok()?;
+    (out.code == Some(0)).then(|| told(&out.stdout)).flatten()
+}
+
 /// Rename `from` onto `to`, never following `to`, then remove the (empty)
 /// staging dir `stage` ([`STAGE_LEFT`] when that fails).
 ///
@@ -1260,6 +1474,17 @@ pub fn parse_stage(stdout: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 /// renamed after a last check (rename(2) cannot replace a file or a
 /// non-empty directory with a directory).
 pub fn place_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], replace: bool) -> Vec<u8> {
+    place_body(os, from, to, stage, replace, false)
+}
+
+fn place_body(
+    os: &RemoteOs,
+    from: &[u8],
+    to: &[u8],
+    stage: &[u8],
+    replace: bool,
+    keep_old: bool,
+) -> Vec<u8> {
     let (f, t, st) = (sh_quote(from), sh_quote(to), sh_quote(stage));
     // The set-aside link gets a one-letter name that differs from the
     // staged item's own name, so they can never collide.
@@ -1293,8 +1518,7 @@ pub fn place_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], replace: b
               set -- $(ls -di -- $T 2>/dev/null) x; \
               if [ \"$1\" != \"$i\" ] || [ -e $F ] || [ -L $F ]; then \
               if [ ! -e $F ] && [ ! -L $F ]; then mv -n -- $I $F; fi; \
-              if [ -n \"$s\" ]; then exit 50; fi; exit 48; fi; \
-              if [ -n \"$s\" ]; then rm -f -- $A; fi; "
+              if [ -n \"$s\" ]; then exit 50; fi; exit 48; fi; "
             .to_vec(),
         // Nothing is ever renamed over a name that may have been taken: a
         // file is hard-linked, a symlink re-created (both fail when the name
@@ -1343,6 +1567,15 @@ pub fn place_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], replace: b
               else exit 49; fi; ",
         ]),
     };
+    // without `mv -T` the old one was set aside: it goes now, or later
+    let body = match (replace && !linux, keep_old) {
+        (false, _) => body,
+        (true, false) => cat(&[&body, b"if [ -n \"$s\" ]; then rm -f -- $A; fi; "]),
+        (true, true) => cat(&[
+            &body,
+            format!("if [ -n \"$s\" ]; then exit {OLD_KEPT}; fi; ").as_bytes(),
+        ]),
+    };
     let body = fill(
         &body,
         &[(b"$T", &t), (b"$F", &f), (b"$A", &aside), (b"$I", &inside)],
@@ -1369,13 +1602,10 @@ fn fill(text: &[u8], slots: &[(&[u8], &[u8])]) -> Vec<u8> {
     o
 }
 
-/// A checksum over `dev:inode:size:mtime:ctime:name` (nanoseconds) of
-/// `dir/name` and everything under it, links not followed: any change to
-/// the tree (content, a rename, a new file) changes it.
-pub fn stamp_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
-    // The top entry leaves out its ctime: setting it aside before deletion
-    // (a rename) changes that, and nothing else.
-    let (top, fmt): (&[u8], &[u8]) = match os {
+/// The `stat` calls of a fingerprint: of the top entry (without its ctime)
+/// and of what is below it.
+fn stat_words(os: &RemoteOs) -> (&'static [u8], &'static [u8]) {
+    match os {
         RemoteOs::Bsd => (
             b"stat -f '%d:%i:%z:%Fm:%N'",
             b"stat -f '%d:%i:%z:%Fm:%Fc:%N'",
@@ -1384,7 +1614,16 @@ pub fn stamp_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
             b"stat -c '%d:%i:%s:%.9Y:%n'",
             b"stat -c '%d:%i:%s:%.9Y:%.9Z:%n'",
         ),
-    };
+    }
+}
+
+/// A checksum over `dev:inode:size:mtime:ctime:name` (nanoseconds) of
+/// `dir/name` and everything under it, links not followed: any change to
+/// the tree (content, a rename, a new file) changes it.
+pub fn stamp_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
+    // The top entry leaves out its ctime: setting it aside before deletion
+    // (a rename) changes that, and nothing else.
+    let (top, fmt) = stat_words(os);
     let n = cat(&[b"./", &sh_quote(name)]);
     cat(&[
         b"cd -- ",
@@ -2038,6 +2277,15 @@ fn left_behind(path: &str) -> String {
 enum Placed {
     /// In place; maybe with a warning (the stage stayed).
     Done(Option<String>),
+    /// In place on a server ([`Placing`]): its ctime, and the stage that
+    /// still holds what it replaced.
+    Server {
+        warning: Option<String>,
+        ctime: Option<Vec<u8>>,
+        old: Option<Vec<u8>>,
+    },
+    /// What was to be replaced changed since the user agreed.
+    Changed(Option<String>),
     /// The target was taken meanwhile; nothing was replaced.
     Taken,
 }
@@ -2101,9 +2349,10 @@ fn share_warning(e: &std::io::Error) -> String {
 fn place(
     stage: Stage,
     name: &OsString,
-    replace: bool,
+    how: Placing,
     restore: Option<&Path>,
 ) -> Result<Placed, String> {
+    let replace = how.replace;
     match stage {
         Stage::Local(t, real) => {
             let (src, to) = (t.path().join(name), real.join(name));
@@ -2146,7 +2395,7 @@ fn place(
         Stage::Remote(s, dir, p) => {
             let to = cat(&[&into_dir(&dir), &os_bytes(name)]);
             let from = cat(&[&into_dir(&p), &os_bytes(name)]);
-            let out = match s.exec(&place_cmd(&s.os, &from, &to, &p, replace)) {
+            let out = match s.exec(&placing_cmd(&s.os, &from, &to, &p, &how)) {
                 Ok(o) => o,
                 // A same-server move: the stage holds the only copy. Try to
                 // put it back (the connection may be gone) and name it.
@@ -2161,12 +2410,23 @@ fn place(
                     });
                 }
             };
+            let ctime = how.stamp.then(|| parse_identity(&out.stdout)).flatten();
+            let placed = |warning, old| {
+                Ok(Placed::Server {
+                    warning,
+                    ctime,
+                    old,
+                })
+            };
             match out.code {
-                Some(0) => return Ok(Placed::Done(None)),
+                Some(0) => return placed(None, None),
+                Some(OLD_KEPT) if how.keep_old => return placed(None, Some(p)),
                 Some(STAGE_LEFT) => {
-                    return Ok(Placed::Done(Some(left_behind(&String::from_utf8_lossy(
-                        &p,
-                    )))));
+                    let w = left_behind(&String::from_utf8_lossy(&p));
+                    return placed(Some(w), None);
+                }
+                Some(CHANGED_SINCE) if restore.is_none() => {
+                    return Ok(Placed::Changed(discard(Stage::Remote(s, dir, p))));
                 }
                 _ => {}
             }
@@ -2900,18 +3160,38 @@ fn report(outcome: OpOutcome) -> OpReport {
 }
 
 /// How one item ended.
-enum Step {
+enum Step<'a> {
     Done,
     Skipped(Option<String>),
     /// The copy is in place but the source stayed; the warning says why.
     Partial(String),
     Stop(OpOutcome),
-    /// Moved from a server: its source goes after the flush of the batch.
+    /// Moved: its source goes after the flush of the batch.
     Later(Waiting),
+    /// Received by a server: it replaces the old one after the sync of the
+    /// batch.
+    Staged(Box<Staged<'a>>),
 }
 
-/// A source on a server whose copy is here and not yet known to be on the
-/// disk.
+/// A received item that is not in place yet.
+struct Staged<'a> {
+    name: OsString,
+    stage: Stage<'a>,
+    overwrite: bool,
+    on_host_move: bool,
+    src_is_dir: bool,
+    /// [`identity_cmd`] of what a server replaces, as the user agreed to it.
+    approved: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// [`stamp`] of a move's source before it was sent.
+    before: Option<Option<String>>,
+    /// Something there was shut off from other users here (Windows).
+    closed: Option<PathBuf>,
+    acls_lost: bool,
+    left_out: Option<crate::untar::Left>,
+    xattrs: XattrPlan,
+}
+
+/// A moved source whose copy is in place and not yet known to be on the disk.
 struct Waiting {
     name: OsString,
     /// [`stamp`] of the source before it was sent.
@@ -2920,6 +3200,8 @@ struct Waiting {
     count: Option<u64>,
     /// What was put at the destination.
     placed: Option<Landed>,
+    /// Its [`identity_cmd`] answer and ctime, on a server.
+    id: Option<(Vec<u8>, Vec<u8>)>,
     /// A later item of this job was written over it.
     replaced: bool,
 }
@@ -2972,8 +3254,8 @@ fn lossy(n: &OsString) -> String {
 
 /// Transfer one item. `real`: the checked local destination, if local.
 #[allow(clippy::too_many_arguments)]
-fn item(
-    spec: &TransferSpec,
+fn item<'a>(
+    spec: &'a TransferSpec,
     route: &Route,
     real: Option<&Path>,
     chain: &[String],
@@ -2982,11 +3264,12 @@ fn item(
     ctl: &mut dyn TransferCtl,
     r: &mut OpReport,
     incoming: &mut Received,
-) -> Step {
+) -> Step<'a> {
     let fail = |m: String| Step::Stop(OpOutcome::Failed(format!("{}: {m}", lossy(name))));
     let src = spec.src_dir.join(name);
     let dest = spec.dest_dir.join(name);
     let mut overwrite = false;
+    let mut approved = None;
     match kind(&spec.dst, &dest) {
         Ok(Kind::Missing) => {}
         Ok(dk) => {
@@ -3000,6 +3283,18 @@ fn item(
                     "Skipped: a folder cannot be overwritten: {}",
                     lossy(name)
                 )));
+            }
+            // what the user is about to agree to
+            if let Some(s) = spec.dst.session() {
+                let (dir, name) = (b(&spec.dest_dir), os_bytes(name));
+                approved = s
+                    .exec_cancellable(&approval_cmd(&s.os, &dir, &name), ctl.cancel_flag())
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+                    .and_then(|o| parse_approval(&o.stdout));
+                if ctl.is_cancelled() {
+                    return Step::Stop(OpOutcome::Cancelled);
+                }
             }
             match ctl.on_conflict(&dest) {
                 ConflictAction::Overwrite => overwrite = true,
@@ -3043,6 +3338,16 @@ fn item(
             }
             _ => false,
         };
+    // what replaces something on a server waits for the sync: without the
+    // identity of what was agreed to, that could be anything by then
+    if overwrite && !on_host_move && approved.is_none() && spec.dst.session().is_some() {
+        r.warnings.extend(discard(stage));
+        return Step::Skipped(Some(crate::tr!(
+            "덮어쓸 파일을 확인할 수 없어 덮어쓰지 않음: {}",
+            "Not replaced: the old file could not be identified: {}",
+            lossy(name)
+        )));
+    }
     // A move deletes the source only if it is still what was sent: not
     // changed meanwhile, and not replaced by the copy (the same file reached
     // through two connections, ssh to localhost).
@@ -3184,14 +3489,13 @@ fn item(
             fail(e)
         };
     }
-    let restore = on_host_move.then_some(src.as_path());
     // Esc during a same-server move (its rename cannot be interrupted):
     // nothing is placed and the source goes back. An item that arrived in
     // full by any other route is still placed.
     if on_host_move && ctl.is_cancelled() {
-        r.warnings.extend(match (restore, stage) {
-            (Some(back), Stage::Remote(s, _, p)) => {
-                let cmd = unmove_cmd(&s.os, &p, &os_bytes(name), &b(back));
+        r.warnings.extend(match stage {
+            Stage::Remote(s, _, p) => {
+                let cmd = unmove_cmd(&s.os, &p, &os_bytes(name), &b(&src));
                 (!matches!(s.exec(&cmd), Ok(o) if o.code == Some(0))).then(|| {
                     crate::tr!(
                         "옮기던 항목이 임시 폴더에 남았을 수 있음: {}",
@@ -3200,10 +3504,59 @@ fn item(
                     )
                 })
             }
-            (_, stage) => discard(stage),
+            stage => discard(stage),
         });
         return Step::Stop(OpOutcome::Cancelled);
     }
+    let staged = Staged {
+        name: name.clone(),
+        stage,
+        overwrite,
+        on_host_move,
+        src_is_dir,
+        approved,
+        before,
+        closed,
+        acls_lost,
+        left_out,
+        xattrs,
+    };
+    // a server renames over the old file without a sync: that waits for one
+    if overwrite && !on_host_move && matches!(staged.stage, Stage::Remote(..)) {
+        return Step::Staged(Box::new(staged));
+    }
+    finish_item(spec, route, staged, ctl, r, incoming, &mut Vec::new())
+}
+
+/// Put a received item in place and check it.
+fn finish_item<'a>(
+    spec: &TransferSpec,
+    route: &Route,
+    staged: Staged<'a>,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+    incoming: &mut Received,
+    aside: &mut Vec<Vec<u8>>,
+) -> Step<'a> {
+    let Staged {
+        name,
+        stage,
+        overwrite,
+        on_host_move,
+        src_is_dir,
+        approved,
+        before,
+        closed,
+        acls_lost,
+        left_out,
+        xattrs,
+    } = staged;
+    let name = &name;
+    let fail = |m: String| Step::Stop(OpOutcome::Failed(format!("{}: {m}", lossy(name))));
+    let src = spec.src_dir.join(name);
+    let dest = spec.dest_dir.join(name);
+    let is_move = spec.kind == JobKind::Move;
+    let restore = on_host_move.then_some(src.as_path());
     // where a download lands on this side
     let received = match &stage {
         Stage::Local(_, real) => Some(real.join(name)),
@@ -3219,12 +3572,50 @@ fn item(
             "Could not write to the disk: {e}"
         ));
     }
-    match place(stage, name, overwrite, restore) {
+    let raw = os_bytes(name);
+    // one that waited for the sync of its batch
+    let deferred = overwrite && !on_host_move;
+    // a move's item is identified while only we can reach it, and can be
+    // stopped there; after Esc its source stays anyway
+    let mut identity = None;
+    if before.is_some()
+        && !ctl.is_cancelled()
+        && let Stage::Remote(s, _, p) = &stage
+    {
+        identity = identity_of(s, p, &raw, ctl.cancel_flag());
+    }
+    let agreed = approved.as_ref().filter(|_| deferred);
+    let how = Placing {
+        replace: overwrite,
+        keep_old: deferred,
+        approved: agreed.map(|(id, _)| (id.as_slice(), &*raw)),
+        approved_ctime: agreed.and_then(|(_, ctime)| ctime.as_deref()),
+        stamp: identity.is_some(),
+    };
+    let mut id = None;
+    match place(stage, name, how, restore) {
         Ok(Placed::Done(w)) => {
             r.warnings.extend(w);
             if let Some(path) = &received {
                 incoming.take_in(path, ctl);
             }
+        }
+        Ok(Placed::Server {
+            warning,
+            ctime,
+            old,
+        }) => {
+            r.warnings.extend(warning);
+            id = identity.zip(ctime);
+            aside.extend(old);
+        }
+        Ok(Placed::Changed(warning)) => {
+            r.warnings.extend(warning);
+            return Step::Skipped(Some(crate::tr!(
+                "승인한 뒤에 대상이 바뀌었거나 확인할 수 없어 덮어쓰지 않음: {}",
+                "Not replaced: the target changed after you agreed, or cannot be told: {}",
+                lossy(name)
+            )));
         }
         Ok(Placed::Taken) => {
             return Step::Skipped(Some(format!("{}: {}", appeared_msg(), lossy(name))));
@@ -3374,31 +3765,35 @@ fn item(
             lossy(name)
         ));
     }
-    if let Side::Remote(s) = &spec.src {
-        // the server's copy goes only once this one is on the disk
-        if received.is_some() {
-            return Step::Later(Waiting {
-                name: name.clone(),
-                before,
-                count: sent,
-                placed: received.as_deref().and_then(landed),
-                replaced: false,
-            });
-        }
-        let mut lost = false;
-        let step = delete_remote_source(s, spec, name, before, ctl.cancel_flag(), &mut lost);
-        if lost {
-            ended_lost(r);
-        }
-        return step;
-    }
-    let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
-    if ctl.is_cancelled() {
-        return Step::Partial(crate::tr!(
+    // the source goes only once this copy is on the disk
+    Step::Later(Waiting {
+        name: name.clone(),
+        before,
+        count: sent,
+        placed: received.as_deref().and_then(landed),
+        id,
+        replaced: false,
+    })
+}
+
+/// Delete a moved local source (to the trash) if it is still what was sent.
+fn delete_local_source(
+    spec: &TransferSpec,
+    name: &OsString,
+    before: Option<String>,
+    ctl: &mut dyn TransferCtl,
+) -> Step<'static> {
+    let src = spec.src_dir.join(name);
+    let cancelled = || {
+        Step::Partial(crate::tr!(
             "취소되어 원본을 지우지 않음: {}",
             "Cancelled, source kept: {}",
             lossy(name)
-        ));
+        ))
+    };
+    let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
+    if ctl.is_cancelled() {
+        return cancelled();
     }
     if before.is_none() || after != before {
         return Step::Partial(changed_msg(name));
@@ -3406,16 +3801,9 @@ fn item(
     // The local tar to a server leaves out resource forks and Finder data
     // (macOS): the copy lacks them, so the source stays. (Linux ones are
     // the xattr plan's above.)
-    if cfg!(target_os = "macos")
-        && matches!(spec.src, Side::Local)
-        && crate::platform::tree_has_lost_xattrs(&src, ctl.cancel_flag())
-    {
+    if cfg!(target_os = "macos") && crate::platform::tree_has_lost_xattrs(&src, ctl.cancel_flag()) {
         if ctl.is_cancelled() {
-            return Step::Partial(crate::tr!(
-                "취소되어 원본을 지우지 않음: {}",
-                "Cancelled, source kept: {}",
-                lossy(name)
-            ));
+            return cancelled();
         }
         return Step::Partial(crate::tr!(
             "리소스 포크·확장 속성은 서버로 옮겨지지 않아 원본을 지우지 않음: {}",
@@ -3480,7 +3868,7 @@ fn delete_remote_source(
     before: Option<String>,
     cancel: &AtomicBool,
     lost: &mut bool,
-) -> Step {
+) -> Step<'static> {
     let keep = Step::Partial;
     // "<top ctime> <tree checksum>": the ctime is checked by the quarantine
     // itself, right before the rename that changes it.
@@ -4333,6 +4721,388 @@ fn settle_sources(
     flushed
 }
 
+// ---- what a server received, and its disk ----
+
+/// What of a job to a server waits for its sync, besides the sources.
+#[derive(Default)]
+struct ServerBatch<'a> {
+    /// Items that replace something once the server has synced.
+    pending: Vec<Staged<'a>>,
+    /// Bytes of the items waiting for a sync.
+    bytes: u64,
+    /// Stages that hold what was replaced, until the renames are synced.
+    aside: Vec<Vec<u8>>,
+    /// The server has no `sync`: asked once, told once at the end.
+    no_sync: bool,
+    /// Moved sources kept because of that.
+    kept: usize,
+}
+
+impl ServerBatch<'_> {
+    fn is_full(&self, waiting: usize, (files, bytes): (usize, u64)) -> bool {
+        let n = self.pending.len() + waiting;
+        n > 0 && (n >= files || self.bytes >= bytes)
+    }
+
+    /// The one line about a server without `sync`.
+    fn tell(&self, spec: &TransferSpec, r: &mut OpReport) {
+        if !self.no_sync {
+            return;
+        }
+        r.warnings.push(if self.kept > 0 {
+            crate::tr!(
+                "서버에 sync 명령이 없어 원본 {}개를 지우지 않음 (복사는 됨)",
+                "The server has no sync command: {} sources were kept (they are copied)",
+                self.kept
+            )
+        } else if spec.kind == JobKind::Move {
+            crate::i18n::t(
+                "서버에 sync 명령이 없어 옮긴 것이 아직 디스크에 없을 수 있음 (원본은 휴지통에 있음)",
+                "The server has no sync command: what was moved may not be on its disk yet (the sources are in the trash)",
+            )
+            .to_string()
+        } else {
+            crate::i18n::t(
+                "서버에 sync 명령이 없어 덮어쓴 것이 아직 디스크에 없을 수 있음",
+                "The server has no sync command: what replaced files may not be on its disk yet",
+            )
+            .to_string()
+        });
+    }
+}
+
+/// How a sync of the server ended.
+#[derive(Debug, Clone)]
+enum Synced {
+    Yes,
+    NoCommand,
+    Not(Unsure),
+    Lost,
+}
+
+/// Sync the file system `dir` is on, on its server ([`sync_cmd`]).
+fn server_sync(
+    s: &RemoteSession,
+    dir: &Path,
+    limit: std::time::Duration,
+    // `None`: the job's own flag
+    cancel: Option<&AtomicBool>,
+    ctl: &mut dyn TransferCtl,
+) -> Synced {
+    if !s.is_alive() {
+        return Synced::Lost;
+    }
+    ctl.on_flushing(true);
+    let cmd = sync_cmd(&s.os, &b(dir));
+    let flag = cancel.unwrap_or_else(|| ctl.cancel_flag());
+    let out = s.exec_with_stdin(&cmd, b"", limit, flag);
+    ctl.on_flushing(false);
+    let failed = |e: String| {
+        Synced::Not(Unsure::Failed(crate::tr!(
+            "디스크에 쓰지 못함: {e}",
+            "Could not write to the disk: {e}"
+        )))
+    };
+    let done = match out {
+        Ok(o) => match o.code {
+            Some(0) => return Synced::Yes,
+            Some(SYNC_MISSING) => return Synced::NoCommand,
+            Some(255) => {
+                s.set_alive(false);
+                return Synced::Lost;
+            }
+            None => failed(first_line(&o.stderr, "sync")),
+            Some(_) => failed(code_err(&o)),
+        },
+        Err(SessionError::Disconnected) => return Synced::Lost,
+        Err(e) => failed(e.message()),
+    };
+    if cancel
+        .unwrap_or_else(|| ctl.cancel_flag())
+        .load(Ordering::Relaxed)
+    {
+        Synced::Not(Unsure::GivenUp)
+    } else {
+        done
+    }
+}
+
+/// The sync of a batch. As in local copies, what has arrived is synced after
+/// Esc too: then with a short limit, and deaf to a second Esc.
+fn batch_sync(s: &RemoteSession, dir: &Path, ctl: &mut dyn TransferCtl) -> Synced {
+    if !ctl.is_cancelled() {
+        let done = server_sync(s, dir, SYNC_TIMEOUT, None, ctl);
+        if !(ctl.is_cancelled() && matches!(done, Synced::Not(_))) {
+            return done;
+        }
+    }
+    let never = AtomicBool::new(false);
+    server_sync(s, dir, SYNC_AFTER_ESC, Some(&never), ctl)
+}
+
+/// The batch of a job to a server: sync, put what replaces something in
+/// place, sync again and delete the sources of a move.
+#[allow(clippy::too_many_arguments)]
+fn settle_server<'a>(
+    spec: &TransferSpec,
+    route: &Route,
+    server: &mut ServerBatch<'a>,
+    waiting: &mut Vec<Waiting>,
+    incoming: &mut Received,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) -> Result<(), Unsure> {
+    let Some(dst) = spec.dst.session() else {
+        return Ok(());
+    };
+    if server.pending.is_empty() && waiting.is_empty() && server.aside.is_empty() {
+        return Ok(());
+    }
+    server.bytes = 0;
+    let mut failed = None;
+    let pending = std::mem::take(&mut server.pending);
+    if !pending.is_empty() {
+        let synced = if server.no_sync {
+            Synced::NoCommand
+        } else {
+            batch_sync(dst, &spec.dest_dir, ctl)
+        };
+        let mut go = match synced {
+            Synced::Yes => true,
+            Synced::NoCommand => {
+                server.no_sync = true;
+                true
+            }
+            Synced::Not(why) => {
+                failed = Some(why);
+                false
+            }
+            Synced::Lost => false,
+        };
+        for staged in pending {
+            let name = staged.name.clone();
+            let src = spec.src_dir.join(&name);
+            if !go || !dst.is_alive() {
+                // the old one stays, the received one goes
+                r.warnings.extend(discard(staged.stage));
+                let why = crate::tr!(
+                    "덮어쓰지 않아 원래 파일이 그대로임: {}",
+                    "Not replaced, the old one stays: {}",
+                    lossy(&name)
+                );
+                tally(src, Step::Skipped(Some(why)), ctl, r);
+                continue;
+            }
+            let overwritten = r.overwritten;
+            let step = finish_item(spec, route, staged, ctl, r, incoming, &mut server.aside);
+            if r.overwritten > overwritten {
+                mark_replaced(waiting, &name);
+            }
+            match step {
+                Step::Later(w) => waiting.push(w),
+                step => {
+                    go &= !matches!(step, Step::Stop(_));
+                    tally(src, step, ctl, r);
+                }
+            }
+        }
+    }
+    // the renames, and what was received without replacing anything
+    if !waiting.is_empty() || !server.aside.is_empty() {
+        let synced = if let Some(why) = &failed {
+            Synced::Not(why.clone())
+        } else if server.no_sync {
+            Synced::NoCommand
+        } else {
+            batch_sync(dst, &spec.dest_dir, ctl)
+        };
+        match &synced {
+            Synced::NoCommand => server.no_sync = true,
+            Synced::Not(why) => {
+                r.not_on_disk = true;
+                failed = Some(why.clone());
+            }
+            _ => {}
+        }
+        let aside = std::mem::take(&mut server.aside);
+        remove_old(dst, &spec.dest_dir, aside, &synced, ctl, r);
+        delete_sent(spec, server, std::mem::take(waiting), synced, ctl, r);
+    }
+    if ctl.is_cancelled() && r.outcome == OpOutcome::Done {
+        r.outcome = OpOutcome::Cancelled;
+    }
+    if !dst.is_alive() && spec.kind == JobKind::Move {
+        ended_lost(r);
+    } else if !dst.is_alive() && !matches!(r.outcome, OpOutcome::Failed(_)) {
+        r.outcome = OpOutcome::Failed(crate::tr!(
+            "서버가 응답하지 않아 덮어쓰지 못함",
+            "The server stopped answering: files were not replaced"
+        ));
+    }
+    match failed {
+        Some(why) => {
+            if let Unsure::Failed(e) = &why {
+                r.warnings.push(e.clone());
+            }
+            Err(why)
+        }
+        None => Ok(()),
+    }
+}
+
+/// How long removing what was replaced may take.
+const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Remove the stages in `dir` that hold what was replaced, once the renames
+/// are on the disk (or the server has no `sync`, as before). Otherwise they
+/// stay, told in one line.
+fn remove_old(
+    dst: &RemoteSession,
+    dir: &Path,
+    stages: Vec<Vec<u8>>,
+    synced: &Synced,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) {
+    let refs: Vec<&[u8]> = stages.iter().map(Vec::as_slice).collect();
+    let safe = matches!(synced, Synced::Yes | Synced::NoCommand);
+    let mut left = 0;
+    for run in crate::remote::batches(&refs, unstage_all_cmd) {
+        // after Esc nothing more is removed
+        let gone = safe && !ctl.is_cancelled() && {
+            let cmd = unstage_all_cmd(&run);
+            let out = dst.exec_with_stdin(&cmd, b"", REMOVE_TIMEOUT, ctl.cancel_flag());
+            let code = out.ok().and_then(|o| o.code);
+            if code == Some(255) {
+                dst.set_alive(false);
+            }
+            code == Some(0)
+        };
+        if !gone {
+            left += run.len();
+        }
+    }
+    if left > 0 {
+        r.warnings.push(crate::tr!(
+            "덮어쓰기 전의 파일 {}개가 {}의 임시 폴더(.hdir-xfer.*)에 남음",
+            "{} replaced files stayed in temp folders (.hdir-xfer.*) in {}",
+            left,
+            dir.display()
+        ));
+    }
+}
+
+/// [`unstage_cmd`] for several stages.
+fn unstage_all_cmd(stages: &[&[u8]]) -> Vec<u8> {
+    let mut cmd = b"rm -rf --".to_vec();
+    for s in stages {
+        cmd.push(b' ');
+        cmd.extend(sh_quote(s));
+    }
+    cmd
+}
+
+/// Delete the sources whose copies a server has on its disk. A source deleted
+/// for good stays when that cannot be known; one that goes to the trash is
+/// moved all the same when the server has no `sync`.
+fn delete_sent(
+    spec: &TransferSpec,
+    server: &mut ServerBatch,
+    waiting: Vec<Waiting>,
+    synced: Synced,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) {
+    let Some(dst) = spec.dst.session() else {
+        return;
+    };
+    let of = spec.names.len();
+    let mut src_lost = matches!(&spec.src, Side::Remote(s) if !s.is_alive());
+    let mut shown = false;
+    for w in waiting {
+        let name = lossy(&w.name);
+        let src = spec.src_dir.join(&w.name);
+        let lost = src_lost || !dst.is_alive();
+        let step = if ctl.is_cancelled() {
+            Step::Partial(crate::tr!(
+                "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
+                "Cancelled. Copied, source kept: {name}"
+            ))
+        } else if lost {
+            Step::Partial(crate::tr!(
+                "연결이 응답하지 않아 원본을 지우지 않음 (복사는 됨): {name}",
+                "The server stopped answering. Copied, source kept: {name}"
+            ))
+        } else if matches!(synced, Synced::Not(_) | Synced::Lost) {
+            Step::Partial(crate::tr!(
+                "받은 항목은 대상에 있지만 디스크에 다 써졌는지 몰라 원본을 지우지 않음: {name}",
+                "Source kept: the item is at the destination but may not be on the disk yet: {name}"
+            ))
+        } else if matches!(synced, Synced::NoCommand) && matches!(spec.src, Side::Remote(_)) {
+            // told in one line at the end
+            server.kept += 1;
+            r.partial += 1;
+            ctl.on_line(Mark::Failed, &src);
+            continue;
+        } else if w.replaced {
+            Step::Partial(crate::tr!(
+                "이번 전송의 다른 항목이 덮어써 원본을 지우지 않음: {name}",
+                "Source kept: another item of this transfer replaced what was received: {name}"
+            ))
+        } else {
+            let cmd = recheck_cmd(&dst.os, &b(&spec.dest_dir), &os_bytes(&w.name));
+            let out = dst.exec_cancellable(&cmd, ctl.cancel_flag()).ok();
+            // what the server said, a folder it may not read above all
+            let why = out
+                .as_ref()
+                .map(|o| first_line(&o.stderr, ""))
+                .filter(|w| !w.is_empty())
+                .map_or_else(String::new, |w| format!(" ({w})"));
+            let now = out
+                .filter(|o| o.code == Some(0))
+                .and_then(|o| parse_recheck(&o.stdout));
+            match now {
+                _ if ctl.is_cancelled() => Step::Partial(crate::tr!(
+                    "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
+                    "Cancelled. Copied, source kept: {name}"
+                )),
+                None => Step::Partial(crate::tr!(
+                    "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}{why}",
+                    "Source kept: what was received could not be checked: {name}{why}"
+                )),
+                Some((id, ctime, count))
+                    if Some(count) != w.count
+                        || w.id.as_ref().is_none_or(|(i, c)| *i != id || *c != ctime) =>
+                {
+                    Step::Partial(crate::tr!(
+                        "받은 항목이 바뀌었거나 확인할 수 없어 원본을 지우지 않음: {name}",
+                        "Source kept, what was received has changed or cannot be told: {name}"
+                    ))
+                }
+                _ => {
+                    let at = r.copied + r.partial + r.skipped + 1;
+                    ctl.on_deleting(Some((at, of)));
+                    shown = true;
+                    match &spec.src {
+                        Side::Local => delete_local_source(spec, &w.name, w.before, ctl),
+                        Side::Remote(s) => {
+                            let cancel = ctl.cancel_flag();
+                            delete_remote_source(s, spec, &w.name, w.before, cancel, &mut src_lost)
+                        }
+                    }
+                }
+            }
+        };
+        tally(src, step, ctl, r);
+    }
+    if shown {
+        ctl.on_deleting(None);
+    }
+    if src_lost {
+        ended_lost(r);
+    }
+}
+
 /// A server that stopped answering is how the job ended.
 fn ended_lost(r: &mut OpReport) {
     if !matches!(r.outcome, OpOutcome::Failed(_)) {
@@ -4367,7 +5137,7 @@ fn tally(src: PathBuf, step: Step, ctl: &mut dyn TransferCtl, r: &mut OpReport) 
             }
             r.outcome = o;
         }
-        Step::Later(_) => {}
+        Step::Later(_) | Step::Staged(_) => {}
     }
 }
 
@@ -4464,6 +5234,8 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     let is_move = spec.kind == JobKind::Move;
     let mut incoming = Received::new();
     let mut waiting: Vec<Waiting> = Vec::new();
+    let to_server = spec.dst.session().is_some();
+    let mut server = ServerBatch::default();
     for (name, &sc) in spec.names.iter().zip(&scanned) {
         if ctl.is_cancelled() {
             r.outcome = OpOutcome::Cancelled;
@@ -4488,6 +5260,25 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             ended_unsure(&mut r, why);
             break;
         }
+        // one as big as a batch: what is held goes first
+        let held = !(server.pending.is_empty() && waiting.is_empty());
+        if to_server && held && sc >= incoming.disk.batch().1 {
+            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settle_server(
+                spec,
+                &route,
+                &mut server,
+                &mut waiting,
+                &mut incoming,
+                ctl,
+                &mut r,
+            ) {
+                ended_unsure(&mut r, why);
+                break;
+            }
+            if matches!(r.outcome, OpOutcome::Failed(_)) || ctl.is_cancelled() {
+                break;
+            }
+        }
         let src = spec.src_dir.join(name);
         ctl.on_progress(0, &src);
         let overwritten = r.overwritten;
@@ -4506,7 +5297,14 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             mark_replaced(&mut waiting, name);
         }
         match step {
-            Step::Later(w) => waiting.push(w),
+            Step::Later(w) => {
+                server.bytes += sc;
+                waiting.push(w);
+            }
+            Step::Staged(staged) => {
+                server.bytes += sc;
+                server.pending.push(*staged);
+            }
             step @ Step::Stop(_) => {
                 tally(src, step, ctl, &mut r);
                 break;
@@ -4515,15 +5313,33 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
         ctl.on_progress(sc, &src);
         ctl.on_item_done(&src);
-        if incoming.batch_is_full(waiting.len()) {
-            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settle_sources(
-                spec,
-                real.as_deref(),
-                &mut waiting,
-                &mut incoming,
-                ctl,
-                &mut r,
-            ) {
+        let full = if to_server {
+            server.is_full(waiting.len(), incoming.disk.batch())
+        } else {
+            incoming.batch_is_full(waiting.len())
+        };
+        if full {
+            let settled = if to_server {
+                settle_server(
+                    spec,
+                    &route,
+                    &mut server,
+                    &mut waiting,
+                    &mut incoming,
+                    ctl,
+                    &mut r,
+                )
+            } else {
+                settle_sources(
+                    spec,
+                    real.as_deref(),
+                    &mut waiting,
+                    &mut incoming,
+                    ctl,
+                    &mut r,
+                )
+            };
+            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settled {
                 ended_unsure(&mut r, why);
                 break;
             }
@@ -4533,7 +5349,20 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
     }
     // also after a stop: what is in place stays, and what arrived is moved
-    if waiting.is_empty() {
+    if to_server {
+        if let Err(why) = settle_server(
+            spec,
+            &route,
+            &mut server,
+            &mut waiting,
+            &mut incoming,
+            ctl,
+            &mut r,
+        ) {
+            ended_unsure(&mut r, why);
+        }
+        server.tell(spec, &mut r);
+    } else if waiting.is_empty() {
         incoming.finish(ctl, &mut r);
     } else if let Err(why) = settle_sources(
         spec,
@@ -5286,7 +6115,7 @@ mod tests {
     fn a_stage_holding_the_replaced_item_is_never_discarded() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "new").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -5780,12 +6609,58 @@ mod tests {
         ok("")
     }
 
+    /// A fake whose server also tells identities ([`identity_cmd`]), the
+    /// same one whenever asked; the rest of those commands goes to `respond`.
+    fn identifying(
+        respond: impl Fn(&[String]) -> CmdOutput + Send + Sync + 'static,
+    ) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            let c = remote_cmd(a).unwrap_or_default();
+            if !c.contains("printf 'l '") && !c.contains("trap hdir_after") {
+                return respond(a);
+            }
+            let after = |mut o: CmdOutput, head: &[u8]| {
+                if o.code == Some(0) || o.code == Some(OLD_KEPT) {
+                    o.stdout = [head, &o.stdout].concat();
+                }
+                o
+            };
+            if c.ends_with("|| exit 46") {
+                return after(respond(a), b"9 c\n\0");
+            }
+            let Some((_, count)) = c.split_once("printf '\\0'; ( ") else {
+                return ok("7 1\n");
+            };
+            let mut a = a.to_vec();
+            let at = a.iter().position(|w| w == "--").unwrap() + 2;
+            a[at] = count.strip_suffix(" )").unwrap().to_string();
+            after(respond(&a), b"7 1\n\x009 c\n\0")
+        })
+    }
+
+    /// What the identity commands are answered with: beside a placing,
+    /// before the entry count, or alone.
+    fn identified(c: &str, id: &str, n: u64) -> Option<CmdOutput> {
+        if c.contains("trap hdir_after") {
+            return Some(ok("9 c\n\0"));
+        }
+        c.contains("printf 'l '").then(|| {
+            if c.ends_with("|| exit 46") {
+                ok("")
+            } else if c.contains("| wc -c") {
+                ok(&format!("{id}\n\x009 c\n\0{n}\n"))
+            } else {
+                ok(&format!("{id}\n"))
+            }
+        })
+    }
+
     fn host(
         dirs: &'static [&'static str],
         files: &'static [&'static str],
         scan: &'static str,
     ) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -5795,7 +6670,7 @@ mod tests {
 
     /// [`host`] whose received folders hold `n` entries (the copy check).
     fn host_holding(n: u64) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -5872,7 +6747,7 @@ mod tests {
     fn lines_of_an_upload_that_breaks_say_failed() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "12345").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return crate::testutil::fail(1, "connection lost");
             }
@@ -5961,7 +6836,7 @@ mod tests {
         use crate::remote::{WRAPPED_BUDGET, login_safe_len};
         let names = many_hangul();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             let c = crate::testutil::remote_cmd(a).unwrap_or("");
             let count = c
                 .matches("한한한한한한한한한한한한한한한한한한한한")
@@ -6009,7 +6884,7 @@ mod tests {
 
     #[test]
     fn a_folder_check_that_fails_is_an_error_not_no_folder() {
-        let f = FakeCmd::new(|_| fail(1, "boom\n"));
+        let f = identifying(|_| fail(1, "boom\n"));
         let sess = session(Arc::clone(&f));
         let src = tempfile::tempdir().unwrap();
         let up = spec(
@@ -6022,7 +6897,7 @@ mod tests {
         );
         assert!(dest_dirs(&up).is_err());
         // a short answer is no answer either
-        let f = FakeCmd::new(|_| ok("1"));
+        let f = identifying(|_| ok("1"));
         let up = spec(
             JobKind::Copy,
             Side::Local,
@@ -6141,7 +7016,7 @@ mod tests {
         fs::write(t.path().join("a"), "old").unwrap();
         let c = Ctl::answering(&[ConflictAnswer::Overwrite]);
         let flag = Arc::clone(&c.cancel);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 let dst = &a[a.len() - 1];
                 fs::write(Path::new(dst).join("a"), "ne").unwrap(); // half done
@@ -6186,7 +7061,7 @@ mod tests {
         fs::write(t.path().join("a"), "x").unwrap();
         let c = Ctl::new();
         let flag = Arc::clone(&c.cancel);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 flag.store(true, Ordering::SeqCst);
                 return CmdOutput {
@@ -6217,7 +7092,7 @@ mod tests {
     fn a_stage_that_cannot_be_removed_is_named() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return fail(1, "scp: write failed\n");
             }
@@ -6441,7 +7316,7 @@ mod tests {
     /// A server whose `/srv` items carry ACLs (`acl_scan` answers that) and
     /// whose tar answers the `--acls` probe with `probe`.
     fn acl_host(acl_scan: &'static str, probe: i32) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -6493,7 +7368,7 @@ mod tests {
     /// A Linux server whose items carry `user.*` xattrs (`scan` answers
     /// that) and whose tar can carry them when `probe` is 0.
     fn xattr_host(scan: &'static str, probe: i32) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -7083,7 +7958,7 @@ mod tests {
     #[test]
     fn a_receiver_that_cannot_tidy_acls_gets_a_private_copy() {
         let from = acl_host("1\n", 0);
-        let to = FakeCmd::new(|a| {
+        let to = identifying(|a| {
             let c = remote_cmd(a).unwrap_or_default();
             if c.as_bytes() == ACL_TIDY_PROBE {
                 return code(1);
@@ -7123,7 +7998,7 @@ mod tests {
     fn a_copy_that_cannot_be_made_private_is_never_placed_or_moved() {
         for kind in [JobKind::Copy, JobKind::Move] {
             let from = acl_host("1\n", 0);
-            let to = FakeCmd::new(|a| {
+            let to = identifying(|a| {
                 let c = remote_cmd(a).unwrap_or_default();
                 if c.contains("chmod go-rwx") {
                     return code(1);
@@ -7278,7 +8153,7 @@ mod tests {
 
     #[test]
     fn a_missing_destination_folder_fails_before_anything_runs() {
-        let f = FakeCmd::new(|_| code(NOT_THERE));
+        let f = identifying(|_| code(NOT_THERE));
         let t = tempfile::tempdir().unwrap();
         let s = spec(
             JobKind::Copy,
@@ -7321,7 +8196,7 @@ mod tests {
     fn a_stage_reply_outside_the_destination_is_never_used() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -7351,7 +8226,7 @@ mod tests {
     #[test]
     fn a_failed_scp_stops_the_job_and_removes_the_stage() {
         let t = tempfile::tempdir().unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return fail(1, "scp: /dst/a: Permission denied\n");
             }
@@ -7378,7 +8253,7 @@ mod tests {
     #[test]
     fn a_dropped_connection_is_reported_as_such() {
         let t = tempfile::tempdir().unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return code(255);
             }
@@ -7407,7 +8282,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = Ctl::new();
         let flag = Arc::clone(&c.cancel);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 flag.store(true, Ordering::SeqCst); // Esc right after it finished
                 return ok("");
@@ -7431,7 +8306,7 @@ mod tests {
     /// Remote `[ -L` answers: missing until the item was placed, then a file.
     fn appears_after_scp() -> Arc<FakeCmd> {
         let sent = Arc::new(AtomicBool::new(false));
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -7685,7 +8560,7 @@ mod tests {
     /// A macOS server whose items carry `scan` extended attributes that a
     /// user made; `arrived` is what the same scan finds at a local target.
     fn mac_host(scan: &'static str, arrived: &'static str) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -7818,7 +8693,7 @@ mod tests {
         for (arrived, partial) in [("2 9\n", 0), ("0 0\n", 1)] {
             let from = mac_host("2 9\n", "");
             let there = appears_after_scp();
-            let to = FakeCmd::new(move |a| {
+            let to = identifying(move |a| {
                 let c = remote_cmd(a).unwrap_or_default();
                 if c == "uname -s" {
                     return ok("Darwin\n");
@@ -7858,13 +8733,13 @@ mod tests {
             (ok("FreeBSD\n"), false),
             (code(1), true), // unknown: checked rather than skipped
         ] {
-            let f = FakeCmd::new(move |_| uname.clone());
+            let f = identifying(move |_| uname.clone());
             let Side::Remote(s) = mac_side(&f) else {
                 unreachable!()
             };
             assert_eq!(is_mac(Some(&s)), mac);
         }
-        let f = FakeCmd::new(|_| ok("Darwin\n"));
+        let f = identifying(|_| ok("Darwin\n"));
         assert!(!is_mac(Some(&session(f))), "a Linux session is never asked");
     }
 
@@ -7896,7 +8771,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let order = Arc::new(Mutex::new(Vec::<String>::new()));
         let o2 = Arc::clone(&order);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 o2.lock().unwrap().push("scp".into());
                 return fake_scp(a);
@@ -7961,7 +8836,7 @@ mod tests {
         let src = t.path().join("a");
         fs::write(&src, "only copy").unwrap();
         let src2 = src.clone();
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8004,7 +8879,7 @@ mod tests {
         fs::write(t.path().join("a"), "old").unwrap();
         let ids = Arc::new(Mutex::new(vec!["1 1\n", "1 1\n"]));
         let i2 = Arc::clone(&ids);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -8066,7 +8941,7 @@ mod tests {
     fn a_failed_rename_into_place_keeps_the_source_and_the_old_target() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8100,7 +8975,7 @@ mod tests {
     fn an_unsafe_destination_is_refused_before_sending() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8150,7 +9025,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let seen = Arc::new(Mutex::new(None));
         let s2 = Arc::clone(&seen);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 let (_, dst) = pipe_ends(a);
                 let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
@@ -8175,7 +9050,7 @@ mod tests {
     fn a_local_file_that_appears_during_the_download_is_kept() {
         let t = tempfile::tempdir().unwrap();
         let dest = t.path().to_path_buf();
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 fs::write(dest.join("a"), "theirs").unwrap(); // someone else
                 return fake_scp(a);
@@ -8203,7 +9078,7 @@ mod tests {
     fn a_remote_name_that_appears_during_the_upload_is_kept() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8235,7 +9110,7 @@ mod tests {
         // "<top ctime> <tree checksum>": the tree changed after it was sent
         let stamps = Arc::new(Mutex::new(vec!["7.1 11 2\n", "8.2 99 2\n"]));
         let s2 = Arc::clone(&stamps);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -8277,7 +9152,7 @@ mod tests {
     }
 
     fn counting_with(n: &'static str, dirs: &'static [&'static str]) -> Arc<FakeCmd> {
-        FakeCmd::new(move |a| {
+        identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -8354,7 +9229,7 @@ mod tests {
         // a remote disk that ignores case (macOS) merges `a` and `A`
         fn up(n: &'static str) -> Arc<FakeCmd> {
             let sent = Arc::new(AtomicBool::new(false));
-            FakeCmd::new(move |a| {
+            identifying(move |a| {
                 if a[0] == "pipe" {
                     sent.store(true, Ordering::SeqCst);
                     return ok("");
@@ -8463,7 +9338,7 @@ mod tests {
         let inner = t.path().join("d/sub/f");
         let sent = Arc::new(AtomicBool::new(false));
         let s2 = Arc::clone(&sent);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 fs::write(&inner, "xyz").unwrap(); // same size, edited meanwhile
                 s2.store(true, Ordering::SeqCst);
@@ -8529,7 +9404,7 @@ mod tests {
 
     #[test]
     fn a_failed_same_server_move_puts_the_source_back_without_replacing() {
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             let c = remote_cmd(a).unwrap_or_default();
             if c.ends_with("|| exit 46") {
                 return code(APPEARED);
@@ -8566,7 +9441,7 @@ mod tests {
 
     #[test]
     fn a_same_server_move_that_fails_never_removes_the_stage_recursively() {
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             let c = remote_cmd(a).unwrap_or_default();
             if c.contains("; mv -- ./'b' ") {
                 return code(255); // connection lost mid-move
@@ -8597,7 +9472,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = Ctl::new();
         let flag = Arc::clone(&c.cancel);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8825,7 +9700,7 @@ mod tests {
             let m = fs::metadata(&d).unwrap();
             format!("{}:{}", m.dev(), m.ino())
         };
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8873,7 +9748,7 @@ mod tests {
             format!("{}:{}", m.dev(), m.ino())
         };
         assert!(local_host_id().is_some(), "this machine tells its boot id");
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8909,7 +9784,7 @@ mod tests {
         fs::create_dir(t.path().join("d")).unwrap();
         fs::write(t.path().join("d/a"), "1").unwrap();
         fs::write(t.path().join("d/b"), "2").unwrap();
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return ok("");
             }
@@ -8943,7 +9818,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::create_dir(t.path().join("d")).unwrap();
         for answer_count in [fail(1, "find: denied\n"), ok("not a number\n")] {
-            let f = FakeCmd::new(move |a| {
+            let f = identifying(move |a| {
                 if a[0] == "pipe" {
                     return ok("");
                 }
@@ -9177,7 +10052,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let stamps = Arc::new(Mutex::new(vec!["1 2\n", "9 9\n"]));
         let s2 = Arc::clone(&stamps);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             if a[0] == "pipe" {
                 return fake_scp(a);
             }
@@ -9259,7 +10134,7 @@ mod tests {
     fn a_source_whose_delete_is_refused_goes_back_or_is_named() {
         for put_back_ok in [true, false] {
             let t = tempfile::tempdir().unwrap();
-            let f = FakeCmd::new(move |a| {
+            let f = identifying(move |a| {
                 if a[0] == "pipe" {
                     return fake_scp(a);
                 }
@@ -9370,7 +10245,7 @@ mod tests {
     fn a_same_server_move_across_filesystems_is_copied_checked_and_deleted() {
         let placed = Arc::new(AtomicBool::new(false));
         let p2 = Arc::clone(&placed);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             let c = remote_cmd(a).unwrap_or_default();
             if c.starts_with("x=$(stat") {
                 return code(1); // different devices
@@ -9424,7 +10299,7 @@ mod tests {
     fn a_failing_sender_keeps_source_and_target_and_drops_the_stage() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "old").unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 return fail(2, "from: tar: ./a: Cannot open: Permission denied\n");
             }
@@ -9456,7 +10331,7 @@ mod tests {
     fn a_download_through_run_strips_setuid_and_setgid() {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
-        let f = FakeCmd::new(|a| {
+        let f = identifying(|a| {
             if a[0] == "pipe" {
                 let (_, dst) = pipe_ends(a);
                 let d = Path::new(&dst).join("d");
@@ -9511,7 +10386,7 @@ mod tests {
     fn esc_during_a_same_server_move_puts_the_source_back() {
         let c = Ctl::new();
         let flag = Arc::clone(&c.cancel);
-        let f = FakeCmd::new(move |a| {
+        let f = identifying(move |a| {
             let cm = remote_cmd(a).unwrap_or_default();
             if cm.contains("; mv -- ./'b' ") {
                 flag.store(true, Ordering::SeqCst); // Esc while it ran
@@ -9856,7 +10731,7 @@ mod tests {
         /// `c` fails to arrive: `how` says what the server does from then on.
         fn stops_at_c(code_of_c: i32, gone: bool, cancel: Option<Arc<AtomicBool>>) -> Arc<FakeCmd> {
             let dropped = AtomicBool::new(false);
-            FakeCmd::new(move |a| {
+            identifying(move |a| {
                 if dropped.load(Ordering::SeqCst) {
                     return code(255);
                 }
@@ -10067,7 +10942,7 @@ mod tests {
                 return; // names that differ in case are two entries here
             }
             fs::remove_file(t.path().join("Probe")).unwrap();
-            let f = FakeCmd::new(|a| {
+            let f = identifying(|a| {
                 if a[0] == "pipe" {
                     fs::create_dir(Path::new(&pipe_ends(a).1).join("D")).unwrap();
                     return ok("");
@@ -10088,6 +10963,7 @@ mod tests {
                 before: None,
                 count: None,
                 placed: None,
+                id: None,
                 replaced: false,
             }
         }
@@ -10128,7 +11004,7 @@ mod tests {
         fn a_copy_that_cannot_be_counted_is_not_said_to_have_changed() {
             use std::os::unix::fs::PermissionsExt;
             let t = tempfile::tempdir().unwrap();
-            let f = FakeCmd::new(|a| {
+            let f = identifying(|a| {
                 if a[0] == "pipe" {
                     let into = Path::new(&pipe_ends(a).1).join("D/sub");
                     fs::create_dir_all(into).unwrap();
@@ -10169,6 +11045,7 @@ mod tests {
                 before: Some("1 2".into()),
                 count: None,
                 placed: None,
+                id: None,
                 replaced: false,
             }];
             let mut r = report(OpOutcome::Done);
@@ -10188,7 +11065,7 @@ mod tests {
 
         /// Every command that names `what` gets no answer.
         fn silent_on(what: &'static str) -> Arc<FakeCmd> {
-            FakeCmd::new(move |a| {
+            identifying(move |a| {
                 if a[0] == "pipe" {
                     return fake_scp(a);
                 }
@@ -10242,7 +11119,7 @@ mod tests {
             let folder = fs::File::open(t.path()).unwrap();
             folder.set_modified(std::time::UNIX_EPOCH).unwrap();
             // a move never goes by rsync, and this one stops at the scan
-            let f = FakeCmd::new(|a| {
+            let f = identifying(|a| {
                 let c = remote_cmd(a).unwrap_or_default();
                 if c.contains("du -sk") {
                     return fail(1, "no");
@@ -10315,6 +11192,1122 @@ mod tests {
             });
             assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
         }
+    }
+
+    // ---- the server's sync (HDIR-373) ----
+
+    fn is_sync(c: &str) -> bool {
+        c.starts_with("command -v sync")
+    }
+
+    /// What was asked of the server, in order.
+    fn steps(f: &FakeCmd) -> Vec<&'static str> {
+        let log = f.log.lock().unwrap().clone();
+        log.iter()
+            .filter_map(|a| {
+                if a[0] == "pipe" {
+                    return Some("send");
+                }
+                let c = remote_cmd(a)?;
+                Some(if is_sync(c) {
+                    "sync"
+                } else if c.ends_with("|| exit 46") {
+                    "place"
+                } else if c.contains("mktemp -d .hdir-del.") {
+                    "quarantine"
+                } else if c.starts_with("rm -rf -- '/dst/.hdir-xfer.") {
+                    "unstage"
+                } else {
+                    return None;
+                })
+            })
+            .collect()
+    }
+
+    /// A receiving server: `there` exists from the start, anything else once
+    /// it is placed. `on_sync` answers the sync.
+    fn receiver(
+        there: &[&str],
+        on_sync: impl Fn() -> CmdOutput + Send + Sync + 'static,
+    ) -> Arc<FakeCmd> {
+        let there: Mutex<Vec<String>> = Mutex::new(there.iter().map(|s| s.to_string()).collect());
+        identifying(move |a| {
+            if a[0] == "pipe" {
+                return fake_scp(a);
+            }
+            let c = remote_cmd(a).unwrap_or_default();
+            if is_sync(c) {
+                return on_sync();
+            }
+            if c.ends_with("|| exit 46") {
+                let mut there = there.lock().unwrap();
+                for n in ["a", "b", "c", "d", "e"] {
+                    if c.contains(&format!("'/dst/{n}'")) {
+                        there.push(format!("/dst/{n}"));
+                    }
+                }
+                return code(0);
+            }
+            if let Some(path) = quoted_after(c, "if [ -L '") {
+                return code(if there.lock().unwrap().iter().any(|p| p == path) {
+                    IS_OTHER
+                } else {
+                    NOT_THERE
+                });
+            }
+            answer(c, &[], &[], "")
+        })
+    }
+
+    /// Local files `names`, sent to `f`; the trash they would go to.
+    fn sending(
+        kind: JobKind,
+        names: &[&str],
+        f: &Arc<FakeCmd>,
+    ) -> (tempfile::TempDir, TransferSpec, Arc<FakeTrash>) {
+        let t = tempfile::tempdir().unwrap();
+        for n in names {
+            fs::write(t.path().join(n), "x").unwrap();
+        }
+        let trash = Arc::new(FakeTrash::new());
+        let mut s = spec(
+            kind,
+            Side::Local,
+            t.path(),
+            names,
+            Side::Remote(session(Arc::clone(f))),
+            &p("/dst"),
+        );
+        s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+        (t, s, trash)
+    }
+
+    fn overwriting() -> Ctl {
+        Ctl::answering(&[ConflictAnswer::OverwriteAll])
+    }
+
+    #[test]
+    fn an_uploaded_file_is_synced_before_it_replaces_the_old_one() {
+        let f = receiver(&["/dst/a"], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!(
+            (&r.outcome, r.copied, r.overwritten),
+            (&OpOutcome::Done, 1, 1)
+        );
+        assert_eq!(steps(&f), ["send", "sync", "place"]);
+    }
+
+    #[test]
+    fn many_replaced_files_share_one_sync_and_new_ones_need_none() {
+        let f = receiver(&["/dst/a", "/dst/b", "/dst/c"], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a", "b", "c", "d"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((r.copied, r.overwritten), (4, 3));
+        assert_eq!(
+            steps(&f),
+            [
+                "send", "send", "send", "send", "place", "sync", "place", "place", "place"
+            ]
+        );
+        let f = receiver(&[], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a", "b"], &f);
+        assert_eq!(run(&s, &mut Ctl::new()).copied, 2);
+        assert_eq!(steps(&f), ["send", "place", "send", "place"]);
+    }
+
+    #[test]
+    fn a_move_to_a_server_syncs_once_before_the_sources_go() {
+        let at_sync = Arc::new(Mutex::new(Vec::new()));
+        let trash_then: Arc<Mutex<Option<Arc<FakeTrash>>>> = Arc::default();
+        let (seen, of) = (Arc::clone(&at_sync), Arc::clone(&trash_then));
+        let f = receiver(&[], move || {
+            let trash = of.lock().unwrap().clone().unwrap();
+            seen.lock()
+                .unwrap()
+                .push(trash.trashed.lock().unwrap().len());
+            ok("")
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b", "c"], &f);
+        *trash_then.lock().unwrap() = Some(Arc::clone(&trash));
+        let r = run(&s, &mut Ctl::new());
+        assert_eq!(
+            (&r.outcome, r.copied),
+            (&OpOutcome::Done, 3),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(
+            steps(&f),
+            ["send", "place", "send", "place", "send", "place", "sync"]
+        );
+        assert_eq!(*at_sync.lock().unwrap(), [0], "nothing trashed before");
+        assert_eq!(trash.trashed.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_move_that_replaces_syncs_before_the_rename_and_before_the_delete() {
+        let f = receiver(&["/dst/a"], || ok(""));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        assert_eq!(run(&s, &mut overwriting()).copied, 1);
+        assert_eq!(steps(&f), ["send", "sync", "place", "sync"]);
+        assert_eq!(trash.trashed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_move_syncs_once_per_batch() {
+        let f = receiver(&[], || ok(""));
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b", "c", "d", "e"], &f);
+        let disk = Arc::new(crate::fs_ops::flush_tests::Recorder {
+            batch: 2,
+            ..Default::default()
+        });
+        let r = crate::durable::with_disk(disk, || run(&s, &mut Ctl::new()));
+        assert_eq!(r.copied, 5, "{:?}", r.warnings);
+        assert_eq!(steps(&f).iter().filter(|s| **s == "sync").count(), 3);
+        assert_eq!(trash.trashed.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_sources_of_a_move() {
+        let f = receiver(&[], || fail(1, "sync: error syncing: I/O error"));
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(
+            matches!(&r.outcome, OpOutcome::Failed(m) if m.contains("I/O error")),
+            "{:?}",
+            r.outcome
+        );
+        assert_eq!((r.copied, r.partial, r.not_on_disk), (0, 2, true));
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        let kept = |w: &&String| {
+            w.contains("may not be on the disk") || w.contains("디스크에 다 써졌는지")
+        };
+        assert_eq!(
+            r.warnings.iter().filter(kept).count(),
+            2,
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_old_file_on_the_server() {
+        let f = receiver(&["/dst/a"], || fail(1, "I/O error"));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+        assert_eq!((r.copied, r.overwritten, r.skipped), (0, 0, 1));
+        assert_eq!(steps(&f), ["send", "sync", "unstage"]);
+        assert!(trash.trashed.lock().unwrap().is_empty());
+    }
+
+    fn cut_off() -> CmdOutput {
+        CmdOutput {
+            code: None,
+            stdout: vec![],
+            stderr: cancelled_msg().into(),
+        }
+    }
+
+    #[test]
+    fn esc_during_the_sync_syncs_again_and_places_but_deletes_nothing() {
+        for (again, there) in [(true, true), (false, true), (true, false)] {
+            let mut ctl = overwriting();
+            let cancel = Arc::clone(&ctl.cancel);
+            let asked = AtomicBool::new(false);
+            let f = receiver(if there { &["/dst/a"] } else { &[] }, move || {
+                cancel.store(true, Ordering::SeqCst);
+                if asked.swap(true, Ordering::SeqCst) && again {
+                    ok("")
+                } else {
+                    cut_off()
+                }
+            });
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            let r = run(&s, &mut ctl);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            let done = steps(&f);
+            assert_eq!(done.contains(&"place"), again || !there, "{done:?}");
+            assert_eq!(done.contains(&"unstage"), !again, "{done:?}");
+            // nothing was renamed without its data on the disk
+            assert!(!r.not_on_disk, "{done:?} {:?}", r.warnings);
+            if again {
+                assert_eq!(r.outcome, OpOutcome::Cancelled);
+            }
+        }
+    }
+
+    #[test]
+    fn esc_puts_what_has_arrived_in_place_of_the_old_files() {
+        let mut ctl = overwriting();
+        let cancel = Arc::clone(&ctl.cancel);
+        let inner = receiver(&["/dst/a", "/dst/b"], || ok(""));
+        // Esc while the second one is being sent
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let f = {
+            let inner = Arc::clone(&inner);
+            identifying(move |a| {
+                if a[0] == "pipe" && sends.fetch_add(1, Ordering::SeqCst) == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                    return cut_off();
+                }
+                crate::session::Cmd::run(&*inner, &a.iter().map(OsString::from).collect::<Vec<_>>())
+            })
+        };
+        let (_t, s, _) = sending(JobKind::Copy, &["a", "b"], &f);
+        let r = run(&s, &mut ctl);
+        assert_eq!(r.outcome, OpOutcome::Cancelled);
+        assert_eq!((r.copied, r.overwritten), (1, 1), "{:?}", r.warnings);
+        assert_eq!(steps(&f), ["send", "send", "unstage", "sync", "place"]);
+    }
+
+    /// The limits the syncs are given.
+    struct Timed {
+        inner: Arc<FakeCmd>,
+        esc: Arc<AtomicBool>,
+        given: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl crate::session::Cmd for Timed {
+        fn run(&self, a: &[OsString]) -> CmdOutput {
+            self.inner.run(a)
+        }
+        fn run_interactive(&self, a: &[OsString]) -> CmdOutput {
+            self.inner.run_interactive(a)
+        }
+        fn run_pipe(
+            &self,
+            from: &[OsString],
+            to: &[OsString],
+            cancel: &AtomicBool,
+        ) -> (CmdOutput, CmdOutput) {
+            self.inner.run_pipe(from, to, cancel)
+        }
+        fn run_with_stdin(
+            &self,
+            a: &[OsString],
+            stdin: &[u8],
+            limit: std::time::Duration,
+            cancel: &AtomicBool,
+        ) -> Result<CmdOutput, String> {
+            self.given
+                .lock()
+                .unwrap()
+                .push((limit.as_secs(), cancel.load(Ordering::SeqCst)));
+            let out = self.inner.run_with_stdin(a, stdin, limit, cancel);
+            self.esc.store(true, Ordering::SeqCst);
+            out
+        }
+    }
+
+    #[test]
+    fn the_sync_after_esc_has_thirty_seconds_and_does_not_hear_it() {
+        let mut ctl = overwriting();
+        let timed = Arc::new(Timed {
+            inner: {
+                let asked = AtomicBool::new(false);
+                receiver(&["/dst/a"], move || {
+                    if asked.swap(true, Ordering::SeqCst) {
+                        ok("")
+                    } else {
+                        cut_off()
+                    }
+                })
+            },
+            esc: Arc::clone(&ctl.cancel),
+            given: Mutex::default(),
+        });
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a"), "x").unwrap();
+        let session = Arc::new(RemoteSession::new(
+            "prod".into(),
+            crate::remote::SshTarget {
+                host: "prod-web".into(),
+                port: None,
+                control_path: p("/tmp/hdir-1/cm-%C"),
+            },
+            RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            Arc::clone(&timed) as Arc<dyn crate::session::Cmd>,
+        ));
+        let s = spec(
+            JobKind::Move,
+            Side::Local,
+            t.path(),
+            &["a"],
+            Side::Remote(session),
+            &p("/dst"),
+        );
+        // Esc cuts the first sync off: the second one is the one after it
+        run(&s, &mut ctl);
+        assert_eq!(*timed.given.lock().unwrap(), [(600, false), (30, false)]);
+    }
+
+    #[test]
+    fn a_sync_that_runs_out_of_time_keeps_the_source() {
+        let f = receiver(&[], || CmdOutput {
+            code: None,
+            stdout: vec![],
+            stderr: crate::session::timeout_msg().into(),
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+        assert!(trash.trashed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_connection_lost_at_the_sync_is_asked_nothing_more() {
+        for there in [vec![], vec!["/dst/a"]] {
+            let f = receiver(&there, || code(255));
+            let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+            let r = run(&s, &mut overwriting());
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            let done = steps(&f);
+            assert_eq!(done.last(), Some(&"sync"), "{done:?}");
+            if !there.is_empty() {
+                let left = r.warnings.iter().filter(|w| w.contains(STAGE)).count();
+                assert_eq!(left, 1, "{:?}", r.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_loses_the_server_says_nothing_about_sources() {
+        let f = receiver(&["/dst/a"], || code(255));
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert!(
+            matches!(&r.outcome, OpOutcome::Failed(m) if !m.contains("source") && !m.contains("원본")),
+            "{:?}",
+            r.outcome
+        );
+    }
+
+    #[test]
+    fn a_sync_cut_off_by_esc_leaves_a_move_not_known_to_be_on_the_disk() {
+        let mut ctl = Ctl::new();
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = receiver(&[], move || {
+            cancel.store(true, Ordering::SeqCst);
+            CmdOutput {
+                code: None,
+                stdout: vec![],
+                stderr: cancelled_msg().into(),
+            }
+        });
+        let (_t, s, _) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert!(r.not_on_disk);
+    }
+
+    fn no_sync_command() -> CmdOutput {
+        code(SYNC_MISSING)
+    }
+
+    #[test]
+    fn without_a_sync_command_an_upload_still_moves_and_says_so_once() {
+        let f = receiver(&["/dst/a"], no_sync_command);
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 2));
+        assert_eq!(trash.trashed.lock().unwrap().len(), 2);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("sync"), "{:?}", r.warnings);
+        assert_eq!(steps(&f).iter().filter(|s| **s == "sync").count(), 1);
+        let f = receiver(&["/dst/a"], no_sync_command);
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((r.copied, r.overwritten, r.warnings.len()), (1, 1, 1));
+    }
+
+    fn between(
+        kind: JobKind,
+        names: &[&str],
+        from: &Arc<FakeCmd>,
+        to: &Arc<FakeCmd>,
+    ) -> TransferSpec {
+        spec(
+            kind,
+            Side::Remote(session(Arc::clone(from))),
+            &p("/srv"),
+            names,
+            to_other(to),
+            &p("/dst"),
+        )
+    }
+
+    #[test]
+    fn a_move_between_servers_deletes_after_the_receiver_has_synced() {
+        for (sync, deletes) in [(0, true), (1, false), (SYNC_MISSING, false)] {
+            let from = host(&[], &[], "0\x000\x00");
+            let at_sync: Arc<Mutex<Vec<usize>>> = Arc::default();
+            let (seen, src) = (Arc::clone(&at_sync), Arc::clone(&from));
+            let to = receiver(&[], move || {
+                seen.lock()
+                    .unwrap()
+                    .push(steps(&src).iter().filter(|s| **s == "quarantine").count());
+                code(sync)
+            });
+            let r = run(
+                &between(JobKind::Move, &["a", "b"], &from, &to),
+                &mut Ctl::new(),
+            );
+            assert_eq!(*at_sync.lock().unwrap(), [0], "{sync}");
+            let gone = steps(&from).iter().filter(|s| **s == "quarantine").count();
+            assert_eq!(gone, if deletes { 2 } else { 0 }, "{sync} {:?}", r.warnings);
+            assert_eq!(steps(&from).iter().filter(|s| **s == "sync").count(), 0);
+            if sync == SYNC_MISSING {
+                assert_eq!((&r.outcome, r.partial), (&OpOutcome::Done, 2));
+                assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+                assert!(r.warnings[0].contains("sync"), "{:?}", r.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sync_command_takes_any_folder_name() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("-a b '한글' \"q\" $x\nz");
+        fs::create_dir(&dir).unwrap();
+        let q = b(&dir);
+        // the real one of this machine
+        let os = crate::testutil::local_os();
+        assert!(sh(&sync_cmd(&os, &q)).status.success());
+        let run = |sync: &str| {
+            let out = sh(&cat(&[
+                sync.as_bytes(),
+                b"; ",
+                &sync_cmd(&RemoteOs::Linux, &q),
+            ]));
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
+        };
+        // GNU coreutils: the one file system
+        let gnu = "sync() { if [ \"$1\" = --help ]; then echo '  -f, --file-system'; \
+                   else printf '%s|' \"$@\"; fi; }";
+        assert_eq!(run(gnu), (Some(0), format!("-f|--|{}|", dir.display())));
+        // busybox, macOS, old coreutils: everything
+        let plain = "sync() { if [ \"$1\" != --help ]; then echo \"all $#\"; fi; }";
+        assert_eq!(run(plain), (Some(0), "all 0\n".into()));
+        // a failure is not hidden by a second, plain one
+        let failing = "sync() { if [ \"$1\" = --help ]; then echo --file-system; \
+                       elif [ $# = 0 ]; then return 0; else return 1; fi; }";
+        assert_eq!(run(failing).0, Some(1));
+        assert_eq!(run("PATH=/nonexistent").0, Some(SYNC_MISSING));
+        // elsewhere nothing is asked: its `sync` takes everything
+        for os in [RemoteOs::Bsd, RemoteOs::Other("SunOS".into())] {
+            let c = String::from_utf8(sync_cmd(&os, &q)).unwrap();
+            assert!(!c.contains("--help") && c.ends_with("; sync"), "{c}");
+        }
+    }
+
+    // ---- what was placed is still there (HDIR-373, review) ----
+
+    #[test]
+    fn a_source_stays_unless_the_placed_item_is_known_to_be_the_same() {
+        // replaced by another client, or its identity not to be had
+        for (staged, later) in [("7 1", "8 1"), ("", "7 1")] {
+            for between_servers in [true, false] {
+                let from = host(&[], &[], "0\x00");
+                let to = registered(instead(receiver(&[], || ok("")), move |c| {
+                    if c.contains("| wc -c") && c.contains("printf 'l '") {
+                        identified(c, later, 1)
+                    } else {
+                        asks_identity(c, STAGE).then(|| ok(&format!("{staged}\n")))
+                    }
+                }));
+                let (r, gone) = if between_servers {
+                    let s = between(JobKind::Move, &["a"], &from, &to);
+                    let r = run(&s, &mut Ctl::new());
+                    let gone = steps(&from).contains(&"quarantine");
+                    (r, gone)
+                } else {
+                    let (_t, s, trash) = sending(JobKind::Move, &["a"], &to);
+                    let r = run(&s, &mut Ctl::new());
+                    let gone = !trash.trashed.lock().unwrap().is_empty();
+                    (r, gone)
+                };
+                assert!(!gone, "{staged} {later} {between_servers}");
+                assert_eq!((r.copied, r.partial), (0, 1), "{:?}", r.warnings);
+            }
+        }
+    }
+
+    /// `f`, with anything it was asked to place found there afterwards.
+    fn registered(f: Arc<FakeCmd>) -> Arc<FakeCmd> {
+        let sent = AtomicBool::new(false);
+        instead(f, move |c| {
+            if c.ends_with("|| exit 46") {
+                sent.store(true, Ordering::SeqCst);
+            }
+            (sent.load(Ordering::SeqCst) && c.starts_with("if [ -L '")).then(|| code(IS_OTHER))
+        })
+    }
+
+    #[test]
+    fn the_identity_of_a_placed_item_is_that_of_the_staged_one() {
+        let t = tempfile::tempdir().unwrap();
+        let os = crate::testutil::local_os();
+        let dest = private_dir(t.path(), "dest");
+        for (i, kind) in ["file", "folder", "link"].iter().enumerate() {
+            let name = format!("-{i} 한글 it's \"q\"\nx");
+            let (dir, stage, sp) = stage_in(&dest);
+            let staged = sp.join(&name);
+            match *kind {
+                "file" => fs::write(&staged, "new").unwrap(),
+                "folder" => {
+                    fs::create_dir(&staged).unwrap();
+                    fs::write(staged.join("in"), "x").unwrap();
+                }
+                _ => std::os::unix::fs::symlink("to where", &staged).unwrap(),
+            }
+            let n = name.as_bytes();
+            let from = cat(&[&stage, b"/", n]);
+            let to = cat(&[&dir, b"/", n]);
+            let identity = told(&sh(&identity_cmd(&os, &stage, n)).stdout).expect("told");
+            let how = Placing {
+                stamp: true,
+                ..Placing::default()
+            };
+            let out = sh(&placing_cmd(&os, &from, &to, &stage, &how));
+            assert_eq!(out.status.code(), Some(0), "{kind} {out:?}");
+            let ctime = parse_identity(&out.stdout).expect("a ctime");
+            let count = if *kind == "folder" { 2 } else { 1 };
+            let now = sh(&recheck_cmd(&os, &dir, n));
+            let want = Some((identity.clone(), ctime.clone(), count));
+            assert_eq!(parse_recheck(&now.stdout), want, "{kind}");
+            if *kind == "file" {
+                // rewritten in place, size and modification time put back
+                let at = dest.join(&name);
+                let was = fs::metadata(&at).unwrap().modified().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                fs::write(&at, "NEW").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .unwrap()
+                    .set_modified(was)
+                    .unwrap();
+                let now = parse_recheck(&sh(&recheck_cmd(&os, &dir, n)).stdout).unwrap();
+                assert_eq!(now.0, identity);
+                assert_ne!(now.1, ctime);
+            }
+            // another one put in its place
+            let at = dest.join(&name);
+            match *kind {
+                "folder" => fs::write(at.join("in"), "changed").unwrap(),
+                _ => {
+                    fs::remove_file(&at).unwrap();
+                    fs::write(&at, "theirs!").unwrap();
+                }
+            }
+            let now = sh(&recheck_cmd(&os, &dir, n));
+            assert_ne!(parse_recheck(&now.stdout).unwrap().0, identity, "{kind}");
+        }
+    }
+
+    // ---- the approval (HDIR-373, review) ----
+
+    #[test]
+    fn an_old_file_changed_after_the_approval_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let os = crate::testutil::local_os();
+        let dest = private_dir(t.path(), "dest");
+        let name = "한글 it's \"q\"";
+        fs::write(dest.join(name), "old").unwrap();
+        let (dir, stage, sp) = stage_in(&dest);
+        fs::write(sp.join(name), "new").unwrap();
+        let n = name.as_bytes();
+        let approved = sh(&identity_cmd(&os, &dir, n)).stdout;
+        let approved = parse_identity(&cat(&[&approved, b"\0"])).unwrap();
+        fs::write(dest.join(name), "theirs").unwrap();
+        let from = cat(&[&stage, b"/", n]);
+        let to = cat(&[&dir, b"/", n]);
+        let how = Placing {
+            replace: true,
+            approved: Some((&approved, n)),
+            ..Placing::default()
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        let stamped = Placing { stamp: true, ..how };
+        let with = placing_cmd(&os, &from, &to, &stage, &stamped);
+        assert_eq!(sh(&with).status.code(), Some(CHANGED_SINCE));
+        assert_eq!(sh(&cmd).status.code(), Some(CHANGED_SINCE));
+        assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(sp.join(name)).unwrap(), "new");
+        // unchanged: placed
+        let approved = sh(&identity_cmd(&os, &dir, n)).stdout;
+        let approved = parse_identity(&cat(&[&approved, b"\0"])).unwrap();
+        let how = Placing {
+            approved: Some((&approved, n)),
+            ..how
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        assert_eq!(sh(&cmd).status.code(), Some(0));
+        assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_replacement_refused_as_changed_counts_as_skipped() {
+        let inner = receiver(&["/dst/a"], || ok(""));
+        let f = {
+            let inner = Arc::clone(&inner);
+            identifying(move |a| {
+                if a[0] == "pipe" {
+                    return fake_scp(a);
+                }
+                let c = remote_cmd(a).unwrap_or_default();
+                if c.ends_with("|| exit 46") {
+                    assert!(c.contains("= '7 1' ] || exit 55"), "{c}");
+                    return code(CHANGED_SINCE);
+                }
+                let a: Vec<OsString> = a.iter().map(OsString::from).collect();
+                crate::session::Cmd::run(&*inner, &a)
+            })
+        };
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        assert_eq!((r.copied, r.overwritten, r.skipped), (0, 0, 1));
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        assert_eq!(steps(&f), ["send", "sync", "place", "unstage"]);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    }
+
+    // ---- without `mv -T` the old one waits for a sync (HDIR-373, review) ----
+
+    fn bsd_session(f: &Arc<FakeCmd>) -> Side {
+        Side::Remote(Arc::new(RemoteSession::new(
+            "mac".into(),
+            crate::remote::SshTarget {
+                host: "prod-web".into(),
+                port: None,
+                control_path: p("/tmp/hdir-1/cm-%C"),
+            },
+            RemoteOs::Bsd,
+            crate::remote::ScpMode::Sftp,
+            Arc::clone(f) as Arc<dyn crate::session::Cmd>,
+        )))
+    }
+
+    #[test]
+    fn a_real_bsd_placing_keeps_the_old_file_aside() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = private_dir(t.path(), "dest");
+        fs::write(dest.join("f"), "old").unwrap();
+        let (dir, stage, sp) = stage_in(&dest);
+        fs::write(sp.join("f"), "new").unwrap();
+        let how = Placing {
+            replace: true,
+            keep_old: true,
+            ..Placing::default()
+        };
+        let from = cat(&[&stage, b"/f"]);
+        let to = cat(&[&dir, b"/f"]);
+        let out = sh(&placing_cmd(&RemoteOs::Bsd, &from, &to, &stage, &how));
+        assert_eq!(out.status.code(), Some(OLD_KEPT), "{out:?}");
+        assert_eq!(fs::read_to_string(dest.join("f")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(sp.join("o")).unwrap(), "old");
+    }
+
+    #[test]
+    fn without_mv_t_the_old_files_go_after_a_sync_of_the_renames() {
+        for (kind, second) in [(JobKind::Copy, 0), (JobKind::Move, 0), (JobKind::Copy, 1)] {
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let inner = receiver(&["/dst/a", "/dst/b"], move || {
+                code(if syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    second
+                } else {
+                    0
+                })
+            });
+            let f = {
+                let inner = Arc::clone(&inner);
+                identifying(move |a| {
+                    if a[0] == "pipe" {
+                        return fake_scp(a);
+                    }
+                    let c = remote_cmd(a).unwrap_or_default();
+                    if c.ends_with("|| exit 46") && c.contains("exit 54") {
+                        return CmdOutput {
+                            code: Some(OLD_KEPT),
+                            ..identified(c, "7 1", 1).unwrap_or_else(|| ok(""))
+                        };
+                    }
+                    let a: Vec<OsString> = a.iter().map(OsString::from).collect();
+                    crate::session::Cmd::run(&*inner, &a)
+                })
+            };
+            let (_t, mut s, trash) = sending(kind, &["a", "b"], &f);
+            s.dst = bsd_session(&f);
+            let r = run(&s, &mut overwriting());
+            assert_eq!(r.overwritten, 2, "{:?}", r.warnings);
+            let mut want = vec!["send", "send", "sync", "place", "place", "sync"];
+            if second == 0 {
+                want.push("unstage");
+                assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+            } else {
+                assert!(matches!(r.outcome, OpOutcome::Failed(_)));
+                let left: Vec<_> = r.warnings.iter().filter(|w| w.contains("/dst")).collect();
+                assert_eq!(left.len(), 1, "{:?}", r.warnings);
+                assert!(left[0].contains('2'), "{left:?}");
+            }
+            assert_eq!(steps(&f), want, "{kind:?} {second}");
+            let moved = if kind == JobKind::Move { 2 } else { 0 };
+            assert_eq!(trash.trashed.lock().unwrap().len(), moved);
+        }
+    }
+
+    // ---- batches of a job between servers (HDIR-373, review) ----
+
+    /// Sizes as `du -sk` tells them, in KiB.
+    fn between_of(sizes: &str, names: &[&str]) -> Vec<&'static str> {
+        let scan = sizes.to_string();
+        let inner = receiver(&[], || ok(""));
+        let from = identifying(move |a| {
+            if a[0] == "pipe" {
+                return fake_scp(a);
+            }
+            let c = remote_cmd(a).unwrap_or_default();
+            answer(c, &[], &[], &scan)
+        });
+        let r = run(
+            &between(JobKind::Move, names, &from, &inner),
+            &mut Ctl::new(),
+        );
+        assert_eq!(r.copied, names.len(), "{:?}", r.warnings);
+        // what the receiver was asked, without what the sender sent
+        steps(&inner)
+    }
+
+    #[test]
+    fn sizes_from_a_server_fill_a_batch_in_bytes() {
+        // 100000 KiB each: three are over 256 MiB
+        let done = between_of(
+            "100000\x00100000\x00100000\x00100000\x00",
+            &["a", "b", "c", "d"],
+        );
+        assert_eq!(done, ["place", "place", "place", "sync", "place", "sync"]);
+    }
+
+    #[test]
+    fn an_item_over_a_whole_batch_has_one_to_itself() {
+        let done = between_of("1\x00300000\x001\x00", &["a", "b", "c"]);
+        assert_eq!(done, ["place", "sync", "place", "sync", "place", "sync"]);
+    }
+
+    // ---- second review (HDIR-373) ----
+
+    /// `inner`, with the commands `but` answers itself.
+    fn instead(
+        inner: Arc<FakeCmd>,
+        but: impl Fn(&str) -> Option<CmdOutput> + Send + Sync + 'static,
+    ) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            if a[0] == "pipe" {
+                return fake_scp(a);
+            }
+            if let Some(o) = but(remote_cmd(a).unwrap_or_default()) {
+                return o;
+            }
+            let words: Vec<OsString> = a.iter().map(OsString::from).collect();
+            crate::session::Cmd::run(&*inner, &words)
+        })
+    }
+
+    /// An identity query on its own, of something under `dir`.
+    fn asks_identity(c: &str, dir: &str) -> bool {
+        c.trim_start_matches("( ")
+            .starts_with(&format!("cd -- '{dir}' "))
+            && c.contains("printf 'l '")
+    }
+
+    #[test]
+    fn an_old_file_that_cannot_be_identified_is_not_replaced() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let f = instead(receiver(&["/dst/a"], || ok("")), |c| {
+                asks_identity(c, "/dst").then(|| fail(1, "stat: not found"))
+            });
+            let (_t, s, trash) = sending(kind, &["a"], &f);
+            let r = run(&s, &mut overwriting());
+            assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+            assert_eq!((r.copied, r.overwritten, r.skipped), (0, 0, 1));
+            assert_eq!(steps(&f), ["unstage"]);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn esc_while_the_old_file_is_looked_at_is_a_cancel() {
+        let mut ctl = overwriting();
+        // the answer was given before, for all of them
+        ctl.policy.decide(ConflictAnswer::OverwriteAll);
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = instead(receiver(&["/dst/a"], || ok("")), move |c| {
+            asks_identity(c, "/dst").then(|| {
+                cancel.store(true, Ordering::SeqCst);
+                cut_off()
+            })
+        });
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?}", r.warnings);
+        assert!(steps(&f).is_empty(), "{:?}", steps(&f));
+        assert!(ctl.conflicts.is_empty());
+    }
+
+    #[test]
+    fn the_staged_item_is_identified_on_its_own_before_it_is_placed() {
+        for esc in [false, true] {
+            let mut ctl = Ctl::new();
+            let cancel = Arc::clone(&ctl.cancel);
+            let f = instead(receiver(&[], || ok("")), move |c| {
+                (esc && asks_identity(c, STAGE)).then(|| {
+                    cancel.store(true, Ordering::SeqCst);
+                    cut_off()
+                })
+            });
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            run(&s, &mut ctl);
+            let cmds = f.remote_cmds();
+            let asked = cmds.iter().position(|c| asks_identity(c, STAGE));
+            let placed = cmds.iter().position(|c| c.ends_with("|| exit 46"));
+            assert!(asked.unwrap() < placed.unwrap(), "{cmds:?}");
+            assert!(!cmds[placed.unwrap()].contains("cksum"), "{cmds:?}");
+            // it can be stopped
+            let cancellable = f.cancellable.lock().unwrap().clone();
+            assert!(
+                cancellable
+                    .iter()
+                    .any(|a| remote_cmd(a).is_some_and(|c| asks_identity(c, STAGE)))
+            );
+            // Esc: what arrived is placed, the source stays
+            assert_eq!(trash.trashed.lock().unwrap().is_empty(), esc);
+        }
+    }
+
+    #[test]
+    fn esc_at_the_recheck_keeps_the_source() {
+        let mut ctl = Ctl::new();
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = instead(receiver(&[], || ok("")), move |c| {
+            (c.contains("| wc -c") && c.contains("printf 'l '")).then(|| {
+                cancel.store(true, Ordering::SeqCst);
+                cut_off()
+            })
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert!(trash.trashed.lock().unwrap().is_empty(), "{:?}", r.warnings);
+    }
+
+    /// The ctime read right after the rename, and again before deleting.
+    #[test]
+    fn a_source_stays_unless_the_ctime_of_what_was_placed_is_the_same() {
+        for (placed, later, goes) in [
+            ("9 c", "9 c", true),
+            // rewritten in place, its size and mtime as before
+            ("9 c", "9 d", false),
+            ("", "9 c", false),
+            ("9 c", "", false),
+        ] {
+            let f = instead(receiver(&[], || ok("")), move |c| {
+                if c.ends_with("|| exit 46") {
+                    Some(ok(&format!("{placed}\n\0")))
+                } else if c.contains("| wc -c") && c.contains("printf 'l '") {
+                    Some(ok(&format!("7 1\n\0{later}\n\x001\n")))
+                } else {
+                    asks_identity(c, STAGE).then(|| ok("7 1\n"))
+                }
+            });
+            let f = registered(f);
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            let r = run(&s, &mut Ctl::new());
+            let gone = !trash.trashed.lock().unwrap().is_empty();
+            assert_eq!(gone, goes, "{placed:?} {later:?} {:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn a_link_target_keeps_its_trailing_spaces() {
+        assert_eq!(
+            parse_identity(b"l to where  \n\0"),
+            Some(b"l to where  ".to_vec())
+        );
+    }
+
+    /// Without `stat` there is still something to go by.
+    #[test]
+    fn an_identity_without_stat_still_tells_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let tools = t.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        for tool in ["find", "ls", "sort", "cksum", "readlink"] {
+            let at = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap();
+            std::os::unix::fs::symlink(at, tools.join(tool)).unwrap();
+        }
+        let file = t.path().join("-a '한글'");
+        fs::write(&file, "one").unwrap();
+        let os = crate::testutil::local_os();
+        let cmd = cat(&[
+            b"PATH=",
+            &sh_quote(&b(&tools)),
+            b"; ",
+            &identity_cmd(&os, &b(t.path()), b"-a '\xed\x95\x9c\xea\xb8\x80'"),
+        ]);
+        let before = sh(&cmd);
+        assert!(
+            before.status.success() && !before.stdout.is_empty(),
+            "{before:?}"
+        );
+        assert_eq!(sh(&cmd).stdout, before.stdout);
+        fs::write(&file, "three").unwrap();
+        assert_ne!(sh(&cmd).stdout, before.stdout);
+    }
+
+    // ---- third review (HDIR-373) ----
+
+    #[test]
+    fn the_approved_ctime_is_checked_before_the_rename() {
+        let f = instead(receiver(&["/dst/a"], || ok("")), |c| {
+            asks_identity(c, "/dst").then(|| ok("7 1\n\x009 c\n"))
+        });
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        run(&s, &mut overwriting());
+        let cmds = f.remote_cmds();
+        let placed = cmds.iter().find(|c| c.ends_with("|| exit 46")).unwrap();
+        assert!(placed.contains("= '9 c' ] || exit 55"), "{placed}");
+    }
+
+    #[test]
+    fn a_rewrite_in_place_after_the_approval_is_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let os = crate::testutil::local_os();
+        let dest = private_dir(t.path(), "dest");
+        let name = "-한글 it's \"q\"";
+        let at = dest.join(name);
+        fs::write(&at, "old").unwrap();
+        let (dir, stage, sp) = stage_in(&dest);
+        fs::write(sp.join(name), "new").unwrap();
+        let n = name.as_bytes();
+        let asked = sh(&approval_cmd(&os, &dir, n));
+        assert!(asked.status.success(), "{asked:?}");
+        let (approved, ctime) = parse_approval(&asked.stdout).expect("told");
+        // the same size, and the modification time put back
+        let was = fs::metadata(&at).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&at, "OLD").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        let from = cat(&[&stage, b"/", n]);
+        let to = cat(&[&dir, b"/", n]);
+        let how = Placing {
+            replace: true,
+            approved: Some((&approved, n)),
+            approved_ctime: ctime.as_deref(),
+            ..Placing::default()
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        assert_eq!(sh(&cmd).status.code(), Some(CHANGED_SINCE));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "OLD");
+        // no ctime to be had when asked: the identity alone decides
+        let how = Placing {
+            approved_ctime: None,
+            ..how
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        assert_eq!(sh(&cmd).status.code(), Some(0));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "new");
+    }
+
+    /// Copy over two files on a server without `mv -T`, with what was
+    /// replaced left in the stages; `on_sync` sees each sync.
+    fn bsd_overwrite(
+        ctl: &mut Ctl,
+        on_sync: impl Fn(usize) -> CmdOutput + Send + Sync + 'static,
+        kept: bool,
+    ) -> (Arc<Timed>, OpReport) {
+        let syncs = std::sync::atomic::AtomicUsize::new(0);
+        let inner = receiver(&["/dst/a", "/dst/b"], move || {
+            on_sync(syncs.fetch_add(1, Ordering::SeqCst))
+        });
+        let f = instead(inner, move |c| {
+            (kept && c.ends_with("|| exit 46")).then(|| code(OLD_KEPT))
+        });
+        let timed = Arc::new(Timed {
+            inner: f,
+            esc: Arc::default(),
+            given: Mutex::default(),
+        });
+        let (_t, mut s, _) = sending(JobKind::Copy, &["a", "b"], &timed.inner);
+        s.dst = Side::Remote(Arc::new(RemoteSession::new(
+            "mac".into(),
+            crate::remote::SshTarget {
+                host: "prod-web".into(),
+                port: None,
+                control_path: p("/tmp/hdir-1/cm-%C"),
+            },
+            RemoteOs::Bsd,
+            crate::remote::ScpMode::Sftp,
+            Arc::clone(&timed) as Arc<dyn crate::session::Cmd>,
+        )));
+        let r = run(&s, ctl);
+        (timed, r)
+    }
+
+    #[test]
+    fn removing_the_replaced_files_has_a_limit_and_hears_esc() {
+        let (timed, r) = bsd_overwrite(&mut overwriting(), |_| ok(""), true);
+        assert_eq!(r.overwritten, 2, "{:?}", r.warnings);
+        // two syncs, then the removal
+        let given = timed.given.lock().unwrap().clone();
+        assert_eq!(given, [(600, false), (600, false), (30, false)]);
+        // Esc at the sync of the renames: nothing is removed, and told
+        let mut ctl = overwriting();
+        let cancel = Arc::clone(&ctl.cancel);
+        let (timed, r) = bsd_overwrite(
+            &mut ctl,
+            move |n| {
+                if n == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                ok("")
+            },
+            true,
+        );
+        assert!(!steps(&timed.inner).contains(&"unstage"));
+        let left: Vec<_> = r.warnings.iter().filter(|w| w.contains("/dst")).collect();
+        assert_eq!(left.len(), 1, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn a_recheck_that_fails_names_why() {
+        let f = registered(instead(receiver(&[], || ok("")), |c| {
+            if c.contains("| wc -c") && c.contains("printf 'l '") {
+                Some(fail(1, "find: './d/x': Permission denied\n"))
+            } else {
+                asks_identity(c, STAGE).then(|| ok("7 1\n"))
+            }
+        }));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        assert!(
+            r.warnings[0].contains("Permission denied"),
+            "{:?}",
+            r.warnings
+        );
     }
 }
 
@@ -10488,6 +12481,8 @@ mod packaged_upload_tests {
             // what is checked between the placing and the trash
             (Some("there"), true, false),
             (Some("count"), true, false),
+            (Some("other"), true, false),
+            (Some("rewritten"), true, false),
         ] {
             let t = tempfile::tempdir().unwrap();
             let file = t.path().join("a");
@@ -10520,13 +12515,28 @@ mod packaged_upload_tests {
                 }
                 if step == "place" {
                     placed.store(true, Ordering::SeqCst);
+                    return ok("7:5\n\0");
                 }
                 if c.starts_with("if [ -L '") && step.is_empty() {
                     let there = placed.load(Ordering::SeqCst) && bad != Some("there");
                     return code(if there { IS_OTHER } else { NOT_THERE });
                 }
+                let count = if bad == Some("count") { "2\n" } else { "1\n" };
+                // what is there: asked in the stage, then before the trash
+                if c.contains("printf 'l '") {
+                    if !c.contains("for f do printf .") {
+                        return ok("9 1\n");
+                    }
+                    let id = if bad == Some("other") { "8 1" } else { "9 1" };
+                    let ctime = if bad == Some("rewritten") {
+                        "7:6"
+                    } else {
+                        "7:5"
+                    };
+                    return ok(&format!("{id}\n\0{ctime}\n\0{count}"));
+                }
                 if c.contains("for f do printf .") {
-                    return ok(if bad == Some("count") { "2\n" } else { "1\n" });
+                    return ok(count);
                 }
                 fake_mktemp(c).unwrap_or_else(|| ok(""))
             });
@@ -10574,7 +12584,10 @@ mod packaged_upload_tests {
             assert_eq!(r.copied, 0, "{case}");
             assert!(trash.trashed.lock().unwrap().is_empty(), "{case}");
             assert!(fs::read(&file).unwrap().starts_with(b"x"), "{case}");
-            let arrived = matches!(bad, Some("there" | "count" | "changed"));
+            let arrived = matches!(
+                bad,
+                Some("there" | "count" | "changed" | "other" | "rewritten")
+            );
             if arrived || (bad == Some("unpack") && !fails) {
                 let says = !r.warnings.is_empty() || matches!(r.outcome, OpOutcome::Failed(_));
                 assert!(says, "{case}");
@@ -10923,7 +12936,10 @@ mod windows_place_tests {
         let r = place(
             Stage::Local(stage, dest.clone()),
             &"a.txt".into(),
-            true,
+            Placing {
+                replace: true,
+                ..Default::default()
+            },
             None,
         );
         assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
@@ -11054,7 +13070,15 @@ mod windows_place_tests {
             crate::platform::make_private(&top.join(p)).unwrap();
         }
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"top".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"top".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         for (p, open) in [
@@ -11083,7 +13107,15 @@ mod windows_place_tests {
         fs::create_dir(&top).unwrap();
         link_dir(&outside, &top.join("ln"));
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"top".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"top".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
@@ -11092,7 +13124,15 @@ mod windows_place_tests {
         link_dir(&outside, &st.path().join("ln"));
         assert!(crate::platform::make_private(&st.path().join("ln")).is_err());
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"ln".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"ln".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
@@ -11207,7 +13247,15 @@ mod windows_place_tests {
                 } else {
                     fs::write(st.path().join(name), "x").unwrap();
                 }
-                let r = place(Stage::Local(st, d.clone()), &name.into(), false, None);
+                let r = place(
+                    Stage::Local(st, d.clone()),
+                    &name.into(),
+                    Placing {
+                        replace: false,
+                        ..Default::default()
+                    },
+                    None,
+                );
                 assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
             }
             for f in ["file", "dir\\in"] {
@@ -11226,7 +13274,15 @@ mod windows_place_tests {
         let st = LocalStage::create(STAGE_PREFIX, &d, false).unwrap();
         assert!(!st.is_private() && everyone(st.path()));
         fs::write(st.path().join("a"), "x").unwrap();
-        let r = place(Stage::Local(st, d.clone()), &"a".into(), false, None);
+        let r = place(
+            Stage::Local(st, d.clone()),
+            &"a".into(),
+            Placing {
+                replace: false,
+                ..Default::default()
+            },
+            None,
+        );
         assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
         assert!(everyone(&d.join("a")));
     }
@@ -11249,7 +13305,15 @@ mod windows_place_tests {
             fs::write(st.path().join("a"), "x").unwrap();
             let w = keep_private(listed.clone(), &"a".into(), &st, &no).unwrap();
             assert_eq!(w.is_some(), warned, "{listed:?} {w:?}");
-            let r = place(Stage::Local(st, d.clone()), &"a".into(), false, None);
+            let r = place(
+                Stage::Local(st, d.clone()),
+                &"a".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None,
+            );
             assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
             assert_eq!(!everyone(&d.join("a")), private, "{listed:?}");
             // where nothing can be private: received all the same, and said
