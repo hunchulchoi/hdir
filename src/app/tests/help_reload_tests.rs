@@ -571,6 +571,13 @@ fn leaderlabels_a_plain_f_key_stays_beside_a_leader_path() {
     assert_eq!(menu_items(&app)[MENU_FOLLOW], "로그 따라가기 (F13)");
 }
 
+#[test]
+fn leaderlabels_a_plain_key_after_a_modifier_one_is_named() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys.bind]\nsort = [\"Ctrl+Alt+Q\", \"F13\"]\n");
+    app.open_main_menu();
+    assert_eq!(menu_items(&app)[MENU_SORT], "정렬 (F13)");
+}
+
 /// The headings above the open tree (not the empty gap).
 fn headings(app: &App) -> Vec<String> {
     let rows = app.tree.as_ref().expect("the tree is open").rows();

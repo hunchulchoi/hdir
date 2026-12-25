@@ -1162,17 +1162,16 @@ impl Leader {
         Some(keys.join(" "))
     }
 
-    /// How a label names the way to `action` (HDIR-375): its first key, but
-    /// where that one needs Shift, Alt or Ctrl, which many terminals do not
-    /// send, or there is none, the leader menu's path if it has one.
+    /// How a label names the way to `action` (HDIR-375): its first key
+    /// without Shift, Alt or Ctrl, which many terminals do not send; else
+    /// the leader menu's path if it has one; else its first key.
     pub fn label_for(&self, km: &Keymap, ctx: Context, action: Action) -> Option<String> {
-        let first = km.keys_for(ctx, action).first().copied();
-        match first {
-            Some(key) if key.mods.is_empty() => Some(key.to_string()),
-            _ => self
-                .path_text(ctx, action)
-                .or_else(|| first.map(|key| key.to_string())),
+        let keys = km.keys_for(ctx, action);
+        if let Some(plain) = keys.iter().find(|key| key.mods.is_empty()) {
+            return Some(plain.to_string());
         }
+        self.path_text(ctx, action)
+            .or_else(|| keys.first().map(|key| key.to_string()))
     }
 }
 
