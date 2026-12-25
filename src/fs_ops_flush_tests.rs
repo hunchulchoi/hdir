@@ -1311,6 +1311,35 @@ impl Drop for ExFat {
     }
 }
 
+/// A folder with nothing to lose may be moved to a server for good; one with a
+/// tag inside may not, as tar leaves the tag out (HDIR-387).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and mounts a disk image with hdiutil"]
+fn real_exfat_a_plain_folder_has_no_attributes_to_lose() {
+    use crate::platform::{tree_has_lost_xattrs, xattr_set_path};
+    let image = ExFat::new();
+    let no = AtomicBool::new(false);
+    let make = |name: &str| {
+        let d = image.mount().join(name);
+        fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["f", "sub/g", "lone"] {
+            fs::write(d.join(f), "x").unwrap();
+        }
+        let own = d.join("._lone");
+        let _ = fs::remove_file(&own);
+        fs::write(&own, "my own text").unwrap();
+        assert!(tree(&d).contains(&"._f".to_string()), "{:?}", tree(&d));
+        d
+    };
+    assert!(!tree_has_lost_xattrs(&make("폴더 it's"), &no));
+    for tagged in ["sub", "sub/g"] {
+        let d = make(&tagged.replace('/', "-"));
+        xattr_set_path(&d.join(tagged), "user.tag", b"red").unwrap();
+        assert!(tree_has_lost_xattrs(&d, &no), "{tagged}");
+    }
+}
+
 /// Real exFAT (HDIR-384). Makes, mounts and removes a 40 MB image in a
 /// temporary folder:
 /// `cargo test --lib real_exfat -- --ignored`

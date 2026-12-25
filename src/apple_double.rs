@@ -187,6 +187,29 @@ pub fn nothing_to_lose(mac: bool, src: &Path, lost: &MetaCopy, paired: bool) -> 
         }
 }
 
+/// Whether the error `e`, from listing the attributes of `src`, only says that
+/// it has none. A move goes by it before it deletes its source, so only what
+/// was measured counts: on exFAT and FAT, a `._` file and a file beside a `._`
+/// file of the user's. Elsewhere a refusal may hide attributes.
+pub fn has_none(src: &Path, e: &io::Error) -> bool {
+    crate::platform::on_fat(src) && none_there(src, e.raw_os_error())
+}
+
+/// [`has_none`] on such a drive.
+fn none_there(src: &Path, errno: Option<i32>) -> bool {
+    const EPERM: i32 = 1;
+    const ENOATTR: i32 = 93;
+    match errno {
+        // (a folder of such a name lists its attributes like any other)
+        Some(EPERM) => {
+            let dot = src.file_name().and_then(owner).is_some();
+            dot && look(src).is_some_and(|l| l.regular && l.refused)
+        }
+        Some(ENOATTR) => partner(src).is_some(),
+        _ => false,
+    }
+}
+
 /// Clear what is no loss ([`nothing_to_lose`]).
 pub fn forgive(src: &Path, meta: &mut MetaCopy) {
     let mac = cfg!(target_os = "macos");
@@ -287,6 +310,46 @@ mod tests {
             .into_iter()
             .map(|n| n.into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_move_takes_only_a_known_refusal_for_no_attributes() {
+        const EPERM: i32 = 1;
+        const EACCES: i32 = 13;
+        const ENOATTR: i32 = 93;
+        let t = tempfile::tempdir().unwrap();
+        for n in ["x", "._x", "mine", "._mine"] {
+            std::fs::write(t.path().join(n), "text").unwrap();
+        }
+        std::fs::create_dir(t.path().join("._dir")).unwrap();
+        let cases = [
+            ("._x", EPERM, true),
+            ("._mine", EPERM, true),
+            ("mine", ENOATTR, true),
+            // not a file, not a `._` name, not beside the user's, not known
+            ("._dir", EPERM, false),
+            ("x", EPERM, false),
+            ("x", ENOATTR, false),
+            ("._x", EACCES, false),
+            ("._gone", EPERM, false),
+        ];
+        let fake: Fake = |p| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            Some(Look {
+                regular: m.is_file(),
+                refused: true,
+                magic: p.ends_with("._x"),
+            })
+        };
+        with_look(fake, || {
+            for (n, errno, none) in cases {
+                let p = t.path().join(n);
+                assert_eq!(none_there(&p, Some(errno)), none, "{n} {errno}");
+                // the same answers from a drive that is neither exFAT nor FAT
+                let e = std::io::Error::from_raw_os_error(errno);
+                assert!(!has_none(&p, &e), "{n} {errno}");
+            }
+        });
     }
 
     #[test]

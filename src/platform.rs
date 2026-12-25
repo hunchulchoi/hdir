@@ -3860,9 +3860,41 @@ fn lost_by_tar(mac: bool, name: &[u8]) -> bool {
     }
 }
 
+/// Whether `path` is on an exFAT or FAT drive of a Mac, which keeps attributes
+/// in `._` files ([`crate::apple_double`]). `false` where it cannot be told.
+pub fn on_fat(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: a terminated path; `st` is written on success.
+        if unsafe { libc::statfs(path.as_ptr(), st.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: filled by the successful call.
+        let kind = unsafe { st.assume_init() }.f_fstypename;
+        let is = |name: &[u8]| {
+            kind.iter()
+                .map(|&c| c as u8)
+                .take(name.len())
+                .eq(name.iter().copied())
+        };
+        is(b"exfat\0") || is(b"msdos\0")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Whether anything in the tree at `path` (links not followed) carries an
 /// extended attribute the local tar to a server drops ([`lost_by_tar`]).
-/// `false` off Linux and macOS. An unreadable entry, or Esc, counts as yes.
+/// `false` off Linux and macOS. An unreadable entry, or Esc, counts as yes,
+/// except where it is known to have none ([`crate::apple_double::has_none`]).
 pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -3892,6 +3924,8 @@ pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool)
                     }
                 }
                 Err(e) if xattr_sys::is_unsupported(&e) => {}
+                // exFAT: tar sends a `._` file as the plain file it is there
+                Err(e) if crate::apple_double::has_none(&q, &e) => {}
                 Err(_) => return true,
             }
             if m.is_dir() {
