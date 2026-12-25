@@ -1554,7 +1554,7 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
-            Some(End::Stopped { .. } | End::Failed { .. }) if job.order.merge.is_some() => t(
+            Some(End::Stopped { .. }) if job.order.merge.is_some() => t(
                 "pull이 끝나지 않음: 받았지만 합쳐졌는지는 git status와 git log로 확인하세요",
                 "The pull did not end well: it was fetched, look with git status and git log whether it was merged",
             )

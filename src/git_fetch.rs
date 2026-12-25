@@ -401,7 +401,7 @@ impl Writer {
             // (it may follow none)
             let behind = match count(reader, repo, &["HEAD..@{upstream}"], stop) {
                 Err(Trouble::Failed(_)) => None,
-                behind => Some(behind?).filter(|_| plan.follows),
+                behind => plan.follows.then_some(behind?),
             };
             return Ok(End::Fetched(Box::new(Fetched {
                 remote,
