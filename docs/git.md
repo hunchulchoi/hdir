@@ -307,7 +307,7 @@
 | 동작 | 명령 |
 |---|---|
 | fetch | `fetch --no-recurse-submodules --no-prune-tags -- <원격>` |
-| pull | `fetch --no-recurse-submodules --no-prune-tags -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`에 그 브랜치 하나만 있는지 보고 해시를 읽은 뒤 `merge -q --ff-only --no-squash --no-autostash --no-overwrite-ignore <해시>` |
+| pull | `fetch --no-recurse-submodules --no-prune-tags --no-tags -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`에 그 주소의 그 브랜치 하나만 있는지 보고 해시를 읽은 뒤 `merge -q --ff-only --no-squash --no-autostash --no-overwrite-ignore <해시>` |
 | push | `push --porcelain --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
@@ -317,7 +317,9 @@
 - `--no-autostash`도 준다. `merge.autostash=true`면 바꾼 파일을 stash에 넣고 합친 뒤 충돌을 남겼다(측정). `--no-overwrite-ignore`가 있으면 git이 무시하는 파일도 덮어쓰지 않고 거절한다(측정). 이때 파일과 HEAD는 그대로다. 종료 코드 1은 파일을 쓰다가 실패했을 때도 나오므로(Windows에서 다른 프로그램이 파일을 연 경우, 측정) git이 "would be overwritten"이라고 했을 때만 그렇게 말한다.
 - `--ff-only`는 `ours` 같은 전략 앞에서 말없이 꺼져, 받은 것을 버리는 병합 커밋이 생겼다(측정). `branch.<이름>.mergeoptions`에 아는 옵션 말고 다른 것이 있거나 `pull.twohead`가 `ort`, `recursive`가 아니면 pull하지 않는다. 끝난 뒤 브랜치가 받은 커밋에 있는지도 본다.
 - **이름이 같은 다른 것.** 주소가 비어 있으면 git 2.54는 옛 `.git/remotes/<이름>` 파일을 쓰고, 거기 적힌 대로 브랜치를 덮어썼다(측정, 2.43은 아님). `remotes.<이름>` 묶음이 있으면 fetch는 그 구성원에게서 받는다(측정). 둘 다 fetch, pull, push에 쓰지 않는다.
-- `FETCH_HEAD`는 브랜치 이름만 견준다. 받고 읽는 짧은 사이에 다른 git이 다른 원격의 같은 이름 브랜치를 받으면 그 커밋으로 이어 붙일 수 있다. 그때도 앞으로만 간다.
+- `FETCH_HEAD`는 브랜치 이름과 주소를 모두 견준다. git은 주소에서 로그인, 끝의 `/`, `.git`을 빼고 적는다(2.43, 2.54에서 측정). 그렇게 적은 것과 다르면 합치지 않는다.
+- `remote.<이름>.tagOpt=--tags`이면 fetch가 원격의 태그를 모두 받는다. 명령줄에서 git의 기본값으로 되돌릴 방법이 없어(소스에서 확인), 저장소가 정한 설정이면 묻는 글에 그렇게 적는다. pull은 `--no-tags`로 받는다.
+- `mergeoptions`와 `pull.twohead`는 합치기 바로 앞에서 다시 본다.
 - Windows에서 다른 컴퓨터의 공유 폴더(`//서버/…`, `file://`로 적은 것과 `%2F`로 적은 것도)이면 처음에 컴퓨터 이름과 주소를 보이고 묻는다. 연결만으로 그 컴퓨터가 사용자가 누구인지 알게 되기 때문이다. 허락은 주소마다 `git-share.toml`에 적는다. 저장소와 같은 컴퓨터이거나 WSL(`//wsl.localhost/…`)이면 묻지 않는다. `./link`처럼 작업 폴더의 링크를 거쳐 공유 폴더로 가는 주소는 알아보지 못한다.
 - 파일을 쓰다가 실패한 `switch`는 병합과 달리 종료 코드 0으로 끝나고 브랜치도 옮겨 간다(Windows에서 다른 프로그램이 연 파일, git 2.54에서 측정). 전환의 "아무것도 쓰지 않음"은 그래서 맞다.
 - **받는 설정이 여기 것을 덮어쓸 수 있다.** `remote.*.fetch`가 `refs/heads/*`로 받게 되어 있으면 브랜치 하나만 받아도 여기의 같은 브랜치를 덮어썼고, `refs/tags/*`로 받으면 태그를 덮어쓰고 `fetch.prune`과 함께이면 내 태그를 지웠다(측정). 그래서 `refs/remotes/` 밖에 쓰는 설정이 있으면 받지 않는다. `pruneTags`도 내 태그를 지워서 끈다(측정). `fetch.prune`은 사용자의 뜻대로 둔다.

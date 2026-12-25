@@ -213,9 +213,24 @@ fn on_a_server(address: &str, top: &Path) -> Option<String> {
     (!own.is_some_and(|own| own.eq_ignore_ascii_case(&host))).then_some(host)
 }
 
-/// What was fetched last, when that is `branch` alone: another git may have
-/// fetched since.
-fn fetched_last(file: &str, branch: &str) -> Option<Oid> {
+/// `address` as git writes it in `FETCH_HEAD` (measured with 2.43 and 2.54):
+/// without a login, the `/` at its end and `.git`.
+fn as_written(address: &str) -> String {
+    let (scheme, rest) = match address.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), address),
+    };
+    // (the login ends at the first `@`; a folder has none)
+    let host = rest.find('/').unwrap_or(rest.len());
+    let login = rest.find('@').filter(|at| *at < host);
+    let login = login.filter(|at| !scheme.is_empty() || rest[*at..host].contains(':'));
+    let bare = rest[login.map_or(0, |at| at + 1)..].trim_end_matches('/');
+    format!("{scheme}{}", bare.strip_suffix(".git").unwrap_or(bare))
+}
+
+/// What was fetched last, when that is `branch` of `address` alone: another
+/// git may have fetched since.
+fn fetched_last(file: &str, branch: &str, address: &str) -> Option<Oid> {
     let short = branch.strip_prefix("refs/heads/")?;
     // (with `tagOpt=--tags` all the tags are there too, with this mark)
     let mut lines = file.lines().filter(|l| !l.contains("\tnot-for-merge\t"));
@@ -224,7 +239,7 @@ fn fetched_last(file: &str, branch: &str) -> Option<Oid> {
     };
     let mut parts = line.splitn(3, '\t');
     let (oid, mark, from) = (parts.next()?, parts.next()?, parts.next()?);
-    let it = mark.is_empty() && from.starts_with(&format!("branch '{short}' of "));
+    let it = mark.is_empty() && from == format!("branch '{short}' of {}", as_written(address));
     Oid::parse(oid.as_bytes()).filter(|_| it)
 }
 
@@ -454,8 +469,11 @@ impl Writer {
         }
         let mut args: Vec<OsString> = vec!["-C".into(), (&repo.top).into()];
         // (`fetch.pruneTags` takes away the tags that only the user has)
-        let options = ["fetch", "--no-recurse-submodules", "--no-prune-tags", "--"];
+        let options = ["fetch", "--no-recurse-submodules", "--no-prune-tags"];
         args.extend(options.map(OsString::from));
+        // (`tagOpt` may say to take all the tags along)
+        args.extend(plan.branch.iter().map(|_| "--no-tags".into()));
+        args.push("--".into());
         args.push((&plan.remote).into());
         args.extend(plan.branch.iter().map(OsString::from));
         let mut ran = match fetch.place {
@@ -487,10 +505,12 @@ impl Writer {
             })));
         };
         let file = std::fs::read(repo.own.join("FETCH_HEAD")).unwrap_or_default();
-        let Some(to) = fetched_last(&String::from_utf8_lossy(&file), &theirs) else {
+        let file = String::from_utf8_lossy(&file);
+        let first = plan.addresses.first().map_or("", |address| address);
+        let Some(to) = fetched_last(&file, &theirs, first) else {
             let why = t(
-                "받았지만 합치지 않음: 그 사이 다른 git이 받은 것이 있음. 다시 pull하세요",
-                "Fetched, but not merged: another git fetched meanwhile. Pull again",
+                "받았지만 합치지 않음: FETCH_HEAD가 이 브랜치의 것이 아님. 다시 pull하세요",
+                "Fetched, but not merged: FETCH_HEAD is not of this branch. Pull again",
             );
             return Ok(End::Refused(why.into()));
         };
@@ -501,8 +521,8 @@ impl Writer {
         let (new, own) = (beyond(&to, &from)?, beyond(&from, &to)?);
         if new > 0 && own > 0 {
             return Ok(End::Refused(crate::tr!(
-                "받았지만 합치지 않음: 여기에만 있는 커밋 {own}개, 원격에만 있는 커밋 {new}개로 갈라짐. 터미널에서 merge나 rebase로 합치세요",
-                "Fetched, but not merged: {own} commits are only here and {new} only there. Merge or rebase in a terminal"
+                "받음, 합치지 않음: 갈라짐(여기만 {own}, 원격만 {new}). 터미널에서 merge나 rebase",
+                "Fetched, not merged: diverged ({own} here, {new} there). Merge or rebase in a terminal"
             )));
         }
         let short = theirs.strip_prefix("refs/heads/").unwrap_or(&theirs);
@@ -553,6 +573,17 @@ impl Writer {
             && (consent.with.is_some() || !allowed(&consent.seal))
         {
             return Ok(End::AskRun(Box::new(consent)));
+        }
+        // (they may have changed since the fetch)
+        let set = reader.ok(&gitstat::settings_args(&repo.top), PLAIN, stop)?;
+        let short = String::from_utf8_lossy(&merge.branch);
+        let short = short.strip_prefix("refs/heads/").unwrap_or(&short);
+        if set.truncated || names_a_strategy(&gitstat::settings(&set.out), short) {
+            let why = t(
+                "받았지만 합치지 않음: 합치는 방법을 정한 설정이 있음. 터미널에서 합치세요",
+                "Fetched, but not merged: the settings say how to merge. Merge in a terminal",
+            );
+            return Ok(End::Refused(why.into()));
         }
         let lock = repo.own.join("index.lock");
         if let Some(end) = locked(&lock) {
@@ -713,14 +744,37 @@ mod tests {
     #[test]
     fn only_the_branch_that_was_fetched_is_taken() {
         let oid = "1".repeat(40);
-        let line = |mark: &str, name: &str| format!("{oid}\t{mark}\tbranch '{name}' of /x\n");
-        let read = |file: &str| fetched_last(file, "refs/heads/a/b").is_some();
+        let line = |mark: &str, name: &str| format!("{oid}\t{mark}\tbranch '{name}' of h:x\n");
+        let from =
+            |file: &str, address: &str| fetched_last(file, "refs/heads/a/b", address).is_some();
+        let read = |file: &str| from(file, "git@h:x.git");
         assert!(read(&line("", "a/b")));
         assert!(!read(&line("", "a")));
         assert!(!read(&line("not-for-merge", "a/b")));
         assert!(!read(&(line("", "a/b") + &line("", "c"))));
         assert!(read(&(line("not-for-merge", "x") + &line("", "a/b"))));
         assert!(!read(""));
+        // the same name at another remote
+        assert!(!from(&line("", "a/b"), "git@other:x.git"));
+    }
+
+    /// As both gits wrote it for each of these.
+    #[test]
+    fn an_address_is_known_as_git_writes_it() {
+        for (address, want) in [
+            ("../up.git", "../up"),
+            ("../up.git//", "../up"),
+            ("ssh://git@h/x/y.git", "ssh://h/x/y"),
+            ("ssh://me:pw@h:22/x/y", "ssh://h:22/x/y"),
+            ("ssh://h/x@y/z.git/", "ssh://h/x@y/z"),
+            ("git@h:x/y.git", "h:x/y"),
+            ("h:x/y.git", "h:x/y"),
+            ("git@h:x/y@z.git", "h:x/y@z"),
+            ("ssh://a@b@h/x", "ssh://b@h/x"),
+            ("me@h:/x/.git", "h:/x/"),
+        ] {
+            assert_eq!(as_written(address), want, "{address}");
+        }
     }
 
     #[test]
@@ -910,23 +964,21 @@ mod tests {
 
     /// The settings changed between the two halves of the pull.
     #[test]
-    fn a_merge_that_got_elsewhere_is_no_pull() {
+    fn a_strategy_set_after_the_fetch_stops_the_merge() {
         let Some((tmp, _bare, other)) = three() else {
             return;
         };
         let d = tmp.path();
         theirs(&other, "a", "22");
         let merge = next(d);
-        let (from, to) = (merge.from.clone(), merge.to.clone());
+        let from = merge.from.clone();
         git(d, &["config", "branch.main.mergeoptions", "-s ours"]);
         // (without a name git would fail before the commit)
         git(d, &["config", "user.name", "t"]);
         git(d, &["config", "user.email", "t@t"]);
         let end = carry(d, &Order::merge(merge), true);
-        assert!(matches!(end, End::Failed { .. }), "{end:?}");
-        // git did make a commit of its own
-        let now = ask(d, &["rev-parse", "HEAD"]);
-        assert!(now != from.as_str() && now != to.as_str(), "{now}");
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert_eq!(ask(d, &["rev-parse", "HEAD"]), from.as_str());
     }
 
     #[test]
@@ -940,6 +992,7 @@ mod tests {
         git(other.path(), &["push", "-q", "origin", "v1"]);
         git(d, &["config", "remote.r0.tagOpt", "--tags"]);
         assert_eq!(next(d).count, 1);
+        assert_eq!(ask(d, &["tag"]), "");
     }
 
     /// Asked about before anything connects there.

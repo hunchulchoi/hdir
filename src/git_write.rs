@@ -825,6 +825,13 @@ fn value_told(key: &str, value: &str, top: &Path) -> Option<String> {
     match (section, var) {
         _ if is_proxy(key) => Some(proxy_told(value).unwrap_or_else(hidden)),
         ("push", "pushoption") => Some(hidden()),
+        ("remote", "tagopt") if value == "--tags" => Some(
+            t(
+                "fetch가 원격의 태그를 모두 받음",
+                "a fetch gets all tags there",
+            )
+            .into(),
+        ),
         // no shell cuts these: all of it is the program
         ("core", "askpass" | "gitproxy") => {
             let all = command_in(key, value)?;
@@ -1324,6 +1331,11 @@ mod tests {
             ("remote.o.receivepack", "/opt/rp --k=secret", "/opt/rp"),
             ("remote.o.uploadpack", "./up", "./up (이 저장소 안)"),
             ("remote.o.vcs", "hg", "git-remote-hg"),
+            (
+                "remote.o.tagopt",
+                "--tags",
+                "fetch가 원격의 태그를 모두 받음",
+            ),
             (
                 "credential.helper",
                 "store --file secret",
