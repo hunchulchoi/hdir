@@ -64,6 +64,35 @@ fn m_asks_and_then_pushes_in_the_terminal() {
     assert!(says(&app).contains("보낼 커밋이 없음"), "{}", says(&app));
 }
 
+/// What the repository's settings start is named after the first question.
+#[test]
+fn the_programs_of_the_push_are_named_before_it() {
+    let Some((tmp, bare)) = with_remotes(1) else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    let key = "remote.r0.receivepack";
+    git(tmp.path(), &["config", key, "./tools/rp --k=geheim"]);
+    app.git.as_mut().unwrap().reload();
+    done(&mut app);
+    // (looking at it is a question of its own)
+    press(&mut app, KeyCode::Enter);
+    answer(&mut app, KeyCode::Char('y'));
+    answer(&mut app, KeyCode::Enter);
+    done(&mut app);
+    hit(&mut app, 'm');
+    answer(&mut app, KeyCode::Char('y'));
+    answer(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the question", |a| a.dialog.is_some());
+    let shown = screen(&mut app, 120, 24);
+    for text in ["push하면 git이", "./tools/rp (이 저장소 안)"] {
+        assert!(shown.contains(text), "no {text:?} in\n{shown}");
+    }
+    assert!(!shown.contains("geheim"), "{shown}");
+    answer(&mut app, KeyCode::Esc);
+    assert_eq!(there(&bare[0]), "");
+}
+
 /// Without a terminal git could not ask for a password.
 #[test]
 fn the_window_version_does_not_push_yet() {

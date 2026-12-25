@@ -1201,10 +1201,16 @@ impl App {
     fn ask_git_run(&mut self, mut order: Order, consent: Consent) {
         let room = self.question_width();
         let wrapped = |text: &str| crate::dialog::wrap_line(text, room);
-        let mut message = wrapped(t(
-            "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
-            "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
-        ));
+        let mut message = wrapped(match order.verb {
+            Verb::Push => t(
+                "push하면 git이 이 저장소가 정한 프로그램과 설정을 씁니다. 만든 사람을 믿을 때만 허용하세요.",
+                "The push makes git use programs and settings of this repository. Allow it only if you trust who made it.",
+            ),
+            _ => t(
+                "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
+                "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
+            ),
+        });
         if consent.with.is_none() {
             message.extend(wrapped(t(
                 "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",

@@ -157,11 +157,8 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             "This branch follows one of another name, {there}, so there is no push here. Use a terminal"
         ));
     }
-    // (another remote that the user set for it stays)
-    let follow = match &of_branch {
-        None => true,
-        Some(set) => *set == name && merge.is_none(),
-    };
+    // (what the user set of it stays, be it half)
+    let follow = merge.is_none() && of_branch.as_ref().is_none_or(|set| *set == name);
     Ok(Target::Remote { name, follow })
 }
 
@@ -552,7 +549,8 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
         let last = whole.rsplit_once('@').map_or(host, |(_, host)| host);
         match [host, last]
             .iter()
-            .any(|h| h.is_empty() || h.starts_with('-'))
+            // (`\\?\C:\x`: git for Windows takes `\\?\C` for a server)
+            .any(|h| h.is_empty() || h.starts_with(['-', '\\']))
         {
             true => Err(wrong()),
             false => Ok(Kind::Server),
@@ -562,7 +560,8 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
         return Err(wrong());
     }
     if let Some(after) = rest.strip_prefix("://") {
-        return match scheme.to_ascii_lowercase().as_str() {
+        // (`HTTPS://` is none that git knows: it starts `git-remote-HTTPS`)
+        return match scheme {
             "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git" => server(after),
             "file" => Ok(Kind::Folder),
             _ => Err(crate::tr!(
@@ -620,7 +619,6 @@ mod tests {
     fn an_address_is_a_server_or_a_folder() {
         for server in [
             "https://h/x",
-            "HTTP://h/x",
             "ssh://git@h:22/x",
             "git@h:x/y.git",
             "host:x",
@@ -655,6 +653,11 @@ mod tests {
             assert!(kind(address).unwrap_err().contains(name));
         }
         assert!(kind("foo://h/x").unwrap_err().contains("foo://"));
+        // git knows them in small letters alone, and starts `git-remote-HTTP`
+        for address in ["HTTP://h/x", "Ssh://h/x", "FILE:///x"] {
+            let scheme = address.split_once("//").unwrap().0;
+            assert!(kind(address).unwrap_err().contains(scheme), "{address}");
+        }
         for odd in [
             "",
             "--upload-pack=x",
@@ -664,6 +667,9 @@ mod tests {
             "ssh://-oProxyCommand=x/y",
             "ssh://git@-h/y",
             "https:///x",
+            // (measured: no folder for git for Windows but a server for ssh)
+            r"\\?\C:\r",
+            r"\\.\C:\r",
         ] {
             assert!(kind(odd).is_err(), "{odd}");
         }
@@ -676,6 +682,8 @@ mod tests {
             ("https://user:secret@h/x", "https://…@h/x"),
             ("https://a@b:secret@h:8443/x", "https://…@h:8443/x"),
             ("https://h/x?token=secret", "https://h/x?…"),
+            ("HTTPS://secret@h/x", "HTTPS://…@h/x"),
+            ("SSH://git@h/x", "SSH://git@h/x"),
             ("ssh://git@h/x", "ssh://git@h/x"),
             ("ssh://git:secret@h/x", "ssh://…@h/x"),
             ("https://a@[::1]:80/b", "https://…@[::1]:80/b"),
@@ -724,6 +732,12 @@ mod tests {
         assert_eq!(target(&all, "main", None), to("two", false));
         let none = [set("remote.one.url", "u"), set("branch.main.remote", "one")];
         assert_eq!(target(&none, "main", None), to("one", true));
+        // half of what it follows was set by the user: it stays
+        let half = [
+            set("remote.one.url", "u"),
+            set("branch.main.merge", "refs/heads/x"),
+        ];
+        assert_eq!(target(&half, "main", None), to("one", false));
         let mut other = none.to_vec();
         other.push(set("remote.two.url", "u"));
         other.push(set("remote.pushdefault", "two"));
