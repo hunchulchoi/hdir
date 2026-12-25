@@ -12481,6 +12481,8 @@ mod packaged_upload_tests {
             // what is checked between the placing and the trash
             (Some("there"), true, false),
             (Some("count"), true, false),
+            (Some("other"), true, false),
+            (Some("rewritten"), true, false),
         ] {
             let t = tempfile::tempdir().unwrap();
             let file = t.path().join("a");
@@ -12513,13 +12515,28 @@ mod packaged_upload_tests {
                 }
                 if step == "place" {
                     placed.store(true, Ordering::SeqCst);
+                    return ok("7:5\n\0");
                 }
                 if c.starts_with("if [ -L '") && step.is_empty() {
                     let there = placed.load(Ordering::SeqCst) && bad != Some("there");
                     return code(if there { IS_OTHER } else { NOT_THERE });
                 }
+                let count = if bad == Some("count") { "2\n" } else { "1\n" };
+                // what is there: asked in the stage, then before the trash
+                if c.contains("printf 'l '") {
+                    if !c.contains("for f do printf .") {
+                        return ok("9 1\n");
+                    }
+                    let id = if bad == Some("other") { "8 1" } else { "9 1" };
+                    let ctime = if bad == Some("rewritten") {
+                        "7:6"
+                    } else {
+                        "7:5"
+                    };
+                    return ok(&format!("{id}\n\0{ctime}\n\0{count}"));
+                }
                 if c.contains("for f do printf .") {
-                    return ok(if bad == Some("count") { "2\n" } else { "1\n" });
+                    return ok(count);
                 }
                 fake_mktemp(c).unwrap_or_else(|| ok(""))
             });
@@ -12567,7 +12584,10 @@ mod packaged_upload_tests {
             assert_eq!(r.copied, 0, "{case}");
             assert!(trash.trashed.lock().unwrap().is_empty(), "{case}");
             assert!(fs::read(&file).unwrap().starts_with(b"x"), "{case}");
-            let arrived = matches!(bad, Some("there" | "count" | "changed"));
+            let arrived = matches!(
+                bad,
+                Some("there" | "count" | "changed" | "other" | "rewritten")
+            );
             if arrived || (bad == Some("unpack") && !fails) {
                 let says = !r.warnings.is_empty() || matches!(r.outcome, OpOutcome::Failed(_));
                 assert!(says, "{case}");
