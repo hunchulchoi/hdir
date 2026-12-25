@@ -155,7 +155,7 @@ fn is_network(dir: &Path) -> bool {
 
 /// The options of `wt` that say how the tab opens, not what runs in it nor
 /// where; and those of them with a value after them.
-const WT_FLAGS: [&str; 13] = [
+const WT_FLAGS: [&str; 20] = [
     "nt",
     "new-tab",
     "sp",
@@ -169,8 +169,15 @@ const WT_FLAGS: [&str; 13] = [
     "-H",
     "-V",
     "--suppressApplicationTitle",
+    "--useApplicationTitle",
+    "--vertical",
+    "--horizontal",
+    "-D",
+    "--duplicate",
+    "--inheritEnvironment",
+    "--reloadEnvironment",
 ];
-const WT_VALUES: [&str; 9] = [
+const WT_VALUES: [&str; 10] = [
     "-w",
     "--window",
     "-p",
@@ -179,6 +186,7 @@ const WT_VALUES: [&str; 9] = [
     "--tabColor",
     "--colorScheme",
     "--pos",
+    "-s",
     "--size",
 ];
 
@@ -198,10 +206,15 @@ fn wt_of_user(cmd: &str, dir: &Path) -> Option<Result<Vec<OsString>, String>> {
     let (mut own, mut placed) = (true, false);
     let mut rest = tokens[1..].iter().map(String::as_str);
     while own && let Some(tok) = rest.next() {
-        let folder = ["-d", "--startingDirectory"].contains(&tok);
+        // `--title x` or `--title=x`
+        let (name, joined) = match tok.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (tok, false),
+        };
+        let folder = ["-d", "--startingDirectory"].contains(&name);
         placed |= folder;
-        let valued = folder || WT_VALUES.contains(&tok);
-        own = WT_FLAGS.contains(&tok) || valued && rest.next().is_some();
+        let valued = folder || WT_VALUES.contains(&name);
+        own = !joined && WT_FLAGS.contains(&tok) || valued && (joined || rest.next().is_some());
     }
     if own && !tokens.iter().any(|tok| tok.contains("{dir}")) {
         let mut argv: Vec<OsString> = tokens.into_iter().map(OsString::from).collect();
@@ -1011,6 +1024,9 @@ mod argv_tests {
             ("wt.exe", &["wt.exe", "-d", "."][..]),
             (r"C:\x\WT.EXE -w 0", &[r"C:\x\WT.EXE", "-w", "0", "-d", "."]),
             ("wt -M nt -p X", &["wt", "-M", "nt", "-p", "X", "-d", "."]),
+            ("wt sp -s .5 -D", &["wt", "sp", "-s", ".5", "-D", "-d", "."]),
+            ("wt --title=x", &["wt", "--title=x", "-d", "."]),
+            ("wt -d=~", &["wt", "-d=~"]),
             ("wt -d {dir}", &["wt", "-d", dir]),
             ("wt -d ~ -p X", &["wt", "-d", "~", "-p", "X"]),
             // what is after a command is the command's
