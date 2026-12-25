@@ -2183,7 +2183,12 @@ impl std::error::Error for CleanupFailed {}
 
 /// Rename that never replaces an existing `to` (atomic where the OS supports it).
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_noreplace_with(from, to, &rename_noreplace_os, &|a, b| fs::hard_link(a, b))
+    #[cfg(target_os = "macos")]
+    let reserve: Option<RenameFn> = Some(&reserve_and_rename);
+    #[cfg(not(target_os = "macos"))]
+    let reserve = None;
+    let link = |a: &Path, b: &Path| fs::hard_link(a, b);
+    rename_noreplace_with(from, to, &rename_noreplace_os, &link, reserve)
 }
 
 /// [`rename_noreplace`] for a rename that may only spell the name anew (letter
@@ -2327,16 +2332,24 @@ fn recase_with(
 }
 
 /// [`rename_noreplace`] with injectable primitives: `os` is the atomic no-replace
-/// rename, `link` the hard-link used when `os` is unsupported.
+/// rename, `link` the hard-link used when `os` is unsupported, `reserve` what is
+/// left where there are no links either ([`reserve_and_rename`]).
 ///
 /// Without the atomic rename a check-then-rename would race, so regular files go
 /// through link + unlink (link fails atomically if the target exists) and
-/// anything else is refused.
-fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -> io::Result<()> {
+/// anything else is refused, unless there is `reserve`.
+fn rename_noreplace_with(
+    from: &Path,
+    to: &Path,
+    os: RenameFn,
+    link: RenameFn,
+    reserve: Option<RenameFn>,
+) -> io::Result<()> {
+    let last = || reserve.map_or_else(|| Err(unsafe_rename()), |reserve| reserve(from, to));
     match os(from, to) {
         Err(e) if is_unsupported(&e) => {
             if !fs::symlink_metadata(from)?.is_file() {
-                return Err(unsafe_rename());
+                return last();
             }
             match link(from, to) {
                 Ok(()) => {
@@ -2348,7 +2361,7 @@ fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
                 Err(e) if is_cross_device(&e) || is_unsupported(&e) || is_link_refused(&e) => {
-                    Err(unsafe_rename())
+                    last()
                 }
                 Err(e) => Err(e),
             }
@@ -2357,10 +2370,65 @@ fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -
     }
 }
 
+/// Move `from` to `to` where the system has neither a rename that refuses a
+/// taken name nor hard links (macOS on exFAT, HDIR-385). The name is taken
+/// first, by making an empty file or folder there, which does refuse a taken
+/// one; then `from` is renamed over that. A folder goes only over an empty
+/// one, whoever made it. For a file, what is there is looked at once more: only
+/// a write between that look and the rename could be lost. A crash between the
+/// two steps leaves the empty entry, and `from` as it was.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn reserve_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    reserve_and_rename_with(from, to, &|| {})
+}
+
+/// `meanwhile` runs between the two steps.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn reserve_and_rename_with(from: &Path, to: &Path, meanwhile: &dyn Fn()) -> io::Result<()> {
+    let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
+    // making `to` would replace a `._` file of the user's beside it
+    if crate::apple_double::partner(to).is_some() {
+        return Err(taken());
+    }
+    let kind = fs::symlink_metadata(from)?.file_type();
+    let made = if kind.is_dir() {
+        fs::create_dir(to)?;
+        fs::symlink_metadata(to)?
+    } else if kind.is_file() {
+        let new = fs::OpenOptions::new().write(true).create_new(true).open(to);
+        new?.metadata()?
+    } else {
+        return Err(unsafe_rename());
+    };
+    meanwhile();
+    let ours = || {
+        fs::symlink_metadata(to).is_ok_and(|m| {
+            file_id(&m) == file_id(&made)
+                && m.file_type() == made.file_type()
+                && (m.is_dir() || m.len() == 0)
+        })
+    };
+    if !ours() {
+        return Err(taken());
+    }
+    fs::rename(from, to).map_err(|e| {
+        if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+            return taken();
+        }
+        if ours() {
+            let _ = remove_entry(to);
+        }
+        e
+    })
+}
+
 fn unsafe_rename() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "이 파일시스템은 안전한 이름 변경을 지원하지 않음",
+        crate::i18n::t(
+            "이 파일시스템은 안전한 이름 변경을 지원하지 않음",
+            "This filesystem has no rename that never replaces a file",
+        ),
     )
 }
 
@@ -5105,14 +5173,14 @@ mod tests {
         let (_t, s, d) = two_dirs();
         let link = |a: &Path, b: &Path| fs::hard_link(a, b);
         fs::write(s.join("f"), "NEW").unwrap();
-        rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &link).unwrap();
+        rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &link, None).unwrap();
         assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "NEW");
         assert!(!s.join("f").exists());
 
         fs::write(s.join("g"), "NEW2").unwrap();
         fs::write(d.join("g"), "OLD").unwrap();
-        let e =
-            rename_noreplace_with(&s.join("g"), &d.join("g"), &os_unsupported, &link).unwrap_err();
+        let e = rename_noreplace_with(&s.join("g"), &d.join("g"), &os_unsupported, &link, None)
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(d.join("g")).unwrap(), "OLD");
         assert_eq!(fs::read_to_string(s.join("g")).unwrap(), "NEW2");
@@ -5123,19 +5191,104 @@ mod tests {
         let (_t, s, d) = two_dirs();
         let link = |a: &Path, b: &Path| fs::hard_link(a, b);
         fs::create_dir(s.join("x")).unwrap();
-        let e =
-            rename_noreplace_with(&s.join("x"), &d.join("x"), &os_unsupported, &link).unwrap_err();
+        let e = rename_noreplace_with(&s.join("x"), &d.join("x"), &os_unsupported, &link, None)
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert!(s.join("x").is_dir() && !d.join("x").exists());
 
         fs::write(s.join("f"), "F").unwrap();
         for code in crate::platform::test_link_failures() {
             let bad = move |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
-            let e = rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &bad)
+            let e = rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &bad, None)
                 .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{code}");
             assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "F");
             assert!(!d.join("f").exists());
+        }
+    }
+
+    /// No atomic rename and no hard links: macOS on exFAT.
+    #[cfg(unix)]
+    fn noreplace_bare(from: &Path, to: &Path, reserve: RenameFn) -> io::Result<()> {
+        let link = |_: &Path, _: &Path| Err(crate::platform::test_unsupported());
+        rename_noreplace_with(from, to, &os_unsupported, &link, Some(reserve))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_by_reserving_the_name_never_replaces_anything() {
+        let (_t, s, d) = two_dirs();
+        fs::write(s.join("f 한"), "NEW").unwrap();
+        fs::create_dir(s.join("dir")).unwrap();
+        fs::write(s.join("dir/in"), "in").unwrap();
+        for n in ["f 한", "dir"] {
+            noreplace_bare(&s.join(n), &d.join(n), &reserve_and_rename).unwrap();
+            assert!(!s.join(n).exists(), "{n}");
+        }
+        assert_eq!(fs::read_to_string(d.join("f 한")).unwrap(), "NEW");
+        assert_eq!(fs::read_to_string(d.join("dir/in")).unwrap(), "in");
+
+        // taken by a file, an empty file, a full and an empty folder
+        fs::write(s.join("f"), "MINE").unwrap();
+        fs::create_dir(s.join("g")).unwrap();
+        fs::write(s.join("g/in"), "MINE").unwrap();
+        fs::write(d.join("file"), "OLD").unwrap();
+        fs::write(d.join("empty file"), "").unwrap();
+        fs::create_dir_all(d.join("full/x")).unwrap();
+        fs::create_dir(d.join("empty")).unwrap();
+        for from in ["f", "g"] {
+            for to in ["file", "empty file", "full", "empty"] {
+                let e = noreplace_bare(&s.join(from), &d.join(to), &reserve_and_rename);
+                let kind = e.unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::AlreadyExists, "{from} -> {to}");
+            }
+        }
+        assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(s.join("g/in")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(d.join("file")).unwrap(), "OLD");
+        assert!(d.join("full/x").is_dir() && d.join("empty").is_dir());
+        assert_eq!(fs::read_dir(d.join("empty")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_leaves_a_name_another_program_wrote_to_meanwhile() {
+        let (_t, s, d) = two_dirs();
+        fs::write(s.join("f"), "MINE").unwrap();
+        fs::create_dir(s.join("g")).unwrap();
+        fs::write(s.join("g/in"), "MINE").unwrap();
+        for (from, theirs) in [("f", "f"), ("g", "g/theirs")] {
+            let reserve = |a: &Path, b: &Path| {
+                reserve_and_rename_with(a, b, &|| {
+                    fs::write(d.join(theirs), "THEIRS").unwrap();
+                })
+            };
+            let e = noreplace_bare(&s.join(from), &d.join(from), &reserve).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{from}");
+            assert_eq!(fs::read_to_string(d.join(theirs)).unwrap(), "THEIRS");
+        }
+        assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(s.join("g/in")).unwrap(), "MINE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_takes_its_reservation_back_when_the_rename_fails() {
+        let (_t, s, d) = two_dirs();
+        for n in ["f", "g"] {
+            if n == "f" {
+                fs::write(s.join(n), "MINE").unwrap();
+            } else {
+                fs::create_dir(s.join(n)).unwrap();
+            }
+            let gone = || {
+                let _ = fs::rename(s.join(n), s.join("elsewhere"));
+            };
+            let reserve = |a: &Path, b: &Path| reserve_and_rename_with(a, b, &gone);
+            let e = noreplace_bare(&s.join(n), &d.join(n), &reserve).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{n}");
+            assert!(!exists(&d.join(n)), "{n}");
+            let _ = fs::remove_file(s.join("elsewhere"));
         }
     }
 

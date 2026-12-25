@@ -1413,3 +1413,134 @@ fn real_exfat_folders_with_tags_move_whole() {
     assert_eq!(text(src.join("._lone")), "my own text");
     assert_eq!(text(src.join("lone")), "alone");
 }
+
+/// Writing to real exFAT, which has neither a rename that never replaces nor
+/// hard links (HDIR-385): `cargo test --lib real_exfat -- --ignored`
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and mounts a disk image with hdiutil"]
+fn real_exfat_can_be_copied_and_moved_to() {
+    use crate::platform::{xattr_get_path, xattr_set_path};
+    use crate::undo::{UndoOp, UndoStack};
+    let image = ExFat::new();
+    let drive = image.mount();
+    let text = |p: PathBuf| fs::read_to_string(p).unwrap();
+    // without the companions; macOS lists the names decomposed there
+    let shown = |d: &Path| {
+        use unicode_normalization::UnicodeNormalization;
+        let names = list_names(None, d, &|| false).unwrap().unwrap();
+        let mut names: Vec<String> = (names.iter())
+            .map(|n| n.to_str().unwrap().nfc().collect())
+            .collect();
+        names.sort();
+        names
+    };
+    let run = |sources: &[PathBuf], dest: &Path, action, copy: bool| {
+        let mut ctl = Ctl::new(&Recorder::default(), action);
+        let r = if copy {
+            copy_items(sources, dest, &mut ctl)
+        } else {
+            move_items(sources, dest, &mut ctl)
+        };
+        assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+        assert!(r.warnings.is_empty(), "{r:?}");
+        r
+    };
+
+    // onto the drive: a folder with a tag, and a file
+    let (_t, sources, _) = setup(&["한 'd'/f", "한 'd'/sub/g", "x.txt"]);
+    let (d, x) = (
+        sources[0].parent().unwrap().to_path_buf(),
+        sources[2].clone(),
+    );
+    xattr_set_path(&d.join("f"), "user.tag", b"red").unwrap();
+    let to = drive.join("to");
+    fs::create_dir(&to).unwrap();
+    run(&[d.clone(), x.clone()], &to, ConflictAction::Cancel, true);
+    let on_drive = to.join("한 'd'");
+    assert_eq!(text(on_drive.join("sub/g")), text(d.join("sub/g")));
+    let tag = xattr_get_path(&on_drive.join("f"), "user.tag").unwrap();
+    assert_eq!(tag, Some(b"red".to_vec()));
+    assert_eq!(shown(&to), ["x.txt", "한 'd'"]);
+
+    // a taken name stays, or is replaced when asked to
+    fs::write(&x, "newer").unwrap();
+    let r = run(std::slice::from_ref(&x), &to, ConflictAction::Skip, true);
+    assert_eq!((r.skipped, r.overwritten), (1, 0), "{r:?}");
+    assert_ne!(text(to.join("x.txt")), "newer");
+    let r = run(
+        std::slice::from_ref(&x),
+        &to,
+        ConflictAction::Overwrite,
+        true,
+    );
+    assert_eq!(r.overwritten, 1, "{r:?}");
+    assert_eq!(text(to.join("x.txt")), "newer");
+
+    // within the drive: moved, merged, copied
+    let other = drive.join("other");
+    fs::create_dir(&other).unwrap();
+    run(
+        std::slice::from_ref(&on_drive),
+        &other,
+        ConflictAction::Cancel,
+        false,
+    );
+    assert!(!exists(&on_drive));
+    assert_eq!(shown(&other.join("한 'd'")), ["f", "sub"]);
+    fs::create_dir_all(on_drive.join("sub")).unwrap();
+    fs::write(on_drive.join("sub/h"), "h").unwrap();
+    run(
+        std::slice::from_ref(&on_drive),
+        &other,
+        ConflictAction::Overwrite,
+        false,
+    );
+    assert!(!exists(&on_drive));
+    assert_eq!(shown(&other.join("한 'd'/sub")), ["g", "h"]);
+    run(&[other.join("한 'd'")], &to, ConflictAction::Cancel, true);
+    let tag = xattr_get_path(&on_drive.join("f"), "user.tag").unwrap();
+    assert_eq!(tag, Some(b"red".to_vec()));
+
+    // off APFS for good
+    run(
+        std::slice::from_ref(&d),
+        &drive,
+        ConflictAction::Cancel,
+        false,
+    );
+    assert!(!exists(&d) && exists(&drive.join("한 'd'/sub/g")));
+
+    // a new name, another case of it, a taken one, and back
+    let a = rename(&to.join("x.txt"), "Y.txt").unwrap();
+    let b = rename(&a, "y.TXT").unwrap();
+    assert_eq!(shown(&to), ["y.TXT", "한 'd'"]);
+    fs::write(to.join("z"), "z").unwrap();
+    for taken in ["z", "Z", "한 'd'"] {
+        let e = rename(&b, taken).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+    }
+    assert_eq!(
+        (text(b.clone()), text(to.join("z"))),
+        ("newer".into(), "z".into())
+    );
+    let folder = rename(&on_drive, "D").unwrap();
+    assert_eq!(shown(&folder), ["f", "sub"]);
+    let mut marks = crate::mark::Marks::default();
+    marks.note(&folder);
+    let mut undo = UndoStack::default();
+    undo.push(UndoOp::Rename {
+        from: on_drive.clone(),
+        to: folder,
+        marks,
+    });
+    undo.undo().unwrap();
+    assert_eq!(shown(&on_drive), ["f", "sub"]);
+
+    // the user's own `._new` is not made a companion of a new `new`
+    fs::write(to.join("._new"), "my own text").unwrap();
+    let e = rename(&b, "new").unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(text(to.join("._new")), "my own text");
+    assert_eq!(text(b), "newer");
+}
