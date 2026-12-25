@@ -933,6 +933,42 @@ mod tests {
     }
 
     #[test]
+    fn the_end_tries_a_failed_favorites_save_again_before_it_warns() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let t = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
+        // "add the current folder"
+        for code in [KeyCode::F(11), KeyCode::Enter] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let start = Instant::now();
+        while app.favorites_saving() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.favorites_unsaved());
+        drop(held);
+        let mut q = Quit {
+            app: &mut app,
+            cwd_file: None,
+            result: Ok(()),
+            stopped: &|| false,
+            by: None,
+            ok: true,
+            saves: None,
+            fav_failed: false,
+        };
+        let step = *steps().iter().find(|s| s.0 == "favorites").expect("step");
+        run_steps(&mut q, &[step]);
+        assert!(!q.fav_failed);
+        let list = crate::places::load_favorites(Some(cfg.path())).0;
+        assert_eq!(list.len(), 1, "{list:?}");
+    }
+
+    #[test]
     fn the_waits_of_an_unasked_end_share_one_short_limit() {
         let long = Duration::from_secs(120);
         assert_eq!(wait_left(None, long), long);

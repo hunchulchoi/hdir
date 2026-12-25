@@ -252,8 +252,7 @@ pub struct FavSync {
     seen: Option<(Option<SystemTime>, u64)>,
     /// The last save did not get the lock.
     locked_out: bool,
-    /// How long to wait for the lock instead of [`LOCK_WAIT`].
-    #[cfg(test)]
+    /// How long the next saves wait for the lock instead of [`LOCK_WAIT`].
     wait: Option<Duration>,
     /// Told while a save waits.
     #[cfg(test)]
@@ -261,6 +260,11 @@ pub struct FavSync {
 }
 
 impl FavSync {
+    /// Wait this long for the lock from now on; `None`: [`LOCK_WAIT`].
+    pub fn wait_for_lock(&mut self, wait: Option<Duration>) {
+        self.wait = wait;
+    }
+
     pub fn queue(&mut self, change: Change) {
         self.pending.push(change);
     }
@@ -294,10 +298,7 @@ impl FavSync {
     }
 
     fn take_lock(&self, dir: &Path) -> Result<File, String> {
-        #[cfg(test)]
         let wait = self.wait.unwrap_or(LOCK_WAIT);
-        #[cfg(not(test))]
-        let wait = LOCK_WAIT;
         lock(dir, wait, &mut || {
             #[cfg(test)]
             if let Some(tx) = &self.waiting {

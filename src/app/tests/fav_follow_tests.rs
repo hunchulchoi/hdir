@@ -200,7 +200,9 @@ fn a_save_that_cannot_lock_is_said_and_done_by_the_next_one() {
     let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
     assert!(app.favorites.add(&root.join("adir"), None));
     app.save_favorites();
-    assert!(!app.flush_favorites(LONG), "quitting now says so");
+    // (short: the lock stays held through the last try too)
+    let short = Duration::from_secs(1);
+    assert!(!app.flush_favorites(short), "quitting now says so");
     assert!(on_disk(&cfg).is_empty());
     tick_until(&mut app, "the message", |a| {
         a.status.as_deref().is_some_and(|s| s.contains("저장 실패"))
@@ -208,6 +210,67 @@ fn a_save_that_cannot_lock_is_said_and_done_by_the_next_one() {
     drop(held);
     add(&mut app, &root.join("bdir"), None);
     assert_eq!(on_disk(&cfg), [root.join("adir"), root.join("bdir")]);
+}
+
+/// A change whose save gave up at the lock, which the caller still holds.
+fn save_behind_a_lock(app: &mut App, cfg: &TempDir, path: &Path) -> fs::File {
+    let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
+    assert!(app.favorites.add(path, None));
+    app.save_favorites();
+    let start = Instant::now();
+    while app.favorites_saving() {
+        assert!(start.elapsed() < LONG, "the save did not give up");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.favorites_unsaved());
+    held
+}
+
+#[test]
+fn the_last_flush_tries_a_failed_save_again_and_waits_longer_for_the_lock() {
+    use std::sync::{Arc, atomic::Ordering, mpsc};
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let path = here(&app).join("adir");
+    let held = save_behind_a_lock(&mut app, &cfg, &path);
+    let pending = Arc::clone(&app.fav_pending);
+    let (done, stop) = mpsc::channel::<()>();
+    // lets go once the flush has sent its try, later than a normal save waits
+    let other = std::thread::spawn(move || {
+        while pending.load(Ordering::SeqCst) == 0 {
+            if stop.recv_timeout(Duration::from_millis(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        std::thread::sleep(2 * crate::favsync::LOCK_WAIT);
+        drop(held);
+    });
+    let saved = app.flush_favorites(LONG);
+    drop(done);
+    other.join().unwrap();
+    assert!(saved);
+    assert_eq!(on_disk(&cfg), [path]);
+}
+
+#[test]
+fn the_last_flush_gives_up_in_time_on_a_lock_that_stays_held() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let path = here(&app).join("adir");
+    let held = save_behind_a_lock(&mut app, &cfg, &path);
+    let max = Duration::from_secs(1);
+    let start = Instant::now();
+    assert!(!app.flush_favorites(max));
+    let took = start.elapsed();
+    assert!(took < max + Duration::from_secs(5), "{took:?}");
+    // (it did try again: a try waits at least as long as a save)
+    assert!(took >= crate::favsync::LOCK_WAIT, "{took:?}");
+    assert!(!crate::places::favorites_file(cfg.path()).exists());
+    drop(held);
 }
 
 #[test]

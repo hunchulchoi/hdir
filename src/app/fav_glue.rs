@@ -2,6 +2,7 @@
 //! reading what it changed, and following renames and moves.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::*;
 use crate::favsync::{Change, FavSync, Kept, Moves, Synced};
@@ -14,8 +15,21 @@ pub(super) enum FavJob {
         change: Change,
         seq: u64,
     },
+    /// Write what an earlier save could not, waiting `wait` for the lock.
+    Retry {
+        dir: PathBuf,
+        seq: u64,
+        wait: Duration,
+    },
     /// Read the file if it changed.
     Check { dir: PathBuf, seq: u64 },
+}
+
+/// The lock wait of the last try before hdir ends, with `left` to wait in
+/// all: room stays for the write itself.
+fn retry_wait(left: Duration) -> Duration {
+    left.saturating_sub(Duration::from_millis(100))
+        .max(crate::favsync::LOCK_WAIT)
 }
 
 /// The list as the file has it after job `seq`.
@@ -80,17 +94,21 @@ impl App {
                 let mut sync = FavSync::default();
                 // one job at a time, the queued changes in one write
                 while let Ok(job) = rx.recv() {
-                    let (mut dir, change, mut seq) = match job {
+                    let (mut dir, change, mut seq, mut wait) = match job {
                         FavJob::Check { dir, seq } => {
                             if let Some(list) = sync.check(&dir, absent.load(Ordering::SeqCst)) {
                                 let _ = reply.send(FavReply { seq, list });
                             }
                             continue;
                         }
-                        FavJob::Save { dir, change, seq } => (dir, change, seq),
+                        FavJob::Save { dir, change, seq } => (dir, Some(change), seq, None),
+                        FavJob::Retry { dir, seq, wait } => (dir, None, seq, Some(wait)),
                     };
-                    let mut taken = usize::from(change.edits());
-                    sync.queue(change);
+                    // (a retry has no change of its own, and is waited for)
+                    let mut taken = change.as_ref().map_or(1, |c| usize::from(c.edits()));
+                    if let Some(change) = change {
+                        sync.queue(change);
+                    }
                     // a few tries: on Windows a reader (an antivirus, a
                     // viewer) can briefly block replacing the file
                     let mut last: Result<Option<Synced>, String> = Ok(None);
@@ -106,10 +124,19 @@ impl App {
                                     sync.queue(change);
                                     (dir, seq) = (d, s);
                                 }
+                                FavJob::Retry {
+                                    dir: d,
+                                    seq: s,
+                                    wait: w,
+                                } => {
+                                    taken += 1;
+                                    (dir, seq, wait) = (d, s, Some(w));
+                                }
                                 // the save reads the file anyway
                                 FavJob::Check { seq: s, .. } => seq = s,
                             }
                         }
+                        sync.wait_for_lock(wait);
                         last = sync.save(&dir, absent.load(Ordering::SeqCst), &mut |kept| {
                             let _ = report.send(kept_note(kept));
                         });
@@ -189,6 +216,25 @@ impl App {
         if tx.send(FavJob::Save { dir, change, seq }).is_err() {
             self.fav_pending.fetch_sub(count, Ordering::SeqCst);
         }
+    }
+
+    /// Have the changes that a save could not write tried once more, with
+    /// `left` to wait for it. `false`: nothing was sent.
+    pub(super) fn retry_favorites(&mut self, left: Duration) -> bool {
+        let (Some(tx), Some(dir)) = (&self.fav_saver, &self.config_dir) else {
+            return false;
+        };
+        let job = FavJob::Retry {
+            dir: dir.clone(),
+            seq: self.fav_seq,
+            wait: retry_wait(left),
+        };
+        self.fav_pending.fetch_add(1, Ordering::SeqCst);
+        let sent = tx.send(job).is_ok();
+        if !sent {
+            self.fav_pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        sent
     }
 
     /// Folders were renamed or moved here: the favorites on them, and below
@@ -291,5 +337,18 @@ impl App {
         let status = self.status.take();
         self.open_favorites(row);
         self.status = status;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_try_waits_for_the_lock_as_long_as_the_end_has_left() {
+        let ms = Duration::from_millis;
+        assert_eq!(retry_wait(ms(2000)), ms(1900));
+        assert_eq!(retry_wait(ms(300)), crate::favsync::LOCK_WAIT);
+        assert_eq!(retry_wait(Duration::ZERO), crate::favsync::LOCK_WAIT);
     }
 }

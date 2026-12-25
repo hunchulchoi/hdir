@@ -4142,20 +4142,30 @@ impl App {
     }
 
     /// Wait (at most `max`) for favorites saves still in flight, before
-    /// the program ends. `false` when some did not finish, or the last one
-    /// failed.
+    /// the program ends, and try what failed once more, waiting longer for
+    /// another hdir's lock. `false` when that did not finish or failed too.
     pub fn flush_favorites(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
             return false;
         }
-        while self.fav_pending.load(Ordering::SeqCst) > 0 {
-            if start.elapsed() >= max {
+        let mut retried = false;
+        loop {
+            while self.fav_pending.load(Ordering::SeqCst) > 0 {
+                if start.elapsed() >= max {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !self.fav_unsaved.load(Ordering::SeqCst) {
+                return true;
+            }
+            let left = max.saturating_sub(start.elapsed());
+            if retried || left.is_zero() || !self.retry_favorites(left) {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            retried = true;
         }
-        !self.fav_unsaved.load(Ordering::SeqCst)
     }
 
     // ---- HDIR-215: go back to the last place ----
