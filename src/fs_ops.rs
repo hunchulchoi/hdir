@@ -1931,23 +1931,52 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace_with(from, to, &rename_noreplace_os, &|a, b| fs::hard_link(a, b))
 }
 
-/// [`rename_noreplace`] for a rename that may only change letter case on a
-/// drive that ignores it, whatever the system (exFAT on Linux): the new name
-/// then "exists", as the file itself, and it goes through a temporary name.
+/// [`rename_noreplace`] for a rename that may only spell the name anew (letter
+/// case, Unicode composition) on a drive that ignores the difference, whatever
+/// the system (exFAT on Linux): the new name then "exists", as the file itself,
+/// and it goes through a temporary name.
 pub(crate) fn rename_noreplace_or_recase(from: &Path, to: &Path) -> io::Result<()> {
-    recase_with(from, to, &rename_noreplace, &same_file, &|| {
+    recase_with(from, to, &rename_noreplace, &same_file, &listed, &|| {
         case_only_two_step(from, to, &mut || temp_sibling(from)).map(|_| ())
     })
 }
 
 /// The same where `to` is there already: `None` when that is another file.
 pub(crate) fn recase(from: &Path, to: &Path) -> Option<io::Result<()>> {
-    is_recase(from, to, &same_file).then(|| rename_noreplace_or_recase(from, to))
+    is_recase(from, to, &same_file, &listed).then(|| rename_noreplace_or_recase(from, to))
 }
 
-fn is_recase(from: &Path, to: &Path, same: &dyn Fn(&Path, &Path) -> bool) -> bool {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-    from != to && lower(from) == lower(to) && same(from, to)
+/// Whether `to` is another spelling of the entry `from`. No names are compared:
+/// which of them a drive takes for one is its own affair. The file ID alone
+/// does not tell another hard link apart, but that one is listed under exactly
+/// its name, and a mere spelling is not. Nor is a change of trailing dots or
+/// spaces: Win32 reads `a.` as `a`, so the rename could leave the name as it
+/// was and report success.
+fn is_recase(
+    from: &Path,
+    to: &Path,
+    same: &dyn Fn(&Path, &Path) -> bool,
+    listed: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let tail = |p: &Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name[name.trim_end_matches(['.', ' ']).len()..].to_string()
+    };
+    from != to && tail(from) == tail(to) && same(from, to) && !listed(to)
+}
+
+/// Whether the folder of `path` has an entry of exactly this name, byte for
+/// byte. A folder that cannot be read counts as having it: nothing is proven.
+fn listed(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    !fs::read_dir(dir).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| e.file_name() != name)))
 }
 
 fn recase_with(
@@ -1955,10 +1984,11 @@ fn recase_with(
     to: &Path,
     rename: RenameFn,
     same: &dyn Fn(&Path, &Path) -> bool,
+    listed: &dyn Fn(&Path) -> bool,
     two_step: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     match rename(from, to) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_recase(from, to, same) => {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_recase(from, to, same, listed) => {
             two_step()
         }
         done => done,
@@ -2022,8 +2052,9 @@ pub fn make_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-/// `path` -> temp -> `target`, for a case-only rename. The temp step never
-/// replaces anything: a taken temp name is skipped for a fresh one.
+/// `path` -> temp -> `target`, for a rename to another spelling of the name.
+/// The temp step never replaces anything: a taken temp name is skipped for a
+/// fresh one.
 fn case_only_two_step(
     path: &Path,
     target: &Path,
@@ -2051,10 +2082,9 @@ pub fn rename(path: &Path, new_name: &str) -> io::Result<PathBuf> {
     validate_name(new_name)?;
     let target = path.with_file_name(new_name);
     if exists(&target) {
-        // Case-only change on a case-insensitive filesystem: target IS the source.
-        let old = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let case_only = old.is_some_and(|o| o == new_name.to_lowercase());
-        if case_only && same_file(path, &target) {
+        // Another case or composition on a drive that ignores it: target IS
+        // the source. So it is, plainly, under the name it has.
+        if target == path || is_recase(path, &target, &same_file, &listed) {
             case_only_two_step(path, &target, &mut || temp_sibling(path))?;
             return Ok(target);
         }
@@ -2083,7 +2113,7 @@ mod tests {
     fn a_change_of_case_goes_in_two_steps_only_for_the_same_file() {
         let taken: RenameFn = &|_, _| Err(io::Error::from(io::ErrorKind::AlreadyExists));
         let denied: RenameFn = &|_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        let run = |rename: RenameFn, to: &str, same: bool| {
+        let run = |rename: RenameFn, to: &str, same: bool, listed: bool| {
             let steps = std::cell::Cell::new(0);
             let two = || {
                 steps.set(steps.get() + 1);
@@ -2094,15 +2124,140 @@ mod tests {
                 Path::new(to),
                 rename,
                 &|_, _| same,
+                &|_| listed,
                 &two,
             );
             (r.is_ok(), steps.get())
         };
-        assert_eq!(run(taken, "d/A É", true), (true, 1));
-        assert_eq!(run(taken, "d/A É", false), (false, 0), "another file");
-        assert_eq!(run(taken, "d/b", true), (false, 0), "a hard link");
-        assert_eq!(run(denied, "d/A É", true), (false, 0));
-        assert_eq!(run(&|_, _| Ok(()), "d/A É", true), (true, 0));
+        assert_eq!(run(taken, "d/A É", true, false), (true, 1));
+        let decomposed = "d/a e\u{301}";
+        assert_eq!(
+            run(taken, decomposed, true, false),
+            (true, 1),
+            "composition"
+        );
+        assert_eq!(
+            run(taken, "d/A É", false, false),
+            (false, 0),
+            "another file"
+        );
+        assert_eq!(run(taken, "d/b", true, true), (false, 0), "a hard link");
+        for win32 in ["d/a é.", "d/a é "] {
+            assert_eq!(run(taken, win32, true, false), (false, 0), "{win32:?}");
+        }
+        assert_eq!(run(denied, "d/A É", true, false), (false, 0));
+        assert_eq!(run(&|_, _| Ok(()), "d/A É", true, false), (true, 0));
+    }
+
+    /// Old and new spellings of one name, as a drive may or may not fold them.
+    const SPELLINGS: [(&str, &str); 4] = [
+        ("\u{1100}\u{1161} '1'.txt", "\u{ac00} '1'.txt"),
+        ("\u{ac00} '1'.txt", "\u{1100}\u{1161} '1'.txt"),
+        ("e\u{301}", "\u{e9}"),
+        ("e\u{301} a", "\u{c9} A"),
+    ];
+
+    #[test]
+    fn rename_to_another_composition() {
+        for (old, new) in SPELLINGS {
+            let t = tempdir().unwrap();
+            let a = t.path().join(old);
+            fs::write(&a, "x").unwrap();
+            let to = rename(&a, new).unwrap();
+            assert_eq!(names(t.path()), vec![new], "{old:?} -> {new:?}");
+            assert_eq!(fs::read_to_string(to).unwrap(), "x");
+        }
+    }
+
+    #[test]
+    fn rename_to_another_composition_never_replaces_another_file() {
+        for (old, new) in SPELLINGS {
+            let t = tempdir().unwrap();
+            let (a, b) = (t.path().join(old), t.path().join(new));
+            fs::write(&a, "x").unwrap();
+            if make_file(t.path(), new).is_err() {
+                continue; // one name on this drive
+            }
+            let e = rename(&a, new).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&a).unwrap(), "x");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn a_change_of_composition_is_taken_back() {
+        for (old, new) in SPELLINGS {
+            let t = tempdir().unwrap();
+            let a = t.path().join(old);
+            fs::write(&a, "x").unwrap();
+            let to = rename(&a, new).unwrap();
+            // as undo does it
+            if exists(&a) {
+                recase(&to, &a).expect("the same entry").unwrap();
+            } else {
+                rename_noreplace(&to, &a).unwrap();
+            }
+            assert_eq!(names(t.path()), vec![old], "{new:?} -> {old:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_hard_link_is_not_another_spelling() {
+        let pairs = [("foo", "bar"), ("foo", "Foo")];
+        for (old, new) in pairs.into_iter().chain(SPELLINGS) {
+            let t = tempdir().unwrap();
+            let (a, b) = (t.path().join(old), t.path().join(new));
+            fs::write(&a, "x").unwrap();
+            if fs::hard_link(&a, &b).is_err() {
+                continue; // one name on this drive
+            }
+            assert!(recase(&a, &b).is_none(), "{old:?} -> {new:?}");
+            let e = rename(&a, new).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(names(t.path()).len(), 2);
+        }
+    }
+
+    /// The link is listed under another spelling than the one typed: only the
+    /// rename that never replaces stands in the way.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_typed_in_another_case_is_never_replaced() {
+        let t = tempdir().unwrap();
+        let a = t.path().join("abc");
+        fs::write(&a, "x").unwrap();
+        fs::hard_link(&a, t.path().join("XYZ")).unwrap();
+        let folds = exists(&t.path().join("xyz"));
+        assert_eq!(rename(&a, "xyz").is_err(), folds);
+        let kept = if folds { "abc" } else { "xyz" };
+        assert_eq!(names(t.path()), vec!["XYZ", kept]);
+    }
+
+    #[test]
+    fn a_file_that_appears_between_the_two_steps_is_not_replaced() {
+        let t = tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::write(&a, "x").unwrap();
+        let e = case_only_two_step(&a, &b, &mut || {
+            make_file(t.path(), "b").unwrap();
+            t.path().join(".tmp")
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(names(t.path()), vec!["a", "b"]);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "x");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "");
+    }
+
+    #[test]
+    fn rename_to_its_own_name_changes_nothing() {
+        let t = tempdir().unwrap();
+        let a = t.path().join("foo");
+        fs::write(&a, "x").unwrap();
+        assert_eq!(rename(&a, "foo").unwrap(), a);
+        assert_eq!(names(t.path()), vec!["foo"]);
     }
 
     #[test]
