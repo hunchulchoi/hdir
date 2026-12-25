@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::durable::{Disk, Unflushed, with_disk};
+use crate::i18n::{Lang, with_lang};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
@@ -746,4 +747,197 @@ fn a_tree_of_empty_folders_is_flushed_on_the_way() {
     // each folder is held with the one it is in, so of d and d/0..d/8 the cap
     // of 4 is reached at d/1, d/4 and d/7; the end flushes what is left
     assert_eq!(settles, 4, "{lines:?}");
+}
+
+/// The warnings of [`move_folder`] in `lang`, and the source left.
+fn said_after(
+    lang: Lang,
+    meanwhile: impl Fn(&Path, &Path) + Send + Sync + 'static,
+) -> (tempfile::TempDir, Vec<String>, String) {
+    let (t, src, _, r) = with_lang(lang, || move_folder(meanwhile));
+    partly(&r);
+    (t, tree(&src), r.warnings.join("\n"))
+}
+
+#[test]
+fn only_system_files_left_are_said_to_be_that_and_stay() {
+    let litter = |src: &Path, _: &Path| {
+        fs::write(src.join(".DS_Store"), "1").unwrap();
+        fs::write(src.join("sub/THUMBS.db"), "2").unwrap();
+        fs::write(src.join("sub/Desktop.INI"), "3").unwrap();
+    };
+    for (lang, only) in [
+        (Lang::Ko, "시스템이 만든 파일만 원본에 남김 (나머지는 옮김)"),
+        (
+            Lang::En,
+            "only system files are left in the source (the rest has been moved)",
+        ),
+    ] {
+        let (_t, left, said) = said_after(lang, litter);
+        assert_eq!(
+            left,
+            [".DS_Store", "sub", "sub/Desktop.INI", "sub/THUMBS.db"]
+        );
+        assert!(said.contains(only), "{said}");
+        for name in [".DS_Store", "THUMBS.db", "Desktop.INI"] {
+            assert!(said.contains(name), "{name}: {said}");
+        }
+    }
+}
+
+#[test]
+fn a_system_file_changed_after_its_copy_is_said_to_be_one() {
+    let (t, _, dst) = setup(&["d/.DS_Store", "d/._.DS_Store", "d/f"]);
+    let src = t.path().join("src/d");
+    let from = src.clone();
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || {
+            for f in [".DS_Store", "._.DS_Store"] {
+                fs::write(from.join(f), "rewritten, longer").unwrap();
+            }
+        })),
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = with_lang(Lang::En, || {
+        cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl)
+    });
+    partly(&r);
+    assert_eq!(tree(&src), [".DS_Store", "._.DS_Store"], "{r:?}");
+    let said = r.warnings.join("\n");
+    assert!(said.contains("only system files are left"), "{said}");
+}
+
+#[test]
+fn system_files_and_anything_else_left_get_the_normal_text() {
+    let others: [fn(&Path); 3] = [
+        |src| fs::write(src.join("mine"), "1").unwrap(),
+        |src| fs::create_dir(src.join("empty")).unwrap(),
+        // a folder that only has the name
+        |src| fs::create_dir(src.join("desktop.ini")).unwrap(),
+    ];
+    for other in others {
+        let (_t, _, said) = said_after(Lang::En, move |src, _| {
+            fs::write(src.join(".DS_Store"), "1").unwrap();
+            other(src);
+        });
+        assert!(!said.contains("system files"), "{said}");
+        assert!(said.contains("new since the copy"), "{said}");
+    }
+}
+
+#[test]
+fn a_system_file_with_an_unconfirmed_copy_gets_the_normal_text() {
+    let (t, _, dst) = setup(&["d/.DS_Store", "d/f"]);
+    let src = t.path().join("src/d");
+    let rec = Arc::new(Recorder {
+        missed: vec![dst.join("d/.DS_Store")],
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = with_lang(Lang::En, || {
+        cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl)
+    });
+    let said = r.warnings.join("\n");
+    assert!(!said.contains("system files"), "{said}");
+    assert!(
+        said.contains("1 with an unconfirmed copy: d") && !said.contains("since the copy"),
+        "{said}"
+    );
+}
+
+#[test]
+fn each_reason_a_source_stayed_is_counted_and_named_the_worst_first() {
+    for (lang, head, parts) in [
+        (
+            Lang::Ko,
+            "원본 일부 정리 실패",
+            [
+                "삭제 실패 1개: ",
+                "복사본 확인 못함 1개: ",
+                "복사 뒤 바뀜 1개: ",
+                "복사 뒤 새로 생김 2개: ",
+            ],
+        ),
+        (
+            Lang::En,
+            "Could not clean up all of",
+            [
+                "1 could not be deleted: ",
+                "1 with an unconfirmed copy: ",
+                "1 changed since the copy: ",
+                "2 new since the copy: ",
+            ],
+        ),
+    ] {
+        let (t, _, dst) = setup(&["d/changed", "d/stuck", "d/unsure 한"]);
+        let src = t.path().join("src/d");
+        let from = src.clone();
+        let rec = Arc::new(Recorder {
+            missed: vec![dst.join("d/unsure 한")],
+            meanwhile: Some(Box::new(move || {
+                fs::write(from.join("changed"), "rewritten, longer").unwrap();
+                fs::write(from.join("x new"), "1").unwrap();
+                fs::write(from.join("y new"), "2").unwrap();
+            })),
+            ..Recorder::default()
+        });
+        let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+        let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+        let remove = |p: &Path| {
+            if name(p) == "stuck" {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                remove_entry(p)
+            }
+        };
+        let r = with_lang(lang, || {
+            with_disk(rec.clone(), || {
+                move_items_with_remove(std::slice::from_ref(&src), &dst, &mut ctl, &exdev, &remove)
+            })
+        });
+        partly(&r);
+        assert_eq!(
+            tree(&src),
+            ["changed", "stuck", "unsure 한", "x new", "y new"]
+        );
+        let said = r.warnings.last().unwrap();
+        assert!(said.contains(head), "{said}");
+        let at: Vec<usize> = parts
+            .iter()
+            .map(|p| said.find(p).unwrap_or_else(|| panic!("{p}: {said}")))
+            .collect();
+        assert!(at.is_sorted(), "{said}");
+        // one name each, so the line stays short
+        assert!(said.contains("x new") && !said.contains("y new"), "{said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_looked_into_is_not_called_new() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, src, _, r) = with_lang(Lang::En, || {
+        move_folder(|src, _| {
+            fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        })
+    });
+    fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    let said = r.warnings.join("\n");
+    assert!(said.contains("could not be deleted"), "{said}");
+    assert!(!said.contains("new since"), "{said}");
+}
+
+#[test]
+fn a_copy_the_flush_could_not_reach_is_named() {
+    let (_t, sources, _) = setup(&["it's 한", "b", "c"]);
+    let ko = with_lang(Lang::Ko, || missed_warning(&sources[..1])).unwrap();
+    assert!(ko.ends_with("it's 한") && !ko.contains('외'), "{ko}");
+    let ko = with_lang(Lang::Ko, || missed_warning(&sources)).unwrap();
+    assert!(ko.contains("3개") && ko.ends_with("it's 한 외 2개"), "{ko}");
+    let en = with_lang(Lang::En, || missed_warning(&sources)).unwrap();
+    assert!(
+        en.starts_with("3 copies") && en.ends_with("it's 한 and 2 more"),
+        "{en}"
+    );
 }

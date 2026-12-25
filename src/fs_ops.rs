@@ -2,7 +2,7 @@
 
 use crate::durable::{self, Disk, Unflushed};
 use crate::job_window::Mark;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -251,52 +251,176 @@ fn renamed(path: &Path, from: &Path, to: &Path) -> PathBuf {
     }
 }
 
-/// What stayed of a source after [`delete_copied`].
-struct Stayed {
-    /// Entries (folders only when empty), and the first of their names.
-    count: usize,
-    names: Vec<String>,
-    /// A delete failed (not: was refused because the entry is new or changed).
-    failed: bool,
+/// Why an entry of a source stayed; the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// An error: it could not be deleted, or not even be looked at.
+    NotDeleted,
+    /// Its copy is not what was written, or a flush could not reach it.
+    Unconfirmed,
+    Changed,
+    /// There is no copy of it.
+    New,
 }
 
-impl Stayed {
-    fn said(&self) -> String {
-        let more = if self.count > self.names.len() {
+impl Why {
+    const ALL: [Why; 4] = [Why::NotDeleted, Why::Unconfirmed, Why::Changed, Why::New];
+
+    fn said(self, count: usize, names: &str) -> String {
+        match self {
+            Why::NotDeleted => crate::tr!(
+                "삭제 실패 {count}개: {names}",
+                "{count} could not be deleted: {names}"
+            ),
+            Why::Unconfirmed => crate::tr!(
+                "복사본 확인 못함 {count}개: {names}",
+                "{count} with an unconfirmed copy: {names}"
+            ),
+            Why::Changed => crate::tr!(
+                "복사 뒤 바뀜 {count}개: {names}",
+                "{count} changed since the copy: {names}"
+            ),
+            Why::New => crate::tr!(
+                "복사 뒤 새로 생김 {count}개: {names}",
+                "{count} new since the copy: {names}"
+            ),
+        }
+    }
+}
+
+/// How many entries, and the first of their names.
+#[derive(Default)]
+struct Named {
+    count: usize,
+    names: Vec<String>,
+}
+
+impl Named {
+    const NAMES: usize = 3;
+
+    fn add(&mut self, name: &str) {
+        self.count += 1;
+        if self.names.len() < Self::NAMES {
+            self.names.push(name.to_string());
+        }
+    }
+
+    /// The first `at_most` names, `…` for the rest.
+    fn list(&self, at_most: usize) -> String {
+        let shown = &self.names[..self.names.len().min(at_most)];
+        let more = if self.count > shown.len() {
             ", …"
         } else {
             ""
         };
-        crate::tr!(
-            "{}개: {}{more}",
-            "{} item(s): {}{more}",
-            self.count,
-            self.names.join(", ")
-        )
+        format!("{}{more}", shown.join(", "))
     }
 }
 
-fn count_left(path: &Path, root: &Path, left: &mut Stayed) {
-    if is_real_dir(path)
-        && let Ok(entries) = fs::read_dir(path)
-    {
-        let mut entries = (entries.flatten())
-            .map(|e| crate::platform::join_exact(path, &e.file_name()))
-            .collect::<Vec<_>>();
-        if !entries.is_empty() {
-            entries.sort();
-            for e in entries {
-                count_left(&e, root, left);
-            }
-            return;
+/// What stayed of a source after [`delete_copied`]: entries (folders only
+/// when empty).
+#[derive(Default)]
+struct Stayed {
+    all: Named,
+    /// By [`Why::ALL`].
+    why: [Named; 4],
+    /// A delete failed (not: was refused because the entry is new or changed).
+    failed: bool,
+    /// Something is left that is not a new or changed [`system_file`].
+    other: bool,
+}
+
+impl Stayed {
+    /// Each reason with its count and names; one name each when there are
+    /// several reasons.
+    fn said(&self) -> String {
+        let several = self.why.iter().filter(|n| n.count > 0).count() > 1;
+        let at_most = if several { 1 } else { Named::NAMES };
+        let parts: Vec<String> = Why::ALL
+            .iter()
+            .zip(&self.why)
+            .filter(|(_, n)| n.count > 0)
+            .map(|(why, n)| why.said(n.count, &n.list(at_most)))
+            .collect();
+        // the source went away meanwhile
+        if parts.is_empty() {
+            return crate::i18n::t("0개", "nothing").to_string();
+        }
+        parts.join(" · ")
+    }
+
+    /// What is left of the folder is only what the system writes by itself.
+    fn only_system_files(&self) -> bool {
+        self.all.count > 0 && !self.failed && !self.other
+    }
+
+    /// The warning of a move about its source `src`.
+    fn warning(&self, src: &Path) -> String {
+        let folder = is_real_dir(src);
+        let src = crate::platform::shown(src);
+        if folder && self.only_system_files() {
+            let count = self.all.count;
+            let names = self.all.list(Named::NAMES);
+            return crate::tr!(
+                "{src}: 시스템이 만든 파일만 원본에 남김 (나머지는 옮김), {count}개: {names}",
+                "{src}: only system files are left in the source (the rest has been moved), {count}: {names}"
+            );
+        }
+        let what = self.said();
+        if self.failed {
+            crate::tr!(
+                "원본 일부 정리 실패: {src} (남음 {what})",
+                "Could not clean up all of {src} (left {what})"
+            )
+        } else {
+            crate::tr!(
+                "{src}: 원본에 남김, {what}",
+                "{src}: left in the source, {what}"
+            )
         }
     }
-    left.count += 1;
-    if left.names.len() < 3 {
-        let base = root.parent().unwrap_or(root);
-        let shown = below(base, path).unwrap_or_else(|| path.to_path_buf());
-        left.names.push(crate::platform::shown(&shown));
+}
+
+/// A file the system writes into folders on its own.
+fn system_file(path: &Path) -> bool {
+    const NAMES: [&str; 4] = [".ds_store", "._.ds_store", "thumbs.db", "desktop.ini"];
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| NAMES.iter().any(|s| n.eq_ignore_ascii_case(s)))
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// `why`: of the entries that were copied and stayed.
+fn count_left(path: &Path, root: &Path, why: &HashMap<&Path, Why>, left: &mut Stayed) {
+    let mut unreadable = false;
+    if is_real_dir(path) {
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                let mut entries = (entries.flatten())
+                    .map(|e| crate::platform::join_exact(path, &e.file_name()))
+                    .collect::<Vec<_>>();
+                if !entries.is_empty() {
+                    entries.sort();
+                    for e in entries {
+                        count_left(&e, root, why, left);
+                    }
+                    return;
+                }
+            }
+            Err(_) => unreadable = true,
+        }
     }
+    let why = match why.get(path) {
+        Some(why) => *why,
+        None if unreadable => Why::NotDeleted,
+        None => Why::New,
+    };
+    let base = root.parent().unwrap_or(root);
+    let shown = below(base, path).unwrap_or_else(|| path.to_path_buf());
+    let name = crate::platform::shown(&shown);
+    left.all.add(&name);
+    left.why[why as usize].add(&name);
+    left.other |= !matches!(why, Why::Changed | Why::New) || !system_file(path);
 }
 
 /// Delete the source `src` of a move, entry by entry: only what was copied,
@@ -309,12 +433,14 @@ fn delete_copied(
     copied: &[Copied],
     missed: &HashSet<PathBuf>,
     remove: &dyn Fn(&Path) -> io::Result<()>,
-) -> Result<(), Stayed> {
+) -> Result<(), Box<Stayed>> {
     let (mut kept, mut failed) = (false, false);
+    let mut why = HashMap::new();
     for c in copied {
         // never through a link that took the place of a folder
         if !folders_real(src, &c.src) {
             kept = true;
+            why.insert(c.src.as_path(), Why::Changed);
             continue;
         }
         let now = match fs::symlink_metadata(&c.src) {
@@ -322,6 +448,7 @@ fn delete_copied(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
                 kept = true;
+                why.insert(c.src.as_path(), Why::NotDeleted);
                 continue;
             }
         };
@@ -342,27 +469,31 @@ fn delete_copied(
         };
         if !same || !copy_there() {
             kept = true;
+            let reason = if same { Why::Unconfirmed } else { Why::Changed };
+            why.insert(c.src.as_path(), reason);
             continue;
         }
         match remove(&c.src) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => kept = true,
-            Err(_) => failed = true,
+            Err(_) => {
+                failed = true;
+                why.insert(c.src.as_path(), Why::NotDeleted);
+            }
         }
     }
     if !kept && !failed {
         return Ok(());
     }
     let mut left = Stayed {
-        count: 0,
-        names: Vec::new(),
         failed,
+        ..Stayed::default()
     };
     if exists(src) {
-        count_left(src, src, &mut left);
+        count_left(src, src, &why, &mut left);
     }
-    Err(left)
+    Err(Box::new(left))
 }
 
 impl Acc {
@@ -428,17 +559,23 @@ pub(crate) fn flush_written(
 /// is nothing to tell; a file that is there, or cannot even be looked at, may
 /// not be on the disk.
 pub(crate) fn missed_warning(missed: &[PathBuf]) -> Option<String> {
-    let there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
+    let mut there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
         Ok(m) => m.is_file(),
         Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
     });
-    let count = there.count();
-    (count > 0).then(|| {
-        crate::tr!(
-            "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함",
-            "{count} copies could not be opened to be written to the disk"
-        )
-    })
+    let first = crate::platform::shown(there.next()?);
+    let more = there.count();
+    if more == 0 {
+        return Some(crate::tr!(
+            "복사본을 열 수 없어 디스크에 쓰였는지 확인하지 못함: {first}",
+            "1 copy could not be opened to be written to the disk: {first}"
+        ));
+    }
+    let count = more + 1;
+    Some(crate::tr!(
+        "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함: {first} 외 {more}개",
+        "{count} copies could not be opened to be written to the disk: {first} and {more} more"
+    ))
 }
 
 /// Make everything written so far permanent. `Ok(false)`: a cancel during it.
@@ -487,19 +624,7 @@ fn settle_moves(ctl: &mut dyn OpControl, r: &Renamer, acc: &mut Acc) -> io::Resu
             // pair is recorded: the source is no longer whole.
             Err(left) => {
                 ctl.on_line(Mark::Failed, &p.src);
-                let src = crate::platform::shown(&p.src);
-                let what = left.said();
-                acc.warnings.push(if left.failed {
-                    crate::tr!(
-                        "원본 일부 정리 실패: {src} (남음 {what})",
-                        "Could not clean up all of {src} (left {what})"
-                    )
-                } else {
-                    crate::tr!(
-                        "{src}: 복사 뒤에 생기거나 바뀌어 원본에 남김, {what}",
-                        "{src}: new or changed since the copy, left in the source, {what}"
-                    )
-                });
+                acc.warnings.push(left.warning(&p.src));
                 acc.left.insert(p.top);
             }
         }
