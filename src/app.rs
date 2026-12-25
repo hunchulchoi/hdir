@@ -2538,6 +2538,9 @@ pub struct App {
     /// Ctrl+G turned hidden files on for the panel: the id of the load it
     /// started, whose failure turns them off again.
     goto_hidden: [Option<u64>; 2],
+    /// The load of each panel that is a move asked again after a reconnect:
+    /// if it fails, the folder shown is read again.
+    asked_again: [Option<u64>; 2],
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -3077,6 +3080,7 @@ impl App {
             zox_add_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             report_missing: None,
             goto_hidden: [None; 2],
+            asked_again: [None; 2],
             compare: None,
             dircmp: None,
             cleanup: None,
@@ -9453,26 +9457,48 @@ impl App {
         self.reload_panel(idx, None);
     }
 
-    /// Reload every panel showing a remote location (after a reconnect).
+    /// Reload every panel showing a remote location (after a reconnect). A
+    /// panel on its way somewhere is asked for that move again instead: a
+    /// reload of the folder still shown would take its place.
     fn reload_remote_panels(&mut self) {
         for i in 0..2 {
             if !self.panels[i].location.is_remote() {
                 continue;
             }
-            let pending = self.panels[i].loading.as_ref().map(|r| r.id);
-            match self.window_jump {
-                // a reload of the folder still shown would take the place of
-                // a window's jump on its way: the jump itself is asked again
-                Some((kind, jump)) if pending == Some(jump) => {
-                    let id = self.next_id();
-                    if let Some(req) = self.panels[i].begin_again(id) {
-                        self.window_jump = Some((kind, id));
-                        self.dispatch(i, req);
-                    }
-                }
-                _ => self.reload_panel(i, None),
+            // (the pending load is the latest one: an older move is gone)
+            let moving = self.panels[i]
+                .loading
+                .as_ref()
+                .filter(|r| r.kind != LoadKind::Reload)
+                .map(|r| r.id);
+            match moving {
+                Some(old) => self.ask_again(i, old),
+                None => self.reload_panel(i, None),
             }
         }
+    }
+
+    /// Ask for the pending move `old` of panel `idx` once more, under a new id
+    /// that whatever waits for that load now follows.
+    fn ask_again(&mut self, idx: usize, old: u64) {
+        let id = self.next_id();
+        let Some(req) = self.panels[idx].begin_again(id) else {
+            return;
+        };
+        if let Some((_, load)) = self.window_jump.as_mut().filter(|(_, l)| *l == old) {
+            *load = id;
+        }
+        if self.goto_hidden[idx] == Some(old) {
+            self.goto_hidden[idx] = Some(id);
+        }
+        if let Some((load, _)) = self.leaving[idx].as_mut().filter(|(l, _)| *l == old) {
+            *load = id;
+        }
+        self.cd_load_asked_again(idx, old, id);
+        self.asked_again[idx] = Some(id);
+        // not `dispatch`: the user did not move the panel again, so a
+        // connection asked for since may still take it
+        self.send_load(idx, req);
     }
 
     /// `:local` / picking "로컬": back to the last local directory.
@@ -14598,6 +14624,11 @@ impl App {
         if req.kind != LoadKind::Reload {
             self.note_panel_moved(idx);
         }
+        self.send_load(idx, req);
+    }
+
+    /// [`App::dispatch`] for a request that moves the panel nowhere new.
+    fn send_load(&mut self, idx: usize, req: LoadRequest) {
         let hidden = self.panels[idx].show_hidden;
         // Local panels use the loader's default reader; remote ones list over
         // ssh, archives from their entry list. A request may read from
@@ -14734,6 +14765,7 @@ impl App {
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
+                let again = self.asked_again[idx].take_if(|l| *l == id).is_some();
                 match kind {
                     _ if !failed => self.settle_left(idx, id),
                     Some(LoadKind::Reload) if !still_there => self.leave_removed(idx),
@@ -14744,6 +14776,11 @@ impl App {
                         self.reload_panel(idx, None);
                     }
                     _ => {}
+                }
+                // a move asked again after a reconnect failed: what is shown
+                // was read before the connection was lost
+                if again && failed && self.panels[idx].loading.is_none() {
+                    self.reload_panel(idx, None);
                 }
             }
         }
@@ -36854,6 +36891,165 @@ mod tests {
             assert_eq!(name_at(&app, 1), "deep.txt");
             assert!(app.du.is_none(), "the window closes as the move arrives");
             assert!(app.window_jump.is_none());
+        }
+
+        /// HDIR-377: Enter into `sub` on the server, its listing still on
+        /// its way; the id of that load.
+        fn enter_sub(app: &mut App) -> u64 {
+            press(app, KeyCode::Down);
+            press(app, KeyCode::Enter);
+            app.panels[1].loading.as_ref().expect("on its way").id
+        }
+
+        #[test]
+        fn a_reconnect_asks_for_a_pending_move_again() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            let old = enter_sub(&mut app);
+            app.reload_remote_panels();
+            let req = app.panels[1].loading.clone().expect("on its way");
+            assert_eq!(req.dir, PathBuf::from("/srv/data/sub"));
+            assert_eq!(req.kind, crate::panel::LoadKind::Enter);
+            assert_ne!(req.id, old);
+            drop(gate);
+            wait_remote(&mut app);
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert_eq!(names(&app, 1), vec!["..", "deep.txt"]);
+        }
+
+        #[test]
+        fn a_reconnect_asks_only_for_the_newest_move() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            press(&mut app, KeyCode::Backspace); // up, to /srv
+            let old = enter_sub(&mut app);
+            app.reload_remote_panels();
+            let req = app.panels[1].loading.clone().expect("on its way");
+            assert_eq!(req.dir, PathBuf::from("/srv/data/sub"));
+            assert_ne!(req.id, old);
+            drop(gate);
+            wait_remote(&mut app);
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            let up = all_cmds(&f)
+                .iter()
+                .filter(|c| c.starts_with("cd -- '/srv' "))
+                .count();
+            assert!(up <= 1, "the move up was asked again: {up}");
+        }
+
+        /// Meanwhile on the server: `sub` is gone, a file is new.
+        fn lose_sub(f: &FakeSsh) {
+            script(f, |a| {
+                let cmd = crate::testutil::remote_cmd(a)?;
+                let rest = cmd.strip_prefix("cd -- ")?;
+                match rest.split(" && ").next()?.trim_matches('\'') {
+                    "/srv/data/sub" => Some(CmdOutput {
+                        code: Some(1),
+                        stdout: Vec::new(),
+                        stderr: b"cd: no such directory\n".to_vec(),
+                    }),
+                    "/srv/data" => Some(out(0, "f\t5\t1700000000.0\t644\t\tnew.txt\0")),
+                    _ => None,
+                }
+            });
+        }
+
+        #[test]
+        fn a_move_asked_again_that_fails_reads_the_folder_shown_again() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            lose_sub(&f);
+            enter_sub(&mut app);
+            app.reload_remote_panels();
+            assert_eq!(
+                app.panels[1].loading.as_ref().map(|r| r.dir.clone()),
+                Some(PathBuf::from("/srv/data/sub"))
+            );
+            wait_remote(&mut app);
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+            assert_eq!(names(&app, 1), vec!["..", "new.txt"]);
+            assert!(app.panels[1].error.is_none(), "{:?}", app.panels[1].error);
+        }
+
+        #[test]
+        fn a_jump_asked_again_that_fails_reads_the_folder_shown_again() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            lose_sub(&f);
+            let old = enter_sub(&mut app);
+            app.window_jump = Some((crate::toolwin::Kind::DiskUsage, old));
+            app.reload_remote_panels();
+            wait_remote(&mut app);
+            assert_eq!(names(&app, 1), vec!["..", "new.txt"]);
+            assert!(app.panels[1].error.is_none(), "{:?}", app.panels[1].error);
+            assert!(app.window_jump.is_none());
+        }
+
+        #[test]
+        fn a_reconnect_reloads_a_panel_that_is_only_reloading() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            app.reload_panel(1, None);
+            let old = app.panels[1].loading.as_ref().map(|r| r.id);
+            app.reload_remote_panels();
+            let req = app.panels[1].loading.clone().expect("on its way");
+            assert_eq!(req.kind, crate::panel::LoadKind::Reload);
+            assert_eq!(req.dir, PathBuf::from("/srv/data"));
+            assert_ne!(Some(req.id), old);
+            assert!(app.asked_again[1].is_none());
+            drop(gate);
+            wait_remote(&mut app);
+        }
+
+        #[test]
+        fn what_follows_a_load_follows_the_move_asked_again() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            let old = enter_sub(&mut app);
+            app.goto_hidden[1] = Some(old);
+            let gone = crate::panel::Vanished {
+                name: "x".into(),
+                file: false,
+            };
+            app.leaving[1] = Some((old, gone));
+            app.reload_remote_panels();
+            let new = app.panels[1].loading.as_ref().map(|r| r.id);
+            assert_ne!(new, Some(old));
+            assert_eq!(app.goto_hidden[1], new);
+            assert_eq!(app.leaving[1].as_ref().map(|l| l.0), new);
+            drop(gate);
+            wait_remote(&mut app);
+        }
+
+        /// A `cd` typed after the move must not take the move asked again for
+        /// a newer one.
+        #[test]
+        fn a_waiting_cd_is_not_cancelled_by_a_move_asked_again() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            enter_sub(&mut app);
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            app.cd_wait = Duration::ZERO;
+            app.cd_lookup = Arc::new(move |_: &std::path::Path, _: &std::path::Path| {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                Err("lookup says no".to_string())
+            });
+            let cwd = app.panels[1].cwd.clone();
+            app.cd_to_path(cwd, PathBuf::from("x"));
+            assert!(app.cd_waiting());
+            app.reload_remote_panels();
+            release.send(()).unwrap();
+            app.cd_await_answer();
+            app.tick_cd();
+            assert_eq!(app.status.as_deref(), Some("lookup says no"));
+            drop(gate);
+            wait_remote(&mut app);
         }
 
         #[test]

@@ -306,6 +306,18 @@ impl App {
         }
     }
 
+    /// The load `old` of panel `idx` was asked again as `new`: the waiting
+    /// `cd` still counts it as older than itself.
+    pub(super) fn cd_load_asked_again(&mut self, idx: usize, old: u64, new: u64) {
+        if let Some(p) = self
+            .cd_pending
+            .as_mut()
+            .filter(|p| p.panel == idx && p.older == Some(old))
+        {
+            p.older = Some(new);
+        }
+    }
+
     pub(super) fn clear_cd_note(&mut self) {
         if self.status.as_deref() == Some(cd_waiting_note()) {
             self.status = None;
