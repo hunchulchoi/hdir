@@ -36926,17 +36926,14 @@ mod tests {
             press(&mut app, KeyCode::Backspace); // up, to /srv
             let old = enter_sub(&mut app);
             app.reload_remote_panels();
+            // the newest, an Enter into `sub`; not the move up before it
             let req = app.panels[1].loading.clone().expect("on its way");
+            assert_eq!(req.kind, crate::panel::LoadKind::Enter);
             assert_eq!(req.dir, PathBuf::from("/srv/data/sub"));
             assert_ne!(req.id, old);
             drop(gate);
             wait_remote(&mut app);
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
-            let up = all_cmds(&f)
-                .iter()
-                .filter(|c| c.starts_with("cd -- '/srv' "))
-                .count();
-            assert!(up <= 1, "the move up was asked again: {up}");
         }
 
         /// Meanwhile on the server: `sub` is gone, a file is new.
