@@ -2140,6 +2140,8 @@ pub struct App {
     ask_job: Option<JobId>,
     /// Quit was confirmed: no job starts any more.
     quitting: bool,
+    /// `--cwd-file` was given: the end waits for it to be written.
+    pub(crate) writes_cwd_file: bool,
     /// The quit question opened by a plain letter over a job question:
     /// until then every key but Esc/n is taken for typing and restarts it.
     quit_guard: Option<Instant>,
@@ -2855,6 +2857,7 @@ impl App {
             alias_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ask_job: None,
             quitting: false,
+            writes_cwd_file: false,
             quit_guard: None,
             esc_guard: None,
             quit_problems: Vec::new(),
@@ -7415,14 +7418,22 @@ impl App {
 
     /// Running, and no question about leaving is up.
     fn staying(&self) -> bool {
-        let cancel_all = matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })));
-        self.running && !self.quit_asking() && !self.quit_block.is_open() && !cancel_all
+        self.running
+            && !self.quit_asking()
+            && !self.quit_block.is_open()
+            && !self.cancel_all_asking()
+    }
+
+    /// "Cancel all and quit?" is open.
+    fn cancel_all_asking(&self) -> bool {
+        matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })))
     }
 
     /// The person is on the way out, so no job may start: "cancel all and
-    /// quit" waits for its jobs, or "end by force?" is up.
+    /// quit" is asked or waits for its jobs, or "end by force?" is up.
     fn leaving(&self) -> bool {
         self.quit_block.cancelling_all()
+            || self.cancel_all_asking()
             || matches!(
                 self.dialog,
                 Some((Dialog::Choice { .. }, PendingAction::Quit { .. }))
@@ -7722,7 +7733,8 @@ impl App {
             // wrapped here: a red question cuts a long line in the middle
             let room = self.question_width();
             let mut lines = vec![question.to_string()];
-            let secs = self.longest_quit_wait().as_secs();
+            // rounded up: it says "up to"
+            let secs = self.longest_quit_wait().as_millis().div_ceil(1000);
             if secs > 0 {
                 let line = crate::tr!(
                     "끝내기까지 최대 {secs}초 걸립니다",
@@ -7737,7 +7749,8 @@ impl App {
     }
 
     /// The waits of the quit steps that would have something to wait for,
-    /// added up: saving the ssh config, stopping the jobs, the uploads.
+    /// added up: saving the settings, `--cwd-file`, zoxide, saving the ssh
+    /// config, stopping the jobs, the uploads.
     fn longest_quit_wait(&self) -> Duration {
         let jobs = self.job.is_some()
             || self.pack.is_some()
@@ -7745,15 +7758,20 @@ impl App {
             || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
             || self.remote_deleting();
+        let ending = crate::startup::longest_end_wait(
+            self.config_dir.is_some(),
+            self.writes_cwd_file,
+            self.settings.dir_jump.update_zoxide,
+        );
         [
-            (self.server_ui.saving(), 10),
-            (jobs, 5),
-            (self.has_uploads(), FORCED_UPLOAD_WAIT.as_secs()),
+            (self.server_ui.saving(), crate::startup::SERVER_SAVE_WAIT),
+            (jobs, crate::startup::JOBS_WAIT),
+            (self.has_uploads(), FORCED_UPLOAD_WAIT),
         ]
         .into_iter()
-        .filter(|(waits, _)| *waits)
-        .map(|(_, secs)| Duration::from_secs(secs))
-        .sum()
+        .filter_map(|(waits, wait)| waits.then_some(wait))
+        .sum::<Duration>()
+            + ending
     }
 
     /// What quitting now would cut short, one line each; empty when nothing.
@@ -17005,7 +17023,7 @@ impl App {
         let Some(until) = self.quit_guard else {
             return false;
         };
-        if !self.quit_asking() {
+        if !self.quit_asking() && !self.cancel_all_asking() {
             self.quit_guard = None;
             return false;
         }
@@ -17697,11 +17715,15 @@ impl App {
                 self.quit_unless_refused(cd, ctx);
             }
             // not ended: what the question held back goes on
-            (PendingAction::Quit { .. }, _) => self.pump_queue(),
+            (PendingAction::Quit { .. }, _) => {
+                // (the wish to cancel all went with the answer)
+                self.quit_block.forget_cancel_all();
+                self.pump_queue();
+            }
             (PendingAction::CancelAllQuit { cd, ctx }, DialogResult::Chosen(0)) => {
                 self.cancel_all_and_quit(cd, ctx);
             }
-            (PendingAction::CancelAllQuit { .. }, _) => {}
+            (PendingAction::CancelAllQuit { .. }, _) => self.pump_queue(),
             (PendingAction::Update(job), DialogResult::Confirmed) => {
                 if self.quit_cuts_short() {
                     self.refuse_update();
