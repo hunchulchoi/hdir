@@ -65,6 +65,7 @@ pub mod git_discard;
 pub mod git_do;
 pub mod git_forms;
 pub mod git_lists;
+pub mod git_push;
 pub mod git_run;
 pub mod git_stash;
 pub mod git_switch;
