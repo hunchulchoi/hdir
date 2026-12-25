@@ -15,7 +15,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::failure_log::{self, Entry, Report, Snapshot};
@@ -491,49 +490,33 @@ fn notices(pane: &FailPane, off: bool, now: Instant) -> Vec<String> {
     out
 }
 
-/// The keys, most important first, as many as `width` columns hold.
+/// The keys, as many as `width` columns hold.
 pub fn hint(width: usize, inside: bool) -> String {
-    let mut items: Vec<(&str, &str)> = if inside {
+    let items = if inside {
         vec![
-            ("Esc", t("위로", "up")),
-            ("y", t("복사", "copy")),
-            ("f", t("전체", "full")),
-            ("↑↓ PgDn", t("스크롤", "scroll")),
+            (1, "y", t("복사", "copy")),
+            (2, "f", t("전체", "full")),
+            (3, "↑↓ PgDn", t("스크롤", "scroll")),
+            (0, "Esc", t("위로", "up")),
         ]
     } else {
         vec![
-            ("Esc", t("닫기", "close")),
-            ("Enter", t("보기", "view")),
-            ("f", t("전체", "full")),
-            ("/", t("거르기", "filter")),
-            ("y", t("복사", "copy")),
-            ("Y", t("모두 복사", "copy all")),
-            ("c", t("비우기", "clear")),
-            ("F8", t("지우기", "remove")),
-            ("r", t("새로고침", "refresh")),
+            (2, "Enter", t("보기", "view")),
+            (6, "f", t("전체", "full")),
+            (3, "/", t("거르기", "filter")),
+            (4, "y", t("복사", "copy")),
+            (7, "Y", t("전부", "all")),
+            // (F8 and Delete too, but not every terminal sends F keys)
+            (1, "d", t("지우기", "remove")),
+            (5, "c", t("비우기", "clear")),
+            (8, "r", t("새로고침", "refresh")),
+            (0, "Esc", t("닫기", "close")),
         ]
     };
-    loop {
-        let join = |sep: &str, glue: &str| {
-            let mut shown = items.clone();
-            // leaving comes last on the screen
-            shown.sort_by_key(|(k, _)| *k == "Esc");
-            shown
-                .iter()
-                .map(|(k, what)| format!("{k}{glue}{what}"))
-                .collect::<Vec<_>>()
-                .join(sep)
-        };
-        for s in [join(" · ", " "), join(" ", ":")] {
-            if s.width() <= width {
-                return s;
-            }
-        }
-        if items.len() == 1 {
-            return fit_width(&join(" ", ":"), width);
-        }
-        items.pop();
-    }
+    let items: Vec<_> = (items.into_iter())
+        .map(|(rank, key, what)| (rank, key.to_string(), what))
+        .collect();
+    crate::toolwin::hint_line(&items, width, true)
 }
 
 /// Ends the count of a worker however it ends.

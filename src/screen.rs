@@ -997,10 +997,10 @@ pub(crate) fn pane_section() -> Section {
             ),
         ),
         (
-            "y Y c r F8",
+            "y Y d c r",
             t(
-                "실패 기록: 복사·전부·비움·다시·삭제",
-                "failure log: copy, all, clear, reread, del",
+                "실패 기록: 복사·전부·지움·비움·다시",
+                "failure log: copy, all, del, clear, reread",
             ),
         ),
         (
