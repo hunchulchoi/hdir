@@ -9453,8 +9453,21 @@ impl App {
     /// Reload every panel showing a remote location (after a reconnect).
     fn reload_remote_panels(&mut self) {
         for i in 0..2 {
-            if self.panels[i].location.is_remote() {
-                self.reload_panel(i, None);
+            if !self.panels[i].location.is_remote() {
+                continue;
+            }
+            let pending = self.panels[i].loading.as_ref().map(|r| r.id);
+            match self.window_jump {
+                // a reload of the folder still shown would take the place of
+                // a window's jump on its way: the jump itself is asked again
+                Some((kind, jump)) if pending == Some(jump) => {
+                    let id = self.next_id();
+                    if let Some(req) = self.panels[i].begin_again(id) {
+                        self.window_jump = Some((kind, id));
+                        self.dispatch(i, req);
+                    }
+                }
+                _ => self.reload_panel(i, None),
             }
         }
     }
@@ -36804,6 +36817,49 @@ mod tests {
             assert!(app.panels[1].location.session().unwrap().is_alive());
             assert!(app.panels[1].error.is_none(), "{:?}", app.panels[1].error);
             assert_eq!(names(&app, 1)[1], "sub");
+        }
+
+        /// HDIR-358: a reconnect reads the server's panels again while the
+        /// disk usage window's jump is still on its way.
+        #[test]
+        fn a_reload_by_a_reconnect_keeps_the_disk_usage_jump() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let counted = |app: &mut App| {
+                let start = Instant::now();
+                while app.du.as_ref().is_some_and(|d| d.running()) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "du timed out");
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            app.panel_action(crate::keymap::Action::DiskUsage);
+            counted(&mut app);
+            // into `sub`, so that the jump leaves the folder the panel shows
+            press(&mut app, KeyCode::Home);
+            for _ in 0..3 {
+                let at = app.du.as_ref().and_then(|d| d.selected());
+                if at.is_some_and(|r| r.name == "sub") {
+                    break;
+                }
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            counted(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            press(&mut app, KeyCode::Char('o'));
+            assert!(app.window_jump.is_some(), "the panel is reading");
+            app.reload_remote_panels();
+            assert_eq!(
+                app.window_jump.map(|(_, id)| id),
+                app.panels[1].loading.as_ref().map(|r| r.id)
+            );
+            drop(gate);
+            wait_remote(&mut app);
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert_eq!(name_at(&app, 1), "deep.txt");
+            assert!(app.du.is_none(), "the window closes as the move arrives");
+            assert!(app.window_jump.is_none());
         }
 
         #[test]
