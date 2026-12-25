@@ -1127,7 +1127,12 @@ impl Panel {
     pub fn begin_again(&mut self, id: u64) -> Option<LoadRequest> {
         let req = self.loading.as_mut()?;
         req.id = id;
-        Some(req.clone())
+        let req = req.clone();
+        // as any other request: a removal seen meanwhile waits for this one
+        if let Some(removed) = self.removed.as_mut() {
+            removed.load.get_or_insert(id);
+        }
+        Some(req)
     }
 
     /// A load the user should see (the title and status say "Loading…").
