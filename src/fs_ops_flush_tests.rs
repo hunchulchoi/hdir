@@ -6,34 +6,34 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(crate) type Log = Arc<Mutex<Vec<String>>>;
 
 fn name(p: &Path) -> String {
     p.file_name().unwrap().to_string_lossy().into_owned()
 }
 
 #[derive(Default)]
-struct Recorder {
-    log: Log,
+pub(crate) struct Recorder {
+    pub(crate) log: Log,
     /// Files a batch of a move takes; 0: as many as the real one.
-    batch: usize,
-    fail: bool,
+    pub(crate) batch: usize,
+    pub(crate) fail: bool,
     /// Set this and wait to be told to stop: a flush that takes long.
-    hang: Option<Arc<AtomicBool>>,
+    pub(crate) hang: Option<Arc<AtomicBool>>,
     /// What another program does while the flush runs: after the copies,
     /// before any delete.
-    meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     /// Reported by the flush as not flushed.
-    missed: Vec<PathBuf>,
+    pub(crate) missed: Vec<PathBuf>,
     /// See [`Disk::within`]; 0: as many as the real one.
-    within: usize,
+    pub(crate) within: usize,
 }
 
 impl Recorder {
     fn say(&self, line: String) {
         self.log.lock().unwrap().push(line);
     }
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
 }
@@ -662,7 +662,7 @@ fn a_huge_folder_is_flushed_on_the_way_and_deleted_at_its_end() {
     let (t, _, dst) = setup(&["d/1", "d/2", "d/3", "d/4", "d/5"]);
     let src = t.path().join("src/d");
     let rec = Arc::new(Recorder {
-        within: 2,
+        within: 4, // files and folders
         ..Recorder::default()
     });
     let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
@@ -725,4 +725,25 @@ fn a_flush_that_fails_is_said_in_the_report_and_the_job_window() {
     let r = with_disk(rec, || copy_items(&sources, &dst, &mut ctl));
     assert!(r.not_on_disk, "{r:?}");
     assert_eq!(ctl.0, [(Mark::Unsure, dst.clone())]);
+}
+
+#[test]
+fn a_tree_of_empty_folders_is_flushed_on_the_way() {
+    let (t, _, dst) = setup(&[]);
+    let src = t.path().join("src/d");
+    for n in 0..9 {
+        fs::create_dir_all(src.join(n.to_string())).unwrap();
+    }
+    let rec = Arc::new(Recorder {
+        within: 4,
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    let lines = order(&rec);
+    let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
+    // each folder is held with the one it is in, so of d and d/0..d/8 the cap
+    // of 4 is reached at d/1, d/4 and d/7; the end flushes what is left
+    assert_eq!(settles, 4, "{lines:?}");
 }

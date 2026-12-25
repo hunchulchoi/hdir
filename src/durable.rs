@@ -51,6 +51,11 @@ impl Unflushed {
         self.files.is_empty() && self.dirs.is_empty()
     }
 
+    /// What the list holds, for its cap: files and folders.
+    pub fn len(&self) -> usize {
+        self.files.len() + self.dirs.len()
+    }
+
     /// `path` is a new entry (file, folder or link): its folder has to be
     /// flushed.
     pub fn entry(&mut self, path: &Path) {
@@ -219,6 +224,41 @@ fn open_to_flush(path: &Path) -> io::Result<Option<File>> {
         // under a file now: a folder copy that was rolled back
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A file another program wrote (tar, scp, rsync), opened to be handed to
+/// [`Disk::written`]. `None`: not one that can be opened.
+#[cfg(unix)]
+pub fn open_written(path: &Path) -> io::Result<Option<File>> {
+    open_to_flush(path)
+}
+
+/// Windows flushes only what is open for writing: a read-only file loses the
+/// attribute for the moment of the open.
+#[cfg(windows)]
+pub fn open_written(path: &Path) -> io::Result<Option<File>> {
+    let open = || std::fs::OpenOptions::new().write(true).open(path);
+    let opened = match open() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let shut = std::fs::symlink_metadata(path)?.permissions();
+            if !shut.readonly() {
+                return Ok(None);
+            }
+            let mut writable = shut.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(path, writable)?;
+            let opened = open();
+            std::fs::set_permissions(path, shut)?;
+            opened
+        }
+        other => other,
+    };
+    match opened {
+        Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
         Err(e) => Err(e),
     }

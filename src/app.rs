@@ -2744,6 +2744,10 @@ fn quit_report(report: &OpReport, kind: JobKind) -> (Vec<String>, bool) {
             && report.partial == 0
             && crate::job::delete_counts(report).1 == 0;
     }
+    // some sources are still where they were
+    if kind == JobKind::Move && report.partial > 0 {
+        clean = false;
+    }
     if let OpOutcome::Failed(msg) = &report.outcome {
         clean = false;
         lines.push(crate::tr!(
@@ -21295,6 +21299,19 @@ mod tests {
                 quit_report(&report(OpOutcome::Cancelled, &["note"]), JobKind::Copy);
             assert!(clean, "a cancelled job with a harmless note is no error");
             assert_eq!(lines, ["note"]);
+        }
+
+        #[test]
+        fn a_move_that_left_items_behind_is_no_clean_end() {
+            let report = |outcome| OpReport {
+                outcome,
+                partial: 1,
+                ..OpReport::failed("")
+            };
+            for outcome in [OpOutcome::Done, OpOutcome::Cancelled] {
+                let (_, clean) = quit_report(&report(outcome), JobKind::Move);
+                assert!(!clean);
+            }
         }
 
         #[test]
