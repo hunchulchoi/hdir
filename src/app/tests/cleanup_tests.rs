@@ -525,7 +525,10 @@ fn esc_while_deleting_only_closes_the_view_and_the_move_goes_on() {
 fn the_help_says_that_esc_leaves_the_move_going() {
     for (lang, want) in [(Lang::Ko, "옮기기는 계속"), (Lang::En, "move goes on")] {
         with_lang(lang, || {
-            let text = format!("{:?}", crate::screen::cleanup_section().rows);
+            let text = format!(
+                "{:?}",
+                crate::screen::cleanup_section(&crate::leader::Leader::default()).rows
+            );
             assert!(text.contains(want), "{text}");
         });
     }
@@ -865,14 +868,20 @@ fn a_running_job_refuses_the_delete() {
 #[test]
 fn the_help_tells_the_keys_in_both_languages() {
     with_lang(Lang::Ko, || {
-        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section()]).join("\n");
+        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section(
+            &crate::leader::Leader::default(),
+        )])
+        .join("\n");
         assert!(
             text.contains("다운로드 정리") && text.contains("F8"),
             "{text}"
         );
     });
     with_lang(Lang::En, || {
-        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section()]).join("\n");
+        let text = crate::help_table::to_lines(&[crate::screen::cleanup_section(
+            &crate::leader::Leader::default(),
+        )])
+        .join("\n");
         assert!(text.contains("Clean up Downloads"), "{text}");
     });
     let km = crate::keymap::Keymap::preset("mdir").unwrap();

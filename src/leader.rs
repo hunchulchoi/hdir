@@ -7,7 +7,7 @@
 
 use crate::help_table::{Row, Section};
 use crate::i18n::t;
-use crate::keymap::{Action, Context, Keymap, KeysConfig};
+use crate::keymap::{Action, Context, Keymap, KeysConfig, Preset};
 use crate::leader_table::Band;
 use crate::panel::SortKey;
 use ratatui::layout::Rect;
@@ -864,6 +864,63 @@ fn panel_menu() -> Group {
     ])
 }
 
+/// The entries `preset = "vim"` gives another key, so that the letters of
+/// its panel keys are free for them (HDIR-383): `(mdir, vim)`.
+const VIM_REKEYED: [(char, char); 7] = [
+    ('c', ':'),
+    ('t', 'T'),
+    ('y', 'Y'),
+    ('a', 'A'),
+    ('e', 'V'),
+    ('v', 'z'),
+    ('r', 'R'),
+];
+
+/// The vim panel letters that do what an F-key digit does: `(letter, digit)`.
+const VIM_LETTERS: [(char, char); 7] = [
+    ('y', '5'),
+    ('m', '6'),
+    ('d', '8'),
+    ('r', '2'),
+    ('a', '7'),
+    ('e', '4'),
+    ('v', '3'),
+];
+
+/// The submenus that moved: the old letter, what it is now, the submenu's
+/// name and its new letter.
+const VIM_MOVED_GROUPS: [(char, &str, &str, char); 3] = [
+    ('e', "edit", "select", 'V'),
+    ('v', "view", "view", 'z'),
+    ('r', "rename", "remote", 'R'),
+];
+
+/// The panel menu of `preset = "vim"`: [`panel_menu`] with the letters of the
+/// vim panel keys, so that `\ y` and `y` are the same.
+fn vim_panel_menu() -> Group {
+    let mut menu = panel_menu();
+    // the monitor is in the tools too (`x m`)
+    menu.remove('m');
+    for (from, to) in VIM_REKEYED {
+        if let Some(item) = menu.get_mut(from) {
+            item.key = to;
+        }
+    }
+    let letters: Vec<Item> = VIM_LETTERS
+        .iter()
+        .filter_map(|&(key, digit)| {
+            menu.get(digit).map(|item| Item {
+                key,
+                fkey: false,
+                ..item.clone()
+            })
+        })
+        .collect();
+    let after_digits = menu.items.iter().take_while(|i| i.fkey).count();
+    menu.items.splice(after_digits..after_digits, letters);
+    menu
+}
+
 fn trash_menu() -> Group {
     use Action as A;
     root(vec![
@@ -1122,6 +1179,15 @@ impl Leader {
             Context::Locations => Some(locations_menu()),
             _ => None,
         }
+    }
+
+    /// The built-in menus of a preset: only the panel's differs.
+    pub fn for_preset(preset: Preset) -> Leader {
+        let mut leader = Leader::default();
+        if preset == Preset::Vim {
+            leader.panel = vim_panel_menu();
+        }
+        leader
     }
 
     /// The menu of a context (also what a context's command candidates are
@@ -1538,7 +1604,8 @@ fn check_leader_keys(l: &Leader, km: &Keymap, warns: &mut Vec<String>) {
 /// offending entry is ignored.
 pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
     let mut warns = Vec::new();
-    let mut l = Leader::default();
+    let preset = Preset::of(cfg.preset.as_deref());
+    let mut l = Leader::for_preset(preset);
     if let Some(v) = &cfg.leader_key
         && let Some(keys) = parse_keys(v, "leader_key", &mut warns)
     {
@@ -1574,7 +1641,31 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
             continue;
         };
         let keys = l.keys.clone();
+        // entries written for the menu before the letters moved (HDIR-383)
+        let moved: Vec<_> = VIM_MOVED_GROUPS
+            .iter()
+            .filter(|(key, ..)| {
+                preset == Preset::Vim
+                    && ctx == Context::Panel
+                    && !keys.contains(key)
+                    && table
+                        .get(&key.to_string())
+                        .is_some_and(toml::Value::is_table)
+            })
+            .map(|&group| (group, l.panel.get(group.0).cloned()))
+            .collect();
         apply(l.menu_mut(ctx), table, name, ctx, &keys, &mut warns);
+        for ((key, now, group, at), before) in moved {
+            // a table that leaves no entry must not take the command with it
+            if let Some(item) = before
+                && l.panel.get(key).is_none()
+            {
+                l.panel.put(item);
+            }
+            warns.push(format!(
+                "[{name}.{key}] is a group in your settings; with preset vim `{key}` is {now}, and the {group} group is at `{at}`"
+            ));
+        }
     }
     (l, warns)
 }
@@ -1824,10 +1915,10 @@ mod tests {
 
     #[test]
     fn default_menu_keys_are_unique_at_every_level_and_never_a_leader_key() {
-        for (ctx, _) in MENUS {
-            let g = Leader::default_menu(ctx).unwrap();
+        for (leader, (ctx, _)) in both_presets().iter().flat_map(|l| MENUS.map(|m| (l, m))) {
+            let g = leader.menu_for(ctx).unwrap();
             assert!(!g.items.is_empty(), "{ctx:?}");
-            let mut stack = vec![&g];
+            let mut stack = vec![g];
             while let Some(g) = stack.pop() {
                 let keys: HashSet<char> = g.items.iter().map(|i| i.key).collect();
                 assert_eq!(keys.len(), g.items.len(), "{ctx:?} {:?}", g.title);
@@ -1855,6 +1946,289 @@ mod tests {
                     assert!(!c.label().is_empty());
                 }
             });
+        }
+    }
+
+    /// Every entry of a menu, submenus included, by its path, in menu order.
+    fn entries(g: &Group) -> Vec<(String, Option<Cmd>)> {
+        let mut out = Vec::new();
+        for it in &g.items {
+            match &it.node {
+                Node::Cmd(c) => out.push((it.key.to_string(), Some(*c))),
+                Node::Group(sub) => {
+                    out.push((it.key.to_string(), None));
+                    out.extend(
+                        entries(sub)
+                            .into_iter()
+                            .map(|(path, c)| (format!("{}{path}", it.key), c)),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The default (`mdir`) panel menu, entry by entry: a change to it is a
+    /// change to what every `mdir` user presses.
+    #[test]
+    fn the_mdir_panel_menu_is_pinned() {
+        use Action as A;
+        let act = |path: &str, a: Action| (path.to_string(), Some(Cmd::Action(a)));
+        let run = |path: &str, c: Cmd| (path.to_string(), Some(c));
+        let sub = |path: &str| (path.to_string(), None);
+        let want = vec![
+            act("1", A::Help),
+            act("2", A::Rename),
+            act("3", A::View),
+            act("4", A::Edit),
+            act("5", A::Copy),
+            act("6", A::Move),
+            act("7", A::Mkdir),
+            act("8", A::Delete),
+            act("9", A::Menu),
+            act("0", A::Quit),
+            act("/", A::FindFiles),
+            act("f", A::Filter),
+            act("j", A::FileJump),
+            act("p", A::CommandPalette),
+            act("c", A::CommandLine),
+            act("!", A::Subshell),
+            act("u", A::Undo),
+            act("i", A::Properties),
+            act("o", A::OpenWith),
+            act("y", A::CopyPathMenu),
+            act("n", A::MultiRename),
+            act("t", A::TrashView),
+            act("m", A::Monitor),
+            act("a", A::Aliases),
+            act("?", A::Help),
+            act("w", A::JobList),
+            act("D", A::DeletePermanent),
+            act("U", A::Update),
+            act("Q", A::QuitNoCd),
+            sub("s"),
+            run("sn", Cmd::Sort(SortKey::Name)),
+            run("ss", Cmd::Sort(SortKey::Size)),
+            run("sd", Cmd::Sort(SortKey::Time)),
+            run("se", Cmd::Sort(SortKey::Ext)),
+            run("sr", Cmd::SortReverse),
+            sub("e"),
+            act("ea", A::SelectAll),
+            act("e+", A::SelectPattern),
+            act("e-", A::UnselectPattern),
+            act("e*", A::InvertSelect),
+            act("ex", A::SelectSameExt),
+            act("eu", A::UnselectSameExt),
+            sub("v"),
+            act("vq", A::QuickView),
+            act("vt", A::ThirdColumn),
+            act("vp", A::PanelCount),
+            act("vc", A::CycleColumns),
+            act("vh", A::ToggleHidden),
+            act("vm", A::ToggleMode),
+            sub("g"),
+            act("gg", A::GoToPath),
+            act("gh", A::GoHome),
+            act("gr", A::History),
+            act("gf", A::Favorites),
+            act("gt", A::Tree),
+            act("gz", A::DirJump),
+            act("gd", A::Locations),
+            act("go", A::ShowFolder),
+            act("g1", A::Hotlist1),
+            act("g2", A::Hotlist2),
+            act("g3", A::Hotlist3),
+            act("g4", A::Hotlist4),
+            act("g5", A::Hotlist5),
+            act("g6", A::Hotlist6),
+            act("g7", A::Hotlist7),
+            act("g8", A::Hotlist8),
+            act("g9", A::Hotlist9),
+            sub("x"),
+            act("xm", A::Monitor),
+            act("xd", A::DiskUsage),
+            act("xj", A::CleanDownloads),
+            act("xb", A::SystemMonitor),
+            act("xk", A::Docker),
+            act("xu", A::Services),
+            act("xa", A::Packages),
+            act("xe", A::Cron),
+            act("xg", A::Git),
+            act("xh", A::FailureLog),
+            act("xl", A::FollowLog),
+            act("xc", A::CompareFiles),
+            act("xr", A::CompareDirs),
+            act("xs", A::Checksum),
+            act("xv", A::CompareChecksum),
+            act("xp", A::Pack),
+            act("xi", A::OpenIde),
+            act("xt", A::OpenTerminal),
+            act("xx", A::ToggleExec),
+            act("xy", A::MakeSymlink),
+            act("xn", A::NewFile),
+            act("xf", A::CleanFolder),
+            act("xo", A::Chmod),
+            act("xw", A::Chown),
+            sub("r"),
+            act("rl", A::ConnectLeft),
+            act("rr", A::ConnectRight),
+        ];
+        assert_eq!(entries(&panel()), want);
+        let (built, _) = build_both("[keys]\npreset = \"mdir\"\n");
+        assert_eq!(built, Leader::default());
+    }
+
+    /// The vim panel menu is the `mdir` one with these letters changed and
+    /// nothing else; the other windows' menus are the same.
+    #[test]
+    fn the_vim_menu_differs_only_in_the_listed_letters() {
+        use Action as A;
+        let mdir = Leader::default();
+        let vim = Leader::for_preset(Preset::Vim);
+        let moved = [
+            ('c', ':'),
+            ('t', 'T'),
+            ('y', 'Y'),
+            ('a', 'A'),
+            ('e', 'V'),
+            ('v', 'z'),
+            ('r', 'R'),
+        ];
+        for old in mdir.panel.items.iter().filter(|i| i.key != 'm') {
+            let key = (moved.iter())
+                .find(|(from, _)| *from == old.key)
+                .map_or(old.key, |(_, to)| *to);
+            let new = vim.panel.get(key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!((&new.node, &new.label), (&old.node, &old.label), "{key}");
+        }
+        for (key, a) in [
+            ('y', A::Copy),
+            ('m', A::Move),
+            ('d', A::Delete),
+            ('r', A::Rename),
+            ('a', A::Mkdir),
+            ('e', A::Edit),
+            ('v', A::View),
+        ] {
+            let item = vim.panel.get(key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!(item.node, Node::Cmd(Cmd::Action(a)), "{key}");
+            assert!(!item.fkey, "{key}: a letter, not an F key");
+        }
+        // one gone (the monitor), seven added
+        assert_eq!(vim.panel.items.len(), mdir.panel.items.len() + 6);
+        assert_eq!(vim.panel.get('q'), None);
+        assert_eq!(
+            Leader {
+                panel: mdir.panel.clone(),
+                ..vim
+            },
+            mdir
+        );
+    }
+
+    #[test]
+    fn every_command_of_the_mdir_menu_is_in_the_vim_menu() {
+        let vim = Leader::for_preset(Preset::Vim).panel;
+        for (path, c) in entries(&panel()) {
+            if let Some(c) = c {
+                assert!(vim.path_to(c).is_some(), "{path}: {c:?}");
+            }
+        }
+    }
+
+    /// `\ y` and `y` are the same. The two exceptions move the cursor as
+    /// plain keys, which the menu has no use for: it keeps `j` (jump to a
+    /// file) and `g` (the go group).
+    #[test]
+    fn a_vim_panel_letter_in_the_menu_does_what_the_plain_key_does() {
+        let menu = Leader::for_preset(Preset::Vim).panel;
+        let mut same = String::new();
+        let mut different = String::new();
+        for (action, keys) in crate::keymap::VIM_PANEL {
+            for key in *keys {
+                let mut chars = key.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    continue;
+                };
+                let Some(item) = menu.get(c) else { continue };
+                if item.node == Node::Cmd(Cmd::Action(*action)) {
+                    same.push(c);
+                } else {
+                    different.push(c);
+                }
+            }
+        }
+        assert_eq!(different, "jg");
+        for c in "ymdraevTu?:".chars() {
+            assert!(same.contains(c), "{c}: {same}");
+        }
+    }
+
+    #[test]
+    fn the_preset_is_read_as_the_keymap_reads_it() {
+        let vim = Leader::for_preset(Preset::Vim).panel;
+        for name in ["vim", "VIM", "Vim"] {
+            let (l, w) = build_both(&format!("[keys]\npreset = \"{name}\"\n"));
+            assert_eq!(l.panel, vim, "{name}");
+            assert!(w.is_empty(), "{name}: {w:?}");
+        }
+        for name in ["mdir", "emacs", ""] {
+            let (l, _) = build_both(&format!("[keys]\npreset = \"{name}\"\n"));
+            assert_eq!(l.panel, panel(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_leader_key_that_is_a_vim_menu_key_warns() {
+        let (_, w) = build_both("[keys]\npreset = \"vim\"\nleader_key = \"V\"\n");
+        assert!(w.iter().any(|w| w.contains("leader_key 'V'")), "{w:?}");
+    }
+
+    #[test]
+    fn a_table_for_an_old_group_letter_is_obeyed_and_warns_with_the_new_letter() {
+        for (old, now, group, new) in [
+            ('e', "edit", "select", 'V'),
+            ('v', "view", "view", 'z'),
+            ('r', "rename", "remote", 'R'),
+        ] {
+            let src = format!("[keys]\npreset = \"vim\"\n[keys.leader]\n{old}.k = \"undo\"\n");
+            let (l, w) = build_both(&src);
+            assert_eq!(
+                cmd_at(&l, Context::Panel, &format!("{old}k")),
+                Some(Cmd::Action(Action::Undo))
+            );
+            assert_eq!(l.panel.at(&[old]).unwrap().items.len(), 1, "{old}");
+            // nothing of theirs is moved
+            assert_eq!(cmd_at(&l, Context::Panel, &format!("{new}k")), None);
+            assert_eq!(
+                w,
+                [format!(
+                    "[keys.leader.{old}] is a group in your settings; with preset vim `{old}` is {now}, and the {group} group is at `{new}`"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_that_leaves_no_entry_does_not_take_the_vim_command_away() {
+        let (l, w) = build_both("[keys]\npreset = \"vim\"\n[keys.leader.e]\na = \"none\"\n");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "e"),
+            Some(Cmd::Action(Action::Edit))
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn the_old_group_letters_do_not_warn_in_mdir_or_without_a_table() {
+        for src in [
+            "[keys.leader]\ne.q = \"undo\"\nv.q = \"undo\"\nr.q = \"undo\"\n",
+            "[keys]\npreset = \"vim\"\n[keys.leader]\ne = \"undo\"\nv = \"none\"\n",
+            "[keys]\npreset = \"vim\"\n[keys.leader]\nV.q = \"undo\"\n",
+            "[keys]\npreset = \"vim\"\n[keys.leader_docker.e]\nq = \"f2\"\n",
+        ] {
+            let (_, w) = build_both(src);
+            assert!(w.is_empty(), "{src}: {w:?}");
         }
     }
 
@@ -2410,14 +2784,21 @@ mod tests {
         cells(nav, root, '\\', Rect::new(0, 0, nav.screen.0, nav.screen.1))
     }
 
-    /// Every menu and submenu of the defaults.
+    /// Both presets' built-in menus.
+    fn both_presets() -> [Leader; 2] {
+        [Preset::Mdir, Preset::Vim].map(Leader::for_preset)
+    }
+
+    /// Every menu and submenu of the defaults, in both presets.
     fn every_group(f: &mut dyn FnMut(Context, &Group, Vec<char>)) {
-        for (ctx, _) in MENUS {
-            let root = Leader::default_menu(ctx).unwrap();
-            f(ctx, &root, Vec::new());
-            for it in &root.items {
-                if matches!(it.node, Node::Group(_)) {
-                    f(ctx, &root, vec![it.key]);
+        for leader in both_presets() {
+            for (ctx, _) in MENUS {
+                let root = leader.menu_for(ctx).unwrap();
+                f(ctx, root, Vec::new());
+                for it in &root.items {
+                    if matches!(it.node, Node::Group(_)) {
+                        f(ctx, root, vec![it.key]);
+                    }
                 }
             }
         }
@@ -3131,8 +3512,9 @@ mod tests {
     fn every_action_behind_f_alt_or_ctrl_keys_only_is_in_the_menu() {
         for preset in ["mdir", "vim"] {
             let km = Keymap::preset(preset).unwrap();
+            let leader = Leader::for_preset(Preset::of(Some(preset)));
             for (ctx, table) in SCREENS {
-                let menu = Leader::default_menu(ctx);
+                let menu = leader.menu_for(ctx).cloned();
                 let mut missing = Vec::new();
                 for (_, a) in km.bindings(table) {
                     // a screen reading another's table handles only a part
@@ -3493,11 +3875,11 @@ d = "none"
     #[test]
     fn every_entry_is_on_screen_at_80x24_and_60x18() {
         use crate::i18n::{Lang, with_lang};
-        let l = Leader::default();
+        let both = both_presets();
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
                 for (w, h) in [(80, 24), (60, 18)] {
-                    for (ctx, _) in MENUS {
+                    for (l, (ctx, _)) in both.iter().flat_map(|l| MENUS.map(|m| (l, m))) {
                         let root = l.menu_for(ctx).unwrap();
                         let mut paths = vec![String::new()];
                         paths.extend(
@@ -3507,7 +3889,7 @@ d = "none"
                                 .map(|i| i.key.to_string()),
                         );
                         for path in paths {
-                            let text = squeeze(&screen(&l, ctx, &path, w, h));
+                            let text = squeeze(&screen(l, ctx, &path, w, h));
                             let chars: Vec<char> = path.chars().collect();
                             for it in &root.at(&chars).unwrap().items {
                                 let want = format!("{} {}", it.key, it.text());

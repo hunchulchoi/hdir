@@ -267,14 +267,13 @@ impl App {
             )
             .into(),
         );
-        if self.hangul_digits_work() {
-            lines.push(
-                crate::i18n::t(
-                    "\\ 메뉴의 숫자 키는 한글 상태에서도 됩니다.",
-                    "Digits in the \\ menu work in Korean too.",
-                )
-                .into(),
-            );
+        if self.hangul_digits_work()
+            && let Some(lead) = self.settings.leader.keys.first()
+        {
+            lines.push(crate::tr!(
+                "{lead} 메뉴의 숫자 키는 한글 상태에서도 됩니다.",
+                "Digits in the {lead} menu work in Korean too."
+            ));
         }
         let title = format!(
             " {} ",

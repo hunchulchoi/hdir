@@ -654,3 +654,17 @@ fn leaderlabels_the_tree_headings_follow_a_rebound_key() {
     land(&mut app, &cfg, tx, "[keys.bind]\nfavorites = [\"F14\"]\n");
     assert_eq!(headings(&app), ["★ 즐겨찾기 (F14)"]);
 }
+
+#[test]
+fn hreload_a_preset_switch_rebuilds_the_leader_menu() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let d = |app: &App| app.settings.leader.panel.get('d').is_some();
+    assert!(!d(&app));
+    let tx = start_reload(&mut app);
+    land(&mut app, &cfg, tx, "[keys]\npreset = \"vim\"\n");
+    assert!(d(&app), "vim: \\ d deletes");
+    let tx = start_reload(&mut app);
+    land(&mut app, &cfg, tx, "[keys]\npreset = \"mdir\"\n");
+    assert!(!d(&app));
+    assert_eq!(app.settings.leader, crate::leader::Leader::default());
+}
