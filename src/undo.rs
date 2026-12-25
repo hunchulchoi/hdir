@@ -913,13 +913,22 @@ fn first_missing(path: &Path) -> Option<PathBuf> {
 type Recase<'a> = &'a dyn Fn(&Path, &Path) -> Option<std::io::Result<()>>;
 
 /// The temporary name (see [`crate::fs_ops::temp_sibling`]) that the file
-/// numbered `id` has in the folder of `path`.
+/// numbered `id` has in the folder of `path`: `.hdir-tmp-<pid>-<n>-<name of
+/// path>`, both ends checked as well as the number, which some drives (network,
+/// FUSE) give out loosely.
 fn parked(path: &Path, id: crate::permdel::FileId) -> Option<PathBuf> {
     let ours = format!(".hdir-tmp-{}-", std::process::id());
+    let tail = format!(
+        "-{}",
+        crate::platform::truncated_name(path.file_name()?, 100).to_string_lossy()
+    );
     let dir = path.parent()?;
     let names = fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name());
     names
-        .filter(|n| n.to_string_lossy().starts_with(&ours))
+        .filter(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with(&ours) && n.ends_with(&tail)
+        })
         .map(|n| crate::platform::join_exact(dir, &n))
         .find(|p| crate::permdel::file_id(p, false).is_ok_and(|i| i == id))
 }
@@ -939,7 +948,10 @@ fn restore_with(
         if let Some(done) = recase(current, target) {
             return done.map_err(|e| {
                 let mut msg = crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}");
-                match was.and_then(|was| parked(current, was)) {
+                // only when the file has left its place: a link left
+                // under the temporary name beside it is no stranded file
+                let left = was.filter(|&was| id(current) != Some(was));
+                match left.and_then(|was| parked(current, was)) {
                     Some(at) => {
                         msg.push_str(crate::i18n::t(
                             " · 되돌리기를 다시 하면 원래 이름으로",
