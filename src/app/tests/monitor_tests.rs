@@ -926,8 +926,13 @@ fn quitting_waits_until_the_ssh_of_a_servers_sampler_is_stopped() {
 struct PortsStall(Arc<Stall>);
 
 impl Cmd for PortsStall {
+    // (only the cancellable reads are held)
     fn run(&self, _: &[OsString]) -> CmdOutput {
-        self.run_cancellable(&[], &AtomicBool::new(false))
+        CmdOutput {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
     }
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)

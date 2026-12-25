@@ -92,7 +92,9 @@ impl MonitorPane {
 
     /// A server's monitor: its script is run every two seconds over the
     /// ssh session on a worker, its ports and process ending go there too.
-    /// Closing the pane stops what runs.
+    /// Closing the pane stops what runs. Its readers are not counted, so
+    /// quitting does not wait for them: hdir opens a server's monitor with
+    /// [`open_remote_counted`](Self::open_remote_counted).
     pub fn open_remote(session: Arc<RemoteSession>, tab: Tab) -> Self {
         Self::open_remote_every(session, tab, monitor_remote::REMOTE_EVERY)
     }
