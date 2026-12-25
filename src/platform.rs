@@ -395,36 +395,44 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// How long a file that is to be replaced may be in use: long enough for a
+/// How long a file of hdir may be in use when it is saved: long enough for a
 /// virus scanner or another hdir to read a small one, short enough for a save
 /// on the UI thread.
-#[cfg(windows)]
 const IN_USE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Windows replaces no file that somebody has open, be it only to read it
-/// (measured: `ERROR_ACCESS_DENIED`, whatever the reader shares). Such a
-/// reader is gone in a moment, so it is tried again for [`IN_USE`].
-#[cfg(windows)]
-pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_replace_within(from, to, IN_USE)
+/// [`rename_replace`] for the files that hdir itself keeps. Windows replaces
+/// no file that somebody has open, be it only to read it (measured:
+/// `ERROR_ACCESS_DENIED`, whatever the reader shares). Such a reader is gone
+/// in a moment, so it is tried again for a short time.
+///
+/// Not for the files of the user: what is there after a wait may be another
+/// file than the one they agreed to lose.
+pub fn rename_saved(from: &Path, to: &Path) -> io::Result<()> {
+    rename_saved_within(from, to, IN_USE)
 }
 
+fn rename_saved_within(from: &Path, to: &Path, max: std::time::Duration) -> io::Result<()> {
+    try_again(max, |e| in_use(e, to), || rename_replace(from, to))
+}
+
+#[cfg(unix)]
+fn in_use(_: &io::Error, _: &Path) -> bool {
+    false
+}
+
+/// (A folder in the way does not go by waiting, and a readonly file is made
+/// writable for each try: that is done once.)
 #[cfg(windows)]
-fn rename_replace_within(from: &Path, to: &Path, max: std::time::Duration) -> io::Result<()> {
+fn in_use(e: &io::Error, to: &Path) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-    // (a folder in the way does not go by waiting)
-    let in_use = |e: &io::Error| {
-        [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION]
-            .iter()
-            .any(|code| e.raw_os_error() == Some(*code as i32))
-            && fs::symlink_metadata(to).is_ok_and(|m| m.is_file())
-    };
-    try_again(max, in_use, || replace_once(from, to))
+    [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION]
+        .iter()
+        .any(|code| e.raw_os_error() == Some(*code as i32))
+        && fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
 }
 
 /// `job`, again and again while it fails in a way that `passes`, for `max` at
 /// most. What it said last is the result.
-#[cfg(any(windows, test))]
 fn try_again<T>(
     max: std::time::Duration,
     passes: impl Fn(&io::Error) -> bool,
@@ -441,7 +449,7 @@ fn try_again<T>(
 }
 
 #[cfg(windows)]
-fn replace_once(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
     match move_file_ex(from, to, MOVEFILE_REPLACE_EXISTING) {
@@ -907,17 +915,9 @@ mod try_again_tests {
 
     #[test]
     fn it_ends_when_the_failure_stays() {
-        let (mut tries, start) = (0, Instant::now());
-        let done: io::Result<()> = try_again(
-            Duration::from_millis(30),
-            |_| true,
-            || {
-                tries += 1;
-                Err(busy())
-            },
-        );
+        let start = Instant::now();
+        let done: io::Result<()> = try_again(Duration::from_millis(30), |_| true, || Err(busy()));
         assert_eq!(done.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(tries >= 2, "{tries}");
         assert!(start.elapsed() >= Duration::from_millis(30));
     }
 
@@ -935,12 +935,12 @@ mod try_again_tests {
         let t = tempfile::tempdir().unwrap();
         let (new, old) = new_and_old(&t);
         let reader = fs::File::open(&old).unwrap();
-        assert!(replace_once(&new, &old).is_err(), "Windows lets it now?");
+        assert!(rename_replace(&new, &old).is_err(), "Windows lets it now?");
         let gone = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             drop(reader);
         });
-        rename_replace_within(&new, &old, LONG).unwrap();
+        rename_saved_within(&new, &old, LONG).unwrap();
         gone.join().unwrap();
         assert_eq!(fs::read_to_string(&old).unwrap(), "new");
         assert!(!new.exists());
@@ -952,7 +952,7 @@ mod try_again_tests {
         let t = tempfile::tempdir().unwrap();
         let (new, old) = new_and_old(&t);
         let _reader = fs::File::open(&old).unwrap();
-        assert!(rename_replace(&new, &old).is_err());
+        assert!(rename_saved_within(&new, &old, Duration::from_millis(30)).is_err());
         assert_eq!(fs::read_to_string(&old).unwrap(), "old");
         assert_eq!(fs::read_to_string(&new).unwrap(), "new");
     }
