@@ -19,10 +19,11 @@ fn start_reload(app: &mut App) -> std::sync::mpsc::Sender<BgResult> {
 /// The worker reads `text` as the config and the app takes the answer.
 fn land(app: &mut App, cfg: &TempDir, tx: std::sync::mpsc::Sender<BgResult>, text: &str) {
     fs::write(cfg.path().join("config.toml"), text).unwrap();
-    let settings = config::load_settings(Some(cfg.path()));
-    tx.send(BgResult::Settings(Box::new(settings), false))
-        .ok()
-        .unwrap();
+    let result = match config::reload_settings(Some(cfg.path())) {
+        Ok(settings) => BgResult::Settings(Box::new(settings), false),
+        Err(why) => BgResult::SettingsKept(why),
+    };
+    tx.send(result).ok().unwrap();
     app.tick();
     assert!(app.task.is_none(), "taken");
 }
@@ -117,21 +118,16 @@ fn hreload_a_reload_that_dies_leaves_the_help_as_it_was() {
     assert_eq!(page(&app), &before);
 }
 
-/// A config that can not be parsed is not a failed reload: the defaults are
-/// installed, so they are what the help has to show.
+/// A config that can not be parsed leaves the settings in force, so the help
+/// goes on showing them.
 #[test]
-fn hreload_a_broken_config_shows_the_defaults_now_in_force() {
+fn hreload_a_broken_config_leaves_the_keys_in_the_help() {
     let (_t, cfg, mut app) = app_with_dir(REBOUND);
     let tx = start_reload(&mut app);
     press(&mut app, KeyCode::F(1));
     assert!(page(&app).lines.join("\n").contains("Ctrl+J"));
     land(&mut app, &cfg, tx, "[keys\n");
-    assert!(!page(&app).lines.join("\n").contains("Ctrl+J"));
-    let copy = page(&app)
-        .lines
-        .iter()
-        .find(|l| l.contains("복사") && l.contains("F5"));
-    assert!(copy.is_some(), "the default key: {:?}", page(&app).lines);
+    assert!(page(&app).lines.join("\n").contains("Ctrl+J"));
 }
 
 #[test]
