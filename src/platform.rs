@@ -400,13 +400,14 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// on the UI thread.
 const IN_USE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// [`rename_replace`] for the files that hdir itself keeps. Windows replaces
+/// [`rename_replace`] for the files that hdir keeps (settings, favourites,
+/// aliases, last places), also where a link leads to them. Windows replaces
 /// no file that somebody has open, be it only to read it (measured:
 /// `ERROR_ACCESS_DENIED`, whatever the reader shares). Such a reader is gone
 /// in a moment, so it is tried again for a short time.
 ///
-/// Not for the files of the user: what is there after a wait may be another
-/// file than the one they agreed to lose.
+/// Not for copying and moving: what is there after a wait may be another file
+/// than the one the user agreed to lose.
 pub fn rename_saved(from: &Path, to: &Path) -> io::Result<()> {
     rename_saved_within(from, to, IN_USE)
 }
