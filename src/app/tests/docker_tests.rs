@@ -794,18 +794,23 @@ impl Stall {
 
     /// A panel on a server whose every command is this one.
     pub fn server(self: &Arc<Self>) -> Arc<crate::session::RemoteSession> {
-        Arc::new(crate::session::RemoteSession::new(
-            "prod".into(),
-            crate::remote::SshTarget {
-                host: "prod-web".into(),
-                port: None,
-                control_path: PathBuf::from("/tmp/hdir-1/cm-%C"),
-            },
-            crate::remote::RemoteOs::Linux,
-            crate::remote::ScpMode::Sftp,
-            Arc::clone(self) as Arc<dyn crate::session::Cmd>,
-        ))
+        server_of(Arc::clone(self) as Arc<dyn crate::session::Cmd>)
     }
+}
+
+/// A session on a server whose commands are run by `cmd`.
+pub(super) fn server_of(cmd: Arc<dyn crate::session::Cmd>) -> Arc<crate::session::RemoteSession> {
+    Arc::new(crate::session::RemoteSession::new(
+        "prod".into(),
+        crate::remote::SshTarget {
+            host: "prod-web".into(),
+            port: None,
+            control_path: PathBuf::from("/tmp/hdir-1/cm-%C"),
+        },
+        crate::remote::RemoteOs::Linux,
+        crate::remote::ScpMode::Sftp,
+        cmd,
+    ))
 }
 
 impl crate::session::Cmd for Stall {
