@@ -903,6 +903,15 @@ impl OpenMenu {
     }
 }
 
+/// The program chooser's title and its line for the system's own choice.
+fn choose_program_title() -> &'static str {
+    crate::i18n::t("연결 프로그램 선택", "Choose program")
+}
+
+fn system_choice() -> String {
+    crate::i18n::t("시스템 기본 프로그램", "System default program").into()
+}
+
 /// Main menu entries (label prefixes are matched by tests).
 const MENU_THEME: usize = 0;
 const MENU_HIDDEN: usize = 1;
@@ -3346,7 +3355,49 @@ impl App {
                     open.menu.hint = favorites;
                 }
             }
+            // the rules listed stay as they were chosen; its own lines follow
+            Some((MenuKind::OpenWith { .. }, _)) => {
+                let viewer = self.viewer_choice();
+                if let Some(open) = self.menu.as_mut()
+                    && let [.., system, last] = open.menu.items.as_mut_slice()
+                {
+                    *system = system_choice();
+                    *last = viewer;
+                    open.menu.title = choose_program_title().to_string();
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// The first key bound to `action` in the panels, as a menu line names it.
+    fn panel_key(&self, action: Action) -> Option<String> {
+        self.settings
+            .keymap
+            .keys_for(Context::Panel, action)
+            .first()
+            .map(ToString::to_string)
+    }
+
+    /// The leader key and the path under it that run `action` in `ctx`.
+    fn leader_path(&self, ctx: Context, action: Action) -> Option<String> {
+        let lead = *self.settings.leader.keys.first()?;
+        let menu = self.settings.leader.menu_for(ctx)?;
+        let path = menu.path_to(crate::leader::Cmd::Action(action))?;
+        let keys: Vec<String> = std::iter::once(lead)
+            .chain(path)
+            .map(String::from)
+            .collect();
+        Some(keys.join(" "))
+    }
+
+    /// The last line of the program chooser.
+    fn viewer_choice(&self) -> String {
+        let label = crate::i18n::t("뷰어", "Viewer");
+        match self.panel_key(Action::View) {
+            // (Korean puts no space before the bracket here)
+            Some(key) => format!("{label}{}({key})", crate::i18n::t("", " ")),
+            None => label.to_string(),
         }
     }
 
@@ -3366,6 +3417,7 @@ impl App {
     }
 
     pub fn open_main_menu(&mut self) {
+        use crate::i18n::t;
         let mut warnings = crate::i18n::t("설정 경고 보기", "View config warnings").to_string();
         if !self.settings.warnings.is_empty() {
             warnings.push_str(&format!(" ({})", self.settings.warnings.len()));
@@ -3379,35 +3431,57 @@ impl App {
         .map(String::from)
         .to_vec();
         items.push(warnings);
-        items.push(crate::i18n::t("연결 프로그램 선택", "Choose program").to_string());
-        items.push(crate::i18n::t("즐겨찾기 (F11)", "Favorites (F11)").to_string());
-        items.push(crate::i18n::t("최근 경로 (F12)", "History (F12)").to_string());
-        items.push(
-            crate::i18n::t("디렉터리 트리 (Alt+F10)", "Directory tree (Alt+F10)").to_string(),
+        items.push(choose_program_title().to_string());
+        let key = |action| self.panel_key(action);
+        // the leader menu's way where it has one, else the bound key
+        let led = |action| self.leader_path(Context::Panel, action);
+        let jobs = led(Action::JobList).or_else(|| key(Action::JobList));
+        items.extend(
+            [
+                (t("즐겨찾기", "Favorites"), key(Action::Favorites)),
+                (t("최근 경로", "History"), key(Action::History)),
+                (t("디렉터리 트리", "Directory tree"), key(Action::Tree)),
+                (t("정렬", "Sort"), key(Action::Sort)),
+                (t("파일 찾기", "Find files"), key(Action::FindFiles)),
+                (t("이름 일괄 변경", "Rename many"), key(Action::MultiRename)),
+                (
+                    t("파일 내용 비교", "Compare files"),
+                    key(Action::CompareFiles),
+                ),
+                (t("폴더 비교", "Compare folders"), key(Action::CompareDirs)),
+                (t("빠른 보기", "Quick view"), key(Action::QuickView)),
+                (t("로그 따라가기", "Follow log"), key(Action::FollowLog)),
+                (
+                    t("열 구성 전환", "Next column set"),
+                    key(Action::CycleColumns),
+                ),
+                (t("파일 점프", "Jump to file"), key(Action::FileJump)),
+                (t("폴더 점프", "Jump to folder"), key(Action::DirJump)),
+                (t("작업 목록", "Job list"), jobs),
+                (
+                    t("실패 기록", "Failure log"),
+                    self.faillog_keys().or_else(|| key(Action::FailureLog)),
+                ),
+                (t("별칭 관리", "Aliases"), key(Action::Aliases)),
+                (
+                    t("명령 팔레트", "Command palette"),
+                    key(Action::CommandPalette),
+                ),
+                (
+                    t("영구 삭제", "Delete permanently"),
+                    key(Action::DeletePermanent),
+                ),
+                (t("드라이브·서버", "Drives & servers"), None),
+                (
+                    t("셸 열기", "Open a shell here"),
+                    led(Action::Subshell).or_else(|| key(Action::Subshell)),
+                ),
+            ]
+            .map(|(label, keys)| match keys {
+                Some(keys) => format!("{label} ({keys})"),
+                None => label.to_string(),
+            }),
         );
-        items.push(crate::i18n::t("정렬 (Ctrl+S)", "Sort (Ctrl+S)").to_string());
-        items.push(crate::i18n::t("파일 찾기 (Alt+F7)", "Find files (Alt+F7)").to_string());
-        items.push(crate::i18n::t("이름 일괄 변경 (Ctrl+R)", "Rename many (Ctrl+R)").to_string());
-        items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
-        items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
-        items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
-        items.push(crate::i18n::t("로그 따라가기 (Alt+V)", "Follow log (Alt+V)").to_string());
-        items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
-        items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
-        items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
-        let keys = self.jobs_keys();
-        items.push(crate::tr!("작업 목록 ({keys})", "Job list ({keys})"));
-        items.push(match self.faillog_keys() {
-            Some(keys) => crate::tr!("실패 기록 ({keys})", "Failure log ({keys})"),
-            None => crate::i18n::t("실패 기록", "Failure log").to_string(),
-        });
-        items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
-        items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
-        items.push(
-            crate::i18n::t("영구 삭제 (Shift+F8)", "Delete permanently (Shift+F8)").to_string(),
-        );
-        items.push(crate::i18n::t("드라이브·서버", "Drives & servers").to_string());
-        items.push(crate::i18n::t("셸 열기 (\\ !)", "Open a shell here (\\ !)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -13354,16 +13428,12 @@ impl App {
                 choices.push(OpenChoice::Rule(rule.clone()));
             }
         }
-        items.push(crate::i18n::t("시스템 기본 프로그램", "System default program").into());
+        items.push(system_choice());
         choices.push(OpenChoice::System);
-        items.push(crate::i18n::t("뷰어(F3)", "Viewer (F3)").into());
+        items.push(self.viewer_choice());
         choices.push(OpenChoice::Viewer);
         self.menu = Some(OpenMenu {
-            menu: Menu::new(
-                crate::i18n::t("연결 프로그램 선택", "Choose program"),
-                items,
-                0,
-            ),
+            menu: Menu::new(choose_program_title(), items, 0),
             kind: MenuKind::OpenWith {
                 path,
                 choices,
@@ -14167,14 +14237,7 @@ impl App {
 
     /// The leader menu's keys to the job list in `ctx`, where it has them.
     fn leader_path_to_jobs(&self, ctx: Context) -> Option<String> {
-        let lead = *self.settings.leader.keys.first()?;
-        let menu = self.settings.leader.menu_for(ctx)?;
-        let path = menu.path_to(crate::leader::Cmd::Action(Action::JobList))?;
-        let keys: Vec<String> = std::iter::once(lead)
-            .chain(path)
-            .map(String::from)
-            .collect();
-        Some(keys.join(" "))
+        self.leader_path(ctx, Action::JobList)
     }
 
     /// The keys to the job list from the panels, for messages: the leader
@@ -19433,7 +19496,7 @@ mod tests {
                 "파일 내용 비교 (Ctrl+K)",
                 "폴더 비교 (Ctrl+Y)",
                 "빠른 보기 (Ctrl+Q)",
-                "로그 따라가기 (Alt+V)",
+                "로그 따라가기 (Shift+F3)",
                 "열 구성 전환 (Ctrl+L)",
                 "파일 점프 (Ctrl+P)",
                 "폴더 점프 (Alt+Z)",
