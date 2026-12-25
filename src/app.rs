@@ -3423,12 +3423,11 @@ impl App {
         .map(String::from)
         .to_vec();
         items.push(warnings);
-        items.push(crate::i18n::t("연결 프로그램 선택", "Choose program").to_string());
+        items.push(choose_program_title().to_string());
         let key = |action| self.panel_key(action);
         // the leader menu's way where it has one, else the bound key
         let led = |action| self.leader_path(Context::Panel, action);
-        let jobs =
-            led(Action::JobList).or_else(|| key(Action::JobList).map(|_| self.job_list_keys()));
+        let jobs = led(Action::JobList).or_else(|| key(Action::JobList));
         items.extend(
             [
                 (t("즐겨찾기", "Favorites"), key(Action::Favorites)),

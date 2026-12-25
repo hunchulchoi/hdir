@@ -453,6 +453,19 @@ fn menukeys_an_action_without_a_key_shows_no_label() {
 }
 
 #[test]
+fn menukeys_a_line_with_two_keys_names_the_first() {
+    let (_t, _cfg, mut app) = app_with_dir(
+        "[keys]\nleader_key = \"none\"\n[keys.bind]\njob_list = [\"Alt+J\", \"Ctrl+B\"]\n",
+    );
+    app.open_main_menu();
+    let jobs = menu_items(&app)
+        .into_iter()
+        .find(|i| i.starts_with("작업 목록"))
+        .unwrap();
+    assert_eq!(jobs, "작업 목록 (Alt+J)");
+}
+
+#[test]
 fn menukeys_the_shell_line_follows_the_leader_key() {
     let (_t, _cfg, mut app) = app_with_dir("[keys]\nleader_key = \";\"\n");
     app.open_main_menu();
