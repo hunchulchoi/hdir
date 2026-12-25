@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::packages::{
     Kind, Manager, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
 };
+use crate::packages_winget;
 
 /// The most that is listed.
 pub const MAX_FOUND: usize = 500;
@@ -72,6 +73,10 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let split = text.split_whitespace();
+    if manager == Manager::Winget {
+        let command = packages_winget::search_args(&text);
+        return command.map(|c| (Kind::Winget, c)).into_iter().collect();
+    }
     let command = |head: &[&str], rest: Vec<String>| {
         let mut command = words(head);
         command.extend(rest);
@@ -126,6 +131,7 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
             let head = ["dnf", "-q", "search", "--"];
             vec![(Kind::System, command(&head, plain))]
         }
+        Manager::Winget => Vec::new(),
     }
 }
 
@@ -138,7 +144,24 @@ pub fn brew_list_args(kind: Kind) -> Vec<String> {
     words(&["brew", "list", option, "--full-name", "-1"])
 }
 
-/// What a search command printed, nothing marked installed.
+/// What `winget search` printed, nothing marked installed, and how many rows
+/// were not understood. `None`: that is no table.
+pub fn parse_winget_found(out: &[u8]) -> Option<(Vec<Found>, usize)> {
+    let (names, unread) = packages_winget::names(out)?;
+    let found = names.into_iter().map(|(name, id)| Found {
+        usable: packages_winget::valid_id(&id),
+        name,
+        id,
+        kind: Kind::Winget,
+        description: String::new(),
+        installed: false,
+        other_arch: None,
+    });
+    Some((found.collect(), unread))
+}
+
+/// What a search command printed, nothing marked installed (winget's:
+/// [`parse_winget_found`]).
 pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
     lines(out)
         .iter()
@@ -153,6 +176,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                     .split_once('\t')
                     .or_else(|| line.split_once(" : "))
                     .or_else(|| line.split_once(": "))?,
+                Manager::Winget => return None,
             };
             let id = id.trim();
             if id.is_empty() || id.contains(char::is_whitespace) {
@@ -162,6 +186,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 Manager::Brew => valid_brew_name(id),
                 Manager::Apt => valid_apt_name(id),
                 Manager::Dnf => valid_dnf_name(id),
+                Manager::Winget => false,
             };
             let name = match manager {
                 Manager::Brew => id.rsplit('/').next().unwrap_or(id),

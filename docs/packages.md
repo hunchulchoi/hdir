@@ -82,7 +82,21 @@
 - `skip_if_unavailable=1`인 저장소에 접속하지 못하면 `dnf -q check-update`는 stderr에 아무 말 없이 그 저장소를 뺀다. 그래서 먼저 `--setopt=*.skip_if_unavailable=False`로 묻고, dnf 자신이 실패하면(종료 코드 1) 이 옵션 없이 다시 물어 "읽지 못한 저장소가 있음"을 처음의 이유와 함께 적는다. 시간 초과, 취소, 연결 끊김 뒤에는 다시 묻지 않는다.
 - `dnf check-update`는 `Obsoleting Packages`(dnf5는 `Obsoleting packages`) 아래를 읽지 않는다. dnf5는 첫 줄이 `Upgrades`다. dnf 4의 긴 이름 줄바꿈은 터미널이 아닐 때 재현되지 않았지만, 들여쓴 줄은 앞 줄에 잇는다.
 - dnf의 `versionlock`과 `exclude`로 막은 업데이트는 `check-update`에 나오지 않는다(dnf 4.14에서 확인). 어느 패키지인지는 표시하지 않고, `versionlock.list`(dnf 4), `versionlock.toml`(dnf5), `dnf.conf`와 `*.repo`의 `exclude`/`excludepkgs`에 내용이 있으면 안내한다. 보통은 일반 사용자도 읽을 수 있고, 있는데 읽을 수 없는 파일이나 폴더는 이름을 안내한다. 꺼 둔 저장소의 `exclude`나 꺼 둔 플러그인의 목록에도 안내가 뜬다.
-- 남은 확인 (해당 PR에서): winget의 표는 화면 폭으로 줄을 맞추고, 앞뒤에 안내 줄이 붙으며, 머리말이 번역될 수 있다.
+
+### winget (`packages_winget.rs`, 2026-12-25에 v1.30으로 잼. 한국어 Windows 11)
+
+- 목록은 `winget list --source winget --disable-interactivity` 하나로 새 버전까지 읽는다(3.8초). `--source`가 없으면 11초이고, `--source winget`으로 부를 수 없는 것이 섞인다. 고정은 `winget pin list`(3초)이고 둘을 동시에 실행한다(함께 5초).
+- 출력은 UTF-8이다. 터미널이 아니면 폭에 맞춰 자르지 않는다(`…` 없음). 칸은 화면 폭(한글은 2칸)으로 맞춘다.
+- v1.11(GitHub 러너, 영어)은 다르다: 터미널이 아니어도 120칸에 맞춰 `…`로 자르고, `--source winget`에도 원본이 없는 것(`ARP\Machine\X64\Mozilla Firefox`처럼 공백이 있을 수 있음, `MSIX\…`)이 나온다. 보이기만 하고 명령에는 넣지 않는다.
+- 머리말은 번역되고 그 안에 공백이 있다(`장치 ID`, `사용 가능`). 그래서 머리말의 글로 칸을 찾지 않는다. 머리말의 낱말이 시작하는 자리 가운데, 앞이 비어 있고 글이 시작하는 줄이 가장 많은 첫 자리가 칸이다. 줄이 맞지 않는 줄은 짐작하지 않고 몇 줄인지 알리며, 목록은 '다 확인함'이 아니다.
+- `< 3.14.7`처럼 공백이 있는 버전이 있고, 같은 ID가 여러 줄일 수 있다(`versions_of_id`).
+- 새 버전에도 공백이나 숫자 없는 글(`latest`)이 있다. 그 칸의 어느 것에도 숫자가 없을 때만 다른 칸으로 보고 새 버전으로 쓰지 않는다.
+- winget은 콘솔의 코드 페이지를 65001로 바꾸고 끝날 때 되돌린다. 도중에 죽이면 그대로 남아, hdir를 끝낸 뒤 그 셸의 한글이 깨진다. 그래서 자기 콘솔(`CREATE_NO_WINDOW`)에서 실행한다(잼: 949 그대로).
+- 오류는 stdout에 나오고 종료 코드는 `0x8A15....`이다. `0x8A150014`는 '없음'이다. 다른 실패는 첫 줄과 코드를 그대로 보인다.
+- 원본의 약관에 동의하지 않은 상태(`0x8A150046`)는 재지 못했다. 동의 옵션(`--accept-…`)을 넣지 않고, 터미널에서 `winget list`를 한 번 실행하라고 알린다. 고정이 있을 때의 표도 재지 못했다. 영어 머리말(`--output-locale en-US`)은 읽힌다.
+- 검색은 `winget search --query=<글> --source winget --disable-interactivity`다. `=`로 붙여 `-`로 시작하는 글도 옵션이 되지 않는다. 한 글자는 1만 6천 줄, 5초였다.
+- 프로그램은 `PATH`, 그다음 `%LOCALAPPDATA%\Microsoft\WindowsApps`에서 찾는다.
+- 바꾸기(업그레이드, 삭제, 설치, 색인)는 아직 없다. 누르면 셸에서 하라고 알린다(`Refused::OnlyShown`).
 
 ## 3. 바꾸기
 
@@ -102,7 +116,7 @@
 - apt와 dnf는 root가 아니면 `sudo`를 붙인다. 서버는 `ssh -t`다. brew는 `sudo`로 실행하지 않는다.
 - 삭제의 확인은 빨간 창이고 Enter만 누르면 취소다.
 - `hdir-gui`에는 터미널이 없다. 명령만 보이고(`update::Plan::in_front`와 같은 규칙), `y`로 명령 전체를 한 줄에 하나씩 클립보드에 복사한다.
-- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 hdir를 골랐거나 시험 실행에 hdir가 함께 지워진다고 나오면 막는다(아래 '함께 지워지는 것'). winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩이다. Windows는 실행 중인 exe를 바꿀 수 없다.
+- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 hdir를 골랐거나 시험 실행에 hdir가 함께 지워진다고 나오면 막는다(아래 '함께 지워지는 것'). winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩으로 한다(다음 PR). Windows는 실행 중인 exe를 바꿀 수 없다.
 
 ### 명령 (`packages_change.rs`)
 
@@ -178,7 +192,7 @@
 - apt: `name` 또는 `name:arch`. 이름은 `[A-Za-z0-9+.-]`, 아키텍처는 `[A-Za-z0-9-]`이고, 둘 다 글자나 숫자로 시작하며 `-`로 끝나지 않는다(`apt-get install x-`는 삭제다). `_`는 받지 않는다.
 - dnf: `name.arch`, `[A-Za-z0-9+._-]`, 글자, 숫자, `_`로 시작한다.
 - 모든 필드의 제어 문자는 공백으로 바꾸고 300자에서 자른다. 10만 줄까지만 읽는다.
-- winget은 `--id <ID> --exact --source winget`으로 부른다. 표에서 잘린(`…`) ID는 쓰지 않는다.
+- winget: `[A-Za-z0-9._+-]`, 글자나 숫자로 시작하고 `.`이 있어야 한다. 바꾸는 명령(다음 PR)은 `--id <ID> --exact --source winget`으로 부른다. 표에서 잘린(`…`) ID는 쓰지 않는다.
 
 ## 5. 파일과 PR
 

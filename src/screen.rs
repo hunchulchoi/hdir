@@ -633,8 +633,8 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "systemd services (list, journal, start, stop, restart)",
         ),
         Action::Packages => (
-            "설치된 패키지 (brew·apt·dnf 목록과 새 버전)",
-            "Installed packages (brew, apt, dnf: list and newer versions)",
+            "설치된 패키지 (brew·apt·dnf·winget 목록과 새 버전)",
+            "Installed packages (brew, apt, dnf, winget: list and newer versions)",
         ),
         Action::Cron => (
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",

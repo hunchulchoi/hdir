@@ -941,6 +941,8 @@ impl PackagesPane {
             KeyCode::Char(' ') => return Some(self.toggle_selected()),
             KeyCode::Char('y') => {
                 return Some(match self.current() {
+                    // its names are for people, a command takes the id
+                    Some(p) if p.kind == Kind::Winget => Outcome::Copy(sanitize(&p.id)),
                     Some(p) => Outcome::Copy(sanitize(&p.name)),
                     None => Outcome::None,
                 });
@@ -1132,6 +1134,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Formula => "formula",
         Kind::Cask => "cask",
         Kind::System => t("시스템", "system"),
+        Kind::Winget => "winget",
     }
 }
 
@@ -2153,6 +2156,24 @@ mod tests {
             assert!(text.contains("more lines"), "{text}");
             assert!(text.contains("not all checked"), "{text}");
             assert!(text.contains("freetds"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_of_winget_are_shown_and_not_changed() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::brew(&[], &[]);
+            *f.managers.lock().unwrap() = Ok(vec![Manager::Winget]);
+            let mut p = open(&f);
+            let text = draw(&mut p, 100, 24);
+            assert!(row(&text, "가나 도구").contains("1.1"), "{text}");
+            assert_eq!(ch(&mut p, 'y'), Outcome::Copy("Made.Tool".into()));
+            for key in ['u', 'U', 'd', 'R'] {
+                assert_eq!(ch(&mut p, key), Outcome::None);
+                wait(&mut p, "the refusal", |p| p.working.is_none());
+                let text = draw(&mut p, 100, 24);
+                assert!(text.contains("셸에서 하세요"), "{key}: {text}");
+            }
         });
     }
 

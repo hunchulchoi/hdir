@@ -17,7 +17,7 @@ use crate::toolwin::Kind;
 /// except in a test build, where nothing may start it.
 ///
 /// `cfg!(test)` is the unit tests of this crate only. The integration tests
-/// in `tests/` and anything else that must not reach brew, apt or dnf set
+/// in `tests/` and anything else that must not reach brew, apt, dnf or winget set
 /// `HDIR_NO_PACKAGES` (any non-empty value).
 pub(super) fn default_local() -> Option<Arc<dyn Runner>> {
     if cfg!(test) || no_docker_by_env(std::env::var_os("HDIR_NO_PACKAGES").as_deref()) {
