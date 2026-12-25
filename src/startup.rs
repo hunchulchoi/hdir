@@ -157,6 +157,8 @@ pub fn prepare_with(
     app.server_ui.run = crate::ssh_store::system_runner();
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
+    // "end by force?" counts the wait for it
+    app.writes_cwd_file = opts.cwd_file.is_some();
     Prepared::Run(Box::new(Launch {
         app,
         cwd_file: opts.cwd_file,
@@ -203,6 +205,16 @@ pub const UNASKED_WAIT: Duration = Duration::from_millis(1500);
 
 /// How long the end waits for the cwd file.
 const CWD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the folder history, the favorites and the failure log each get
+/// to be written.
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a server being saved gets.
+pub(crate) const SERVER_SAVE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the stopped jobs get.
+pub(crate) const JOBS_WAIT: Duration = Duration::from_secs(5);
 
 /// What the quit steps work on.
 struct Quit<'a> {
@@ -289,7 +301,7 @@ fn abort(q: &mut Quit) {
 
 fn visits(q: &mut Quit) {
     q.app.finish_visits();
-    let wait = q.config_wait(Duration::from_secs(2));
+    let wait = q.config_wait(WRITE_WAIT);
     if !q.app.flush_visits(wait) {
         say!(
             "hdir: {}",
@@ -302,7 +314,7 @@ fn visits(q: &mut Quit) {
 }
 
 fn favorites(q: &mut Quit) {
-    let wait = q.config_wait(Duration::from_secs(2));
+    let wait = q.config_wait(WRITE_WAIT);
     if !q.app.flush_favorites(wait) {
         say!(
             "hdir: {}",
@@ -331,11 +343,44 @@ fn aliases(q: &mut Quit) {
 /// it does not answer one of them, it does not answer the others.
 const CONFIG_WAIT: Duration = Duration::from_secs(4);
 
+/// What each of those steps gets at least.
+const CONFIG_WAIT_FLOOR: Duration = Duration::from_millis(300);
+
 /// `normal`, or what is left of [`CONFIG_WAIT`]; a healthy folder needs only
 /// a moment, which each always gets.
 fn config_wait(began: Instant, now: Instant, normal: Duration) -> Duration {
     let left = CONFIG_WAIT.saturating_sub(now.saturating_duration_since(began));
-    normal.min(left.max(Duration::from_millis(300)))
+    normal.min(left.max(CONFIG_WAIT_FLOOR))
+}
+
+/// The longest the steps that save to the config folder take together: each
+/// of them waits out what [`config_wait`] gives it, in their order.
+fn longest_config_wait() -> Duration {
+    let began = Instant::now();
+    [
+        WRITE_WAIT, // visits
+        WRITE_WAIT, // favorites
+        crate::aliases::SAVE_WAIT,
+        crate::restore::SAVE_WAIT,
+        WRITE_WAIT, // failures
+    ]
+    .into_iter()
+    .fold(Duration::ZERO, |spent, normal| {
+        spent + config_wait(began, began + spent, normal)
+    })
+}
+
+/// The longest the end waits beside the jobs, the server being saved and the
+/// uploads: for the config folder, the cwd file and zoxide, where it has them.
+pub(crate) fn longest_end_wait(config: bool, cwd_file: bool, zoxide: bool) -> Duration {
+    [
+        (config, longest_config_wait()),
+        (cwd_file, CWD_WAIT),
+        (zoxide, ZOXIDE_WAIT),
+    ]
+    .into_iter()
+    .filter_map(|(waits, wait)| waits.then_some(wait))
+    .sum()
 }
 
 /// The place both panels were at (`restore`): only after a normal end, and
@@ -374,7 +419,7 @@ fn zoxide(q: &mut Quit) {
 /// an included file is put back only after its check.
 fn save(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
-    let limit = wait_left(by, Duration::from_secs(10));
+    let limit = wait_left(by, SERVER_SAVE_WAIT);
     q.ok &= q.app.quit_server_write(limit, &mut std::io::stderr());
 }
 
@@ -384,7 +429,7 @@ fn save(q: &mut Quit) {
 /// comes before the uploads so the job is not still working during them.
 fn jobs(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
-    let limit = wait_left(by, Duration::from_secs(5));
+    let limit = wait_left(by, JOBS_WAIT);
     q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
 }
 
@@ -400,7 +445,7 @@ fn notices(q: &mut Quit) {
 
 /// The record of failures, what failed during the end too.
 fn failures(q: &mut Quit) {
-    let wait = q.config_wait(Duration::from_secs(2));
+    let wait = q.config_wait(WRITE_WAIT);
     q.app.flush_failure_log(wait);
 }
 
@@ -570,6 +615,7 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(l.cwd_file.as_deref(), Some(out.as_path()));
+        assert!(l.app.writes_cwd_file);
         // the start dir is resolved: macOS has its temp dir behind a link
         let dir = crate::cmdline::canonical_dir(&dir).unwrap();
         assert_eq!(l.app.panels[0].cwd, dir);
@@ -677,6 +723,21 @@ mod tests {
     }
 
     // ---- HDIR-217: what the end waits for ----
+
+    #[test]
+    fn the_longest_end_wait_adds_the_shared_config_wait_once() {
+        let none = longest_end_wait(false, false, false);
+        assert_eq!(none, Duration::ZERO);
+        // visits 2 + favorites 2 (the 4 s they share), then three floors
+        let config = longest_end_wait(true, false, false);
+        assert_eq!(config, Duration::from_millis(4900));
+        assert_eq!(longest_end_wait(false, true, false), CWD_WAIT);
+        assert_eq!(longest_end_wait(false, false, true), ZOXIDE_WAIT);
+        assert_eq!(
+            longest_end_wait(true, true, true),
+            config + CWD_WAIT + ZOXIDE_WAIT
+        );
+    }
 
     /// A zoxide whose `add` takes `delay`, or waits until `hold` is dropped.
     struct SlowZoxide {
