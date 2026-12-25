@@ -1122,6 +1122,14 @@ impl Panel {
         req
     }
 
+    /// The pending load again under a new id (its connection was made anew):
+    /// what the old one answers is dropped.
+    pub fn begin_again(&mut self, id: u64) -> Option<LoadRequest> {
+        let req = self.loading.as_mut()?;
+        req.id = id;
+        Some(req.clone())
+    }
+
     /// A load the user should see (the title and status say "Loading…").
     pub fn loading_visible(&self) -> bool {
         self.loading.as_ref().is_some_and(|r| !r.quiet)
