@@ -1,0 +1,258 @@
+//! The favorites and their file: saving (on top of what another hdir wrote),
+//! reading what it changed, and following renames and moves.
+
+use std::sync::atomic::Ordering;
+
+use super::*;
+use crate::favsync::{Change, FavSync, Kept, Moves, Synced};
+use crate::places::Hotlist;
+
+/// Work for the one thread that reads and writes the favorites file.
+pub(super) enum FavJob {
+    Save {
+        dir: PathBuf,
+        change: Change,
+        seq: u64,
+    },
+    /// Read the file if it changed.
+    Check { dir: PathBuf, seq: u64 },
+}
+
+/// The list as the file has it after job `seq`.
+pub(super) struct FavReply {
+    seq: u64,
+    list: Hotlist,
+}
+
+fn kept_note(kept: Kept) -> String {
+    let name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    match kept {
+        Kept::Unreadable(to) => {
+            let name = name(&to);
+            crate::tr!(
+                "즐겨찾기 파일을 읽지 못해 {name}으로 보관함",
+                "favorites.toml could not be read; kept as {name}"
+            )
+        }
+        Kept::Appeared(to) => {
+            let name = name(&to);
+            crate::tr!(
+                "그 사이 생긴 즐겨찾기 파일을 {name}으로 보관함",
+                "favorites.toml appeared meanwhile; kept as {name}"
+            )
+        }
+    }
+}
+
+impl App {
+    /// The worker, started on first use; `None` when it cannot be.
+    fn fav_worker(&mut self) -> Option<Sender<FavJob>> {
+        if let Some(tx) = &self.fav_saver {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel::<FavJob>();
+        let report = self.spawn_tx.clone();
+        let reply = self.fav_reply.clone();
+        let pending = Arc::clone(&self.fav_pending);
+        let absent = Arc::clone(&self.fav_absent);
+        let started = std::thread::Builder::new()
+            .name("hdir-favorites".into())
+            .spawn(move || {
+                let mut sync = FavSync::default();
+                // one job at a time, the queued changes in one write
+                while let Ok(job) = rx.recv() {
+                    let (mut dir, change, mut seq) = match job {
+                        FavJob::Check { dir, seq } => {
+                            if let Some(list) = sync.check(&dir, absent.load(Ordering::SeqCst)) {
+                                let _ = reply.send(FavReply { seq, list });
+                            }
+                            continue;
+                        }
+                        FavJob::Save { dir, change, seq } => (dir, change, seq),
+                    };
+                    let mut taken = usize::from(change.edits());
+                    sync.queue(change);
+                    // a few tries: on Windows a reader (an antivirus, a
+                    // viewer) can briefly block replacing the file
+                    let mut last: Result<Option<Synced>, String> = Ok(None);
+                    for attempt in 0..10 {
+                        while let Ok(newer) = rx.try_recv() {
+                            match newer {
+                                FavJob::Save {
+                                    dir: d,
+                                    change,
+                                    seq: s,
+                                } => {
+                                    taken += usize::from(change.edits());
+                                    sync.queue(change);
+                                    (dir, seq) = (d, s);
+                                }
+                                // the save reads the file anyway
+                                FavJob::Check { seq: s, .. } => seq = s,
+                            }
+                        }
+                        last = sync.save(&dir, absent.load(Ordering::SeqCst), &mut |kept| {
+                            let _ = report.send(kept_note(kept));
+                        });
+                        // only an IO error is worth another try
+                        if last.is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20 << attempt.min(4)));
+                    }
+                    match last {
+                        Ok(None) => {}
+                        Ok(Some(Synced { list, skipped })) => {
+                            if skipped > 0 {
+                                let _ = report.send(crate::tr!(
+                                    "UTF-8이 아닌 경로 {skipped}개는 저장하지 않음",
+                                    "{skipped} paths that are not UTF-8 were not saved"
+                                ));
+                            }
+                            let _ = reply.send(FavReply { seq, list });
+                        }
+                        Err(e) => {
+                            let _ = report.send(crate::tr!(
+                                "즐겨찾기 저장 실패: {e}",
+                                "Favorites not saved: {e}"
+                            ));
+                        }
+                    }
+                    pending.fetch_sub(taken, Ordering::SeqCst);
+                }
+            });
+        match started {
+            Ok(_) => {
+                self.fav_saver = Some(tx.clone());
+                Some(tx)
+            }
+            Err(e) => {
+                self.status = Some(crate::tr!(
+                    "즐겨찾기 저장 실패: {e}",
+                    "Favorites not saved: {e}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Write what changed in the favorites off the UI thread; only a
+    /// failure is reported.
+    pub(super) fn save_favorites(&mut self) {
+        if self.favorites_wait() {
+            return;
+        }
+        let Some(dir) = self.config_dir.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "설정 폴더를 알 수 없어 즐겨찾기를 저장하지 못함",
+                    "Favorites not saved: config folder unknown",
+                )
+                .into(),
+            );
+            return;
+        };
+        let Some(tx) = self.fav_worker() else {
+            return;
+        };
+        let change = Change {
+            base: std::mem::replace(&mut self.fav_synced, self.favorites.clone()),
+            mine: self.favorites.clone(),
+            moves: std::mem::take(&mut self.fav_moves),
+        };
+        // the end of the run waits for our changes, not for a mere look
+        let count = usize::from(change.edits());
+        self.fav_seq += 1;
+        let seq = self.fav_seq;
+        self.fav_pending.fetch_add(count, Ordering::SeqCst);
+        if tx.send(FavJob::Save { dir, change, seq }).is_err() {
+            self.fav_pending.fetch_sub(count, Ordering::SeqCst);
+        }
+    }
+
+    /// Folders were renamed or moved here: the favorites on them, and below
+    /// them, follow. Only for what has happened, and only local paths.
+    pub(super) fn follow_favorites(&mut self, moves: Moves) {
+        if moves.is_empty() {
+            return;
+        }
+        let old = self.favorites.clone();
+        let changed = self.favorites.retarget(&moves);
+        if !changed && self.config_dir.is_none() {
+            return;
+        }
+        self.fav_moves.push(moves);
+        if changed {
+            self.refresh_favorites_menu(&old);
+        }
+        // (not read yet: the file follows when it comes)
+        if !self.favorites_unread() || changed {
+            self.save_favorites();
+        }
+    }
+
+    /// Another hdir may have changed the file: have it looked at.
+    pub(super) fn check_favorites(&mut self) {
+        if self.favorites_unread() {
+            return;
+        }
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        if let Some(tx) = self.fav_worker() {
+            let seq = self.fav_seq;
+            let _ = tx.send(FavJob::Check { dir, seq });
+        }
+    }
+
+    /// Take in the list the worker read. Not under a window that names its
+    /// entries, except the list itself, which is drawn again.
+    pub(super) fn tick_favorites(&mut self) -> bool {
+        while let Ok(reply) = self.fav_replies.try_recv() {
+            self.fav_incoming = Some(reply);
+        }
+        let listed = self.dialog.is_none()
+            && matches!(
+                self.menu.as_ref().map(|m| &m.kind),
+                Some(MenuKind::Favorites)
+            );
+        if !(listed || self.calm()) {
+            return false;
+        }
+        // (an answer from before our latest change is out of date)
+        let Some(reply) = self.fav_incoming.take().filter(|r| r.seq == self.fav_seq) else {
+            return false;
+        };
+        self.fav_synced = reply.list.clone();
+        if reply.list == self.favorites {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.favorites, reply.list);
+        self.refresh_favorites_menu(&old);
+        true
+    }
+
+    /// The open favorites list, redrawn with the cursor on the same entry.
+    fn refresh_favorites_menu(&mut self, old: &Hotlist) {
+        let Some(open) = &self.menu else {
+            return;
+        };
+        if !matches!(open.kind, MenuKind::Favorites) {
+            return;
+        }
+        let cursor = open.menu.cursor;
+        let row = cursor
+            .checked_sub(1)
+            .and_then(|i| old.entries().get(i))
+            .and_then(|e| self.favorites.position_of(e))
+            .map_or(cursor.min(self.favorites.len()), |i| i + 1);
+        let status = self.status.take();
+        self.open_favorites(row);
+        self.status = status;
+    }
+}

@@ -386,6 +386,10 @@ fn jobs(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
     let limit = wait_left(by, Duration::from_secs(5));
     q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
+    // a move that ended just now has its favorites to write
+    if q.app.favorites_saving() {
+        favorites(q);
+    }
 }
 
 /// Rename failures that never got their turn on screen.

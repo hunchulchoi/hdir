@@ -1,0 +1,191 @@
+//! HDIR-347: favorites follow hdir's own renames and moves, and what another
+//! hdir writes is read and kept.
+
+use super::*;
+use crate::places::{HotEntry, Hotlist};
+
+const LONG: Duration = Duration::from_secs(30);
+
+fn with_config(app: &mut App, cfg: &TempDir) {
+    app.configure(Some(cfg.path().to_path_buf()), None);
+}
+
+/// The folder of the left panel, as favorites are written.
+fn here(app: &App) -> PathBuf {
+    crate::platform::shown_path(&app.panels[0].cwd)
+}
+
+fn add(app: &mut App, path: &Path, label: Option<&str>) {
+    assert!(app.favorites.add(path, label));
+    app.save_favorites();
+    assert!(app.flush_favorites(LONG));
+}
+
+fn on_disk(cfg: &TempDir) -> Vec<PathBuf> {
+    let list = crate::places::load_favorites(Some(cfg.path())).0;
+    list.places().into_iter().map(|(p, _)| p).collect()
+}
+
+fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        assert!(
+            start.elapsed() < LONG,
+            "{what} timed out: {:?}",
+            app.favorites
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn rename_cursor(app: &mut App, to: &str) {
+    press(app, KeyCode::F(2));
+    for _ in 0..20 {
+        press(app, KeyCode::Backspace);
+    }
+    type_str(app, to);
+    press(app, KeyCode::Enter);
+    wait_idle(app);
+    settle(app);
+}
+
+fn undo(app: &mut App) {
+    press_mods(app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    wait_idle(app);
+    settle(app);
+}
+
+#[test]
+fn a_renamed_folder_keeps_its_favorites_and_undo_takes_them_back() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let root = here(&app);
+    let old = [
+        root.join("adir"),
+        root.join("adir").join("in it"),
+        root.join("adir-2"),
+    ];
+    for p in &old {
+        add(&mut app, p, None);
+    }
+    press(&mut app, KeyCode::Down); // adir
+    rename_cursor(&mut app, "새 '폴더'");
+    let moved = root.join("새 '폴더'");
+    assert!(moved.is_dir(), "{:?}", app.status);
+    let new = [moved.clone(), moved.join("in it"), root.join("adir-2")];
+    assert_eq!(fav_paths(&app), new);
+    assert!(app.flush_favorites(LONG));
+    assert_eq!(on_disk(&cfg), new);
+    undo(&mut app);
+    assert!(root.join("adir").is_dir(), "{:?}", app.status);
+    assert_eq!(fav_paths(&app), old);
+    assert!(app.flush_favorites(LONG));
+    assert_eq!(on_disk(&cfg), old);
+}
+
+#[test]
+fn a_rename_that_fails_leaves_the_favorites() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let adir = here(&app).join("adir");
+    add(&mut app, &adir, None);
+    press(&mut app, KeyCode::Down); // adir
+    rename_cursor(&mut app, "bdir"); // taken
+    assert_eq!(fav_paths(&app), std::slice::from_ref(&adir));
+    assert_eq!(on_disk(&cfg), [adir]);
+}
+
+#[test]
+fn a_moved_folder_keeps_its_favorite_and_undo_takes_it_back() {
+    let (tmp, mut app) = fixture_job();
+    fs::create_dir(tmp.path().join("src").join("폴 더")).unwrap();
+    app.panels[0].reload();
+    settle(&mut app);
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let old = here(&app).join("폴 더");
+    let new = crate::platform::shown_path(&app.panels[1].cwd).join("폴 더");
+    add(&mut app, &old, Some("F"));
+    press(&mut app, KeyCode::Down); // the folder
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Enter);
+    wait_job(&mut app);
+    assert!(new.is_dir(), "{:?}", app.status);
+    assert_eq!(app.favorites.entries(), [HotEntry::dir(&new, Some("F"))]);
+    assert!(app.flush_favorites(LONG));
+    assert_eq!(on_disk(&cfg), [new]);
+    undo(&mut app);
+    assert_eq!(app.favorites.entries(), [HotEntry::dir(&old, Some("F"))]);
+    assert!(app.flush_favorites(LONG));
+    assert_eq!(on_disk(&cfg), [old]);
+}
+
+#[test]
+fn what_another_hdir_added_is_seen_when_the_window_is_back_or_the_list_opens() {
+    let (t, mut one) = fixture();
+    let _keep = t;
+    let (t2, mut two) = fixture();
+    let _keep2 = t2;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut one, &cfg);
+    with_config(&mut two, &cfg);
+    let first = here(&two).join("adir");
+    add(&mut two, &first, None);
+    assert!(!one.handle_event(Event::FocusGained));
+    tick_until(&mut one, "focus", |a| a.favorites.contains(&first));
+    let second = here(&two).join("bdir");
+    add(&mut two, &second, Some("둘째"));
+    press(&mut one, KeyCode::F(11));
+    tick_until(&mut one, "open list", |a| a.favorites.contains(&second));
+    let menu = &one.menu.as_ref().expect("the list stays open").menu;
+    assert_eq!(menu.items.len(), 3, "{:?}", menu.items);
+    assert_eq!(menu.items[2], "2 둘째");
+}
+
+#[test]
+fn two_hdir_change_the_list_and_nothing_is_lost_or_brought_back() {
+    let (t, mut one) = fixture();
+    let _keep = t;
+    let (t2, mut two) = fixture();
+    let _keep2 = t2;
+    let cfg = tempfile::tempdir().unwrap();
+    let root = here(&one);
+    let at = |n: &str| root.join(n);
+    let start = Hotlist::from_entries(vec![
+        HotEntry::dir(at("a"), Some("A")),
+        HotEntry::Separator,
+        HotEntry::dir(at("b"), None),
+    ]);
+    crate::places::save_favorites(cfg.path(), &start).unwrap();
+    with_config(&mut one, &cfg);
+    with_config(&mut two, &cfg);
+    add(&mut one, &at("one"), Some("1"));
+    add(&mut two, &at("two"), None);
+    let list = || crate::places::load_favorites(Some(cfg.path())).0;
+    let mut want = start.entries().to_vec();
+    want.push(HotEntry::dir(at("one"), Some("1")));
+    want.push(HotEntry::dir(at("two"), None));
+    let got = list();
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    assert_eq!(got.entries()[..3], want[..3], "order, label, separator");
+    for e in &want {
+        assert!(e.is_separator() || got.entries().contains(e), "{got:?}");
+    }
+    // one removes `a`; two, which still shows it, saves afterwards
+    one.open_favorites(1);
+    one.delete_favorite(1);
+    one.menu = None;
+    assert!(one.flush_favorites(LONG));
+    assert!(!list().contains(&at("a")), "{:?}", list());
+    add(&mut two, &at("late"), None);
+    let got = on_disk(&cfg);
+    assert!(!got.contains(&at("a")), "{got:?}");
+    for n in ["b", "one", "two", "late"] {
+        assert!(got.contains(&at(n)), "{n}: {got:?}");
+    }
+}

@@ -1,13 +1,14 @@
 //! Favorite folders (kept in `favorites.toml`) and the folders visited in
 //! this run (most recent first).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
 use crate::favmark::FavMarks;
+use crate::platform::shown_path;
 
 /// How many visited folders the history keeps.
 pub const HISTORY_CAP: usize = 50;
@@ -334,6 +335,51 @@ impl Hotlist {
     /// The entry (folder or pair) with quick number `n`.
     pub fn numbered_entry(&self, n: usize) -> Option<&HotEntry> {
         self.entries.get(self.index_of_number(n)?)
+    }
+
+    /// Follow folders moved from `.0` to `.1`: every path that is a moved
+    /// one, or lies below it, gets the new start (whole path components).
+    /// All pairs count at once, so a swap of two names works. `true` when
+    /// the list changed.
+    pub fn retarget(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let map: HashMap<PathBuf, PathBuf> = moves
+            .iter()
+            // (a name that is not UTF-8 cannot be written: the old one stays)
+            .filter(|(_, to)| to.to_str().is_some())
+            .map(|(from, to)| (shown_path(from), shown_path(to)))
+            .collect();
+        if map.is_empty() {
+            return false;
+        }
+        let follow = |p: &mut PathBuf| {
+            let shown = shown_path(p);
+            let found = shown.ancestors().find_map(|a| map.get_key_value(a));
+            let Some((from, to)) = found else {
+                return;
+            };
+            match shown.strip_prefix(from) {
+                // (joining an empty rest would add a separator)
+                Ok(rest) if rest.as_os_str().is_empty() => p.clone_from(to),
+                Ok(rest) => *p = to.join(rest),
+                Err(_) => {}
+            }
+        };
+        let mut entries = self.entries.clone();
+        for e in &mut entries {
+            match e {
+                HotEntry::Dir { path, .. } => follow(path),
+                HotEntry::Pair { left, right, .. } => {
+                    follow(left);
+                    follow(right);
+                }
+                HotEntry::Separator => {}
+            }
+        }
+        if entries == self.entries {
+            return false;
+        }
+        *self = Self::from_entries(entries);
+        true
     }
 
     /// Folders with their labels, separators left out.

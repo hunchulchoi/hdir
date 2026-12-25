@@ -272,6 +272,9 @@ pub struct UndoApplied {
     /// What is at these paths was made anew by the undo (a folder created
     /// again, a copy from another drive), see [`UndoStack::made_anew`].
     pub anew: Vec<PathBuf>,
+    /// `(from, to)` of each item of a move that went back, for what names
+    /// folders by path (the favorites).
+    pub back: Vec<(PathBuf, PathBuf)>,
 }
 
 fn apply_with(
@@ -283,6 +286,7 @@ fn apply_with(
         stranded: Vec::new(),
         anew: Vec::new(),
         moved: Vec::new(),
+        back: Vec::new(),
         message,
         retry: None,
     };
@@ -406,6 +410,7 @@ fn apply_with(
             let mut errors = Vec::new();
             let mut failed_dirs = Vec::new();
             let mut failed_pairs = Vec::new();
+            let mut back = Vec::new();
             // new names that another file has by now
             let mut other = Vec::new();
             // Merged-away source directories first, so they exist again.
@@ -422,7 +427,7 @@ fn apply_with(
                     continue;
                 }
                 match restore(&new, &orig, &mut anew) {
-                    Ok(()) => {}
+                    Ok(()) => back.push((new, orig)),
                     Err(Restore::Failed(e)) => {
                         errors.push(e);
                         failed_pairs.push((orig, new));
@@ -457,6 +462,7 @@ fn apply_with(
                 stranded: Vec::new(),
                 anew,
                 moved: Vec::new(),
+                back,
                 message: and_other(message, &other),
                 retry,
             }
@@ -717,6 +723,7 @@ fn batch_undone(b: BatchBack) -> UndoApplied {
         stranded: b.stranded,
         moved: b.moved,
         anew: Vec::new(),
+        back: Vec::new(),
     }
 }
 
@@ -740,6 +747,7 @@ fn remote_undo(
             stranded: Vec::new(),
             anew: Vec::new(),
             moved: Vec::new(),
+            back: Vec::new(),
             message: Ok(ok_msg),
             retry: None,
         },
@@ -747,6 +755,7 @@ fn remote_undo(
             stranded: Vec::new(),
             anew: Vec::new(),
             moved: Vec::new(),
+            back: Vec::new(),
             retry: (e == disconnected_msg()).then(again),
             message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         },
@@ -763,6 +772,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
             stranded: Vec::new(),
             anew: Vec::new(),
             moved: Vec::new(),
+            back: Vec::new(),
             message: store.open_os_trash().map(|()| {
                 crate::i18n::t(
                     "Finder 휴지통에서 '되돌려 놓기'로 복원하세요",
@@ -780,6 +790,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
                 stranded: Vec::new(),
                 anew: Vec::new(),
                 moved: Vec::new(),
+                back: Vec::new(),
                 message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
                 retry: Some(UndoOp::Trash { items }),
             };
@@ -839,6 +850,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
         stranded: Vec::new(),
         anew,
         moved: Vec::new(),
+        back: Vec::new(),
         message: if problem { Err(message) } else { Ok(message) },
         retry: (!retry_items.is_empty()).then_some(UndoOp::Trash { items: retry_items }),
     }

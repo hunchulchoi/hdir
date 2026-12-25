@@ -221,8 +221,8 @@ impl App {
             self.settings.warnings.extend(warnings);
         }
         if let Some(loaded) = files.favorites.take() {
+            self.fav_synced = loaded.list.clone();
             self.favorites = loaded.list;
-            self.fav_backup.store(loaded.broken, Ordering::SeqCst);
             self.fav_absent.store(loaded.absent, Ordering::SeqCst);
             self.settings.warnings.extend(loaded.warnings);
         }
@@ -331,11 +331,17 @@ impl App {
             Part::Place(found) => self.start.none_late = found.absent,
             Part::Favorites(loaded) => {
                 self.start.favorites = false;
-                self.fav_backup.store(loaded.broken, Ordering::SeqCst);
                 self.fav_absent.store(loaded.absent, Ordering::SeqCst);
                 self.late_warnings(loaded.warnings);
                 let mine = std::mem::take(&mut self.favorites);
-                let mut all = loaded.list.entries().to_vec();
+                self.fav_synced = loaded.list.clone();
+                // what was renamed or moved while the file was on its way
+                let mut list = loaded.list;
+                let mut followed = false;
+                for moves in &self.fav_moves {
+                    followed |= list.retarget(moves);
+                }
+                let mut all = list.entries().to_vec();
                 all.extend_from_slice(mine.entries());
                 self.favorites = crate::places::Hotlist::from_entries(all);
                 // a folder that is in both keeps the name given just now
@@ -344,7 +350,7 @@ impl App {
                         self.favorites.set_label(at, e.label());
                     }
                 }
-                if std::mem::take(&mut self.start.favorites_changed) {
+                if std::mem::take(&mut self.start.favorites_changed) || followed {
                     self.save_favorites();
                 }
             }
@@ -488,6 +494,11 @@ impl App {
             self.saved_later();
         }
         waits
+    }
+
+    /// The favorites file is still on its way.
+    pub(super) fn favorites_unread(&self) -> bool {
+        self.start.favorites
     }
 
     /// The same for the aliases.
