@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
+use crate::coalesce;
 use crate::du::{Kind, Msg, Row, Scan};
 use crate::follow_remote::Lines;
 use crate::follow_src::Kill;
@@ -635,7 +635,7 @@ pub fn spawn(session: Arc<RemoteSession>, root: PathBuf) -> Scan {
 
 /// [`spawn`] that also tells about the folder as a whole.
 pub fn spawn_whole(session: Arc<RemoteSession>, root: PathBuf) -> (Scan, Arc<Whole>) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crate::du::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let kill = Arc::new(Kill::default());
     let (flag, k) = (Arc::clone(&cancel), Arc::clone(&kill));
@@ -659,14 +659,14 @@ pub fn spawn_whole(session: Arc<RemoteSession>, root: PathBuf) -> (Scan, Arc<Who
     (scan, whole)
 }
 
-fn end_with(tx: &Sender<Msg>, error: String) {
+fn end_with(tx: &coalesce::Sender<Msg>, error: String) {
     let _ = tx.send(Msg::End {
         cancelled: false,
         error: Some(error),
     });
 }
 
-fn end_cancelled(tx: &Sender<Msg>) {
+fn end_cancelled(tx: &coalesce::Sender<Msg>) {
     let _ = tx.send(Msg::End {
         cancelled: true,
         error: None,
@@ -698,7 +698,7 @@ fn list_rows(
 fn run(
     session: &RemoteSession,
     root: &Path,
-    tx: &Sender<Msg>,
+    tx: &coalesce::Sender<Msg>,
     cancel: &AtomicBool,
     kill: &Arc<Kill>,
     whole: &Whole,
@@ -783,11 +783,11 @@ fn lock(t: &Mutex<Tally>) -> std::sync::MutexGuard<'_, Tally> {
     t.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn send_all(tx: &Sender<Msg>, msgs: Vec<Msg>) -> bool {
+fn send_all(tx: &coalesce::Sender<Msg>, msgs: Vec<Msg>) -> bool {
     msgs.into_iter().all(|m| tx.send(m).is_ok())
 }
 
-fn read_stderr(mut stderr: Box<dyn Read + Send>, tally: &Mutex<Tally>, tx: &Sender<Msg>) {
+fn read_stderr(mut stderr: Box<dyn Read + Send>, tally: &Mutex<Tally>, tx: &coalesce::Sender<Msg>) {
     let mut lines = Lines::default();
     let mut buf = [0u8; 1024];
     loop {

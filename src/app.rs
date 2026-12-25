@@ -20475,6 +20475,60 @@ mod tests {
         }
 
         #[test]
+        fn the_first_tick_back_takes_only_the_latest_progress_and_the_question() {
+            thread_local! {
+                static BASE: Instant = Instant::now();
+                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
+            }
+            fn mono() -> Instant {
+                BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+            }
+            let (_t, mut app) = fixture();
+            app.mono = mono;
+            app.mono_epoch = BASE.with(|b| *b);
+            app.ask_idle = Some(Duration::from_secs(1));
+            app.job = Some(job_of(JobHandle::spawn_scripted(|w| {
+                w.started(crate::fs_ops::Totals {
+                    files: 1,
+                    bytes: 100_000,
+                });
+                for _ in 0..100_000 {
+                    w.on_progress(1, std::path::Path::new("big"));
+                }
+                w.on_conflict(std::path::Path::new("there already"));
+                OpReport::failed("boom")
+            })));
+            // the terminal is away: the worker goes on, nothing ticks
+            let start = Instant::now();
+            while !app.job.as_ref().unwrap().handle.has_asked() {
+                assert!(start.elapsed() < Duration::from_secs(30), "no question");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let queued = app.job.as_ref().unwrap().handle.queued();
+            let back = Instant::now();
+            app.tick();
+            eprintln!(
+                "HDIR-356 first tick back: {queued} events, {:?}",
+                back.elapsed()
+            );
+            assert_eq!(queued, 3, "events wait");
+            let job = app.job.as_ref().unwrap();
+            assert_eq!(job.view.bytes_done, 100_000);
+            assert_eq!(job.handle.queued(), 0);
+            MS.with(|m| m.set(m.get() + 1000));
+            app.tick();
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            app.job.as_ref().unwrap().handle.cancel();
+            while !app.job.as_ref().unwrap().handle.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(30), "not over");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.tick();
+            assert!(app.job.is_none() && app.dialog.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("boom")));
+        }
+
+        #[test]
         fn a_quit_question_stops_a_job_conflict_dialog_from_replacing_it() {
             let (_t, mut app) = fixture();
             let _dir = blocked_job(&mut app);
@@ -52170,7 +52224,7 @@ mod tests {
         fn deleting_a_skipped_row_asks_by_name_and_claims_no_size() {
             let (t, mut app, _f) = env();
             fs::create_dir(t.path().join("OneDrive")).unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = crate::du::channel();
             let root = app.panels[0].cwd.clone();
             let pane = DuPane::with_scan(root, crate::du::Scan::detached(rx));
             tx.send(crate::du::Msg::Listed(vec![crate::du::Row {

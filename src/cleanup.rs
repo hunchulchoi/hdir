@@ -2,6 +2,7 @@
 //! The engine only reports: it never deletes, moves or changes anything.
 //! It looks at the folder's direct children and never follows a symlink.
 
+use crate::coalesce;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -10,7 +11,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use unicode_normalization::UnicodeNormalization;
@@ -1389,8 +1389,23 @@ pub enum Msg {
 
 /// A scan on a worker thread. Dropping it cancels the scan.
 pub struct Scan {
-    pub rx: Receiver<Msg>,
+    pub rx: coalesce::Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+}
+
+/// The channel a scan reports on: of each kind of progress only the newest
+/// waits; how it ended is kept.
+pub(crate) fn channel() -> (coalesce::Sender<Msg>, coalesce::Receiver<Msg>) {
+    coalesce::channel(superseded)
+}
+
+fn superseded(msg: &Msg) -> Option<u64> {
+    match msg {
+        Msg::Progress(Progress::Hashing { .. }) => Some(0),
+        Msg::Progress(Progress::Listed { .. }) => Some(1),
+        Msg::Progress(Progress::Folder(_)) => Some(2),
+        _ => None,
+    }
 }
 
 impl Scan {
@@ -1422,7 +1437,7 @@ impl Scan {
         + Send
         + 'static,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let failed = tx.clone();
@@ -1469,7 +1484,7 @@ impl Scan {
 
     /// A scan fed by hand, and a look at whether it was cancelled.
     #[cfg(test)]
-    pub(crate) fn detached(rx: Receiver<Msg>) -> (Self, Probe) {
+    pub(crate) fn detached(rx: coalesce::Receiver<Msg>) -> (Self, Probe) {
         let cancel = Arc::new(AtomicBool::new(false));
         let probe = Probe(Arc::clone(&cancel));
         (Self { rx, cancel }, probe)
@@ -1495,6 +1510,34 @@ impl Drop for Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_nobody_reads_is_kept_as_the_newest_of_each_kind() {
+        let (all_sent, sent) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let scan = Scan::spawn_running(move |_, progress| {
+            for entries in 1..=10_000 {
+                progress(Progress::Listed { entries });
+            }
+            all_sent.send(()).unwrap();
+            let _ = held.recv();
+            Ok(None)
+        });
+        sent.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let got: Vec<Msg> = scan.rx.try_iter().collect();
+        eprintln!("HDIR-356 cleanup messages waiting: {}", got.len());
+        assert_eq!(got.len(), 1, "messages wait");
+        assert!(matches!(
+            got[..],
+            [Msg::Progress(Progress::Listed { entries: 10_000 })]
+        ));
+        release.send(()).unwrap();
+        assert!(matches!(
+            scan.rx.recv_timeout(std::time::Duration::from_secs(30)),
+            Ok(Msg::Cancelled)
+        ));
+    }
 
     const HOUR: u64 = 60 * 60;
     /// Long enough without a change to be offered at all.

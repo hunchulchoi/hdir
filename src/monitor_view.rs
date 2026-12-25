@@ -964,7 +964,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use unicode_width::UnicodeWidthStr;
@@ -1085,13 +1085,13 @@ mod tests {
 
     struct Rig {
         pane: MonitorPane,
-        tx: Sender<Snapshot>,
+        tx: crate::coalesce::Sender<Snapshot>,
         collects: Arc<AtomicUsize>,
         spy: Arc<Spy>,
     }
 
     fn rig(tab: Tab) -> Rig {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crate::monitor::channel();
         let collects = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&collects);
         let spy = Arc::new(Spy::default());
@@ -1965,7 +1965,14 @@ mod tests {
     #[test]
     fn no_process_refresh_happens_while_the_ports_tab_is_shown() {
         let (mut pane, seen) = counting_pane(Tab::Ports);
-        wait_until("samples", || seen.lock().unwrap().len() >= 3);
+        // a sample is taken only when the one before has been read
+        let read_until = |pane: &mut MonitorPane, what: &str, done: &dyn Fn(&[bool]) -> bool| {
+            wait_until(what, || {
+                pane.tick();
+                done(&seen.lock().unwrap())
+            });
+        };
+        read_until(&mut pane, "samples", &|all| all.len() >= 3);
         assert!(
             seen.lock().unwrap().iter().all(|&p| !p),
             "ports: no processes"
@@ -1973,17 +1980,15 @@ mod tests {
         // the processes tab wants them
         pane.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &km());
         assert_eq!(pane.tab(), Tab::Overview);
-        wait_until("a sample with them", || {
-            seen.lock().unwrap().contains(&true)
-        });
+        read_until(&mut pane, "a sample with them", &|all| all.contains(&true));
         // and the ports tab again does not
         pane.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &km());
         assert_eq!(pane.tab(), Tab::Ports);
-        std::thread::sleep(Duration::from_millis(40));
-        let n = seen.lock().unwrap().len();
-        std::thread::sleep(Duration::from_millis(60));
+        // (one may be in the making: it is left out)
+        let n = seen.lock().unwrap().len() + 1;
+        read_until(&mut pane, "more samples", &|all| all.len() >= n + 3);
         let all = seen.lock().unwrap().clone();
-        assert!(all.len() > n && all[n..].iter().all(|&p| !p), "{all:?}");
+        assert!(all[n..].iter().all(|&p| !p), "{all:?}");
     }
 
     #[test]
