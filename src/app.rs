@@ -18311,7 +18311,6 @@ fn held_note(n: usize) -> String {
     )
 }
 
-/// Status-bar text for a finished copy/move job.
 #[cfg(test)]
 mod job_summary_tests {
     use super::*;
@@ -18367,8 +18366,20 @@ mod job_summary_tests {
                     with_lang(Lang::Ko, || job_summary(kind, &report)),
                     with_lang(Lang::En, || job_summary(kind, &report)),
                 );
-                assert!(ko.starts_with("디스크에 없을 수 있음"), "{ko}");
-                assert!(en.starts_with("May not be on the disk"), "{en}");
+                if outcome == OpOutcome::Cancelled {
+                    // first that it was cancelled, then the doubt
+                    assert!(
+                        ko.starts_with("취소됨") && ko.contains("디스크에 없을 수 있음"),
+                        "{ko}"
+                    );
+                    assert!(
+                        en.starts_with("Cancelled") && en.contains("may not be on the disk"),
+                        "{en}"
+                    );
+                } else {
+                    assert!(ko.starts_with("디스크에 없을 수 있음"), "{ko}");
+                    assert!(en.starts_with("May not be on the disk"), "{en}");
+                }
                 if let OpOutcome::Failed(why) = &outcome {
                     assert!(ko.contains(why) && en.contains(why), "{ko} / {en}");
                 }
@@ -18377,10 +18388,15 @@ mod job_summary_tests {
     }
 }
 
+/// Status-bar text for a finished copy/move job.
 fn job_summary(kind: JobKind, report: &OpReport) -> String {
     let n = report.copied;
     let mut status = match &report.outcome {
         // never "copied N" for what a power cut or a pulled drive could undo
+        OpOutcome::Cancelled if report.not_on_disk => crate::tr!(
+            "취소됨, 복사한 것이 디스크에 없을 수 있음 (처리 {n}개)",
+            "Cancelled; what was copied may not be on the disk yet ({n} done)"
+        ),
         outcome if report.not_on_disk => {
             let mut s = crate::tr!(
                 "디스크에 없을 수 있음 (처리 {n}개)",
@@ -30057,6 +30073,37 @@ mod tests {
                 "{:?}",
                 app.status
             );
+        }
+
+        /// An old Windows console shows `·` as `|` (HDIR-378), in every frame;
+        /// the copy has the real name.
+        #[test]
+        fn a_name_shown_with_plain_symbols_is_copied_as_it_is() {
+            let (t, _c, mut app, _fake) = env(true, true, "");
+            fs::write(t.path().join("a·b.txt"), "").unwrap();
+            app.active_panel_mut().reload();
+            cursor_to(&mut app, "a·b.txt");
+            let backend = ratatui::backend::TestBackend::new(100, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            // the second one is drawn anew, as after an editor
+            for _ in 0..2 {
+                terminal
+                    .draw(|f| {
+                        let wide = crate::console_symbols::PLAIN;
+                        crate::console_symbols::draw(&mut app, f, &wide);
+                    })
+                    .unwrap();
+                let shown: String = (terminal.backend().buffer().content.iter())
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(shown.contains("a|b") && !shown.contains('·'), "{shown}");
+                terminal.clear().unwrap();
+            }
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            let real = app.active_panel().cwd.join("a·b.txt");
+            let want = crate::clipboard::base64(real.display().to_string().as_bytes());
+            assert_eq!(osc_text(&bytes), want);
         }
 
         #[test]

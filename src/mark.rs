@@ -52,16 +52,15 @@ impl Mark {
     }
 }
 
-/// What was moved or renamed, by its new path (see [`Mark`]). `None`: it was
-/// not there when it was looked at again, and may be the next time.
+/// What was moved or renamed, by its new path (see [`Mark`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Marks(HashMap<PathBuf, Option<Mark>>);
+pub struct Marks(HashMap<PathBuf, Mark>);
 
 impl Marks {
     /// Look at what has just come to `path`. Blocking.
     pub fn note(&mut self, path: &Path) {
         if let Some(mark) = Mark::of(path) {
-            self.0.insert(path.to_path_buf(), Some(mark));
+            self.0.insert(path.to_path_buf(), mark);
         }
     }
 
@@ -72,11 +71,15 @@ impl Marks {
 
     /// All that was at one of `paths` or below it is a new file since: know it
     /// by what it is now, at `now(path)`. (Whose file that is cannot be told:
-    /// one replaced before is taken for hdir's, too.) Blocking.
+    /// one replaced before is taken for hdir's, too.) Where nothing is, the
+    /// mark from before stays, to tell what comes there later. Blocking.
     pub fn look_again(&mut self, paths: &HashSet<PathBuf>, now: impl Fn(&Path) -> PathBuf) {
         for (path, mark) in &mut self.0 {
-            if path.ancestors().any(|a| paths.contains(a)) {
-                *mark = Mark::of(&now(path));
+            if !path.ancestors().any(|a| paths.contains(a)) {
+                continue;
+            }
+            if let Some(new) = Mark::of(&now(path)) {
+                *mark = new;
             }
         }
     }
@@ -87,8 +90,7 @@ impl Marks {
 
     /// Is another file at `path` now? Not when nothing is known. Blocking.
     pub fn other_at(&self, path: &Path) -> bool {
-        let known = self.0.get(path).and_then(Option::as_ref);
-        let known = known.zip(Mark::of(path));
+        let known = self.0.get(path).zip(Mark::of(path));
         known.is_some_and(|(then, now)| then.is_other(&now))
     }
 }
@@ -96,6 +98,20 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_stays_while_nothing_is_there() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("a");
+        std::fs::write(&at, "the file").unwrap();
+        let mut marks = Marks::default();
+        marks.note(&at);
+        // (kept, so its number is not given out again)
+        std::fs::rename(&at, t.path().join("kept")).unwrap();
+        marks.look_again(&HashSet::from([at.clone()]), Path::to_path_buf);
+        std::fs::write(&at, "another file, made later").unwrap();
+        assert!(marks.other_at(&at));
+    }
 
     #[test]
     fn another_file_is_known_by_more_than_its_number() {
