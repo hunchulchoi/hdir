@@ -12,6 +12,7 @@ use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, locked, not_don
 use crate::git_push::{self, last, no_talk};
 use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_switch::{self, ENGLISH};
+use crate::git_trust::Seal;
 use crate::git_write;
 use crate::gitstat::{self, Setting};
 use crate::i18n::t;
@@ -136,19 +137,80 @@ fn names_a_strategy(settings: &[Setting], branch: &str) -> bool {
         || !twohead.split_whitespace().all(usual)
 }
 
-/// Is `address` a folder on another computer that Windows connects to? Only
-/// that tells it who the user is, and nobody was asked about the address.
-fn on_a_server(address: &str, top: &Path) -> bool {
-    // (git reads `%2F` in such an address as `/`)
-    if cfg!(windows) && address.starts_with("file://") && address.contains('%') {
-        return true;
+/// Before Windows connects to another computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    pub remote: String,
+    /// The computer.
+    pub host: String,
+    /// The address, to show.
+    pub shown: String,
+    pub seal: Seal,
+}
+
+/// `%2F` is `/` in the address of a `file://`.
+fn decoded(text: &str) -> String {
+    let (bytes, mut out, mut at) = (text.as_bytes(), Vec::new(), 0);
+    while let Some(&b) = bytes.get(at) {
+        let hex = bytes.get(at + 1..at + 3).filter(|_| b == b'%');
+        let hex = hex.filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        let hex = hex.and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                at += 3;
+            }
+            None => {
+                out.push(b);
+                at += 1;
+            }
+        }
     }
-    let other = |path: &str| git_write::on_another_server(Path::new(path), top);
-    match address.strip_prefix("file://") {
-        None => other(address),
-        Some(rest) if rest.starts_with('/') => other(rest),
-        Some(rest) => rest.as_bytes().get(1) != Some(&b':') && other(&format!("//{rest}")),
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The computer in `//computer/share` and the like, as Windows reads that.
+/// In doubt it is one: that only asks.
+fn computer(address: &str) -> Option<String> {
+    let path = match address.strip_prefix("file://").map(decoded) {
+        None => address.to_string(),
+        Some(rest) if rest.starts_with('/') || rest.as_bytes().get(1) == Some(&b':') => rest,
+        // (git puts these in front of all else, a `\` too)
+        Some(rest) => format!("//{rest}"),
+    };
+    let path = path.replace('\\', "/");
+    let device = path.strip_prefix("/??/");
+    let mut parts = device
+        .or_else(|| path.strip_prefix("//"))?
+        .split('/')
+        .filter(|part| !part.is_empty());
+    let mut first = parts.next()?;
+    if device.is_none() {
+        // `//?/C:/x` and `//./C:/x` are names of devices, others are servers
+        if !matches!(first, "?" | ".") {
+            return Some(first.into());
+        }
+        first = parts.next()?;
     }
+    if first.eq_ignore_ascii_case("UNC") {
+        return parts.next().map(String::from);
+    }
+    // (`C:/../UNC/server` leads out of the drive)
+    let drive = first.len() == 2 && first.ends_with(':');
+    (!drive || parts.any(|part| part == "..")).then(|| first.to_string())
+}
+
+/// The computer Windows would connect to for a fetch from `address`, and
+/// not the one `top` is on. Only that tells it who the user is.
+fn on_a_server(address: &str, top: &Path) -> Option<String> {
+    // (these are in this one)
+    let here = ["localhost", "wsl.localhost", "wsl$"];
+    let host = computer(address).filter(|_| cfg!(windows))?;
+    if here.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
+        return None;
+    }
+    let own = computer(&top.to_string_lossy());
+    (!own.is_some_and(|own| own.eq_ignore_ascii_case(&host))).then_some(host)
 }
 
 /// `address` as git writes it in `FETCH_HEAD` (measured with 2.43 and 2.54):
@@ -288,6 +350,8 @@ struct Plan {
     addresses: Vec<String>,
     /// The branch follows one of this remote.
     follows: bool,
+    /// It is a shared folder of another computer.
+    share: Option<Share>,
 }
 
 fn plan(
@@ -345,16 +409,24 @@ fn plan(
     if let Err(why) = git_push::kind(first) {
         return refused(&why);
     }
-    if on_a_server(first, &repo.top) {
-        return refused(t(
-            "원격이 다른 컴퓨터의 공유 폴더라 여기서 받지 않습니다. 터미널에서 하세요",
-            "The remote is a shared folder of another computer, so nothing is fetched here. Use a terminal",
-        ));
-    }
+    let share = match (
+        on_a_server(first, &repo.top),
+        git_push::without_login(first),
+    ) {
+        (None, _) => None,
+        (Some(_), None) => return hidden(),
+        (Some(host), Some(shown)) => Some(Share {
+            remote: remote.clone(),
+            host,
+            shown,
+            seal: Seal::of_address(first),
+        }),
+    };
     let of_branch = short.and_then(|b| last(&settings, &format!("branch.{b}.remote")));
     let follows = of_branch.as_ref() == Some(&remote);
     Ok(Ok(Plan {
         follows,
+        share,
         head,
         remote,
         branch,
@@ -384,6 +456,11 @@ impl Writer {
             Ok(plan) => plan,
             Err(end) => return Ok(end),
         };
+        if let Some(share) = &plan.share
+            && !allowed(&share.seal)
+        {
+            return Ok(End::AskShare(Box::new(share.clone())));
+        }
         let (consent, commands) = git_write::judge(reader, repo, stop)?;
         if let Some(consent) = consent
             && !allowed(&consent.seal)
@@ -734,6 +811,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_computer_of_a_shared_folder_is_known() {
+        for (address, want) in [
+            ("//srv/share/x", "srv"),
+            ("///srv/share/x", "srv"),
+            ("/\\srv/share/x", "srv"),
+            ("//?/UNC/srv/share", "srv"),
+            ("file://srv/share/x", "srv"),
+            ("file:////srv/share/x", "srv"),
+            ("file:///%2Fsrv/share/x", "srv"),
+            ("file:///%5Csrv/share/x", "srv"),
+            ("file://\\srv\\share/x", "srv"),
+            ("file://%5Csrv/share/x", "srv"),
+            ("//?/Unc/srv/share", "srv"),
+            ("/??/UNC/srv/share", "srv"),
+            ("//UNC/nas/x", "UNC"),
+            ("//./C:/../UNC/srv/share", "C:"),
+            ("file://./C:/../UNC/srv/share", "C:"),
+        ] {
+            assert_eq!(computer(address).as_deref(), Some(want), "{address}");
+        }
+        for address in [
+            "C:/y",
+            "../y",
+            "/y",
+            "//?/C:/y",
+            "//./C:/y",
+            "file:///C:/y",
+            "file:///C:/my%20y",
+            "file://C:/y",
+            "https://h/x",
+            "git@h:x",
+        ] {
+            assert_eq!(computer(address), None, "{address}");
+        }
+        let (there, here) = (Path::new("//SRV/a"), Path::new("C:/a"));
+        assert_eq!(on_a_server("//srv/b", there), None);
+        assert_eq!(on_a_server("//wsl.localhost/Ubuntu/x", here), None);
+        let want = cfg!(windows).then(|| "srv".to_string());
+        assert_eq!(on_a_server("//srv/b", here), want);
+    }
+
     // ---- with git: the remote is a bare repository in a temp folder ----
 
     /// A repository, the bare one it follows, and another that pushes there.
@@ -876,28 +995,30 @@ mod tests {
         assert_eq!(ask(d, &["tag"]), "");
     }
 
+    /// Asked about before anything connects there.
     #[cfg(windows)]
     #[test]
-    fn a_shared_folder_of_another_computer_is_known() {
-        let top = Path::new("C:/x");
-        for address in [
-            "//srv/share/x",
-            "file://srv/share/x",
-            "file:////srv/share/x",
-            "file:///%2Fsrv/share/x",
-        ] {
-            assert!(on_a_server(address, top), "{address}");
+    fn a_shared_folder_of_another_computer_is_asked_about() {
+        let Some((tmp, _bare, _other)) = three() else {
+            return;
+        };
+        let d = tmp.path();
+        let address = "//srv.invalid/share/x";
+        git(d, &["config", "remote.r0.url", address]);
+        for place in [Place::Worker, Place::NoTerminal, Place::Terminal] {
+            for pull in [false, true] {
+                let fetch = Fetch {
+                    place,
+                    ..wants(pull)
+                };
+                let End::AskShare(share) = carry(d, &Order::fetch(fetch), false) else {
+                    panic!("not asked");
+                };
+                assert_eq!((&*share.host, &*share.shown), ("srv.invalid", address));
+            }
         }
-        for address in [
-            "C:/y",
-            "../y",
-            "file:///C:/y",
-            "file://C:/y",
-            "https://h/x",
-            "git@h:x",
-        ] {
-            assert!(!on_a_server(address, top), "{address}");
-        }
+        // (only what is to come next: it does not connect)
+        assert_eq!(fetch(d, false, Place::Worker), End::Sign);
     }
 
     #[test]
