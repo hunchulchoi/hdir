@@ -1300,7 +1300,7 @@ fn the_longest_wait_counts_the_settings_and_the_cwd_file() {
     advance(5001);
     app.tick();
     assert!(forced(&app));
-    // jobs 5 + uploads 10 + config folder 4.9 + cwd file 5, rounded up
+    // jobs 5 + uploads 10 + config folder 5.2 + cwd file 5, rounded up
     let shot = screen(&mut app);
-    assert!(shot.contains("끝내기까지 최대 25초"), "{shot}");
+    assert!(shot.contains("끝내기까지 최대 26초"), "{shot}");
 }

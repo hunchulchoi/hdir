@@ -1,13 +1,56 @@
 //! Favorite folders (kept in `favorites.toml`) and the folders visited in
 //! this run (most recent first).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
 use crate::favmark::FavMarks;
+use crate::platform::shown_path;
+
+/// Folders moved from `.0` to `.1`, for paths written down before: a path
+/// that is a moved one, or lies below it, gets the new start (whole path
+/// components). All pairs count at once.
+pub struct Follow(HashMap<PathBuf, PathBuf>);
+
+impl Follow {
+    pub fn new(moves: &[(PathBuf, PathBuf)]) -> Self {
+        let map = moves
+            .iter()
+            // (a name that is not UTF-8 cannot be written: the old one stays)
+            .filter(|(_, to)| to.to_str().is_some())
+            .map(|(from, to)| (shown_path(from), shown_path(to)))
+            .collect();
+        Self(map)
+    }
+
+    pub fn path(&self, p: &mut PathBuf) {
+        let shown = shown_path(p);
+        let found = shown.ancestors().find_map(|a| self.0.get_key_value(a));
+        let Some((from, to)) = found else {
+            return;
+        };
+        match shown.strip_prefix(from) {
+            // (joining an empty rest would add a separator)
+            Ok(rest) if rest.as_os_str().is_empty() => p.clone_from(to),
+            Ok(rest) => *p = to.join(rest),
+            Err(_) => {}
+        }
+    }
+
+    pub fn entry(&self, e: &mut HotEntry) {
+        match e {
+            HotEntry::Dir { path, .. } => self.path(path),
+            HotEntry::Pair { left, right, .. } => {
+                self.path(left);
+                self.path(right);
+            }
+            HotEntry::Separator => {}
+        }
+    }
+}
 
 /// How many visited folders the history keeps.
 pub const HISTORY_CAP: usize = 50;
@@ -334,6 +377,23 @@ impl Hotlist {
     /// The entry (folder or pair) with quick number `n`.
     pub fn numbered_entry(&self, n: usize) -> Option<&HotEntry> {
         self.entries.get(self.index_of_number(n)?)
+    }
+
+    /// Follow folders moved from `.0` to `.1`: every path that is a moved
+    /// one, or lies below it, gets the new start (whole path components).
+    /// All pairs count at once, so a swap of two names works. `true` when
+    /// the list changed.
+    pub fn retarget(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let follow = Follow::new(moves);
+        let mut entries = self.entries.clone();
+        for e in &mut entries {
+            follow.entry(e);
+        }
+        if entries == self.entries {
+            return false;
+        }
+        *self = Self::from_entries(entries);
+        true
     }
 
     /// Folders with their labels, separators left out.
@@ -794,6 +854,22 @@ mod tests {
 
     fn dir(p: &str) -> HotEntry {
         HotEntry::dir(p, None)
+    }
+
+    #[test]
+    fn a_path_follows_a_move_by_whole_names_only() {
+        let moves = [(PathBuf::from("/x/adir"), PathBuf::from("/x/새 '곳'"))];
+        let follow = Follow::new(&moves);
+        for (from, to) in [
+            ("/x/adir", "/x/새 '곳'"),
+            ("/x/adir/한 글", "/x/새 '곳'/한 글"),
+            ("/x/adir-2", "/x/adir-2"),
+            ("/x", "/x"),
+        ] {
+            let mut p = PathBuf::from(from);
+            follow.path(&mut p);
+            assert_eq!(p, Path::new(to), "{from}");
+        }
     }
 
     fn labeled(p: &str, l: &str) -> HotEntry {

@@ -2605,13 +2605,34 @@ pub struct App {
     pub tree_find_cap: usize,
     /// Each panel's folder as last recorded in `history`.
     seen: [Option<PathBuf>; 2],
-    /// The one worker that writes favorites, in order (started on first use).
-    fav_saver: Option<Sender<(PathBuf, crate::places::Hotlist)>>,
+    /// The one worker that reads and writes the favorites file, in order
+    /// (started on first use).
+    fav_saver: Option<Sender<fav_glue::FavJob>>,
+    /// What it read, and the latest of that not taken in yet.
+    fav_reply: Sender<fav_glue::FavReply>,
+    fav_replies: Receiver<fav_glue::FavReply>,
+    fav_incoming: Option<fav_glue::FavReply>,
+    /// Counts the saves: an older answer is dropped.
+    fav_seq: u64,
+    /// The list as last sent or read: a save writes what changed since.
+    fav_synced: crate::places::Hotlist,
+    /// Renames and moves not sent to the worker yet.
+    fav_moves: Vec<crate::favsync::Moves>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// `favorites.toml` was unreadable at start: keep a copy before the
-    /// first save replaces it.
-    fav_backup: Arc<std::sync::atomic::AtomicBool>,
+    /// The last favorites save failed: said when hdir ends.
+    fav_unsaved: Arc<std::sync::atomic::AtomicBool>,
+    /// The last favorites save failed for want of the lock: worth one more
+    /// try, with a longer wait, before hdir ends.
+    fav_locked_out: Arc<std::sync::atomic::AtomicBool>,
+    /// That one more try has been made: once for the whole end, not for
+    /// each of its waits.
+    fav_retried: bool,
+    /// The favorites list on screen is of this one: redrawn once no dialog is
+    /// over it.
+    fav_stale: Option<crate::places::Hotlist>,
+    /// A look at the file was asked for before its first read was in.
+    fav_check_wanted: bool,
     /// `favorites.toml` was not there: one that is there at a save and
     /// that hdir did not write is somebody else's (or its drive came back)
     /// and is copied aside.
@@ -2808,6 +2829,7 @@ impl App {
 
     pub fn with_trash(left: PathBuf, right: PathBuf, trash: Arc<dyn TrashBackend>) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        let (fav_reply, fav_replies) = mpsc::channel();
         let (clip_osc_tx, clip_osc_rx) = mpsc::channel();
         let (zox_tx, zox_rx) = mpsc::channel();
         let (place_tx, place_rx) = mpsc::channel();
@@ -3122,8 +3144,18 @@ impl App {
             tree_find_gather: Duration::from_millis(150),
             tree_find_cap: crate::tree::FIND_CAP,
             fav_saver: None,
+            fav_reply,
+            fav_replies,
+            fav_incoming: None,
+            fav_seq: 0,
+            fav_synced: crate::places::Hotlist::default(),
+            fav_moves: Vec::new(),
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            fav_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_unsaved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_locked_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_retried: false,
+            fav_stale: None,
+            fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
             place_rx,
@@ -3510,6 +3542,7 @@ impl App {
     /// F11: "add the current folder", then the favorites with their
     /// numbers, labels and separators; the cursor on row `cursor`.
     fn open_favorites(&mut self, cursor: usize) {
+        self.fav_stale = None;
         let mut items = vec![favorites_add_row()];
         let mut notes = vec![String::new()];
         let mut rules = vec![false];
@@ -4113,143 +4146,46 @@ impl App {
         self.save_favorites();
     }
 
-    /// Write the favorites off the UI thread; only a failure is reported.
-    fn save_favorites(&mut self) {
-        if self.favorites_wait() {
-            return;
-        }
-        let Some(dir) = self.config_dir.clone() else {
-            self.status = Some(
-                crate::i18n::t(
-                    "설정 폴더를 알 수 없어 즐겨찾기를 저장하지 못함",
-                    "Favorites not saved: config folder unknown",
-                )
-                .into(),
-            );
-            return;
-        };
-        if self.fav_saver.is_none() {
-            let (tx, rx) = mpsc::channel::<(PathBuf, crate::places::Hotlist)>();
-            let report = self.spawn_tx.clone();
-            let pending = Arc::clone(&self.fav_pending);
-            let backup = Arc::clone(&self.fav_backup);
-            let absent = Arc::clone(&self.fav_absent);
-            let started = std::thread::Builder::new()
-                .name("hdir-favorites".into())
-                .spawn(move || {
-                    // what this hdir wrote, when it found no file
-                    let mut known: Option<Vec<u8>> = None;
-                    // one write at a time, always the newest list
-                    while let Ok(mut job) = rx.recv() {
-                        let mut taken = 1;
-                        // an unreadable file is copied aside before the
-                        // first save replaces it; no copy, no save
-                        if backup.swap(false, Ordering::SeqCst) {
-                            match crate::places::backup_broken(&job.0) {
-                                Ok(to) => {
-                                    let name = to
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    let _ = report.send(crate::tr!(
-                                        "즐겨찾기 파일을 읽지 못해 {name}으로 보관함",
-                                        "favorites.toml could not be read; kept as {name}"
-                                    ));
-                                }
-                                Err(e) => {
-                                    backup.store(true, Ordering::SeqCst);
-                                    let _ = report.send(crate::tr!(
-                                        "즐겨찾기를 저장하지 않음: 읽지 못한 파일을 보관할 수 없음 ({e})",
-                                        "Favorites not saved: the unreadable file could not be kept ({e})"
-                                    ));
-                                    pending.fetch_sub(taken, Ordering::SeqCst);
-                                    continue;
-                                }
-                            }
-                        }
-                        // a few tries: on Windows a reader (an antivirus, a
-                        // viewer) can briefly block replacing the file
-                        let mut last: Result<usize, String> = Ok(0);
-                        for attempt in 0..10 {
-                            while let Ok(newer) = rx.try_recv() {
-                                job = newer;
-                                taken += 1;
-                            }
-                            let kept = match absent.load(Ordering::SeqCst) {
-                                true => crate::places::keep_unknown(&job.0, &mut known),
-                                false => Ok(None),
-                            };
-                            if let Ok(Some(to)) = &kept {
-                                let name = to.file_name().unwrap_or_default().to_string_lossy();
-                                let _ = report.send(crate::tr!(
-                                    "그 사이 생긴 즐겨찾기 파일을 {name}으로 보관함",
-                                    "favorites.toml appeared meanwhile; kept as {name}"
-                                ));
-                            }
-                            last = kept
-                                .and_then(|_| crate::places::save_favorites(&job.0, &job.1));
-                            if last.is_ok() {
-                                known = Some(crate::places::favorites_toml(&job.1).0.into_bytes());
-                            }
-                            // only an IO error is worth another try
-                            if last.is_ok() {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                20 << attempt.min(4),
-                            ));
-                        }
-                        match last {
-                            Ok(0) => {}
-                            Ok(n) => {
-                                let _ = report.send(crate::tr!(
-                                    "UTF-8이 아닌 경로 {n}개는 저장하지 않음",
-                                    "{n} paths that are not UTF-8 were not saved"
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = report.send(crate::tr!(
-                                    "즐겨찾기 저장 실패: {e}",
-                                    "Favorites not saved: {e}"
-                                ));
-                            }
-                        }
-                        pending.fetch_sub(taken, Ordering::SeqCst);
-                    }
-                });
-            match started {
-                Ok(_) => self.fav_saver = Some(tx),
-                Err(e) => {
-                    self.status = Some(crate::tr!(
-                        "즐겨찾기 저장 실패: {e}",
-                        "Favorites not saved: {e}"
-                    ));
-                    return;
-                }
-            }
-        }
-        if let Some(tx) = &self.fav_saver {
-            self.fav_pending.fetch_add(1, Ordering::SeqCst);
-            if tx.send((dir, self.favorites.clone())).is_err() {
-                self.fav_pending.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
+    /// Whether a favorites save is still in flight.
+    pub fn favorites_saving(&self) -> bool {
+        self.fav_pending.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether the last favorites save that ended had failed.
+    pub fn favorites_unsaved(&self) -> bool {
+        self.fav_unsaved.load(Ordering::SeqCst)
     }
 
     /// Wait (at most `max`) for favorites saves still in flight, before
-    /// the program ends. `false` when some did not finish.
+    /// the program ends, and try what failed once more, waiting longer for
+    /// another hdir's lock. `false` when that did not finish or failed too.
     pub fn flush_favorites(&mut self, max: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
             return false;
         }
-        while self.fav_pending.load(Ordering::SeqCst) > 0 {
-            if start.elapsed() >= max {
+        loop {
+            while self.fav_pending.load(Ordering::SeqCst) > 0 {
+                if start.elapsed() >= max {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !self.fav_unsaved.load(Ordering::SeqCst) {
+                return true;
+            }
+            // only a lock that was not had is worth waiting for again: an IO
+            // error (a full disk, a read-only folder) has had its tries
+            let left = max.saturating_sub(start.elapsed());
+            if self.fav_retried
+                || !self.fav_locked_out.load(Ordering::SeqCst)
+                || left.is_zero()
+                || !self.retry_favorites(left)
+            {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.fav_retried = true;
         }
-        true
     }
 
     // ---- HDIR-215: go back to the last place ----
@@ -4588,6 +4524,7 @@ impl App {
         let wanted = tree.wanted();
         self.tree = Some(tree);
         self.read_tree(wanted);
+        self.check_favorites();
     }
 
     /// Alt+F7: ask what to find under the active panel's folder.
@@ -10228,7 +10165,10 @@ impl App {
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),
             Action::Help => self.open_help(),
-            Action::Favorites => self.open_favorites(0),
+            Action::Favorites => {
+                self.open_favorites(0);
+                self.check_favorites();
+            }
             Action::Hotlist1
             | Action::Hotlist2
             | Action::Hotlist3
@@ -14836,6 +14776,7 @@ impl App {
             | self.tick_dir_jump()
             | self.tick_restore()
             | self.tick_start_files()
+            | self.tick_favorites()
             | self.tick_locations()
             | self.tick_owner()
             | self.tick_servers()
@@ -15140,6 +15081,7 @@ impl App {
                     // (a list beside follows too)
                     let moved = [(from, to)];
                     self.panels[1 - panel].list_moved(&moved);
+                    self.follow_favorites(moved.to_vec());
                     let [(from, to)] = moved;
                     self.undo.push(UndoOp::Rename { from, to, marks });
                     self.after_fs_op(
@@ -15185,6 +15127,7 @@ impl App {
                     let group = crate::rename::Group { dir, pairs };
                     let paths: Vec<_> = group.paths().collect();
                     self.panels[1 - panel].list_moved(&paths);
+                    self.follow_favorites(paths);
                     let crate::rename::Group { dir, pairs } = group;
                     self.undo.push(UndoOp::BatchRename {
                         dir: dir.clone(),
@@ -15222,6 +15165,7 @@ impl App {
                     // read again whatever it shows)
                     let dir = self.panels[1 - panel].cwd.clone();
                     let n = paths.len();
+                    self.follow_favorites(paths);
                     self.undo.push(UndoOp::BatchRenameIn {
                         root,
                         groups,
@@ -15511,14 +15455,17 @@ impl App {
                 }
                 // a list names its entries by path: after a rename was undone
                 // the entry takes its old path, or it would drop out
+                let mut back = [done.moved.as_slice(), done.back.as_slice()].concat();
                 if let (Some((from, to)), Ok(_)) = (self.undone_rename.take(), &done.message) {
                     for p in &mut self.panels {
                         p.list_renamed(&to, &from);
                     }
+                    back.push((to, from));
                 }
                 for p in &mut self.panels {
                     p.list_moved(&done.moved);
                 }
+                self.follow_favorites(back);
                 let (host, _) = std::mem::take(&mut self.undone_gone);
                 self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
@@ -15586,6 +15533,7 @@ impl App {
         for p in &mut self.panels {
             p.list_moved(&e.moved);
         }
+        self.follow_favorites(e.moved.clone());
         self.reload_both();
         let said = crate::search_view::clean(&e.message);
         let mut msg = crate::tr!("오류: {said}", "Error: {said}");
@@ -15938,6 +15886,10 @@ impl App {
         if matches!(job.kind, JobKind::Delete | JobKind::Move) {
             self.follow_removed(host.as_deref(), &paths);
         }
+        // only what did arrive, and only on this computer
+        if job.kind == JobKind::Move && host.is_none() {
+            self.follow_favorites(report.moved.clone());
+        }
         let end = ending(exact, itemized, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
@@ -16133,6 +16085,8 @@ impl App {
             self.returns += 1;
         }
         self.last_input = Some((self.mono)());
+        // another hdir may have changed them meanwhile
+        self.check_favorites();
     }
 
     /// A program (editor, shell, ssh login) has given the terminal back.
@@ -17785,14 +17739,24 @@ impl App {
                 | PendingAction::FavoriteLabel { row, .. },
                 DialogResult::Cancelled,
             ) => self.open_favorites(row),
-            (PendingAction::FavoriteLabel { target, .. }, DialogResult::Submitted(label)) => {
+            (PendingAction::FavoriteLabel { target, row }, DialogResult::Submitted(label)) => {
                 let at = self.favorites.position_of(&target);
                 match at {
                     Some(i) if self.favorites.set_label(i, Some(&label)) => {
                         self.open_favorites(i + 1);
                         self.save_favorites();
                     }
-                    _ => {}
+                    Some(_) => {}
+                    None => {
+                        self.open_favorites(row.min(self.favorites.len()));
+                        self.status = Some(
+                            crate::i18n::t(
+                                "이름을 붙일 즐겨찾기가 없어져 저장하지 않음",
+                                "Label not saved: that favorite is gone",
+                            )
+                            .into(),
+                        );
+                    }
                 }
             }
             (PendingAction::AliasDelete { name }, DialogResult::Chosen(0)) => {
@@ -18734,6 +18698,7 @@ mod complete_glue;
 mod docker_glue;
 mod fail_glue;
 mod faillog_glue;
+mod fav_glue;
 mod fetch_glue;
 mod goto_glue;
 mod hangul_glue;
@@ -28924,6 +28889,7 @@ mod tests {
                 retry: None,
                 stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
                 moved: Vec::new(),
+                back: Vec::new(),
             });
             app.undo.push(UndoOp::BatchRename {
                 dir: app.panels[0].cwd.clone(),
@@ -33103,6 +33069,7 @@ mod tests {
                     retry: None,
                     stranded: Vec::new(),
                     moved: Vec::new(),
+                    back: Vec::new(),
                     anew: anew.clone(),
                 }
             });
@@ -52778,6 +52745,9 @@ mod tests {
 
     #[path = "fav_mark_tests.rs"]
     mod fav_mark;
+
+    #[path = "fav_follow_tests.rs"]
+    mod fav_follow;
 
     #[path = "fail_tests.rs"]
     mod failed_work;
