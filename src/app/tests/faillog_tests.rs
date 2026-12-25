@@ -282,7 +282,7 @@ fn faillog_d_is_named_and_asks_as_f8_does() {
         with_lang(lang, || {
             for width in [80, 60] {
                 let mut e = open(&three(), width, 24);
-                let text = screen(&mut e);
+                let text = draw_text(&mut e.app, width, 24);
                 assert!(text.contains(want), "{width}\n{text}");
                 assert!(!text.contains("F8:"), "{width}\n{text}");
             }

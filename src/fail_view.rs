@@ -505,7 +505,7 @@ pub fn hint(width: usize, inside: bool) -> String {
             (6, "f", t("전체", "full")),
             (3, "/", t("거르기", "filter")),
             (4, "y", t("복사", "copy")),
-            (7, "Y", t("모두 복사", "copy all")),
+            (7, "Y", t("전부", "all")),
             // (F8 and Delete too, but not every terminal sends F keys)
             (1, "d", t("지우기", "remove")),
             (5, "c", t("비우기", "clear")),
