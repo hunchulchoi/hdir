@@ -739,6 +739,7 @@ fn umask() -> u32 {
 
 /// Make one folder, never writable by others whatever the umask says.
 fn make_dir_safely(path: &Path) -> io::Result<()> {
+    crate::apple_double::spare_new(path)?;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]

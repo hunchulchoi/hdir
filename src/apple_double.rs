@@ -204,7 +204,7 @@ fn look_here(path: &Path) -> Option<Look> {
             .and_then(|mut f| f.read_exact(&mut head))
             .is_ok()
         && head == MAGIC;
-    // one that cannot be read is not known to be the user's: an ordinary file
+    // one that cannot be read, or is shorter, is taken for the user's
     Some(Look {
         regular,
         refused,

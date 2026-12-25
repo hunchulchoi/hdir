@@ -2393,6 +2393,7 @@ fn reserve_and_rename_with(from: &Path, to: &Path, meanwhile: &dyn Fn()) -> io::
     if exists(to) {
         return Err(taken());
     }
+    crate::apple_double::spare(to)?;
     let kind = fs::symlink_metadata(from)?.file_type();
     let made = if kind.is_dir() {
         fs::create_dir(to)?;
