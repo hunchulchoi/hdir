@@ -1563,10 +1563,6 @@ fn collect_pack_items(
             "Too many items to archive (max {MAX_ENTRIES})"
         ));
     }
-    // part of the file it is beside, not something of its own that was skipped
-    if crate::apple_double::is_companion(path) {
-        return Ok(true);
-    }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -1585,6 +1581,10 @@ fn collect_pack_items(
             .collect();
         children.sort();
         for child in children {
+            // part of the file it is beside, nothing of its own to skip
+            if crate::apple_double::is_companion(&child) {
+                continue;
+            }
             let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
                 return Err(crate::i18n::t(
                     "UTF-8이 아닌 파일 이름은 압축할 수 없음",
@@ -1772,7 +1772,12 @@ pub fn create_archive(
 
     let mut items = Vec::new();
     let mut skipped = 0usize;
+    let chosen: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
     for src in sources {
+        // one chosen without the file it is beside is meant
+        if crate::apple_double::companion_of(src).is_some_and(|x| chosen.contains(x.as_path())) {
+            continue;
+        }
         let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
             return Err(crate::i18n::t(
                 "UTF-8이 아닌 파일 이름은 압축할 수 없음",
@@ -3667,6 +3672,15 @@ mod tests {
         std::fs::write(t.path().join("top"), "x").unwrap();
         write_companion(t.path().join("._top"));
         write_companion(t.path().join("._d"));
+        // chosen without the file it is beside: meant, so not left out
+        let alone = t.path().join("alone.zip");
+        let report = with_look(exfat_look, || {
+            let cancel = AtomicBool::new(false);
+            let chosen = [t.path().join("._top")];
+            create_archive(&alone, &chosen, Kind::Zip, false, &cancel, |_, _| {})
+        });
+        assert_eq!(report.unwrap().unwrap().entries, 1);
+        assert_eq!(packed_names(&alone, Kind::Zip), ["._top"]);
         // chosen together, as with "select all"
         let sources = ["._d", "._top", "d", "top"].map(|n| t.path().join(n));
         let out = tempfile::tempdir().unwrap();

@@ -260,30 +260,18 @@ fn scout(
             continue;
         };
         for e in rd {
-            if cancel.load(Ordering::Relaxed) {
-                return Scout::Unknown;
-            }
-            let found = e.and_then(|e| e.file_type().map(|ft| (e, ft)));
-            let path = (found.as_ref().ok())
-                .map(|(e, _)| crate::platform::join_exact(&dir, &e.file_name()));
-            // a companion is no entry, and takes nothing of the budget
-            if path
-                .as_deref()
-                .is_some_and(crate::apple_double::is_companion)
-            {
-                continue;
-            }
-            if *left == 0 {
+            if cancel.load(Ordering::Relaxed) || *left == 0 {
                 return Scout::Unknown;
             }
             *left -= 1;
-            let (Ok((e, ft)), Some(path)) = (found, path) else {
+            let Ok((e, ft)) = e.and_then(|e| e.file_type().map(|ft| (e, ft))) else {
                 all = false;
                 continue;
             };
             if !ft.is_dir() {
                 continue;
             }
+            let path = crate::platform::join_exact(&dir, &e.file_name());
             match e.metadata() {
                 Ok(m) if (world.away)(&path, &m) => return Scout::Away,
                 Ok(_) => todo.push(path),
@@ -1444,22 +1432,5 @@ mod tests {
             assert_eq!(got, [(State::Same, None)], "hidden {hidden}");
             assert_eq!(out.skipped, 0);
         }
-    }
-
-    /// Companions take none of the entries the hidden folders may use.
-    #[test]
-    fn companions_in_a_hidden_folder_do_not_make_its_folder_unknown() {
-        let (l, r) = pair();
-        for n in ["a", "b", "c"] {
-            put(l.path(), &format!("outer/.x/{n}"), "A", 9_000_000);
-            companion(l.path(), &format!("outer/.x/._{n}"));
-        }
-        let out = on_exfat(|| scouted(l.path(), r.path(), Some(3), &|_| false));
-        assert_eq!(out.rows[0].state, State::OnlyLeft);
-        assert_eq!(out.skipped, 0);
-        // the user's own file counts like any other
-        fs::write(l.path().join("outer/.x/._a"), "my own text").unwrap();
-        let out = on_exfat(|| scouted(l.path(), r.path(), Some(3), &|_| false));
-        assert_eq!(out.rows[0].why, Some(Why::HiddenUnchecked));
     }
 }

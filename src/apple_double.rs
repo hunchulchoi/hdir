@@ -29,7 +29,8 @@ pub struct Look {
 /// The name `._X` would be beside.
 fn owner(name: &OsStr) -> Option<&OsStr> {
     let x = name.to_str()?.strip_prefix("._")?;
-    (!x.is_empty()).then_some(OsStr::new(x))
+    // (`._.` is no companion of the folder itself)
+    (!matches!(x, "" | "." | "..")).then_some(OsStr::new(x))
 }
 
 /// `._name` beside `path`.
@@ -86,14 +87,18 @@ pub fn arrange_in(dir: &Path, names: Vec<OsString>) -> Vec<OsString> {
     arrange(names, &|n| look(&crate::platform::join_exact(dir, n)))
 }
 
-/// Whether `path` is a companion: what [`arrange`] leaves out, for a walk that
-/// takes one entry at a time. Only `._` names are looked at.
+/// The entry whose companion `path` is: what [`arrange`] leaves out, for a walk
+/// that takes one entry at a time. Only `._` names are looked at.
+pub fn companion_of(path: &Path) -> Option<PathBuf> {
+    let x = path.with_file_name(path.file_name().and_then(owner)?);
+    (look(path).is_some_and(|l| l.regular && l.refused && l.magic)
+        && std::fs::symlink_metadata(&x).is_ok())
+    .then_some(x)
+}
+
+/// [`companion_of`], where only the answer counts.
 pub fn is_companion(path: &Path) -> bool {
-    let Some(x) = path.file_name().and_then(owner) else {
-        return false;
-    };
-    look(path).is_some_and(|l| l.regular && l.refused && l.magic)
-        && std::fs::symlink_metadata(path.with_file_name(x)).is_ok()
+    companion_of(path).is_some()
 }
 
 /// Refuses what would replace the paired `._` file of `to`: on such a drive a
@@ -375,6 +380,46 @@ mod tests {
         });
         // one that does not refuse its attributes, as on APFS
         assert!(!is_companion(&t.path().join("._x")));
+    }
+
+    /// A walk by single entries leaves out what a sorted list leaves out.
+    #[test]
+    fn is_companion_agrees_with_arrange() {
+        let t = tempfile::tempdir().unwrap();
+        let companions = [
+            "._x",
+            "._._x",
+            "._y",
+            "._.",
+            "._..",
+            "._gone",
+            "._한글 it's",
+        ];
+        // (Windows has no names that end with a dot)
+        for n in companions
+            .iter()
+            .filter(|n| cfg!(unix) || !n.ends_with('.'))
+        {
+            write_companion(t.path().join(n));
+        }
+        for n in ["x", "한글 it's", "mine", "._mine"] {
+            std::fs::write(t.path().join(n), "text").unwrap();
+        }
+        std::fs::create_dir(t.path().join("y")).unwrap();
+        std::fs::create_dir(t.path().join("z")).unwrap();
+        std::fs::create_dir(t.path().join("._z")).unwrap();
+        let names: Vec<OsString> = (std::fs::read_dir(t.path()).unwrap())
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        with_look(exfat_look, || {
+            let mut listed = arrange_in(t.path(), names.clone());
+            let mut walked = names.clone();
+            walked.retain(|n| !is_companion(&t.path().join(n)));
+            listed.sort();
+            walked.sort();
+            assert_eq!(walked, listed);
+            assert_eq!(walked.len(), names.len() - 4, "{walked:?}");
+        });
     }
 
     #[test]
