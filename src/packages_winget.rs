@@ -111,7 +111,9 @@ fn row(line: &str, id_at: usize, version_at: Option<usize>) -> Option<(&str, &st
     };
     let (name, id) = cut(line, id_at)?;
     let (name, id) = (name.trim(), id.trim());
-    let one = !id.is_empty() && !id.contains(' ');
+    // what is not from winget's source goes by its place in the registry,
+    // which can have blanks (winget 1.11 lists those too)
+    let one = !id.is_empty() && (!id.contains(' ') || id.contains('\\'));
     one.then_some((if name.is_empty() { id } else { name }, id, after))
 }
 
@@ -313,6 +315,28 @@ pub(crate) mod tests {
             row(["Other", "Made.Other", "2", ""]),
         ];
         assert_eq!(read(out), (want, 0));
+    }
+
+    /// winget 1.11 on a hosted runner: it cuts at 120 cells where there is no
+    /// terminal, and lists what is not from its source.
+    #[test]
+    fn a_table_of_an_older_winget_is_read() {
+        let out = "\r   - \r      \r\n\
+Name                                        Id                                           Version         Available\r\n\
+-----------------------------------------------------------------------------------------------------------------------\r\n\
+Git                                         Git.Git                                      2.56.1.2        \r\n\
+ImageMagick 7.1.2-25 Q16-HDRI (64-bit) (20… ImageMagick.ImageMagick                      7.1.2.25        7.1.2.38\r\n\
+Mozilla Firefox (x64 en-US)                 ARP\\Machine\\X64\\Mozilla Firefox              162.0           \r\n\
+Microsoft Windows Application Compatibilit… ARP\\Machine\\X64\\{22221111-1111-1111-1111-11… Unknown         \r\n\
+Windows Security                            MSIX\\Microsoft.SecHealthUI_1000.29700.1004.… 1000.29700.100… \r\n";
+        let (packages, unread) = parse_installed(out.as_bytes()).unwrap();
+        assert_eq!((packages.len(), unread), (5, 0));
+        assert_eq!(packages[1].available.as_deref(), Some("7.1.2.38"));
+        assert_eq!(packages[2].id, r"ARP\Machine\X64\Mozilla Firefox");
+        assert_eq!(packages[3].installed, "Unknown");
+        // a cut id, or one of no source, is in no command
+        let usable: Vec<_> = packages.iter().map(|p| p.usable).collect();
+        assert_eq!(usable, [true, true, false, false, false]);
     }
 
     #[test]
