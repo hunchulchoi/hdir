@@ -636,11 +636,7 @@ impl Ran {
 
     /// Put the second of each in place of the first.
     pub(crate) fn hide(&mut self, secrets: &[(String, String)]) {
-        let mut text = self.text().into_owned();
-        for (secret, instead) in secrets {
-            text = text.replace(secret, instead);
-        }
-        self.said = text.into_bytes();
+        self.said = crate::git_push::without(self.text().into_owned(), secrets).into_bytes();
     }
 
     /// Leave out the lines with `what` in them.

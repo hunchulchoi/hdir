@@ -348,32 +348,56 @@ fn answers(said: &str, plan: &Plan) -> Vec<Result<bool, String>> {
 /// What may log in at the addresses, and what to show for it: git repeats an
 /// address in what it says.
 fn secrets(plan: &Plan) -> Vec<(String, String)> {
-    let mut all = Vec::new();
-    for (address, _) in &plan.addresses {
-        let shown = without_login(address).unwrap_or_default();
-        if shown == *address {
-            continue;
+    let addresses = plan.addresses.iter();
+    addresses
+        .filter_map(|(address, _)| {
+            let shown = without_login(address)?;
+            (shown != *address).then(|| login_in(address, shown))
+        })
+        .flatten()
+        .collect()
+}
+
+/// The shortest part that is hidden where it stands alone: a shorter one is
+/// in too many words. (With what is around it in the address it always is.)
+const ALONE: usize = 4;
+
+/// What may log in at `address`, whole and in parts, and what to show for
+/// each; for the address itself that is `shown`.
+pub(crate) fn login_in(address: &str, shown: String) -> Vec<(String, String)> {
+    let mut all = vec![(address.to_string(), shown)];
+    let mut alone = |part: &str, least: usize| {
+        if part.len() >= least {
+            all.push((part.into(), "…".into()));
         }
-        all.push((address.clone(), shown));
-        let rest = address.split_once("://").map_or("", |(_, rest)| rest);
-        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        if let Some((login, _)) = host.rsplit_once('@') {
-            let (user, password) = login.split_once(':').unwrap_or((login, ""));
-            // (a token may be there as the user; a short name is none)
-            let user = if user.len() < 8 { "" } else { user };
-            let parts = [login, user, password].into_iter();
-            let parts = parts.filter(|part| !part.is_empty());
-            all.extend(parts.map(|part| (part.to_string(), "…".to_string())));
-        }
-        if let Some(at) = rest.find(['?', '#']).filter(|at| at + 1 < rest.len()) {
-            all.push((rest[at + 1..].to_string(), "…".to_string()));
-        }
+    };
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let query = rest.find(['?', '#']);
+    // (a password may have an `@` in it, and what follows it too: each may
+    // be where the login ends)
+    let logins = || rest.match_indices('@').map(|(at, _)| &rest[..at]);
+    for login in logins() {
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        alone(login, ALONE);
+        // (a token may be there as the user; a short name is none)
+        alone(user, 8);
+        alone(password, ALONE);
     }
-    all.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
+    if let Some(at) = query {
+        alone(&rest[at + 1..], ALONE);
+    }
+    let whole = |login: &str| (format!("{login}@"), "…@".to_string());
+    all.extend(logins().filter(|login| !login.is_empty()).map(whole));
+    if let Some(at) = query.filter(|at| at + 1 < rest.len()) {
+        all.push((rest[at..].into(), "?…".into()));
+    }
     all
 }
 
-fn without(mut text: String, secrets: &[(String, String)]) -> String {
+/// `text` with the second of each in the place of the first, longest first.
+pub(crate) fn without(mut text: String, secrets: &[(String, String)]) -> String {
+    let mut secrets: Vec<_> = secrets.iter().collect();
+    secrets.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
     for (secret, instead) in secrets {
         text = text.replace(secret, instead);
     }
@@ -439,7 +463,8 @@ impl Writer {
         }
         // (first: a login may be a word of the branch too)
         let answers = answers(&ran.text(), &plan);
-        let secrets = secrets(&plan);
+        let mut secrets = secrets(&plan);
+        secrets.extend_from_slice(&commands.secrets);
         ran.hide(&secrets);
         let done = answers.iter().filter(|a| a.is_ok()).count();
         let clean = ran.code == Some(0) && !ran.stopped;
@@ -1116,6 +1141,21 @@ mod tests {
         };
         assert!(said.iter().any(|l| l.contains("GEHEIM")), "{said:?}");
         assert!(!record.contains("GEHEIM"), "{record}");
+    }
+
+    /// (git 2.54 repeats a proxy that it cannot use; nobody listens there)
+    #[test]
+    fn no_login_of_a_proxy_is_in_what_is_told() {
+        let Some((tmp, _bare)) = with_remotes(1) else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["config", "remote.r0.url", "https://127.0.0.1:1/x"]);
+        let proxy = "http://me:SECRETPW@127.0.0.1:1?token=QSECRET";
+        git(d, &["config", "http.proxy", proxy]);
+        let end = go(d, planned(d), Place::NoTerminal);
+        assert!(matches!(end, End::Failed { .. }), "{end:?}");
+        assert!(!format!("{end:?}").contains("SECRET"), "{end:?}");
     }
 
     #[test]

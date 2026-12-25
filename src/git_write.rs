@@ -58,6 +58,10 @@ pub struct Commands {
     /// Longest first.
     lines: Vec<String>,
     top: PathBuf,
+    /// The proxies with their logins and the push options, and what to show
+    /// for them. Only git with a remote says them, so they are not in
+    /// [`hidden_in`](Self::hidden_in).
+    pub(crate) secrets: Vec<(String, String)>,
     /// No hook, filter or other command runs, as far as can be told: what is
     /// written then is git's own.
     pub only_git: bool,
@@ -642,7 +646,12 @@ fn commands(settings: &[Setting], top: &Path) -> Commands {
         .collect();
     // (one may be the start of another)
     lines.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let secrets = settings.iter().filter_map(|s| {
+        let value = String::from_utf8_lossy(s.value.as_ref()?);
+        secrets_in(&String::from_utf8_lossy(&s.key), &value)
+    });
     Commands {
+        secrets: secrets.flatten().collect(),
         lines,
         top: top.to_path_buf(),
         only_git,
@@ -757,6 +766,45 @@ fn command_in(key: &str, value: &str) -> Option<String> {
     })
 }
 
+/// Is it one that says which proxy to go by?
+fn is_proxy(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let of = key.split('.').next().unwrap_or_default();
+    matches!(of, "http" | "remote") && key.ends_with(".proxy")
+}
+
+/// The address of a proxy without its login; `None` where that is not clear.
+fn proxy_told(value: &str) -> Option<String> {
+    let shown = match value.contains("://") {
+        true => crate::git_push::without_login(value)?,
+        // (it needs no scheme to have a login)
+        false => {
+            let (login, rest) = match value.rsplit_once('@') {
+                Some((_, rest)) => ("…@", rest),
+                None => ("", value),
+            };
+            match rest.find(['?', '#']) {
+                Some(at) => format!("{login}{}?…", &rest[..at]),
+                None => format!("{login}{rest}"),
+            }
+        }
+    };
+    let whole = shown.len() <= 200 && crate::compare_view::sanitize(&shown) == shown;
+    whole.then_some(shown)
+}
+
+/// What git may repeat of the `value` of `key`, and what to show for it.
+fn secrets_in(key: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let hidden = || t("(값 숨김)", "(value hidden)").to_string();
+    if is_proxy(key) {
+        let shown = proxy_told(value).unwrap_or_else(hidden);
+        return (shown != value).then(|| crate::git_push::login_in(value, shown));
+    }
+    // (a shorter one is a word of any text)
+    let option = key.eq_ignore_ascii_case("push.pushoption") && value.len() >= 4;
+    option.then(|| vec![(value.to_string(), hidden())])
+}
+
 /// Does `path` start at a root, here or on Windows?
 fn is_whole(path: &str) -> bool {
     path.starts_with(['/', '\\'])
@@ -774,15 +822,7 @@ fn value_told(key: &str, value: &str, top: &Path) -> Option<String> {
     let section = lower.split('.').next().unwrap_or_default();
     let var = lower.rsplit('.').next().unwrap_or_default();
     match (section, var) {
-        ("http" | "remote", "proxy") => {
-            // (it needs no scheme to have a login)
-            let shown = match value.rsplit_once('@') {
-                Some((_, host)) if !value.contains("://") => Some(format!("…@{host}")),
-                _ => crate::git_push::without_login(value),
-            };
-            let whole = |s: &String| s.len() <= 200 && crate::compare_view::sanitize(s) == *s;
-            Some(shown.filter(whole).unwrap_or_else(hidden))
-        }
+        _ if is_proxy(key) => Some(proxy_told(value).unwrap_or_else(hidden)),
         ("push", "pushoption") => Some(hidden()),
         // no shell cuts these: all of it is the program
         ("core", "askpass" | "gitproxy") => {
@@ -1314,6 +1354,8 @@ mod tests {
             ("http.https://h/.proxy", "me:secret@p:80", "…@p:80"),
             ("remote.o.proxy", "socks5h://p:80", "socks5h://p:80"),
             ("http.proxy", "http://me:sec/ret@p", hidden),
+            ("http.proxy", "p:80?token=secret", "p:80?…"),
+            ("http.proxy", "me:secret@p:80#secret", "…@p:80?…"),
             ("http.proxy", "p\u{202e}q", hidden),
             ("push.pushOption", "secret", hidden),
         ] {
@@ -1325,6 +1367,46 @@ mod tests {
         }
         // (an empty one clears the list)
         assert_eq!(value_told("credential.helper", "", Path::new("/r")), None);
+    }
+
+    #[test]
+    fn a_proxy_and_a_push_option_are_taken_out_of_what_git_says() {
+        let set = |key: &str, value: &str| Setting {
+            scope: b"global".to_vec(),
+            key: key.into(),
+            value: Some(value.into()),
+        };
+        let all = [
+            set("http.proxy", "http://me:SECRETPW@p:1?token=QSECRET"),
+            set("http.https://h/.proxy", "you:OTHERPW@p:2"),
+            set("remote.o.proxy", "http://x:ab@p:3/p@th"),
+            set("push.pushOption", "ci.token=OPTION"),
+            set("push.pushOption", "a"),
+        ];
+        let secrets = commands(&all, Path::new("/r")).secrets;
+        let hide = |text: &str| crate::git_push::without(text.into(), &secrets);
+        assert_eq!(
+            hide("Invalid proxy URL 'http://me:SECRETPW@p:1?token=QSECRET': no"),
+            "Invalid proxy URL 'http://…@p:1?…': no"
+        );
+        for text in [
+            "bad password SECRETPW",
+            "?token=QSECRET",
+            "me:SECRETPW@p",
+            "you:OTHERPW@p:2",
+            "OTHERPW",
+            "http://x:ab@p:3/p@th",
+            "x:ab@p",
+            "remote: unknown option ci.token=OPTION",
+        ] {
+            let out = hide(text);
+            for secret in ["SECRET", "OTHER", "x:ab", "OPTION"] {
+                assert!(!out.contains(secret), "{text} -> {out}");
+            }
+        }
+        // what is too short to be told from a word stays
+        let plain = "remote: a table at p:1 about me";
+        assert_eq!(hide(plain), plain);
     }
 
     /// A program for a push says nothing in the other git commands: what
