@@ -1160,6 +1160,7 @@ Remove  2 Packages
             notes: Vec::new(),
             checked: false,
             held_back: false,
+            ..Listing::default()
         })
     }
 
@@ -1175,6 +1176,7 @@ Remove  2 Packages
                     notes: Vec::new(),
                     checked: true,
                     held_back: true,
+                    ..Listing::default()
                 }),
             );
             assert!(got.held_back);
