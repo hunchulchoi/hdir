@@ -1353,6 +1353,25 @@ fn toolwin_an_f_key_that_ends_the_typing_does_nothing_else() {
     });
 }
 
+/// HDIR-359: the shell's keys, a bound one and `\ !`, are the window's.
+#[test]
+fn toolwin_keeps_the_keys_of_the_shell() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            let cfg: crate::keymap::KeysConfig =
+                toml::from_str("[bind]\nsubshell = \"Ctrl+F9\"").unwrap();
+            e.app.settings.keymap = crate::keymap::build(&cfg).0;
+            press_mods(&mut e.app, KeyCode::F(9), KeyModifiers::CONTROL);
+            assert_eq!(e.app.tool_window(), Some(kind));
+            assert!(e.app.pending_shell.is_none(), "{kind:?}: the bound key");
+            press(&mut e.app, KeyCode::Char('\\'));
+            press(&mut e.app, KeyCode::Char('!'));
+            assert!(e.app.pending_shell.is_none(), "{kind:?}: the leader");
+        }
+    });
+}
+
 #[test]
 fn toolwin_disk_usage_closed_by_hand_forgets_the_jump() {
     with_lang(Lang::Ko, || {

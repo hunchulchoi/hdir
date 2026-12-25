@@ -479,7 +479,7 @@ impl Writer {
         let mut ran = match fetch.place {
             Place::Worker => return Ok(End::Sign),
             Place::Terminal => self.in_terminal(&args, progress, false)?,
-            Place::NoTerminal => self.run_with(&args, &ENGLISH, progress)?,
+            Place::NoTerminal => self.talk_alone(&args, progress)?,
         };
         if !ran.started {
             let why = t("멈춤: 받지 않음", "Stopped: nothing was fetched");

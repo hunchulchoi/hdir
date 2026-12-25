@@ -1530,11 +1530,13 @@ fn tar_head(
 }
 
 /// Summary of a completed archive creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackReport {
     pub bytes: u64,
     pub entries: usize,
     pub skipped: usize,
+    /// Why the archive, which is there, may not be on the disk.
+    pub unsure: Option<String>,
 }
 
 /// One item collected for packing: its real path on disk and its POSIX archive name.
@@ -1926,16 +1928,57 @@ pub fn create_archive(
             .set_permissions(fs::Permissions::from_mode(0o644))
             .map_err(|e| e.to_string())?;
     }
+    // the old archive goes only once the new one is on the disk; on a failure
+    // `tmp` is dropped and removes itself
+    let disk = durable::disk();
+    let unwritten = |e: io::Error| {
+        crate::tr!(
+            "디스크에 쓰지 못함: {e}",
+            "Could not write to the disk: {e}"
+        )
+    };
+    disk.written(tmp.as_file(), dest).map_err(unwritten)?;
     if overwrite {
-        tmp.persist(dest).map_err(|e| e.error.to_string())?;
+        disk.before_replace(tmp.as_file(), dest)
+            .map_err(unwritten)?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let file = if overwrite {
+        tmp.persist(dest).map_err(|e| e.error.to_string())?
     } else {
         tmp.persist_noclobber(dest)
-            .map_err(|e| e.error.to_string())?;
-    }
+            .map_err(|e| e.error.to_string())?
+    };
+    // and its name
+    let mut set = Unflushed::default();
+    set.file(dest, Some(&file), written);
+    // Windows: closed before anything else opens it
+    drop(file);
+    // the archive is in place: neither a failure nor a cancel from here on
+    let unsure = match durable::settle(disk, set, &|| cancel.load(Ordering::Relaxed)) {
+        Ok(Some(missed)) => (!missed.is_empty()).then(|| {
+            crate::i18n::t(
+                "압축 파일을 열 수 없어 디스크에 쓰였는지 확인하지 못함",
+                "the archive could not be opened to be written to the disk",
+            )
+            .to_string()
+        }),
+        Ok(None) => Some(
+            crate::i18n::t(
+                "디스크에 쓰기를 멈춤",
+                "stopped while writing it to the disk",
+            )
+            .to_string(),
+        ),
+        Err(e) => Some(unwritten(e)),
+    };
     Ok(Some(PackReport {
         bytes: written,
         entries,
         skipped,
+        unsure,
     }))
 }
 

@@ -422,7 +422,7 @@ fn hreload_the_rebound_row_on_top_does_not_drag_the_view_along() {
 }
 
 /// HDIR-365: the F9 lines that name a key, each with its action.
-const MENU_KEYED: [(usize, &str); 19] = [
+const MENU_KEYED: [(usize, &str); 20] = [
     (MENU_FAVORITES, "favorites"),
     (MENU_HISTORY, "history"),
     (MENU_TREE, "tree"),
@@ -441,6 +441,7 @@ const MENU_KEYED: [(usize, &str); 19] = [
     (MENU_ALIASES, "aliases"),
     (MENU_PALETTE, "command_palette"),
     (MENU_PURGE, "delete_permanent"),
+    (MENU_PLACES, "locations"),
     (MENU_SUBSHELL, "subshell"),
 ];
 
@@ -509,9 +510,9 @@ fn menukeys_a_reload_updates_the_keys_of_the_open_menu() {
     let tx = start_reload(&mut app);
     app.open_main_menu();
     press(&mut app, KeyCode::Down);
-    land(&mut app, &cfg, tx, "[keys.bind]\nsort = [\"Ctrl+J\"]\n");
+    land(&mut app, &cfg, tx, "[keys.bind]\nsort = [\"F13\"]\n");
     let sort = &menu_items(&app)[MENU_SORT];
-    assert!(sort.ends_with("(Ctrl+J)"), "{sort}");
+    assert!(sort.ends_with("(F13)"), "{sort}");
     assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1);
 }
 
@@ -522,7 +523,7 @@ fn menukeys_the_choose_program_menu_names_the_view_key_and_follows() {
         press(&mut app, KeyCode::End);
         let tx = start_reload(&mut app);
         app.open_with_menu();
-        assert_eq!(menu_items(&app).last().unwrap(), "뷰어(Ctrl+J)");
+        assert_eq!(menu_items(&app).last().unwrap(), "뷰어(\\ 3)");
         press(&mut app, KeyCode::Down);
         land(
             &mut app,
@@ -532,7 +533,124 @@ fn menukeys_the_choose_program_menu_names_the_view_key_and_follows() {
         );
         let open = app.menu.as_ref().expect("still open");
         assert_eq!(open.menu.title, "Choose program");
-        assert_eq!(open.menu.items, ["System default program", "Viewer"]);
+        assert_eq!(open.menu.items, ["System default program", "Viewer (\\ 3)"]);
         assert_eq!(open.menu.cursor, 1);
     });
+}
+
+/// HDIR-375: the F9 lines a label rule has something to say about, as they
+/// are with the leader key `lead`, and the jump windows' help titles.
+fn assert_leader_labels(app: &mut App, lead: char) {
+    app.open_main_menu();
+    let items = menu_items(app);
+    for (at, want) in [
+        (MENU_TREE, "디렉터리 트리 (L g t)"),
+        (MENU_FOLLOW, "로그 따라가기 (L x l)"),
+        (MENU_PURGE, "영구 삭제 (L D)"),
+        (MENU_PLACES, "드라이브·서버 (L g d)"),
+        // plain F keys reach every terminal
+        (MENU_FAVORITES, "즐겨찾기 (F11)"),
+        (MENU_HISTORY, "최근 경로 (F12)"),
+        // no entry runs it, but a submenu sorts
+        (MENU_SORT, "정렬 (L s)"),
+    ] {
+        assert_eq!(items[at], want.replace('L', &lead.to_string()));
+    }
+    app.menu = None;
+    app.open_help();
+    let help = page_text(app);
+    for want in ["[파일 점프 (L j)]", "[폴더 점프 (L g z)]"] {
+        let want = want.replace('L', &lead.to_string());
+        assert!(help.contains(&want), "{want}\n{help}");
+    }
+}
+
+#[test]
+fn leaderlabels_a_modifier_key_gives_way_to_the_leader_path() {
+    let (_t, _cfg, mut app) = app_with_dir("");
+    assert_leader_labels(&mut app, '\\');
+}
+
+#[test]
+fn leaderlabels_the_paths_follow_a_rebound_leader_key() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys]\nleader_key = \";\"\n");
+    assert_leader_labels(&mut app, ';');
+}
+
+#[test]
+fn leaderlabels_with_the_leader_off_the_labels_are_keys() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys]\nleader_key = \"none\"\n");
+    app.open_main_menu();
+    let items = menu_items(&app);
+    assert_eq!(items[MENU_TREE], "디렉터리 트리 (Alt+F10)");
+    assert_eq!(items[MENU_FOLLOW], "로그 따라가기 (Shift+F3)");
+    assert_eq!(items[MENU_PURGE], "영구 삭제 (Shift+F8)");
+    assert_eq!(items[MENU_PLACES], "드라이브·서버");
+    app.menu = None;
+    app.open_help();
+    let help = page_text(&app);
+    for want in ["[파일 점프 (Ctrl+P)]", "[폴더 점프 (Alt+Z)]"] {
+        assert!(help.contains(want), "{want}\n{help}");
+    }
+}
+
+#[test]
+fn leaderlabels_a_plain_f_key_stays_beside_a_leader_path() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys.bind]\nfollow_log = [\"F13\"]\n");
+    app.open_main_menu();
+    assert_eq!(menu_items(&app)[MENU_FOLLOW], "로그 따라가기 (F13)");
+}
+
+#[test]
+fn leaderlabels_a_plain_key_after_a_modifier_one_is_named() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys.bind]\nsort = [\"Ctrl+Alt+Q\", \"F13\"]\n");
+    app.open_main_menu();
+    assert_eq!(menu_items(&app)[MENU_SORT], "정렬 (F13)");
+}
+
+#[test]
+fn leaderlabels_sort_names_the_submenu_only_while_it_sorts() {
+    for (config, want) in [
+        ("", "정렬 (\\ s)"),
+        // gone, or something else under `s`
+        ("[keys.leader]\ns = \"none\"\n", "정렬 (Ctrl+S)"),
+        ("[keys.leader]\ns = \"view\"\n", "정렬 (Ctrl+S)"),
+        // a mixed submenu is not the sorting one
+        ("[keys.leader.s]\nv = \"view\"\n", "정렬 (Ctrl+S)"),
+        // moved elsewhere
+        (
+            "[keys.leader]\ns = \"none\"\n[keys.leader.o]\nn = \"sort_name\"\n",
+            "정렬 (\\ o)",
+        ),
+        ("[keys]\nleader_key = \"none\"\n", "정렬 (Ctrl+S)"),
+    ] {
+        let (_t, _cfg, mut app) = app_with_dir(config);
+        app.open_main_menu();
+        assert_eq!(menu_items(&app)[MENU_SORT], want, "{config}");
+    }
+}
+
+/// The headings above the open tree (not the empty gap).
+fn headings(app: &App) -> Vec<String> {
+    let rows = app.tree.as_ref().expect("the tree is open").rows();
+    rows.iter()
+        .filter_map(|r| match &r.kind {
+            crate::tree::RowKind::Heading(t) if !t.is_empty() => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn leaderlabels_the_tree_headings_follow_a_rebound_key() {
+    let (t, cfg, mut app) = app_with_dir("[keys.bind]\nfavorites = [\"F13\"]\n");
+    app.favorites = hot(vec![t.path().join("bdir")]);
+    tree_inside(&mut app, t.path());
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    assert_eq!(headings(&app), ["★ 즐겨찾기 (F13)"]);
+    // and under the open tree, when the config is read again
+    let tx = start_reload(&mut app);
+    land(&mut app, &cfg, tx, "[keys.bind]\nfavorites = [\"F14\"]\n");
+    assert_eq!(headings(&app), ["★ 즐겨찾기 (F14)"]);
 }
