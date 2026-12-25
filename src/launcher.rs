@@ -160,14 +160,16 @@ pub fn terminal_argv(
         ]),
         TargetOs::Windows => {
             if have("wt.exe") {
-                Ok(vec![OsString::from("wt.exe")])
+                // (else it opens in the folder of its profile, measured)
+                Ok(["wt.exe", "-d", "."].map(OsString::from).into())
             } else {
                 Ok(vec![
                     OsString::from("cmd.exe"),
                     OsString::from("/c"),
                     OsString::from("start"),
                     OsString::from(""),
-                    OsString::from("cmd.exe"),
+                    // (`start` runs a cmd.exe of the folder otherwise)
+                    OsString::from(r"%SystemRoot%\System32\cmd.exe"),
                 ])
             }
         }
@@ -833,11 +835,17 @@ mod tests {
         let win_evil = Path::new(r"C:\work\a&calc;^%PATH%");
         assert_eq!(
             terminal_argv(TargetOs::Windows, None, win_evil, |p| p == "wt.exe"),
-            Ok(os_vec(&["wt.exe"]))
+            Ok(os_vec(&["wt.exe", "-d", "."]))
         );
         assert_eq!(
             terminal_argv(TargetOs::Windows, None, win_evil, |_| false),
-            Ok(os_vec(&["cmd.exe", "/c", "start", "", "cmd.exe"]))
+            Ok(os_vec(&[
+                "cmd.exe",
+                "/c",
+                "start",
+                "",
+                r"%SystemRoot%\System32\cmd.exe"
+            ]))
         );
         // Inline {dir} substitution inside a token
         assert_eq!(

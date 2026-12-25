@@ -10,6 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -35,6 +36,8 @@ pub struct Failure {
     pub items: Vec<String>,
     /// Their folder (and where to), for the record.
     pub place: Option<String>,
+    /// `t` opens a terminal in this folder, where it can go on.
+    pub terminal: Option<PathBuf>,
 }
 
 impl Failure {
@@ -49,6 +52,7 @@ impl Failure {
             command: None,
             items: Vec::new(),
             place: None,
+            terminal: None,
         }
     }
 
@@ -124,6 +128,8 @@ pub struct FailBox {
     wrapped: Option<(usize, Vec<String>)>,
     /// The widest line of the front box.
     longest: Option<usize>,
+    /// Where the box that was closed last wants a terminal.
+    terminal: Option<PathBuf>,
 }
 
 impl FailBox {
@@ -222,16 +228,23 @@ impl FailBox {
             .since
             .is_none_or(|at| now.saturating_duration_since(at) >= settle);
         self.since = Some(now);
-        if !((self.seen || self.tiny) && settled && closes(key)) {
+        let opens = self.seen && opens(key) && self.queue[0].terminal.is_some();
+        if !((self.seen || self.tiny) && settled && (closes(key) || opens)) {
             return false;
         }
         self.rev += 1;
-        self.queue.pop_front();
+        let front = self.queue.pop_front();
+        self.terminal = front.and_then(|f| f.terminal).filter(|_| opens);
         if self.queue.is_empty() {
             self.extra = 0;
         }
         self.front_is_new(now);
         true
+    }
+
+    /// The folder, after [`key`](Self::key) closed a box with `t`.
+    pub fn wants_terminal(&mut self) -> Option<PathBuf> {
+        self.terminal.take()
     }
 
     pub fn render(&mut self, frame: &mut Frame, theme: &Theme, now: Instant) {
@@ -289,7 +302,11 @@ impl FailBox {
         let above = self.scroll > 0;
         let below = self.scroll + view < body.len();
 
-        let mut hint = format!(" {}", crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close"));
+        let mut hint = String::from(" ");
+        if f.terminal.is_some() {
+            hint += crate::i18n::t("t: 터미널 열기 · ", "t: open terminal · ");
+        }
+        hint += crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close");
         if above || below {
             hint.push_str(crate::i18n::t(" · ↑↓/PgDn ", " · ↑↓/PgDn "));
             if above {
@@ -338,6 +355,13 @@ impl FailBox {
             self.since = Some(now);
         }
     }
+}
+
+/// `ㅅ` is `t` with the Korean input source on.
+fn opens(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        && matches!(key.code, KeyCode::Char('t' | 'T' | 'ㅅ'))
 }
 
 /// Does `key` close the box? `ㅂ` is `q` with the Korean input source on.

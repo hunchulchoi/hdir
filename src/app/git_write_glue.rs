@@ -468,7 +468,11 @@ impl App {
             let line = match talks {
                 false => job.progress.line(),
                 true if job.stopping() => String::new(),
-                true => may_wait(cfg!(windows) && self.batch_login, took).into(),
+                true => may_wait(
+                    cfg!(windows) && self.batch_login && !reads(&job.order),
+                    took,
+                )
+                .into(),
             };
             let gap = if line.is_empty() { "" } else { " · " };
             format!("{doing} · {}{gap}{line}", age(took))
@@ -725,7 +729,7 @@ impl App {
         let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
-        let (status, mut said) = match end {
+        let (status, said) = match end {
             End::AskRun(_)
             | End::AskFolders(_)
             | End::AskDownload(_)
@@ -883,13 +887,17 @@ impl App {
         };
         let boxed = said.is_some();
         let alone = matches!(order.verb, Verb::Fetch | Verb::Push) && self.batch_login;
-        let unanswered = said.take_if(|said| alone && git_push::wants_an_answer(&said.join("\n")));
-        if let Some(said) = unanswered {
-            let record = kept.take().unwrap_or_default();
-            self.record_failure(&to_keep(title, record));
-            self.offer_git_terminal(title, &status, said, top.clone());
-        } else if let Some(said) = said {
-            let failure = crate::fail_box::Failure::new(title, &status, said);
+        if let Some(said) = said {
+            let unanswered = alone && git_push::wants_an_answer(&said.join("\n"));
+            let mut failure = crate::fail_box::Failure::new(title, &status, said);
+            if unanswered {
+                let at = top.display();
+                failure.note = Some(crate::tr!(
+                    "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 여기서는 답할 수 없으니 이 폴더의 터미널에서 git으로 하세요: {at}",
+                    "It seems to need a password, or a yes to a new server. That cannot be answered here: use git in a terminal in {at}"
+                ));
+                failure.terminal = Some(top.clone());
+            }
             match kept {
                 Some(kept) => {
                     self.tell_failure_as(failure, &to_keep(title, kept));
@@ -904,41 +912,6 @@ impl App {
         }
         self.status = Some(status);
         Some(told)
-    }
-
-    /// git would have had to ask, which it cannot in a window.
-    fn offer_git_terminal(&mut self, title: &str, why: &str, said: Vec<String>, top: PathBuf) {
-        let note = t(
-            "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 창에서는 답할 수 없으니 터미널에서 git으로 하세요.",
-            "It seems to need a password, or a yes to a new server. That cannot be answered in a window: use git in a terminal.",
-        );
-        // (never over a window that is open: its keys would answer this)
-        if self.windows_in_the_way() != 0 || self.leader.is_some() {
-            let failure = crate::fail_box::Failure::new(title, why, said).note(note);
-            let now = (self.mono)();
-            self.fail_box.push(failure, now);
-            return;
-        }
-        let room = self.question_width();
-        let wrapped = |text: &str| crate::dialog::wrap_line(text, room);
-        let mut message = wrapped(note);
-        message.push(String::new());
-        // (ssh may warn at length before it says why)
-        let all: Vec<String> = (said.iter().flat_map(|text| text.lines()))
-            .filter(|line| !line.trim().is_empty())
-            .flat_map(|line| wrapped(&crate::compare_view::sanitize(line)))
-            .collect();
-        message.extend_from_slice(&all[all.len().saturating_sub(6)..]);
-        let buttons = vec![
-            t("터미널 열기", "Open terminal").to_string(),
-            t("닫기", "Close").to_string(),
-        ];
-        let mut dialog = Dialog::choice_with_default(title, message, buttons, 1)
-            .yes_by_y()
-            .guarded(crate::dialog::SETTLE_MS);
-        // it opens by itself: a key held or on its way is no answer
-        dialog.note_key(self.mono_ms());
-        self.dialog = Some((dialog, PendingAction::GitTerminal(top)));
     }
 
     fn open_commit_form(&mut self, top: PathBuf, ready: Ready) {

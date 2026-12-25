@@ -187,19 +187,19 @@ fn a_login_that_cannot_be_asked_for_offers_a_terminal() {
     app.settings.terminal = Some("kitty".into());
     let opened = Arc::new(Opens::default());
     app.launcher = opened.clone();
-    for (yes, count) in [(false, 0), (true, 1)] {
+    for (key, count) in [
+        (KeyCode::Enter, 0),
+        (KeyCode::Char('ㅅ'), 1),
+        (KeyCode::Char('t'), 2),
+    ] {
         talk(&mut app, 'f');
         done(&mut app);
-        let shown = screen(&mut app, 100, 30);
-        for text in ["비밀번호나", "could not read Username", "[ 닫기 ]"] {
+        let shown = screen(&mut app, 60, 24);
+        for text in ["could not read Username", "비밀번호나", "t: 터미널 열기"] {
             assert!(shown.contains(text), "no {text:?} in\n{shown}");
         }
-        assert!(!shown.contains("hdir-asks-nobody"), "{shown}");
-        if yes {
-            answer(&mut app, KeyCode::Char('y'));
-        }
-        answer(&mut app, KeyCode::Enter);
-        assert!(app.dialog.is_none());
+        answer(&mut app, key);
+        assert!(app.fail_box.is_empty());
         assert_eq!(opened.0.lock().unwrap().len(), count);
     }
     let at = opened.0.lock().unwrap()[0].canonicalize().unwrap();

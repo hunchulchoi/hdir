@@ -496,18 +496,43 @@ fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
     envs
 }
 
-/// Did git or ssh end as it could not ask? They say so in English here.
+/// Did git or ssh end as it could not ask? They say so in English here. (Not
+/// a server whose key changed: that is a warning to read, not a question.)
 pub(crate) fn wants_an_answer(said: &str) -> bool {
-    [
-        "could not read Username",
-        "could not read Password",
-        "terminal prompts disabled",
-        "Host key verification failed",
-        "Permission denied (",
-        "Permission denied, please try again",
-    ]
-    .iter()
-    .any(|text| said.contains(text))
+    !said.contains("HOST IDENTIFICATION HAS CHANGED")
+        && [
+            "could not read Username",
+            "could not read Password",
+            "terminal prompts disabled",
+            // (a stored login that is no longer good)
+            "Authentication failed for ",
+            "Host key verification failed",
+            // (with the ways to log in; a hook may be denied a file)
+            "Permission denied (publickey",
+            "Permission denied (password",
+            "Permission denied (keyboard-interactive",
+            "Permission denied (gssapi",
+            "Permission denied (hostbased",
+            "Permission denied, please try again",
+        ]
+        .iter()
+        .any(|text| said.contains(text))
+}
+
+/// `said` without the lines about [`NOBODY`], who is our doing. ssh says it
+/// in two; the first alone is of another program that is not there.
+fn without_nobody(said: &str) -> String {
+    let ssh = |line: &str| line.starts_with("ssh_askpass: ");
+    let mut lines = said.lines().peekable();
+    let mut kept = Vec::new();
+    while let Some(line) = lines.next() {
+        let ours =
+            line.starts_with("CreateProcessW failed") && lines.peek().is_some_and(|next| ssh(next));
+        if !(ours || ssh(line) || line.contains(NOBODY)) {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
 }
 
 impl Writer {
@@ -527,9 +552,7 @@ impl Writer {
         let mut ran = self.run_with(args, &envs, progress)?;
         // (that it is not there is our doing)
         if !own && !nobody.is_empty() {
-            for line in [NOBODY, "CreateProcessW failed", "ssh_askpass: "] {
-                ran.forget(line);
-            }
+            ran.rewrite(without_nobody);
         }
         Ok(ran)
     }
@@ -772,6 +795,7 @@ mod tests {
             "fatal: could not read Username for 'http://h': terminal prompts disabled",
             "Host key verification failed.\nfatal: Could not read from remote repository.",
             "nobody@h: Permission denied (publickey,password,keyboard-interactive).",
+            "fatal: Authentication failed for 'http://h/x/'",
         ] {
             assert!(wants_an_answer(said), "{said}");
         }
@@ -779,9 +803,22 @@ mod tests {
             "ssh: Could not resolve hostname h",
             "! [rejected] main -> main (fetch first)",
             "error: cannot open '.git/FETCH_HEAD': Permission denied",
+            "hook: Permission denied (os error 13)",
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
         ] {
             assert!(!wants_an_answer(said), "{said}");
         }
+    }
+
+    #[test]
+    fn what_is_said_of_nobody_is_left_out() {
+        let said = "CreateProcessW failed error:2\nssh_askpass: posix_spawnp: No such file\nHost key verification failed.\nerror: cannot spawn C:/Windows/System32/hdir-asks-nobody: No such file\nfatal: x";
+        assert_eq!(
+            without_nobody(said),
+            "Host key verification failed.\nfatal: x"
+        );
+        let proxy = "CreateProcessW failed error:2\nposix_spawnp: No such file";
+        assert_eq!(without_nobody(proxy), proxy);
     }
 
     #[test]

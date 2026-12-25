@@ -157,6 +157,9 @@ impl App {
         if self.fail_box.key(key, now, settle) {
             // its repeats are not for what is behind
             self.held_no = Some(key.code);
+            if let Some(folder) = self.fail_box.wants_terminal() {
+                self.open_terminal_at(folder);
+            }
         }
         true
     }

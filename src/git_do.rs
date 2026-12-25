@@ -286,6 +286,7 @@ impl Writer {
         envs.push(("GPG_TTY".into(), "here".into()));
         // (empty: git does not go on to an `SSH_ASKPASS`, which opens a window)
         envs.push(("GIT_ASKPASS".into(), "".into()));
+        envs.push(("no_proxy".into(), "*".into()));
         Writer {
             envs,
             grace,
@@ -676,6 +677,10 @@ impl Ran {
     /// Put the second of each in place of the first.
     pub(crate) fn hide(&mut self, secrets: &[(String, String)]) {
         self.said = crate::git_push::without(self.text().into_owned(), secrets).into_bytes();
+    }
+
+    pub(crate) fn rewrite(&mut self, how: fn(&str) -> String) {
+        self.said = how(&self.text()).into_bytes();
     }
 
     /// Leave out the lines with `what` in them.

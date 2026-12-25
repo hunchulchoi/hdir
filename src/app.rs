@@ -431,8 +431,6 @@ pub enum PendingAction {
     GitRemote(Box<crate::git_do::Order>, Vec<String>),
     /// Fetch, pull or push.
     GitTalk,
-    /// Open a terminal in this folder, where git can ask.
-    GitTerminal(PathBuf),
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -17475,10 +17473,6 @@ impl App {
             (PendingAction::GitStashWhat(..), _) => {}
             (PendingAction::GitStop, DialogResult::Chosen(0)) => self.stop_git_write(),
             (PendingAction::GitStop, _) => {}
-            (PendingAction::GitTerminal(top), DialogResult::Chosen(0)) => {
-                self.open_terminal_at(top)
-            }
-            (PendingAction::GitTerminal(_), _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
