@@ -286,6 +286,7 @@ fn packages_quitting_stops_a_reader_still_at_work() {
     // the window open at the quit, and one closed just before it
     for close_first in [false, true] {
         let (_fake, _t, mut app) = env();
+        app.reader_stop = super::docker_pane::UNHURRIED;
         let dirs = vec![bin.path().to_path_buf()];
         app.packages_local = Some(Arc::new(crate::packages_run::LocalRunner::with_dirs(dirs)));
         let pid = bin.path().join("pid");

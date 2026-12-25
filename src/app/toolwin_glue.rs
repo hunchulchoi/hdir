@@ -8,7 +8,7 @@ use crate::toolwin::{self, Kind, MODAL_MIN_HEIGHT, MODAL_MIN_WIDTH};
 use unicode_width::UnicodeWidthStr;
 
 /// The longest quitting waits for the list readers to stop.
-const READER_STOP: Duration = Duration::from_millis(500);
+pub(super) const READER_STOP: Duration = Duration::from_millis(500);
 
 impl App {
     /// Quitting: stop the list readers of the packages, Docker and services
@@ -20,7 +20,7 @@ impl App {
         self.packages = None;
         self.docker = None;
         self.services = None;
-        let end = by.min(Instant::now() + READER_STOP);
+        let end = by.min(Instant::now() + self.reader_stop);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
         }

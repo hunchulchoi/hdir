@@ -831,7 +831,7 @@ fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
 
 // ---- quitting stops the list readers (HDIR-369)
 
-use super::docker_pane::Stall;
+use super::docker_pane::{Stall, UNHURRIED};
 
 impl crate::services_run::Transport for Stall {
     fn run(
@@ -868,6 +868,7 @@ fn quitting_waits_until_every_services_reader_has_ended() {
     for case in ["open", "closed", "scope"] {
         let stall = Arc::new(Stall::default());
         let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
         app.services_local = Some(stall.clone());
         app.panel_action(Action::Services);
         wait_for(&mut app, "systemctl runs", |_| stall.started() == 1);
@@ -888,6 +889,7 @@ fn quitting_waits_until_every_services_reader_has_ended() {
 fn quitting_waits_until_the_ssh_of_a_servers_services_reader_is_stopped() {
     let stall = Arc::new(Stall::default());
     let (_t, mut app, _f) = fixture_trash();
+    app.reader_stop = UNHURRIED;
     app.panels[0].location = Location::Remote(stall.server());
     app.panel_action(Action::Services);
     wait_for(&mut app, "ssh runs", |_| stall.started() == 1);

@@ -743,6 +743,10 @@ fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
 
 // ---- quitting stops the list readers (HDIR-369)
 
+/// A cap on the readers' wait that no loaded machine reaches: where a test
+/// asserts that a reader has ended once quit returned, this proves the order.
+pub(super) const UNHURRIED: Duration = Duration::from_secs(30);
+
 /// A list command that runs until it is cancelled (`obeys`) or the test
 /// releases it, and takes a moment to be gone after that.
 #[derive(Default)]
@@ -864,6 +868,7 @@ fn quitting_waits_until_the_docker_reader_has_ended() {
     for close_first in [false, true] {
         let stall = Arc::new(Stall::default());
         let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
         app.docker_local = Some(stall.clone());
         app.panel_action(Action::Docker);
         wait_for(&mut app, "ps runs", |_| stall.started() == 1);
@@ -872,7 +877,7 @@ fn quitting_waits_until_the_docker_reader_has_ended() {
         }
         let took = quit(&mut app);
         assert_eq!(stall.ended(), 1, "closed first: {close_first}");
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(took < UNHURRIED, "{took:?}");
     }
 }
 
@@ -908,6 +913,8 @@ fn quitting_waits_only_so_long_for_a_reader_that_ignores_cancel() {
 fn a_hurried_quit_does_not_wait_for_a_reader_over_its_limit() {
     let stall = Stall::deaf();
     let (_t, mut app, _f) = fixture_trash();
+    // a quit that overran its limit would wait all of this
+    app.reader_stop = UNHURRIED;
     app.docker_local = Some(stall.clone());
     app.panel_action(Action::Docker);
     wait_for(&mut app, "ps runs", |_| stall.started() == 1);
@@ -915,13 +922,14 @@ fn a_hurried_quit_does_not_wait_for_a_reader_over_its_limit() {
     stall
         .release
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert!(took < UNHURRIED / 3, "{took:?}");
 }
 
 #[test]
 fn quitting_waits_until_the_ssh_of_a_servers_docker_reader_is_stopped() {
     let stall = Arc::new(Stall::default());
     let (_t, mut app, _f) = fixture_trash();
+    app.reader_stop = UNHURRIED;
     app.panels[0].location = Location::Remote(stall.server());
     app.panel_action(Action::Docker);
     wait_for(&mut app, "ssh runs", |_| stall.started() == 1);

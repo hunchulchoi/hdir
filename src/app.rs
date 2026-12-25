@@ -2317,6 +2317,9 @@ pub struct App {
     /// alive, and once by an open services window, for the readers it starts
     /// later. The windows are dropped before the count is read.
     list_readers: Arc<()>,
+    /// The longest quitting waits for those readers. A test sets its own, so
+    /// that what it asserts does not race a loaded machine.
+    reader_stop: Duration,
     /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
@@ -2916,6 +2919,7 @@ impl App {
             packages: None,
             packages_local: packages_glue::default_local(),
             list_readers: Arc::default(),
+            reader_stop: toolwin_glue::READER_STOP,
             cron: None,
             cron_form: None,
             cron_orphans: Vec::new(),
