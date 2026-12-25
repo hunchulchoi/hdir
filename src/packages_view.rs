@@ -1875,7 +1875,9 @@ mod tests {
                     text.contains("한글") && text.contains('…') == (w < 100),
                     "{text}"
                 );
-                assert!(text.contains("f 전체") || text.contains("f:전체"), "{text}");
+                assert!(text.contains("i:검색"), "{text}");
+                // (a narrower window is the whole screen anyway)
+                assert!(w < 80 || text.contains("f:전체"), "{text}");
             }
         });
     }
