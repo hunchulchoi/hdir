@@ -11410,6 +11410,10 @@ impl App {
             return;
         }
         let cwd = panel.cwd.clone();
+        self.open_terminal_at(cwd);
+    }
+
+    fn open_terminal_at(&mut self, cwd: PathBuf) {
         if let Err(msg) = crate::platform::plain_only(&cwd) {
             self.status = Some(msg);
             return;

@@ -108,20 +108,102 @@ fn the_programs_of_the_push_are_named_before_it() {
     assert_eq!(there(&bare[0]), "");
 }
 
-/// Without a terminal git could not ask for a password.
+/// The window version has no terminal: a worker does all of it.
 #[test]
-fn the_window_version_does_not_push_yet() {
+fn the_window_version_pushes_and_pulls_without_a_terminal() {
     let Some((tmp, bare)) = with_remotes(1) else {
         return;
     };
     let mut app = open(tmp.path());
     app.batch_login = true;
-    for letter in ['f', 'l', 'p'] {
+    ask_push(&mut app);
+    answer(&mut app, KeyCode::Char('y'));
+    answer(&mut app, KeyCode::Enter);
+    done(&mut app);
+    assert!(says(&app).contains("push함: main → r0"), "{}", says(&app));
+    assert_eq!(there(&bare[0]), "refs/heads/main one\n");
+
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    app.batch_login = true;
+    for (letter, want) in [('f', "합칠 커밋 1개"), ('l', "pull함: main")] {
         talk(&mut app, letter);
-        assert!(app.dialog.is_none() && !app.git_write.running());
-        assert!(says(&app).contains("아직 원격을"), "{}", says(&app));
+        assert!(!app.has_pending_monitor());
+        done(&mut app);
+        assert!(says(&app).contains(want), "{}", says(&app));
     }
-    assert_eq!(there(&bare[0]), "");
+    assert!(tmp.path().join("b").exists());
+}
+
+#[derive(Default)]
+struct Opens(std::sync::Mutex<Vec<PathBuf>>);
+
+impl crate::launcher::Launcher for Opens {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn spawn_detached(&self, _: &[OsString], cwd: &Path) -> Result<(), String> {
+        self.0.lock().unwrap().push(cwd.into());
+        Ok(())
+    }
+    fn wait_key(&self) {}
+}
+
+/// A server on this computer that wants a login.
+fn wants_a_login() -> String {
+    use std::io::{Read as _, Write as _};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}/x", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for client in server.incoming() {
+            let Ok(mut client) = client else { return };
+            let mut asked = Vec::new();
+            let mut part = [0; 1024];
+            while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                match client.read(&mut part) {
+                    Ok(n) if n > 0 => asked.extend_from_slice(&part[..n]),
+                    _ => break,
+                }
+            }
+            let _ = client.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    at
+}
+
+/// It ends instead of waiting, and a terminal is offered.
+#[test]
+fn a_login_that_cannot_be_asked_for_offers_a_terminal() {
+    let Some((tmp, _bare)) = with_remotes(1) else {
+        return;
+    };
+    git(tmp.path(), &["config", "remote.r0.url", &wants_a_login()]);
+    let mut app = open(tmp.path());
+    app.batch_login = true;
+    app.settings.terminal = Some("kitty".into());
+    let opened = Arc::new(Opens::default());
+    app.launcher = opened.clone();
+    for (key, count) in [
+        (KeyCode::Enter, 0),
+        (KeyCode::Char('ㅅ'), 1),
+        (KeyCode::Char('t'), 2),
+    ] {
+        talk(&mut app, 'f');
+        done(&mut app);
+        let shown = screen(&mut app, 60, 24);
+        for text in ["could not read Username", "비밀번호나", "t: 터미널 열기"] {
+            assert!(shown.contains(text), "no {text:?} in\n{shown}");
+        }
+        answer(&mut app, key);
+        assert!(app.fail_box.is_empty());
+        assert_eq!(opened.0.lock().unwrap().len(), count);
+    }
+    let at = opened.0.lock().unwrap()[0].canonicalize().unwrap();
+    assert_eq!(at, tmp.path().canonicalize().unwrap());
 }
 
 /// With Hangul on, `m` comes as a jamo: the box says so, and pushes nothing.
