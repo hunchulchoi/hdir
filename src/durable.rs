@@ -365,6 +365,7 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
     }
     // devices with folders only (empty folders, links)
     let mut others: Vec<(u64, File)> = Vec::new();
+    let mut shut: BTreeSet<&Path> = BTreeSet::new();
     for p in &set.dirs {
         if stopped() {
             return Ok(missed);
@@ -374,6 +375,7 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
         }
         // one that may not be read is left: folders were never flushed before
         let Some(f) = open_to_flush(p)? else {
+            shut.insert(p);
             continue;
         };
         hand_over(&f)?;
@@ -386,6 +388,23 @@ fn settle_unix(set: &Unflushed, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
     }
     // the drive's cache: once per device, after everything was handed over
     if cfg!(target_os = "macos") {
+        // no handle was kept and the folder cannot be opened: the file itself
+        let alone = |p: &&PathBuf| p.parent().is_some_and(|d| shut.contains(d));
+        for p in set.files.iter().filter(alone) {
+            if stopped() {
+                return Ok(missed);
+            }
+            let Ok(dev) = std::fs::symlink_metadata(p).map(|m| m.dev()) else {
+                continue; // gone
+            };
+            if set.anchors.iter().chain(&others).any(|(d, _)| *d == dev) {
+                continue;
+            }
+            match open_to_flush(p)? {
+                Some(f) => others.push((dev, f)),
+                None => missed.push(p.clone()),
+            }
+        }
         for (_, f) in set.anchors.iter().chain(&others) {
             if stopped() {
                 return Ok(missed);
@@ -578,11 +597,40 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut file = File::create(t.path().join("f")).unwrap();
         io::Write::write_all(&mut file, b"x").unwrap();
-        // (a temporary folder may be elsewhere)
-        if on_apfs(&file) {
-            barrier(&file).unwrap();
-        }
+        assert!(on_apfs(&file), "TMPDIR has to be on APFS for this test");
+        barrier(&file).unwrap();
         assert!(!on_apfs(&File::open("/dev/null").unwrap()));
+    }
+
+    /// No handle was kept, and the folder may be written to but not read:
+    /// nothing else would flush the drive the file is on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_whose_drive_nothing_flushes_is_flushed_itself_or_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let t = tempfile::tempdir().unwrap();
+        let shut = t.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        let (open, closed) = (shut.join("open"), shut.join("closed"));
+        for f in [&open, &closed] {
+            std::fs::write(f, "x").unwrap();
+        }
+        mode(&closed, 0o000);
+        mode(&shut, 0o300);
+        let settled = |files: &[&PathBuf]| {
+            let mut set = Unflushed::default();
+            for f in files {
+                set.file(f, None, 1);
+            }
+            Real.settle(&set, &AtomicBool::new(false))
+        };
+        let (one, both) = (settled(&[&closed]), settled(&[&open, &closed]));
+        mode(&shut, 0o700);
+        assert_eq!(one.unwrap(), [closed]);
+        assert!(both.unwrap().is_empty());
     }
 
     /// A folder copy that was rolled back: its path is the old file again.

@@ -1181,7 +1181,8 @@ fn replace_approved(
 
 /// Move the finished `tmp` to `dest`. Without `approved`, an existing `dest` is
 /// never replaced silently: the user is asked (again). `tmp` is always consumed.
-/// `data`: the file written, flushed before it replaces anything.
+/// `data`: the file written; it gets to the drive before it replaces anything
+/// ([`crate::durable::Disk::before_replace`]).
 fn place(
     tmp: &Path,
     dest: &Path,
