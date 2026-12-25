@@ -1729,7 +1729,7 @@ fn packages_a_pasted_capital_i_over_the_results_installs_nothing() {
 /// A pasted leader key opens no menu whose next key would ask.
 #[test]
 fn packages_a_pasted_leader_key_opens_no_menu() {
-    for paste in ["z\\u", "zz\\d"] {
+    for paste in ["z\\u", "zz\\d", "\\uz"] {
         let (_f, shell, _t, mut app) = changing();
         app.palette_paste_gap = Duration::from_millis(30);
         for c in paste.chars() {
@@ -1737,6 +1737,7 @@ fn packages_a_pasted_leader_key_opens_no_menu() {
             after_ms(1);
         }
         assert!(app.leader.is_none(), "{paste}");
+        assert!(app.tool_lead.is_none(), "{paste}");
         assert!(!pane(&app).checking(), "{paste}");
         app.tick();
         assert!(!asking(&app) && shell.log().is_empty(), "{paste}");

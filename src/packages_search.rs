@@ -205,7 +205,9 @@ pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
 /// for another architecture only, and the package itself can still be.
 pub fn mark_installed(manager: Manager, found: &mut [Found], there: &HashSet<(String, Kind)>) {
     let mut others: HashMap<(&str, Kind), &str> = HashMap::new();
-    if manager == Manager::Apt {
+    // with the system's own architecture unknown, every id has one
+    let native_known = there.iter().any(|(id, _)| !id.contains(':'));
+    if manager == Manager::Apt && native_known {
         for (id, kind) in there {
             if let Some((name, arch)) = id.split_once(':') {
                 // the same one each time, of several

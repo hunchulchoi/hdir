@@ -149,6 +149,10 @@ impl App {
                 );
             }
             if asks || leader {
+                // nor waits for a key of the jobs' shortcut it began
+                if leader {
+                    self.tool_lead = None;
+                }
                 return;
             }
         }
@@ -179,6 +183,7 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        let was_checking = pane.checking();
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
             Cmd::Letter(c) => pane.key(
@@ -187,6 +192,16 @@ impl App {
             ),
             _ => return,
         };
+        // a check from the menu, as one from a key: a paste that follows
+        // drops it (`\u` pasted, whose `\` could not be told from a person's)
+        if !was_checking && pane.checking() {
+            self.packages_last_key = Some(LastKey {
+                at: (self.mono)(),
+                started: true,
+                text: true,
+                pasted: false,
+            });
+        }
         self.packages_outcome(out);
     }
 
