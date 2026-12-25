@@ -275,6 +275,48 @@ fn faillog_f8_removes_the_entry_under_the_cursor() {
     });
 }
 
+/// Not every terminal sends F8, so the letter is what the window names.
+#[test]
+fn faillog_d_is_named_and_asks_as_f8_does() {
+    for (lang, want) in [(Lang::Ko, "d:지우기"), (Lang::En, "d:remove")] {
+        with_lang(lang, || {
+            for width in [80, 60] {
+                let mut e = open(&three(), width, 24);
+                let text = screen(&mut e);
+                assert!(text.contains(want), "{width}\n{text}");
+                assert!(!text.contains("F8:"), "{width}\n{text}");
+            }
+            let asked = |key| {
+                let mut e = open(&three(), 80, 24);
+                press(&mut e.app, KeyCode::Down);
+                press(&mut e.app, key);
+                assert!(asks(&e), "{key:?}");
+                let said = question(&e);
+                // a bare Enter cancels
+                advance(1000);
+                press(&mut e.app, KeyCode::Enter);
+                assert!(!asks(&e), "{key:?}");
+                settle(&mut e.app);
+                assert_eq!(left(&e).len(), 3, "{key:?}");
+                said
+            };
+            assert_eq!(asked(KeyCode::Char('d')), asked(KeyCode::F(8)));
+        });
+    }
+}
+
+#[test]
+fn faillog_d_in_the_filter_is_text() {
+    with_lang(Lang::Ko, || {
+        let mut e = open(&three(), 80, 24);
+        press(&mut e.app, KeyCode::Char('/'));
+        press(&mut e.app, KeyCode::Char('d'));
+        assert!(!asks(&e));
+        assert_eq!(e.app.faillog.as_ref().unwrap().filter(), "d");
+        assert_eq!(left(&e).len(), 3);
+    });
+}
+
 #[test]
 fn faillog_r_reads_again() {
     with_lang(Lang::Ko, || {
