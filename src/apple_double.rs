@@ -10,6 +10,7 @@
 use crate::platform::MetaCopy;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// What the start of every companion is.
@@ -53,7 +54,8 @@ pub fn arrange(names: Vec<OsString>, look: &dyn Fn(&OsStr) -> Option<Look>) -> V
     }
     let there: HashSet<&OsStr> = names.iter().map(OsString::as_os_str).collect();
     let mut left_out = HashSet::new();
-    let mut after: HashMap<&OsStr, &OsString> = HashMap::new();
+    // by the name it is beside: a `._` file, and whether it is a companion
+    let mut after: HashMap<&OsStr, (&OsString, bool)> = HashMap::new();
     for n in &names {
         let Some(x) = owner(n).filter(|x| there.contains(x)) else {
             continue;
@@ -62,16 +64,18 @@ pub fn arrange(names: Vec<OsString>, look: &dyn Fn(&OsStr) -> Option<Look>) -> V
             continue;
         };
         left_out.insert(n.as_os_str());
-        if !l.magic {
-            after.insert(x, n);
-        }
+        after.insert(x, (n, l.magic));
     }
     let mut out = Vec::with_capacity(names.len());
     for n in names.iter().filter(|n| !left_out.contains(n.as_os_str())) {
-        let mut next = Some(n);
-        while let Some(n) = next {
-            out.push(n.clone());
-            next = after.get(n.as_os_str()).copied();
+        out.push(n.clone());
+        // what is beside a companion is the user's all the same
+        let mut last = n;
+        while let Some(&(next, companion)) = after.get(last.as_os_str()) {
+            if !companion {
+                out.push(next.clone());
+            }
+            last = next;
         }
     }
     out
@@ -82,20 +86,45 @@ pub fn arrange_in(dir: &Path, names: Vec<OsString>) -> Vec<OsString> {
     arrange(names, &|n| look(&crate::platform::join_exact(dir, n)))
 }
 
-/// Put `._X` before `X` where `first` says so: for a folder merged into one
-/// that is there, whose removal at the end would take `._X` with it.
-pub fn lead(names: &mut Vec<OsString>, first: &dyn Fn(&OsStr) -> bool) {
-    let mut i = 0;
-    while i < names.len() {
-        if let Some(x) = owner(&names[i])
-            && let Some(at) = names[..i].iter().position(|n| n == x)
-            && first(x)
-        {
-            let n = names.remove(i);
-            names.insert(at, n);
-        }
-        i += 1;
+/// Refuses what would replace the paired `._` file of `to`: on such a drive a
+/// new entry `to`, or one renamed to it, brings its own companion.
+pub fn spare(to: &Path) -> io::Result<()> {
+    let Some(own) = partner(to) else {
+        return Ok(());
+    };
+    let own = crate::platform::shown(Path::new(own.file_name().unwrap_or_default()));
+    Err(io::Error::other(crate::tr!(
+        "옆에 있는 {own} 파일이 지워지게 되어 하지 않음. 그 파일의 이름을 먼저 바꾸세요",
+        "not done, it would delete your own file {own} beside it; rename that one first"
+    )))
+}
+
+/// [`spare`] for a new `to`: one that is there is left to the caller to refuse.
+pub fn spare_new(to: &Path) -> io::Result<()> {
+    match spare(to) {
+        Err(_) if std::fs::symlink_metadata(to).is_ok() => Ok(()),
+        done => done,
     }
+}
+
+/// `names` with `._X` before `X` where `first` says so: for a folder merged into
+/// one that is there, whose removal at the end would take `._X` with it.
+pub fn lead(names: Vec<OsString>, first: &dyn Fn(&OsStr) -> bool) -> Vec<OsString> {
+    let there: HashSet<&OsStr> = names.iter().map(OsString::as_os_str).collect();
+    let early: HashMap<&OsStr, &OsString> = (names.iter())
+        .filter_map(|n| Some((owner(n)?, n)))
+        .filter(|(x, _)| there.contains(x) && first(x))
+        .collect();
+    let mut out = Vec::with_capacity(names.len());
+    for n in &names {
+        if let Some(own) = early.get(n.as_os_str()) {
+            out.push((*own).clone());
+        }
+        if !owner(n).is_some_and(|x| early.contains_key(x)) {
+            out.push(n.clone());
+        }
+    }
+    out
 }
 
 /// The order to handle `sources` in: a `._X` chosen together with its `X`
@@ -266,6 +295,24 @@ mod tests {
             arranged(&["._x", "a", "x", "z"], TEXT),
             ["a", "x", "._x", "z"]
         );
+    }
+
+    #[test]
+    fn the_users_file_beside_a_companion_is_not_lost_with_it() {
+        let names = ["._._x", "._x", "x"].map(OsString::from).to_vec();
+        let look = |n: &OsStr| Some(if n == "._x" { COMPANION } else { TEXT });
+        assert_eq!(arrange(names, &look), ["x", "._._x"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_merged_comes_after_its_paired_file() {
+        let names = ["a", "sub", "._sub", "._x", "x", "._gone"];
+        let lead = |first: &dyn Fn(&OsStr) -> bool| lead(names.map(OsString::from).to_vec(), first);
+        assert_eq!(
+            lead(&|n| n == "sub"),
+            ["a", "._sub", "sub", "._x", "x", "._gone"]
+        );
+        assert_eq!(lead(&|_| false), names);
     }
 
     #[test]

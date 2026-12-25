@@ -758,7 +758,7 @@ fn rename_new(part: &Path, target: &Path) -> io::Result<()> {
                 && fs::symlink_metadata(target)
                     .is_err_and(|m| m.kind() == io::ErrorKind::NotFound) =>
         {
-            fs::rename(part, target)
+            rename_replace(part, target)
         }
         done => done,
     }

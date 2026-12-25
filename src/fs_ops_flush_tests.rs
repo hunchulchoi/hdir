@@ -1537,10 +1537,97 @@ fn real_exfat_can_be_copied_and_moved_to() {
     undo.undo().unwrap();
     assert_eq!(shown(&on_drive), ["f", "sub"]);
 
-    // the user's own `._new` is not made a companion of a new `new`
-    fs::write(to.join("._new"), "my own text").unwrap();
-    let e = rename(&b, "new").unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
-    assert_eq!(text(to.join("._new")), "my own text");
+    // the user's own `._new` is not made a companion of a new `new`, nor
+    // replaced together with an old one
+    let own = to.join("._new");
+    let kept = |what: &str| assert_eq!(text(own.clone()), "my own text", "{what}");
+    fs::write(&own, "my own text").unwrap();
+    let refused = |e: io::Error| assert!(e.to_string().contains("._new"), "{e}");
+    refused(rename(&b, "new").unwrap_err());
+    refused(make_dir(&to, "new").unwrap_err());
+    refused(make_file(&to, "new").unwrap_err());
     assert_eq!(text(b), "newer");
+    kept("a new name");
+    let (_t, sources, _) = setup(&["new", "d/new/in"]);
+    let folder = sources[1].parent().unwrap().to_path_buf();
+    for source in [&sources[0], &folder] {
+        for there in [false, true] {
+            if there {
+                // (macOS would take `._new` for it: made before that)
+                fs::remove_file(&own).unwrap();
+                fs::write(to.join("new"), "old").unwrap();
+                let _ = fs::remove_file(&own);
+                fs::write(&own, "my own text").unwrap();
+            }
+            let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+            let r = copy_items(std::slice::from_ref(source), &to, &mut ctl);
+            let OpOutcome::Failed(why) = &r.outcome else {
+                panic!("{r:?}");
+            };
+            assert!(why.contains("._new"), "{why}");
+            kept(why);
+            assert_eq!(exists(&to.join("new")), there);
+            if there {
+                assert_eq!(text(to.join("new")), "old");
+                fs::remove_file(to.join("new")).unwrap();
+                fs::write(&own, "my own text").unwrap();
+            }
+        }
+    }
+}
+
+/// `._x` in the destination is the user's, on a drive where it goes with `x`.
+#[cfg(unix)]
+#[test]
+fn nothing_takes_the_place_of_a_name_with_the_users_file_beside_it() {
+    use crate::apple_double::{Look, with_look};
+    let text_beside = |p: &Path| {
+        let dot = name(p).starts_with("._");
+        (dot && exists(p)).then_some(Look {
+            regular: true,
+            refused: true,
+            magic: false,
+        })
+    };
+    for (lang, want) in [(Lang::Ko, "._x 파일"), (Lang::En, "own file ._x")] {
+        for (folder, there, copy) in [
+            (false, true, true),
+            (false, true, false),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let case = format!("folder {folder}, there {there}, copy {copy}");
+            let (t, sources, dst) = setup(&[if folder { "x/in" } else { "x" }]);
+            let src = t.path().join("src/x");
+            assert!(sources[0].starts_with(&src));
+            if there {
+                fs::write(dst.join("x"), "OLD").unwrap();
+            }
+            fs::write(dst.join("._x"), "MINE").unwrap();
+            let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+            let r = with_lang(lang, || {
+                with_look(text_beside, || {
+                    let sources = std::slice::from_ref(&src);
+                    if copy {
+                        copy_items(sources, &dst, &mut ctl)
+                    } else {
+                        move_items(sources, &dst, &mut ctl)
+                    }
+                })
+            });
+            let OpOutcome::Failed(why) = &r.outcome else {
+                panic!("{case}: {r:?}");
+            };
+            assert!(why.contains(want), "{case}: {why}");
+            assert_eq!(r.overwritten, 0, "{case}");
+            assert_eq!(fs::read_to_string(dst.join("._x")).unwrap(), "MINE");
+            assert_eq!(exists(&dst.join("x")), there, "{case}");
+            if there {
+                assert_eq!(fs::read_to_string(dst.join("x")).unwrap(), "OLD");
+            }
+            assert!(exists(&sources[0]), "{case}");
+            assert_eq!(tree(&dst).len(), 1 + usize::from(there), "{case}");
+        }
+    }
 }

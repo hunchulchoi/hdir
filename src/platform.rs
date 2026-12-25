@@ -389,9 +389,11 @@ pub fn set_dir_modified(dir: &Path, t: std::time::SystemTime) -> io::Result<()> 
 
 // ----------------------------------------------------------------- rename
 
-/// Rename that replaces an existing `to` on purpose.
+/// Rename that replaces an existing `to` on purpose, but not the user's `._`
+/// file beside it ([`crate::apple_double::spare`]).
 #[cfg(unix)]
 pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
+    crate::apple_double::spare(to)?;
     fs::rename(from, to)
 }
 

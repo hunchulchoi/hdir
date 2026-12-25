@@ -1342,11 +1342,12 @@ fn copy_dir(
                 break;
             }
             // Park the existing file; it is deleted only once the copy succeeded.
+            crate::apple_double::spare(dest)?;
             backup = Some(park_aside(dest)?);
         }
         // Atomic: never adopts a directory that appeared since the conflict check.
         // Private until complete; the source mode is applied after the children.
-        match create_private_dir(dest) {
+        match crate::apple_double::spare_new(dest).and_then(|()| create_private_dir(dest)) {
             Ok(()) => {
                 acc.created.push(dest.to_path_buf());
                 acc.unflushed.folder(dest);
@@ -1901,10 +1902,10 @@ fn move_one(
         if src_dir && dest_dir {
             // Merge: cannot rename over a directory. Move children one by one.
             let stop = || ctl.is_cancelled();
-            let Some(mut children) = list_names(None, src, &stop)? else {
+            let Some(children) = list_names(None, src, &stop)? else {
                 return Ok(Step::Cancelled);
             };
-            crate::apple_double::lead(&mut children, &|x| {
+            let children = crate::apple_double::lead(children, &|x| {
                 is_real_dir(&crate::platform::join_exact(src, x))
                     && is_real_dir(&crate::platform::join_exact(dest, x))
             });
@@ -1966,6 +1967,7 @@ fn move_one(
         if src_dir {
             // rename(dir, file) is not allowed; the user confirmed replacing the
             // file. Park it and delete it only once the move succeeded.
+            crate::apple_double::spare(dest)?;
             backup = Some(park_aside(dest)?);
         }
         // File onto file: rename replaces atomically, dest survives any failure.
@@ -2183,6 +2185,7 @@ impl std::error::Error for CleanupFailed {}
 
 /// Rename that never replaces an existing `to` (atomic where the OS supports it).
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    crate::apple_double::spare_new(to)?;
     #[cfg(target_os = "macos")]
     let reserve: Option<RenameFn> = Some(&reserve_and_rename);
     #[cfg(not(target_os = "macos"))]
@@ -2386,8 +2389,8 @@ fn reserve_and_rename(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn reserve_and_rename_with(from: &Path, to: &Path, meanwhile: &dyn Fn()) -> io::Result<()> {
     let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
-    // making `to` would replace a `._` file of the user's beside it
-    if crate::apple_double::partner(to).is_some() {
+    // (the create refuses it too, where the drive honours that)
+    if exists(to) {
         return Err(taken());
     }
     let kind = fs::symlink_metadata(from)?.file_type();
@@ -2435,6 +2438,7 @@ fn unsafe_rename() -> io::Error {
 pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     validate_name(name)?;
     let p = parent.join(name);
+    crate::apple_double::spare_new(&p)?;
     fs::create_dir(&p)?;
     Ok(p)
 }
@@ -2444,6 +2448,7 @@ pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
 pub fn make_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     validate_name(name)?;
     let p = parent.join(name);
+    crate::apple_double::spare_new(&p)?;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
