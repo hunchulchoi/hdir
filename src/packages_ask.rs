@@ -188,6 +188,19 @@ fn parts_left_out(steps: &Steps, server: bool) -> Vec<Part> {
             )
         }));
     }
+    if !steps.unknown.is_empty() {
+        let head = t(
+            "설치된 버전을 알 수 없어 뺌:",
+            "Installed version not known, left out:",
+        );
+        parts.push(Part::names(head, &steps.unknown));
+    }
+    if steps.pins_unread {
+        parts.push(Part::text(t(
+            "고정(pin) 목록을 다 읽지 못함: 고정한 것이 들어 있을 수 있음",
+            "The pins could not all be read: a pinned package may be among these",
+        )));
+    }
     if steps.held_back {
         parts.push(Part::text(t(
             "잠긴 패키지에 새 버전이 있을 수 있음",
@@ -204,7 +217,8 @@ fn parts_left_out(steps: &Steps, server: bool) -> Vec<Part> {
 }
 
 fn also_part(ask: &Ask) -> Option<Part> {
-    if ask.verb == Verb::Refresh {
+    let winget = ask.manager == Manager::Winget;
+    if ask.verb == Verb::Refresh || (winget && ask.verb != Verb::Remove) {
         return None;
     }
     Some(match &ask.also {
@@ -224,6 +238,10 @@ fn also_part(ask: &Ask) -> Option<Part> {
             ))
         }
         AlsoRemoved::NotAsked => Part::text(match ask.manager {
+            Manager::Winget => t(
+                "winget은 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않음",
+                "winget does not ask again, nor tell what else is removed",
+            ),
             Manager::Brew => t(
                 "함께 지워지는 것은 미리 확인하지 않음",
                 "What else is removed is not checked in advance",
@@ -250,6 +268,26 @@ fn command_parts(commands: &[Vec<String>]) -> impl Iterator<Item = Part> {
     })
 }
 
+/// winget's commands, one for each package, as one part.
+fn winget_part(commands: &[Vec<String>]) -> Option<Part> {
+    let ids: Option<Vec<String>> = commands.iter().map(|c| id_of(c).map(sanitize)).collect();
+    let ids = ids.filter(|ids| ids.len() > 1)?;
+    let mut one = commands[0].clone();
+    one[3] = t("이름", "NAME").into();
+    let (line, n) = (one.join(" "), ids.len());
+    let head = crate::tr!(
+        "$ {line} ({n}개, 하나씩. 전부는 창의 목록에):",
+        "$ {line} ({n}, one by one; all are in the window's list):"
+    );
+    Some(Part { head, names: ids })
+}
+
+/// The id a command of winget is about.
+pub fn id_of(command: &[String]) -> Option<&str> {
+    let flag = command.get(2).filter(|f| *f == "--id");
+    flag.and(command.get(3)).map(String::as_str)
+}
+
 fn place(host: Option<&str>) -> String {
     match host {
         Some(h) => {
@@ -267,7 +305,10 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         return None;
     }
     let mut parts = vec![Part::text(place(ask.host.as_deref()))];
-    parts.extend(command_parts(&ask.steps.commands));
+    match winget_part(&ask.steps.commands) {
+        Some(all) => parts.push(all),
+        None => parts.extend(command_parts(&ask.steps.commands)),
+    }
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
     parts.extend(parts_left_out(&ask.steps, ask.host.is_some()));
@@ -361,6 +402,45 @@ mod tests {
                 assert!(all.contains("Also removed (300)"), "{all}");
             }
             assert_eq!(lines(&ask(300), 30, 2), None);
+        });
+    }
+
+    #[test]
+    fn packages_many_of_winget_fit_a_small_screen() {
+        with_lang(Lang::Ko, || {
+            let id = |i: usize| format!("Made-Up.Tool{i}");
+            let command = |i| {
+                let id = id(i);
+                [
+                    "winget", "upgrade", "--id", &id, "--exact", "--source", "winget",
+                ]
+                .map(String::from)
+                .to_vec()
+            };
+            let mut a = ask(0);
+            (a.verb, a.manager, a.host) = (Verb::UpgradeAll, Manager::Winget, None);
+            a.also = AlsoRemoved::NotAsked;
+            a.steps.commands = (0..21).map(command).collect();
+            a.steps.pinned = vec!["Made.Pinned".into()];
+            a.steps.pins_unread = true;
+            for (width, most) in [(72, 18), (40, 14)] {
+                let got = lines(&a, width, most).unwrap();
+                let all = got.join(" ");
+                assert!(got.len() <= most && got.iter().all(|l| l.width() <= width));
+                for part in ["21개", "Made-Up.Tool0", "Made.Pinned", "고정(pin)"] {
+                    assert!(all.contains(part), "{part}\n{all}");
+                }
+                assert!(!all.contains("함께 지워지는"), "{all}");
+            }
+            // to copy: every one of them
+            let whole = whole_lines(&a).join("\n");
+            assert_eq!(whole.matches("$ winget upgrade --id Made-Up").count(), 21);
+            // one alone is shown as it is
+            a.steps.commands.truncate(1);
+            a.verb = Verb::Remove;
+            let one = lines(&a, 72, 18).unwrap().join(" ");
+            assert!(one.contains("--id Made-Up.Tool0 --exact"), "{one}");
+            assert!(one.contains("다시 묻지 않고"), "{one}");
         });
     }
 

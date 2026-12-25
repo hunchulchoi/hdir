@@ -411,6 +411,7 @@ fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, Packages
         },
         Err(_) => Some(PackagesError::Unreadable),
     };
+    let pins_unread = why.is_some();
     if let Some(why) = why.map(|e| e.message()) {
         notes.push(crate::tr!(
             "winget의 고정(pin) 목록을 다 읽지 못함: {why}",
@@ -423,7 +424,15 @@ fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, Packages
         notes,
         checked: unread == 0,
         held_back: false,
+        pins_unread,
     })
+}
+
+/// What winget says about its exit code. Short, but it blocks.
+pub fn winget_error(r: &dyn Runner, code: i32) -> Option<String> {
+    let argv = packages_winget::error_args(code);
+    let out = r.run(&argv, Duration::from_secs(10), &AtomicBool::new(false));
+    packages_winget::parse_error(&out.stdout).filter(|_| out.code == Some(0))
 }
 
 /// Why a dry run did not tell what it removes.
@@ -841,6 +850,7 @@ pub fn fetch(
         notes,
         checked,
         held_back,
+        pins_unread: false,
     })
 }
 
@@ -874,6 +884,8 @@ pub(crate) mod fake {
         pub casks: Mutex<CmdOutput>,
         /// `brew list --formula`.
         pub listed: Mutex<String>,
+        /// `winget list`.
+        pub winget: Mutex<String>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -922,7 +934,17 @@ pub(crate) mod fake {
                 found: Mutex::new(out(0, "", "")),
                 casks: Mutex::new(out(0, "", "")),
                 listed: Mutex::new(installed.iter().map(|(n, _)| format!("{n}\n")).collect()),
+                winget: Mutex::default(),
             })
+        }
+
+        /// winget with these rows: name, id, version, newer version.
+        pub fn winget(rows: &[&[&str]]) -> Arc<Fake> {
+            use crate::packages_winget::tests::{KO, made};
+            let fake = Fake::brew(&[], &[]);
+            *fake.managers.lock().unwrap() = Ok(vec![Manager::Winget]);
+            *fake.winget.lock().unwrap() = made(&KO, rows);
+            fake
         }
 
         pub fn asked(&self) -> usize {
@@ -969,9 +991,10 @@ pub(crate) mod fake {
                 return out(0, "", "");
             }
             if line.starts_with("winget list ") {
-                let rows: [&[&str]; 1] = [&["가나 도구", "Made.Tool", "1.0", "1.1"]];
-                let ko = crate::packages_winget::tests::KO;
-                return out(0, &crate::packages_winget::tests::made(&ko, &rows), "");
+                return out(0, &self.winget.lock().unwrap(), "");
+            }
+            if line.starts_with("winget error 0x8A15010C ") {
+                return out(0, "0x8a15010c : X\n설치를 취소했습니다.\n", "");
             }
             if line.starts_with("winget pin list ") {
                 return out(0, "구성된 핀이 없습니다.\r\n", "");
@@ -1945,6 +1968,7 @@ mod tests {
             assert_eq!((l.packages.len(), l.checked, l.notes.len()), (3, false, 1));
             let l = get(out(0, &made(&KO, &ROWS), ""), out(-1, "no", "")).unwrap();
             assert_eq!((l.checked, l.notes.len()), (true, 1), "only the pins");
+            assert!(l.pins_unread);
             assert!(l.notes[0].contains("no (0xFFFFFFFF)"), "{:?}", l.notes);
             let nothing = out(NOTHING_FOUND, "없음\r\n", "");
             let l = get(nothing, out(0, NO_PINS, "")).unwrap();

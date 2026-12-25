@@ -95,7 +95,6 @@
 - 원본의 약관에 동의하지 않은 상태(`0x8A150046`)는 재지 못했다. 동의 옵션(`--accept-…`)을 넣지 않고, 터미널에서 `winget list`를 한 번 실행하라고 알린다. 고정이 있을 때의 표도 재지 못했다. 영어 머리말(`--output-locale en-US`)은 읽힌다.
 - 검색은 `winget search --query=<글> --source winget --disable-interactivity`다. `=`로 붙여 `-`로 시작하는 글도 옵션이 되지 않는다. 한 글자는 1만 6천 줄, 5초였다.
 - 프로그램은 `PATH`, 그다음 `%LOCALAPPDATA%\Microsoft\WindowsApps`에서 찾는다.
-- 바꾸기(업그레이드, 삭제, 설치, 색인)는 아직 없다. 누르면 셸에서 하라고 알린다(`Refused::OnlyShown`).
 
 ## 3. 바꾸기
 
@@ -115,7 +114,16 @@
 - apt와 dnf는 root가 아니면 `sudo`를 붙인다. 서버는 `ssh -t`다. brew는 `sudo`로 실행하지 않는다.
 - 삭제의 확인은 빨간 창이고 Enter만 누르면 취소다.
 - `hdir-gui`에는 터미널이 없다. 명령만 보이고(`update::Plan::in_front`와 같은 규칙), `y`로 명령 전체를 한 줄에 하나씩 클립보드에 복사한다.
-- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 hdir를 골랐거나 시험 실행에 hdir가 함께 지워진다고 나오면 막는다(아래 '함께 지워지는 것'). winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩으로 한다(다음 PR). Windows는 실행 중인 exe를 바꿀 수 없다.
+- hdir 자신: 업그레이드는 업데이트 기능(HDIR-268)으로 보내고, 삭제는 hdir를 골랐거나 시험 실행에 hdir가 함께 지워진다고 나오면 막는다(아래 '함께 지워지는 것'). winget의 전체 업그레이드는 `--all` 대신 hdir를 뺀 ID마다 한 명령씩이다. Windows는 실행 중인 exe를 바꿀 수 없다.
+
+### winget
+
+- 명령은 ID마다 하나다: `winget upgrade|uninstall|install --id <ID> --exact --source winget`. 색인은 `winget source update --name winget`. `--accept-…`, `--force`, `--disable-interactivity`를 붙이지 않아 winget의 질문이 터미널에 나온다. 여러 이름을 한 명령에 주지 않는 것은 `--id` 없이는 이름이나 별칭에도 맞기 때문이다.
+- 전부 업그레이드에서 빼고 알리는 것: hdir, 고정한 것, 설치된 버전이 `Unknown`인 것(winget의 `--all`도 뺀다). 고정 목록을 읽지 못했으면 확인 창에 적는다.
+- 확인 창에는 명령을 한 번 적고 개수와 이름들을 적는다. 21개의 명령은 80x24에 들어가지 않는다.
+- 실패해도 다음 것을 계속한다(winget만). Ctrl-C(`0x8A150005`, `0xC000013A`)만 전부 멈춘다. UAC에서 거절한 것은 실패다. 끝에 완료, 실패, 시작하지 않은 수를 적고, 실패한 것은 실패 창 하나와 실패 기록 한 줄에 모은다. 이유는 `winget error <코드>`의 번역된 글이다.
+- 삭제는 winget이 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않는다. 한 ID가 여러 번 설치된 것의 삭제는 거절한다.
+- 실제 업그레이드, 삭제, 설치는 해 보지 않았다. 가짜 실행으로만 시험했다.
 
 ### 명령 (`packages_change.rs`)
 
@@ -191,7 +199,7 @@
 - apt: `name` 또는 `name:arch`. 이름은 `[A-Za-z0-9+.-]`, 아키텍처는 `[A-Za-z0-9-]`이고, 둘 다 글자나 숫자로 시작하며 `-`로 끝나지 않는다(`apt-get install x-`는 삭제다). `_`는 받지 않는다.
 - dnf: `name.arch`, `[A-Za-z0-9+._-]`, 글자, 숫자, `_`로 시작한다.
 - 모든 필드의 제어 문자는 공백으로 바꾸고 300자에서 자른다. 10만 줄까지만 읽는다.
-- winget: `[A-Za-z0-9._+-]`, 글자나 숫자로 시작하고 `.`이 있어야 한다. 바꾸는 명령(다음 PR)은 `--id <ID> --exact --source winget`으로 부른다. 표에서 잘린(`…`) ID는 쓰지 않는다.
+- winget: `[A-Za-z0-9._+-]`, 글자나 숫자로 시작하고 `.`이 있어야 한다. 바꾸는 명령은 `--id <ID> --exact --source winget`으로 부른다. 표에서 잘린(`…`) ID는 쓰지 않는다.
 
 ## 5. 파일과 PR
 

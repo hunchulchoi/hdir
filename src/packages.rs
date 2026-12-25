@@ -58,6 +58,9 @@ pub struct Listing {
     /// Something is locked or excluded that the answer about newer versions
     /// leaves out without naming it (dnf).
     pub held_back: bool,
+    /// What is pinned could not all be read: a pinned one may not be marked
+    /// (winget).
+    pub pins_unread: bool,
 }
 
 /// Why there is no list.

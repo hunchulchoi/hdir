@@ -10,7 +10,7 @@ use crate::packages::{
     Kind, Listing, Manager, Package, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name,
     words,
 };
-use crate::packages_winget::valid_id;
+use crate::packages_winget::{UNKNOWN_VERSION, valid_id};
 
 /// What the person asked for. The packages are those of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,11 @@ pub struct Steps {
     /// An upgrade of all where locked packages may have newer versions that
     /// are not listed.
     pub held_back: bool,
+    /// Left out of an upgrade of all, as winget does it: the version that is
+    /// installed is not known.
+    pub unknown: Vec<String>,
+    /// An upgrade of all in which something may be pinned.
+    pub pins_unread: bool,
 }
 
 /// What else a change takes away, as the manager's own dry run says.
@@ -68,8 +73,6 @@ pub enum Refused {
     Versions(String, usize),
     /// Nothing is marked newer, but that could not be checked.
     Unchecked,
-    /// The packages of winget are only shown.
-    OnlyShown,
 }
 
 impl Refused {
@@ -93,11 +96,6 @@ impl Refused {
             Refused::Unchecked => t(
                 "새 버전을 확인하지 못해 전부 업그레이드할 것이 있는지 알 수 없음",
                 "Could not check for newer versions: whether there is anything to upgrade is unknown",
-            )
-            .into(),
-            Refused::OnlyShown => t(
-                "winget의 패키지는 아직 보기와 검색만 됨: 바꾸는 것은 셸에서 하세요",
-                "The packages of winget can only be listed and searched so far: change them in a shell",
             )
             .into(),
             Refused::Versions(id, n) => {
@@ -230,15 +228,25 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
             };
             vec![command(&["dnf", verb], ids().collect())]
         }
-        // `commands` refuses it
-        Manager::Winget => Vec::new(),
+        // one for each: several words would be looked for in names too
+        Manager::Winget => {
+            let verb = match act {
+                Act::Upgrade => "upgrade",
+                Act::Remove => "uninstall",
+                Act::Install => "install",
+            };
+            let one = |id| words(&["winget", verb, "--id", id, "--exact", "--source", "winget"]);
+            targets.iter().map(|(id, _)| one(id)).collect()
+        }
     }
 }
 
 /// The manager's own upgrade of everything, or the usable ones by name when
 /// that would take in what must be left alone: a name that may not be a word
 /// of a command, or, for brew, hdir. apt and dnf upgrade a running hdir with
-/// the rest: Linux replaces the file and the running program goes on.
+/// the rest: Linux replaces the file and the running program goes on. winget
+/// gets a command for each: its `--all` takes in hdir and what is pinned
+/// loosely.
 fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     let mut seen = HashSet::new();
     let outdated: Vec<&Package> = list
@@ -250,8 +258,12 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     for p in outdated {
         if p.pinned {
             steps.pinned.push(p.id.clone());
-        } else if manager == Manager::Brew && is_hdir(manager, &p.id, p.kind) {
+        } else if matches!(manager, Manager::Brew | Manager::Winget)
+            && is_hdir(manager, &p.id, p.kind)
+        {
             steps.hdir = true;
+        } else if manager == Manager::Winget && p.installed == UNKNOWN_VERSION {
+            steps.unknown.push(p.id.clone());
         } else if p.usable && check(manager, &p.id).is_ok() {
             targets.push((&p.id, p.kind));
         } else {
@@ -261,7 +273,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     if targets.is_empty() {
         return;
     }
-    if steps.hdir || !steps.unusable.is_empty() {
+    if manager == Manager::Winget || steps.hdir || !steps.unusable.is_empty() {
         steps.commands = named(manager, Act::Upgrade, &targets);
         return;
     }
@@ -279,9 +291,6 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
 /// The commands for `change`. `root`: whether they run as root already
 /// (`None`: not known, which takes `sudo`).
 pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result<Steps, Refused> {
-    if manager == Manager::Winget {
-        return Err(Refused::OnlyShown);
-    }
     let mut steps = Steps::default();
     match change {
         Change::Refresh => {
@@ -327,6 +336,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
         Change::UpgradeAll(all) => {
             upgrade_all(manager, &all.packages, &mut steps);
             steps.held_back = all.held_back;
+            steps.pins_unread = all.pins_unread;
             // nothing marked in a list that was not checked is not known to
             // be up to date
             if !all.checked {
@@ -564,7 +574,7 @@ mod tests {
             packages,
             notes: Vec::new(),
             checked: true,
-            held_back: false,
+            ..Listing::default()
         })
     }
 
@@ -693,24 +703,53 @@ mod tests {
     }
 
     #[test]
-    fn nothing_changes_the_packages_of_winget() {
-        let one = p("Made.One", Kind::Winget);
-        for change in [
-            Change::Refresh,
-            Change::Install(vec![one.clone()]),
-            Change::Upgrade(vec![one.clone()]),
-            Change::Remove(vec![one.clone()]),
+    fn winget_gets_a_command_for_each_and_agrees_to_nothing() {
+        let w = |id: &str| p(id, Kind::Winget);
+        let two = vec![w("Made.One"), w("Made.Two+"), w("Made.One")];
+        let tail = "--exact --source winget";
+        for (change, verb) in [
+            (Change::Upgrade(two.clone()), "upgrade"),
+            (Change::Remove(two.clone()), "uninstall"),
+            (Change::Install(two.clone()), "install"),
+            (all(two), "upgrade"),
+        ] {
+            assert_eq!(preview_commands(Manager::Winget, &change), Ok(vec![]));
+            let want =
+                ["Made.One", "Made.Two+"].map(|id| format!("winget {verb} --id {id} {tail}"));
+            assert_eq!(lines(&run(Manager::Winget, change)), want);
+        }
+        let refresh = run(Manager::Winget, Change::Refresh);
+        assert_eq!(lines(&refresh), ["winget source update --name winget"]);
+        let odd = commands(Manager::Winget, &Change::Install(vec![w("Made&One")]), None);
+        assert_eq!(odd, Err(Refused::Unusable("Made&One".into())));
+    }
+
+    #[test]
+    fn an_upgrade_of_all_of_winget_leaves_out_what_it_must() {
+        let w = |id: &str| p(id, Kind::Winget);
+        let mut pinned = w("Made.Pinned");
+        pinned.pinned = true;
+        let mut unknown = w("Made.Unknown");
+        unknown.installed = UNKNOWN_VERSION.into();
+        let mut old = w("Made.Current");
+        old.available = None;
+        let steps = run(
+            Manager::Winget,
             Change::UpgradeAll(Listing {
-                packages: vec![one],
+                packages: vec![w("Hunchulchoi.hdir"), pinned, unknown, old, w("Made.One")],
                 checked: true,
+                pins_unread: true,
                 ..Listing::default()
             }),
-        ] {
-            let got = commands(Manager::Winget, &change, None);
-            assert_eq!(got, Err(Refused::OnlyShown), "{change:?}");
-            let got = preview_commands(Manager::Winget, &change);
-            assert_eq!(got, Err(Refused::OnlyShown), "{change:?}");
-        }
+        );
+        assert_eq!(steps.commands.len(), 1);
+        assert_eq!(steps.commands[0][3], "Made.One");
+        assert!(steps.hdir && steps.pins_unread && !steps.nothing_outdated);
+        assert_eq!(steps.pinned, ["Made.Pinned"]);
+        assert_eq!(steps.unknown, ["Made.Unknown"]);
+        let me = Change::Remove(vec![w("hunchulchoi.HDIR")]);
+        let refused = commands(Manager::Winget, &me, None);
+        assert!(matches!(refused, Err(Refused::Hdir(_))));
     }
 
     #[test]
@@ -1211,7 +1250,6 @@ Remove  2 Packages
             Refused::Hdir("hdir".into()),
             Refused::Versions("kernel".into(), 3),
             Refused::Unchecked,
-            Refused::OnlyShown,
         ] {
             assert!(!r.message().is_empty());
             assert!(!r.message().contains('\n'));

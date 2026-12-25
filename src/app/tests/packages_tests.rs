@@ -317,6 +317,8 @@ struct Shell {
     log: std::sync::Mutex<Vec<String>>,
     cwd: std::sync::Mutex<Vec<PathBuf>>,
     code: std::sync::Mutex<i32>,
+    /// The codes of the first commands, before `code`.
+    codes: std::sync::Mutex<std::collections::VecDeque<i32>>,
 }
 
 impl Shell {
@@ -339,7 +341,8 @@ impl Launcher for Shell {
         let words: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
         self.log.lock().unwrap().push(words.join(" "));
         self.cwd.lock().unwrap().push(cwd.to_path_buf());
-        Ok(*self.code.lock().unwrap())
+        let next = self.codes.lock().unwrap().pop_front();
+        Ok(next.unwrap_or_else(|| *self.code.lock().unwrap()))
     }
 }
 
@@ -676,6 +679,78 @@ fn after(
     app.run_pending(suspend);
     read(&mut app);
     draw_text(&mut app, 120, 30)
+}
+
+/// winget with three packages to upgrade; `U` answered yes, the commands
+/// ending with `codes`.
+fn winget_all(codes: &[i32]) -> (Arc<Shell>, TempDir, App) {
+    let (_f, shell, t, mut app) = changing_with(FakeBrew::winget(&[
+        &["One", "Made.One", "1", "2"],
+        &["Two", "Made.Two", "1", "2"],
+        &["Three", "Made.Zed", "1", "2"],
+        &["hdir", "hunchulchoi.hdir", "0.1", "0.2"],
+    ]));
+    shell.codes.lock().unwrap().extend(codes);
+    ask(&mut app, 'U');
+    yes(&mut app);
+    run(&mut app);
+    read(&mut app);
+    (shell, t, app)
+}
+
+/// The commands that were run, by the id.
+fn ids_run(shell: &Shell) -> Vec<String> {
+    let log = shell.log();
+    let ids = log.iter().filter_map(|l| l.split(" --id ").nth(1));
+    ids.map(|l| l.split(' ').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn packages_winget_goes_on_after_a_failure_and_tells_it_once() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget_all(&[0x8A15_010C_u32 as i32, 7]);
+        assert_eq!(ids_run(&shell), ["Made.One", "Made.Zed", "Made.Two"]);
+        assert_eq!(shell.log().iter().filter(|l| *l == "key").count(), 1);
+        assert!(app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        for part in [
+            "완료 1, 실패 2",
+            "Made.One: 설치를 취소했습니다. (0x8A15010C)",
+            "Made.Zed: 종료 코드 7",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        app.dismiss_failures();
+        assert!(!app.fail_box_visible(), "one box, not one for each");
+        assert!(draw_text(&mut app, 120, 30).contains("완료 1, 실패 2"));
+    });
+}
+
+#[test]
+fn packages_winget_stops_at_ctrl_c() {
+    with_lang(Lang::Ko, || {
+        for code in [0x8A15_0005_u32 as i32, 0xC000_013A_u32 as i32, -1] {
+            let (shell, _t, mut app) = winget_all(&[0, code]);
+            assert_eq!(ids_run(&shell).len(), 2, "{code}");
+            let text = draw_text(&mut app, 120, 30);
+            assert!(
+                text.contains("완료 1, 실패 1, 중단하여 시작하지 않음 1"),
+                "{text}"
+            );
+        }
+    });
+}
+
+#[test]
+fn packages_winget_that_succeeds_opens_no_box() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget_all(&[]);
+        assert_eq!(ids_run(&shell).len(), 3);
+        assert!(!app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("완료 3, 실패 0"), "{text}");
+    });
 }
 
 fn one() -> Arc<FakeBrew> {
