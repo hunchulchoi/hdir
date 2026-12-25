@@ -175,8 +175,13 @@ fn a_narrower_screen_wraps_the_push_question_and_takes_no_yes() {
         return;
     };
     let mut app = open(tmp.path());
-    screen(&mut app, 100, 24);
-    hit(&mut app, 'm');
+    // asked on a 100-column screen (as `talk` does, at that width)
+    press(&mut app, KeyCode::Char('m'));
+    shows(&mut app, 100, 24, "fetch(f)");
+    answer(&mut app, KeyCode::Char('p'));
+    wait_for(&mut app, "the question", |a| {
+        a.dialog.is_some() || !a.git_write.running()
+    });
     // the last words of two long lines
     let ends = ["실행됩니다.", "기준입니다."];
     for width in [100, 50] {
