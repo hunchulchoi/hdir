@@ -4,7 +4,7 @@
 //! the merge writes files as a switch does.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::git::{self, Oid};
 use crate::git_commit::{Place, doing_name};
@@ -105,6 +105,57 @@ fn writes_elsewhere(spec: &str) -> bool {
     !to.is_empty() && !to.starts_with("refs/remotes/")
 }
 
+/// Do the settings of the branch or of the user name a strategy? `--ff-only`
+/// says nothing then: `ours` makes a commit without what came.
+fn names_a_strategy(settings: &[Setting], branch: &str) -> bool {
+    let fine = [
+        "--ff",
+        "--no-ff",
+        "--ff-only",
+        "--squash",
+        "--no-squash",
+        "--commit",
+        "--no-commit",
+        "--edit",
+        "--no-edit",
+        "--stat",
+        "--no-stat",
+        "-n",
+        "--log",
+        "--no-log",
+    ];
+    let options = last(settings, &format!("branch.{branch}.mergeoptions")).unwrap_or_default();
+    let twohead = last(settings, "pull.twohead").unwrap_or_default();
+    let usual = |name: &str| matches!(name, "ort" | "recursive");
+    !options.split_whitespace().all(|word| fine.contains(&word))
+        || !twohead.split_whitespace().all(usual)
+}
+
+/// Is `address` a folder on another computer that Windows connects to? Only
+/// that tells it who the user is, and nobody was asked about the address.
+fn on_a_server(address: &str, top: &Path) -> bool {
+    let other = |path: &str| git_write::on_another_server(Path::new(path), top);
+    match address.strip_prefix("file://") {
+        None => other(address),
+        Some(rest) if rest.starts_with('/') => other(rest),
+        Some(rest) => rest.as_bytes().get(1) != Some(&b':') && other(&format!("//{rest}")),
+    }
+}
+
+/// What was fetched last, when that is `branch` alone: another git may have
+/// fetched since.
+fn fetched_last(file: &str, branch: &str) -> Option<Oid> {
+    let short = branch.strip_prefix("refs/heads/")?;
+    let mut lines = file.lines();
+    let (line, None) = (lines.next()?, lines.next()) else {
+        return None;
+    };
+    let mut parts = line.splitn(3, '\t');
+    let (oid, mark, from) = (parts.next()?, parts.next()?, parts.next()?);
+    let it = mark.is_empty() && from.starts_with(&format!("branch '{short}' of "));
+    Oid::parse(oid.as_bytes()).filter(|_| it)
+}
+
 /// `branch` without `refs/heads/`, the one HEAD is on. `Err`: why not.
 fn source(settings: &[Setting], branch: Option<&str>, fetch: &Fetch) -> Result<Source, String> {
     let of = |what: &str| branch.and_then(|b| last(settings, &format!("branch.{b}.{what}")));
@@ -137,6 +188,12 @@ fn source(settings: &[Setting], branch: Option<&str>, fetch: &Fetch) -> Result<S
         if !names.contains(&name) || all != 1 || !is_a_branch(&from) {
             return Err(unusable());
         }
+        if names_a_strategy(settings, branch) {
+            return Err(crate::tr!(
+                "합치는 방법을 정한 설정(branch.{branch}.mergeoptions나 pull.twohead)이 있어 여기서 pull하지 않습니다. 터미널에서 하세요",
+                "The settings say how to merge (branch.{branch}.mergeoptions or pull.twohead), so there is no pull here. Use a terminal"
+            ));
+        }
         (name, Some(from))
     } else {
         let set = remote.filter(|name| name != ".");
@@ -162,6 +219,9 @@ fn source(settings: &[Setting], branch: Option<&str>, fetch: &Fetch) -> Result<S
         };
         (name, None)
     };
+    if git_push::is_another(settings, &name) {
+        return Err(git_push::another(&name));
+    }
     if last(settings, &format!("remote.{name}.vcs")).is_some() {
         return Err(crate::tr!(
             "원격 {name}은(는) 다른 프로그램으로 받는 것이라 여기서 쓰지 않습니다. 터미널에서 하세요",
@@ -201,6 +261,8 @@ struct Plan {
     remote: String,
     branch: Option<String>,
     addresses: Vec<String>,
+    /// The branch follows one of this remote.
+    follows: bool,
 }
 
 fn plan(
@@ -258,7 +320,16 @@ fn plan(
     if let Err(why) = git_push::kind(first) {
         return refused(&why);
     }
+    if on_a_server(first, &repo.top) {
+        return refused(t(
+            "원격이 다른 컴퓨터의 공유 폴더라 여기서 받지 않습니다. 터미널에서 하세요",
+            "The remote is a shared folder of another computer, so nothing is fetched here. Use a terminal",
+        ));
+    }
+    let of_branch = short.and_then(|b| last(&settings, &format!("branch.{b}.remote")));
+    let follows = of_branch.as_ref() == Some(&remote);
     Ok(Ok(Plan {
+        follows,
         head,
         remote,
         branch,
@@ -320,7 +391,7 @@ impl Writer {
             // (it may follow none)
             let behind = match count(reader, repo, &["HEAD..@{upstream}"], stop) {
                 Err(Trouble::Failed(_)) => None,
-                behind => Some(behind?),
+                behind => Some(behind?).filter(|_| plan.follows),
             };
             return Ok(End::Fetched(Box::new(Fetched {
                 remote,
@@ -328,10 +399,13 @@ impl Writer {
                 next: None,
             })));
         };
-        let ask = ["rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}"];
-        let done = reader.ok(&git::ask_args(&repo.top, &ask), PLAIN, stop)?;
-        let Some(to) = Oid::parse(done.out.trim_ascii_end()) else {
-            return Err(Trouble::Failed("FETCH_HEAD".into()));
+        let file = std::fs::read(repo.own.join("FETCH_HEAD")).unwrap_or_default();
+        let Some(to) = fetched_last(&String::from_utf8_lossy(&file), &theirs) else {
+            let why = t(
+                "받았지만 합치지 않음: 그 사이 다른 git이 받은 것이 있음. 다시 pull하세요",
+                "Fetched, but not merged: another git fetched meanwhile. Pull again",
+            );
+            return Ok(End::Refused(why.into()));
         };
         let beyond = |a: &Oid, b: &Oid| {
             let words = [a.as_str(), &format!("^{}", b.as_str())];
@@ -416,9 +490,23 @@ impl Writer {
         let done = ran.code == Some(0) && !ran.stopped;
         let clean = done && !ran.tells(commands.only_git);
         let there = at(&|| false).is_ok_and(|now| now.as_ref() == Some(&merge.to));
-        let kept = ran.code == Some(1) && !ran.stopped;
+        // (it is 1 also when a file could not be written half way)
+        let kept =
+            ran.code == Some(1) && !ran.stopped && ran.text().contains("would be overwritten");
         let ill = (!clean).then(|| not_done(&lock, ran, &commands));
         let ill = match ill {
+            // (a setting that is not known here, or a hook that went on)
+            None if !there => {
+                return Ok(End::Failed {
+                    why: t(
+                        "git은 끝났지만 브랜치가 받은 커밋에 있지 않음: 기록(h)을 보세요",
+                        "git ended well, but the branch is not at the commit that came: look at the history (h)",
+                    )
+                    .into(),
+                    said: Vec::new(),
+                    record: "not at the commit".into(),
+                });
+            }
             Some(mut end) if !there => {
                 if let End::Failed { said, .. } = &mut end {
                     said.push(match kept {
@@ -454,7 +542,6 @@ mod tests {
     use super::*;
     use crate::git_run::testrepo::{commit_all, reader, repo, write};
     use crate::gitstat::testgit::{alone, git};
-    use std::path::Path;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -503,6 +590,49 @@ mod tests {
         assert!(source(&all, Some("m"), &wants(false)).is_err());
         let vcs = [set("remote.one.url", "u"), set("remote.one.vcs", "hg")];
         assert!(source(&vcs, None, &wants(false)).is_err());
+    }
+
+    #[test]
+    fn a_remote_that_git_takes_for_another_is_refused() {
+        let one = |key: &str, value: &str| vec![set("remote.one.url", "u"), set(key, value)];
+        for all in [
+            one("remote.one.url", ""),
+            one("remotes.one", "evil e2"),
+            one("remotes.ONE", "evil"),
+        ] {
+            assert!(source(&all, None, &wants(false)).is_err(), "{all:?}");
+        }
+        assert!(source(&one("remotes.two", "x"), None, &wants(false)).is_ok());
+    }
+
+    #[test]
+    fn no_pull_where_a_strategy_is_set() {
+        let with = |key: &str, value: &str| names_a_strategy(&[set(key, value)], "main");
+        for value in [
+            "-s ours",
+            "--strategy=ours",
+            "--no-ff -sours",
+            "\"-s\" ours",
+        ] {
+            assert!(with("branch.main.mergeoptions", value), "{value}");
+        }
+        for value in ["", "--no-ff", "--squash  --log"] {
+            assert!(!with("branch.main.mergeoptions", value), "{value}");
+        }
+        assert!(with("pull.twohead", "ours"));
+        assert!(!with("pull.twohead", "ort"));
+    }
+
+    #[test]
+    fn only_the_branch_that_was_fetched_is_taken() {
+        let oid = "1".repeat(40);
+        let line = |mark: &str, name: &str| format!("{oid}\t{mark}\tbranch '{name}' of /x\n");
+        let read = |file: &str| fetched_last(file, "refs/heads/a/b").is_some();
+        assert!(read(&line("", "a/b")));
+        assert!(!read(&line("", "a")));
+        assert!(!read(&line("not-for-merge", "a/b")));
+        assert!(!read(&(line("", "a/b") + &line("", "c"))));
+        assert!(!read(""));
     }
 
     #[test]
@@ -616,6 +746,72 @@ mod tests {
             assert_eq!(ask(d, &["rev-parse", "HEAD"]), was);
             assert_eq!(text(d, "a"), "1");
             assert_ne!(ask(d, &["rev-parse", "r0/main"]), was);
+        }
+    }
+
+    /// An old file in `.git/remotes` counts where the address is empty.
+    #[test]
+    fn an_old_file_or_a_group_does_not_write_over_a_branch() {
+        let Some((tmp, bare, other)) = three() else {
+            return;
+        };
+        let d = tmp.path();
+        git(d, &["branch", "mine"]);
+        theirs(&other, "a", "22");
+        let mine = ask(d, &["rev-parse", "mine"]);
+        let at = bare.path().to_str().unwrap().replace('\\', "/");
+        let spec = "+refs/heads/main:refs/heads/mine";
+        write(d, ".git/remotes/r0", &format!("URL: {at}\nPull: {spec}\n"));
+        git(d, &["config", "remote.r0.url", ""]);
+        for name in ["e1", "e2"] {
+            git(d, &["config", &format!("remote.{name}.url"), &at]);
+            git(d, &["config", &format!("remote.{name}.fetch"), spec]);
+        }
+        for pull in [false, true] {
+            let end = fetch(d, pull, Place::NoTerminal);
+            assert!(matches!(end, End::Refused(_)), "{end:?}");
+        }
+        git(d, &["config", "remote.r0.url", &at]);
+        git(d, &["config", "remotes.r0", "e1 e2"]);
+        let end = fetch(d, false, Place::NoTerminal);
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert_eq!(ask(d, &["rev-parse", "mine"]), mine);
+    }
+
+    /// The settings changed between the two halves of the pull.
+    #[test]
+    fn a_merge_that_got_elsewhere_is_no_pull() {
+        let Some((tmp, _bare, other)) = three() else {
+            return;
+        };
+        let d = tmp.path();
+        theirs(&other, "a", "22");
+        let merge = next(d);
+        git(d, &["config", "branch.main.mergeoptions", "-s ours"]);
+        let end = carry(d, &Order::merge(merge), true);
+        assert!(matches!(end, End::Failed { .. }), "{end:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shared_folder_of_another_computer_is_known() {
+        let top = Path::new("C:/x");
+        for address in [
+            "//srv/share/x",
+            "file://srv/share/x",
+            "file:////srv/share/x",
+        ] {
+            assert!(on_a_server(address, top), "{address}");
+        }
+        for address in [
+            "C:/y",
+            "../y",
+            "file:///C:/y",
+            "file://C:/y",
+            "https://h/x",
+            "git@h:x",
+        ] {
+            assert!(!on_a_server(address, top), "{address}");
         }
     }
 

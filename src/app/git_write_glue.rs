@@ -1462,6 +1462,7 @@ impl App {
             let given = |order: &Order| {
                 order.commit.is_some()
                     || order.fetch.is_some()
+                    || order.merge.is_some()
                     || order.push.is_some() && !reads(order)
             };
             let waits = waits.or(asks.map(|(order, ..)| order).filter(given));
@@ -1553,6 +1554,12 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
+            Some(End::Stopped { .. } | End::Failed { .. }) if job.order.merge.is_some() => t(
+                "pull이 끝나지 않음: 받았지만 합쳐졌는지는 git status와 git log로 확인하세요",
+                "The pull did not end well: it was fetched, look with git status and git log whether it was merged",
+            )
+            .into(),
+            Some(_) if job.order.merge.is_some() => not_made(&job.order).into(),
             // (it may have come after a part was done)
             Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
                 format!("{}: {}", failed_title(job.order.verb), why.text())
@@ -1659,6 +1666,10 @@ fn not_made(order: &Order) -> &'static str {
     match order.verb {
         Verb::Push => t("멈춤: push하지 않음", "Stopped: nothing was pushed"),
         Verb::Fetch => t("멈춤: 받지 않음", "Stopped: nothing was fetched"),
+        Verb::Merge => t(
+            "멈춤: 받았지만 합치지 않음",
+            "Stopped: fetched, but not merged",
+        ),
         _ => t("멈춤: 커밋하지 않음", "Stopped: nothing was committed"),
     }
 }

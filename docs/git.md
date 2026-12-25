@@ -307,14 +307,17 @@
 | 동작 | 명령 |
 |---|---|
 | fetch | `fetch --no-recurse-submodules --no-prune-tags -- <원격>` |
-| pull | `fetch --no-recurse-submodules --no-prune-tags -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge -q --ff-only --no-squash --no-autostash --no-overwrite-ignore <해시>` |
+| pull | `fetch --no-recurse-submodules --no-prune-tags -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`에 그 브랜치 하나만 있는지 보고 해시를 읽은 뒤 `merge -q --ff-only --no-squash --no-autostash --no-overwrite-ignore <해시>` |
 | push | `push --porcelain --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
 - `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
 - `--no-squash`도 준다. `branch.<이름>.mergeoptions=--squash`가 있으면 `--ff-only`여도 성공으로 끝나면서 HEAD는 그대로 두고 변경만 stage했다(측정).
-- `--no-autostash`도 준다. `merge.autostash=true`면 바꾼 파일을 stash에 넣고 합친 뒤 충돌을 남겼다(측정). `--no-overwrite-ignore`가 있으면 git이 무시하는 파일도 덮어쓰지 않고 거절한다(측정). 거절은 종료 코드 1이고 파일과 HEAD는 그대로다.
+- `--no-autostash`도 준다. `merge.autostash=true`면 바꾼 파일을 stash에 넣고 합친 뒤 충돌을 남겼다(측정). `--no-overwrite-ignore`가 있으면 git이 무시하는 파일도 덮어쓰지 않고 거절한다(측정). 이때 파일과 HEAD는 그대로다. 종료 코드 1은 파일을 쓰다가 실패했을 때도 나오므로(Windows에서 다른 프로그램이 파일을 연 경우, 측정) git이 "would be overwritten"이라고 했을 때만 그렇게 말한다.
+- `--ff-only`는 `ours` 같은 전략 앞에서 말없이 꺼져, 받은 것을 버리는 병합 커밋이 생겼다(측정). `branch.<이름>.mergeoptions`에 아는 옵션 말고 다른 것이 있거나 `pull.twohead`가 `ort`, `recursive`가 아니면 pull하지 않는다. 끝난 뒤 브랜치가 받은 커밋에 있는지도 본다.
+- **이름이 같은 다른 것.** 주소가 비어 있으면 git 2.54는 옛 `.git/remotes/<이름>` 파일을 쓰고, 거기 적힌 대로 브랜치를 덮어썼다(측정, 2.43은 아님). `remotes.<이름>` 묶음이 있으면 fetch는 그 구성원에게서 받는다(측정). 둘 다 fetch, pull, push에 쓰지 않는다.
+- Windows에서 다른 컴퓨터의 공유 폴더(`//서버/…`)에서는 받지 않는다. 연결만으로 사용자가 누구인지 알린다.
 - **받는 설정이 여기 것을 덮어쓸 수 있다.** `remote.*.fetch`가 `refs/heads/*`로 받게 되어 있으면 브랜치 하나만 받아도 여기의 같은 브랜치를 덮어썼고, `refs/tags/*`로 받으면 태그를 덮어쓰고 `fetch.prune`과 함께이면 내 태그를 지웠다(측정). 그래서 `refs/remotes/` 밖에 쓰는 설정이 있으면 받지 않는다. `pruneTags`도 내 태그를 지워서 끈다(측정). `fetch.prune`은 사용자의 뜻대로 둔다.
 - pull은 받은 뒤 브랜치와 커밋이 그대로일 때만 합친다. 둘 다 새 커밋이 있으면 수를 알리고 끝낸다. `m`에서 pull을 고르면 다시 묻지 않는다(전환과 같음).
 - 합칠 때 하위 저장소는 그대로 둔다. `submodule.recurse=true`여도 하위 저장소의 훅과 필터는 실행되지 않았다(측정).

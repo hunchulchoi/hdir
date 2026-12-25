@@ -114,6 +114,26 @@ pub(crate) fn names(settings: &[Setting]) -> Vec<String> {
     names
 }
 
+/// Would git take `name` for something else than the remote of the settings?
+/// Then nothing that is looked at here is what it uses.
+pub(crate) fn is_another(settings: &[Setting], name: &str) -> bool {
+    let (url, group) = (format!("remote.{name}.url"), format!("remotes.{name}"));
+    settings.iter().any(|s| {
+        // an empty one takes all of them back in git from 2.46 on: then the
+        // old files in `.git/remotes` count, with refspecs of their own
+        let none = s.key == url.as_bytes() && s.value.as_ref().is_none_or(Vec::is_empty);
+        // (a group: `fetch` goes to each of its members)
+        none || s.key.eq_ignore_ascii_case(group.as_bytes())
+    })
+}
+
+pub(crate) fn another(name: &str) -> String {
+    crate::tr!(
+        "설정에 원격 {name}의 빈 주소나 같은 이름의 원격 묶음(remotes.{name})이 있어 여기서 쓰지 않습니다. 터미널에서 하세요",
+        "The settings have an empty address for the remote {name}, or a group of that name (remotes.{name}), so it is not used here. Use a terminal"
+    )
+}
+
 /// `branch` without `refs/heads/`. `Err`: why it is not pushed.
 fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Target, String> {
     let last = |key: String| last(settings, &key);
@@ -149,6 +169,9 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             .to_string()
         })?,
     };
+    if is_another(settings, &name) {
+        return Err(another(&name));
+    }
     if last(format!("remote.{name}.vcs")).is_some() {
         return Err(crate::tr!(
             "원격 {name}은(는) 다른 프로그램으로 보내는 것이라 여기서 push하지 않습니다. 터미널에서 하세요",

@@ -17431,6 +17431,15 @@ impl App {
                 self.status =
                     Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
             }
+            (PendingAction::GitWrite(order), _) if order.merge.is_some() => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "취소: 받았지만 합치지 않음",
+                        "Cancelled: fetched, but not merged",
+                    )
+                    .into(),
+                );
+            }
             (PendingAction::GitWrite(_), _) => {
                 self.status =
                     Some(crate::i18n::t("취소: 바꾸지 않음", "Cancelled: not changed").into());
