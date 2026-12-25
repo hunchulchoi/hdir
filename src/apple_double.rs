@@ -157,32 +157,42 @@ pub fn partner(path: &Path) -> Option<PathBuf> {
         .then_some(p)
 }
 
-/// Whether the error `errno`, from reading the attributes of `src` on macOS,
-/// only says that there are none: a `._` file there refuses them (`EPERM`), and
-/// a file beside a `._` file of the user's (`paired`) answers "no such
-/// attribute" (`ENOATTR`).
-fn says_none(mac: bool, src: &Path, errno: Option<i32>, paired: impl FnOnce() -> bool) -> bool {
+/// Whether `lost`, from reading the attributes of `src` on macOS, is only that
+/// there are none: a `._` file there refuses them (`EPERM`), and a file beside
+/// a `._` file of the user's answers "no such attribute" (`ENOATTR`).
+pub fn nothing_to_lose(mac: bool, src: &Path, lost: &MetaCopy, paired: bool) -> bool {
     const EPERM: i32 = 1;
     const ENOATTR: i32 = 93;
-    mac && match errno {
-        Some(EPERM) => src.file_name().and_then(owner).is_some(),
-        Some(ENOATTR) => paired(),
+    let dot = src.file_name().and_then(owner).is_some();
+    mac && lost.lost == ["?"]
+        && match lost.err.as_ref().and_then(std::io::Error::raw_os_error) {
+            Some(EPERM) => dot,
+            Some(ENOATTR) => paired,
+            _ => false,
+        }
+}
+
+/// Whether the error `e`, from listing the attributes of `src`, only says that
+/// it has none. A move goes by it before it deletes its source, so only what
+/// was measured counts: on exFAT and FAT, a `._` file and a file beside a `._`
+/// file of the user's. Elsewhere a refusal may hide attributes.
+pub fn has_none(src: &Path, e: &io::Error) -> bool {
+    crate::platform::on_fat(src) && none_there(src, e.raw_os_error())
+}
+
+/// [`has_none`] on such a drive.
+fn none_there(src: &Path, errno: Option<i32>) -> bool {
+    const EPERM: i32 = 1;
+    const ENOATTR: i32 = 93;
+    match errno {
+        // (a folder of such a name lists its attributes like any other)
+        Some(EPERM) => {
+            let dot = src.file_name().and_then(owner).is_some();
+            dot && look(src).is_some_and(|l| l.regular && l.refused)
+        }
+        Some(ENOATTR) => partner(src).is_some(),
         _ => false,
     }
-}
-
-/// Whether `lost`, from copying the attributes of `src`, is no loss
-/// ([`says_none`]).
-pub fn nothing_to_lose(mac: bool, src: &Path, lost: &MetaCopy, paired: bool) -> bool {
-    let errno = lost.err.as_ref().and_then(io::Error::raw_os_error);
-    lost.lost == ["?"] && says_none(mac, src, errno, || paired)
-}
-
-/// Whether `e`, from listing the attributes of `src`, is no loss
-/// ([`says_none`]).
-pub fn has_none(src: &Path, e: &io::Error) -> bool {
-    let paired = || partner(src).is_some();
-    says_none(cfg!(target_os = "macos"), src, e.raw_os_error(), paired)
 }
 
 /// Clear what is no loss ([`nothing_to_lose`]).
@@ -267,6 +277,46 @@ mod tests {
             .into_iter()
             .map(|n| n.into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_move_takes_only_a_known_refusal_for_no_attributes() {
+        const EPERM: i32 = 1;
+        const EACCES: i32 = 13;
+        const ENOATTR: i32 = 93;
+        let t = tempfile::tempdir().unwrap();
+        for n in ["x", "._x", "mine", "._mine"] {
+            std::fs::write(t.path().join(n), "text").unwrap();
+        }
+        std::fs::create_dir(t.path().join("._dir")).unwrap();
+        let cases = [
+            ("._x", EPERM, true),
+            ("._mine", EPERM, true),
+            ("mine", ENOATTR, true),
+            // not a file, not a `._` name, not beside the user's, not known
+            ("._dir", EPERM, false),
+            ("x", EPERM, false),
+            ("x", ENOATTR, false),
+            ("._x", EACCES, false),
+            ("._gone", EPERM, false),
+        ];
+        let fake: Fake = |p| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            Some(Look {
+                regular: m.is_file(),
+                refused: true,
+                magic: p.ends_with("._x"),
+            })
+        };
+        with_look(fake, || {
+            for (n, errno, none) in cases {
+                let p = t.path().join(n);
+                assert_eq!(none_there(&p, Some(errno)), none, "{n} {errno}");
+                // the same answers from a drive that is neither exFAT nor FAT
+                let e = std::io::Error::from_raw_os_error(errno);
+                assert!(!has_none(&p, &e), "{n} {errno}");
+            }
+        });
     }
 
     #[test]
@@ -360,11 +410,5 @@ mod tests {
         assert!(nothing_to_lose(true, y, &lost(93), true));
         assert!(!nothing_to_lose(true, y, &lost(93), false));
         assert!(!nothing_to_lose(true, y, &lost(1), true));
-        // what a walk before a move to a server goes by
-        let e = std::io::Error::from_raw_os_error;
-        assert_eq!(has_none(x, &e(1)), cfg!(target_os = "macos"));
-        for (p, errno) in [(x, 5), (x, 13), (y, 1), (y, 93)] {
-            assert!(!has_none(p, &e(errno)), "{p:?} {errno}");
-        }
     }
 }
