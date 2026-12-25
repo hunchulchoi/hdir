@@ -1140,3 +1140,167 @@ fn a_job_held_back_by_the_red_question_starts_after_cancel() {
     press(&mut app, KeyCode::Esc);
     assert!(app.task.is_some());
 }
+
+#[test]
+fn no_job_starts_while_cancel_all_is_asked() {
+    let (tmp, mut app) = fixture_job();
+    fake_clock(&mut app);
+    start_conflict(&mut app, &tmp);
+    app.dialog = None;
+    app.pending_conflict = None;
+    app.ask_open = None;
+    focus_and_copy(&mut app, "b.txt");
+    f10(&mut app);
+    press(&mut app, KeyCode::Char('X'));
+    app.job.as_ref().unwrap().handle.cancel();
+    tick_until(&mut app, "the first job ends", |a| {
+        a.job.as_ref().is_none_or(|j| j.id != 1)
+    });
+    app.tick();
+    assert!(app.job.is_none(), "not under the question");
+    assert_eq!(app.queue.waiting(), 1);
+    assert!(asks_cancel_all(&app));
+    // "keep going": what was held back starts
+    advance(1000);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.queue.waiting(), 0);
+    tick_until(&mut app, "the second job", |_| {
+        tmp.path().join("dst/b.txt").exists()
+    });
+}
+
+fn asks_cancel_all(app: &App) -> bool {
+    matches!(app.dialog, Some((_, PendingAction::CancelAllQuit { .. })))
+}
+
+fn says_new_work(app: &App) -> bool {
+    matches!(
+        &app.dialog,
+        Some((Dialog::Choice { message, .. }, PendingAction::CancelAllQuit { .. }))
+            if message.iter().any(|l| l.contains("새 작업"))
+    )
+}
+
+fn pack_cancelled(app: &App) -> bool {
+    app.pack
+        .as_ref()
+        .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+}
+
+/// The red question that "cancel all and quit" led to.
+fn hung_after_cancel_all() -> (TempDir, App, mpsc::Sender<PermResult>) {
+    let (t, mut app) = app_with(false);
+    let (tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    app.tick();
+    advance(5001);
+    app.tick();
+    assert!(forced(&app));
+    (t, app, tx)
+}
+
+#[test]
+fn new_work_under_the_red_question_asks_to_cancel_all_again() {
+    let (_t, mut app, perm_tx) = hung_after_cancel_all();
+    let pack_tx = pack(&mut app);
+    app.tick();
+    assert!(app.running && says_new_work(&app));
+    assert!(!pack_cancelled(&app), "nothing new is stopped unasked");
+    force(&mut app);
+    assert!(pack_cancelled(&app));
+    pack_tx.send(Ok(None)).unwrap();
+    perm_tx
+        .send(Ok(PermEnd::Cancelled("chmod: 1".into())))
+        .unwrap();
+    tick_until(&mut app, "quit", |a| !a.running);
+}
+
+#[test]
+fn force_answered_before_new_work_was_seen_asks_again_too() {
+    let (_t, mut app, _tx) = hung_after_cancel_all();
+    let _pack = pack(&mut app);
+    force(&mut app);
+    assert!(app.running && says_new_work(&app));
+    assert!(!pack_cancelled(&app));
+}
+
+#[test]
+fn keeping_on_after_new_work_leaves_the_refusal() {
+    let (_t, mut app, _tx) = hung_after_cancel_all();
+    let _pack = pack(&mut app);
+    app.tick();
+    advance(1000);
+    press(&mut app, KeyCode::Enter);
+    app.tick();
+    assert!(refused(&mut app) && app.dialog.is_none());
+    assert!(!pack_cancelled(&app));
+}
+
+#[test]
+fn a_key_on_its_way_does_not_answer_the_question_about_new_work() {
+    let (_t, mut app, _tx) = hung_after_cancel_all();
+    app.ask_guard = Duration::from_millis(750);
+    let _pack = pack(&mut app);
+    app.tick();
+    // meant for "force" on the red question; the Enter after the dialog's
+    // own settle time, inside the guard
+    press(&mut app, KeyCode::Left);
+    advance(400);
+    press(&mut app, KeyCode::Enter);
+    assert!(says_new_work(&app) && !pack_cancelled(&app));
+    advance(1000);
+    force(&mut app);
+    assert!(pack_cancelled(&app));
+}
+
+#[test]
+fn a_job_queued_under_the_red_question_is_held_and_asked_about() {
+    let (tmp, mut app, _fake) = fixture_trash();
+    fake_clock(&mut app);
+    let file = tmp.path().join("남길 'a b'.txt");
+    fs::write(&file, "x").unwrap();
+    let (_tx, _cancel) = perm(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    app.tick();
+    advance(5001);
+    app.tick();
+    assert!(forced(&app));
+    app.queue_trash(vec![file.clone()], &[]);
+    app.tick();
+    app.tick();
+    assert!(says_new_work(&app));
+    assert!(app.task.is_none() && app.queue.waiting() == 1);
+    assert!(file.exists());
+}
+
+#[test]
+fn taking_back_the_red_question_drops_the_wish_to_cancel_all() {
+    let (_t, mut app, _tx) = hung_after_cancel_all();
+    press(&mut app, KeyCode::Esc);
+    advance(1000);
+    f10(&mut app);
+    assert!(forced(&app));
+    let _pack = pack(&mut app);
+    app.tick();
+    assert!(refused(&mut app) && app.dialog.is_none());
+}
+
+#[test]
+fn the_longest_wait_counts_the_settings_and_the_cwd_file() {
+    let (t, mut app) = app_with(false);
+    app.config_dir = Some(t.path().join("설정 'a b'"));
+    app.writes_cwd_file = true;
+    let _a = perm(&mut app);
+    let _b = upload(&mut app);
+    f10(&mut app);
+    cancel_all(&mut app);
+    app.tick();
+    advance(5001);
+    app.tick();
+    assert!(forced(&app));
+    // jobs 5 + uploads 10 + config folder 5.2 + cwd file 5, rounded up
+    let shot = screen(&mut app);
+    assert!(shot.contains("끝내기까지 최대 26초"), "{shot}");
+}

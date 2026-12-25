@@ -49,6 +49,7 @@ pub mod fail_box;
 pub mod fail_view;
 pub mod failure_log;
 pub mod favmark;
+pub mod favsync;
 pub mod feed;
 pub mod fetcher;
 pub mod follow;

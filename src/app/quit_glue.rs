@@ -63,6 +63,9 @@ pub(super) struct State {
     guard: Option<Instant>,
     /// "End by force" was chosen.
     forced: bool,
+    /// The red question came out of "cancel all and quit": work that appears
+    /// under it is asked about, not just refused (HDIR-352).
+    after_cancel_all: bool,
 }
 
 impl State {
@@ -72,6 +75,7 @@ impl State {
 
     pub(super) fn close(&mut self) {
         self.refused = None;
+        self.after_cancel_all = false;
     }
 
     /// "Cancel all and quit" waits for its jobs.
@@ -83,6 +87,10 @@ impl State {
                 ..
             })
         )
+    }
+
+    pub(super) fn forget_cancel_all(&mut self) {
+        self.after_cancel_all = false;
     }
 
     pub(super) fn force(&mut self) {
@@ -234,9 +242,30 @@ impl App {
     /// Quit, unless a job has started since the question was put.
     pub(super) fn quit_unless_refused(&mut self, cd: bool, ctx: Context) {
         if self.quit_refused() {
-            self.refuse_quit(cd, ctx);
+            self.refuse_quit_again(cd, ctx);
         } else {
             self.quit(cd);
+        }
+    }
+
+    /// Something new blocks a quit that was already asked about. After
+    /// "cancel all" the person still wants to leave, but did not agree to
+    /// cancel what came since: the refusal window, and the question again.
+    fn refuse_quit_again(&mut self, cd: bool, ctx: Context) {
+        let again = std::mem::take(&mut self.quit_block.after_cancel_all);
+        self.refuse_quit(cd, ctx);
+        // (a job's own question, if it just opened, stays: after it, only
+        // the refusal window, and the wish is not kept for later)
+        if again && self.dialog.is_none() {
+            let news = crate::i18n::t(
+                "그사이 새 작업이 생겼습니다.",
+                "New work has appeared since.",
+            );
+            self.put_cancel_all_question(cd, ctx, Some(news));
+            // it was not asked for: no key on its way answers it
+            if !self.ask_guard.is_zero() {
+                self.quit_guard = Some((self.mono)() + self.ask_guard);
+            }
         }
     }
 
@@ -304,11 +333,14 @@ impl App {
     }
 
     pub(super) fn ask_cancel_all(&mut self, cd: bool, ctx: Context) {
-        if self.blockers().is_empty() {
-            return;
+        if !self.blockers().is_empty() {
+            self.put_cancel_all_question(cd, ctx, None);
         }
+    }
+
+    fn put_cancel_all_question(&mut self, cd: bool, ctx: Context, news: Option<&str>) {
         let t = crate::i18n::t;
-        let lines = vec![
+        let mut lines = vec![
             t(
                 "모든 작업을 취소하고 hdir를 끝낼까요?",
                 "Cancel every job and quit hdir?",
@@ -320,6 +352,9 @@ impl App {
             )
             .into(),
         ];
+        if let Some(news) = news {
+            lines.insert(0, news.into());
+        }
         let dialog = Dialog::danger_choice(
             t("모두 취소", "Cancel all"),
             lines,
@@ -407,7 +442,7 @@ impl App {
         {
             self.dialog = None;
             self.quit_guard = None;
-            self.refuse_quit(cd, ctx);
+            self.refuse_quit_again(cd, ctx);
             return true;
         }
         let rows: Vec<String> = left.iter().map(blocker_line).collect();
@@ -453,6 +488,7 @@ impl App {
                 cancel_all: true,
             } if self.dialog.is_none() && self.gave_up(&left) => {
                 self.quit_block.close();
+                self.quit_block.after_cancel_all = true;
                 self.dialog = Some(self.quit_dialog(cd, ctx));
                 // a key on its way is no answer
                 if !self.ask_guard.is_zero() {

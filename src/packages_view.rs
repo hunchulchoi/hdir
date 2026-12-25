@@ -194,6 +194,7 @@ pub struct PackagesPane {
     /// not "up to date".
     checked: bool,
     held_back: bool,
+    pins_unread: bool,
     error: Option<String>,
     /// Indexes into `rows` that pass the filter, in the order shown.
     order: Vec<usize>,
@@ -250,6 +251,7 @@ impl PackagesPane {
             notes: Vec::new(),
             checked: false,
             held_back: false,
+            pins_unread: false,
             error: None,
             order: Vec::new(),
             cursor: 0,
@@ -594,6 +596,7 @@ impl PackagesPane {
                 notes: self.notes.clone(),
                 checked: self.checked,
                 held_back: self.held_back,
+                pins_unread: self.pins_unread,
             }),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -676,6 +679,11 @@ impl PackagesPane {
         self.said = said;
     }
 
+    /// What reaches the package manager.
+    pub fn runner(&self) -> Arc<dyn Runner> {
+        Arc::clone(&self.runner)
+    }
+
     /// Drop what was said.
     fn hush(&mut self) {
         self.said.clear();
@@ -713,6 +721,7 @@ impl PackagesPane {
                 self.notes = listing.notes;
                 self.checked = listing.checked;
                 self.held_back = listing.held_back;
+                self.pins_unread = listing.pins_unread;
                 let there: HashSet<Id> = self.rows.iter().map(id_of).collect();
                 self.selected.retain(|id| there.contains(id));
                 if let Some(id) = goto.into_iter().find(|id| there.contains(id)) {
@@ -734,6 +743,7 @@ impl PackagesPane {
         self.notes.clear();
         self.checked = false;
         self.held_back = false;
+        self.pins_unread = false;
     }
 
     /// Only Esc ends a search: its results would land on another list.
@@ -2160,20 +2170,12 @@ mod tests {
     }
 
     #[test]
-    fn packages_of_winget_are_shown_and_not_changed() {
+    fn packages_of_winget_are_shown_and_copied_by_id() {
         with_lang(Lang::Ko, || {
-            let f = Fake::brew(&[], &[]);
-            *f.managers.lock().unwrap() = Ok(vec![Manager::Winget]);
-            let mut p = open(&f);
+            let mut p = open(&Fake::winget(&[&["가나 도구", "Made.Tool", "1.0", "1.1"]]));
             let text = draw(&mut p, 100, 24);
             assert!(row(&text, "가나 도구").contains("1.1"), "{text}");
             assert_eq!(ch(&mut p, 'y'), Outcome::Copy("Made.Tool".into()));
-            for key in ['u', 'U', 'd', 'R'] {
-                assert_eq!(ch(&mut p, key), Outcome::None);
-                wait(&mut p, "the refusal", |p| p.working.is_none());
-                let text = draw(&mut p, 100, 24);
-                assert!(text.contains("셸에서 하세요"), "{key}: {text}");
-            }
         });
     }
 

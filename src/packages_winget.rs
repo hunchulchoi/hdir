@@ -14,6 +14,15 @@ use crate::packages::{Kind, Package, PackagesError, classify, field, lines, word
 
 /// "No package found", for a list as for a search.
 pub const NOTHING_FOUND: i32 = 0x8A15_0014_u32 as i32;
+/// The installed version when winget does not know it (not translated).
+pub const UNKNOWN_VERSION: &str = "Unknown";
+/// winget's own end after Ctrl-C, that of a program Windows ended so, and
+/// "Operation aborted" (a download that was stopped).
+const CTRL_C: [i32; 3] = [
+    0x8A15_0005_u32 as i32,
+    0xC000_013A_u32 as i32,
+    0x8000_4004_u32 as i32,
+];
 /// The terms of a source were not agreed to.
 const NOT_AGREED: i32 = 0x8A15_0046_u32 as i32;
 
@@ -195,16 +204,47 @@ pub fn parse_installed(out: &[u8]) -> Result<(Vec<Package>, usize), PackagesErro
 }
 
 /// Mark what the answer to [`pins_args`] names; `false` when that was not
-/// all understood. Without a pin there is a sentence and no table.
+/// all understood. Without a pin there is a sentence and no table. Only the
+/// id counts: a pin may be of something that is not installed, without a
+/// version.
 pub fn mark_pins(packages: &mut [Package], out: &[u8]) -> bool {
-    let Some((pins, unread)) = names(out) else {
+    let lines = lines(out);
+    let Some((header, rows)) = table(&lines) else {
         return true;
     };
-    let pinned: HashSet<String> = pins.into_iter().map(|(_, id)| id).collect();
+    let id_at = column(&rows, &word_starts(header), 0);
+    let id = |line: &&str| cut(line, id_at?)?.1.split(' ').next().map(str::to_string);
+    let pins: Vec<String> = rows
+        .iter()
+        .filter_map(id)
+        .filter(|id| valid_id(id))
+        .collect();
+    let unread = rows.len() - pins.len();
+    let pinned: HashSet<String> = pins.into_iter().collect();
     for p in packages {
         p.pinned = pinned.contains(&p.id);
     }
     unread == 0
+}
+
+/// Whether a command that ended with `code` was stopped by the person.
+pub fn stopped(code: i32) -> bool {
+    CTRL_C.contains(&code)
+}
+
+/// What winget says about its exit code `code`.
+pub fn error_args(code: i32) -> Vec<String> {
+    let code = format!("{code:#X}");
+    words(&["winget", "error", &code, "--disable-interactivity"])
+}
+
+/// The text of the answer to [`error_args`]: the line after the code.
+pub fn parse_error(out: &[u8]) -> Option<String> {
+    let lines = lines(out);
+    let mut lines = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let text = lines.next().filter(|l| *l != "unknown error")?;
+    first.starts_with("0x").then(|| field(text))
 }
 
 /// Why winget did not answer. It says so on stdout, and its exit codes are
@@ -411,6 +451,13 @@ Windows Security                            MSIX\\Microsoft.SecHealthUI_1000.297
             p.iter().map(|p| p.pinned).collect::<Vec<_>>(),
             [false, true]
         );
+        // one that is not installed has no version
+        let rows: &[&[&str]] = &[
+            &["Gone", "Made.Gone", "", "winget", "Pinning"],
+            &["Two", "Made.Two", "1", "winget", "Pinning"],
+        ];
+        assert!(mark_pins(&mut p, made(&header, rows).as_bytes()));
+        assert!(p[1].pinned);
         assert!(!mark_pins(&mut p, format!("{pins}???\r\n").as_bytes()));
     }
 
@@ -427,6 +474,25 @@ Windows Security                            MSIX\\Microsoft.SecHealthUI_1000.297
             assert_eq!(argv.last().unwrap(), "--disable-interactivity");
             assert!(!argv.iter().any(|a| a.contains("accept")), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_code_is_explained_by_winget() {
+        assert_eq!(error_args(-1978335212)[2], "0x8A150014");
+        let said = "0x8a15010c : APPINSTALLER_CLI_ERROR_X\n설치를 취소했습니다.\n";
+        assert_eq!(
+            parse_error(said.as_bytes()).unwrap(),
+            "설치를 취소했습니다."
+        );
+        for none in [
+            "",
+            "0xc000013a\nunknown error\n",
+            "Windows v1\nother\n",
+            "0x1\n",
+        ] {
+            assert_eq!(parse_error(none.as_bytes()), None, "{none:?}");
+        }
+        assert!(stopped(0x8A15_0005_u32 as i32) && !stopped(NOTHING_FOUND) && !stopped(1));
     }
 
     #[test]

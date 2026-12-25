@@ -698,3 +698,21 @@ fn a_server_added_is_not_undone_by_the_late_answer_of_the_start() {
     }
     assert_eq!(aliases_of(&l.app), ["newer", "added"]);
 }
+
+/// HDIR-347: the window came back while the file was still on its way.
+#[test]
+fn a_look_asked_for_before_the_first_read_is_made_after_it() {
+    let mut l = late();
+    l.app.note_return();
+    // read before another hdir wrote
+    let early = favorites(&l.cfg);
+    let newer = format!("{FAVORITES}[[entries]]\npath = \"/from/other\"\n");
+    fs::write(l.cfg.join("favorites.toml"), newer).unwrap();
+    l.config.send(early).unwrap();
+    let start = Instant::now();
+    while paths(&l.app.favorites) != ["/from/file", "/from/other"] {
+        assert!(start.elapsed() < LONG, "{:?}", l.app.favorites);
+        l.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

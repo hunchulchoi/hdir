@@ -157,6 +157,8 @@ pub fn prepare_with(
     app.server_ui.run = crate::ssh_store::system_runner();
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
+    // "end by force?" counts the wait for it
+    app.writes_cwd_file = opts.cwd_file.is_some();
     Prepared::Run(Box::new(Launch {
         app,
         cwd_file: opts.cwd_file,
@@ -204,6 +206,16 @@ pub const UNASKED_WAIT: Duration = Duration::from_millis(1500);
 /// How long the end waits for the cwd file.
 const CWD_WAIT: Duration = Duration::from_secs(5);
 
+/// How long the folder history, the favorites and the failure log each get
+/// to be written.
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a server being saved gets.
+pub(crate) const SERVER_SAVE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the stopped jobs get.
+pub(crate) const JOBS_WAIT: Duration = Duration::from_secs(5);
+
 /// What the quit steps work on.
 struct Quit<'a> {
     app: &'a mut App,
@@ -217,6 +229,8 @@ struct Quit<'a> {
     ok: bool,
     /// When the first step that saves to the config folder began.
     saves: Option<Instant>,
+    /// The last wait for the favorites did not see them saved.
+    fav_failed: bool,
 }
 
 impl Quit<'_> {
@@ -257,6 +271,7 @@ fn steps() -> Vec<Step> {
         ("zoxide", zoxide),
         ("save", save),
         ("jobs", jobs),
+        ("favorites-note", favorites_note),
         ("notices", notices),
         ("uploads", uploads),
         ("failures", failures),
@@ -289,7 +304,7 @@ fn abort(q: &mut Quit) {
 
 fn visits(q: &mut Quit) {
     q.app.finish_visits();
-    let wait = q.config_wait(Duration::from_secs(2));
+    let wait = q.config_wait(WRITE_WAIT);
     if !q.app.flush_visits(wait) {
         say!(
             "hdir: {}",
@@ -302,8 +317,13 @@ fn visits(q: &mut Quit) {
 }
 
 fn favorites(q: &mut Quit) {
-    let wait = q.config_wait(Duration::from_secs(2));
-    if !q.app.flush_favorites(wait) {
+    let wait = q.config_wait(WRITE_WAIT);
+    q.fav_failed = !q.app.flush_favorites(wait);
+}
+
+/// Said once, after the last wait: a later save takes an earlier one with it.
+fn favorites_note(q: &mut Quit) {
+    if q.fav_failed {
         say!(
             "hdir: {}",
             crate::tr!(
@@ -331,11 +351,45 @@ fn aliases(q: &mut Quit) {
 /// it does not answer one of them, it does not answer the others.
 const CONFIG_WAIT: Duration = Duration::from_secs(4);
 
+/// What each of those steps gets at least.
+const CONFIG_WAIT_FLOOR: Duration = Duration::from_millis(300);
+
 /// `normal`, or what is left of [`CONFIG_WAIT`]; a healthy folder needs only
 /// a moment, which each always gets.
 fn config_wait(began: Instant, now: Instant, normal: Duration) -> Duration {
     let left = CONFIG_WAIT.saturating_sub(now.saturating_duration_since(began));
-    normal.min(left.max(Duration::from_millis(300)))
+    normal.min(left.max(CONFIG_WAIT_FLOOR))
+}
+
+/// The longest the steps that save to the config folder take together: each
+/// of them waits out what [`config_wait`] gives it, in their order.
+fn longest_config_wait() -> Duration {
+    let began = Instant::now();
+    [
+        WRITE_WAIT, // visits
+        WRITE_WAIT, // favorites
+        crate::aliases::SAVE_WAIT,
+        crate::restore::SAVE_WAIT,
+        WRITE_WAIT, // favorites again, after the jobs (a move that ended)
+        WRITE_WAIT, // failures
+    ]
+    .into_iter()
+    .fold(Duration::ZERO, |spent, normal| {
+        spent + config_wait(began, began + spent, normal)
+    })
+}
+
+/// The longest the end waits beside the jobs, the server being saved and the
+/// uploads: for the config folder, the cwd file and zoxide, where it has them.
+pub(crate) fn longest_end_wait(config: bool, cwd_file: bool, zoxide: bool) -> Duration {
+    [
+        (config, longest_config_wait()),
+        (cwd_file, CWD_WAIT),
+        (zoxide, ZOXIDE_WAIT),
+    ]
+    .into_iter()
+    .filter_map(|(waits, wait)| waits.then_some(wait))
+    .sum()
 }
 
 /// The place both panels were at (`restore`): only after a normal end, and
@@ -374,7 +428,7 @@ fn zoxide(q: &mut Quit) {
 /// an included file is put back only after its check.
 fn save(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
-    let limit = wait_left(by, Duration::from_secs(10));
+    let limit = wait_left(by, SERVER_SAVE_WAIT);
     q.ok &= q.app.quit_server_write(limit, &mut std::io::stderr());
 }
 
@@ -384,8 +438,12 @@ fn save(q: &mut Quit) {
 /// comes before the uploads so the job is not still working during them.
 fn jobs(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
-    let limit = wait_left(by, Duration::from_secs(5));
+    let limit = wait_left(by, JOBS_WAIT);
     q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
+    // a move that ended just now has its favorites to write
+    if q.fav_failed || q.app.favorites_saving() || q.app.favorites_unsaved() {
+        favorites(q);
+    }
 }
 
 /// Rename failures that never got their turn on screen.
@@ -400,7 +458,7 @@ fn notices(q: &mut Quit) {
 
 /// The record of failures, what failed during the end too.
 fn failures(q: &mut Quit) {
-    let wait = q.config_wait(Duration::from_secs(2));
+    let wait = q.config_wait(WRITE_WAIT);
     q.app.flush_failure_log(wait);
 }
 
@@ -464,6 +522,7 @@ pub fn finish_as(
         by: None,
         ok: true,
         saves: None,
+        fav_failed: false,
     };
     run_steps(&mut q, &steps());
     u8::from(!q.ok)
@@ -570,6 +629,7 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(l.cwd_file.as_deref(), Some(out.as_path()));
+        assert!(l.app.writes_cwd_file);
         // the start dir is resolved: macOS has its temp dir behind a link
         let dir = crate::cmdline::canonical_dir(&dir).unwrap();
         assert_eq!(l.app.panels[0].cwd, dir);
@@ -678,6 +738,22 @@ mod tests {
 
     // ---- HDIR-217: what the end waits for ----
 
+    #[test]
+    fn the_longest_end_wait_adds_the_shared_config_wait_once() {
+        let none = longest_end_wait(false, false, false);
+        assert_eq!(none, Duration::ZERO);
+        // visits 2 + favorites 2 (the 4 s they share), then four floors
+        // (aliases, place, favorites after the jobs, failures)
+        let config = longest_end_wait(true, false, false);
+        assert_eq!(config, Duration::from_millis(5200));
+        assert_eq!(longest_end_wait(false, true, false), CWD_WAIT);
+        assert_eq!(longest_end_wait(false, false, true), ZOXIDE_WAIT);
+        assert_eq!(
+            longest_end_wait(true, true, true),
+            config + CWD_WAIT + ZOXIDE_WAIT
+        );
+    }
+
     /// A zoxide whose `add` takes `delay`, or waits until `hold` is dropped.
     struct SlowZoxide {
         delay: Duration,
@@ -778,6 +854,7 @@ mod tests {
                 "zoxide",
                 "save",
                 "jobs",
+                "favorites-note",
                 "notices",
                 "uploads",
                 "failures",
@@ -800,10 +877,95 @@ mod tests {
             by: None,
             ok: true,
             saves: None,
+            fav_failed: false,
         };
         run_steps(&mut q, &[("boom", |_| panic!("boom")), cwd]);
         assert!(!q.ok, "exit code 1");
         assert!(out.exists(), "the step after it ran");
+    }
+
+    #[test]
+    fn a_save_waits_for_the_lock_less_than_the_shortest_end_waits_for_it() {
+        let began = Instant::now();
+        let shortest = config_wait(began, began + 2 * CONFIG_WAIT, Duration::from_secs(2));
+        assert!(crate::favsync::LOCK_WAIT < shortest, "{shortest:?}");
+    }
+
+    #[test]
+    fn a_favorites_save_made_good_by_a_later_one_is_not_warned_about() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let t = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let step = |name: &str| *steps().iter().find(|s| s.0 == name).expect("the step");
+        let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
+        // "add the current folder"
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        let mut q = Quit {
+            app: &mut app,
+            cwd_file: None,
+            result: Ok(()),
+            stopped: &|| false,
+            by: None,
+            ok: true,
+            saves: None,
+            fav_failed: false,
+        };
+        run_steps(&mut q, &[step("favorites")]);
+        assert!(q.fav_failed);
+        drop(held);
+        // a label: the next save, which takes the first one with it
+        press(q.app, KeyCode::F(11));
+        press(q.app, KeyCode::Down);
+        press(q.app, KeyCode::F(2));
+        press(q.app, KeyCode::Char('x'));
+        press(q.app, KeyCode::Enter);
+        run_steps(&mut q, &[step("jobs")]);
+        assert!(!q.fav_failed);
+        let list = crate::places::load_favorites(Some(cfg.path())).0;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list.entries()[0].label(), Some("x"));
+    }
+
+    #[test]
+    fn the_end_tries_a_failed_favorites_save_again_before_it_warns() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let t = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
+        // "add the current folder"
+        for code in [KeyCode::F(11), KeyCode::Enter] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let start = Instant::now();
+        while app.favorites_saving() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.favorites_unsaved());
+        drop(held);
+        let mut q = Quit {
+            app: &mut app,
+            cwd_file: None,
+            result: Ok(()),
+            stopped: &|| false,
+            by: None,
+            ok: true,
+            saves: None,
+            fav_failed: false,
+        };
+        let step = *steps().iter().find(|s| s.0 == "favorites").expect("step");
+        run_steps(&mut q, &[step]);
+        assert!(!q.fav_failed);
+        let list = crate::places::load_favorites(Some(cfg.path())).0;
+        assert_eq!(list.len(), 1, "{list:?}");
     }
 
     #[test]
