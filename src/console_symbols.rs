@@ -97,12 +97,9 @@ fn wide_by(mut width: impl FnMut(char) -> Option<u16>) -> Vec<(char, char)> {
 }
 
 /// The symbols to replace on the console that is the standard output. Empty
-/// where that is no console, in Windows Terminal (`windows_terminal`: it
-/// says so in `WT_SESSION`), and on other systems.
-pub fn wide_here(windows_terminal: bool) -> Vec<(char, char)> {
-    if windows_terminal {
-        return Vec::new();
-    }
+/// where that is no console, and on other systems. (Windows Terminal is
+/// asked too: an old console opened from it has its `WT_SESSION`.)
+pub fn wide_here() -> Vec<(char, char)> {
     #[cfg(windows)]
     if let Some(screen) = windows::Hidden::new() {
         return wide_by(|c| screen.width(c));
@@ -277,11 +274,6 @@ mod tests {
         let before = b.clone();
         replace(&mut b, &PLAIN);
         assert_eq!(b, before);
-    }
-
-    #[test]
-    fn windows_terminal_is_not_asked() {
-        assert!(wide_here(true).is_empty());
     }
 
     #[test]

@@ -77,7 +77,7 @@ fn run(
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     // (asked once: a font changed later is not followed)
-    let wide = console_symbols::wide_here(std::env::var_os("WT_SESSION").is_some());
+    let wide = console_symbols::wide_here();
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
