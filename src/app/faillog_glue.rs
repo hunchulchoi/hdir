@@ -154,14 +154,7 @@ impl App {
 
     /// The keys to the window from the panels, for the failure box.
     pub(super) fn faillog_keys(&self) -> Option<String> {
-        let lead = *self.settings.leader.keys.first()?;
-        let menu = self.settings.leader.menu_for(Context::Panel)?;
-        let path = menu.path_to(crate::leader::Cmd::Action(Action::FailureLog))?;
-        let keys: Vec<String> = std::iter::once(lead)
-            .chain(path)
-            .map(String::from)
-            .collect();
-        Some(keys.join(" "))
+        self.leader_path(Context::Panel, Action::FailureLog)
     }
 
     pub(super) fn draw_faillog(

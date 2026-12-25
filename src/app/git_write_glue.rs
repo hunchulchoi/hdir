@@ -8,7 +8,7 @@ use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_discard::{Discarded, Plan};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
-use crate::git_fetch::{Fetched, Merged};
+use crate::git_fetch::{Fetched, Merged, Share};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_push::{self, Pushed};
 use crate::git_stash::{Act, Stashed};
@@ -353,6 +353,9 @@ impl App {
         self.git_write
             .yes
             .extend(order.run.iter().map(|r| r.1.clone()));
+        self.git_write
+            .yes
+            .extend(order.share.iter().map(|share| share.seal.clone()));
         let (yes, folder) = (self.git_write.yes.clone(), self.config_dir.clone());
         let here = self
             .panels
@@ -364,8 +367,13 @@ impl App {
             if let (Some(folder), Some((own, seal))) = (&folder, &order.run) {
                 let _ = git_trust::remember(folder, Kind::Write, own, seal);
             }
+            if let (Some(folder), Some(share)) = (&folder, &order.share) {
+                let address = Path::new(&share.shown);
+                let _ = git_trust::remember(folder, Kind::Share, address, &share.seal);
+            }
             let allowed = |seal: &Seal| {
-                let kept = |f: &PathBuf| git_trust::load(f, Kind::Write).contains(seal);
+                let of = |f: &PathBuf, kind| git_trust::load(f, kind).contains(seal);
+                let kept = |f: &PathBuf| of(f, Kind::Write) || of(f, Kind::Share);
                 yes.contains(seal) || folder.as_ref().is_some_and(kept)
             };
             let mut end = writer.carry_out(&reader, &open, order, &allowed, progress);
@@ -507,6 +515,7 @@ impl App {
                 End::AskDiscard(plan) => self.ask_git_discard(order, *plan),
                 End::AskRemote(names) => self.ask_git_remote(order, names),
                 End::AskPush(plan) => self.ask_git_push(order, *plan),
+                End::AskShare(share) => self.ask_git_share(order, *share),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
                 End::Form(ready) => self.open_commit_form(top, *ready),
                 End::Sign => {
@@ -641,6 +650,7 @@ impl App {
                 | End::AskDownload(_)
                 | End::AskDiscard(_)
                 | End::AskRemote(_)
+                | End::AskShare(_)
                 | End::AskPush(_)
                 | End::Form(_)
                 | End::Sign
@@ -707,6 +717,7 @@ impl App {
             | End::AskDownload(_)
             | End::AskDiscard(_)
             | End::AskRemote(_)
+            | End::AskShare(_)
             | End::AskPush(_)
             | End::Form(_)
             | End::Sign => return None,
@@ -1287,6 +1298,62 @@ impl App {
             .guarded(crate::dialog::SETTLE_MS);
         // it opens by itself: a key held or on its way is no answer
         dialog.note_key(self.mono_ms());
+        self.status = None;
+        let size = (self.term_width, self.term_height);
+        self.dialog = Some((dialog, PendingAction::GitPush(Box::new(order), size)));
+    }
+
+    /// Before the first fetch from a shared folder of another computer.
+    fn ask_git_share(&mut self, mut order: Order, share: Share) {
+        let width = self.question_width();
+        let clean = crate::compare_view::sanitize;
+        let (remote, host) = (clean(&share.remote), clean(&share.host));
+        let mut message = Vec::new();
+        message.extend(crate::dialog::wrap_line(
+            &crate::tr!(
+                "원격 {remote}은(는) 다른 컴퓨터 {host}의 공유 폴더입니다:",
+                "The remote {remote} is a shared folder of another computer, {host}:"
+            ),
+            width,
+        ));
+        message.extend(crate::dialog::wrap_exact(
+            &format!("  {}", clean(&share.shown)),
+            width,
+        ));
+        for text in [
+            t(
+                "여기서 받으면 Windows가 내 계정으로 접속해, 그 컴퓨터가 내가 누구인지 알게 됩니다. 아는 컴퓨터일 때만 허용하세요.",
+                "To fetch from it Windows logs in with your account, and that computer learns who you are. Allow it only if you know it.",
+            ),
+            t(
+                "허용하면 이 주소는 앞으로 묻지 않습니다.",
+                "This address is not asked about again.",
+            ),
+        ] {
+            message.extend(crate::dialog::wrap_line(text, width));
+        }
+        // the frame, the buttons, the keys, and a blank line before both
+        if usize::from(self.term_height) < message.len() + 6 {
+            self.status = Some(
+                t(
+                    "받지 않음: 터미널이 너무 작아 어디에 접속하는지 다 보일 수 없음. 창을 키우고 m",
+                    "Not fetched: the terminal is too small to show where it would connect. Make it bigger, then m",
+                )
+                .into(),
+            );
+            return;
+        }
+        let title = t("다른 컴퓨터에 접속", "Connect to another computer");
+        let buttons = vec![
+            t("접속 허용", "Allow").to_string(),
+            t("취소", "Cancel").to_string(),
+        ];
+        let mut dialog = Dialog::choice_with_default(title, message, buttons, 1)
+            .yes_by_y()
+            .guarded(crate::dialog::SETTLE_MS);
+        // it opens by itself: a key held or on its way is no answer
+        dialog.note_key(self.mono_ms());
+        order.share = Some(share);
         self.status = None;
         let size = (self.term_width, self.term_height);
         self.dialog = Some((dialog, PendingAction::GitPush(Box::new(order), size)));
