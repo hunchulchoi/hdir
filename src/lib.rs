@@ -23,6 +23,7 @@ pub mod compare_view;
 pub mod complete;
 pub mod complete_run;
 pub mod config;
+pub mod console_symbols;
 pub mod cron;
 pub mod cron_run;
 pub mod cron_schedule;
