@@ -284,6 +284,8 @@ impl Writer {
         envs.push(("LC_ALL".into(), "C".into()));
         // (as in a shell: no worker may hand it on)
         envs.push(("GPG_TTY".into(), "here".into()));
+        // (empty: git does not go on to an `SSH_ASKPASS`, which opens a window)
+        envs.push(("GIT_ASKPASS".into(), "".into()));
         Writer {
             envs,
             grace,

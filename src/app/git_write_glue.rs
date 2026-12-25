@@ -24,6 +24,21 @@ pub(super) fn default_writer() -> Option<Arc<Writer>> {
     off.then(|| Arc::new(Writer::none()))
 }
 
+/// After that a git that talks to a remote may be waiting for an answer.
+const UNANSWERED: Duration = Duration::from_secs(10);
+
+/// Beside the time of a git that talks to a remote. `alone`: it has no
+/// terminal, and an ssh of Windows before 8.4 may wait for good there.
+fn may_wait(alone: bool, took: Duration) -> &'static str {
+    match alone && took >= UNANSWERED {
+        true => t(
+            "비밀번호를 기다릴 수 있음: 여기서는 답할 수 없음",
+            "it may wait for a password that cannot be typed here",
+        ),
+        false => "",
+    }
+}
+
 /// Before that a git that runs is not mentioned: most end at once.
 const SOON: Duration = Duration::from_millis(300);
 
@@ -299,17 +314,10 @@ impl App {
             commit.place = Place::Worker;
         }
         if order.push.is_some() || order.fetch.is_some() {
-            // (whether git and ssh fail there where they would ask, or wait
-            // for good, is not measured yet)
-            if self.batch_login {
-                let why = t(
-                    "창 버전에서는 아직 원격을 쓰지 않습니다. 터미널에서 하세요",
-                    "No fetch, pull or push from the window version yet. Use a terminal",
-                );
-                self.status = Some(why.into());
-                return;
-            }
-            order.set_place(Place::Worker);
+            order.set_place(match self.batch_login {
+                true => Place::NoTerminal,
+                false => Place::Worker,
+            });
         }
         let Some(pane) = self.git.as_mut() else {
             return;
@@ -454,7 +462,14 @@ impl App {
                 (_, Verb::Fetch) => t("받는 중", "fetching"),
                 (_, Verb::Merge) => t("합치는 중", "merging"),
             };
-            let line = job.progress.line();
+            // (what git says of a remote may have a login in it, and that is
+            // only known at the end)
+            let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push);
+            let line = match talks {
+                false => job.progress.line(),
+                true if job.stopping() => String::new(),
+                true => may_wait(cfg!(windows) && self.batch_login, took).into(),
+            };
             let gap = if line.is_empty() { "" } else { " · " };
             format!("{doing} · {}{gap}{line}", age(took))
         });
@@ -710,7 +725,7 @@ impl App {
         let mut title = failed_title(order.verb);
         // what the record of failures has in place of what the screen shows
         let mut kept = None;
-        let (status, said) = match end {
+        let (status, mut said) = match end {
             End::AskRun(_)
             | End::AskFolders(_)
             | End::AskDownload(_)
@@ -867,7 +882,13 @@ impl App {
             ),
         };
         let boxed = said.is_some();
-        if let Some(said) = said {
+        let alone = matches!(order.verb, Verb::Fetch | Verb::Push) && self.batch_login;
+        let unanswered = said.take_if(|said| alone && git_push::wants_an_answer(&said.join("\n")));
+        if let Some(said) = unanswered {
+            let record = kept.take().unwrap_or_default();
+            self.record_failure(&to_keep(title, record));
+            self.offer_git_terminal(title, &status, said, top.clone());
+        } else if let Some(said) = said {
             let failure = crate::fail_box::Failure::new(title, &status, said);
             match kept {
                 Some(kept) => {
@@ -883,6 +904,41 @@ impl App {
         }
         self.status = Some(status);
         Some(told)
+    }
+
+    /// git would have had to ask, which it cannot in a window.
+    fn offer_git_terminal(&mut self, title: &str, why: &str, said: Vec<String>, top: PathBuf) {
+        let note = t(
+            "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 창에서는 답할 수 없으니 터미널에서 git으로 하세요.",
+            "It seems to need a password, or a yes to a new server. That cannot be answered in a window: use git in a terminal.",
+        );
+        // (never over a window that is open: its keys would answer this)
+        if self.windows_in_the_way() != 0 || self.leader.is_some() {
+            let failure = crate::fail_box::Failure::new(title, why, said).note(note);
+            let now = (self.mono)();
+            self.fail_box.push(failure, now);
+            return;
+        }
+        let room = self.question_width();
+        let wrapped = |text: &str| crate::dialog::wrap_line(text, room);
+        let mut message = wrapped(note);
+        message.push(String::new());
+        // (ssh may warn at length before it says why)
+        let all: Vec<String> = (said.iter().flat_map(|text| text.lines()))
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| wrapped(&crate::compare_view::sanitize(line)))
+            .collect();
+        message.extend_from_slice(&all[all.len().saturating_sub(6)..]);
+        let buttons = vec![
+            t("터미널 열기", "Open terminal").to_string(),
+            t("닫기", "Close").to_string(),
+        ];
+        let mut dialog = Dialog::choice_with_default(title, message, buttons, 1)
+            .yes_by_y()
+            .guarded(crate::dialog::SETTLE_MS);
+        // it opens by itself: a key held or on its way is no answer
+        dialog.note_key(self.mono_ms());
+        self.dialog = Some((dialog, PendingAction::GitTerminal(top)));
     }
 
     fn open_commit_form(&mut self, top: PathBuf, ready: Ready) {
@@ -1936,4 +1992,18 @@ fn left_behind(lock: &std::path::Path) -> String {
         "The lock: {} (hdir does not delete it. If no git runs in this repository, delete it yourself)",
         lock.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not said where the terminal is git's, nor of one that is quick.
+    #[test]
+    fn a_git_alone_for_long_may_wait_for_a_password() {
+        let long = Duration::from_secs(10);
+        assert!(may_wait(true, long).contains("비밀번호"));
+        assert_eq!(may_wait(true, long - Duration::from_millis(1)), "");
+        assert_eq!(may_wait(false, long * 9), "");
+    }
 }
