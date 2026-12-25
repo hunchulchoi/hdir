@@ -25,7 +25,8 @@ use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
 };
 use crate::packages_search::{
-    Found, Results, brew_list_args, order, parse_found, parse_winget_found, search_args, text_notes,
+    Found, Results, brew_list_args, mark_installed, order, parse_found, parse_winget_found,
+    search_args, text_notes,
 };
 use crate::packages_winget::{self, NOTHING_FOUND};
 use crate::remote::SshTarget;
@@ -557,9 +558,7 @@ pub fn search(
     }
     match installed(r, manager, cancel) {
         Ok((there, short)) => {
-            for f in &mut results.found {
-                f.installed = there.contains(&(f.id.clone(), f.kind));
-            }
+            mark_installed(manager, &mut results.found, &there);
             if short {
                 results.installed_unknown = true;
                 results.notes.push(
@@ -2181,6 +2180,24 @@ mod tests {
             ("rpm -qa", out(0, "tree\t(none)\t1\t2\taarch64\ts\n", "")),
         ]);
         assert!(look(&dnf, Manager::Dnf, "tree").unwrap().found[0].installed);
+    }
+
+    #[test]
+    fn a_search_of_apt_marks_what_is_installed_only_for_another_architecture() {
+        let r = Script::new(vec![
+            ("apt-cache", out(0, "libwine - library\n", "")),
+            (
+                "dpkg-query",
+                out(
+                    0,
+                    "installed\tinstall\tdpkg\tarm64\t1\td\ninstalled\tinstall\tlibwine\ti386\t9\tw\n",
+                    "",
+                ),
+            ),
+        ]);
+        let found = &look(&r, Manager::Apt, "wine").unwrap().found[0];
+        assert!(!found.installed);
+        assert_eq!(found.other_arch.as_deref(), Some("i386"));
     }
 
     #[test]

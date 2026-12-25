@@ -73,14 +73,16 @@ impl App {
         let mut pane = PackagesPane::open_counted(runner, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Packages);
         self.packages = Some(pane);
+        // a key of the window before is no part of a paste into this one
+        self.packages_last_key = None;
     }
 
-    /// A paste into the search line comes as keys read in a burst, and only
-    /// its first line is taken: the line break ends nothing, and what follows
-    /// it must not act on the window. As the alias form, a key soon after the
-    /// one dropped before is still that paste. Esc always gets through.
-    fn packages_paste_drops(&mut self, key: &KeyEvent) -> bool {
-        let now = (self.mono)();
+    /// A paste into the search line comes as keys, and only its first line is
+    /// taken: a line break read with others, or soon after the key before it
+    /// (`pasted`), ends nothing, and what follows it must not act on the
+    /// window. As the alias form, a key soon after the one dropped before is
+    /// still that paste. Esc always gets through.
+    fn packages_paste_drops(&mut self, key: &KeyEvent, now: Instant, pasted: bool) -> bool {
         if let Some(at) = self.packages_pasted {
             let since = now.saturating_duration_since(at);
             let fresh =
@@ -91,11 +93,8 @@ impl App {
             }
             self.packages_pasted = None;
         }
-        // a line feed is Ctrl+J in raw mode
-        let line_break = key.code == KeyCode::Enter
-            || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL);
-        if self.burst
-            && line_break
+        if (self.burst || pasted)
+            && line_break(key)
             && self
                 .packages
                 .as_ref()
@@ -108,8 +107,57 @@ impl App {
     }
 
     pub(super) fn handle_packages_key(&mut self, key: KeyEvent) {
-        if self.packages_paste_drops(&key) {
+        let now = (self.mono)();
+        let text = of_text(&key);
+        let last = self.packages_last_key.take();
+        // the app's rule for keys that come as a paste: text soon after text.
+        // A burst read late carries on a paste, and starts none: keys typed
+        // ahead of a slow screen, or over ssh, come in bursts too.
+        let pasted = text
+            && last.is_some_and(|l| {
+                let since = now.saturating_duration_since(l.at);
+                l.text
+                    && (since < self.palette_paste_gap
+                        || (self.burst && l.pasted && since < self.palette_settle))
+            });
+        self.packages_last_key = Some(LastKey {
+            at: now,
+            started: false,
+            text,
+            pasted,
+        });
+        if self.packages_paste_drops(&key, now, pasted) {
             return;
+        }
+        // pasted outside a text field: it asks for no change, and opens no
+        // leader menu whose next key would
+        let leader = matches!(key.code, KeyCode::Char(c) if self.settings.leader.is_leader(c));
+        if pasted
+            && let Some(pane) = self.packages.as_mut()
+            && !pane.typing()
+        {
+            // the key that started the check was the paste's too
+            let dropped = last.is_some_and(|l| l.started);
+            if dropped {
+                pane.forget_ask();
+            }
+            let asks = matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I'));
+            if dropped || asks || leader {
+                self.status = Some(
+                    t(
+                        "붙여 넣은 글로 보고 바꾸지 않음: 직접 누르세요",
+                        "Taken as a paste, nothing changed: press the key yourself",
+                    )
+                    .into(),
+                );
+            }
+            if asks || leader {
+                // nor waits for a key of the jobs' shortcut it began
+                if leader {
+                    self.tool_lead = None;
+                }
+                return;
+            }
         }
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
@@ -121,7 +169,14 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        let was_checking = pane.checking();
         let out = pane.key(key, &self.settings.keymap);
+        if !was_checking
+            && pane.checking()
+            && let Some(last) = self.packages_last_key.as_mut()
+        {
+            last.started = true;
+        }
         self.packages_outcome(out);
     }
 
@@ -131,6 +186,7 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        let was_checking = pane.checking();
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
             Cmd::Letter(c) => pane.key(
@@ -139,6 +195,16 @@ impl App {
             ),
             _ => return,
         };
+        // a check from the menu, as one from a key: a paste that follows
+        // drops it (`\u` pasted, whose `\` could not be told from a person's)
+        if !was_checking && pane.checking() {
+            self.packages_last_key = Some(LastKey {
+                at: (self.mono)(),
+                started: true,
+                text: true,
+                pasted: false,
+            });
+        }
         self.packages_outcome(out);
     }
 
@@ -506,6 +572,31 @@ fn no_terminal(started: bool, e: &std::io::Error) -> String {
             "Could not switch the terminal, nothing was run: {e}"
         )
     }
+}
+
+/// The last key of the packages window: when it came, whether it started a
+/// check, was text, and was taken as part of a paste.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LastKey {
+    at: Instant,
+    started: bool,
+    text: bool,
+    pasted: bool,
+}
+
+/// A line feed is Ctrl+J in raw mode.
+fn line_break(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+}
+
+/// A key that pasted text comes as: a character or a line break, no arrow and
+/// no chord.
+fn of_text(key: &KeyEvent) -> bool {
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    line_break(key) || (plain && matches!(key.code, KeyCode::Char(_)))
 }
 
 /// How a command that did not succeed ended: the status to show at the wait

@@ -17,8 +17,28 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Longest counter padding; a typed `999999999` must not hang the preview.
 pub const MAX_DIGITS: usize = 20;
-/// Longest file name: bytes on unix, UTF-16 units on Windows.
+/// Longest file name, in what [`name_too_long`] counts.
 const NAME_MAX: usize = 255;
+
+/// Whose limit a name must fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameOs {
+    Linux,
+    Mac,
+    Windows,
+}
+
+/// Linux counts bytes; APFS and Windows count UTF-16 units of the name as it
+/// is written. HFS+ counts them decomposed (Hangul grows), which is not
+/// guessed here: it would refuse names APFS takes, and there the rename fails
+/// and is undone.
+fn name_too_long(name: &str, os: NameOs) -> bool {
+    let len = match os {
+        NameOs::Linux => name.len(),
+        NameOs::Mac | NameOs::Windows => name.encode_utf16().count(),
+    };
+    len > NAME_MAX
+}
 
 /// One thing to rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +62,8 @@ pub struct Rules {
     pub fold_case: bool,
     /// Names must also be valid on Windows.
     pub windows: bool,
+    /// Names are as long as macOS takes them.
+    pub mac: bool,
 }
 
 impl Default for Rules {
@@ -57,6 +79,7 @@ impl Default for Rules {
             digits: 1,
             fold_case: cfg!(any(windows, target_os = "macos")),
             windows: cfg!(windows),
+            mac: cfg!(target_os = "macos"),
         }
     }
 }
@@ -323,13 +346,14 @@ fn name_problem(new: &str, rules: &Rules) -> Option<Problem> {
     if new.contains('\0') || (rules.windows && !crate::untar::windows_part_ok(new)) {
         return Some(Problem::Invalid);
     }
-    // Windows counts UTF-16 units, the others bytes
-    let len = if rules.windows {
-        new.encode_utf16().count()
+    let os = if rules.windows {
+        NameOs::Windows
+    } else if rules.mac {
+        NameOs::Mac
     } else {
-        new.len()
+        NameOs::Linux
     };
-    (len > NAME_MAX).then_some(Problem::TooLong)
+    name_too_long(new, os).then_some(Problem::TooLong)
 }
 
 /// The new names (and what is wrong with them) for `items`, in order.
@@ -807,6 +831,7 @@ mod tests {
         Rules {
             fold_case: false,
             windows: false,
+            mac: false,
             ..Rules::default()
         }
     }
@@ -1074,6 +1099,28 @@ mod tests {
             ..with_template(&"x".repeat(256))
         };
         assert_eq!(problems(&items, &long, &[]), [Some(Problem::TooLong)]);
+    }
+
+    #[test]
+    fn macos_counts_utf16_units_and_linux_bytes() {
+        let korean = "가".repeat(86); // 258 bytes, 86 units
+        assert!(!name_too_long(&korean, NameOs::Mac));
+        assert!(name_too_long(&korean, NameOs::Linux));
+        assert!(!name_too_long(&"가".repeat(255), NameOs::Mac));
+        assert!(name_too_long(&"가".repeat(256), NameOs::Mac));
+        // two units each
+        assert!(!name_too_long(&"😀".repeat(127), NameOs::Mac));
+        assert!(name_too_long(&"😀".repeat(128), NameOs::Mac));
+    }
+
+    #[test]
+    fn the_preview_takes_the_length_rule_of_macos() {
+        let items = [file("a.txt")];
+        let r = Rules {
+            mac: true,
+            ..with_template(&"가".repeat(86))
+        };
+        assert_eq!(problems(&items, &r, &[]), [None]);
     }
 
     #[test]
