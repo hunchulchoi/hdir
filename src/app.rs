@@ -2322,9 +2322,10 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
-    /// Held once by each list reader (packages, Docker, services) still
-    /// alive, and once by an open services window, for the readers it starts
-    /// later. The windows are dropped before the count is read.
+    /// Held once by each list reader (packages, Docker, services, a
+    /// server's monitor) still alive, and once by an open services window or
+    /// server's monitor, for the readers it starts later. The windows are
+    /// dropped before the count is read.
     list_readers: Arc<()>,
     /// The longest quitting waits for those readers. A test sets its own, so
     /// that what it asserts does not race a loaded machine.
@@ -2746,6 +2747,10 @@ fn quit_report(report: &OpReport, kind: JobKind) -> (Vec<String>, bool) {
         clean = !matches!(report.outcome, OpOutcome::Failed(_))
             && report.partial == 0
             && crate::job::delete_counts(report).1 == 0;
+    }
+    // some sources are still where they were
+    if kind == JobKind::Move && report.partial > 0 {
+        clean = false;
     }
     if let OpOutcome::Failed(msg) = &report.outcome {
         clean = false;
@@ -21330,6 +21335,19 @@ mod tests {
                 quit_report(&report(OpOutcome::Cancelled, &["note"]), JobKind::Copy);
             assert!(clean, "a cancelled job with a harmless note is no error");
             assert_eq!(lines, ["note"]);
+        }
+
+        #[test]
+        fn a_move_that_left_items_behind_is_no_clean_end() {
+            let report = |outcome| OpReport {
+                outcome,
+                partial: 1,
+                ..OpReport::failed("")
+            };
+            for outcome in [OpOutcome::Done, OpOutcome::Cancelled] {
+                let (_, clean) = quit_report(&report(outcome), JobKind::Move);
+                assert!(!clean);
+            }
         }
 
         #[test]
