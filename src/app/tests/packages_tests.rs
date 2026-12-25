@@ -900,7 +900,7 @@ fn packages_winget_installs_what_a_search_found() {
     );
 }
 
-/// The window is gone when the commands end: the result is not lost, and a
+/// The window is gone before the commands run: the result is not lost, and a
 /// window opened since is not told of it.
 #[test]
 fn packages_winget_tells_the_status_line_when_the_window_is_closed() {
