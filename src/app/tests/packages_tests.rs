@@ -1745,13 +1745,13 @@ fn packages_a_pasted_leader_key_opens_no_menu() {
 }
 
 /// Only text soon after text is a paste: a key soon after an arrow held down
-/// is a person's.
+/// is a person's. (Up at the top: the cursor stays on the one with an update.)
 #[test]
 fn packages_a_key_soon_after_an_arrow_is_not_a_paste() {
     let (_f, _s, _t, mut app) = changing();
     app.palette_paste_gap = Duration::from_millis(30);
     later();
-    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
     after_ms(1);
     ask(&mut app, 'u');
 }
