@@ -2,9 +2,11 @@
 # GitHub release and publishes them as signed apt and dnf repositories on
 # GitHub Pages (https://hunchulchoi.github.io/hdir). After that the Windows zip
 # is added to the release, and the winget manifests are written for it (artifact
-# `winget`), to be sent to microsoft/winget-pkgs by hand. Run by hand on a
-# branch, or for a pull request that changes the packaging, it only builds and
-# installs the packages. The Homebrew formula lives in hunchulchoi/homebrew-tap.
+# `winget`), to be sent to microsoft/winget-pkgs by hand. Run again (all of it,
+# or the failed jobs), a zip that is on the release already stays, and is what
+# winget is tried with. Run by hand on a branch, or for a pull request that
+# changes the packaging, it only builds and installs the packages. The
+# Homebrew formula lives in hunchulchoi/homebrew-tap.
 name: release
 
 on:
@@ -174,6 +176,34 @@ jobs:
         with:
           name: windows-x64
           path: out
+      # Run again for a tag, the release may have its zip already: the manifests
+      # are written for that one (`zip`), and the one built now differs from it
+      # byte for byte. Try that one, then.
+      - name: the zip that is out
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          zip=hdir-${TAG#v}-x86_64-pc-windows-msvc.zip
+          # only "there is none" means try the one built now: any other fault
+          # would try other bytes than the manifests' and pass
+          if ! names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name' 2> gh.err); then
+            if grep -q 'HTTP 404' gh.err; then
+              names=
+            else
+              cat gh.err >&2
+              exit 1
+            fi
+          fi
+          if printf '%s\n' "$names" | grep -Fxq -- "$zip"; then
+            rm -f -- "out/$zip"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$zip" -D out
+            echo "trying the zip on the release"
+          else
+            echo "no zip on the release yet: trying the one built now"
+          fi
       - name: manifests
         shell: bash
         run: |
@@ -210,6 +240,9 @@ jobs:
               if (-not (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\hunchulchoi.hdir_*\$exe")) { throw "$exe is elsewhere" }
           }
           if ((hdir --version) -ne "hdir $env:VERSION") { throw 'another hdir' }
+          # and through the link winget made, as a shell finds it
+          $linked = & "$env:LOCALAPPDATA\Microsoft\WinGet\Links\hdir.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $linked -ne "hdir $env:VERSION") { throw "the link: $linked" }
       # Started through the link in WinGet\Links, it must ask winget for its new
       # version. A `curl` beside the program answers instead of GitHub. The
       # window, as `hdir` needs a terminal; -NoNewWindow, as the shell may ask
@@ -224,10 +257,16 @@ jobs:
           Set-Content curl.rs 'fn main() { print!("[{{\"type\":\"dir\",\"name\":\"99.0.0\"}}]"); }'
           rustc curl.rs -o curl.exe
           if ($LASTEXITCODE -ne 0) { throw 'rustc' }
-          $package = (Get-Item "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\hunchulchoi.hdir_*").FullName
-          foreach ($d in $links, $package) { Copy-Item curl.exe $d }
-          $gui = Start-Process "$links\hdir-gui.exe" -PassThru -NoNewWindow
+          # one folder: two (one left by an earlier install) would put the
+          # curl in neither as meant
+          $found = @(Get-Item "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\hunchulchoi.hdir_*")
+          if ($found.Count -ne 1) { $found.FullName; throw "$($found.Count) package folders" }
+          $package = $found[0].FullName
+          $gui = $null
           try {
+              # in the try: a copy that fails halfway is taken away too
+              foreach ($d in $links, $package) { Copy-Item curl.exe $d }
+              $gui = Start-Process "$links\hdir-gui.exe" -PassThru -NoNewWindow
               for ($try = 1; -not (Test-Path $kept); $try++) {
                   if ($try -ge 60) { Get-ChildItem "$env:LOCALAPPDATA\hdir" -ErrorAction Ignore; throw "no $kept" }
                   Start-Sleep 1
@@ -235,9 +274,11 @@ jobs:
               Get-Content $kept
               if ((Get-Content -Raw $kept) -notmatch '99\.0\.0') { throw 'another answer' }
           } finally {
-              Stop-Process $gui -ErrorAction Ignore
-              $gui.WaitForExit()
-              foreach ($d in $links, $package) { Remove-Item "$d\curl.exe" }
+              if ($gui) {
+                  Stop-Process $gui -ErrorAction Ignore
+                  $gui.WaitForExit()
+              }
+              foreach ($d in $links, $package) { Remove-Item "$d\curl.exe" -ErrorAction Ignore }
           }
 
   publish:
@@ -321,9 +362,12 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # On its own, after `publish`: a fault of Windows must not stop the packages.
+  # Also when `publish` failed after the release was made (the Pages deploy), or
+  # for an older tag (stopped by "this is the newest tag"): what it needs is the
+  # release, not the site.
   zip:
     needs: [publish, windows]
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.windows.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -342,7 +386,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           zip=hdir-${TAG#v}-x86_64-pc-windows-msvc.zip
-          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          # the published release (not a draft left by a failed create), as
+          # the digest below reads it
+          if ! names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name'); then
+            echo "no release $TAG: \`publish\` did not get as far as making it" >&2
+            exit 1
+          fi
           # winget knows the zip by its checksum, and one built again has
           # another: the zip that is out stays, also when the tag has moved
           if printf '%s\n' "$names" | grep -Fxq -- "$zip"; then
@@ -356,6 +405,18 @@ jobs:
           (cd out && sha256sum -- "$zip" > "$zip.sha256")
           gh release upload "$TAG" "out/$zip.sha256" --clobber -R "$GITHUB_REPOSITORY"
           sh scripts/winget-manifest.sh "${TAG#v}" "out/$zip" winget
+          # what GitHub serves is what the manifests say (an older asset may
+          # have no digest: then the download above is the check)
+          manifest=$(sed -n 's/^  InstallerSha256: //p' winget/manifests/h/hunchulchoi/hdir/"${TAG#v}"/hunchulchoi.hdir.installer.yaml | tr '[:upper:]' '[:lower:]')
+          [ -n "$manifest" ] || { echo "no InstallerSha256 in the manifest" >&2; exit 1; }
+          found=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq "[.assets[] | select(.name == \"$zip\")] | length")
+          [ "$found" = 1 ] || { echo "$found assets named $zip on the release" >&2; exit 1; }
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$zip\") | .digest // \"\"")
+          echo "manifest: $manifest, GitHub: ${digest:-none}"
+          if [ -n "$digest" ] && [ "$digest" != "sha256:$manifest" ]; then
+            echo "GitHub's digest of $zip is not the one in the manifests" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: winget
