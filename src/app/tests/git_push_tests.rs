@@ -44,7 +44,10 @@ fn talk(app: &mut App, letter: char) {
     press(app, KeyCode::Char('m'));
     shows(app, 120, 24, "fetch(f)");
     answer(app, KeyCode::Char(letter));
-    done(app);
+    // (one that waits for the terminal is not done)
+    wait_for(app, "the question or the terminal", |a| {
+        a.dialog.is_some() || a.has_pending_monitor() || !a.git_write.running()
+    });
 }
 
 #[test]
