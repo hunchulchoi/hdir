@@ -316,8 +316,28 @@ const MAC_PLAIN_TAR: &[u8] = b"COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata
 /// content fails the whole archive (HDIR-392).
 const MAC_TAR_IN: [&str; 3] = ["/usr/bin/tar", "--options", "!mac-ext"];
 
-/// [`MAC_TAR_IN`] for a shell.
-const MAC_TAR_IN_CMD: &[u8] = b"/usr/bin/tar --options '!mac-ext'";
+/// The words of a shell that unpack `from` with `tar` (and its options), or
+/// as [`MAC_TAR_IN`] on a server that is a `mac`: an old one (libarchive
+/// before 3.2) does not know the option, and goes on as it always did.
+fn unpack_words(mac: bool, tar: &[u8], from: &[u8]) -> Vec<u8> {
+    const AS_FILES: &[u8] = b"/usr/bin/tar --options '!mac-ext'";
+    if !mac {
+        return cat(&[tar, b" -xpof ", from]);
+    }
+    cat(&[
+        b"if ",
+        AS_FILES,
+        b" -tf /dev/null >/dev/null 2>&1; then ",
+        AS_FILES,
+        b" -xpof ",
+        from,
+        b"; else ",
+        tar,
+        b" -xpof ",
+        from,
+        b"; fi",
+    ])
+}
 
 /// What travels in a tar stream besides data and modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -721,12 +741,8 @@ pub fn tar_in_cmd(stage: &[u8], meta: TarMeta) -> Vec<u8> {
         b"cd -- ",
         &sh_quote(stage),
         b" || exit 1; ",
-        &if meta.dot_files {
-            MAC_TAR_IN_CMD.to_vec()
-        } else {
-            tar_word(meta)
-        },
-        b" -xpof - || exit 1; ",
+        &unpack_words(meta.dot_files, &tar_word(meta), b"-"),
+        b" || exit 1; ",
         &if meta.acls {
             tidy_received_acls()
         } else {
@@ -1003,8 +1019,10 @@ impl Apart {
             return Some(out);
         }
         let stop = || cancel.load(Ordering::Relaxed);
-        let mut todo = vec![dir.join(name)];
-        while let Some(q) = todo.pop() {
+        let top = dir.join(name);
+        let is_dir = std::fs::symlink_metadata(&top).ok()?.is_dir();
+        let mut todo = vec![(top, is_dir)];
+        while let Some((q, is_dir)) = todo.pop() {
             if stop() {
                 return None;
             }
@@ -1013,10 +1031,16 @@ impl Apart {
                 out.companions.push(rel);
                 continue;
             }
-            if std::fs::symlink_metadata(&q).ok()?.is_dir() {
-                crate::platform::push_children(&q, &mut todo, &stop)
-                    .ok()?
-                    .then_some(())?;
+            if is_dir {
+                for (i, e) in std::fs::read_dir(&q).ok()?.enumerate() {
+                    if i % crate::platform::LIST_POLL == 0 && stop() {
+                        return None;
+                    }
+                    // (the listing tells the kind: no look at each entry, as
+                    // every upload from a Mac comes through here)
+                    let e = e.ok()?;
+                    todo.push((e.path(), e.file_type().ok()?.is_dir()));
+                }
             }
             out.sent.push(rel);
         }
@@ -1123,9 +1147,7 @@ pub fn unpack_cmd(stage: &[u8], pkg: &[u8], mac: bool) -> Vec<u8> {
         b"cd -- ",
         &sh_quote(stage),
         b" || exit 1; ",
-        if mac { MAC_TAR_IN_CMD } else { b"tar" },
-        b" -xpof ",
-        &p,
+        &unpack_words(mac, b"tar", &p),
         b" || exit 1; rm -f -- ",
         &p,
         b" || exit 1; ",
@@ -9620,7 +9642,7 @@ mod tests {
     #[test]
     fn only_a_mac_is_told_to_leave_dot_underscore_files_alone() {
         const TOLD: &str = "/usr/bin/tar --options !mac-ext -xpof -";
-        const TOLD_THERE: &str = "/usr/bin/tar --options '!mac-ext' -xpof -";
+        const TOLD_THERE: &str = "/usr/bin/tar --options '!mac-ext' -xpof -; else tar -xpof -; fi";
         let here = cfg!(target_os = "macos");
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("f"), "x").unwrap();
@@ -9650,6 +9672,52 @@ mod tests {
         assert!(!up(&f, other(&f)).contains("mac-ext"));
         let f = mac_host("0 0\n", "0 0\n");
         assert!(up(&f, mac_side(&f)).contains(TOLD_THERE));
+
+        // the commands themselves, the same on every system
+        let meta = TarMeta {
+            dot_files: true,
+            ..TarMeta::NONE
+        };
+        let there = String::from_utf8(tar_in_cmd(b"/s", meta)).unwrap();
+        assert!(there.contains(TOLD_THERE), "{there}");
+        let package = String::from_utf8(unpack_cmd(b"/s", b"it's", true)).unwrap();
+        assert!(
+            package
+                .contains("'!mac-ext' -xpof 'it'\\''s'; else tar -xpof 'it'\\''s'; fi || exit 1"),
+            "{package}"
+        );
+        if !cfg!(windows) {
+            let here = local_tar_in(Path::new("/s"), meta);
+            let want = [
+                "/usr/bin/tar",
+                "--options",
+                "!mac-ext",
+                "-xpof",
+                "-",
+                "-C",
+                "/s",
+            ];
+            assert_eq!(here, want.map(OsString::from));
+        }
+    }
+
+    /// A Mac whose tar does not know the option unpacks as before.
+    #[test]
+    fn a_tar_without_the_option_unpacks_as_before() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old tar");
+        crate::testutil::write_script(
+            &old,
+            "#!/bin/sh\ncase \"$*\" in *--options*) echo 'Undefined option' >&2; exit 1;; esac\necho \"old $*\"\n",
+        );
+        let old = String::from_utf8(sh_quote(&b(&old))).unwrap();
+        let cmd = String::from_utf8(unpack_words(true, b"tar", b"-")).unwrap();
+        let cmd = cmd
+            .replace("/usr/bin/tar", &old)
+            .replace("else tar", &format!("else {old}"));
+        let out = sh(cmd.as_bytes());
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "old -xpof -\n");
     }
 
     // ---- `._` companions, as on exFAT (HDIR-388) ----
@@ -9824,6 +9892,27 @@ mod tests {
             &there("moved"),
         );
         assert_eq!(inside(&there("moved/plain")), whole);
+
+        // chosen with its file, the attribute file goes to the trash with it
+        make("pair");
+        assert!(src.join("._pair").exists());
+        fs::create_dir(there("pairs")).unwrap();
+        let names = ["._pair", "pair"];
+        let mut s = spec(
+            JobKind::Move,
+            Side::Local,
+            &src,
+            &names,
+            server(),
+            &there("pairs"),
+        );
+        s.trash = Arc::new(FakeTrash::beside(&src));
+        let r = run(&s, &mut Ctl::new());
+        assert_eq!((r.outcome, r.done_sources.len()), (OpOutcome::Done, 2));
+        for n in names {
+            assert!(fs::symlink_metadata(src.join(n)).is_err(), "{n} is left");
+        }
+        assert_eq!(inside(&there("pairs")).len(), whole.len() + 1);
 
         // back: each file gets its companion, and none is said to be missing
         let back = src.join("back");

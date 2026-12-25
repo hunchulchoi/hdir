@@ -371,11 +371,7 @@ impl Cmd for LocalSh {
                     .arg("-c")
                     .arg(c)
                     .env("HOME", &self.home)
-                    // (not the repository that the tests run in)
-                    .current_dir(match self.home.is_dir() {
-                        true => self.home.clone(),
-                        false => std::env::temp_dir(),
-                    })
+                    .current_dir(self.stands_in())
                     .output()
                     .unwrap(),
             ),
@@ -408,6 +404,14 @@ impl Cmd for LocalSh {
 
 #[cfg(unix)]
 impl LocalSh {
+    /// Where a command starts: never in the repository that the tests run in.
+    fn stands_in(&self) -> PathBuf {
+        match self.home.is_dir() {
+            true => self.home.clone(),
+            false => std::env::temp_dir(),
+        }
+    }
+
     /// The command of an `ssh` for this machine, in its home like
     /// [`run`](Cmd::run) has it; any other `argv` as it is.
     fn here(&self, argv: &[OsString]) -> Vec<OsString> {
@@ -415,10 +419,10 @@ impl LocalSh {
         let Some(cmd) = remote_cmd(&a) else {
             return argv.to_vec();
         };
-        const IN_HOME: &str =
-            "HOME=$1; export HOME; cd \"$1\" || cd / || exit 1; exec sh -c \"$2\"";
+        const IN_HOME: &str = "HOME=$1; export HOME; cd \"$2\" || exit 1; exec sh -c \"$3\"";
         let mut v = ["sh", "-c", IN_HOME, "sh"].map(OsString::from).to_vec();
         v.push(self.home.as_os_str().to_os_string());
+        v.push(self.stands_in().into());
         v.push(cmd.into());
         v
     }
