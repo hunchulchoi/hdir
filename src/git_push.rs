@@ -1200,6 +1200,16 @@ mod tests {
             &["config", "remote.r0.url", "https://token99:geheim@h/x"],
         );
         git(d, &["config", "transfer.credentialsInUrl", "die"]);
+        // (git before 2.37 does not know that, and refuses nothing)
+        let asked = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["remote", "get-url", "--push", "--all", "--", "r0"])
+            .output()
+            .unwrap();
+        if asked.status.success() {
+            return;
+        }
         let End::Refused(why) = carry(d, Push::default(), true) else {
             panic!("not refused");
         };
