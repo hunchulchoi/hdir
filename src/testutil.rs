@@ -385,6 +385,43 @@ impl Cmd for LocalSh {
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
     }
+    /// An `ssh ... -- host CMD` end runs here as well, a local one as it is.
+    fn run_pipe(
+        &self,
+        from: &[OsString],
+        to: &[OsString],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> (CmdOutput, CmdOutput) {
+        let limit = std::time::Duration::from_secs(30);
+        crate::session::run_pipe_cancellable(&self.here(from), &self.here(to), limit, cancel)
+    }
+    fn run_with_stdin(
+        &self,
+        argv: &[OsString],
+        stdin: &[u8],
+        limit: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CmdOutput, String> {
+        crate::session::SystemCmd.run_with_stdin(&self.here(argv), stdin, limit, cancel)
+    }
+}
+
+#[cfg(unix)]
+impl LocalSh {
+    /// The command of an `ssh` for this machine, in its home like
+    /// [`run`](Cmd::run) has it; any other `argv` as it is.
+    fn here(&self, argv: &[OsString]) -> Vec<OsString> {
+        let a = strs(argv);
+        let Some(cmd) = remote_cmd(&a) else {
+            return argv.to_vec();
+        };
+        const IN_HOME: &str =
+            "HOME=$1; export HOME; cd \"$1\" || cd / || exit 1; exec sh -c \"$2\"";
+        let mut v = ["sh", "-c", IN_HOME, "sh"].map(OsString::from).to_vec();
+        v.push(self.home.as_os_str().to_os_string());
+        v.push(cmd.into());
+        v
+    }
 }
 
 /// The `RemoteOs` matching `stat` on this machine.

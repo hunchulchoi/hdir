@@ -1264,7 +1264,7 @@ fn a_companion_that_stays_with_its_file_is_not_named() {
 
 /// An exFAT image, detached and deleted when dropped.
 #[cfg(target_os = "macos")]
-struct ExFat {
+pub(crate) struct ExFat {
     dir: tempfile::TempDir,
 }
 
@@ -1277,7 +1277,7 @@ impl ExFat {
             .status()
             .is_ok_and(|s| s.success())
     }
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempdir().unwrap();
         let (image, mount) = (dir.path().join("image.dmg"), dir.path().join("mnt"));
         fs::create_dir(&mount).unwrap();
@@ -1295,7 +1295,7 @@ impl ExFat {
         assert!(Self::hdiutil(&args), "hdiutil attach");
         ExFat { dir }
     }
-    fn mount(&self) -> PathBuf {
+    pub(crate) fn mount(&self) -> PathBuf {
         self.dir.path().join("mnt")
     }
 }

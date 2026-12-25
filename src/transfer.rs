@@ -311,6 +311,14 @@ pub fn tar_out_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8], meta: TarM
 /// the path would refuse these options.
 const MAC_PLAIN_TAR: &[u8] = b"COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs";
 
+/// macOS `tar` that unpacks `._` files as they are. By itself it takes one for
+/// the attributes of the entry after it: the file is gone, and one with other
+/// content fails the whole archive (HDIR-392).
+const MAC_TAR_IN: [&str; 3] = ["/usr/bin/tar", "--options", "!mac-ext"];
+
+/// [`MAC_TAR_IN`] for a shell.
+const MAC_TAR_IN_CMD: &[u8] = b"/usr/bin/tar --options '!mac-ext'";
+
 /// What travels in a tar stream besides data and modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TarMeta {
@@ -321,6 +329,10 @@ pub struct TarMeta {
     /// A Mac sending to something else: leave its metadata out
     /// ([`MAC_PLAIN_TAR`]). Only [`tar_out_cmd`] looks at this.
     pub no_mac: bool,
+    /// A Mac receiving what holds no Mac's metadata: a `._` file in it is a
+    /// file like any other ([`MAC_TAR_IN`]). Only the unpacking side looks at
+    /// this.
+    pub dot_files: bool,
 }
 
 impl TarMeta {
@@ -328,6 +340,7 @@ impl TarMeta {
         acls: false,
         xattrs: false,
         no_mac: false,
+        dot_files: false,
     };
     pub const ACLS: Self = Self {
         acls: true,
@@ -708,7 +721,11 @@ pub fn tar_in_cmd(stage: &[u8], meta: TarMeta) -> Vec<u8> {
         b"cd -- ",
         &sh_quote(stage),
         b" || exit 1; ",
-        &tar_word(meta),
+        &if meta.dot_files {
+            MAC_TAR_IN_CMD.to_vec()
+        } else {
+            tar_word(meta)
+        },
         b" -xpof - || exit 1; ",
         &if meta.acls {
             tidy_received_acls()
@@ -916,6 +933,18 @@ pub fn same_fs_cmd(os: &RemoteOs, a: &[u8], b: &[u8]) -> Vec<u8> {
 /// folder `id` names and then runs tar there; the paths travel as arguments
 /// (`$1` folder, `$2` id, `$3` name), never inside the script.
 pub fn local_tar_out(dir: &Path, name: &std::ffi::OsStr, id: &str, meta: TarMeta) -> Vec<OsString> {
+    local_tar_of(dir, name, id, meta, None)
+}
+
+/// [`local_tar_out`] of only what the file `list` names ([`sent_list`]), its
+/// path being `$4`.
+fn local_tar_of(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    id: &str,
+    meta: TarMeta,
+    list: Option<&Path>,
+) -> Vec<OsString> {
     if cfg!(windows) {
         // no POSIX shell: Windows' own tar.exe, path based like local
         // copies there
@@ -932,15 +961,19 @@ pub fn local_tar_out(dir: &Path, name: &std::ffi::OsStr, id: &str, meta: TarMeta
     } else if cfg!(target_os = "macos") {
         (
             "stat -f %d:%i -- .",
-            "COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs".to_string(),
+            "COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs".to_string(),
         )
     } else {
         ("stat -f %d:%i -- .", "tar".to_string())
     };
+    let what = match list {
+        Some(_) => "--no-recursion --null -cf - -T \"$4\"",
+        None => "-cf - \"./$3\"",
+    };
     let script = format!(
         "cd -- \"$1\" || exit 1; i=$({stat}) || exit 1; \
          [ \"$i\" = \"$2\" ] || {{ echo '원본 폴더가 바뀌어 보내지 않음' >&2; exit 51; }}; \
-         exec env {tar} -cf - \"./$3\""
+         exec env {tar} {what}"
     );
     let mut v: Vec<OsString> = ["sh", "-c"].map(OsString::from).to_vec();
     v.push(script.into());
@@ -948,17 +981,150 @@ pub fn local_tar_out(dir: &Path, name: &std::ffi::OsStr, id: &str, meta: TarMeta
     v.push(dir.as_os_str().to_os_string());
     v.push(id.into());
     v.push(name.to_os_string());
+    v.extend(list.map(|l| l.as_os_str().to_os_string()));
     v
 }
 
+/// The tree at `dir/name` taken apart, all relative to `dir`: what of it a
+/// server is to get, a folder before what is in it, and the companions
+/// ([`crate::apple_double`]). What was chosen by name is no companion.
+#[derive(Default)]
+struct Apart {
+    sent: Vec<PathBuf>,
+    companions: Vec<PathBuf>,
+}
+
+impl Apart {
+    /// `None` when not all of it can be read, or on Esc.
+    fn look(dir: &Path, name: &std::ffi::OsStr, cancel: &AtomicBool) -> Option<Self> {
+        let mut out = Self::default();
+        // (only macOS has any)
+        if !cfg!(any(target_os = "macos", test)) {
+            return Some(out);
+        }
+        let stop = || cancel.load(Ordering::Relaxed);
+        let mut todo = vec![dir.join(name)];
+        while let Some(q) = todo.pop() {
+            if stop() {
+                return None;
+            }
+            let rel = q.strip_prefix(dir).ok()?.to_path_buf();
+            if !out.sent.is_empty() && crate::apple_double::is_companion(&q) {
+                out.companions.push(rel);
+                continue;
+            }
+            if std::fs::symlink_metadata(&q).ok()?.is_dir() {
+                crate::platform::push_children(&q, &mut todo, &stop)
+                    .ok()?
+                    .then_some(())?;
+            }
+            out.sent.push(rel);
+        }
+        Some(out)
+    }
+}
+
+/// `text` in a new file of the temp folder.
+fn listed(text: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut f = tempfile::NamedTempFile::new()?;
+    f.write_all(text)?;
+    Ok(f)
+}
+
+/// The names of what a server is to get of `dir/name`, for `tar -T`: `./`
+/// before each and a NUL after it. `None` when that is everything, or when it
+/// cannot be told: then tar goes through it by itself, and says what is wrong.
+fn sent_list(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    let Some(tree) = Apart::look(dir, name, cancel).filter(|t| !t.companions.is_empty()) else {
+        return Ok(None);
+    };
+    let mut text = Vec::new();
+    for rel in &tree.sent {
+        text.extend_from_slice(b"./");
+        text.extend_from_slice(&os_bytes(rel.as_os_str()));
+        text.push(0);
+    }
+    listed(&text).map(Some)
+}
+
+/// `rel`, below the folder that holds the sources, as an rsync pattern for
+/// just that: `\` takes the meaning from a character, but only in a pattern
+/// that has a wildcard. `None` for what a line cannot hold.
+fn rsync_pattern(rel: &Path) -> Option<Vec<u8>> {
+    let raw = os_bytes(rel.as_os_str());
+    if raw.iter().any(|c| c.is_ascii_control()) {
+        return None;
+    }
+    let wild = raw.iter().any(|c| b"*?[".contains(c));
+    let mut out = b"/".to_vec();
+    for &c in raw.iter() {
+        if wild && b"*?[]\\".contains(&c) {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// What rsync is to leave out of `names` in `dir`: their companions, for
+/// `--exclude-from`. One line each and no NUL, as `--from0` would hold for
+/// `.gitignore` files too.
+fn rsync_leaves_out(
+    dir: &Path,
+    names: &[OsString],
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    let mut text = Vec::new();
+    for name in names {
+        let tree = Apart::look(dir, name, cancel).unwrap_or_default();
+        for line in tree.companions.iter().filter_map(|c| rsync_pattern(c)) {
+            text.extend_from_slice(&line);
+            text.push(b'\n');
+        }
+    }
+    if text.is_empty() {
+        return Ok(None);
+    }
+    listed(&text).map(Some)
+}
+
+/// [`push_children`](crate::platform::push_children) without the companions
+/// ([`crate::apple_double`]): they are no entries of their own, whether the
+/// tree is sent or was received on a drive that makes them.
+fn push_entries(
+    dir: &Path,
+    todo: &mut Vec<PathBuf>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<bool> {
+    let had = todo.len();
+    let read = crate::platform::push_children(dir, todo, stop);
+    for (i, p) in todo.split_off(had).into_iter().enumerate() {
+        if i % crate::platform::LIST_POLL == 0 && stop() {
+            return Ok(false);
+        }
+        if !crate::apple_double::is_companion(&p) {
+            todo.push(p);
+        }
+    }
+    read
+}
+
 /// Unpack the package `pkg` (a tar uploaded into `stage`) there, then drop
-/// it and tidy modes like [`tar_in_cmd`].
-pub fn unpack_cmd(stage: &[u8], pkg: &[u8]) -> Vec<u8> {
+/// it and tidy modes like [`tar_in_cmd`]. `mac`: the server is one
+/// ([`MAC_TAR_IN`]).
+pub fn unpack_cmd(stage: &[u8], pkg: &[u8], mac: bool) -> Vec<u8> {
     let p = sh_quote(pkg);
     cat(&[
         b"cd -- ",
         &sh_quote(stage),
-        b" || exit 1; tar -xpof ",
+        b" || exit 1; ",
+        if mac { MAC_TAR_IN_CMD } else { b"tar" },
+        b" -xpof ",
         &p,
         b" || exit 1; rm -f -- ",
         &p,
@@ -1207,7 +1373,7 @@ fn send_up_packaged(
     if let Some(e) = stopped() {
         return Err(e);
     }
-    let cmd = unpack_cmd(stage, pkg_name(&os_bytes(name)));
+    let cmd = unpack_cmd(stage, pkg_name(&os_bytes(name)), is_mac(Some(d)));
     ran(d.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?).map(drop)
 }
 
@@ -1219,7 +1385,11 @@ pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
     if cfg!(windows) {
         return vec![crate::untar::UNTAR.into(), stage.as_os_str().to_os_string()];
     }
-    let mut v: Vec<OsString> = ["tar"].map(OsString::from).to_vec();
+    let mut v: Vec<OsString> = if meta.dot_files {
+        MAC_TAR_IN.map(OsString::from).to_vec()
+    } else {
+        vec!["tar".into()]
+    };
     if meta.acls {
         v.push("--acls".into());
     }
@@ -2115,7 +2285,7 @@ fn scan_local(p: &Path, stop: &AtomicBool) -> Option<u64> {
         };
         if m.is_dir() {
             let stop = || stop.load(Ordering::Relaxed);
-            if let Ok(false) = crate::platform::push_children(&q, &mut todo, &stop) {
+            if let Ok(false) = push_entries(&q, &mut todo, &stop) {
                 return None;
             }
         } else if m.is_file() {
@@ -2836,6 +3006,12 @@ fn send(
             Route::Between(s, d) => is_mac(Some(s)) && !is_mac(Some(d)),
             Route::Up(_) | Route::SameHost(_) => false,
         },
+        dot_files: match route {
+            Route::Up(d) => is_mac(Some(d)),
+            Route::Down(s) => is_mac(None) && !is_mac(Some(s)),
+            Route::Between(s, d) => is_mac(Some(d)) && !is_mac(Some(s)),
+            Route::SameHost(_) => false,
+        },
     };
     let remote_in = |d: &RemoteSession| match stage {
         Stage::Remote(_, _, p) => Ok(exec_argv(&d.target, &tar_in_cmd(p, meta))),
@@ -2871,11 +3047,21 @@ fn send(
             _ => {}
         }
     }
+    // (read by tar until the pipe is through)
+    let list = match route {
+        Route::Up(_) => sent_list(src_dir, name, cancel).map_err(|e| {
+            crate::tr!(
+                "임시 파일을 만들 수 없음: {e}",
+                "Cannot create temp file: {e}"
+            )
+        })?,
+        _ => None,
+    };
     // (runner, from argv, the ssh session behind `from`, to argv, ... `to`)
     let (runner, from, from_s, to, to_s) = match route {
         Route::Up(d) => (
             *d,
-            local_tar_out(src_dir, name, src_id, meta),
+            local_tar_of(src_dir, name, src_id, meta, list.as_ref().map(|l| l.path())),
             None,
             remote_in(d)?,
             Some(*d),
@@ -2990,7 +3176,8 @@ fn stamp(side: &Side, dir: &Path, name: &OsString, cancel: &AtomicBool) -> Optio
 }
 
 /// Entries in the local tree at `path` (itself included, links not
-/// followed); `None` when it cannot be read or on Esc.
+/// followed, companions left out as in [`sent_list`]); `None` when it cannot be
+/// read or on Esc.
 fn local_count(path: &Path, cancel: &AtomicBool) -> Option<u64> {
     let mut n = 0;
     let mut todo = vec![path.to_path_buf()];
@@ -3001,9 +3188,7 @@ fn local_count(path: &Path, cancel: &AtomicBool) -> Option<u64> {
         n += 1;
         if std::fs::symlink_metadata(&q).ok()?.is_dir() {
             let stop = || cancel.load(Ordering::Relaxed);
-            crate::platform::push_children(&q, &mut todo, &stop)
-                .ok()?
-                .then_some(())?;
+            push_entries(&q, &mut todo, &stop).ok()?.then_some(())?;
         }
     }
     Some(n)
@@ -4228,11 +4413,28 @@ fn try_rsync_with_bin(
         .collect();
     // a local destination by the path that was checked, with no link in it
     let dest_dir = checked.real.as_ref().unwrap_or(&spec.dest_dir);
-    let argv = match rsync::build_argv(dir, &sess.target, &sources, dest_dir, &spec.rsync, mode) {
+    let mut argv = match rsync::build_argv(dir, &sess.target, &sources, dest_dir, &spec.rsync, mode)
+    {
         Ok(a) => a,
         Err(BuildError::Fallback(_)) => return None,
         Err(BuildError::Invalid(e)) => return Some(OpReport::failed(e)),
     };
+
+    // first of the rules (kept until rsync is through)
+    let left_out = match dir {
+        Direction::Upload => {
+            match rsync_leaves_out(&spec.src_dir, &spec.names, ctl.cancel_flag()) {
+                Ok(l) => l,
+                Err(_) => return None, // the built-in transfer says what is wrong
+            }
+        }
+        Direction::Download => None,
+    };
+    if let Some(l) = &left_out {
+        let mut rule = OsString::from("--exclude-from=");
+        rule.push(l.path());
+        argv.insert(0, rule);
+    }
 
     // Check destination existence right before spawning rsync (after all SSH
     // version probes) so existing files/folders/dangling links always go
@@ -5174,6 +5376,53 @@ fn settle_rsync(
 
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
+    let Some((spec, along)) = without_companions(spec) else {
+        return run_all(spec, ctl);
+    };
+    let mut r = run_all(&spec, ctl);
+    // these are through when the file they belong to is
+    let done: std::collections::HashSet<&PathBuf> = r.done_sources.iter().collect();
+    let along: Vec<PathBuf> = (along.into_iter())
+        .filter_map(|(companion, of)| done.contains(&of).then_some(companion))
+        .collect();
+    r.done_sources.extend(along);
+    r
+}
+
+/// `spec` without the companions chosen together with the entry they belong
+/// to, and those: each with that entry. `None` when there are none.
+fn without_companions(spec: &TransferSpec) -> Option<(TransferSpec, Vec<(PathBuf, PathBuf)>)> {
+    if !matches!(spec.src, Side::Local) {
+        return None;
+    }
+    let chosen: std::collections::HashSet<PathBuf> =
+        spec.names.iter().map(|n| spec.src_dir.join(n)).collect();
+    let mut along = Vec::new();
+    let mut names = Vec::with_capacity(spec.names.len());
+    for name in &spec.names {
+        let path = spec.src_dir.join(name);
+        match crate::apple_double::companion_of(&path).filter(|of| chosen.contains(of)) {
+            Some(of) => along.push((path, of)),
+            None => names.push(name.clone()),
+        }
+    }
+    (!along.is_empty()).then(|| {
+        let spec = TransferSpec {
+            kind: spec.kind,
+            src: spec.src.clone(),
+            src_dir: spec.src_dir.clone(),
+            names,
+            dst: spec.dst.clone(),
+            dest_dir: spec.dest_dir.clone(),
+            trash: Arc::clone(&spec.trash),
+            rsync: spec.rsync.clone(),
+        };
+        (spec, along)
+    })
+}
+
+/// [`run`] for every name in `spec`.
+fn run_all(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     LAST_RUN_USED_RSYNC.with(|f| f.set(false));
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
@@ -9307,6 +9556,342 @@ mod tests {
         assert!(!sh(&count_cmd(&b(t.path()), b"gone")).status.success());
     }
 
+    /// HDIR-392: `._` files a Mac once left on a server, or by which the user
+    /// called their own: a Mac's tar takes them for attributes.
+    #[test]
+    fn dot_underscore_files_arrive_as_files() {
+        let t = tempfile::tempdir().unwrap();
+        let src = private_dir(t.path(), "src");
+        fs::create_dir(src.join("d")).unwrap();
+        let own = ["._a", "._b", "._none", "a", "b"];
+        for n in own {
+            fs::write(src.join("d").join(n), format!("text of {n}")).unwrap();
+        }
+        let meta = TarMeta {
+            dot_files: cfg!(target_os = "macos"),
+            ..TarMeta::NONE
+        };
+        let id = src_dir_id(&Side::Local, &src).unwrap();
+        let (here, there) = (
+            private_dir(t.path(), "here"),
+            private_dir(t.path(), "there"),
+        );
+        let shell = |cmd: Vec<u8>| -> Vec<OsString> {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                crate::platform::os_from_bytes(cmd),
+            ]
+        };
+        for (to, dest) in [
+            (local_tar_in(&here, meta), &here),
+            (shell(tar_in_cmd(&b(&there), meta)), &there),
+        ] {
+            let (oa, ob) = crate::session::run_pipe_cancellable(
+                &local_tar_out(&src, std::ffi::OsStr::new("d"), &id, TarMeta::NONE),
+                &to,
+                std::time::Duration::from_secs(30),
+                &AtomicBool::new(false),
+            );
+            assert_eq!((oa.code, ob.code), (Some(0), Some(0)), "{oa:?} {ob:?}");
+            assert_eq!(inside(&dest.join("d")), own);
+            for n in own {
+                let text = fs::read_to_string(dest.join("d").join(n)).unwrap();
+                assert_eq!(text, format!("text of {n}"));
+            }
+        }
+        // the package of a Windows PC, unpacked on a Mac
+        let stage = private_dir(t.path(), "stage");
+        let tar = cat(&[
+            b"cd -- ",
+            &sh_quote(&b(&src)),
+            b" && COPYFILE_DISABLE=1 tar -cf ",
+            &sh_quote(&b(&stage.join("o.tar"))),
+            b" ./d",
+        ]);
+        assert!(sh(&tar).status.success());
+        let out = sh(&unpack_cmd(&b(&stage), b"o.tar", cfg!(target_os = "macos")));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(inside(&stage.join("d")), own);
+    }
+
+    /// Only a Mac needs telling, and not when another Mac's attributes come
+    /// that way.
+    #[test]
+    fn only_a_mac_is_told_to_leave_dot_underscore_files_alone() {
+        const TOLD: &str = "/usr/bin/tar --options !mac-ext -xpof -";
+        const TOLD_THERE: &str = "/usr/bin/tar --options '!mac-ext' -xpof -";
+        let here = cfg!(target_os = "macos");
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("f"), "x").unwrap();
+        let linux = || host(&[], &[], "0\x000\x00");
+        let other = |f: &Arc<FakeCmd>| Side::Remote(session(Arc::clone(f)));
+
+        let down = |f: &Arc<FakeCmd>, from: Side| {
+            let dest = private_dir(t.path(), "in");
+            run(
+                &spec(JobKind::Copy, from, &p("/srv"), &["a"], Side::Local, &dest),
+                &mut Ctl::new(),
+            );
+            fs::remove_dir_all(&dest).unwrap();
+            f.pipe_calls()[0].join(" ")
+        };
+        let f = linux();
+        assert_eq!(down(&f, other(&f)).contains(TOLD), here);
+        let f = mac_host("0 0\n", "0 0\n");
+        assert!(!down(&f, mac_side(&f)).contains("mac-ext"), "a Mac's own");
+
+        let up = |f: &Arc<FakeCmd>, to: Side| {
+            let s = spec(JobKind::Copy, Side::Local, t.path(), &["f"], to, &p("/dst"));
+            run(&s, &mut Ctl::new());
+            f.pipe_calls()[0].join(" ")
+        };
+        let f = linux();
+        assert!(!up(&f, other(&f)).contains("mac-ext"));
+        let f = mac_host("0 0\n", "0 0\n");
+        assert!(up(&f, mac_side(&f)).contains(TOLD_THERE));
+    }
+
+    // ---- `._` companions, as on exFAT (HDIR-388) ----
+
+    /// `d` with companions of `sub`, `f` and an odd name, a file of the
+    /// user's beside `lone`, and one beside nothing.
+    fn with_companions(t: &Path) -> PathBuf {
+        use crate::apple_double::write_companion;
+        let src = private_dir(t, "src");
+        fs::create_dir_all(src.join("d/sub")).unwrap();
+        for f in ["d/f", "d/sub/-C 'q' [한]*", "d/lone"] {
+            fs::write(src.join(f), "x").unwrap();
+        }
+        for c in ["._d", "d/._sub", "d/._f", "d/sub/._-C 'q' [한]*"] {
+            write_companion(src.join(c));
+        }
+        fs::write(src.join("d/._lone"), "my own text").unwrap();
+        write_companion(src.join("d/._gone"));
+        src
+    }
+
+    const SENT: [&str; 6] = ["._gone", "._lone", "f", "lone", "sub", "sub/-C 'q' [한]*"];
+
+    /// What is in the folder `d`, in order (a Mac's tar takes letters apart).
+    fn inside(d: &Path) -> Vec<String> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut out = Vec::new();
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(q) = todo.pop() {
+            for e in fs::read_dir(&q).unwrap() {
+                let e = e.unwrap().path();
+                out.push(e.strip_prefix(d).unwrap().to_str().unwrap().nfc().collect());
+                if e.is_dir() {
+                    todo.push(e);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn on_exfat<T>(f: impl FnOnce() -> T) -> T {
+        crate::apple_double::with_look(crate::apple_double::exfat_look, f)
+    }
+
+    #[test]
+    fn an_upload_leaves_companions_out_and_a_move_takes_the_source() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let t = tempfile::tempdir().unwrap();
+            let src = with_companions(t.path());
+            let dest = private_dir(t.path(), "dest");
+            let trash = Arc::new(FakeTrash::new());
+            let mut s = spec(
+                kind,
+                Side::Local,
+                &src,
+                &["d"],
+                Side::Remote(crate::testutil::local_session(t.path())),
+                &dest,
+            );
+            s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+            let r = on_exfat(|| run(&s, &mut Ctl::new()));
+            assert_eq!(
+                (r.outcome, r.copied, r.partial, r.warnings),
+                (OpOutcome::Done, 1, 0, vec![]),
+                "{kind:?}"
+            );
+            assert_eq!(inside(&dest.join("d")), SENT, "{kind:?}");
+            let gone = trash.trashed.lock().unwrap().clone();
+            assert_eq!(gone.len(), usize::from(kind == JobKind::Move), "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn a_companion_chosen_with_its_file_goes_along_and_alone_it_is_sent() {
+        let t = tempfile::tempdir().unwrap();
+        let src = with_companions(t.path());
+        let to = |dest: &Path, names: &[&str]| {
+            let server = Side::Remote(crate::testutil::local_session(t.path()));
+            let s = spec(JobKind::Copy, Side::Local, &src, names, server, dest);
+            on_exfat(|| run(&s, &mut Ctl::new()))
+        };
+        let both = private_dir(t.path(), "both");
+        let r = to(&both, &["._d", "d"]);
+        assert_eq!((r.outcome, r.copied), (OpOutcome::Done, 1));
+        assert!(!both.join("._d").exists());
+        assert_eq!(inside(&both.join("d")), SENT);
+        // the job is through with both of them
+        let mut done = r.done_sources;
+        done.sort();
+        assert_eq!(done, [src.join("._d"), src.join("d")]);
+
+        let alone = private_dir(t.path(), "alone");
+        let r = to(&alone, &["._d"]);
+        assert_eq!((r.outcome, r.copied), (OpOutcome::Done, 1));
+        assert_eq!(inside(&alone), ["._d"]);
+    }
+
+    /// Real exFAT: what macOS puts beside each file there is neither sent, by
+    /// tar or by rsync, nor missed on arrival. Makes, mounts and removes a
+    /// 40 MB image in a temporary folder:
+    /// `cargo test --lib real_exfat -- --ignored`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "makes and mounts a disk image with hdiutil"]
+    fn real_exfat_a_server_gets_and_gives_no_companions() {
+        let image = crate::fs_ops::flush_tests::ExFat::new();
+        let t = tempfile::tempdir().unwrap();
+        let server = || Side::Remote(crate::testutil::local_session(t.path()));
+        let there = |n: &str| t.path().join(n);
+        let src = image.mount();
+        let make = |name: &str| {
+            let d = src.join(name);
+            fs::create_dir_all(d.join("sub [x]")).unwrap();
+            for f in ["-C", "sub [x]/g", "한 'd'"] {
+                fs::write(d.join(f), "x").unwrap();
+            }
+            assert!(
+                inside(&d).contains(&"sub [x]/._g".to_string()),
+                "{:?}",
+                inside(&d)
+            );
+        };
+        let whole = ["-C", "sub [x]", "sub [x]/g", "한 'd'"];
+        let own = [
+            "-C",
+            "._gone",
+            "._lone",
+            "lone",
+            "sub [x]",
+            "sub [x]/g",
+            "한 'd'",
+        ];
+        for n in ["plain", "own"] {
+            make(n);
+        }
+        fs::write(src.join("own/lone"), "x").unwrap();
+        fs::write(src.join("own/._lone"), "my own text").unwrap();
+        fs::write(src.join("own/._gone"), "mine too").unwrap();
+
+        let go = |kind, from: Side, dir: &Path, name: &str, to: Side, dest: &Path| {
+            fs::create_dir(dest).unwrap();
+            let trash = Arc::new(FakeTrash::beside(&src));
+            let mut s = spec(kind, from, dir, &[name], to, dest);
+            s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+            let r = run(&s, &mut Ctl::new());
+            assert_eq!(
+                (r.outcome, r.copied, r.partial, r.warnings),
+                (OpOutcome::Done, 1, 0, vec![]),
+                "{kind:?} {name}"
+            );
+            assert_eq!(
+                trash.trashed.lock().unwrap().len(),
+                usize::from(kind == JobKind::Move)
+            );
+        };
+        go(
+            JobKind::Copy,
+            Side::Local,
+            &src,
+            "own",
+            server(),
+            &there("copied"),
+        );
+        assert_eq!(inside(&there("copied/own")), own);
+        go(
+            JobKind::Move,
+            Side::Local,
+            &src,
+            "plain",
+            server(),
+            &there("moved"),
+        );
+        assert_eq!(inside(&there("moved/plain")), whole);
+
+        // back: each file gets its companion, and none is said to be missing
+        let back = src.join("back");
+        go(
+            JobKind::Copy,
+            server(),
+            &there("moved"),
+            "plain",
+            Side::Local,
+            &back,
+        );
+        assert!(inside(&back.join("plain")).contains(&"sub [x]/._g".to_string()));
+
+        // the rsync that every Mac has
+        let no = AtomicBool::new(false);
+        let list = rsync_leaves_out(&src, &["own".into()], &no)
+            .unwrap()
+            .unwrap();
+        fs::create_dir(there("synced")).unwrap();
+        let mut rule = OsString::from("--exclude-from=");
+        rule.push(list.path());
+        let out = std::process::Command::new("/usr/bin/rsync")
+            .args([rule, "-rlpt".into(), "--".into()])
+            .args([src.join("own"), there("synced")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(inside(&there("synced/own")), own);
+    }
+
+    #[test]
+    fn a_companion_is_not_counted_nor_sized() {
+        let t = tempfile::tempdir().unwrap();
+        let d = with_companions(t.path()).join("d");
+        let no = AtomicBool::new(false);
+        // one more: `d` itself
+        let all = inside(&d).len() as u64 + 1;
+        assert_eq!(local_count(&d, &no), Some(all), "another disk");
+        on_exfat(|| {
+            assert_eq!(local_count(&d, &no), Some(SENT.len() as u64 + 1));
+            // three of one byte, the user's text and the one beside nothing
+            assert_eq!(scan_local(&d, &no), Some(3 + 11 + 9));
+        });
+        let stop = AtomicBool::new(true);
+        assert_eq!(on_exfat(|| local_count(&d, &stop)), None);
+    }
+
+    #[test]
+    fn a_tree_without_companions_is_left_to_tar() {
+        let t = tempfile::tempdir().unwrap();
+        let src = with_companions(t.path());
+        let no = AtomicBool::new(false);
+        let d = std::ffi::OsStr::new("d");
+        assert!(sent_list(&src, d, &no).unwrap().is_none(), "another disk");
+        let list = on_exfat(|| sent_list(&src, d, &no)).unwrap().unwrap();
+        let text = fs::read_to_string(list.path()).unwrap();
+        let mut names: Vec<&str> = text.split_terminator('\0').collect();
+        assert_eq!(names[0], "./d", "a folder comes before what is in it");
+        names.sort();
+        let mut want: Vec<String> = SENT.iter().map(|n| format!("./d/{n}")).collect();
+        want.insert(0, "./d".into());
+        want.sort();
+        assert_eq!(names, want);
+        // tar tells better what it cannot read
+        let gone = std::ffi::OsStr::new("gone");
+        assert!(on_exfat(|| sent_list(&src, gone, &no)).unwrap().is_none());
+    }
+
     #[test]
     fn a_local_destination_reached_through_a_link_is_used_by_its_real_path() {
         let t = tempfile::tempdir().unwrap();
@@ -10505,7 +11090,11 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert!(sh(&unpack_cmd(&b(&stage), b"o.tar")).status.success());
+        assert!(
+            sh(&unpack_cmd(&b(&stage), b"o.tar", false))
+                .status
+                .success()
+        );
         assert!(!pkg.exists());
         assert!(
             fs::symlink_metadata(stage.join("d/ln"))
@@ -12386,7 +12975,7 @@ mod packaged_upload_tests {
         let n = log[1].len();
         assert_eq!(log[1][n - 2], log[0][2], "{:?}", log[1]);
         assert_eq!(log[1].last().unwrap(), &format!("prod-web:{STAGE}/o.tar"));
-        let unpack = String::from_utf8(unpack_cmd(STAGE.as_bytes(), b"o.tar")).unwrap();
+        let unpack = String::from_utf8(unpack_cmd(STAGE.as_bytes(), b"o.tar", false)).unwrap();
         assert_eq!(remote_cmd(&log[2]), Some(unpack.as_str()));
         assert_eq!(pkg_name(b"o.tar"), b"p.tar", "never the item's own name");
         assert!(
@@ -13846,6 +14435,80 @@ mod rsync_transfer_tests {
         assert!(args.contains(&"--partial"), "{args:?}");
         assert!(args.contains(&"--exclude=*.log"), "{args:?}");
         assert!(args.contains(&"stage:/srv/proj/keep.txt"), "{args:?}");
+    }
+
+    #[test]
+    fn an_upload_by_rsync_leaves_companions_out() {
+        use crate::apple_double::{exfat_look, with_look, write_companion};
+        use crate::testutil::{code, ok};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("d/[b] {x}")).unwrap();
+        for f in ["d/f", "d/[b] {x}/g", "d/lone"] {
+            fs::write(src.join(f), "x").unwrap();
+        }
+        for c in ["d/._f", "d/._[b] {x}", "d/[b] {x}/._g", "d/._gone"] {
+            write_companion(src.join(c));
+        }
+        fs::write(src.join("d/._lone"), "my own text").unwrap();
+        let seen = tmp.path().join("seen");
+        // keeps the list of what to leave out, and says where it stands
+        let bin = write_script(
+            tmp.path(),
+            "fake-rsync",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\nfor a in \"$@\"; do\n  case $a in\n    --exclude-from=*) cat \"${{a#*=}}\" > '{0}'; echo first >> '{0}.order';;\n    --exclude=*|--filter=*) echo then >> '{0}.order';;\n    --from0|-0) echo from0 >> '{0}.order';;\n  esac\ndone\nprintf 'd/f\\n'\nexit 0\n",
+                seen.display()
+            ),
+        );
+        let cmd = FakeCmd::new(|argv| match argv.join(" ") {
+            j if j.contains("rsync --version") => ok("rsync  version 3.2.7  protocol version 31\n"),
+            j if j.contains("if [ -L '") => code(NOT_THERE),
+            _ => ok("1:2\n"),
+        });
+        let mut spec = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Local,
+            src_dir: src.clone(),
+            names: vec![OsString::from("d")],
+            dst: Side::Remote(fake_session(cmd)),
+            dest_dir: PathBuf::from("/srv"),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                respect_gitignore: true,
+                exclude: vec!["*.log".into()],
+                ..RsyncConfig::default()
+            },
+        };
+        let go = |spec: &TransferSpec| {
+            let mut ctl = TestCtl::new();
+            let r = route(spec).unwrap();
+            let rep = try_rsync_with_bin(spec, &r, &mut ctl, bin.as_os_str(), false);
+            assert_eq!(rep.expect("rsync should run").outcome, OpOutcome::Done);
+        };
+        with_look(exfat_look, || go(&spec));
+        let text = fs::read_to_string(&seen).unwrap();
+        let mut left_out: Vec<&str> = text.lines().collect();
+        left_out.sort();
+        assert_eq!(
+            left_out,
+            ["/d/._\\[b\\] {x}", "/d/._f", "/d/\\[b\\] {x}/._g"]
+        );
+        let order = fs::read_to_string(tmp.path().join("seen.order")).unwrap();
+        assert_eq!(
+            order, "first\nthen\nthen\n",
+            "a NUL would hold for .gitignore too"
+        );
+
+        // nothing to leave out: no list
+        fs::remove_file(&seen).unwrap();
+        spec.rsync = RsyncConfig {
+            enabled: true,
+            ..RsyncConfig::default()
+        };
+        go(&spec);
+        assert!(!seen.exists());
     }
 
     /// Records lines and progress in the order they came.
