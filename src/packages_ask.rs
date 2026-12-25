@@ -38,6 +38,8 @@ pub struct Ask {
     /// Chosen and left out: an upgrade of what has no newer version, an
     /// install of what is already installed.
     pub current: Vec<String>,
+    /// How hdir itself is updated, where the leader menu has a way to it.
+    pub update_way: Option<String>,
 }
 
 /// The commands of `change` and what they take away, or why there is no
@@ -48,6 +50,7 @@ pub fn work_out(
     verb: Verb,
     change: &Change,
     cancel: &AtomicBool,
+    update_way: Option<&str>,
 ) -> Result<Ask, Vec<String>> {
     let root = manager
         .needs_root()
@@ -56,7 +59,7 @@ pub fn work_out(
     let steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
     let host = runner.host();
     if steps.commands.is_empty() {
-        let mut why = left_out(&steps, host.is_some());
+        let mut why = left_out(&steps, host.is_some(), update_way);
         if steps.nothing_outdated {
             why.push(t("업그레이드할 것이 없음", "Nothing to upgrade").into());
         } else {
@@ -83,6 +86,7 @@ pub fn work_out(
         argv,
         also,
         current: Vec::new(),
+        update_way: update_way.map(str::to_string),
     })
 }
 
@@ -154,8 +158,8 @@ impl Part {
 }
 
 /// What the commands leave alone, or may miss.
-fn left_out(steps: &Steps, server: bool) -> Vec<String> {
-    parts_left_out(steps, server)
+fn left_out(steps: &Steps, server: bool, update_way: Option<&str>) -> Vec<String> {
+    parts_left_out(steps, server, update_way)
         .iter()
         .map(|p| {
             let mut words = vec![p.head.clone()];
@@ -165,7 +169,7 @@ fn left_out(steps: &Steps, server: bool) -> Vec<String> {
         .collect()
 }
 
-fn parts_left_out(steps: &Steps, server: bool) -> Vec<Part> {
+fn parts_left_out(steps: &Steps, server: bool, update_way: Option<&str>) -> Vec<Part> {
     let mut parts = Vec::new();
     if !steps.pinned.is_empty() {
         let head = t("고정되어 뺌:", "Held, left out:");
@@ -180,11 +184,12 @@ fn parts_left_out(steps: &Steps, server: bool) -> Vec<Part> {
     }
     if steps.hdir {
         parts.push(Part::text(if server {
-            t("hdir는 명령에서 뺌", "hdir is left out of the command")
+            t("hdir는 명령에서 뺌", "hdir is left out of the command").to_string()
         } else {
-            t(
-                "hdir 자신은 뺌: 업데이트 기능(\\ U)으로",
-                "hdir is left out: use Update hdir (\\ U)",
+            let way = update_way.unwrap_or(t("명령 팔레트", "palette"));
+            crate::tr!(
+                "hdir 자신은 뺌: 업데이트 기능({way})으로",
+                "hdir is left out: use Update hdir ({way})"
             )
         }));
     }
@@ -321,7 +326,8 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         && (commands.len() == 1 || ask.verb == Verb::Remove);
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
-    parts.extend(parts_left_out(&ask.steps, ask.host.is_some()));
+    let way = ask.update_way.as_deref();
+    parts.extend(parts_left_out(&ask.steps, ask.host.is_some(), way));
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
         let rows = |(i, p): (usize, &Part)| {
@@ -342,7 +348,8 @@ pub fn whole_lines(ask: &Ask) -> Vec<String> {
         words.join(" ")
     }));
     out.extend(current_part(ask).map(|p| format!("{} {}", p.head, p.names.join(" "))));
-    out.extend(left_out(&ask.steps, ask.host.is_some()));
+    let way = ask.update_way.as_deref();
+    out.extend(left_out(&ask.steps, ask.host.is_some(), way));
     out
 }
 
@@ -386,7 +393,22 @@ mod tests {
             argv: Vec::new(),
             also: AlsoRemoved::Names((0..names).map(|i| format!("lib{i}")).collect()),
             current: Vec::new(),
+            update_way: None,
         }
+    }
+
+    #[test]
+    fn packages_hdir_left_out_names_the_menus_way_to_update_it() {
+        with_lang(Lang::En, || {
+            let mut q = ask(1);
+            q.host = None;
+            q.steps.hdir = true;
+            for (way, want) in [(Some(", W"), "(, W)"), (None, "(palette)")] {
+                q.update_way = way.map(String::from);
+                let text = whole_lines(&q).join("\n");
+                assert!(text.contains(want), "{text}");
+            }
+        });
     }
 
     #[test]

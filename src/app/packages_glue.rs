@@ -166,9 +166,11 @@ impl App {
         {
             return;
         }
+        let way = self.packages_update_way();
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        pane.update_way = way;
         let was_checking = pane.checking();
         let out = pane.key(key, &self.settings.keymap);
         if !was_checking
@@ -180,12 +182,21 @@ impl App {
         self.packages_outcome(out);
     }
 
+    /// The leader menu's way to updating hdir, from the panels.
+    fn packages_update_way(&self) -> Option<String> {
+        self.settings
+            .leader
+            .path_text(Context::Panel, Action::Update)
+    }
+
     /// An entry of the window's leader menu: its action, or its letter.
     pub(super) fn packages_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
+        let way = self.packages_update_way();
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        pane.update_way = way;
         let was_checking = pane.checking();
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),

@@ -966,3 +966,60 @@ fn a_held_enter_does_not_press_enter_in_what_the_command_opened() {
         assert_eq!(app.panels[0].location, before, "{kind:?}: did not go in");
     }
 }
+
+#[test]
+fn vim_backslash_d_asks_what_f8_asks_and_cancel_deletes_nothing() {
+    let (tmp, mut app) = configured("[keys]\npreset = \"vim\"\n", None);
+    cursor_to(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(8));
+    let by_f8 = app.dialog.as_ref().map(|(d, _)| d.clone());
+    assert!(by_f8.is_some(), "F8 asks");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    leader(&mut app);
+    keys(&mut app, "d");
+    assert_eq!(app.dialog.as_ref().map(|(d, _)| d.clone()), by_f8);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none() && app.task.is_none() && app.job.is_none());
+    assert!(tmp.path().join("f.txt").exists());
+}
+
+#[test]
+fn the_labels_name_the_vim_menus_paths() {
+    with_lang(Lang::Ko, || {
+        let (_t, app) = configured("[keys]\npreset = \"vim\"\n", None);
+        let path = |a| app.settings.leader.path_text(Context::Panel, a);
+        assert_eq!(path(Action::QuickView).as_deref(), Some("\\ z q"));
+        assert_eq!(path(Action::Aliases).as_deref(), Some("\\ A"));
+        assert_eq!(path(Action::Monitor).as_deref(), Some("\\ x m"));
+    });
+}
+
+#[test]
+fn the_help_names_the_menus_paths_as_they_are_now() {
+    with_lang(Lang::En, || {
+        let (_t, app) = configured(
+            "[keys]\nleader_key = \",\"\n[keys.leader]\nU = \"none\"\nW = \"update\"\n\
+             Z = \"clean_downloads\"\nL = \"locations\"\n[keys.leader.x]\nj = \"none\"\n\
+             [keys.leader.g]\nd = \"none\"\n[keys.leader_locations]\na = \"none\"\nk = \"add_labeled\"\n",
+            None,
+        );
+        assert!(
+            app.settings.warnings.is_empty(),
+            "{:?}",
+            app.settings.warnings
+        );
+        let l = &app.settings.leader;
+        let text = |s| crate::help_table::to_lines(&[s]).join("\n");
+        let help = text(crate::screen::update_section(l));
+        assert!(help.contains(", W"), "{help}");
+        let help = text(crate::screen::cleanup_section(l));
+        assert!(help.contains(", Z"), "{help}");
+        let help = text(crate::screen::location_section(l));
+        assert!(help.contains(", L"), "{help}");
+        assert!(help.contains(", e d o k"), "{help}");
+        let help = text(crate::screen::pane_section(l));
+        assert!(help.contains("&, , f"), "{help}");
+        assert!(!help.contains('\\'), "{help}");
+    });
+}

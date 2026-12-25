@@ -1210,7 +1210,7 @@ fn toolwin_the_waiting_note_says_how_a_filter_lets_go() {
 #[test]
 fn toolwin_the_help_names_f_for_the_size() {
     with_lang(Lang::Ko, || {
-        let rows = crate::screen::pane_section().rows;
+        let rows = crate::screen::pane_section(&crate::leader::Leader::default()).rows;
         let keys: Vec<(String, String)> = rows
             .iter()
             .filter_map(|r| match r {
@@ -2007,7 +2007,7 @@ fn toollog_the_f_key_in_korean_is_no_text() {
 fn toollog_the_help_tells_of_it() {
     for (lang, log) in [(Lang::Ko, "로그"), (Lang::En, "log")] {
         with_lang(lang, || {
-            let rows = crate::screen::pane_section().rows;
+            let rows = crate::screen::pane_section(&crate::leader::Leader::default()).rows;
             assert!(
                 rows.iter()
                     .any(|r| matches!(r, crate::help_table::Row::Pair { key, text }

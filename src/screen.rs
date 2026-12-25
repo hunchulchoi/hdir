@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::help_table::{self, Drawn, Part, Row, Section};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::leader::{Leader, with_keys};
+use crate::leader::{Cmd, Leader, Node, with_keys};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
@@ -805,14 +805,14 @@ pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
     );
     out.extend([
         rule_section(),
-        location_section(),
+        location_section(leader),
         command_line_section(),
         tree_search_section(),
         jump_section(label(Action::FileJump)),
         dir_jump_section(label(Action::DirJump)),
-        cleanup_section(),
-        update_section(),
-        pane_section(),
+        cleanup_section(leader),
+        update_section(leader),
+        pane_section(leader),
         log_filter_section(),
     ]);
     out
@@ -865,10 +865,22 @@ pub(crate) fn command_line_section() -> Section {
 }
 
 /// The list of drives and servers (HDIR-306), for the help pages.
-pub(crate) fn location_section() -> Section {
-    let rows: [(&str, &str); 6] = [
+pub(crate) fn location_section(leader: &Leader) -> Section {
+    // the way to the list, and the letters of its own menu (not the digits)
+    let open = leader
+        .path_text(Context::Panel, Action::Locations)
+        .unwrap_or_else(|| t("F9 메뉴", "F9 menu").to_string());
+    let own: Vec<String> = (leader.locations.items.iter())
+        .filter(|i| !i.fkey && i.node != Node::Cmd(Cmd::Action(Action::Cancel)))
+        .map(|i| i.key.to_string())
+        .collect();
+    let own = match leader.keys.first() {
+        Some(lead) if !own.is_empty() => Some(format!("{lead} {}", own.join(" "))),
+        _ => None,
+    };
+    let mut rows: Vec<(&str, &str)> = vec![
         (
-            "\\ g d",
+            open.as_str(),
             t(
                 "활성 패널의 로컬·드라이브·서버 목록 (F9 메뉴, 팔레트)",
                 "local, drives, servers of the active panel (F9, palette)",
@@ -902,14 +914,16 @@ pub(crate) fn location_section() -> Section {
                 "editor at the server's line in its file",
             ),
         ),
-        (
-            "\\ a e d o",
+    ];
+    if let Some(own) = &own {
+        rows.push((
+            own.as_str(),
             t(
                 "거르기 전이면 리더 메뉴로 같은 동작",
                 "before typing: the same from the leader menu",
             ),
-        ),
-    ];
+        ));
+    }
     pairs(t("드라이브·서버", "Drives & servers"), &rows)
 }
 
@@ -959,15 +973,19 @@ pub(crate) fn log_filter_section() -> Section {
 
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
 /// jumps and the tree search have theirs in their own sections.
-pub(crate) fn pane_section() -> Section {
+pub(crate) fn pane_section(leader: &Leader) -> Section {
+    // the filter in the menu of a log inside a tool window
+    let by_menu = leader
+        .keys
+        .first()
+        .map(|lead| format!(", {lead} f"))
+        .unwrap_or_default();
+    let log = crate::tr!(
+        "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
+        "Docker, services: log (f size; filter &{by_menu})"
+    );
     let rows: [(&str, &str); 7] = [
-        (
-            "Enter",
-            t(
-                "Docker·서비스: 로그 (f 크기, 필터 &, \\ f)",
-                "Docker, services: log (f size; filter &, \\ f)",
-            ),
-        ),
+        ("Enter", log.as_str()),
         (
             "!",
             t(
@@ -1018,21 +1036,26 @@ pub(crate) fn pane_section() -> Section {
 }
 
 /// The update check (HDIR-268), for the help page.
-pub(crate) fn update_section() -> Section {
+pub(crate) fn update_section(leader: &Leader) -> Section {
+    let way = match leader.path_text(Context::Panel, Action::Update) {
+        Some(path) => crate::tr!("{path} 또는 명령 팔레트", "{path} or the palette"),
+        None => t("명령 팔레트", "the command palette").to_string(),
+    };
+    let update = crate::tr!(
+        "업데이트: {way}(명령을 보여 주고 묻습니다).",
+        "Update: {way} (shows the command and asks)."
+    );
     let notes = [
-        (
+        t(
             "시작할 때와 6시간마다 새 버전 번호만 https로 읽습니다(보내는 정보 없음).",
             "At start and every 6 hours the newest version number is read (https).",
         ),
-        (
+        t(
             "새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
             "A newer one is told once on the status line and marked as ↑version.",
         ),
-        (
-            "업데이트: 리더 메뉴 U 또는 명령 팔레트(명령을 보여 주고 묻습니다).",
-            "Update: leader menu U or the palette (shows the command and asks).",
-        ),
-        (
+        update.as_str(),
+        t(
             "끄기: config.toml [update] check = false, HDIR_NO_UPDATE_CHECK=1",
             "Off: config.toml [update] check = false, or HDIR_NO_UPDATE_CHECK=1",
         ),
@@ -1041,13 +1064,24 @@ pub(crate) fn update_section() -> Section {
         title: t("업데이트", "Updates").to_string(),
         rows: notes
             .iter()
-            .map(|(ko, en)| Row::Note(t(ko, en).to_string()))
+            .map(|note| Row::Note(note.to_string()))
             .collect(),
     }
 }
 
 /// The fixed keys of the cleanup view (HDIR-255), for the help page.
-pub(crate) fn cleanup_section() -> Section {
+pub(crate) fn cleanup_section(leader: &Leader) -> Section {
+    let title = match leader.path_text(Context::Panel, Action::CleanDownloads) {
+        Some(path) => crate::tr!(
+            "다운로드 정리 ({path}, 명령 팔레트)",
+            "Clean up Downloads ({path}, command palette)"
+        ),
+        None => t(
+            "다운로드 정리 (명령 팔레트)",
+            "Clean up Downloads (command palette)",
+        )
+        .to_string(),
+    };
     let rows: [(&str, &str); 6] = [
         (
             "Space",
@@ -1092,13 +1126,7 @@ pub(crate) fn cleanup_section() -> Section {
             ),
         ),
     ];
-    pairs(
-        t(
-            "다운로드 정리 (\\ x j, 명령 팔레트)",
-            "Clean up Downloads (\\ x j, command palette)",
-        ),
-        &rows,
-    )
+    pairs(&title, &rows)
 }
 
 /// The fixed keys of the folder-jump popup, for the help page; `keys` open it.

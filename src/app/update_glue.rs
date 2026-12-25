@@ -210,12 +210,12 @@ impl App {
         }
     }
 
-    /// Where the action is: `\ U`, or the palette without a leader key.
+    /// Where the action is: the leader menu's way to it (`\ U`), or the palette.
     fn update_way(&self) -> String {
-        match self.settings.leader.keys.first() {
-            Some(k) => format!("{k} U"),
-            None => crate::i18n::t("명령 팔레트", "palette").into(),
-        }
+        let leader = &self.settings.leader;
+        leader
+            .path_text(Context::Panel, Action::Update)
+            .unwrap_or_else(|| crate::i18n::t("명령 팔레트", "palette").into())
     }
 
     /// The status line, once per version, when nothing else is on it.

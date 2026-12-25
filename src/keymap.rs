@@ -658,7 +658,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
 ];
 
 /// Extra single-key bindings layered on top of mdir for the vim preset.
-const VIM_PANEL: &[(Action, &[&str])] = &[
+pub(crate) const VIM_PANEL: &[(Action, &[&str])] = &[
     (A::CursorDown, &["j"]),
     (A::CursorUp, &["k"]),
     (A::Parent, &["h"]),
@@ -792,6 +792,30 @@ const VIM_LIST: &[(Action, &[&str])] = &[
     (A::End, &["G"]),
 ];
 
+/// The built-in presets `[keys] preset` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Mdir,
+    Vim,
+}
+
+impl Preset {
+    /// A preset by name, in any case.
+    pub fn parse(name: &str) -> Option<Preset> {
+        match name.to_lowercase().as_str() {
+            "mdir" => Some(Preset::Mdir),
+            "vim" => Some(Preset::Vim),
+            _ => None,
+        }
+    }
+
+    /// The preset in force for this setting: `mdir` when it is not set or
+    /// names none.
+    pub fn of(name: Option<&str>) -> Preset {
+        name.and_then(Preset::parse).unwrap_or(Preset::Mdir)
+    }
+}
+
 impl Keymap {
     /// Insert `key -> action` in `ctx`, replacing any existing binding of `key`.
     fn insert(&mut self, ctx: Context, key: KeySpec, action: Action) {
@@ -811,6 +835,7 @@ impl Keymap {
 
     /// Built-in preset by name (case-insensitive): `mdir` or `vim`.
     pub fn preset(name: &str) -> Option<Keymap> {
+        let preset = Preset::parse(name)?;
         let mut km = Keymap::default();
         km.add_table(Context::Panel, MDIR_PANEL);
         km.add_table(Context::Viewer, MDIR_VIEWER);
@@ -824,9 +849,9 @@ impl Keymap {
         km.add_table(Context::Follow, MDIR_FOLLOW);
         km.add_table(Context::Panel, PROPERTIES_KEYS);
         km.add_table(Context::Panel, GO_HOME_KEYS);
-        match name.to_lowercase().as_str() {
-            "mdir" => Some(km),
-            "vim" => {
+        match preset {
+            Preset::Mdir => Some(km),
+            Preset::Vim => {
                 km.add_table(Context::Panel, VIM_PANEL);
                 km.add_table(Context::Viewer, VIM_LIST);
                 km.add_table(Context::Menu, VIM_LIST);
@@ -840,7 +865,6 @@ impl Keymap {
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
             }
-            _ => None,
         }
     }
 

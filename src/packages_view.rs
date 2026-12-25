@@ -172,6 +172,9 @@ fn id_of(p: &Package) -> Id {
 pub struct PackagesPane {
     /// Tells this window from another one.
     serial: u64,
+    /// The leader menu's way to updating hdir, for a question that leaves
+    /// hdir out; the app keeps it current.
+    pub update_way: Option<String>,
     working: Option<Working>,
     /// Worked out and waiting for the app to ask it.
     ready: Option<Ask>,
@@ -237,6 +240,7 @@ impl PackagesPane {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let mut pane = Self {
             serial: SERIAL.fetch_add(1, AtOrd::Relaxed),
+            update_way: None,
             working: None,
             ready: None,
             said: Vec::new(),
@@ -603,11 +607,13 @@ impl PackagesPane {
         let (tx, rx) = mpsc::channel();
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let alive = Arc::clone(&self.readers);
+        let way = self.update_way.clone();
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
                 let _alive = alive;
-                let asked = work_out(&*runner, manager, verb, &change, &stop);
+                let way = way.as_deref();
+                let asked = work_out(&*runner, manager, verb, &change, &stop, way);
                 let _ = tx.send(asked.map(|ask| Ask { current, ..ask }));
             });
         match started {
