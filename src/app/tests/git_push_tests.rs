@@ -321,3 +321,41 @@ fn a_jamo_in_the_box_starts_nothing() {
         }
     }
 }
+
+/// The yes is kept for the address. (Nothing connects in here.)
+#[cfg(windows)]
+#[test]
+fn a_shared_folder_is_asked_about_once() {
+    let Some((tmp, _bare)) = with_remotes(1) else {
+        return;
+    };
+    let address = "//srv.invalid/share/x";
+    git(tmp.path(), &["config", "remote.r0.url", address]);
+    let conf = tempfile::tempdir().unwrap();
+    let mut app = open(tmp.path());
+    app.config_dir = Some(conf.path().into());
+    talk(&mut app, 'f');
+    let shown = screen(&mut app, 60, 24);
+    for text in [address, "내가 누구인지", "[ 취소 ]"] {
+        assert!(shown.contains(text), "no {text:?} in\n{shown}");
+    }
+    // Cancel is chosen
+    answer(&mut app, KeyCode::Enter);
+    assert_eq!(says(&app), "취소: 받지 않음");
+    assert!(!app.git_write.running());
+    for asked in [true, false] {
+        talk(&mut app, 'f');
+        assert_eq!(app.dialog.is_some(), asked);
+        if asked {
+            answer(&mut app, KeyCode::Char('y'));
+            answer(&mut app, KeyCode::Enter);
+        }
+        wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+        app.git_write.sign = None;
+        // (as if hdir was started again)
+        app = open(tmp.path());
+        app.config_dir = Some(conf.path().into());
+    }
+    let kept = std::fs::read_to_string(conf.path().join("git-share.toml")).unwrap();
+    assert!(kept.contains(address), "{kept}");
+}

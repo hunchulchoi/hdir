@@ -108,6 +108,8 @@ pub struct Order {
     pub push: Option<git_push::Push>,
     /// Where from, with [`Verb::Fetch`].
     pub fetch: Option<git_fetch::Fetch>,
+    /// What the user said yes to just now, to be written down.
+    pub share: Option<git_fetch::Share>,
     /// What to go on to, with [`Verb::Merge`].
     pub merge: Option<git_fetch::Merge>,
 }
@@ -150,6 +152,7 @@ impl Order {
             discard: None,
             push: None,
             fetch: None,
+            share: None,
             merge: None,
         }
     }
@@ -174,6 +177,8 @@ pub enum End {
     AskDiscard(Box<git_discard::Plan>),
     /// Ask which of these remotes.
     AskRemote(Vec<String>),
+    /// Ask whether to fetch from another computer that learns who the user is.
+    AskShare(Box<git_fetch::Share>),
     /// Ask whether this may be pushed.
     AskPush(Box<git_push::Plan>),
     Pushed(Box<git_push::Pushed>),

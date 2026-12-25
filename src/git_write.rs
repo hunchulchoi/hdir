@@ -469,7 +469,7 @@ fn prefix(path: &Path) -> Option<std::path::PrefixComponent<'_>> {
 
 /// Is `path` a `\\server\share` or the like (Windows), and not the one that
 /// `top` is on? Only looking there tells the server who the user is.
-pub(crate) fn on_another_server(path: &Path, top: &Path) -> bool {
+fn on_another_server(path: &Path, top: &Path) -> bool {
     use std::path::Prefix::{Disk, VerbatimDisk};
     let name = |p: std::path::PrefixComponent| {
         let name = p.as_os_str().to_string_lossy();
