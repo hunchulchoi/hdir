@@ -390,24 +390,25 @@ impl Acc {
     }
 }
 
-/// Make everything written so far permanent. `Ok(false)`: a cancel during it.
-/// Unless it is `Ok(true)`, no source waiting for it is deleted.
-fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
-    if acc.unflushed.is_empty() {
-        return Ok(true);
+/// The one flush of what an operation wrote ([`durable::settle`]), told to
+/// `ctl`. Returns the files it could not reach. `Err(None)`: given up for a
+/// cancel. After an `Err` what was written may not be on the disk.
+pub(crate) fn flush_written(
+    ctl: &mut dyn OpControl,
+    disk: Arc<dyn Disk>,
+    set: Unflushed,
+) -> Result<Vec<PathBuf>, Option<io::Error>> {
+    if set.is_empty() {
+        return Ok(Vec::new());
     }
-    let set = std::mem::take(&mut acc.unflushed);
     let folder = set.dirs.first().cloned();
     ctl.on_flushing(true);
-    let done = durable::settle(Arc::clone(&acc.disk.0), set, &|| ctl.is_cancelled());
+    let done = durable::settle(disk, set, &|| ctl.is_cancelled());
     ctl.on_flushing(false);
-    let done = match done {
-        Ok(Some(missed)) => {
-            note_missed(acc, missed);
-            return Ok(true);
-        }
-        Ok(None) => Ok(false),
-        Err(e) => Err(io::Error::new(
+    let error = match done {
+        Ok(Some(missed)) => return Ok(missed),
+        Ok(None) => None,
+        Err(e) => Some(io::Error::new(
             e.kind(),
             crate::tr!(
                 "디스크에 쓰지 못함: {e}",
@@ -415,10 +416,42 @@ fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
             ),
         )),
     };
-    acc.not_on_disk = true;
     if let Some(folder) = folder {
         ctl.on_line(Mark::Unsure, &folder);
     }
+    Err(error)
+}
+
+/// What to tell about the files a flush could not reach. Gone (rolled back)
+/// is nothing to tell; a file that is there, or cannot even be looked at, may
+/// not be on the disk.
+pub(crate) fn missed_warning(missed: &[PathBuf]) -> Option<String> {
+    let there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    });
+    let count = there.count();
+    (count > 0).then(|| {
+        crate::tr!(
+            "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함",
+            "{count} copies could not be opened to be written to the disk"
+        )
+    })
+}
+
+/// Make everything written so far permanent. `Ok(false)`: a cancel during it.
+/// Unless it is `Ok(true)`, no source waiting for it is deleted.
+fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
+    let set = std::mem::take(&mut acc.unflushed);
+    let done = match flush_written(ctl, Arc::clone(&acc.disk.0), set) {
+        Ok(missed) => {
+            note_missed(acc, missed);
+            return Ok(true);
+        }
+        Err(None) => Ok(false),
+        Err(Some(e)) => Err(e),
+    };
+    acc.not_on_disk = true;
     let why = crate::i18n::t(
         "복사본이 디스크에 다 써졌는지 몰라 원본을 지우지 않음",
         "source kept, the copy may not be on the disk yet",
@@ -430,20 +463,10 @@ fn flush(ctl: &mut dyn OpControl, acc: &mut Acc) -> io::Result<bool> {
     done
 }
 
-/// What a flush could not reach. Gone (rolled back) is nothing to tell; a
-/// file that is there, or cannot even be looked at, may not be on the disk.
 fn note_missed(acc: &mut Acc, missed: Vec<PathBuf>) {
-    let there = missed.iter().filter(|p| match fs::symlink_metadata(p) {
-        Ok(m) => m.is_file(),
-        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
-    });
-    let count = there.count();
-    if count > 0 {
+    if let Some(w) = missed_warning(&missed) {
         acc.not_on_disk = true;
-        acc.warnings.push(crate::tr!(
-            "복사본 {count}개를 열 수 없어 디스크에 쓰였는지 확인하지 못함",
-            "{count} copies could not be opened to be written to the disk"
-        ));
+        acc.warnings.push(w);
     }
     acc.missed.extend(missed);
 }
@@ -5176,4 +5199,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "fs_ops_flush_tests.rs"]
-mod flush_tests;
+pub(crate) mod flush_tests;

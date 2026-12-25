@@ -6,34 +6,34 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(crate) type Log = Arc<Mutex<Vec<String>>>;
 
 fn name(p: &Path) -> String {
     p.file_name().unwrap().to_string_lossy().into_owned()
 }
 
 #[derive(Default)]
-struct Recorder {
-    log: Log,
+pub(crate) struct Recorder {
+    pub(crate) log: Log,
     /// Files a batch of a move takes; 0: as many as the real one.
-    batch: usize,
-    fail: bool,
+    pub(crate) batch: usize,
+    pub(crate) fail: bool,
     /// Set this and wait to be told to stop: a flush that takes long.
-    hang: Option<Arc<AtomicBool>>,
+    pub(crate) hang: Option<Arc<AtomicBool>>,
     /// What another program does while the flush runs: after the copies,
     /// before any delete.
-    meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     /// Reported by the flush as not flushed.
-    missed: Vec<PathBuf>,
+    pub(crate) missed: Vec<PathBuf>,
     /// See [`Disk::within`]; 0: as many as the real one.
-    within: usize,
+    pub(crate) within: usize,
 }
 
 impl Recorder {
     fn say(&self, line: String) {
         self.log.lock().unwrap().push(line);
     }
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
 }

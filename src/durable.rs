@@ -224,6 +224,41 @@ fn open_to_flush(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// A file another program wrote (tar, scp, rsync), opened to be handed to
+/// [`Disk::written`]. `None`: not one that can be opened.
+#[cfg(unix)]
+pub fn open_written(path: &Path) -> io::Result<Option<File>> {
+    open_to_flush(path)
+}
+
+/// Windows flushes only what is open for writing: a read-only file loses the
+/// attribute for the moment of the open.
+#[cfg(windows)]
+pub fn open_written(path: &Path) -> io::Result<Option<File>> {
+    let open = || std::fs::OpenOptions::new().write(true).open(path);
+    let opened = match open() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let shut = std::fs::symlink_metadata(path)?.permissions();
+            if !shut.readonly() {
+                return Ok(None);
+            }
+            let mut writable = shut.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(path, writable)?;
+            let opened = open();
+            std::fs::set_permissions(path, shut)?;
+            opened
+        }
+        other => other,
+    };
+    match opened {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Flushed as it was written ([`Real::written`]), being shut to its owner.
 #[cfg(unix)]
 fn flushed_when_written(path: &Path) -> bool {

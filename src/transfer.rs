@@ -44,7 +44,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::fs_ops::{ConflictAction, OpControl, OpOutcome, OpReport, Totals};
+use crate::durable::{self, Disk, Unflushed};
+use crate::fs_ops::{
+    ConflictAction, OpControl, OpOutcome, OpReport, Totals, flush_written, missed_warning,
+};
 use crate::job::JobKind;
 use crate::platform::os_bytes;
 use crate::remote::{RemoteOs, UNSAFE_DIR, exec_argv, safe_dirs_check, sh_quote};
@@ -2920,6 +2923,7 @@ fn item(
     name: &OsString,
     ctl: &mut dyn TransferCtl,
     r: &mut OpReport,
+    incoming: &mut Received,
 ) -> Step {
     let fail = |m: String| Step::Stop(OpOutcome::Failed(format!("{}: {m}", lossy(name))));
     let src = spec.src_dir.join(name);
@@ -3142,8 +3146,28 @@ fn item(
         });
         return Step::Stop(OpOutcome::Cancelled);
     }
+    // where a download lands on this side
+    let received = match &stage {
+        Stage::Local(_, real) => Some(real.join(name)),
+        Stage::Remote(..) => None,
+    };
+    if overwrite
+        && let Stage::Local(t, _) = &stage
+        && let Err(e) = flush_staged(&*incoming.disk, &t.path().join(name), &dest)
+    {
+        r.warnings.extend(discard(stage));
+        return fail(crate::tr!(
+            "디스크에 쓰지 못함: {e}",
+            "Could not write to the disk: {e}"
+        ));
+    }
     match place(stage, name, overwrite, restore) {
-        Ok(Placed::Done(w)) => r.warnings.extend(w),
+        Ok(Placed::Done(w)) => {
+            r.warnings.extend(w);
+            if let Some(path) = &received {
+                incoming.take_in(path, ctl);
+            }
+        }
         Ok(Placed::Taken) => {
             return Step::Skipped(Some(format!("{}: {}", appeared_msg(), lossy(name))));
         }
@@ -3293,6 +3317,14 @@ fn item(
         ));
     }
     if let Side::Remote(s) = &spec.src {
+        // the server's copy goes only once this one is on the disk
+        if incoming.flush(ctl, r).is_err() {
+            return Step::Partial(crate::tr!(
+                "받은 파일이 디스크에 다 써졌는지 몰라 원본을 지우지 않음: {}",
+                "Source kept, the copy may not be on the disk yet: {}",
+                lossy(name)
+            ));
+        }
         return delete_remote_source(s, spec, name, before, ctl);
     }
     let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
@@ -3936,6 +3968,155 @@ fn try_rsync_with_bin(
     }
 }
 
+// ---- received files and the disk ----
+
+/// What a download put in place and is not yet known to be on the disk. tar,
+/// scp and rsync write without flushing.
+struct Received {
+    disk: Arc<dyn Disk>,
+    set: Unflushed,
+    missed: Vec<PathBuf>,
+    /// Why a flush of what is in `set` or before cannot be relied on.
+    broken: Option<Unsure>,
+}
+
+/// Why what was received may not be on the disk.
+#[derive(Debug, Clone)]
+enum Unsure {
+    /// Some files could not be opened to be flushed.
+    Missed,
+    /// Esc while flushing.
+    GivenUp,
+    Failed(String),
+}
+
+impl Received {
+    fn new() -> Self {
+        Received {
+            disk: durable::disk(),
+            set: Unflushed::default(),
+            missed: Vec::new(),
+            broken: None,
+        }
+    }
+
+    /// Note `path` and everything below it, now in place.
+    fn take_in(&mut self, path: &Path, ctl: &mut dyn TransferCtl) {
+        // a cancel from before does not stop it, as for the flush itself
+        let before = ctl.is_cancelled();
+        let mut todo = vec![path.to_path_buf()];
+        while let Some(p) = todo.pop() {
+            if !before && ctl.is_cancelled() {
+                self.broken = Some(Unsure::GivenUp);
+                return;
+            }
+            if let Err(e) = self.take_one(&p, &mut todo, ctl) {
+                self.broken = Some(Unsure::Failed(crate::tr!(
+                    "디스크에 쓰지 못함: {e}",
+                    "Could not write to the disk: {e}"
+                )));
+                return;
+            }
+        }
+    }
+
+    fn take_one(
+        &mut self,
+        path: &Path,
+        todo: &mut Vec<PathBuf>,
+        ctl: &mut dyn TransferCtl,
+    ) -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            self.set.folder(path);
+            for e in std::fs::read_dir(path)? {
+                todo.push(e?.path());
+            }
+        } else if meta.is_file() {
+            match durable::open_written(path)? {
+                Some(f) => {
+                    self.disk.written(&f, path)?;
+                    self.set.file(path, Some(&f), meta.len());
+                }
+                None => self.missed.push(path.to_path_buf()),
+            }
+            // one huge folder: the list does not grow without end
+            if self.set.files.len() >= self.disk.within() {
+                let set = std::mem::take(&mut self.set);
+                match flush_written(ctl, Arc::clone(&self.disk), set) {
+                    Ok(missed) => self.missed.extend(missed),
+                    Err(e) => self.broken = Some(unsure(e)),
+                }
+            }
+        } else {
+            self.set.entry(path);
+        }
+        Ok(())
+    }
+
+    /// The one flush of everything taken in since the last. `Err`: it may not
+    /// be on the disk.
+    fn flush(&mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) -> Result<(), Unsure> {
+        let set = std::mem::take(&mut self.set);
+        let done = flush_written(ctl, Arc::clone(&self.disk), set);
+        let missed = std::mem::take(&mut self.missed);
+        let why = match (self.broken.take(), done) {
+            (Some(why), _) => Some(why),
+            (None, Err(e)) => Some(unsure(e)),
+            (None, Ok(more)) => missed_warning(&[missed, more].concat()).map(|w| {
+                r.warnings.push(w);
+                Unsure::Missed
+            }),
+        };
+        let Some(why) = why else {
+            return Ok(());
+        };
+        r.not_on_disk = true;
+        if let Unsure::Failed(e) = &why {
+            r.warnings.push(e.clone());
+        }
+        Err(why)
+    }
+
+    /// [`Received::flush`] at the end of the job: a failure is how it ended.
+    fn finish(mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) {
+        match self.flush(ctl, r) {
+            Err(Unsure::Failed(e)) if !matches!(r.outcome, OpOutcome::Failed(_)) => {
+                r.outcome = OpOutcome::Failed(e);
+            }
+            Err(Unsure::GivenUp) if r.outcome == OpOutcome::Done => {
+                r.outcome = OpOutcome::Cancelled;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unsure(e: Option<std::io::Error>) -> Unsure {
+    e.map_or(Unsure::GivenUp, |e| Unsure::Failed(e.to_string()))
+}
+
+/// The staged file that is about to replace `dest` goes to the disk first: a
+/// power cut must leave the old file or the new one.
+fn flush_staged(disk: &dyn Disk, staged: &Path, dest: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(staged)?.is_file() {
+        return Ok(()); // a link: nothing but its entry
+    }
+    let f = durable::open_written(staged)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+    disk.written(&f, dest)?;
+    disk.before_replace(&f, dest)
+}
+
+/// After rsync, which renames into place itself: flush what it received.
+fn settle_rsync(dir: &Path, r: &mut OpReport, ctl: &mut dyn TransferCtl) {
+    let mut incoming = Received::new();
+    for name in r.done_sources.iter().filter_map(|s| s.file_name()) {
+        incoming.take_in(&dir.join(name), ctl);
+    }
+    incoming.finish(ctl, r);
+}
+
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     LAST_RUN_USED_RSYNC.with(|f| f.set(false));
@@ -3972,7 +4153,11 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(c) => c,
         Err(e) => return OpReport::failed(e),
     };
-    if let Some(report) = try_rsync(spec, &route, &checked, ctl) {
+    if let Some(mut report) = try_rsync(spec, &route, &checked, ctl) {
+        if matches!(spec.dst, Side::Local) {
+            let dir = checked.real.as_deref().unwrap_or(&spec.dest_dir);
+            settle_rsync(dir, &mut report, ctl);
+        }
         return report;
     }
     let Checked {
@@ -3990,6 +4175,7 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         bytes: scanned.iter().sum(),
     });
     let mut r = report(OpOutcome::Done);
+    let mut incoming = Received::new();
     for (name, &sc) in spec.names.iter().zip(&scanned) {
         if ctl.is_cancelled() {
             r.outcome = OpOutcome::Cancelled;
@@ -4006,6 +4192,7 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             name,
             ctl,
             &mut r,
+            &mut incoming,
         ) {
             Step::Done => {
                 ctl.on_line(Mark::Done, &src);
@@ -4033,6 +4220,8 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         ctl.on_progress(sc, &src);
         ctl.on_item_done(&src);
     }
+    // also after a stop: what is in place stays
+    incoming.finish(ctl, &mut r);
     r
 }
 
@@ -9137,6 +9326,123 @@ mod tests {
             "theirs kept"
         );
         assert!(sp.join("ln").exists() || fs::symlink_metadata(sp.join("ln")).is_ok());
+    }
+
+    // ---- received files and the disk (HDIR-353) ----
+
+    mod flush {
+        use super::*;
+        use crate::durable::with_disk;
+        use crate::fs_ops::flush_tests::Recorder;
+
+        fn download(kind: JobKind, f: &Arc<FakeCmd>, names: &[&str], dest: &Path) -> TransferSpec {
+            spec(
+                kind,
+                Side::Remote(session(Arc::clone(f))),
+                &p("/srv"),
+                names,
+                Side::Local,
+                dest,
+            )
+        }
+
+        #[test]
+        fn a_download_flushes_the_new_file_before_the_rename_and_once_at_the_end() {
+            let t = tempfile::tempdir().unwrap();
+            let dest = t.path().join("dest");
+            fs::create_dir(&dest).unwrap();
+            fs::write(dest.join("a"), "old").unwrap();
+            let f = host(&[], &[], "1\x001\x00");
+            let s = download(JobKind::Copy, &f, &["a", "새 파일 'x'"], &dest);
+            let disk = Arc::new(Recorder::default());
+            let mut c = Ctl::answering(&[ConflictAnswer::Overwrite]);
+            let r = with_disk(disk.clone(), || run(&s, &mut c));
+            assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 2), "{r:?}");
+            assert_eq!(
+                disk.lines(),
+                [
+                    "written a",
+                    "replace a (old)",
+                    "written a",
+                    "written 새 파일 'x'",
+                    "folders dest",
+                    "settle a,새 파일 'x'",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_download_that_cannot_be_flushed_keeps_the_old_file() {
+            let t = tempfile::tempdir().unwrap();
+            fs::write(t.path().join("a"), "old").unwrap();
+            let f = host(&[], &[], "1\x00");
+            let s = download(JobKind::Copy, &f, &["a"], t.path());
+            let disk = Arc::new(Recorder {
+                fail: true,
+                ..Recorder::default()
+            });
+            let mut c = Ctl::answering(&[ConflictAnswer::Overwrite]);
+            let r = with_disk(disk, || run(&s, &mut c));
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+            assert_eq!(fs::read(t.path().join("a")).unwrap(), b"old");
+            assert_eq!(stages_in(t.path()), 0);
+        }
+
+        fn server_source_deleted(f: &FakeCmd) -> bool {
+            f.remote_cmds().iter().any(|c| c.contains("rm -rf"))
+        }
+
+        #[test]
+        fn a_move_from_a_server_flushes_before_it_deletes_the_source() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], "1\x00");
+            let s = download(JobKind::Move, &f, &["a"], t.path());
+            let mut disk = Recorder::default();
+            let (log, seen) = (Arc::clone(&disk.log), Arc::clone(&f));
+            disk.meanwhile = Some(Box::new(move || {
+                let gone = server_source_deleted(&seen);
+                log.lock().unwrap().push(format!("source deleted: {gone}"));
+            }));
+            let disk = Arc::new(disk);
+            let r = with_disk(disk.clone(), || run(&s, &mut Ctl::new()));
+            assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 1), "{r:?}");
+            assert!(server_source_deleted(&f), "{:?}", f.remote_cmds());
+            assert_eq!(disk.lines().last().unwrap(), "source deleted: false");
+        }
+
+        #[test]
+        fn a_move_from_a_server_keeps_the_source_when_the_flush_fails() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], "1\x00");
+            let s = download(JobKind::Move, &f, &["a"], t.path());
+            let disk = Arc::new(Recorder {
+                fail: true,
+                ..Recorder::default()
+            });
+            let r = with_disk(disk, || run(&s, &mut Ctl::new()));
+            assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+            assert!(r.not_on_disk, "{r:?}");
+            assert!(!server_source_deleted(&f), "{:?}", f.remote_cmds());
+            assert_eq!(fs::read(t.path().join("a")).unwrap(), b"new");
+        }
+
+        /// rsync puts files in place itself: they are flushed afterwards.
+        #[test]
+        fn what_rsync_received_is_flushed_too() {
+            let t = tempfile::tempdir().unwrap();
+            fs::create_dir_all(t.path().join("d/sub")).unwrap();
+            fs::write(t.path().join("d/sub/x"), "1").unwrap();
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = vec![p("/srv/d")];
+            let disk = Arc::new(Recorder::default());
+            with_disk(disk.clone(), || {
+                settle_rsync(t.path(), &mut r, &mut Ctl::new())
+            });
+            let lines = disk.lines();
+            assert_eq!(lines[0], "written x");
+            assert_eq!(lines.last().unwrap(), "settle x");
+            assert!(!r.not_on_disk);
+        }
     }
 }
 
