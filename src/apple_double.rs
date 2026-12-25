@@ -157,19 +157,32 @@ pub fn partner(path: &Path) -> Option<PathBuf> {
         .then_some(p)
 }
 
-/// Whether `lost`, from reading the attributes of `src` on macOS, is only that
-/// there are none: a `._` file there refuses them (`EPERM`), and a file beside
-/// a `._` file of the user's answers "no such attribute" (`ENOATTR`).
-pub fn nothing_to_lose(mac: bool, src: &Path, lost: &MetaCopy, paired: bool) -> bool {
+/// Whether the error `errno`, from reading the attributes of `src` on macOS,
+/// only says that there are none: a `._` file there refuses them (`EPERM`), and
+/// a file beside a `._` file of the user's (`paired`) answers "no such
+/// attribute" (`ENOATTR`).
+fn says_none(mac: bool, src: &Path, errno: Option<i32>, paired: impl FnOnce() -> bool) -> bool {
     const EPERM: i32 = 1;
     const ENOATTR: i32 = 93;
-    let dot = src.file_name().and_then(owner).is_some();
-    mac && lost.lost == ["?"]
-        && match lost.err.as_ref().and_then(std::io::Error::raw_os_error) {
-            Some(EPERM) => dot,
-            Some(ENOATTR) => paired,
-            _ => false,
-        }
+    mac && match errno {
+        Some(EPERM) => src.file_name().and_then(owner).is_some(),
+        Some(ENOATTR) => paired(),
+        _ => false,
+    }
+}
+
+/// Whether `lost`, from copying the attributes of `src`, is no loss
+/// ([`says_none`]).
+pub fn nothing_to_lose(mac: bool, src: &Path, lost: &MetaCopy, paired: bool) -> bool {
+    let errno = lost.err.as_ref().and_then(io::Error::raw_os_error);
+    lost.lost == ["?"] && says_none(mac, src, errno, || paired)
+}
+
+/// Whether `e`, from listing the attributes of `src`, is no loss
+/// ([`says_none`]).
+pub fn has_none(src: &Path, e: &io::Error) -> bool {
+    let paired = || partner(src).is_some();
+    says_none(cfg!(target_os = "macos"), src, e.raw_os_error(), paired)
 }
 
 /// Clear what is no loss ([`nothing_to_lose`]).
@@ -347,5 +360,11 @@ mod tests {
         assert!(nothing_to_lose(true, y, &lost(93), true));
         assert!(!nothing_to_lose(true, y, &lost(93), false));
         assert!(!nothing_to_lose(true, y, &lost(1), true));
+        // what a walk before a move to a server goes by
+        let e = std::io::Error::from_raw_os_error;
+        assert_eq!(has_none(x, &e(1)), cfg!(target_os = "macos"));
+        for (p, errno) in [(x, 5), (x, 13), (y, 1), (y, 93)] {
+            assert!(!has_none(p, &e(errno)), "{p:?} {errno}");
+        }
     }
 }

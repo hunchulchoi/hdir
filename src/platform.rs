@@ -3892,6 +3892,8 @@ pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool)
                     }
                 }
                 Err(e) if xattr_sys::is_unsupported(&e) => {}
+                // exFAT: tar sends a `._` file as the plain file it is there
+                Err(e) if crate::apple_double::has_none(&q, &e) => {}
                 Err(_) => return true,
             }
             if m.is_dir() {
