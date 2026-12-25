@@ -8,6 +8,7 @@ use super::*;
 use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_discard::{Discarded, Plan};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
+use crate::git_fetch::{Fetched, Merged};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
 use crate::git_push::{self, Pushed};
 use crate::git_stash::{Act, Stashed};
@@ -125,6 +126,8 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Stash => t("stash를 쓰지 못함", "Stash failed"),
         Verb::Discard => t("버리지 못함", "Not discarded"),
         Verb::Push => t("push하지 못함", "Not pushed"),
+        Verb::Fetch => t("받지 못함", "Not fetched"),
+        Verb::Merge => t("합치지 못함", "Not merged"),
     }
 }
 
@@ -295,18 +298,18 @@ impl App {
         {
             commit.place = Place::Worker;
         }
-        if let Some(push) = order.push.as_mut() {
+        if order.push.is_some() || order.fetch.is_some() {
             // (whether git and ssh fail there where they would ask, or wait
             // for good, is not measured yet)
             if self.batch_login {
                 let why = t(
-                    "창 버전에서는 아직 push하지 않습니다. 터미널에서 하세요",
-                    "No push from the window version yet. Use a terminal",
+                    "창 버전에서는 아직 원격을 쓰지 않습니다. 터미널에서 하세요",
+                    "No fetch, pull or push from the window version yet. Use a terminal",
                 );
                 self.status = Some(why.into());
                 return;
             }
-            push.place = Place::Worker;
+            order.set_place(Place::Worker);
         }
         let Some(pane) = self.git.as_mut() else {
             return;
@@ -366,11 +369,15 @@ impl App {
                 yes.contains(seal) || folder.as_ref().is_some_and(kept)
             };
             let mut end = writer.carry_out(&reader, &open, order, &allowed, progress);
-            if let End::Switched(done) = &mut end {
-                let gone = shown
-                    .iter()
-                    .filter_map(|dir| crate::git_switch::missing(dir));
-                done.gone = gone.collect();
+            let gone = || {
+                let gone = shown.iter();
+                gone.filter_map(|dir| crate::git_switch::missing(dir))
+                    .collect()
+            };
+            match &mut end {
+                End::Switched(done) => done.gone = gone(),
+                End::Merged(done) => done.gone = gone(),
+                _ => {}
             }
             end
         })
@@ -436,6 +443,8 @@ impl App {
                     t("push할 것을 보는 중", "looking at what would be pushed")
                 }
                 (_, Verb::Push) => t("push하는 중", "pushing"),
+                (_, Verb::Fetch) => t("받는 중", "fetching"),
+                (_, Verb::Merge) => t("합치는 중", "merging"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -480,6 +489,8 @@ impl App {
                         Verb::Stash => t("stash하지 않음", "Stash not changed"),
                         Verb::Discard => t("버리지 않음", "Not discarded"),
                         Verb::Push => t("push하지 않음", "Not pushed"),
+                        Verb::Fetch => t("받지 않음", "Not fetched"),
+                        Verb::Merge => t("합치지 않음", "Not merged"),
                     };
                     let mut status = crate::tr!(
                         "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
@@ -493,17 +504,12 @@ impl App {
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
                 End::AskDiscard(plan) => self.ask_git_discard(order, *plan),
-                End::AskRemote(names) => self.ask_git_remote(names),
+                End::AskRemote(names) => self.ask_git_remote(order, names),
                 End::AskPush(plan) => self.ask_git_push(order, *plan),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
                 End::Form(ready) => self.open_commit_form(top, *ready),
                 End::Sign => {
-                    if let Some(commit) = order.commit.as_mut() {
-                        commit.place = Place::Terminal;
-                    }
-                    if let Some(push) = order.push.as_mut() {
-                        push.place = Place::Terminal;
-                    }
+                    order.set_place(Place::Terminal);
                     self.git_write.sign = Some((order, top));
                 }
                 _ => {}
@@ -543,12 +549,16 @@ impl App {
     ) {
         let here = self.git.as_ref().and_then(GitPane::top) == Some(&top);
         let Some(work) = self.git_work(&order).filter(|_| here) else {
-            let gone = match order.push {
-                Some(_) => t(
+            let gone = match order.verb {
+                Verb::Fetch => t(
+                    "Git 창이 바뀌어 받지 않음",
+                    "Not fetched: the Git pane is no longer there",
+                ),
+                Verb::Push => t(
                     "Git 창이 바뀌어 push하지 않음",
                     "Not pushed: the Git pane is no longer there",
                 ),
-                None => t(
+                _ => t(
                     "Git 창이 바뀌어 커밋하지 않음",
                     "Not committed: the Git pane is no longer there",
                 ),
@@ -583,9 +593,22 @@ impl App {
         });
         drop(held);
         match (outcome, end) {
-            (_, Some(end)) => {
+            (_, Some(mut end)) => {
+                if interrupted()
+                    && let End::Fetched(done) = &mut end
+                    && done.next.take().is_some()
+                {
+                    end = End::Refused(
+                        t(
+                            "멈춤: 받았지만 합치지 않음",
+                            "Stopped: fetched, but not merged",
+                        )
+                        .into(),
+                    );
+                }
                 let well = matches!(&end, End::Committed(made) if made.clean)
-                    || matches!(&end, End::Pushed(done) if done.ill.is_none());
+                    || matches!(&end, End::Pushed(done) if done.ill.is_none())
+                    || matches!(&end, End::Fetched(_));
                 let never = not_made(&order);
                 let told = self.git_write_ended(order, top, end);
                 if interrupted() {
@@ -604,7 +627,12 @@ impl App {
 
     /// `None`: there is something to ask first. Else what came of it, or
     /// `Some(None)` where a box says that.
-    fn git_write_ended(&mut self, order: Order, top: PathBuf, end: End) -> Option<Option<String>> {
+    fn git_write_ended(
+        &mut self,
+        order: Order,
+        top: PathBuf,
+        mut end: End,
+    ) -> Option<Option<String>> {
         if matches!(
             end,
             End::AskRun(_)
@@ -620,6 +648,23 @@ impl App {
             self.git_write.late = false;
             return None;
         }
+        // the second half of a pull
+        if let End::Fetched(done) = &mut end
+            && let Some(next) = done.next.take()
+        {
+            // (it is done for the repository the pane is on)
+            if self.git.as_ref().and_then(GitPane::top) == Some(&top) {
+                self.start_git_write(Order::merge(next));
+                return None;
+            }
+            end = End::Refused(
+                t(
+                    "받았지만 합치지 않음: Git 창이 바뀜",
+                    "Fetched, but not merged: the Git pane is no longer there",
+                )
+                .into(),
+            );
+        }
         let order = &order;
         if let Some(pane) = self.git.as_mut()
             && pane.top() == Some(&top)
@@ -630,21 +675,25 @@ impl App {
             }
             pane.reload();
         }
-        if matches!(order.verb, Verb::Switch | Verb::Stash | Verb::Discard)
-            && matches!(
-                end,
-                End::Switched(_)
-                    | End::Stashed(_)
-                    | End::Discarded(_)
-                    | End::Failed { .. }
-                    | End::Stopped { .. }
-                    | End::Trouble(_)
-            )
-        {
+        if matches!(
+            order.verb,
+            Verb::Switch | Verb::Stash | Verb::Discard | Verb::Merge
+        ) && matches!(
+            end,
+            End::Switched(_)
+                | End::Merged(_)
+                | End::Stashed(_)
+                | End::Discarded(_)
+                | End::Failed { .. }
+                | End::Stopped { .. }
+                | End::Trouble(_)
+        ) {
             // the files of the panels are others now, also when git gave up
             // on the way
-            if let End::Switched(done) = &end {
-                self.follow_removed(None, &done.gone);
+            match &end {
+                End::Switched(done) => self.follow_removed(None, &done.gone),
+                End::Merged(done) => self.follow_removed(None, &done.gone),
+                _ => {}
             }
             self.reload_both();
         }
@@ -660,6 +709,11 @@ impl App {
             | End::AskPush(_)
             | End::Form(_)
             | End::Sign => return None,
+            End::Fetched(done) => (fetched(&done, order), None),
+            End::Merged(done) => {
+                title = t("pull한 뒤", "After the pull");
+                with_ill(title, merged(&done), done.ill, &mut kept)
+            }
             End::Pushed(done) => {
                 title = t("push한 뒤", "After the push");
                 with_ill(title, pushed(&done), done.ill, &mut kept)
@@ -1146,17 +1200,55 @@ impl App {
         self.start_git_write(Order::switch(To::New(name)));
     }
 
-    fn ask_git_remote(&mut self, names: Vec<String>) {
-        let message = t("어느 원격으로 push할까요?", "Push to which remote?");
+    /// `m`: which of the three to do with the remote.
+    pub(super) fn ask_git_talk(&mut self) {
+        let room = self.question_width();
+        let lines = [
+            t(
+                "fetch: 받기만 함. 파일과 브랜치는 그대로",
+                "fetch: only gets what is there, no file or branch changes",
+            ),
+            t(
+                "pull: 받아서 지금 브랜치에 합침. 갈라졌으면 하지 않음",
+                "pull: gets it and goes on to it, not where both sides have commits",
+            ),
+            t(
+                "push: 보내기. 어디로 무엇을 보낼지 먼저 물음",
+                "push: sends; it asks first, with what and where to",
+            ),
+        ];
+        let message = lines
+            .iter()
+            .flat_map(|line| crate::dialog::wrap_line(line, room))
+            .collect();
+        let buttons = ["fetch(f)", "pull(l)", "push(p)", t("취소", "Cancel")];
+        let buttons: Vec<String> = buttons.map(String::from).into();
+        let title = t("원격", "Remote");
+        let dialog = Dialog::choice_with_default(title, message, buttons, 3);
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitTalk));
+    }
+
+    fn ask_git_remote(&mut self, order: Order, names: Vec<String>) {
+        let (title, message) = match order.verb {
+            Verb::Push => (
+                "push",
+                t("어느 원격으로 push할까요?", "Push to which remote?"),
+            ),
+            _ => (
+                "fetch",
+                t("어느 원격에서 받을까요?", "Fetch from which remote?"),
+            ),
+        };
         let mut buttons: Vec<String> = names
             .iter()
             .map(|name| crate::compare_view::sanitize(name))
             .collect();
         buttons.push(t("취소", "Cancel").into());
         let message = crate::dialog::wrap_line(message, self.question_width());
-        let dialog = Dialog::choice_with_default("push", message, buttons, names.len());
+        let dialog = Dialog::choice_with_default(title, message, buttons, names.len());
         self.status = None;
-        self.dialog = Some((dialog, PendingAction::GitPushTo(names)));
+        self.dialog = Some((dialog, PendingAction::GitRemote(Box::new(order), names)));
     }
 
     fn ask_git_push(&mut self, mut order: Order, plan: git_push::Plan) {
@@ -1205,6 +1297,10 @@ impl App {
             Verb::Push => t(
                 "push하면 git이 이 저장소가 정한 프로그램과 설정을 씁니다. 만든 사람을 믿을 때만 허용하세요.",
                 "The push makes git use programs and settings of this repository. Allow it only if you trust who made it.",
+            ),
+            Verb::Fetch => t(
+                "받아 올 때 git이 이 저장소가 정한 프로그램과 설정을 씁니다. 만든 사람을 믿을 때만 허용하세요.",
+                "The fetch makes git use programs and settings of this repository. Allow it only if you trust who made it.",
             ),
             _ => t(
                 "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
@@ -1363,8 +1459,12 @@ impl App {
             let asks = self.git_write.asks.take();
             let waits = self.git_write.sign.take().map(|(order, _)| order);
             // (a plan that is only read is no loss)
-            let given =
-                |order: &Order| order.commit.is_some() || order.push.is_some() && !reads(order);
+            let given = |order: &Order| {
+                order.commit.is_some()
+                    || order.fetch.is_some()
+                    || order.merge.is_some()
+                    || order.push.is_some() && !reads(order)
+            };
             let waits = waits.or(asks.map(|(order, ..)| order).filter(given));
             let never = waits.map(|order| (Some(not_made(&order).to_string()), false));
             let Some((text, well)) = last.or(never) else {
@@ -1432,6 +1532,13 @@ impl App {
                 "Stopped: it is not known whether it was pushed. Look at the remote",
             )
             .into(),
+            Some(End::Merged(done)) => {
+                let title = t("pull한 뒤", "After the pull");
+                match self.quit_ill(title, merged(&done), done.ill) {
+                    Some(text) => text,
+                    None => return true,
+                }
+            }
             Some(End::Pushed(done)) => {
                 let title = t("push한 뒤", "After the push");
                 match self.quit_ill(title, pushed(&done), done.ill) {
@@ -1447,6 +1554,12 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) => left_behind(&lock),
+            Some(End::Stopped { .. }) if job.order.merge.is_some() => t(
+                "pull이 끝나지 않음: 받았지만 합쳐졌는지는 git status와 git log로 확인하세요",
+                "The pull did not end well: it was fetched, look with git status and git log whether it was merged",
+            )
+            .into(),
+            Some(_) if job.order.merge.is_some() => not_made(&job.order).into(),
             // (it may have come after a part was done)
             Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
                 format!("{}: {}", failed_title(job.order.verb), why.text())
@@ -1550,10 +1663,49 @@ fn read_text(file: &std::path::Path) -> Result<(Draft, bool), String> {
 }
 
 fn not_made(order: &Order) -> &'static str {
-    match order.push {
-        Some(_) => t("멈춤: push하지 않음", "Stopped: nothing was pushed"),
-        None => t("멈춤: 커밋하지 않음", "Stopped: nothing was committed"),
+    match order.verb {
+        Verb::Push => t("멈춤: push하지 않음", "Stopped: nothing was pushed"),
+        Verb::Fetch => t("멈춤: 받지 않음", "Stopped: nothing was fetched"),
+        Verb::Merge => t(
+            "멈춤: 받았지만 합치지 않음",
+            "Stopped: fetched, but not merged",
+        ),
+        _ => t("멈춤: 커밋하지 않음", "Stopped: nothing was committed"),
     }
+}
+
+/// What to say of a fetch, also of a pull with nothing new.
+fn fetched(done: &Fetched, order: &Order) -> String {
+    let remote = &done.remote;
+    let pull = order.fetch.as_ref().is_some_and(|fetch| fetch.pull);
+    match done.behind {
+        Some(0) if pull => crate::tr!(
+            "이미 최신: {remote}에 새 커밋이 없음",
+            "Up to date: nothing new at {remote}"
+        ),
+        Some(0) => crate::tr!(
+            "받음: {remote} · 이 브랜치에 합칠 것 없음",
+            "Fetched: {remote} · nothing new for this branch"
+        ),
+        Some(n) => crate::tr!(
+            "받음: {remote} · 이 브랜치에 합칠 커밋 {n}개 (m에서 pull)",
+            "Fetched: {remote} · {n} new commits for this branch (m, then pull)"
+        ),
+        None => crate::tr!("받음: {remote}", "Fetched: {remote}"),
+    }
+}
+
+fn merged(done: &Merged) -> String {
+    let Merged {
+        branch,
+        name,
+        count,
+        ..
+    } = done;
+    crate::tr!(
+        "pull함: {branch} ← {name} (커밋 {count}개)",
+        "Pulled: {branch} ← {name} ({count} commits)"
+    )
 }
 
 /// What to say of a push that got somewhere.

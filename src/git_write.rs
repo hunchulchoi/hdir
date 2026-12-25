@@ -469,7 +469,7 @@ fn prefix(path: &Path) -> Option<std::path::PrefixComponent<'_>> {
 
 /// Is `path` a `\\server\share` or the like (Windows), and not the one that
 /// `top` is on? Only looking there tells the server who the user is.
-fn on_another_server(path: &Path, top: &Path) -> bool {
+pub(crate) fn on_another_server(path: &Path, top: &Path) -> bool {
     use std::path::Prefix::{Disk, VerbatimDisk};
     let name = |p: std::path::PrefixComponent| {
         let name = p.as_os_str().to_string_lossy();
@@ -754,6 +754,7 @@ fn command_in(key: &str, value: &str) -> Option<String> {
     let var = lower.rsplit('.').next().unwrap_or_default();
     Some(match (section, var) {
         ("remote", "receivepack" | "uploadpack") | ("core", "askpass") => value.into(),
+        ("remote", "vcs") => format!("git-remote-{value}"),
         // `program for domain`
         ("core", "gitproxy") => value.split(" for ").next().unwrap_or_default().into(),
         ("credential", "helper") => match value.strip_prefix('!') {
@@ -824,6 +825,13 @@ fn value_told(key: &str, value: &str, top: &Path) -> Option<String> {
     match (section, var) {
         _ if is_proxy(key) => Some(proxy_told(value).unwrap_or_else(hidden)),
         ("push", "pushoption") => Some(hidden()),
+        ("remote", "tagopt") if value == "--tags" => Some(
+            t(
+                "fetch가 원격의 태그를 모두 받음",
+                "a fetch gets all tags there",
+            )
+            .into(),
+        ),
         // no shell cuts these: all of it is the program
         ("core", "askpass" | "gitproxy") => {
             let all = command_in(key, value)?;
@@ -1322,6 +1330,12 @@ mod tests {
         for (key, value, want) in [
             ("remote.o.receivepack", "/opt/rp --k=secret", "/opt/rp"),
             ("remote.o.uploadpack", "./up", "./up (이 저장소 안)"),
+            ("remote.o.vcs", "hg", "git-remote-hg"),
+            (
+                "remote.o.tagopt",
+                "--tags",
+                "fetch가 원격의 태그를 모두 받음",
+            ),
             (
                 "credential.helper",
                 "store --file secret",
@@ -1404,6 +1418,10 @@ mod tests {
                 assert!(!out.contains(secret), "{text} -> {out}");
             }
         }
+        // a short one that is a word is not taken out of another word
+        let pass = crate::git_push::login_in("http://me:pass@p", "http://…@p".into());
+        let out = crate::git_push::without("no password (pass) at me:pass@p".into(), &pass);
+        assert_eq!(out, "no password (…) at …@p");
         // what is too short to be told from a word stays
         let plain = "remote: a table at p:1 about me";
         assert_eq!(hide(plain), plain);
