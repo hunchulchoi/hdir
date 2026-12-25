@@ -510,9 +510,9 @@ fn menukeys_a_reload_updates_the_keys_of_the_open_menu() {
     let tx = start_reload(&mut app);
     app.open_main_menu();
     press(&mut app, KeyCode::Down);
-    land(&mut app, &cfg, tx, "[keys.bind]\nsort = [\"Ctrl+J\"]\n");
+    land(&mut app, &cfg, tx, "[keys.bind]\nsort = [\"F13\"]\n");
     let sort = &menu_items(&app)[MENU_SORT];
-    assert!(sort.ends_with("(Ctrl+J)"), "{sort}");
+    assert!(sort.ends_with("(F13)"), "{sort}");
     assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1);
 }
 
@@ -551,8 +551,8 @@ fn assert_leader_labels(app: &mut App, lead: char) {
         // plain F keys reach every terminal
         (MENU_FAVORITES, "즐겨찾기 (F11)"),
         (MENU_HISTORY, "최근 경로 (F12)"),
-        // no entry of the leader menu runs it
-        (MENU_SORT, "정렬 (Ctrl+S)"),
+        // no entry runs it, but a submenu sorts
+        (MENU_SORT, "정렬 (L s)"),
     ] {
         assert_eq!(items[at], want.replace('L', &lead.to_string()));
     }
@@ -606,6 +606,28 @@ fn leaderlabels_a_plain_key_after_a_modifier_one_is_named() {
     let (_t, _cfg, mut app) = app_with_dir("[keys.bind]\nsort = [\"Ctrl+Alt+Q\", \"F13\"]\n");
     app.open_main_menu();
     assert_eq!(menu_items(&app)[MENU_SORT], "정렬 (F13)");
+}
+
+#[test]
+fn leaderlabels_sort_names_the_submenu_only_while_it_sorts() {
+    for (config, want) in [
+        ("", "정렬 (\\ s)"),
+        // gone, or something else under `s`
+        ("[keys.leader]\ns = \"none\"\n", "정렬 (Ctrl+S)"),
+        ("[keys.leader]\ns = \"view\"\n", "정렬 (Ctrl+S)"),
+        // a mixed submenu is not the sorting one
+        ("[keys.leader.s]\nv = \"view\"\n", "정렬 (Ctrl+S)"),
+        // moved elsewhere
+        (
+            "[keys.leader]\ns = \"none\"\n[keys.leader.o]\nn = \"sort_name\"\n",
+            "정렬 (\\ o)",
+        ),
+        ("[keys]\nleader_key = \"none\"\n", "정렬 (Ctrl+S)"),
+    ] {
+        let (_t, _cfg, mut app) = app_with_dir(config);
+        app.open_main_menu();
+        assert_eq!(menu_items(&app)[MENU_SORT], want, "{config}");
+    }
 }
 
 /// The headings above the open tree (not the empty gap).

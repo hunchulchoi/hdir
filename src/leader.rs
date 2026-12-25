@@ -515,6 +515,27 @@ impl Group {
         })
     }
 
+    /// The keys that reach the first submenu, nearest first, whose every
+    /// entry is a command that `only` accepts.
+    pub fn group_path(&self, only: fn(&Cmd) -> bool) -> Option<Vec<char>> {
+        self.items.iter().find_map(|item| match &item.node {
+            Node::Group(g)
+                if !g.items.is_empty()
+                    && g.items
+                        .iter()
+                        .all(|i| matches!(&i.node, Node::Cmd(c) if only(c))) =>
+            {
+                Some(vec![item.key])
+            }
+            Node::Group(g) => {
+                let mut path = g.group_path(only)?;
+                path.insert(0, item.key);
+                Some(path)
+            }
+            Node::Cmd(_) => None,
+        })
+    }
+
     fn get_mut(&mut self, c: char) -> Option<&mut Item> {
         self.items.iter_mut().find(|i| i.key == c)
     }
@@ -1153,8 +1174,13 @@ impl Leader {
 
     /// The leader key and the path under it that run `action` in `ctx`.
     pub fn path_text(&self, ctx: Context, action: Action) -> Option<String> {
-        let lead = *self.keys.first()?;
         let path = self.menu_for(ctx)?.path_to(Cmd::Action(action))?;
+        self.spoken(path)
+    }
+
+    /// The leader key and then `path`, as a label names them.
+    fn spoken(&self, path: Vec<char>) -> Option<String> {
+        let lead = *self.keys.first()?;
         let keys: Vec<String> = std::iter::once(lead)
             .chain(path)
             .map(String::from)
@@ -1162,15 +1188,28 @@ impl Leader {
         Some(keys.join(" "))
     }
 
+    /// The leader key and the path to the submenu whose entries do what
+    /// `action` opens a choice of, where it has one (sorting: `s`).
+    fn submenu_text(&self, ctx: Context, action: Action) -> Option<String> {
+        let only: fn(&Cmd) -> bool = match action {
+            Action::Sort => |c: &Cmd| matches!(c, Cmd::Sort(_) | Cmd::SortReverse),
+            _ => return None,
+        };
+        let path = self.menu_for(ctx)?.group_path(only)?;
+        self.spoken(path)
+    }
+
     /// How a label names the way to `action` (HDIR-375): its first key
     /// without Shift, Alt or Ctrl, which many terminals do not send; else
-    /// the leader menu's path if it has one; else its first key.
+    /// the leader menu's path to it, or to the submenu that does it, if it
+    /// has one; else its first key.
     pub fn label_for(&self, km: &Keymap, ctx: Context, action: Action) -> Option<String> {
         let keys = km.keys_for(ctx, action);
         if let Some(plain) = keys.iter().find(|key| key.mods.is_empty()) {
             return Some(plain.to_string());
         }
         self.path_text(ctx, action)
+            .or_else(|| self.submenu_text(ctx, action))
             .or_else(|| keys.first().map(|key| key.to_string()))
     }
 }
