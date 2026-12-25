@@ -2,7 +2,7 @@
 //! in a temp folder.
 
 use super::git_pane::{later, screen, shows, wait_for};
-use super::git_pane_writes::{done, hit, open, says};
+use super::git_pane_writes::{done, open, says};
 use super::*;
 use crate::git_run::testrepo::{commit_all, repo, write};
 use crate::gitstat::testgit::{alone, git};
