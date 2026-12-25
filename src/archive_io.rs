@@ -15,8 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::archive::{
     Index, Kind, MAX_ENTRIES, NodeKind, Plan, PlanItem, RawEntry, inner_of, list_entries,
 };
-use crate::fs_ops::{ConflictAction, OpControl, OpOutcome, OpReport};
+use crate::durable::{self, Disk, Unflushed};
+use crate::fs_ops::{
+    ConflictAction, OpControl, OpOutcome, OpReport, flush_written, missed_warning, rename_noreplace,
+};
 use crate::loader::Listing;
+use crate::platform::rename_replace;
 use crate::vfs::Vfs;
 
 /// An opened archive file: its entry list is read once (on the first
@@ -745,6 +749,52 @@ fn make_dir_safely(path: &Path) -> io::Result<()> {
     b.create(path)
 }
 
+/// Rename a new file into place without replacing anything.
+fn rename_new(part: &Path, target: &Path) -> io::Result<()> {
+    match rename_noreplace(part, target) {
+        // no such rename on this file system: a plain one where nothing is
+        Err(e)
+            if e.kind() != io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(target)
+                    .is_err_and(|m| m.kind() == io::ErrorKind::NotFound) =>
+        {
+            fs::rename(part, target)
+        }
+        done => done,
+    }
+}
+
+/// The entry of `dir` that `name` opens, unless it is spelled just so.
+fn spelling_of(dir: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(dir.join(name)).ok()?.ino()
+    };
+    let lower = |n: &std::ffi::OsStr| n.to_string_lossy().to_lowercase();
+    let want = lower(name);
+    let mut found = None;
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let n = e.file_name();
+        if n == name {
+            return None;
+        }
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::DirEntryExt;
+            // also another normalisation of the name (macOS)
+            e.ino() == ino
+        };
+        #[cfg(not(unix))]
+        let same = lower(&n) == want;
+        // another hard link of that file has another name altogether
+        if same && (found.is_none() || lower(&n) == want) {
+            found = Some(n);
+        }
+    }
+    found
+}
+
 /// Whether `target` is the archive file itself.
 fn is_archive_itself(target: &Path, archive: &Path) -> bool {
     target == archive || same_file(target, archive)
@@ -819,6 +869,13 @@ struct Extractor<'a> {
     /// Bytes written so far.
     total: u64,
     parts: u64,
+    disk: Arc<dyn Disk>,
+    /// Written and not yet known to be on the disk.
+    unflushed: Unflushed,
+    /// A flush failed, was given up or could not reach a file.
+    not_on_disk: bool,
+    /// The names in the folders where something was replaced.
+    listed: HashMap<PathBuf, HashSet<std::ffi::OsString>>,
 }
 
 impl<'a> Extractor<'a> {
@@ -850,6 +907,10 @@ impl<'a> Extractor<'a> {
             warnings: Vec::new(),
             total: 0,
             parts: 0,
+            disk: durable::disk(),
+            unflushed: Unflushed::default(),
+            not_on_disk: false,
+            listed: HashMap::new(),
         }
     }
 
@@ -886,6 +947,7 @@ impl<'a> Extractor<'a> {
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     make_dir_safely(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+                    self.unflushed.folder(&cur);
                 }
                 Err(e) => return Err(format!("{}: {e}", cur.display())),
             }
@@ -894,10 +956,11 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn make_dir(&mut self, item: &PlanItem) {
+    fn make_dir(&mut self, item: &PlanItem) -> Result<(), Stop> {
         if let Err(e) = self.ensure_dir(&item.rel) {
             self.skip(&item.rel, e);
         }
+        self.flush_if_long()
     }
 
     fn skip_link(&mut self, item: &PlanItem) {
@@ -943,7 +1006,7 @@ impl<'a> Extractor<'a> {
             );
             return Ok(());
         }
-        let mut replaces = false;
+        let mut approved = false;
         match fs::symlink_metadata(&target) {
             Ok(m) if m.is_dir() => {
                 self.skip(
@@ -956,16 +1019,12 @@ impl<'a> Extractor<'a> {
                 );
                 return Ok(());
             }
-            Ok(_) => match self.ctl.on_conflict(&target) {
-                ConflictAction::Overwrite => replaces = true,
-                ConflictAction::Skip => {
-                    self.ctl.on_line(Mark::Skipped, &target);
-                    self.skipped += 1;
-                    self.mark_bad(&item.rel);
+            Ok(_) => {
+                if !self.ask(item, &target)? {
                     return Ok(());
                 }
-                ConflictAction::Cancel => return Err(Stop::Cancelled),
-            },
+                approved = true;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 self.skip(&item.rel, format!("{}: {e}", target.display()));
@@ -1004,20 +1063,155 @@ impl<'a> Extractor<'a> {
             // what the archive says, less the umask, never writable by others
             let _ = out.set_permissions(fs::Permissions::from_mode(final_mode(item.mode, umask())));
         }
-        drop(out);
-        if replaces {
-            let _ = fs::remove_file(&target);
-        }
-        if let Err(e) = fs::rename(&part, &target) {
+        if let Err(e) = self.disk.written(&out, &target) {
+            drop(out);
             let _ = fs::remove_file(&part);
-            self.skip(&item.rel, format!("{}: {e}", target.display()));
-            return Ok(());
+            return Err(Stop::Fatal(format!("{}: {e}", target.display())));
         }
-        if replaces {
+        // Windows renames it closed; it was flushed when written
+        let held = if cfg!(windows) {
+            drop(out);
+            None
+        } else {
+            Some(out)
+        };
+        let placed = self.place(item, &part, &target, approved, held.as_ref());
+        let replaced = match placed {
+            Ok(Some(replaced)) => replaced,
+            other => {
+                let _ = fs::remove_file(&part);
+                return other.map(|_| ());
+            }
+        };
+        if replaced {
             self.overwritten += 1;
         }
+        self.unflushed.file(&target, held.as_ref(), item.size);
         self.ctl.on_file_done(&target);
+        self.flush_if_long()
+    }
+
+    /// One huge archive: the list does not grow without end.
+    fn flush_if_long(&mut self) -> Result<(), Stop> {
+        if self.unflushed.len() >= self.disk.within() {
+            self.flush()?;
+        }
         Ok(())
+    }
+
+    /// Whether the user lets what is at `target` be replaced; a no is counted.
+    fn ask(&mut self, item: &PlanItem, target: &Path) -> Result<bool, Stop> {
+        match self.ctl.on_conflict(target) {
+            ConflictAction::Overwrite => Ok(true),
+            ConflictAction::Skip => {
+                self.ctl.on_line(Mark::Skipped, target);
+                self.skipped += 1;
+                self.mark_bad(&item.rel);
+                Ok(false)
+            }
+            ConflictAction::Cancel => Err(Stop::Cancelled),
+        }
+    }
+
+    /// Rename the finished `part` to `target`. What is there is replaced only
+    /// once `approved`, and only after `data` is on the disk: a power cut or
+    /// a failed rename leaves the old file or the new one.
+    /// `Some(replaced)`: in place. `None`: skipped, and the part is left over.
+    fn place(
+        &mut self,
+        item: &PlanItem,
+        part: &Path,
+        target: &Path,
+        mut approved: bool,
+        data: Option<&File>,
+    ) -> Result<Option<bool>, Stop> {
+        let mut spelled = None;
+        let done = loop {
+            if approved {
+                spelled = self.other_spelling(target);
+                let flushed = data.map_or(Ok(()), |f| self.disk.before_replace(f, target));
+                break flushed.and_then(|()| rename_replace(part, target));
+            }
+            match rename_new(part, target) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !self.ask(item, target)? {
+                        return Ok(None);
+                    }
+                    approved = true;
+                }
+                done => break done,
+            }
+        };
+        match done {
+            Ok(()) => {
+                if let Some(old) = spelled {
+                    self.respell(&old, target);
+                }
+                Ok(Some(approved))
+            }
+            Err(e) => {
+                self.skip(&item.rel, format!("{}: {e}", target.display()));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Where names ignore case: the name `target` has on the disk, when that
+    /// is not the one asked for.
+    fn other_spelling(&mut self, target: &Path) -> Option<std::ffi::OsString> {
+        let (dir, name) = (target.parent()?, target.file_name()?);
+        let names = self.listed.entry(dir.to_path_buf()).or_insert_with(|| {
+            fs::read_dir(dir)
+                .map(|d| d.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default()
+        });
+        if names.contains(name) {
+            return None;
+        }
+        // not listed (or made since): look again
+        spelling_of(dir, name)
+    }
+
+    /// A rename over `old` keeps its spelling: give the new file the name in
+    /// the archive. One rename of the same file; if it fails the old
+    /// spelling stays.
+    fn respell(&mut self, old: &std::ffi::OsStr, target: &Path) {
+        let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+            return;
+        };
+        // never a hard link of the file that was replaced, under another name
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino = |p: &Path| fs::symlink_metadata(p).map(|m| m.ino()).ok();
+            if ino(&dir.join(old)) != ino(target) {
+                return;
+            }
+        }
+        if fs::rename(dir.join(old), target).is_ok()
+            && let Some(names) = self.listed.get_mut(dir)
+        {
+            names.remove(old);
+            names.insert(name.to_os_string());
+        }
+    }
+
+    /// Make what was written so far permanent.
+    fn flush(&mut self) -> Result<(), Stop> {
+        let set = std::mem::take(&mut self.unflushed);
+        match flush_written(self.ctl, Arc::clone(&self.disk), set) {
+            Ok(missed) => {
+                if let Some(w) = missed_warning(&missed) {
+                    self.not_on_disk = true;
+                    self.warnings.push(w);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.not_on_disk = true;
+                Err(e.map_or(Stop::Cancelled, |e| Stop::Fatal(e.to_string())))
+            }
+        }
     }
 
     fn mark_bad(&mut self, rel: &Path) {
@@ -1086,7 +1280,7 @@ impl<'a> Extractor<'a> {
                 return Err(Stop::Cancelled);
             }
             match item.kind {
-                NodeKind::Dir => self.make_dir(item),
+                NodeKind::Dir => self.make_dir(item)?,
                 NodeKind::Link => self.skip_link(item),
                 NodeKind::File if item.encrypted => self.skip_encrypted(item),
                 NodeKind::File => {
@@ -1106,7 +1300,7 @@ impl<'a> Extractor<'a> {
         let mut wanted: HashMap<usize, &PlanItem> = HashMap::new();
         for item in &plan.items {
             match item.kind {
-                NodeKind::Dir => self.make_dir(item),
+                NodeKind::Dir => self.make_dir(item)?,
                 NodeKind::Link => self.skip_link(item),
                 NodeKind::File => {
                     if let Some(o) = item.ordinal {
@@ -1199,6 +1393,9 @@ pub fn extract(
         Kind::Tar => x.tar(path, plan, false),
         Kind::TarGz => x.tar(path, plan, true),
     };
+    // also after a stop: what is in place stays
+    let flushed = x.flush();
+    let result = result.and(flushed);
     let outcome = match result {
         Ok(()) => OpOutcome::Done,
         Err(Stop::Cancelled) => OpOutcome::Cancelled,
@@ -1217,6 +1414,7 @@ pub fn extract(
     report.overwritten = x.overwritten;
     report.skipped = x.skipped;
     report.warnings = x.warnings;
+    report.not_on_disk = x.not_on_disk;
     report
 }
 
@@ -1836,13 +2034,13 @@ mod tests {
     use std::io::Write;
 
     /// What a test archive holds.
-    enum Item<'a> {
+    pub(super) enum Item<'a> {
         File(&'a str, &'a [u8]),
         Dir(&'a str),
         Link(&'a str, &'a str),
     }
 
-    fn zip_with(path: &Path, items: &[Item]) {
+    pub(super) fn zip_with(path: &Path, items: &[Item]) {
         let f = std::fs::File::create(path).unwrap();
         let mut w = zip::ZipWriter::new(f);
         let o = zip::write::SimpleFileOptions::default()
@@ -1887,18 +2085,18 @@ mod tests {
         b.into_inner().unwrap()
     }
 
-    fn tar_with(path: &Path, items: &[Item]) {
+    pub(super) fn tar_with(path: &Path, items: &[Item]) {
         std::fs::write(path, tar_bytes(items)).unwrap();
     }
 
-    fn tgz_with(path: &Path, items: &[Item]) {
+    pub(super) fn tgz_with(path: &Path, items: &[Item]) {
         let f = std::fs::File::create(path).unwrap();
         let mut e = flate2::write::GzEncoder::new(f, flate2::Compression::default());
         e.write_all(&tar_bytes(items)).unwrap();
         e.finish().unwrap();
     }
 
-    fn make(kind: Kind, path: &Path, items: &[Item]) {
+    pub(super) fn make(kind: Kind, path: &Path, items: &[Item]) {
         match kind {
             Kind::Zip => zip_with(path, items),
             Kind::Tar => tar_with(path, items),
@@ -3541,3 +3739,7 @@ mod tests {
         assert!(!cdest.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "archive_io_flush_tests.rs"]
+mod flush_tests;

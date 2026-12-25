@@ -127,6 +127,10 @@ pub enum JobEvent {
         files_done: u64,
         bytes_done: u64,
     },
+    /// See [`OpControl::on_deleting`].
+    Deleting {
+        progress: Option<(usize, usize)>,
+    },
     /// Worker is blocked until [`JobHandle::answer`] (or cancel).
     Conflict {
         dest: PathBuf,
@@ -151,6 +155,7 @@ fn superseded(ev: &JobEvent) -> Option<u64> {
     match ev {
         JobEvent::Progress { .. } => Some(0),
         JobEvent::Flushing { on, .. } => Some(1 + u64::from(*on)),
+        JobEvent::Deleting { .. } => Some(3),
         _ => None,
     }
 }
@@ -270,6 +275,10 @@ impl OpControl for Worker {
             self.current = src.to_path_buf();
             self.send_progress_throttled();
         }
+    }
+
+    fn on_deleting(&mut self, progress: Option<(usize, usize)>) {
+        let _ = self.events.send(JobEvent::Deleting { progress });
     }
 
     fn on_flushing(&mut self, on: bool) {
@@ -917,6 +926,8 @@ pub struct ProgressView {
     pub kind: JobKind,
     /// What was copied is being made permanent.
     pub flushing: bool,
+    /// See [`OpControl::on_deleting`].
+    pub deleting: Option<(usize, usize)>,
 }
 
 impl ProgressView {
@@ -929,6 +940,7 @@ impl ProgressView {
             current: None,
             kind,
             flushing: false,
+            deleting: None,
         }
     }
 
@@ -956,6 +968,7 @@ impl ProgressView {
                 self.files_done = *files_done;
                 self.bytes_done = *bytes_done;
             }
+            JobEvent::Deleting { progress } => self.deleting = *progress,
             JobEvent::Conflict { .. } | JobEvent::Large { .. } | JobEvent::Finished { .. } => {}
         }
     }
@@ -980,12 +993,18 @@ impl ProgressView {
             JobKind::Move => crate::i18n::t("이동 중", "Moving"),
             JobKind::Delete => crate::i18n::t("영구 삭제 중", "Deleting permanently"),
         };
-        let mut s = format!(
-            "{verb} {}/{} · {}%",
-            self.files_done,
-            self.files_total,
-            self.percent()
-        );
+        let mut s = match self.deleting {
+            Some((n, of)) => {
+                let verb = crate::i18n::t("서버에서 삭제 중", "Deleting on the server");
+                format!("{verb} {n}/{of}")
+            }
+            None => format!(
+                "{verb} {}/{} · {}%",
+                self.files_done,
+                self.files_total,
+                self.percent()
+            ),
+        };
         if let Some(name) = self
             .current
             .as_deref()
@@ -1051,6 +1070,25 @@ mod tests {
         v.apply(&flushing(false));
         with_lang(Lang::Ko, || {
             assert!(v.status_line().starts_with("복사 중 "))
+        });
+    }
+
+    #[test]
+    fn the_status_line_counts_the_sources_deleted_on_a_server() {
+        use crate::i18n::{Lang, with_lang};
+        let mut v = ProgressView::new(JobKind::Move);
+        v.apply(&JobEvent::Deleting {
+            progress: Some((3, 12)),
+        });
+        with_lang(Lang::Ko, || {
+            assert!(v.status_line().starts_with("서버에서 삭제 중 3/12"))
+        });
+        with_lang(Lang::En, || {
+            assert!(v.status_line().starts_with("Deleting on the server 3/12"))
+        });
+        v.apply(&JobEvent::Deleting { progress: None });
+        with_lang(Lang::Ko, || {
+            assert!(v.status_line().starts_with("이동 중 "))
         });
     }
 

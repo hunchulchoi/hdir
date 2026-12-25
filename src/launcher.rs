@@ -142,6 +142,8 @@ pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
 /// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
 /// On Windows, neither `wt.exe` nor `cmd.exe /c start` receives `dir` as an argument so
 /// `;`, `&`, `^`, `%` in folder names can never split or inject commands.
+/// (cmd runs a program of the current folder before one of the PATH: no bare
+/// name for it to look up.)
 pub fn terminal_argv(
     os: TargetOs,
     custom: Option<&str>,
