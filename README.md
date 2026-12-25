@@ -303,7 +303,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `r` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
 | 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인 새로 받기, `i` 검색, `I` 설치, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
-| Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` push, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
+| Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -800,7 +800,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 | `t`, Space, F2 | stage 넣기/빼기. 묶음 제목에서는 그 묶음 모두 (변경 목록에서만) |
 | `a`, F7 | "바뀜"의 파일 모두 stage. 추적 안 하는 파일은 넣지 않음. 브랜치 목록에서는 새 브랜치, stash 목록에서는 변경을 stash에 넣기 |
 | `c` | 커밋: stage된 것을 제목과 본문을 써서 커밋 (변경 목록에서만) |
-| `m` | push: 지금 브랜치를 원격으로 (먼저 어디로 무엇을 보낼지 보이고 물음) |
+| `m` | 원격: fetch(`f`), pull(`l`), push(`p`) 중에서 고름. push는 어디로 무엇을 보낼지 보이고 다시 물음 |
 | `u` | 브랜치 목록에서는 커서의 브랜치로 전환, stash 목록에서는 꺼내기 |
 | `d`, F8 | 변경 목록에서는 변경 버리기, stash 목록에서는 stash 버리기 (먼저 물음) |
 | `o` | 패널에서 그 파일로 가기 |
@@ -822,6 +822,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 - 브랜치 전환(`u`)은 묻지 않고 바로 합니다. 커밋하지 않은 변경은 그대로 따라가고, 덮어쓰게 되면 git이 거절하며 걸린 파일을 보입니다(강제하지 않음). 원격 브랜치에서 누르면 같은 이름의 로컬 브랜치를 만들어 따라가게 합니다. 새 브랜치(`a`)는 지금 커밋에서 시작합니다. git이 무시하는 파일도 덮어쓰지 않습니다. 저장소가 훅 폴더를 정했거나(`core.hooksPath`, husky 등) 훅이 작업 폴더 안의 파일이면 옮겨 갈 커밋의 훅이 실행될 수 있어 전환할 때마다 묻습니다. 어느 브랜치에도 없는 커밋을 떠나면 그 해시를 알립니다. 병합·rebase 등의 중간에는 전환하지 않습니다.
 - 변경 버리기(`d`)는 지금 내용을 휴지통으로 옮긴 뒤 파일을 stage된(없으면 커밋된) 내용으로 되돌립니다. 추적 안 하는 파일과 폴더는 휴지통으로 가고, 폴더 안의 git이 무시하는 파일도 함께 가므로 따로 이름을 보여 줍니다. 휴지통에 넣지 못한 파일은 되돌리지 않습니다. stage한 변경, 충돌, 하위 저장소, Windows 네트워크 드라이브의 파일은 버리지 않습니다. 저장소의 훅은 실행하지 않습니다.
 - stash에 넣을 때(`a`) 메시지를 묻고, 추적 안 하는 파일이 있으면 그것도 넣을지 묻습니다. 꺼내기(`u`)는 잘 되면 목록에서 지우고, 충돌하거나 문제가 있으면 남겨 둡니다. 바뀐 파일의 stage 구분은 돌아오지 않고("바뀜"으로 나옴, 새 파일은 stage된 채 나옴), 따로 stage해 둔 내용이 파일의 내용과 다르면 stash를 목록에 남겨 둡니다. git이 말없이 지우거나 덮어쓰는 경우(커밋된 파일의 자리에 추적 안 하는 것이 있을 때, 꺼낼 파일의 자리에 git이 무시하는 파일이 있을 때, assume-unchanged 표시)에는 넣거나 꺼내지 않고 걸린 파일을 알립니다. 버린 stash의 해시는 상태 줄에 나오고 한동안 `git stash apply <해시>`로 되살릴 수 있습니다. 안에 있는 다른 저장소는 넣지 않고 몇 개인지 알립니다. 하위 저장소를 꺼내 둔 저장소에서는 넣지 않고 터미널에서 하라고 알립니다. 훅을 묻는 규칙은 전환과 같습니다.
+- fetch는 받기만 하고 파일과 브랜치를 바꾸지 않습니다. pull은 이 브랜치가 따라가는 원격 브랜치를 받아, 여기에만 있는 커밋이 없을 때만 이어 붙입니다(fast-forward). 갈라졌거나 바꾼 파일을 덮어쓰게 되면 합치지 않고 알립니다. 여기의 브랜치나 태그를 덮어쓸 수 있는 `remote.<이름>.fetch` 설정이 있으면 받지 않습니다. `hdir-gui`에서는 아직 셋 다 되지 않습니다.
 - push는 원격 이름, 실제로 가는 주소 모두(로그인 정보는 가림), 커밋 수와 제목을 보이고 묻습니다. 기본은 취소이고 `y`가 push를 고릅니다. 창에서 본 커밋만 보내고, 묻는 사이 브랜치나 설정이 바뀌면 보내지 않습니다. hdir 화면을 잠시 내리고 git이 터미널에서 비밀번호 등을 직접 묻습니다. 강제 push, 태그, 원격 브랜치 삭제는 하지 않습니다. 원격에 여기 없는 커밋이 있거나, 따라가는 브랜치의 이름이 다르거나, 주소를 그대로 보여 줄 수 없으면 이유를 알리고 하지 않습니다. 첫 push 뒤에는 그 원격 브랜치를 따라가게 합니다. 원격이 여럿이고 정해지지 않았으면 고릅니다. `hdir-gui`에서는 아직 되지 않습니다.
 - 충돌한 파일과 하위 저장소는 stage하지 않고 이유를 알립니다. 다른 git이 쓰는 중이면(`index.lock`) 알리기만 하고 잠금 파일을 지우지 않습니다.
 - 오래 걸리면 걸린 시간과 마지막 출력을 보이고, Esc로 멈출지 묻습니다. 창을 닫아도 끝까지 갑니다. hdir를 끝내면 멈춥니다. Windows에서 멈추면 `index.lock`이 남을 수 있고, 그때는 경로를 알립니다.
@@ -835,7 +836,8 @@ Git pane (leader `\ x g`, command palette `Git`, bind `git` under `[keys.bind]`;
 
 Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same letter again goes back to the start of that list), Enter the diff of a file, the files of a commit or stash, or the history of a branch (Esc comes back), `t`, Space or F2 stage or unstage (on a heading, all below it), `a` or F7 stage every file under Changed (never untracked ones) or make a new branch or stash in their lists, `u` switch to the branch, or take out the stash, under the cursor, `d` or F8 discard the changes, or drop the stash, under the cursor (it asks), `c` commit what is staged, `m` push the branch (it asks), `o` go to the file in the panel, `e` edit (staging and `e` in the changes only), `/` filter what was read by path, subject, author, hash or name, `r` reload, `f` switches the size, `x` or Esc close (Esc first clears the filter, then goes back up a list, then closes). The same actions are in the `\` menu of the pane (`[keys.leader_git]`, where a letter of the pane is `"key_h"`); going in and the diff are Enter.
 
-- `m` shows the remote, every address it really goes to (without the login in it), and the number and subjects of the commits, and asks; Cancel is chosen, `y` picks the push. Only the commit you saw goes; if the branch or the settings changed meanwhile, nothing does. git gets the terminal and asks for passwords itself. There is no forced push, no tags and no removing of remote branches. It is refused, with the reason, when the remote has commits that are not here, the branch follows one of another name, or an address cannot be shown as it is. After a first push the branch follows the remote one. With several remotes and none set, you pick one. Not in `hdir-gui` yet.
+- `m` opens a box: fetch (`f`), pull (`l`) or push (`p`); Cancel is chosen. A fetch changes no file and no branch. A pull gets the branch that this one follows and goes on to it only as a fast-forward: where both sides have commits, or a changed file would be written over, it says so and merges nothing. Nothing is fetched where `remote.<name>.fetch` could write over branches or tags here. None of the three works in `hdir-gui` yet.
+- A push shows the remote, every address it really goes to (without the login in it), and the number and subjects of the commits, and asks; Cancel is chosen, `y` picks the push. Only the commit you saw goes; if the branch or the settings changed meanwhile, nothing does. git gets the terminal and asks for passwords itself. There is no forced push, no tags and no removing of remote branches. It is refused, with the reason, when the remote has commits that are not here, the branch follows one of another name, or an address cannot be shown as it is. After a first push the branch follows the remote one. With several remotes and none set, you pick one. Not in `hdir-gui` yet.
 - The history is read 200 commits at a time, the next as you go down. A merge is compared with its first parent. In the branches `*` is the one checked out and `+` one that another work tree uses.
 - `e` on a link that leads out of the repository shows where to and asks first, Cancel by default.
 - A file changed again after staging is listed twice. Under Staged the diff is HEAD against the staged content, under Changed the staged content against the file, for a conflict our side against the file.

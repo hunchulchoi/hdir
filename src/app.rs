@@ -426,8 +426,10 @@ pub enum PendingAction {
     GitWrite(Box<crate::git_do::Order>),
     /// Push this; the question was made for a screen of this size.
     GitPush(Box<crate::git_do::Order>, (u16, u16)),
-    /// Push to one of these remotes: it is asked about next.
-    GitPushTo(Vec<String>),
+    /// Do it with one of these remotes.
+    GitRemote(Box<crate::git_do::Order>, Vec<String>),
+    /// Fetch, pull or push.
+    GitTalk,
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -17365,15 +17367,32 @@ impl App {
             (PendingAction::GitPush(order, _), DialogResult::Chosen(0)) => {
                 self.start_git_write(*order)
             }
-            (PendingAction::GitPushTo(names), DialogResult::Chosen(i)) if i < names.len() => {
+            (PendingAction::GitRemote(mut order, names), DialogResult::Chosen(i))
+                if i < names.len() =>
+            {
                 let remote = names.into_iter().nth(i);
-                let push = crate::git_push::Push {
-                    remote,
+                match (&mut order.push, &mut order.fetch) {
+                    (Some(push), _) => push.remote = remote,
+                    (_, Some(fetch)) => fetch.remote = remote,
+                    _ => {}
+                }
+                self.start_git_write(*order);
+            }
+            (PendingAction::GitTalk, DialogResult::Chosen(i @ 0..=2)) => {
+                use crate::git_do::Order;
+                let fetch = crate::git_fetch::Fetch {
+                    pull: i == 1,
                     ..Default::default()
                 };
-                self.start_git_write(crate::git_do::Order::push(push));
+                self.start_git_write(match i {
+                    2 => Order::push(Default::default()),
+                    _ => Order::fetch(fetch),
+                });
             }
-            (PendingAction::GitPush(..) | PendingAction::GitPushTo(_), _) => {
+            (PendingAction::GitRemote(..) | PendingAction::GitTalk, _) => {
+                self.status = Some(crate::i18n::t("취소", "Cancelled").into());
+            }
+            (PendingAction::GitPush(..), _) => {
                 self.status =
                     Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
             }

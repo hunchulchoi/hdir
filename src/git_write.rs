@@ -754,6 +754,7 @@ fn command_in(key: &str, value: &str) -> Option<String> {
     let var = lower.rsplit('.').next().unwrap_or_default();
     Some(match (section, var) {
         ("remote", "receivepack" | "uploadpack") | ("core", "askpass") => value.into(),
+        ("remote", "vcs") => format!("git-remote-{value}"),
         // `program for domain`
         ("core", "gitproxy") => value.split(" for ").next().unwrap_or_default().into(),
         ("credential", "helper") => match value.strip_prefix('!') {
@@ -1322,6 +1323,7 @@ mod tests {
         for (key, value, want) in [
             ("remote.o.receivepack", "/opt/rp --k=secret", "/opt/rp"),
             ("remote.o.uploadpack", "./up", "./up (이 저장소 안)"),
+            ("remote.o.vcs", "hg", "git-remote-hg"),
             (
                 "credential.helper",
                 "store --file secret",
@@ -1404,6 +1406,10 @@ mod tests {
                 assert!(!out.contains(secret), "{text} -> {out}");
             }
         }
+        // a short one that is a word is not taken out of another word
+        let pass = crate::git_push::login_in("http://me:pass@p", "http://…@p".into());
+        let out = crate::git_push::without("no password (pass) at me:pass@p".into(), &pass);
+        assert_eq!(out, "no password (…) at …@p");
         // what is too short to be told from a word stays
         let plain = "remote: a table at p:1 about me";
         assert_eq!(hide(plain), plain);

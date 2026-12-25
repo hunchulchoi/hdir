@@ -84,7 +84,7 @@
 - ← →는 쓰지 않는다. 기본 키 설정에서 패널 포커스를 옮기는 키다. 창에서는 지금처럼 아무 일도 하지 않는다.
 - `w`를 쓰지 않는다. `\ w`는 모든 도구 창에서 작업 목록이다(#294).
 - 전환을 Enter에 두지 않는다. Enter는 어디서나 "보기"이고 작업 폴더를 바꾸지 않는다.
-- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다. push만 있는 동안(3단계 1부)은 `m`이 push의 확인 창을 바로 연다.
+- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다. `f`, `l`, `p`가 고르고 기본은 취소다.
 - 다른 창과 달리 글자를 바로 쳐서 거르지 않는다. 글자가 모두 명령이기 때문이다(cron 창과 같음).
 - 여는 키는 **`\ x g`** 다(도구 그룹에서 `g`가 비어 있음). 새 `Action::Git`(설정 이름 `git`), `Context::Git`, `[keys.leader_git]`, 팔레트 항목. 기본 키는 없다.
 
@@ -306,26 +306,30 @@
 
 | 동작 | 명령 |
 |---|---|
-| fetch | `fetch --no-recurse-submodules -- <원격>` |
-| pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only --no-squash <해시>` |
+| fetch | `fetch --no-recurse-submodules --no-prune-tags -- <원격>` |
+| pull | `fetch --no-recurse-submodules --no-prune-tags -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge -q --ff-only --no-squash --no-autostash --no-overwrite-ignore <해시>` |
 | push | `push --porcelain --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
 | 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
 - `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
 - `--no-squash`도 준다. `branch.<이름>.mergeoptions=--squash`가 있으면 `--ff-only`여도 성공으로 끝나면서 HEAD는 그대로 두고 변경만 stage했다(측정).
+- `--no-autostash`도 준다. `merge.autostash=true`면 바꾼 파일을 stash에 넣고 합친 뒤 충돌을 남겼다(측정). `--no-overwrite-ignore`가 있으면 git이 무시하는 파일도 덮어쓰지 않고 거절한다(측정). 거절은 종료 코드 1이고 파일과 HEAD는 그대로다.
+- **받는 설정이 여기 것을 덮어쓸 수 있다.** `remote.*.fetch`가 `refs/heads/*`로 받게 되어 있으면 브랜치 하나만 받아도 여기의 같은 브랜치를 덮어썼고, `refs/tags/*`로 받으면 태그를 덮어쓰고 `fetch.prune`과 함께이면 내 태그를 지웠다(측정). 그래서 `refs/remotes/` 밖에 쓰는 설정이 있으면 받지 않는다. `pruneTags`도 내 태그를 지워서 끈다(측정). `fetch.prune`은 사용자의 뜻대로 둔다.
+- pull은 받은 뒤 브랜치와 커밋이 그대로일 때만 합친다. 둘 다 새 커밋이 있으면 수를 알리고 끝낸다. `m`에서 pull을 고르면 다시 묻지 않는다(전환과 같음).
+- 합칠 때 하위 저장소는 그대로 둔다. `submodule.recurse=true`여도 하위 저장소의 훅과 필터는 실행되지 않았다(측정).
 - 이 merge도 쓰기다. clean·smudge 필터와 `post-merge`, `post-index-change`, `reference-transaction` 훅을 실행했다(측정). §5의 "첫 쓰기 전에 한 번" 묻는 대상이다.
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
 - **push는 이름이 아니라 해시로 한다.** 확인 창에서 본 커밋만 간다. 그 사이 다른 터미널에서 커밋해도 딸려 가지 않는다. 갈라진 기록은 해시로도 거절됐고 `remote.*.push=+…`가 있어도 같다(git 2.43, 2.54에서 측정).
 - `-u`는 해시와 함께 쓰면 아무 말 없이 upstream을 적지 않는다(측정). 그래서 뒤에 따로 적는다. fetch 설정이 그 브랜치를 받지 않게 되어 있으면 이것도 실패한다(측정). 그때는 알리기만 한다. push는 이미 됐다.
-- **주소만으로 이 컴퓨터에서 프로그램이 실행된다.** `remote.*.url`은 허용 목록에 있어 §5의 판정에 걸리지 않는다. 폴더 주소이면 git이 받는 쪽을 여기서 띄워 **그 저장소의 훅**을 실행한다(`core.hooksPath`도 따름, 측정). `이름::주소`는 `git-remote-이름`을 실행한다(측정). git은 방식의 대문자도 가려서 `HTTPS://`이면 `git-remote-HTTPS`를 실행한다(측정). 이런 것과 모르는 `이름://`에는 push하지 않고, 폴더이면 거기의 훅이 여기서 실행된다고 확인 창에 적는다.
+- **주소만으로 이 컴퓨터에서 프로그램이 실행된다.** `remote.*.url`은 허용 목록에 있어 §5의 판정에 걸리지 않는다. 폴더 주소이면 git이 받는 쪽을 여기서 띄워 **그 저장소의 훅**을 실행한다(`core.hooksPath`도 따름, 측정). `이름::주소`는 `git-remote-이름`을 실행한다(측정). git은 방식의 대문자도 가려서 `HTTPS://`이면 `git-remote-HTTPS`를 실행한다(측정). 이런 것과 모르는 `이름://`에는 push하지도 거기서 받지도 않고, 폴더이면 거기의 훅이 여기서 실행된다고 확인 창에 적는다.
 - 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).
 - push 전에 원격 이름, **실제로 가는 주소**, 브랜치, 커밋 수를 보이고 묻는다. push는 `url`이 아니라 `pushurl`로 가고 여러 곳일 수 있다. `remote get-url --push --all -- <원격>`(`pushInsteadOf` 포함)의 결과를 모두 보이고, fetch 주소와 다르면 다르다고 적는다. 주소의 비밀번호 부분은 가린다. 측정에서도 `pushurl`이 둘이면 두 곳 모두에 올라갔다.
 - §5의 첫 쓰기 전 확인이 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.
 
 ### 터미널 `hdir`
 
-서비스 창의 `sudo systemctl`과 같은 길(`App::run_monitor`, `wait_key_after`)이다. hdir 화면을 잠시 내리고 git이 터미널을 쓴다. 비밀번호, 키의 암호, 처음 보는 서버의 확인을 git과 ssh가 직접 묻고 hdir는 보지 않는다. 실패하면 키를 누를 때까지 화면을 남기고, 끝나면 목록을 다시 읽는다.
+서비스 창의 `sudo systemctl`과 같은 길(`App::run_monitor`, `wait_key_after`)이다. hdir 화면을 잠시 내리고 git이 터미널을 쓴다. 비밀번호, 키의 암호, 처음 보는 서버의 확인을 git과 ssh가 직접 묻고 hdir는 보지 않는다. git의 오류도 터미널에 그대로 나오므로 로그인 정보가 든 프록시 주소가 거기 보일 수 있다. hdir가 가리는 것은 결과 창과 실패 기록이다. 실패하면 키를 누를 때까지 화면을 남기고, 끝나면 목록을 다시 읽는다.
 
 ### `hdir-gui`
 

@@ -184,6 +184,7 @@ impl App {
             Outcome::AskStash(new) => self.ask_git_stash(new),
             Outcome::AskDrop(stash) => self.ask_git_drop(*stash),
             Outcome::AskStop => self.ask_git_stop(),
+            Outcome::AskTalk => self.ask_git_talk(),
         }
     }
 
