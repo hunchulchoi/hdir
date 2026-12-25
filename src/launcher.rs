@@ -153,33 +153,70 @@ fn is_network(dir: &Path) -> bool {
     }
 }
 
-/// The `terminal` of the settings on Windows. Its current folder is `dir`:
-/// where the name could be read as something else, it gets `.` instead.
-fn windows_terminal_of_user(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String> {
-    let here = Path::new(".");
+/// The options of `wt` that say how the tab opens, not what runs in it nor
+/// where; and those of them with a value after them.
+const WT_FLAGS: [&str; 13] = [
+    "nt",
+    "new-tab",
+    "sp",
+    "split-pane",
+    "-M",
+    "--maximized",
+    "-F",
+    "--fullscreen",
+    "-f",
+    "--focus",
+    "-H",
+    "-V",
+    "--suppressApplicationTitle",
+];
+const WT_VALUES: [&str; 9] = [
+    "-w",
+    "--window",
+    "-p",
+    "--profile",
+    "--title",
+    "--tabColor",
+    "--colorScheme",
+    "--pos",
+    "--size",
+];
+
+/// The `terminal` of the settings, when it is Windows Terminal: it reads a
+/// folder at the end as the command to run. (Its current folder is `dir`.)
+fn wt_of_user(cmd: &str, dir: &Path) -> Option<Result<Vec<OsString>, String>> {
     let tokens = split_cmd_tokens(cmd);
-    let Some(first) = tokens.first() else {
-        return split_program_with_dir(cmd, dir);
-    };
+    let first = tokens.first()?;
     let name = first.rsplit(['\\', '/']).next().unwrap_or(first);
     if !["wt", "wt.exe"]
         .iter()
         .any(|wt| name.eq_ignore_ascii_case(wt))
     {
-        let dir = match is_windows_shell_or_shim(first) {
-            true => here,
-            false => dir,
-        };
-        return split_program_with_dir(cmd, dir);
+        return None;
     }
-    let mut argv: Vec<OsString> = (tokens.iter())
-        .map(|tok| substitute_dir_in_token(tok, here).0)
-        .collect();
-    let says_where = |tok: &String| tok == "-d" || tok.starts_with("--startingDirectory");
-    if !tokens.iter().any(says_where) {
-        argv.extend(["-d", "."].map(OsString::from));
+    // only options of its own, and whether one of them is the folder
+    let (mut own, mut placed) = (true, false);
+    let mut rest = tokens[1..].iter().map(String::as_str);
+    while own && let Some(tok) = rest.next() {
+        let folder = ["-d", "--startingDirectory"].contains(&tok);
+        placed |= folder;
+        let valued = folder || WT_VALUES.contains(&tok);
+        own = WT_FLAGS.contains(&tok) || valued && rest.next().is_some();
     }
-    Ok(argv)
+    if own && !tokens.iter().any(|tok| tok.contains("{dir}")) {
+        let mut argv: Vec<OsString> = tokens.into_iter().map(OsString::from).collect();
+        if !placed {
+            argv.extend(["-d", "."].map(OsString::from));
+        }
+        return Some(Ok(argv));
+    }
+    // the user says where it goes, or there is a command that takes it last.
+    // A `;` is the end of a command to wt, but for `\;` (measured)
+    let dir = match dir.to_str() {
+        Some(dir) => Path::new(&dir.replace(';', r"\;")).to_path_buf(),
+        None => dir.to_path_buf(),
+    };
+    Some(split_program_with_dir(cmd, &dir))
 }
 
 /// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
@@ -194,10 +231,10 @@ pub fn terminal_argv(
     have: impl Fn(&str) -> bool,
 ) -> Result<Vec<OsString>, String> {
     if let Some(cmd) = custom.map(str::trim).filter(|s| !s.is_empty()) {
-        return match os {
-            TargetOs::Windows => windows_terminal_of_user(cmd, dir),
-            _ => split_program_with_dir(cmd, dir),
-        };
+        let wt = (os == TargetOs::Windows).then(|| wt_of_user(cmd, dir));
+        return wt
+            .flatten()
+            .unwrap_or_else(|| split_program_with_dir(cmd, dir));
     }
     match os {
         TargetOs::Mac => Ok(vec![
@@ -961,32 +998,31 @@ mod argv_tests {
         assert!(terminal_argv(TargetOs::Linux, None, dir, |_| false).is_err());
     }
 
-    /// `wt` reads a bare folder as the command to run, and a `;` in any
-    /// argument as the end of one.
+    /// `wt` reads a bare folder as the command to run, and a `;` as the end
+    /// of one.
     #[test]
-    fn a_terminal_of_the_user_on_windows_gets_no_folder_name() {
-        let dir = Path::new(r"C:\work\a;b&calc");
-        let argv = |custom: &str| terminal_argv(TargetOs::Windows, Some(custom), dir, |_| false);
+    fn windows_terminal_of_the_user_opens_in_the_folder() {
+        let argv = |custom: &str| {
+            let dir = Path::new(r"C:\a;b");
+            terminal_argv(TargetOs::Windows, Some(custom), dir, |_| false)
+        };
+        let dir = r"C:\a\;b";
         for (custom, want) in [
             ("wt.exe", &["wt.exe", "-d", "."][..]),
-            ("WT -w 0", &["WT", "-w", "0", "-d", "."]),
-            ("wt -d {dir}", &["wt", "-d", "."]),
-            ("wt nt -d {dir} pwsh", &["wt", "nt", "-d", ".", "pwsh"]),
+            (r"C:\x\WT.EXE -w 0", &[r"C:\x\WT.EXE", "-w", "0", "-d", "."]),
+            ("wt -M nt -p X", &["wt", "-M", "nt", "-p", "X", "-d", "."]),
+            ("wt -d {dir}", &["wt", "-d", dir]),
+            ("wt -d ~ -p X", &["wt", "-d", "~", "-p", "X"]),
+            // what is after a command is the command's
+            ("wt pwsh -wd {dir}", &["wt", "pwsh", "-wd", dir]),
+            ("wt wsl --cd", &["wt", "wsl", "--cd", dir]),
             (
-                "wt --startingDirectory={dir}",
-                &["wt", "--startingDirectory=."],
+                "wt -p X wsl -d U",
+                &["wt", "-p", "X", "wsl", "-d", "U", dir],
             ),
-            // (a folder of the user's own)
-            ("wt -d ~", &["wt", "-d", "~"]),
-            (
-                "cmd /c start foo {dir}",
-                &["cmd", "/c", "start", "foo", "."],
-            ),
-            ("foo.cmd", &["foo.cmd", "."]),
-            (
-                "alacritty --cwd",
-                &["alacritty", "--cwd", r"C:\work\a;b&calc"],
-            ),
+            // not ours to touch
+            ("alacritty --cwd", &["alacritty", "--cwd", r"C:\a;b"]),
+            ("cmd /k pushd {dir}", &["cmd", "/k", "pushd", r"C:\a;b"]),
         ] {
             assert_eq!(argv(custom), Ok(os_vec(want)), "{custom}");
         }
