@@ -381,6 +381,32 @@ impl Stayed {
     }
 }
 
+/// Why the source folder `src` of a merge stayed, after `e` from removing it.
+fn folder_kept(src: &Path, e: &io::Error) -> String {
+    let mut left = Named::default();
+    if e.kind() == io::ErrorKind::DirectoryNotEmpty
+        && let Ok(entries) = fs::read_dir(src)
+    {
+        let mut names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        for name in names {
+            left.add(&crate::platform::shown(Path::new(&name)));
+        }
+    }
+    let src = crate::platform::shown(src);
+    if left.count == 0 {
+        return crate::tr!(
+            "{src}: 원본 폴더를 지우지 못함: {e}",
+            "{src}: could not remove the source folder: {e}"
+        );
+    }
+    let names = left.list(Named::NAMES);
+    crate::tr!(
+        "{src}: 비어 있지 않아 원본 폴더를 남김: {names}",
+        "{src}: source folder kept, it is not empty: {names}"
+    )
+}
+
 /// A file the system writes into folders on its own.
 fn system_file(path: &Path) -> bool {
     const NAMES: [&str; 4] = [".ds_store", "._.ds_store", "thumbs.db", "desktop.ini"];
@@ -425,8 +451,8 @@ fn count_left(path: &Path, root: &Path, why: &HashMap<&Path, Why>, left: &mut St
 
 /// Delete the source `src` of a move, entry by entry: only what was copied,
 /// is still what it was, and has its copy at `dest` as it was written.
-/// Folders go by `remove_dir`, which refuses one that is not empty, so what
-/// came in or changed meanwhile stays. `Ok`: nothing of `src` stayed.
+/// Folders go by [`crate::platform::remove_empty_dir`], which refuses one that
+/// is not empty, so what came in or changed meanwhile stays. `Ok`: nothing of `src` stayed.
 fn delete_copied(
     src: &Path,
     dest: &Path,
@@ -1588,7 +1614,7 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path, ctl: &mut dyn OpControl)
 fn remove_entry(p: &Path) -> io::Result<()> {
     let remove = || {
         if is_real_dir(p) {
-            fs::remove_dir(p)
+            crate::platform::remove_empty_dir(p)
         } else {
             remove_link(p)
         }
@@ -1815,16 +1841,13 @@ fn move_one(
             if !complete || acc.top.as_ref().is_some_and(|t| acc.left.contains(t)) {
                 return Ok(Step::Partial);
             }
-            return Ok(match fs::remove_dir(src) {
+            return Ok(match crate::platform::remove_empty_dir(src) {
                 Ok(()) => {
                     acc.removed_dirs.push(src.to_path_buf());
                     Step::Done
                 }
                 Err(e) => {
-                    acc.warnings.push(format!(
-                        "{}: 빈 원본 폴더 삭제 실패: {e}",
-                        crate::platform::shown(src)
-                    ));
+                    acc.warnings.push(folder_kept(src, &e));
                     Step::Partial
                 }
             });

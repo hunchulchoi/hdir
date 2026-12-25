@@ -941,3 +941,79 @@ fn a_copy_the_flush_could_not_reach_is_named() {
         "{en}"
     );
 }
+
+// macOS's rmdir takes `._` files along when nothing else is in the folder
+#[test]
+fn a_dot_underscore_file_that_arrives_during_a_move_stays() {
+    let (_t, src, _, r) = with_lang(Lang::En, || {
+        move_folder(|src, _| {
+            fs::write(src.join("sub/._it's 한"), "theirs").unwrap();
+        })
+    });
+    partly(&r);
+    assert_eq!(tree(&src), ["sub", "sub/._it's 한"], "{r:?}");
+    assert_eq!(
+        fs::read_to_string(src.join("sub/._it's 한")).unwrap(),
+        "theirs"
+    );
+    let said = r.warnings.join("\n");
+    assert!(
+        said.contains("1 new since the copy: ") && said.contains("._it's 한"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_dot_underscore_file_changed_since_its_copy_stays() {
+    let (t, _, dst) = setup(&["d/._x", "d/f"]);
+    let src = t.path().join("src/d");
+    let from = src.clone();
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || {
+            fs::write(from.join("._x"), "rewritten, longer").unwrap();
+        })),
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = with_lang(Lang::En, || {
+        cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl)
+    });
+    partly(&r);
+    assert_eq!(tree(&src), ["._x"], "{r:?}");
+    assert_eq!(
+        fs::read_to_string(src.join("._x")).unwrap(),
+        "rewritten, longer"
+    );
+    let said = r.warnings.join("\n");
+    assert!(said.contains("1 changed since the copy: d"), "{said}");
+}
+
+#[test]
+fn a_merged_source_folder_with_a_dot_underscore_file_stays() {
+    for (lang, kept) in [
+        (Lang::Ko, "비어 있지 않아 원본 폴더를 남김: ._x"),
+        (Lang::En, "source folder kept, it is not empty: ._x"),
+    ] {
+        let (t, _, dst) = setup(&["d/f"]);
+        let src = t.path().join("src/d");
+        fs::create_dir(dst.join("d")).unwrap();
+        let from = src.clone();
+        let rec = Arc::new(Recorder {
+            meanwhile: Some(Box::new(move || {
+                fs::write(from.join("._x"), "theirs").unwrap();
+            })),
+            ..Recorder::default()
+        });
+        let mut ctl = Ctl::new(&rec, ConflictAction::Overwrite);
+        let r = with_lang(lang, || {
+            cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl)
+        });
+        assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+        assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+        assert!(r.removed_dirs.is_empty(), "{r:?}");
+        assert_eq!(tree(&src), ["._x"], "{r:?}");
+        assert_eq!(fs::read_to_string(src.join("._x")).unwrap(), "theirs");
+        let said = r.warnings.join("\n");
+        assert!(said.contains(kept), "{said}");
+    }
+}

@@ -278,6 +278,19 @@ fn names_before(paths: HashSet<PathBuf>, pairs: &Pairs) -> HashSet<PathBuf> {
     before
 }
 
+/// Why the undo of the new folder `path` did not remove it.
+fn mkdir_kept(path: &Path, e: &std::io::Error) -> String {
+    // with a cause of its own, it is one that could not be read
+    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && e.get_ref().is_none() {
+        let name = base(path);
+        return crate::tr!(
+            "되돌릴 수 없음: {name}에 내용이 있어 지우지 않음",
+            "Cannot undo: {name} is not empty, so it was not removed"
+        );
+    }
+    crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")
+}
+
 /// Outcome of [`UndoStack::apply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoApplied {
@@ -315,7 +328,7 @@ fn apply_with(
     };
     match op {
         UndoOp::Mkdir { path } => done(
-            fs::remove_dir(&path)
+            crate::platform::remove_empty_dir(&path)
                 .map(|()| {
                     crate::tr!(
                         "되돌림: 폴더 생성 취소 {}",
@@ -323,7 +336,7 @@ fn apply_with(
                         base(&path)
                     )
                 })
-                .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
+                .map_err(|e| mkdir_kept(&path, &e)),
         ),
         UndoOp::NewFile { path } => {
             // the check and the removal are two steps: another program that
@@ -1378,6 +1391,26 @@ mod tests {
         assert!(u.undo().is_err());
         assert!(d.join("x").exists());
         assert!(u.is_empty());
+    }
+
+    // macOS's rmdir takes `._` files along when nothing else is in the folder
+    #[test]
+    fn mkdir_undo_keeps_a_folder_that_holds_a_dot_underscore_file_and_says_why() {
+        use crate::i18n::{Lang, with_lang};
+        for (lang, why) in [
+            (Lang::Ko, "새 폴더에 내용이 있어 지우지 않음"),
+            (Lang::En, "새 폴더 is not empty, so it was not removed"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("새 폴더");
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("._x"), "theirs").unwrap();
+            let mut u = UndoStack::default();
+            u.push(UndoOp::Mkdir { path: d.clone() });
+            let said = with_lang(lang, || u.undo()).unwrap_err();
+            assert_eq!(fs::read_to_string(d.join("._x")).unwrap(), "theirs");
+            assert!(said.contains(why), "{said}");
+        }
     }
 
     #[test]

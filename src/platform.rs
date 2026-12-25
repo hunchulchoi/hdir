@@ -753,6 +753,30 @@ pub fn remove_link(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `rmdir`: removes the folder `path` only when nothing is in it
+/// (`DirectoryNotEmpty` otherwise, and also for one that cannot be read).
+/// It exists because macOS's own `rmdir` takes `._` files along when a folder
+/// holds nothing else; what arrives between the look and the removal can
+/// still go that way, as no call does both at once.
+pub fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    // a link or a file is left for `remove_dir` to refuse
+    if cfg!(target_os = "macos") && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let not_empty = io::ErrorKind::DirectoryNotEmpty;
+        let unread = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => e,
+            _ => io::Error::new(
+                not_empty,
+                crate::tr!("폴더를 읽을 수 없음: {e}", "cannot read the folder: {e}"),
+            ),
+        };
+        if let Some(entry) = fs::read_dir(path).map_err(unread)?.next() {
+            entry.map_err(unread)?;
+            return Err(not_empty.into());
+        }
+    }
+    fs::remove_dir(path)
+}
+
 /// Creating a symlink was refused for lack of privilege (Windows without
 /// developer mode / `SeCreateSymbolicLinkPrivilege`).
 #[cfg(unix)]
@@ -4354,5 +4378,42 @@ mod name_tests {
         assert_eq!(truncated_name(&raw, 100).as_bytes(), [0xe9; 100]);
         let raw = OsString::from_vec(vec![0x80; 150]);
         assert_eq!(truncated_name(&raw, 100).len(), 97);
+    }
+}
+
+#[cfg(test)]
+mod remove_empty_dir_tests {
+    use super::remove_empty_dir;
+    use std::{fs, io::ErrorKind};
+
+    #[test]
+    fn only_a_folder_with_nothing_in_it_is_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("it's 한");
+        let kind = |d: &std::path::Path| remove_empty_dir(d).unwrap_err().kind();
+        assert_eq!(kind(&d), ErrorKind::NotFound);
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("._x"), "1").unwrap();
+        assert_eq!(kind(&d), ErrorKind::DirectoryNotEmpty);
+        assert!(d.join("._x").exists());
+        fs::remove_file(d.join("._x")).unwrap();
+        remove_empty_dir(&d).unwrap();
+        assert!(!d.exists());
+    }
+
+    // not as root, who reads any folder
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir(&d).unwrap();
+        let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let e = remove_empty_dir(&d).unwrap_err();
+        mode(0o755);
+        assert_eq!(e.kind(), ErrorKind::DirectoryNotEmpty);
+        assert!(d.exists());
     }
 }
