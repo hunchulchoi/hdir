@@ -216,6 +216,36 @@ fn hreload_the_favorites_hint_names_the_new_leader_key() {
     assert!(hint.starts_with(';'), "{hint}");
 }
 
+/// HDIR-366: what the favorites window says itself follows the language.
+#[test]
+fn hreload_a_new_language_reaches_the_open_favorites() {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        let (_t, cfg, mut app) = app_with_dir("");
+        app.favorites.add(Path::new("/one"), Some("first"));
+        app.favorites.add(Path::new("/two"), None);
+        let tx = start_reload(&mut app);
+        app.open_favorites(0);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let before = app.menu.as_ref().unwrap().menu.clone();
+        assert_eq!(before.title, "즐겨찾기");
+        assert_eq!(before.items[0], "+ 현재 폴더 추가");
+        assert!(before.items.len() == 3 && before.cursor == 2, "{before:?}");
+        land(&mut app, &cfg, tx, "lang = \"en\"\n");
+        let after = &app.menu.as_ref().expect("still open").menu;
+        assert_eq!(after.title, "Favorites");
+        assert_eq!(after.items[0], "+ Add current folder");
+        // nothing else about the window changes
+        assert_eq!(after.items[1..], before.items[1..]);
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.rules, before.rules);
+        assert_eq!((after.keep_end, after.lead), (before.keep_end, before.lead));
+        let hint = after.hint.as_deref().expect("the leader hint");
+        assert_eq!(hint, "\\ menu");
+    });
+}
+
 #[test]
 fn hreload_an_open_leader_submenu_that_is_gone_goes_back_to_the_top() {
     let (_t, cfg, mut app) = app_with_dir("");
@@ -389,4 +419,120 @@ fn hreload_the_rebound_row_on_top_does_not_drag_the_view_along() {
     land(&mut app, &cfg, tx, REBOUND);
     let seen = shot(&mut app, 80, 14);
     assert_eq!(seen.lines().nth(2), Some(second.as_str()), "{seen}");
+}
+
+/// HDIR-365: the F9 lines that name a key, each with its action.
+const MENU_KEYED: [(usize, &str); 19] = [
+    (MENU_FAVORITES, "favorites"),
+    (MENU_HISTORY, "history"),
+    (MENU_TREE, "tree"),
+    (MENU_SORT, "sort"),
+    (MENU_FIND, "find_files"),
+    (MENU_RENAME, "multi_rename"),
+    (MENU_COMPARE, "compare_files"),
+    (MENU_DIRCMP, "compare_dirs"),
+    (MENU_QUICK, "quick_view"),
+    (MENU_FOLLOW, "follow_log"),
+    (MENU_COLUMNS, "cycle_columns"),
+    (MENU_JUMP, "file_jump"),
+    (MENU_DIRJUMP, "dir_jump"),
+    (MENU_JOBS, "job_list"),
+    (MENU_FAILURES, "failure_log"),
+    (MENU_ALIASES, "aliases"),
+    (MENU_PALETTE, "command_palette"),
+    (MENU_PURGE, "delete_permanent"),
+    (MENU_SUBSHELL, "subshell"),
+];
+
+/// Every action of [`MENU_KEYED`] bound to what `keys` says, and no leader
+/// key, so that no line has a leader path to name.
+fn menu_binds(keys: impl Fn(usize) -> String) -> String {
+    let mut text = "[keys]\nleader_key = \"none\"\n[keys.bind]\n".to_string();
+    for (n, (_, name)) in MENU_KEYED.iter().enumerate() {
+        text.push_str(&format!("{name} = {}\n", keys(n)));
+    }
+    text
+}
+
+#[test]
+fn menukeys_every_f9_line_names_the_rebound_key() {
+    let key = |n: usize| format!("Ctrl+Alt+{}", char::from(b'A' + n as u8));
+    let (_t, _cfg, mut app) = app_with_dir(&menu_binds(|n| format!("[\"{}\"]", key(n))));
+    app.open_main_menu();
+    let items = menu_items(&app);
+    let wrong: Vec<&String> = MENU_KEYED
+        .iter()
+        .enumerate()
+        .filter(|(n, (i, _))| !items[*i].ends_with(&format!("({})", key(*n))))
+        .map(|(_, (i, _))| &items[*i])
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn menukeys_an_action_without_a_key_shows_no_label() {
+    let (_t, _cfg, mut app) = app_with_dir(&menu_binds(|_| "[]".to_string()));
+    app.open_main_menu();
+    let items = menu_items(&app);
+    let wrong: Vec<&String> = MENU_KEYED
+        .iter()
+        .filter(|(i, _)| items[*i].contains('('))
+        .map(|(i, _)| &items[*i])
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn menukeys_a_line_with_two_keys_names_the_first() {
+    let (_t, _cfg, mut app) = app_with_dir(
+        "[keys]\nleader_key = \"none\"\n[keys.bind]\njob_list = [\"Alt+J\", \"Ctrl+B\"]\n",
+    );
+    app.open_main_menu();
+    let jobs = menu_items(&app)
+        .into_iter()
+        .find(|i| i.starts_with("작업 목록"))
+        .unwrap();
+    assert_eq!(jobs, "작업 목록 (Alt+J)");
+}
+
+#[test]
+fn menukeys_the_shell_line_follows_the_leader_key() {
+    let (_t, _cfg, mut app) = app_with_dir("[keys]\nleader_key = \";\"\n");
+    app.open_main_menu();
+    let shell = &menu_items(&app)[MENU_SUBSHELL];
+    assert!(shell.ends_with("(; !)"), "{shell}");
+}
+
+#[test]
+fn menukeys_a_reload_updates_the_keys_of_the_open_menu() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let tx = start_reload(&mut app);
+    app.open_main_menu();
+    press(&mut app, KeyCode::Down);
+    land(&mut app, &cfg, tx, "[keys.bind]\nsort = [\"Ctrl+J\"]\n");
+    let sort = &menu_items(&app)[MENU_SORT];
+    assert!(sort.ends_with("(Ctrl+J)"), "{sort}");
+    assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1);
+}
+
+#[test]
+fn menukeys_the_choose_program_menu_names_the_view_key_and_follows() {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        let (_t, cfg, mut app) = app_with_dir("[keys.bind]\nview = [\"Ctrl+J\"]\n");
+        press(&mut app, KeyCode::End);
+        let tx = start_reload(&mut app);
+        app.open_with_menu();
+        assert_eq!(menu_items(&app).last().unwrap(), "뷰어(Ctrl+J)");
+        press(&mut app, KeyCode::Down);
+        land(
+            &mut app,
+            &cfg,
+            tx,
+            "lang = \"en\"\n[keys.bind]\nview = []\n",
+        );
+        let open = app.menu.as_ref().expect("still open");
+        assert_eq!(open.menu.title, "Choose program");
+        assert_eq!(open.menu.items, ["System default program", "Viewer"]);
+        assert_eq!(open.menu.cursor, 1);
+    });
 }

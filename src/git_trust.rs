@@ -29,6 +29,8 @@ pub enum Kind {
     Look,
     /// Change it, with its hooks and filters.
     Write,
+    /// Fetch from this shared folder of another computer.
+    Share,
 }
 
 /// What the user's yes is for: a repository with these settings.
@@ -56,6 +58,13 @@ impl Seal {
             parts.add(hook.name.as_bytes());
             parts.add(hook.hash.as_bytes());
         }
+        parts.seal()
+    }
+
+    /// For the address of a remote, whichever repository has it.
+    pub fn of_address(address: &str) -> Seal {
+        let mut parts = Parts::new(b"hdir git trust: share");
+        parts.add(address.as_bytes());
         parts.seal()
     }
 
@@ -101,6 +110,7 @@ pub fn file(dir: &Path, kind: Kind) -> PathBuf {
     dir.join(match kind {
         Kind::Look => "git-trust.toml",
         Kind::Write => "git-write.toml",
+        Kind::Share => "git-share.toml",
     })
 }
 
@@ -114,7 +124,7 @@ struct File {
 #[derive(Deserialize)]
 struct Row {
     path: String,
-    #[serde(alias = "write")]
+    #[serde(alias = "write", alias = "share")]
     look: String,
 }
 
@@ -146,8 +156,8 @@ pub fn load(dir: &Path, kind: Kind) -> HashSet<Seal> {
     rows.into_iter().map(|r| Seal(r.look)).collect()
 }
 
-/// Remember the yes for the repository whose git folder is `own`, in place
-/// of an earlier one for it. Blocking.
+/// Remember the yes for the repository whose git folder is `own`, or for the
+/// address `own`, in place of an earlier one for it. Blocking.
 pub fn remember(dir: &Path, kind: Kind, own: &Path, seal: &Seal) -> Result<(), String> {
     let path = own.to_string_lossy().into_owned();
     let mut rows = rows(dir, kind)?;
@@ -160,6 +170,7 @@ pub fn remember(dir: &Path, kind: Kind, own: &Path, seal: &Seal) -> Result<(), S
     let (what, name) = match kind {
         Kind::Look => ("whose settings hdir may pass over in", "look"),
         Kind::Write => ("whose hooks and filters may run in a change from", "write"),
+        Kind::Share => ("on other computers that may be fetched from in", "share"),
     };
     let mut text =
         format!("# Repositories {what} the Git pane. Safe to delete:\n# it asks again.\n");
@@ -289,6 +300,16 @@ mod tests {
         // (an older hdir reads it: it is as it was)
         let after = std::fs::read_to_string(file(dir, Kind::Look)).unwrap();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_yes_for_an_address_is_for_that_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, other) = (Seal::of_address("//nas/a"), Seal::of_address("//nas/b"));
+        assert_ne!(one, other);
+        remember(tmp.path(), Kind::Share, Path::new("//nas/a"), &one).unwrap();
+        assert_eq!(load(tmp.path(), Kind::Share), HashSet::from([one]));
+        assert!(load(tmp.path(), Kind::Write).is_empty());
     }
 
     #[test]
