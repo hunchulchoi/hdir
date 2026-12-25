@@ -325,7 +325,7 @@ impl Finder {
 }
 
 /// How names are compared: exact, or the way a case-folding filesystem does.
-fn key(name: &str, fold_case: bool) -> String {
+pub(crate) fn key(name: &str, fold_case: bool) -> String {
     if fold_case {
         name.nfc().collect::<String>().to_lowercase()
     } else {
