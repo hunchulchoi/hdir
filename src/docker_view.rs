@@ -15,13 +15,13 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::docker::{Container, Op, State};
 use crate::docker_run::{ListResult, Lister, Transport, run_op};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Leader;
 use crate::ports_view::is_cursor_action;
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -607,49 +607,32 @@ pub fn matches(c: &Container, needle: &str) -> bool {
             .any(|f| f.to_lowercase().contains(needle))
 }
 
-/// The key hint for the footer, from the live keymap: spelled out where it
-/// fits in `width` columns, else closer together, then with the least
-/// useful items left out.
-/// `menu`: the leader key, when the pane has its menu.
-pub fn hint(width: usize, menu: Option<char>) -> String {
-    // most important first
-    let mut items: Vec<(String, &str)> = vec![
-        ("Esc".into(), t("닫기", "close")),
-        ("Enter".into(), t("로그", "logs")),
-        ("f".into(), t("전체", "full")),
-        ("/".into(), t("거르기", "filter")),
-        ("F4".into(), t("중지", "stop")),
-        ("F2".into(), t("시작", "start")),
-        ("F5".into(), t("재시작", "restart")),
-        ("F6".into(), t("셸", "shell")),
-        ("F8".into(), t("삭제", "rm")),
-        ("< > =".into(), t("정렬", "sort")),
-        ("r".into(), t("새로고침", "refresh")),
-    ];
-    if let Some(c) = menu {
-        items.insert(2, (c.to_string(), t("메뉴", "menu")));
-    }
-    let join = |n: usize, sep: &str, glue: &str| {
-        let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
-        // leaving comes last on the screen
-        shown.sort_by_key(|(k, _)| k == "Esc");
-        shown
-            .iter()
-            .map(|(k, what)| format!("{k}{glue}{what}"))
-            .collect::<Vec<_>>()
-            .join(sep)
+/// The key hint for the footer, as many keys as `width` columns hold. With a
+/// leader menu the F keys are named by their way in it, which every terminal
+/// sends.
+pub fn hint(width: usize, leader: Option<&Leader>) -> String {
+    let fkey = |n: u8| {
+        leader
+            .and_then(|l| l.fkey_text(Context::Docker, n))
+            .unwrap_or_else(|| format!("F{n}"))
     };
-    for n in (1..=items.len()).rev() {
-        let long = join(n, " · ", " ");
-        if long.width() <= width {
-            return long;
-        }
-        let short = join(n, " ", ":");
-        if short.width() <= width {
-            return short;
-        }
+    let mut items = vec![
+        (9, "Enter".into(), t("로그", "logs")),
+        (3, "f".into(), t("전체", "full")),
+        (2, "/".into(), t("거르기", "filter")),
+        (4, fkey(4), t("중지", "stop")),
+        (5, fkey(2), t("시작", "start")),
+        (6, fkey(5), t("재시작", "restart")),
+        (7, fkey(6), t("셸", "shell")),
+        (8, fkey(8), t("삭제", "rm")),
+        (10, "< > =".into(), t("정렬", "sort")),
+        (11, "r".into(), t("새로고침", "refresh")),
+        (0, "Esc".into(), t("닫기", "close")),
+    ];
+    if let Some(c) = leader.and_then(|l| l.keys.first()) {
+        items.insert(1, (1, c.to_string(), t("메뉴", "menu")));
     }
-    fit_width(&join(1, " ", ":"), width)
+    crate::toolwin::hint_line(&items, width, true)
 }
 
 fn cols_for(width: usize) -> (usize, usize, usize) {

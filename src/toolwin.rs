@@ -3,6 +3,7 @@
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
+use unicode_width::UnicodeWidthStr;
 
 /// Narrower than this a tool window is always the whole screen.
 pub const MODAL_MIN_WIDTH: u16 = 80;
@@ -75,6 +76,44 @@ pub fn modal_rect(area: Rect) -> Rect {
     )
 }
 
+/// One key of a window's bottom line: its rank (the lowest stays longest),
+/// the key and what it does.
+pub type HintKey<'a> = (u8, String, &'a str);
+
+/// The keys of a window's bottom line in the order of `items`, as many as
+/// `width` columns hold. One that does not fit is left out whole; the most
+/// needed is always there. `tight`: they may stand closer together.
+pub fn hint_line(items: &[HintKey], width: usize, tight: bool) -> String {
+    let join = |kept: &[usize], sep: &str, glue: &str| {
+        let kept = (0..items.len()).filter(|i| kept.contains(i));
+        kept.map(|i| format!("{}{glue}{}", items[i].1, items[i].2))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    let wide = |kept: &[usize]| join(kept, " · ", " ");
+    let close = |kept: &[usize]| {
+        if tight {
+            join(kept, " ", ":")
+        } else {
+            wide(kept)
+        }
+    };
+    let mut by_rank: Vec<usize> = (0..items.len()).collect();
+    by_rank.sort_by_key(|&i| items[i].0);
+    let mut kept: Vec<usize> = Vec::new();
+    for i in by_rank {
+        kept.push(i);
+        if kept.len() > 1 && close(&kept).width() > width {
+            kept.pop();
+        }
+    }
+    let text = wide(&kept);
+    if text.width() <= width {
+        return text;
+    }
+    close(&kept)
+}
+
 /// A key that is no text while a filter is typed ends the typing (what was
 /// typed stays applied). `true`: the press is used up by that. A function key
 /// never acts in the same press; the others go on to do their job.
@@ -109,6 +148,41 @@ fn ends_typing(code: KeyCode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys() -> Vec<HintKey<'static>> {
+        [
+            (3, "Enter", "보기"),
+            (1, "m", "원격"),
+            (2, "u", "올리기"),
+            (4, "r", "읽기"),
+            (0, "Esc", "닫기"),
+        ]
+        .map(|(rank, key, what)| (rank, key.to_string(), what))
+        .to_vec()
+    }
+
+    #[test]
+    fn toolwin_a_hint_leaves_out_whole_keys_the_least_needed_first() {
+        let keys = keys();
+        for (width, tight, want) in [
+            (
+                99,
+                true,
+                "Enter 보기 · m 원격 · u 올리기 · r 읽기 · Esc 닫기",
+            ),
+            (42, true, "Enter:보기 m:원격 u:올리기 r:읽기 Esc:닫기"),
+            // (`r` fits where Enter does not)
+            (31, true, "m:원격 u:올리기 r:읽기 Esc:닫기"),
+            (27, true, "m:원격 u:올리기 Esc:닫기"),
+            (30, false, "m 원격 · u 올리기 · Esc 닫기"),
+            (27, false, "m 원격 · r 읽기 · Esc 닫기"),
+            (3, true, "Esc:닫기"),
+            (0, false, "Esc 닫기"),
+        ] {
+            assert_eq!(hint_line(&keys, width, tight), want, "{width} {tight}");
+        }
+        assert_eq!(hint_line(&[], 10, true), "");
+    }
 
     #[test]
     fn toolwin_git_cron_and_docker_open_full_the_others_as_a_modal() {

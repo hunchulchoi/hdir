@@ -588,7 +588,7 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     // the plain keys for the two F keys
     let key = |a: Action| match (a, key(a)) {
         (Action::Delete, k) if k.is_empty() => "!".to_string(),
-        (Action::Delete, k) => format!("{k}/!"),
+        (Action::Delete, k) => format!("!/{k}"),
         (Action::View, _) => "f".to_string(),
         (_, k) => k,
     };

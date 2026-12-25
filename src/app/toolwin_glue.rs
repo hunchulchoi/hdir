@@ -360,7 +360,8 @@ impl App {
     /// The key hint of the window, `width` columns for it.
     fn tool_hint(&self, kind: Kind, width: usize) -> String {
         let km = &self.settings.keymap;
-        let menu = self.settings.leader.keys.first().copied();
+        let leader = &self.settings.leader;
+        let menu = leader.keys.first().copied();
         if self.tool_log().is_some() {
             return follow_view::hint_inside(km, width, menu);
         }
@@ -372,8 +373,8 @@ impl App {
                 let tab = self.monitor.as_ref().map(MonitorPane::tab);
                 monitor_view::hint(width, tab.unwrap_or(self.monitor_tab))
             }
-            Kind::Docker => crate::docker_view::hint(width, menu),
-            Kind::Services => crate::services_view::hint(width, menu),
+            Kind::Docker => crate::docker_view::hint(width, Some(leader)),
+            Kind::Services => crate::services_view::hint(width, Some(leader)),
             Kind::Packages => {
                 let p = self.packages.as_ref();
                 let inside = p.is_some_and(PackagesPane::details);

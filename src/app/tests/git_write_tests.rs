@@ -572,8 +572,47 @@ fn the_hint_tells_the_keys_at_every_width() {
     // on a heading there is nothing for Enter
     press(&mut app, KeyCode::Home);
     let shown = screen(&mut app, 40, 24);
-    assert!(shown.contains("t stage · Esc 닫기"), "{shown}");
+    assert!(
+        shown.contains("t stage · c 커밋 · m 원격 · Esc 닫기"),
+        "{shown}"
+    );
     assert!(!shown.contains("차이 보기"), "{shown}");
+}
+
+#[test]
+fn the_hint_has_commit_and_remote_at_every_width() {
+    use crate::i18n::{Lang, with_lang};
+    for (lang, keys) in [
+        (Lang::Ko, ["c 커밋", "m 원격", "\\ 메뉴", "Esc 닫기"]),
+        (Lang::En, ["c commit", "m remote", "\\ menu", "Esc close"]),
+    ] {
+        with_lang(lang, || {
+            let Some(tmp) = three() else { return };
+            let mut app = open(tmp.path());
+            // the window, and the whole screen
+            for _ in 0..2 {
+                for width in [60, 80, 100, 160] {
+                    for key in [KeyCode::Home, KeyCode::Down] {
+                        press(&mut app, key);
+                        for want in keys {
+                            shows(&mut app, width, 24, want);
+                        }
+                    }
+                }
+                press(&mut app, KeyCode::Char('f'));
+            }
+            // on what is staged `t` takes more room
+            press(&mut app, KeyCode::Char('a'));
+            done(&mut app);
+            press(&mut app, KeyCode::Down);
+            for want in keys {
+                shows(&mut app, 60, 24, want);
+            }
+            for want in &keys[..2] {
+                shows(&mut app, 40, 24, want);
+            }
+        });
+    }
 }
 
 /// Nothing of it is left behind when hdir is gone.
