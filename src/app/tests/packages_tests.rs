@@ -1726,6 +1726,51 @@ fn packages_a_pasted_capital_i_over_the_results_installs_nothing() {
     ask(&mut app, 'I');
 }
 
+/// A pasted leader key opens no menu whose next key would ask.
+#[test]
+fn packages_a_pasted_leader_key_opens_no_menu() {
+    for paste in ["z\\u", "zz\\d"] {
+        let (_f, shell, _t, mut app) = changing();
+        app.palette_paste_gap = Duration::from_millis(30);
+        for c in paste.chars() {
+            press(&mut app, KeyCode::Char(c));
+            after_ms(1);
+        }
+        assert!(app.leader.is_none(), "{paste}");
+        assert!(!pane(&app).checking(), "{paste}");
+        app.tick();
+        assert!(!asking(&app) && shell.log().is_empty(), "{paste}");
+    }
+}
+
+/// Only text soon after text is a paste: a key soon after an arrow held down
+/// is a person's.
+#[test]
+fn packages_a_key_soon_after_an_arrow_is_not_a_paste() {
+    let (_f, _s, _t, mut app) = changing();
+    app.palette_paste_gap = Duration::from_millis(30);
+    later();
+    press(&mut app, KeyCode::Down);
+    after_ms(1);
+    ask(&mut app, 'u');
+}
+
+/// Keys read in a burst after a slow screen, or over ssh, carry a paste on
+/// but start none.
+#[test]
+fn packages_a_burst_starts_no_paste() {
+    let (_f, _s, _t, mut app) = changing();
+    app.palette_paste_gap = Duration::from_millis(30);
+    app.palette_settle = Duration::from_millis(700);
+    later();
+    press(&mut app, KeyCode::Char('z'));
+    after_ms(300);
+    app.burst = true;
+    press(&mut app, KeyCode::Char('u'));
+    app.burst = false;
+    wait_for(&mut app, "the question", asking);
+}
+
 /// As the other text fields: AltGr makes text, and Ctrl+M is Enter.
 #[test]
 fn packages_the_search_line_takes_altgr_text_and_the_old_ctrl_chords() {

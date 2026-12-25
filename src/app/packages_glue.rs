@@ -70,6 +70,8 @@ impl App {
         let mut pane = PackagesPane::open_counted(runner, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Packages);
         self.packages = Some(pane);
+        // a key of the window before is no part of a paste into this one
+        self.packages_last_key = None;
     }
 
     /// A paste into the search line comes as keys, and only its first line is
@@ -103,26 +105,50 @@ impl App {
 
     pub(super) fn handle_packages_key(&mut self, key: KeyEvent) {
         let now = (self.mono)();
-        let last = self.packages_last_key.replace((now, false));
-        // the app's rule for keys that come as a paste
-        let pasted = last.is_some_and(|(at, _)| {
-            let since = now.saturating_duration_since(at);
-            since < self.palette_paste_gap || (self.burst && since < self.palette_settle)
+        let text = of_text(&key);
+        let last = self.packages_last_key.take();
+        // the app's rule for keys that come as a paste: text soon after text.
+        // A burst read late carries on a paste, and starts none: keys typed
+        // ahead of a slow screen, or over ssh, come in bursts too.
+        let pasted = text
+            && last.is_some_and(|l| {
+                let since = now.saturating_duration_since(l.at);
+                l.text
+                    && (since < self.palette_paste_gap
+                        || (self.burst && l.pasted && since < self.palette_settle))
+            });
+        self.packages_last_key = Some(LastKey {
+            at: now,
+            started: false,
+            text,
+            pasted,
         });
         if self.packages_paste_drops(&key, now, pasted) {
             return;
         }
-        // pasted outside a text field: it asks for no change
+        // pasted outside a text field: it asks for no change, and opens no
+        // leader menu whose next key would
+        let leader = matches!(key.code, KeyCode::Char(c) if self.settings.leader.is_leader(c));
         if pasted
-            && of_text(&key)
             && let Some(pane) = self.packages.as_mut()
             && !pane.typing()
         {
             // the key that started the check was the paste's too
-            if last.is_some_and(|(_, started)| started) {
+            let dropped = last.is_some_and(|l| l.started);
+            if dropped {
                 pane.forget_ask();
             }
-            if matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I')) {
+            let asks = matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I'));
+            if dropped || asks || leader {
+                self.status = Some(
+                    t(
+                        "붙여 넣은 글로 보고 바꾸지 않음: 직접 누르세요",
+                        "Taken as a paste, nothing changed: press the key yourself",
+                    )
+                    .into(),
+                );
+            }
+            if asks || leader {
                 return;
             }
         }
@@ -138,8 +164,11 @@ impl App {
         };
         let was_checking = pane.checking();
         let out = pane.key(key, &self.settings.keymap);
-        if !was_checking && pane.checking() {
-            self.packages_last_key = Some((now, true));
+        if !was_checking
+            && pane.checking()
+            && let Some(last) = self.packages_last_key.as_mut()
+        {
+            last.started = true;
         }
         self.packages_outcome(out);
     }
@@ -397,6 +426,16 @@ impl App {
             }
         }
     }
+}
+
+/// The last key of the packages window: when it came, whether it started a
+/// check, was text, and was taken as part of a paste.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LastKey {
+    at: Instant,
+    started: bool,
+    text: bool,
+    pasted: bool,
 }
 
 /// A line feed is Ctrl+J in raw mode.

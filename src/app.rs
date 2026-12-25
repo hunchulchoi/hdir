@@ -2388,8 +2388,8 @@ pub struct App {
     pending_packages: Option<packages_glue::PackagesJob>,
     /// The last dropped key of a paste into the package search.
     packages_pasted: Option<Instant>,
-    /// The last key of the packages window, and whether it started a check.
-    packages_last_key: Option<(Instant, bool)>,
+    /// The last key of the packages window (see `packages_glue::LastKey`).
+    packages_last_key: Option<packages_glue::LastKey>,
     /// Key presses so far: a question that arrives late does not open under
     /// someone who went on typing.
     keys_seen: u64,

@@ -2,7 +2,7 @@
 //! commands and what they print. Pure; running them is
 //! [`crate::packages_run::search`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::packages::{
     Kind, Manager, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
@@ -19,6 +19,8 @@ pub struct Found {
     pub kind: Kind,
     pub description: String,
     pub installed: bool,
+    /// apt: not installed itself, but for this other architecture (`i386`).
+    pub other_arch: Option<String>,
     pub usable: bool,
 }
 
@@ -171,6 +173,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 kind,
                 description: field(description.trim()),
                 installed: false,
+                other_arch: None,
                 usable,
             })
         })
@@ -198,18 +201,27 @@ pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
 
 /// Mark what is in `there`, the installed by their ids. apt's search names a
 /// package alone, and its installed list adds the architecture to one that is
-/// not the system's own (`libc6:i386`): that is the package installed too.
+/// not the system's own (`libc6:i386`): that one is told apart, as installed
+/// for another architecture only, and the package itself can still be.
 pub fn mark_installed(manager: Manager, found: &mut [Found], there: &HashSet<(String, Kind)>) {
-    let of_another: HashSet<(&str, Kind)> = match manager {
-        Manager::Apt => there
-            .iter()
-            .filter_map(|(id, kind)| Some((id.split_once(':')?.0, *kind)))
-            .collect(),
-        Manager::Brew | Manager::Dnf => HashSet::new(),
-    };
+    let mut others: HashMap<(&str, Kind), &str> = HashMap::new();
+    if manager == Manager::Apt {
+        for (id, kind) in there {
+            if let Some((name, arch)) = id.split_once(':') {
+                // the same one each time, of several
+                let at = others.entry((name, *kind)).or_insert(arch);
+                *at = (*at).min(arch);
+            }
+        }
+    }
     for f in found {
-        f.installed = there.contains(&(f.id.clone(), f.kind))
-            || of_another.contains(&(f.id.as_str(), f.kind));
+        f.installed = there.contains(&(f.id.clone(), f.kind));
+        f.other_arch = match f.installed {
+            true => None,
+            false => others
+                .get(&(f.id.as_str(), f.kind))
+                .map(|a| (*a).to_string()),
+        };
     }
 }
 
@@ -261,7 +273,7 @@ mod tests {
     /// Rows as `dpkg-query` prints them (see `packages::tests::DPKG`), with a
     /// package that is there only as i386.
     #[test]
-    fn apt_s_package_of_another_architecture_only_is_installed() {
+    fn apt_s_package_of_another_architecture_only_is_told_apart() {
         let list = parse_apt_installed(
             b"installed\tinstall\tdpkg\tarm64\t1.22.6ubuntu6.7\tDebian package management system\n\
 installed\tinstall\tlibwine\ti386\t9.0~repack-4build3\tWindows API implementation - library\n",
@@ -274,8 +286,16 @@ installed\tinstall\tlibwine\ti386\t9.0~repack-4build3\tWindows API implementatio
             b"libwine - Windows API implementation - library\nlibwine-dev - development files\n",
         );
         mark_installed(Manager::Apt, &mut found, &there);
-        let marked: Vec<_> = found.iter().map(|f| (f.id.as_str(), f.installed)).collect();
-        assert_eq!(marked, [("libwine", true), ("libwine-dev", false)]);
+        let marked: Vec<_> = (found.iter())
+            .map(|f| (f.id.as_str(), f.installed, f.other_arch.as_deref()))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("libwine", false, Some("i386")),
+                ("libwine-dev", false, None)
+            ]
+        );
     }
 
     fn args(m: Manager, text: &str) -> Vec<String> {
@@ -468,6 +488,7 @@ dtc.aarch64: Device Tree Compiler\n";
             kind,
             description: String::new(),
             installed: false,
+            other_arch: None,
             usable: true,
         }
     }

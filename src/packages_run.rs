@@ -1846,7 +1846,9 @@ mod tests {
                 ),
             ),
         ]);
-        assert!(look(&r, Manager::Apt, "wine").unwrap().found[0].installed);
+        let found = &look(&r, Manager::Apt, "wine").unwrap().found[0];
+        assert!(!found.installed);
+        assert_eq!(found.other_arch.as_deref(), Some("i386"));
     }
 
     #[test]
