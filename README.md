@@ -187,6 +187,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - 셸이 스스로 멈추면(`suspend -f`, `kill -STOP $$`) 다시 이어 줍니다.
 - 압축 파일 안과 찾기 목록에서는 열 수 없습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다.
 - `hdir-gui`에는 터미널이 없어 Alt+N처럼 새 터미널 창을 엽니다(서버 패널은 아직 안 됩니다).
+- Alt+N으로 여는 터미널은 `config.toml`의 `terminal`로 정합니다(`terminal = "wezterm start --cwd {dir}"`). `{dir}`이 폴더 자리이고, 없으면 끝에 붙습니다. Windows에서 `wt`, `cmd`, PowerShell, `.cmd` 파일에는 폴더 이름 대신 `.`(그 폴더에서 시작)을 넘기고, `wt`에 폴더를 적지 않으면 `-d .`을 붙입니다.
 
 ### Open a shell here
 
@@ -199,6 +200,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - A shell that stops itself (`suspend -f`, `kill -STOP $$`) is continued.
 - Not inside an archive or on a list of found files. A `cd` in the shell does not move the panel.
 - `hdir-gui` has no terminal of its own: it opens a new terminal window as Alt+N does (not yet possible for a server panel).
+- `terminal` in `config.toml` names the terminal that Alt+N opens (`terminal = "wezterm start --cwd {dir}"`). `{dir}` is where the folder goes; without it the folder comes last. On Windows `wt`, `cmd`, PowerShell and `.cmd` files get `.` for it (they start in that folder), and `wt` without a folder gets `-d .`.
 
 ## 기본 키 (`mdir` 프리셋)
 

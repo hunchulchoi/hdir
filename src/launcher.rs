@@ -139,6 +139,49 @@ pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
     ide_argv_for(TargetOs::current(), program, dir)
 }
 
+/// Opens a PowerShell in a window of its own, in the current folder of the
+/// process. (Not `Start-Process`: it reads a `[` in the folder as a pattern,
+/// and so does the new one unless it is told, measured.)
+const IN_POWERSHELL: &str = r"[Diagnostics.Process]::Start($PSHOME+'\powershell.exe','-NoExit -Command Set-Location -LiteralPath ([Environment]::CurrentDirectory)')";
+
+/// `\\server\share`, in any spelling, on every system.
+fn is_network(dir: &Path) -> bool {
+    let dir = dir.to_string_lossy().replace('/', r"\");
+    match dir.strip_prefix(r"\\?\").or(dir.strip_prefix(r"\\.\")) {
+        Some(rest) => (rest.get(..4)).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")),
+        None => dir.starts_with(r"\\"),
+    }
+}
+
+/// The `terminal` of the settings on Windows. Its current folder is `dir`:
+/// where the name could be read as something else, it gets `.` instead.
+fn windows_terminal_of_user(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    let here = Path::new(".");
+    let tokens = split_cmd_tokens(cmd);
+    let Some(first) = tokens.first() else {
+        return split_program_with_dir(cmd, dir);
+    };
+    let name = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    if !["wt", "wt.exe"]
+        .iter()
+        .any(|wt| name.eq_ignore_ascii_case(wt))
+    {
+        let dir = match is_windows_shell_or_shim(first) {
+            true => here,
+            false => dir,
+        };
+        return split_program_with_dir(cmd, dir);
+    }
+    let mut argv: Vec<OsString> = (tokens.iter())
+        .map(|tok| substitute_dir_in_token(tok, here).0)
+        .collect();
+    let says_where = |tok: &String| tok == "-d" || tok.starts_with("--startingDirectory");
+    if !tokens.iter().any(says_where) {
+        argv.extend(["-d", "."].map(OsString::from));
+    }
+    Ok(argv)
+}
+
 /// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
 /// On Windows, neither `wt.exe` nor `cmd.exe /c start` receives `dir` as an argument so
 /// `;`, `&`, `^`, `%` in folder names can never split or inject commands.
@@ -151,7 +194,10 @@ pub fn terminal_argv(
     have: impl Fn(&str) -> bool,
 ) -> Result<Vec<OsString>, String> {
     if let Some(cmd) = custom.map(str::trim).filter(|s| !s.is_empty()) {
-        return split_program_with_dir(cmd, dir);
+        return match os {
+            TargetOs::Windows => windows_terminal_of_user(cmd, dir),
+            _ => split_program_with_dir(cmd, dir),
+        };
     }
     match os {
         TargetOs::Mac => Ok(vec![
@@ -164,6 +210,9 @@ pub fn terminal_argv(
             if have("wt.exe") {
                 // (else it opens in the folder of its profile, measured)
                 Ok(["wt.exe", "-d", "."].map(OsString::from).into())
+            } else if is_network(dir) {
+                let argv = ["powershell.exe", "-NoProfile", "-Command", IN_POWERSHELL];
+                Ok(argv.map(OsString::from).into())
             } else {
                 Ok(vec![
                     OsString::from("cmd.exe"),
@@ -737,6 +786,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn find_default_ide_picks_first_installed() {
+        assert_eq!(find_default_ide(|_| true), Some("code"));
+        assert_eq!(
+            find_default_ide(|p| p == "cursor" || p == "zed"),
+            Some("cursor")
+        );
+        assert_eq!(find_default_ide(|p| p == "zed"), Some("zed"));
+        assert_eq!(find_default_ide(|p| p == "subl"), Some("subl"));
+        assert_eq!(find_default_ide(|_| false), None);
+    }
+}
+
+/// What is only put together, on every system.
+#[cfg(test)]
+mod argv_tests {
+    use super::*;
+
     fn os_vec(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
@@ -782,18 +849,6 @@ mod tests {
                 win_evil.as_os_str().to_owned()
             ])
         );
-    }
-
-    #[test]
-    fn find_default_ide_picks_first_installed() {
-        assert_eq!(find_default_ide(|_| true), Some("code"));
-        assert_eq!(
-            find_default_ide(|p| p == "cursor" || p == "zed"),
-            Some("cursor")
-        );
-        assert_eq!(find_default_ide(|p| p == "zed"), Some("zed"));
-        assert_eq!(find_default_ide(|p| p == "subl"), Some("subl"));
-        assert_eq!(find_default_ide(|_| false), None);
     }
 
     #[test]
@@ -904,5 +959,72 @@ mod tests {
             Ok(os_vec(&["xterm"]))
         );
         assert!(terminal_argv(TargetOs::Linux, None, dir, |_| false).is_err());
+    }
+
+    /// `wt` reads a bare folder as the command to run, and a `;` in any
+    /// argument as the end of one.
+    #[test]
+    fn a_terminal_of_the_user_on_windows_gets_no_folder_name() {
+        let dir = Path::new(r"C:\work\a;b&calc");
+        let argv = |custom: &str| terminal_argv(TargetOs::Windows, Some(custom), dir, |_| false);
+        for (custom, want) in [
+            ("wt.exe", &["wt.exe", "-d", "."][..]),
+            ("WT -w 0", &["WT", "-w", "0", "-d", "."]),
+            ("wt -d {dir}", &["wt", "-d", "."]),
+            ("wt nt -d {dir} pwsh", &["wt", "nt", "-d", ".", "pwsh"]),
+            (
+                "wt --startingDirectory={dir}",
+                &["wt", "--startingDirectory=."],
+            ),
+            // (a folder of the user's own)
+            ("wt -d ~", &["wt", "-d", "~"]),
+            (
+                "cmd /c start foo {dir}",
+                &["cmd", "/c", "start", "foo", "."],
+            ),
+            ("foo.cmd", &["foo.cmd", "."]),
+            (
+                "alacritty --cwd",
+                &["alacritty", "--cwd", r"C:\work\a;b&calc"],
+            ),
+        ] {
+            assert_eq!(argv(custom), Ok(os_vec(want)), "{custom}");
+        }
+        let elsewhere = terminal_argv(TargetOs::Linux, Some("wt"), Path::new("/x"), |_| false);
+        assert_eq!(elsewhere, Ok(os_vec(&["wt", "/x"])));
+    }
+
+    /// cmd refuses to be in a network folder and goes to C:\Windows.
+    #[test]
+    fn a_network_folder_opens_in_powershell() {
+        let of = |dir: &str| {
+            let argv = terminal_argv(TargetOs::Windows, None, Path::new(dir), |_| false).unwrap();
+            assert!(argv.iter().all(|a| !a.to_string_lossy().contains("share")));
+            argv[0].to_string_lossy().into_owned()
+        };
+        for dir in [r"\\nas\share\x", r"\\?\UNC\nas\share\x", "//nas/share/x"] {
+            assert_eq!(of(dir), "powershell.exe", "{dir}");
+        }
+        for dir in [r"C:\x", r"\\?\C:\x"] {
+            assert_eq!(of(dir), "cmd.exe", "{dir}");
+        }
+        let wt = terminal_argv(TargetOs::Windows, None, Path::new(r"\\nas\share"), |_| true);
+        assert_eq!(wt, Ok(os_vec(&["wt.exe", "-d", "."])));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shells_named_for_windows_are_there() {
+        let run = |argv: &[&str]| {
+            let out = Command::new(argv[0]).args(&argv[1..]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let argv = terminal_argv(TargetOs::Windows, None, Path::new(r"C:\"), |_| false).unwrap();
+        let named = run(&["cmd.exe", "/c", "echo", argv[4].to_str().unwrap()]);
+        assert!(Path::new(&named).is_file(), "{named}");
+        let shell = r"$PSHOME+'\powershell.exe'";
+        assert!(IN_POWERSHELL.contains(shell));
+        let named = run(&["powershell.exe", "-NoProfile", "-Command", shell]);
+        assert!(Path::new(&named).is_file(), "{named}");
     }
 }
