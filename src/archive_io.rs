@@ -1530,11 +1530,13 @@ fn tar_head(
 }
 
 /// Summary of a completed archive creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackReport {
     pub bytes: u64,
     pub entries: usize,
     pub skipped: usize,
+    /// Why the archive, which is there, may not be on the disk.
+    pub unsure: Option<String>,
 }
 
 /// One item collected for packing: its real path on disk and its POSIX archive name.
@@ -1954,21 +1956,17 @@ pub fn create_archive(
     set.file(dest, Some(&file), written);
     // Windows: closed before anything else opens it
     drop(file);
-    let unsure = |why: String| format!("{why} · {}", crate::job::not_on_disk_note());
-    match durable::settle(disk, set, &|| cancel.load(Ordering::Relaxed)) {
-        Ok(Some(missed)) => {
-            if let Some(w) = missed_warning(&missed) {
-                return Err(unsure(w));
-            }
-        }
-        // the archive is there: not to be told as cancelled
-        Ok(None) => return Err(unsure(crate::i18n::t("취소됨", "Cancelled").into())),
-        Err(e) => return Err(unsure(unwritten(e))),
-    }
+    // the archive is in place: neither a failure nor a cancel from here on
+    let unsure = match durable::settle(disk, set, &|| cancel.load(Ordering::Relaxed)) {
+        Ok(Some(missed)) => missed_warning(&missed),
+        Ok(None) => Some(crate::job::not_on_disk_note().to_string()),
+        Err(e) => Some(unwritten(e)),
+    };
     Ok(Some(PackReport {
         bytes: written,
         entries,
         skipped,
+        unsure,
     }))
 }
 

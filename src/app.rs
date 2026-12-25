@@ -122,7 +122,13 @@ fn pack_ending(
             let size = crate::ui::human_size(report.bytes);
             let entries = report.entries;
             let skipped = report.skipped;
-            if skipped > 0 {
+            if let Some(why) = report.unsure {
+                let m = crate::tr!(
+                    "압축 파일은 만들었지만 아직 디스크에 없을 수 있음: {name} ({why})",
+                    "The archive is there but may not be on the disk yet: {name} ({why})"
+                );
+                (tasks::State::Partial, m)
+            } else if skipped > 0 {
                 let m = crate::tr!(
                     "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
                     "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
@@ -46124,6 +46130,7 @@ mod tests {
                 bytes: 1,
                 entries: 1,
                 skipped,
+                unsure: None,
             })
         }
 
@@ -46151,6 +46158,18 @@ mod tests {
                 );
                 assert!(!line.contains('→'), "{line}");
             }
+        }
+
+        #[test]
+        fn an_archive_not_known_to_be_on_the_disk_is_told_as_there() {
+            let (_tmp, mut app) = fixture_job();
+            let mut report = packed(0).unwrap();
+            report.unsure = Some("disk gone".into());
+            end_pack(&mut app, Some(Ok(Some(report))));
+            let got = ended(&app);
+            assert_eq!(got[0].0, tasks::State::Partial);
+            assert!(got[0].1.contains("disk gone"), "{}", got[0].1);
+            assert!(!got[0].1.contains("취소") && !got[0].1.contains("실패"));
         }
 
         #[test]
@@ -52810,6 +52829,7 @@ mod tests {
                 bytes: 10_000,
                 entries: 1,
                 skipped: 0,
+                unsure: None,
             })))
             .unwrap();
             app.tick();

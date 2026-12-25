@@ -387,16 +387,25 @@ fn a_failing_flush_keeps_the_old_archive_and_no_temporary_file() {
     assert_eq!(names(dest.parent().unwrap()), ["a.zip"]);
 }
 
-/// Nothing to replace: it is in place, and the folder could not be flushed.
+/// Nothing to replace: it is in place, and the folder could not be flushed,
+/// or Esc cut the flush off. Neither is a failure or a cancel.
 #[test]
-fn a_new_archive_whose_folder_cannot_be_flushed_is_told() {
-    let (_t, src, dest) = packing(Kind::Zip);
-    fs::remove_file(&dest).unwrap();
-    let r = Arc::new(Recorder {
-        fail: true,
-        ..Default::default()
-    });
-    let e = pack(&src, &dest, Kind::Zip, false, &r).err().unwrap();
-    assert!(e.contains("disk gone"), "{e}");
-    assert!(dest.exists());
+fn a_new_archive_that_could_not_be_flushed_is_there_and_told_so() {
+    for esc in [false, true] {
+        let (_t, src, dest) = packing(Kind::Zip);
+        fs::remove_file(&dest).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r = Arc::new(Recorder {
+            fail: !esc,
+            hang: esc.then(|| Arc::clone(&cancel)),
+            ..Default::default()
+        });
+        let report = with_disk(r.clone(), || {
+            let sources = [src.to_path_buf()];
+            create_archive(&dest, &sources, Kind::Zip, false, &cancel, |_, _| {})
+        });
+        let why = report.unwrap().unwrap().unsure.unwrap();
+        assert_eq!(why.contains("disk gone"), !esc, "{why}");
+        assert!(dest.exists());
+    }
 }
