@@ -210,13 +210,14 @@ impl UndoStack {
     pub fn apply(op: UndoOp) -> UndoApplied {
         match op {
             UndoOp::Trash { .. } => Self::apply_with_store(op, &*crate::trash::system_store()),
-            op => apply_with(op, &|d| fs::create_dir_all(d), None),
+            op => apply_with(op, &|d| fs::create_dir_all(d), None, &crate::fs_ops::recase),
         }
     }
 
     /// Like [`apply`](Self::apply) with an explicit trash backend.
     pub fn apply_with_store(op: UndoOp, store: &dyn TrashBackend) -> UndoApplied {
-        apply_with(op, &|d| fs::create_dir_all(d), Some(store))
+        let create_dir = |d: &Path| fs::create_dir_all(d);
+        apply_with(op, &create_dir, Some(store), &crate::fs_ops::recase)
     }
 }
 
@@ -266,8 +267,8 @@ pub struct UndoApplied {
     /// Files left under another name that could not be put back:
     /// `(name now, original name)`. The app shows them in a dialog.
     pub stranded: Vec<(String, String)>,
-    /// Files of a batch rename that are back, or were left under a third
-    /// name: `(from, to)` paths. A list of found files follows them.
+    /// Files of a batch rename that are back, and files any undo left under a
+    /// third name: `(from, to)` paths. A list of found files follows them.
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// What is at these paths was made anew by the undo (a folder created
     /// again, a copy from another drive), see [`UndoStack::made_anew`].
@@ -278,6 +279,7 @@ fn apply_with(
     op: UndoOp,
     create_dir: &dyn Fn(&Path) -> std::io::Result<()>,
     store: Option<&dyn TrashBackend>,
+    recase: Recase,
 ) -> UndoApplied {
     let done = |message| UndoApplied {
         stranded: Vec::new(),
@@ -375,27 +377,48 @@ fn apply_with(
             nothing_to_undo(),
             not_the_same(&[base(&to)])
         ))),
-        UndoOp::Rename { from, to, .. } => {
+        UndoOp::Rename {
+            from,
+            to,
+            mut marks,
+        } => {
             let mut anew = Vec::new();
-            let message = restore(&to, &from, &mut anew)
-                .map(|()| {
-                    crate::tr!(
+            match restore_with(&to, &from, &mut anew, recase) {
+                Ok(()) => UndoApplied {
+                    anew,
+                    ..done(Ok(crate::tr!(
                         "되돌림: 이름 변경 {} → {}",
                         "Undone: rename {} → {}",
                         base(&to),
                         base(&from)
-                    )
-                })
-                .map_err(Restore::into_msg);
-            UndoApplied {
-                anew,
-                ..done(message)
+                    )))
+                },
+                // under neither name: the next undo starts from where it is
+                Err(Restore::Stranded(message, at)) => {
+                    marks.forget(&to);
+                    marks.note(&at);
+                    UndoApplied {
+                        stranded: vec![(base(&at), base(&from))],
+                        moved: vec![(to, at.clone())],
+                        retry: Some(UndoOp::Rename {
+                            from,
+                            to: at,
+                            marks,
+                        }),
+                        anew,
+                        ..done(Err(message))
+                    }
+                }
+                Err(e) => UndoApplied {
+                    anew,
+                    ..done(Err(e.into_msg()))
+                },
             }
         }
         UndoOp::Move {
             pairs,
             removed_dirs,
-            marks,
+            mut marks,
         } => {
             if !pairs.is_empty() && pairs.iter().all(|(_, new)| marks.other_at(new)) {
                 let names: Vec<String> = pairs.iter().map(|(_, new)| base(new)).collect();
@@ -408,6 +431,8 @@ fn apply_with(
             let mut failed_pairs = Vec::new();
             // new names that another file has by now
             let mut other = Vec::new();
+            let mut stranded = Vec::new();
+            let mut moved = Vec::new();
             // Merged-away source directories first, so they exist again.
             for dir in removed_dirs {
                 anew.extend(first_missing(&dir));
@@ -421,8 +446,16 @@ fn apply_with(
                     other.push(base(&new));
                     continue;
                 }
-                match restore(&new, &orig, &mut anew) {
+                match restore_with(&new, &orig, &mut anew, recase) {
                     Ok(()) => {}
+                    Err(Restore::Stranded(e, at)) => {
+                        errors.push(e);
+                        marks.forget(&new);
+                        marks.note(&at);
+                        stranded.push((base(&at), base(&orig)));
+                        moved.push((new, at.clone()));
+                        failed_pairs.push((orig, at));
+                    }
                     Err(Restore::Failed(e)) => {
                         errors.push(e);
                         failed_pairs.push((orig, new));
@@ -454,9 +487,9 @@ fn apply_with(
                     marks,
                 });
             UndoApplied {
-                stranded: Vec::new(),
+                stranded,
                 anew,
-                moved: Vec::new(),
+                moved,
                 message: and_other(message, &other),
                 retry,
             }
@@ -854,12 +887,15 @@ enum Restore {
     Failed(String),
     /// Copied back, but the old location could not be fully removed.
     Dirty(String),
+    /// A change of case only stopped half way: the file has this temporary
+    /// name now.
+    Stranded(String, PathBuf),
 }
 
 impl Restore {
     fn into_msg(self) -> String {
         match self {
-            Restore::Failed(m) | Restore::Dirty(m) => m,
+            Restore::Failed(m) | Restore::Dirty(m) | Restore::Stranded(m, _) => m,
         }
     }
 }
@@ -873,23 +909,47 @@ fn first_missing(path: &Path) -> Option<PathBuf> {
     missing.last().map(PathBuf::from)
 }
 
-/// Move `current` back to `target`, refusing to overwrite. What had to be
-/// made for it goes to `anew`.
-fn restore(current: &Path, target: &Path, anew: &mut Vec<PathBuf>) -> Result<(), Restore> {
-    restore_with(current, target, anew, &crate::fs_ops::recase)
+/// [`crate::fs_ops::recase`], or what a test puts in its place.
+type Recase<'a> = &'a dyn Fn(&Path, &Path) -> Option<std::io::Result<()>>;
+
+/// The temporary name (see [`crate::fs_ops::temp_sibling`]) that the file
+/// numbered `id` has in the folder of `path`.
+fn parked(path: &Path, id: crate::permdel::FileId) -> Option<PathBuf> {
+    let ours = format!(".hdir-tmp-{}-", std::process::id());
+    let dir = path.parent()?;
+    let names = fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name());
+    names
+        .filter(|n| n.to_string_lossy().starts_with(&ours))
+        .map(|n| crate::platform::join_exact(dir, &n))
+        .find(|p| crate::permdel::file_id(p, false).is_ok_and(|i| i == id))
 }
 
-/// `recase`: see [`crate::fs_ops::recase`].
+/// Move `current` back to `target`, refusing to overwrite. What had to be
+/// made for it goes to `anew`.
 fn restore_with(
     current: &Path,
     target: &Path,
     anew: &mut Vec<PathBuf>,
-    recase: &dyn Fn(&Path, &Path) -> Option<std::io::Result<()>>,
+    recase: Recase,
 ) -> Result<(), Restore> {
     let fail = |m: String| Restore::Failed(m);
+    let id = |p: &Path| crate::permdel::file_id(p, false).ok();
+    let was = id(current);
     if target.symlink_metadata().is_ok() {
         if let Some(done) = recase(current, target) {
-            return done.map_err(|e| fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")));
+            return done.map_err(|e| {
+                let mut msg = crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}");
+                match was.and_then(|was| parked(current, was)) {
+                    Some(at) => {
+                        msg.push_str(crate::i18n::t(
+                            " · 되돌리기를 다시 하면 원래 이름으로",
+                            " · undo again to give it its old name",
+                        ));
+                        Restore::Stranded(msg, at)
+                    }
+                    None => fail(msg),
+                }
+            });
         }
         return Err(fail(crate::tr!(
             "되돌릴 수 없음: {} 이미 존재",
@@ -904,8 +964,6 @@ fn restore_with(
             .map_err(|e| fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")))?;
     }
     // Falls back to copy + remove across devices; never overwrites.
-    let id = |p| crate::permdel::file_id(p, false).ok();
-    let was = id(current);
     let res = crate::fs_ops::move_path_no_overwrite(current, target).map_err(|e| {
         match e
             .get_ref()
@@ -1131,6 +1189,7 @@ mod tests {
             },
             &deny,
             None,
+            &crate::fs_ops::recase,
         );
         let e = r.message.unwrap_err();
         assert!(e.contains("(0/3)"), "{e}");
@@ -1155,6 +1214,7 @@ mod tests {
             },
             &selective,
             None,
+            &crate::fs_ops::recase,
         );
         assert!(good.is_dir());
         assert!(r.message.unwrap_err().contains("(1/2)"));
@@ -1308,6 +1368,157 @@ mod tests {
         let no = go(|| Some(Err(std::io::Error::other("no"))));
         assert!(no.unwrap_err().ends_with(": no"));
         assert!(now.exists() && old.exists());
+    }
+
+    /// Only where names ignore case is the old name "there" after a change of
+    /// case, so only there does an undo ask [`crate::fs_ops::recase`].
+    #[test]
+    fn only_a_drive_that_ignores_case_asks_about_a_change_of_case() {
+        let t = tempfile::tempdir().unwrap();
+        // the drive, not the system, decides: a Mac may have a case-sensitive
+        // volume, and a Linux a folder that ignores case
+        fs::write(t.path().join("probe"), "").unwrap();
+        let ignores_case = t.path().join("PROBE").exists();
+        fs::remove_file(t.path().join("probe")).unwrap();
+        let from = t.path().join("foo");
+        fs::write(&from, "1").unwrap();
+        let to = crate::fs_ops::rename(&from, "Foo").unwrap();
+        let took = std::cell::Cell::new(false);
+        let res = restore_with(&to, &from, &mut Vec::new(), &|a, b| {
+            let done = crate::fs_ops::recase(a, b);
+            took.set(done.is_some());
+            done
+        });
+        assert!(res.is_ok());
+        assert_eq!(took.get(), ignores_case);
+        assert_eq!(listing(t.path()), ["foo"]);
+    }
+
+    /// The names in `dir`, as the drive spells them.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A change of case only whose second step and way back both fail: the
+    /// file stays under the temporary name.
+    fn half_way(from: &Path, _to: &Path) -> Option<std::io::Result<()>> {
+        fs::rename(from, crate::fs_ops::temp_sibling(from)).unwrap();
+        Some(Err(std::io::Error::other("no")))
+    }
+
+    /// `a` was renamed to `A`, or moved there.
+    fn recased(dir: &Path, moved: bool) -> UndoOp {
+        let (from, to) = (dir.join("a"), dir.join("A"));
+        fs::write(&to, "the file").unwrap();
+        let mut marks = Marks::default();
+        marks.note(&to);
+        // (a drive that tells case apart needs a file there to ask about)
+        if !from.exists() {
+            fs::write(&from, "in the way").unwrap();
+        }
+        match moved {
+            true => UndoOp::Move {
+                pairs: vec![(from, to)],
+                removed_dirs: Vec::new(),
+                marks,
+            },
+            false => UndoOp::Rename { from, to, marks },
+        }
+    }
+
+    #[test]
+    fn a_file_left_under_a_temporary_name_is_told_and_can_be_undone_again() {
+        for moved in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let (from, to) = (t.path().join("a"), t.path().join("A"));
+            let op = recased(t.path(), moved);
+            let create_dir = |d: &Path| fs::create_dir_all(d);
+            let done = apply_with(op, &create_dir, None, &half_way);
+            let said = done.message.unwrap_err();
+            assert!(said.contains("no"), "{said}");
+            let [(now, was)] = &done.stranded[..] else {
+                panic!("{:?}", done.stranded)
+            };
+            assert!(now.starts_with(".hdir-tmp-") && was == "a", "{now} {was}");
+            assert_eq!(done.moved, [(to, t.path().join(now))]);
+            // the name is free again
+            let _ = fs::remove_file(&from);
+            let again = UndoStack::apply(done.retry.expect("to try again"));
+            assert!(again.message.is_ok(), "{:?}", again.message);
+            assert_eq!(listing(t.path()), ["a"]);
+            assert_eq!(fs::read_to_string(&from).unwrap(), "the file");
+        }
+    }
+
+    #[test]
+    fn a_change_of_case_that_fails_with_the_file_in_place_strands_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        // left over from before: not this file
+        let old = crate::fs_ops::temp_sibling(&t.path().join("A"));
+        fs::write(old, "left over").unwrap();
+        let create_dir = |d: &Path| fs::create_dir_all(d);
+        let op = recased(t.path(), false);
+        let done = apply_with(op, &create_dir, None, &|_, _| {
+            Some(Err(std::io::Error::other("no")))
+        });
+        assert!(done.message.is_err());
+        assert!(done.stranded.is_empty() && done.moved.is_empty());
+        assert_eq!(done.retry, None);
+    }
+
+    /// Several names that differ from the old ones only as `pairs` do: undone,
+    /// the folder has the old ones again.
+    fn batch_there_and_back(pairs: &[(String, String)]) {
+        let (mut olds, mut news): (Vec<String>, Vec<String>) = pairs.iter().cloned().unzip();
+        olds.sort();
+        news.sort();
+        for as_list in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            for old in &olds {
+                fs::write(t.path().join(old), old).unwrap();
+            }
+            let fold = crate::rename::Rules::default().fold_case;
+            let marks = std::cell::RefCell::default();
+            crate::rename::apply_marked(t.path(), pairs, fold, &marks).unwrap();
+            assert_eq!(listing(t.path()), news);
+            let (dir, marks) = (t.path().to_path_buf(), marks.into_inner());
+            let pairs = pairs.to_vec();
+            let done = UndoStack::apply(match as_list {
+                true => UndoOp::BatchRenameIn {
+                    root: dir.clone(),
+                    groups: vec![crate::rename::Group { dir, pairs }],
+                    marks,
+                },
+                false => UndoOp::BatchRename { dir, pairs, marks },
+            });
+            assert!(done.message.is_ok(), "{:?}", done.message);
+            assert!(done.stranded.is_empty());
+            assert_eq!(listing(t.path()), olds);
+            for old in &olds {
+                assert_eq!(&fs::read_to_string(t.path().join(old)).unwrap(), old);
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_rename_of_the_case_only_is_undone() {
+        batch_there_and_back(&pairs(&[("foo", "Foo"), ("BAR", "bar"), ("한a", "한A")]));
+    }
+
+    /// The same letters, composed (NFC) or not (NFD).
+    #[test]
+    fn a_batch_rename_of_the_composition_only_is_undone() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfc = |s: &str| s.nfc().collect::<String>();
+        let nfd = |s: &str| s.nfd().collect::<String>();
+        let (a, b) = ("가 'a'.txt", "나.txt");
+        assert_ne!(nfc(a), nfd(a));
+        batch_there_and_back(&[(nfd(a), nfc(a)), (nfc(b), nfd(b))]);
     }
 
     #[test]
