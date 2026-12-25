@@ -30071,6 +30071,40 @@ mod tests {
             );
         }
 
+        /// An old Windows console shows `·` as `|` (HDIR-378), in every frame;
+        /// the copy has the real name.
+        #[test]
+        fn a_name_shown_with_plain_symbols_is_copied_as_it_is() {
+            let (t, _c, mut app, _fake) = env(true, true, "");
+            fs::write(t.path().join("a·b.txt"), "").unwrap();
+            app.active_panel_mut().reload();
+            cursor_to(&mut app, "a·b.txt");
+            let backend = ratatui::backend::TestBackend::new(100, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            // the second one is drawn anew, as after an editor
+            for _ in 0..2 {
+                terminal
+                    .draw(|f| {
+                        app.draw(f);
+                        crate::console_symbols::replace(
+                            f.buffer_mut(),
+                            &crate::console_symbols::PLAIN,
+                        );
+                    })
+                    .unwrap();
+                let shown: String = (terminal.backend().buffer().content.iter())
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(shown.contains("a|b") && !shown.contains('·'), "{shown}");
+                terminal.clear().unwrap();
+            }
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            let real = app.active_panel().cwd.join("a·b.txt");
+            let want = crate::clipboard::base64(real.display().to_string().as_bytes());
+            assert_eq!(osc_text(&bytes), want);
+        }
+
         #[test]
         fn the_parent_entry_alone_copies_nothing() {
             let (_t, _c, mut app, fake) = env(false, true, "");

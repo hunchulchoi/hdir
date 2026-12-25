@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use hdir::app::App;
 use hdir::burst::{Filter, Step};
 use hdir::config;
+use hdir::console_symbols;
 use hdir::key_hints;
 use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Leave, Prepared};
@@ -75,6 +76,8 @@ fn run(
     app: &mut App,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
+    // (asked once: a font changed later is not followed)
+    let wide = console_symbols::wide_here(std::env::var_os("WT_SESSION").is_some());
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
@@ -111,7 +114,10 @@ fn run(
         // not answers to it (a paste, a key held down)
         let queued_before_draw = dirty && poll()?;
         if dirty {
-            if let Err(e) = terminal.draw(|f| app.draw(f)) {
+            if let Err(e) = terminal.draw(|f| {
+                app.draw(f);
+                console_symbols::replace(f.buffer_mut(), &wide);
+            }) {
                 // a terminal that is gone is no error: end as for a signal
                 if ttyguard::gone() {
                     continue;
