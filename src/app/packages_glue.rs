@@ -446,7 +446,7 @@ impl App {
         let text = counts(done, failed.len(), all, stopped);
         let mut good = None;
         if started {
-            if failed.is_empty() {
+            if failed.is_empty() && !stopped {
                 good = Some(text.clone());
             } else {
                 said.push(text.clone());
@@ -538,10 +538,17 @@ fn question(ask: &Ask, size: (u16, u16)) -> (Vec<String>, bool) {
     match lines(ask, width, most) {
         Some(lines) => (lines, true),
         None => {
-            let small = t(
-                "터미널이 너무 작음: 창을 키우세요",
-                "Terminal too small: make it bigger",
-            );
+            let small = if ask.steps.commands.len() > 2 {
+                t(
+                    "터미널이 너무 작음: 창을 키우거나 더 적게 고르세요",
+                    "Terminal too small: make it bigger or choose fewer",
+                )
+            } else {
+                t(
+                    "터미널이 너무 작음: 창을 키우세요",
+                    "Terminal too small: make it bigger",
+                )
+            };
             (vec![small.to_string()], false)
         }
     }

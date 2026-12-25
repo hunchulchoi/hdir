@@ -2036,10 +2036,12 @@ mod tests {
             const ID: &str = "sharkdp.fd";
             const OLD: &str = "10.4.2";
             let is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
-            if !is("RUNNER_ENVIRONMENT", "github-hosted") || !is("HDIR_TRY_WINGET", "1") {
-                println!("skipped: not a hosted runner");
+            if !is("HDIR_TRY_WINGET", "1") {
+                println!("skipped: not asked for");
                 return;
             }
+            // (a trial that is asked for and does nothing is no success)
+            assert!(is("RUNNER_ENVIRONMENT", "github-hosted"), "not here");
             let r = LocalRunner::system();
             let no = AtomicBool::new(false);
             assert_eq!(r.managers(&no), Ok(vec![Manager::Winget]));

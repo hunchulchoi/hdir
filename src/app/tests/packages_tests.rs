@@ -771,7 +771,8 @@ fn packages_winget_stops_at_ctrl_c_whatever_the_code() {
             assert_eq!(ids_run(&shell), ["Made.One"], "{code}");
             assert!(!app.fail_box_visible(), "it was wanted");
             let text = draw_text(&mut app, 120, 30);
-            assert!(text.contains(said), "{text}");
+            // no success either
+            assert!(text.contains(&format!("! {said}")), "{text}");
         }
     });
 }
