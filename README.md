@@ -300,7 +300,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 선택 ▸ · 보기 ▸ · 원격 ▸ | `e` · `v` · `r` | `V` · `z` · `R` |
 | 모니터 | `m` 또는 `x m` | `x m` |
 
-`y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader.e]`처럼 옮겨간 그룹의 예전 글자에 표를 적어 두었으면 적은 대로 그 글자가 그룹이 되고, "설정 경고"가 그룹의 새 글자를 알려 줍니다.
+`y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 이 프리셋이 새로 쓰는 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
@@ -380,7 +380,7 @@ With `preset = "vim"` the letters of the panel menu follow the plain keys of tha
 | Select, view and remote groups | `e` `v` `r` | `V` `z` `R` |
 | Monitor | `m` or `x m` | `x m` |
 
-In this preset `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). A table of yours under a group's old letter (`[keys.leader.e]`) is still obeyed; the config warnings name the group's new letter.
+In this preset `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). Your `[keys.leader]` entries always win: a table or an entry at an old letter (`[keys.leader.e]`, `v = "none"`) and an entry at a letter this preset newly uses (`z = "undo"`) are obeyed, and the config warnings say what they keep, replace or remove.
 
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
 

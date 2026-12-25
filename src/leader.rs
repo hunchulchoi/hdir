@@ -887,14 +887,6 @@ const VIM_LETTERS: [(char, char); 7] = [
     ('v', '3'),
 ];
 
-/// The submenus that moved: the old letter, what it is now, the submenu's
-/// name and its new letter.
-const VIM_MOVED_GROUPS: [(char, &str, &str, char); 3] = [
-    ('e', "edit", "select", 'V'),
-    ('v', "view", "view", 'z'),
-    ('r', "rename", "remote", 'R'),
-];
-
 /// The panel menu of `preset = "vim"`: [`panel_menu`] with the letters of the
 /// vim panel keys, so that `\ y` and `y` are the same.
 fn vim_panel_menu() -> Group {
@@ -1600,6 +1592,185 @@ fn check_leader_keys(l: &Leader, km: &Keymap, warns: &mut Vec<String>) {
     }
 }
 
+/// The `mdir` letters that are something else in the vim panel menu, and the
+/// path there to what `mdir` has at them.
+fn vim_old_letters() -> impl Iterator<Item = (char, Vec<char>)> {
+    (VIM_REKEYED.iter())
+        .map(|&(from, to)| (from, vec![to]))
+        .chain([('m', vec!['x', 'm'])])
+}
+
+/// A table that leaves no entry must not take a command only the vim menu
+/// has at its letter with it: put it back where it was (`vim` is the menu
+/// before the config).
+fn restore_vim_commands(vim: &Group, table: &toml::Table, panel: &mut Group) {
+    let mdir = panel_menu();
+    for (i, item) in vim.items.iter().enumerate() {
+        let emptied = matches!(item.node, Node::Cmd(_))
+            && mdir.get(item.key).map(|i| &i.node) != Some(&item.node)
+            && table
+                .get(&item.key.to_string())
+                .is_some_and(toml::Value::is_table)
+            && panel.get(item.key).is_none();
+        if emptied {
+            // before the next entry that is still there
+            let at = (vim.items[i + 1..].iter())
+                .find_map(|next| panel.items.iter().position(|p| p.key == next.key))
+                .unwrap_or(panel.items.len());
+            panel.items.insert(at, item.clone());
+        }
+    }
+}
+
+/// An entry's name, as a warning gives it.
+fn warned_name(item: &Item) -> String {
+    match &item.node {
+        // the short menu name, also for an entry of the config
+        Node::Cmd(Cmd::Action(a)) if item.label == Label::Auto => short_label(*a).to_lowercase(),
+        Node::Cmd(c) => item.label.text(Some(c)).to_lowercase(),
+        Node::Group(g) => g.title.text(None).to_lowercase(),
+    }
+}
+
+/// A built-in entry, as a warning names it.
+fn warned_entry(item: &Item) -> String {
+    let name = warned_name(item);
+    match item.node {
+        Node::Cmd(_) => crate::tr!("{name} 항목", "{name} entry"),
+        Node::Group(_) => crate::tr!("{name} 그룹", "{name} group"),
+    }
+}
+
+/// Say what `[keys.leader]` entries and tables written for the `mdir` letters,
+/// or over a vim command, come to with `preset = "vim"` (HDIR-383). The config has been obeyed: `vim` is the
+/// menu before it and `after` the menu in force.
+fn vim_warnings(
+    table: &toml::Table,
+    vim: &Group,
+    after: &Group,
+    section: &str,
+    keys: &[char],
+    warns: &mut Vec<String>,
+) {
+    let mdir = panel_menu();
+    let mut names: Vec<&String> = table.keys().collect();
+    names.sort();
+    for name in names {
+        let mut chars = name.chars();
+        let (Some(key), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if keys.contains(&key) {
+            continue;
+        }
+        let value = &table[name];
+        // an action or "none" that `apply` takes
+        let plain = value.as_str().map(str::trim).is_some_and(|s| {
+            matches!(s, "" | "none") || Cmd::from_name(s).is_some_and(|c| c.fits(Context::Panel))
+        });
+        let default = vim.get(key);
+        let now = after.get(key);
+        if let Some((_, to)) = vim_old_letters().find(|(from, _)| *from == key) {
+            let Some(old) = mdir.get(key) else { continue };
+            let old_group = matches!(old.node, Node::Group(_));
+            let grouped = matches!(
+                now,
+                Some(Item {
+                    node: Node::Group(_),
+                    ..
+                })
+            );
+            if plain || (value.is_table() && (old_group || grouped)) {
+                warns.push(old_letter_warning(section, key, default, after, old, &to));
+            }
+        } else if value.is_table() {
+            // a table over a command makes a group of its letter
+            if let Some(item) = default
+                && matches!(item.node, Node::Cmd(_))
+                && matches!(
+                    now,
+                    Some(Item {
+                        node: Node::Group(_),
+                        ..
+                    })
+                )
+            {
+                let what = warned_entry(item);
+                warns.push(crate::tr!(
+                    "[{section}.{key}]: `{key}`가 vim 프리셋의 {what} 대신 그룹이 됨",
+                    "[{section}.{key}] makes `{key}` a group in place of the {what} of preset vim"
+                ));
+            }
+        } else if plain
+            && mdir.get(key).is_none()
+            && let Some(item) = default
+            && now.map(|i| &i.node) != Some(&item.node)
+        {
+            let what = warned_entry(item);
+            warns.push(match now {
+                Some(_) => crate::tr!(
+                    "[{section}]의 `{key}`: vim 프리셋의 {what} 자리를 바꿈",
+                    "`{key}` in [{section}] replaces the {what} of preset vim"
+                ),
+                None => crate::tr!(
+                    "[{section}]의 `{key}`: vim 프리셋의 {what} 제거",
+                    "`{key}` in [{section}] removes the {what} of preset vim"
+                ),
+            });
+        }
+    }
+}
+
+/// The warning for an entry at an `mdir` letter: what the letter would be with
+/// `preset = "vim"` (`default`), what it is in the menu in force, and whether
+/// the `mdir` entry (`old`) is at its vim path `to`.
+fn old_letter_warning(
+    section: &str,
+    key: char,
+    default: Option<&Item>,
+    after: &Group,
+    old: &Item,
+    to: &[char],
+) -> String {
+    let would = default.map_or_else(|| t("비어 있음", "empty").to_string(), warned_name);
+    let mine = match after.get(key) {
+        None => t("설정에 따라 비어 있음", "your settings leave it empty").to_string(),
+        Some(item) if default.is_some_and(|d| d.node == item.node) => {
+            crate::tr!("설정대로 {would} 유지", "your settings keep {would} there")
+        }
+        Some(item) if matches!(item.node, Node::Cmd(_)) => {
+            let name = warned_name(item);
+            crate::tr!("설정대로 {name}", "your settings put {name} there")
+        }
+        Some(_) => t("설정대로 그룹", "your settings make it a group").to_string(),
+    };
+    let there = to
+        .split_last()
+        .and_then(|(last, parents)| after.at(parents)?.get(*last));
+    // a group is still the built-in one however its entries were changed; a
+    // command the config moved is named where it is
+    let path = match &old.node {
+        Node::Group(_) => there
+            .is_some_and(|i| matches!(i.node, Node::Group(_)))
+            .then(|| to.to_vec()),
+        Node::Cmd(_) if there.is_some_and(|i| i.node == old.node) => Some(to.to_vec()),
+        Node::Cmd(c) => after.path_to(*c),
+    };
+    let place = match path {
+        Some(path) => {
+            let path: Vec<String> = path.iter().map(char::to_string).collect();
+            let path = path.join(" ");
+            crate::tr!("`{path}`", "at `{path}`")
+        }
+        None => t("메뉴에 없음", "not in the menu").to_string(),
+    };
+    let old = warned_entry(old);
+    crate::tr!(
+        "[{section}] `{key}`: vim 프리셋의 `{key}` 기본값은 {would}; {mine}; 원래 {old} 위치: {place}",
+        "[{section}] `{key}`: with preset vim `{key}` would be {would}; {mine}; the built-in {old} is {place}"
+    )
+}
+
 /// Build the menus from the `[keys]` config; problems are warnings and the
 /// offending entry is ignored.
 pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
@@ -1641,30 +1812,12 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
             continue;
         };
         let keys = l.keys.clone();
-        // entries written for the menu before the letters moved (HDIR-383)
-        let moved: Vec<_> = VIM_MOVED_GROUPS
-            .iter()
-            .filter(|(key, ..)| {
-                preset == Preset::Vim
-                    && ctx == Context::Panel
-                    && !keys.contains(key)
-                    && table
-                        .get(&key.to_string())
-                        .is_some_and(toml::Value::is_table)
-            })
-            .map(|&group| (group, l.panel.get(group.0).cloned()))
-            .collect();
+        // the vim panel menu as it was, to warn about `mdir` letters (HDIR-383)
+        let vim = (preset == Preset::Vim && ctx == Context::Panel).then(|| l.panel.clone());
         apply(l.menu_mut(ctx), table, name, ctx, &keys, &mut warns);
-        for ((key, now, group, at), before) in moved {
-            // a table that leaves no entry must not take the command with it
-            if let Some(item) = before
-                && l.panel.get(key).is_none()
-            {
-                l.panel.put(item);
-            }
-            warns.push(format!(
-                "[{name}.{key}] is a group in your settings; with preset vim `{key}` is {now}, and the {group} group is at `{at}`"
-            ));
+        if let Some(vim) = vim {
+            restore_vim_commands(&vim, table, &mut l.panel);
+            vim_warnings(table, &vim, &l.panel, name, &keys, &mut warns);
         }
     }
     (l, warns)
@@ -1968,6 +2121,28 @@ mod tests {
         out
     }
 
+    /// Every entry's path, label, `fkey` and submenu title, in menu order.
+    fn looks(g: &Group) -> Vec<String> {
+        let name = |l: &Label| match l {
+            Label::Auto => "-".to_string(),
+            Label::Text(ko, en) => format!("{ko}|{en}"),
+            Label::Raw(s) => format!("raw {s}"),
+        };
+        let mut out = Vec::new();
+        for it in &g.items {
+            let fkey = if it.fkey { " F" } else { "" };
+            let line = format!("{} {}{fkey}", it.key, name(&it.label));
+            match &it.node {
+                Node::Cmd(_) => out.push(line),
+                Node::Group(sub) => {
+                    out.push(format!("{line} > {}", name(&sub.title)));
+                    out.extend(looks(sub).into_iter().map(|l| format!("{}{l}", it.key)));
+                }
+            }
+        }
+        out
+    }
+
     /// The default (`mdir`) panel menu, entry by entry: a change to it is a
     /// change to what every `mdir` user presses.
     #[test]
@@ -2074,6 +2249,136 @@ mod tests {
             act("rr", A::ConnectRight),
         ];
         assert_eq!(entries(&panel()), want);
+        // how each looks: `ko|en` (`-`: the command's own name), `F` for an
+        // F-key digit and `> title` for a submenu
+        let looks_want = [
+            "1 도움말|Help F",
+            "2 이름 변경|Rename F",
+            "3 보기|View F",
+            "4 편집|Edit F",
+            "5 복사|Copy F",
+            "6 이동|Move F",
+            "7 새 폴더|Mkdir F",
+            "8 삭제|Delete F",
+            "9 메뉴|Menu F",
+            "0 종료|Quit F",
+            "/ 찾기|Find",
+            "f 필터|Filter",
+            "j 파일 점프|Jump to file",
+            "p 명령 팔레트|Commands",
+            "c 명령줄|Command line",
+            "! 셸 열기|Shell here",
+            "u 되돌리기|Undo",
+            "i 속성|Properties",
+            "o 연결 프로그램|Open with",
+            "y 경로 복사|Copy path",
+            "n 일괄 이름 변경|Batch rename",
+            "t 휴지통|Trash",
+            "m 모니터|Monitor",
+            "a 별칭|Aliases",
+            "? 도움말|Help",
+            "w 작업 목록|Jobs",
+            "D 영구 삭제|Delete for good",
+            "U 업데이트|Update hdir",
+            "Q 이동 없이 종료|Quit, stay here",
+            "s 정렬|Sort > 정렬|Sort",
+            "sn -",
+            "ss -",
+            "sd -",
+            "se -",
+            "sr -",
+            "e 선택|Select > 선택|Select",
+            "ea 전체 선택|Select all",
+            "e+ 패턴 선택|Select by pattern",
+            "e- 패턴 해제|Unselect by pattern",
+            "e* 선택 반전|Invert selection",
+            "ex 같은 확장자 선택|Select same ext",
+            "eu 같은 확장자 해제|Unselect same ext",
+            "v 보기|View > 보기|View",
+            "vq 빠른 보기|Quick view",
+            "vt 정보 열|Info column",
+            "vp 패널 수|One or two panels",
+            "vc 열 전환|Columns",
+            "vh 숨김 파일|Hidden files",
+            "vm 모드 전환|Mode",
+            "g 이동|Go > 이동|Go",
+            "gg 경로로 이동|Go to path",
+            "gh 홈|Home",
+            "gr 최근 경로|History",
+            "gf 즐겨찾기|Favorites",
+            "gt 디렉터리 트리|Tree",
+            "gz 폴더 점프|Jump to folder",
+            "gd -",
+            "go 항목의 폴더|Go to its folder",
+            "g1 즐겨찾기 1|Favorite 1",
+            "g2 즐겨찾기 2|Favorite 2",
+            "g3 즐겨찾기 3|Favorite 3",
+            "g4 즐겨찾기 4|Favorite 4",
+            "g5 즐겨찾기 5|Favorite 5",
+            "g6 즐겨찾기 6|Favorite 6",
+            "g7 즐겨찾기 7|Favorite 7",
+            "g8 즐겨찾기 8|Favorite 8",
+            "g9 즐겨찾기 9|Favorite 9",
+            "x 도구|Tools > 도구|Tools",
+            "xm 모니터|Monitor",
+            "xd 디스크 사용량|Disk usage",
+            "xj 다운로드 정리|Clean up Downloads",
+            "xb 시스템 모니터|System monitor",
+            "xk Docker|Docker",
+            "xu 서비스|Services",
+            "xa 패키지|Packages",
+            "xe 예약 작업|Scheduled jobs",
+            "xg Git|Git",
+            "xh 실패 기록|Failure log",
+            "xl 로그 따라가기|Follow log",
+            "xc 파일 비교|Compare files",
+            "xr 폴더 비교|Compare folders",
+            "xs 체크섬|Checksum",
+            "xv 체크섬 비교|Compare checksums",
+            "xp 압축|Pack",
+            "xi IDE 열기|Open IDE",
+            "xt 터미널 열기|Open terminal",
+            "xx 실행 권한|Exec bit",
+            "xy 심볼릭 링크|Symlink",
+            "xn 새 파일|New file",
+            "xf 이 폴더 정리|Clean this folder",
+            "xo 권한 (chmod)|chmod",
+            "xw 소유자 (chown)|chown",
+            "r 원격|Remote > 원격|Remote",
+            "rl 왼쪽 패널에 연결|Connect left panel",
+            "rr 오른쪽 패널에 연결|Connect right panel",
+        ];
+        assert_eq!(looks(&panel()), looks_want);
+        // the text of those that go by the command's own name
+        use crate::i18n::{Lang, with_lang};
+        for (lang, want) in [
+            (
+                Lang::En,
+                [
+                    "Name",
+                    "Size",
+                    "Date",
+                    "Extension",
+                    "Reverse",
+                    "Drives & servers",
+                ],
+            ),
+            (
+                Lang::Ko,
+                ["이름", "크기", "날짜", "확장자", "뒤집기", "드라이브·서버"],
+            ),
+        ] {
+            let menu = panel();
+            let got = with_lang(lang, || {
+                ["sn", "ss", "sd", "se", "sr", "gd"].map(|path| {
+                    let chars: Vec<char> = path.chars().collect();
+                    let g = menu.at(&chars[..1]).unwrap();
+                    g.get(chars[1]).unwrap().text()
+                })
+            });
+            assert_eq!(got, want);
+        }
+        assert_eq!(panel().title, Label::Text("메뉴", "Menu"));
         let (built, _) = build_both("[keys]\npreset = \"mdir\"\n");
         assert_eq!(built, Leader::default());
     }
@@ -2184,15 +2489,26 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("leader_key 'V'")), "{w:?}");
     }
 
+    /// [`build_both`] with `preset = "vim"`, the warnings in English.
+    fn build_vim(table: &str) -> (Leader, Vec<String>) {
+        let src = format!("[keys]\npreset = \"vim\"\n[keys.leader]\n{table}");
+        crate::i18n::with_lang(crate::i18n::Lang::En, || build_both(&src))
+    }
+
+    fn old_letter(key: char, would: &str, mine: &str, old: &str, place: &str) -> String {
+        format!(
+            "[keys.leader] `{key}`: with preset vim `{key}` would be {would}; {mine}; the built-in {old} is {place}"
+        )
+    }
+
     #[test]
     fn a_table_for_an_old_group_letter_is_obeyed_and_warns_with_the_new_letter() {
-        for (old, now, group, new) in [
-            ('e', "edit", "select", 'V'),
-            ('v', "view", "view", 'z'),
-            ('r', "rename", "remote", 'R'),
+        for (old, would, group, new) in [
+            ('e', "edit", "select group", 'V'),
+            ('v', "view", "view group", 'z'),
+            ('r', "rename", "remote group", 'R'),
         ] {
-            let src = format!("[keys]\npreset = \"vim\"\n[keys.leader]\n{old}.k = \"undo\"\n");
-            let (l, w) = build_both(&src);
+            let (l, w) = build_vim(&format!("{old}.k = \"undo\"\n"));
             assert_eq!(
                 cmd_at(&l, Context::Panel, &format!("{old}k")),
                 Some(Cmd::Action(Action::Undo))
@@ -2200,30 +2516,204 @@ mod tests {
             assert_eq!(l.panel.at(&[old]).unwrap().items.len(), 1, "{old}");
             // nothing of theirs is moved
             assert_eq!(cmd_at(&l, Context::Panel, &format!("{new}k")), None);
+            let mine = "your settings make it a group";
+            let place = format!("at `{new}`");
+            assert_eq!(w, [old_letter(old, would, mine, group, &place)]);
+        }
+    }
+
+    #[test]
+    fn a_plain_entry_on_a_new_vim_letter_is_obeyed_and_warns() {
+        for (key, what) in [
+            (':', "command line entry"),
+            ('T', "trash entry"),
+            ('Y', "copy path entry"),
+            ('A', "aliases entry"),
+            ('d', "delete entry"),
+            ('V', "select group"),
+            ('z', "view group"),
+            ('R', "remote group"),
+        ] {
+            let (l, w) = build_vim(&format!("\"{key}\" = \"undo\"\n"));
+            assert_eq!(
+                cmd_at(&l, Context::Panel, &key.to_string()),
+                Some(Cmd::Action(Action::Undo))
+            );
             assert_eq!(
                 w,
                 [format!(
-                    "[keys.leader.{old}] is a group in your settings; with preset vim `{old}` is {now}, and the {group} group is at `{new}`"
+                    "`{key}` in [keys.leader] replaces the {what} of preset vim"
                 )]
             );
+            let (l, w) = build_vim(&format!("\"{key}\" = \"none\"\n"));
+            assert_eq!(l.panel.get(key), None, "{key}");
+            assert_eq!(
+                w,
+                [format!(
+                    "`{key}` in [keys.leader] removes the {what} of preset vim"
+                )]
+            );
+            for value in ["undo", "none"] {
+                let src = format!("[keys.leader]\n\"{key}\" = \"{value}\"\n");
+                let (_, w) = build_both(&src);
+                assert!(w.is_empty(), "{src}: {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_that_changes_nothing_is_not_said_to_replace() {
+        let (_, w) = build_vim("d = \"delete\"\n");
+        assert!(w.is_empty(), "{w:?}");
+        // only the warning that the action is unknown
+        for key in ["z", "t"] {
+            let (_, w) = build_vim(&format!("{key} = \"bogus\"\n"));
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("unknown action"), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_entry_on_an_mdir_letter_is_obeyed_and_says_what_moved() {
+        const EMPTY: &str = "your settings leave it empty";
+        const UNDO: &str = "your settings put undo there";
+        for (key, value, would, mine, old, place) in [
+            ('e', "undo", "edit", UNDO, "select group", "at `V`"),
+            ('v', "none", "view", EMPTY, "view group", "at `z`"),
+            ('r', "undo", "rename", UNDO, "remote group", "at `R`"),
+            ('t', "none", "empty", EMPTY, "trash entry", "at `T`"),
+            ('c', "undo", "empty", UNDO, "command line entry", "at `:`"),
+            ('y', "undo", "copy", UNDO, "copy path entry", "at `Y`"),
+            ('a', "none", "mkdir", EMPTY, "aliases entry", "at `A`"),
+            ('m', "none", "move", EMPTY, "monitor entry", "at `x m`"),
+        ] {
+            let (l, w) = build_vim(&format!("{key} = \"{value}\"\n"));
+            let want = (value == "undo").then_some(Cmd::Action(Action::Undo));
+            assert_eq!(cmd_at(&l, Context::Panel, &key.to_string()), want, "{key}");
+            assert_eq!(w, [old_letter(key, would, mine, old, place)]);
+        }
+    }
+
+    #[test]
+    fn the_warning_names_a_place_only_if_the_entry_is_there() {
+        for (table, last) in [
+            (
+                "V = \"none\"\ne = \"undo\"\n",
+                old_letter(
+                    'e',
+                    "edit",
+                    "your settings put undo there",
+                    "select group",
+                    "not in the menu",
+                ),
+            ),
+            (
+                "T = \"undo\"\nt = \"none\"\n",
+                old_letter(
+                    't',
+                    "empty",
+                    "your settings leave it empty",
+                    "trash entry",
+                    "not in the menu",
+                ),
+            ),
+            (
+                "Y = \"none\"\ny = \"copy_path_menu\"\n",
+                old_letter(
+                    'y',
+                    "copy",
+                    "your settings put copy path there",
+                    "copy path entry",
+                    "at `y`",
+                ),
+            ),
+            (
+                "e = \"edit\"\n",
+                old_letter(
+                    'e',
+                    "edit",
+                    "your settings keep edit there",
+                    "select group",
+                    "at `V`",
+                ),
+            ),
+        ] {
+            let (_, w) = build_vim(table);
+            assert_eq!(w.last(), Some(&last), "{table}: {w:?}");
         }
     }
 
     #[test]
     fn a_table_that_leaves_no_entry_does_not_take_the_vim_command_away() {
-        let (l, w) = build_both("[keys]\npreset = \"vim\"\n[keys.leader.e]\na = \"none\"\n");
-        assert_eq!(
-            cmd_at(&l, Context::Panel, "e"),
-            Some(Cmd::Action(Action::Edit))
-        );
-        assert_eq!(w.len(), 1, "{w:?}");
+        let keys = |g: &Group| -> String { g.items.iter().map(|i| i.key).collect() };
+        let vim = keys(&Leader::for_preset(Preset::Vim).panel);
+        for (old, would, group, new) in [
+            ('e', "edit", "select group", 'V'),
+            ('v', "view", "view group", 'z'),
+            ('r', "rename", "remote group", 'R'),
+        ] {
+            let (l, w) = build_vim(&format!("{old}.q = \"none\"\n"));
+            // where it was, not at the end
+            assert_eq!(keys(&l.panel), vim, "{old}");
+            let mine = format!("your settings keep {would} there");
+            let place = format!("at `{new}`");
+            assert_eq!(w, [old_letter(old, would, &mine, group, &place)]);
+        }
+        // an entry before it is gone too
+        let (l, _) = build_vim("y = \"none\"\ne.q = \"none\"\n");
+        assert_eq!(keys(&l.panel), vim.replacen('y', "", 1));
+    }
+
+    #[test]
+    fn a_table_over_a_vim_command_is_obeyed_and_warns() {
+        let over = |key: char, what: &str| {
+            format!(
+                "[keys.leader.{key}] makes `{key}` a group in place of the {what} of preset vim"
+            )
+        };
+        let old = |key, would, old, place| {
+            old_letter(key, would, "your settings make it a group", old, place)
+        };
+        for (key, warning) in [
+            ('d', over('d', "delete entry")),
+            ('T', over('T', "trash entry")),
+            ('Y', over('Y', "copy path entry")),
+            ('A', over('A', "aliases entry")),
+            (':', over(':', "command line entry")),
+            ('u', over('u', "undo entry")),
+            ('y', old('y', "copy", "copy path entry", "at `Y`")),
+            ('a', old('a', "mkdir", "aliases entry", "at `A`")),
+            ('m', old('m', "move", "monitor entry", "at `x m`")),
+            ('t', old('t', "empty", "trash entry", "at `T`")),
+            ('c', old('c', "empty", "command line entry", "at `:`")),
+        ] {
+            let table = format!("\"{key}\".k = \"undo\"\n");
+            let (l, w) = build_vim(&table);
+            assert_eq!(
+                cmd_at(&l, Context::Panel, &format!("{key}k")),
+                Some(Cmd::Action(Action::Undo))
+            );
+            assert_eq!(w, [warning]);
+            let (_, w) = build_both(&format!("[keys.leader]\n{table}"));
+            assert!(w.is_empty(), "{key}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_table_over_a_vim_only_command_leaves_it_without_a_warning() {
+        let vim = Leader::for_preset(Preset::Vim).panel;
+        for key in ['d', 'T', 'Y', 'A', ':', 'y', 'a', 'm'] {
+            let (l, w) = build_vim(&format!("\"{key}\".q = \"none\"\n"));
+            assert_eq!(l.panel, vim, "{key}");
+            assert!(w.is_empty(), "{key}: {w:?}");
+        }
     }
 
     #[test]
     fn the_old_group_letters_do_not_warn_in_mdir_or_without_a_table() {
         for src in [
             "[keys.leader]\ne.q = \"undo\"\nv.q = \"undo\"\nr.q = \"undo\"\n",
-            "[keys]\npreset = \"vim\"\n[keys.leader]\ne = \"undo\"\nv = \"none\"\n",
+            "[keys.leader]\ne = \"undo\"\nv = \"none\"\nt = \"none\"\nz = \"undo\"\n",
             "[keys]\npreset = \"vim\"\n[keys.leader]\nV.q = \"undo\"\n",
             "[keys]\npreset = \"vim\"\n[keys.leader_docker.e]\nq = \"f2\"\n",
         ] {
