@@ -39,9 +39,6 @@ pub struct PackagesJob {
     fits: bool,
 }
 
-/// The longest quitting waits for the readers to stop.
-const READER_STOP: Duration = Duration::from_millis(500);
-
 impl App {
     /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_packages(&mut self) {
@@ -70,7 +67,7 @@ impl App {
         self.services = None;
         self.close_cron();
         self.git = None;
-        let mut pane = PackagesPane::open_counted(runner, &self.packages_readers);
+        let mut pane = PackagesPane::open_counted(runner, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Packages);
         self.packages = Some(pane);
     }
@@ -151,16 +148,6 @@ impl App {
                 self.copy_raw_text(&name, done);
             }
             Outcome::None => {}
-        }
-    }
-
-    /// Quitting: stop every reader and wait, briefly, until it has killed
-    /// its command (a `dnf check-update` would go on for minutes).
-    pub(super) fn stop_package_readers(&mut self) {
-        self.packages = None;
-        let end = Instant::now() + READER_STOP;
-        while Arc::strong_count(&self.packages_readers) > 1 && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 

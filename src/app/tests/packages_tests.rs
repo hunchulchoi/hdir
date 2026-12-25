@@ -286,6 +286,7 @@ fn packages_quitting_stops_a_reader_still_at_work() {
     // the window open at the quit, and one closed just before it
     for close_first in [false, true] {
         let (_fake, _t, mut app) = env();
+        app.reader_stop = super::docker_pane::UNHURRIED;
         let dirs = vec![bin.path().to_path_buf()];
         app.packages_local = Some(Arc::new(crate::packages_run::LocalRunner::with_dirs(dirs)));
         let pid = bin.path().join("pid");
@@ -297,7 +298,7 @@ fn packages_quitting_stops_a_reader_still_at_work() {
             app.panel_action(Action::Packages);
         }
         app.terminate();
-        app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
         // SAFETY: signal 0 only asks whether the process is there
         let there = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!there, "brew outlives hdir (closed first: {close_first})");

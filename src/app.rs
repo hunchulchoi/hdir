@@ -2315,8 +2315,13 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
-    /// Held once by each package reader still alive.
-    packages_readers: Arc<()>,
+    /// Held once by each list reader (packages, Docker, services) still
+    /// alive, and once by an open services window, for the readers it starts
+    /// later. The windows are dropped before the count is read.
+    list_readers: Arc<()>,
+    /// The longest quitting waits for those readers. A test sets its own, so
+    /// that what it asserts does not race a loaded machine.
+    reader_stop: Duration,
     /// The scheduled jobs window, and its add or edit form over the screen.
     pub cron: Option<CronPane>,
     cron_form: Option<CronForm>,
@@ -2915,7 +2920,8 @@ impl App {
             services_local: services_glue::default_local(),
             packages: None,
             packages_local: packages_glue::default_local(),
-            packages_readers: Arc::default(),
+            list_readers: Arc::default(),
+            reader_stop: toolwin_glue::READER_STOP,
             cron: None,
             cron_form: None,
             cron_orphans: Vec::new(),
@@ -7331,10 +7337,11 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
-        self.stop_package_readers();
+        self.stop_list_readers(end);
         // (it tidies up while the others are waited for)
         self.stop_git_write();
-        let clean = self.quit_job(timeout, err);
+        let left = end.saturating_duration_since(Instant::now());
+        let clean = self.quit_job(left, err);
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_pack(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());

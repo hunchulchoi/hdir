@@ -68,7 +68,8 @@ impl App {
         self.packages = None;
         self.close_cron();
         self.git = None;
-        let mut pane = DockerPane::open(transport);
+        let every = crate::docker_run::LIST_EVERY;
+        let mut pane = DockerPane::open_counted(transport, every, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Docker);
         self.docker = Some(pane);
     }

@@ -591,6 +591,11 @@ pub fn run_bounded(
         };
         if let Some(why) = why {
             stop.store(true, Ordering::SeqCst);
+            // a closed pane may be hdir quitting: the helper is what kills
+            // the ssh, so it is let finish (it says so at once)
+            if closed.load(Ordering::SeqCst) {
+                let _ = rx.recv_timeout(session.stop_grace());
+            }
             return Err(why.to_string());
         }
     }

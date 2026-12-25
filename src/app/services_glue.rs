@@ -58,7 +58,9 @@ impl App {
         self.packages = None;
         self.close_cron();
         self.git = None;
-        let mut pane = ServicesPane::open(transport, self.settings.services.scope);
+        let every = crate::services_run::LIST_EVERY;
+        let scope = self.settings.services.scope;
+        let mut pane = ServicesPane::open_counted(transport, scope, every, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Services);
         self.services = Some(pane);
     }
