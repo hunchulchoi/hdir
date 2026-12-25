@@ -112,11 +112,17 @@ impl DockerPane {
     }
 
     pub fn open_every(t: Arc<dyn Transport>, every: Duration) -> Self {
+        Self::open_counted(t, every, &Arc::default())
+    }
+
+    /// As [`open_every`](Self::open_every), `readers` counting the list
+    /// workers still alive.
+    pub fn open_counted(t: Arc<dyn Transport>, every: Duration, readers: &Arc<()>) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel();
         Self {
             log: None,
             log_of: None,
-            lister: Lister::spawn(Arc::clone(&t), every),
+            lister: Lister::spawn_counted(Arc::clone(&t), every, readers),
             transport: t,
             reply_tx,
             reply_rx,

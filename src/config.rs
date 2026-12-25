@@ -1387,7 +1387,7 @@ pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String
         }
         file.sync_all()?;
         drop(file);
-        crate::platform::rename_replace(&tmp, real)
+        crate::platform::rename_saved(&tmp, real)
     })();
     result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

@@ -8,7 +8,7 @@ use crate::gitstat::testgit::{alone, git};
 use std::path::Path;
 
 /// The app with the pane open, and a git that writes.
-fn open(dir: &Path) -> App {
+pub(super) fn open(dir: &Path) -> App {
     open_with(dir, crate::git_run::testrepo::reader())
 }
 
@@ -24,13 +24,13 @@ fn open_with(dir: &Path, reader: crate::git_run::Reader) -> App {
 }
 
 /// Until git and the read after it are over, or a question is there.
-fn done(app: &mut App) {
+pub(super) fn done(app: &mut App) {
     wait_for(app, "git", |a| {
         a.dialog.is_some() || !a.git_write.running() && a.git.as_ref().is_none_or(|p| !p.loading())
     });
 }
 
-fn hit(app: &mut App, c: char) {
+pub(super) fn hit(app: &mut App, c: char) {
     press(app, KeyCode::Char(c));
     done(app);
 }
@@ -55,7 +55,7 @@ fn short(dir: &Path) -> Vec<String> {
     out.lines().map(String::from).collect()
 }
 
-fn says(app: &App) -> &str {
+pub(super) fn says(app: &App) -> &str {
     app.status.as_deref().unwrap_or_default()
 }
 

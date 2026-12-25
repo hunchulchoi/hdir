@@ -555,7 +555,7 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
 
 /// Cut `s` into rows of `width` cells at any character: every one of them,
 /// spaces too, is on a row.
-fn wrap_exact(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_exact(s: &str, width: usize) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut w = 0;
     for ch in s.chars() {
