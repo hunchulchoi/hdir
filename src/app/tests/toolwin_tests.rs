@@ -1345,6 +1345,7 @@ fn toolwin_an_f_key_that_ends_the_typing_does_nothing_else() {
         let dir = e.src.path().to_path_buf();
         let staged = || {
             let out = std::process::Command::new("git")
+                .envs(crate::gitstat::testgit::alone())
                 .arg("-C")
                 .arg(&dir)
                 .args(["diff", "--cached", "--name-only"])

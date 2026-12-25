@@ -1213,12 +1213,20 @@ pub(crate) mod testgit {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// Stops a test that git would run in another repository than its own,
-    /// as in a hook, where git sets `GIT_DIR`: its commits and resets would
-    /// land in the repository of whoever runs the tests.
+    /// Stops a test that git would run in another repository than its own, or
+    /// with the settings of another git, as in a hook, where git sets
+    /// `GIT_DIR`: its commits and resets would land in the repository of
+    /// whoever runs the tests.
     fn not_led_elsewhere() {
+        // (the last ones: the `-c` settings of a git that runs the tests, as
+        // `core.hooksPath`, and what a new repository is filled with)
         let set: Vec<&str> = LEAD_ELSEWHERE
             .into_iter()
+            .chain([
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_TEMPLATE_DIR",
+            ])
             .filter(|n| std::env::var_os(n).is_some())
             .collect();
         assert!(set.is_empty(), "unset {set:?} to run the tests");
@@ -1719,6 +1727,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "init"]);
         let oid = std::process::Command::new("git")
+            .envs(testgit::alone())
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "HEAD:big.txt"])
@@ -1857,6 +1866,7 @@ mod tests {
         git(&origin, &["commit", "-q", "-m", "i"]);
         let copy = tmp.path().join("copy");
         let st = std::process::Command::new("git")
+            .envs(testgit::alone())
             .args(["clone", "-q"])
             .arg(&origin)
             .arg(&copy)
@@ -1974,6 +1984,7 @@ mod tests {
         std::fs::copy(store.join("index"), thin.join("index")).unwrap();
         std::fs::write(thin.join("commondir"), format!("{}\n", store.display())).unwrap();
         let plain = std::process::Command::new("git")
+            .envs(testgit::alone())
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "--git-common-dir"])

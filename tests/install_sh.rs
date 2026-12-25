@@ -282,6 +282,8 @@ fn bashrc_line_is_added_once_and_quoted_for_odd_paths() {
     );
     // the line really loads the wrapper, spaces, Korean and the quote included
     let out = Command::new("bash")
+        .env("HOME", &e.home)
+        .env_remove("BASH_ENV")
         .arg("-c")
         .arg(format!(
             ". '{}'; declare -F h",
