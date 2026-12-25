@@ -3741,12 +3741,20 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             // `protocol.allow`)
             "GIT_ALLOW_PROTOCOL",
         ];
-        let envs: Vec<_> = names.map(|n| (os(n), os("hdir-test"))).into();
+        // no folder has this in its name: `env` also prints paths (PWD)
+        let marker = "not-for-git-5c1e9a7f42d8b063";
+        let mut envs: Vec<_> = names.map(|n| (os(n), os(marker))).into();
+        // (as PWD reads for a clone in a folder of such a name: it passes)
+        envs.push((os("HDIR_CLONE"), os("/work/hdir-test/hdir")));
         let r = run_capture_env(OsStr::new("env"), &[], TIMEOUT * 10, 1 << 20, &envs).unwrap();
         let out = String::from_utf8_lossy(&r.out).into_owned();
         assert!(out.contains("GIT_OPTIONAL_LOCKS=0"));
         assert!(out.lines().any(|l| l == "GIT_ALLOW_PROTOCOL="), "{out}");
-        assert!(!out.contains("hdir-test"), "{out}");
+        assert!(
+            out.lines().any(|l| l == "HDIR_CLONE=/work/hdir-test/hdir"),
+            "{out}"
+        );
+        assert!(!out.contains(marker), "{out}");
     }
 
     /// Whatever git reads goes through a filter that writes its name down.
