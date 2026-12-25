@@ -125,6 +125,75 @@ fn a_moved_folder_keeps_its_favorite_and_undo_takes_it_back() {
     assert_eq!(on_disk(&cfg), [old]);
 }
 
+/// The next undo stops half way: the folder stays under a temporary name. The
+/// one after it is a real one again. (A folder at the old name is what has the
+/// undo ask about a change of case.) `change` renames or moves `old` to `new`.
+fn undo_stranded_then_again(change: fn(&mut App), new: fn(&App) -> PathBuf) {
+    use std::sync::Arc;
+    fn half_way(from: &Path, _to: &Path) -> Option<std::io::Result<()>> {
+        fs::rename(from, crate::fs_ops::temp_sibling(from)).unwrap();
+        Some(Err(std::io::Error::other("no")))
+    }
+    let (tmp, mut app) = fixture_job();
+    let name = "폴 더 'a'";
+    fs::create_dir(tmp.path().join("src").join(name)).unwrap();
+    app.panels[0].reload();
+    settle(&mut app);
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let old = here(&app).join(name);
+    let new = new(&app);
+    let label = Some("별 '라벨'");
+    add(&mut app, &old, label);
+    press(&mut app, KeyCode::Down); // the folder
+    change(&mut app);
+    assert!(new.is_dir() && !old.exists(), "{:?}", app.status);
+    assert_eq!(app.favorites.entries(), [HotEntry::dir(&new, label)]);
+
+    fs::create_dir(&old).unwrap();
+    let real = Arc::clone(&app.undo_runner);
+    app.undo_runner = Arc::new(|op| crate::undo::apply_with_recase(op, &half_way));
+    undo(&mut app);
+    let places = app.favorites.places();
+    let stuck = places[0].0.clone();
+    let stuck_name = stuck.file_name().unwrap().to_string_lossy();
+    assert!(stuck_name.starts_with(".hdir-tmp-"), "{stuck:?}");
+    assert!(stuck.is_dir() && !new.exists(), "{:?}", app.status);
+    assert_eq!(app.favorites.entries(), [HotEntry::dir(&stuck, label)]);
+    tick_until(&mut app, "the names left behind", |a| a.dialog.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+
+    fs::remove_dir(&old).unwrap();
+    app.undo_runner = real;
+    undo(&mut app);
+    assert!(old.is_dir() && !stuck.exists(), "{:?}", app.status);
+    assert_eq!(app.favorites.entries(), [HotEntry::dir(&old, label)]);
+    assert!(app.flush_favorites(LONG));
+    let disk = crate::places::load_favorites(Some(cfg.path())).0;
+    assert_eq!(disk.entries(), [HotEntry::dir(&old, label)]);
+}
+
+#[test]
+fn a_favorite_comes_back_after_a_rename_undone_in_two_steps() {
+    undo_stranded_then_again(
+        |app| rename_cursor(app, "새 '폴더'"),
+        |app| here(app).join("새 '폴더'"),
+    );
+}
+
+#[test]
+fn a_favorite_comes_back_after_a_move_undone_in_two_steps() {
+    undo_stranded_then_again(
+        |app| {
+            press(app, KeyCode::F(6));
+            press(app, KeyCode::Enter);
+            wait_job(app);
+        },
+        |app| crate::platform::shown_path(&app.panels[1].cwd).join("폴 더 'a'"),
+    );
+}
+
 #[test]
 fn what_another_hdir_added_is_seen_when_the_window_is_back_or_the_list_opens() {
     let (t, mut one) = fixture();
