@@ -802,6 +802,15 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
+/// The title of the favorites window and its first row.
+fn favorites_title() -> &'static str {
+    crate::i18n::t("즐겨찾기", "Favorites")
+}
+
+fn favorites_add_row() -> String {
+    crate::i18n::t("+ 현재 폴더 추가", "+ Add current folder").into()
+}
+
 /// `left ⇄ right` for the F11 list: one line, each side cut at the front so
 /// that the ends (the folder names) stay visible.
 fn pair_text(left: &Path, right: &Path) -> String {
@@ -3333,8 +3342,13 @@ impl App {
                     open.menu.cursor = cursor;
                 }
             }
+            // changed in place: its cursor and rows stay
             Some((MenuKind::Favorites, _)) => {
                 if let Some(open) = self.menu.as_mut() {
+                    open.menu.title = favorites_title().to_string();
+                    if let Some(add) = open.menu.items.first_mut() {
+                        *add = favorites_add_row();
+                    }
                     open.menu.hint = favorites;
                 }
             }
@@ -3410,8 +3424,7 @@ impl App {
     /// F11: "add the current folder", then the favorites with their
     /// numbers, labels and separators; the cursor on row `cursor`.
     fn open_favorites(&mut self, cursor: usize) {
-        let mut items =
-            vec![crate::i18n::t("+ 현재 폴더 추가", "+ Add current folder").to_string()];
+        let mut items = vec![favorites_add_row()];
         let mut notes = vec![String::new()];
         let mut rules = vec![false];
         for (i, e) in self.favorites.entries().iter().enumerate() {
@@ -3457,7 +3470,7 @@ impl App {
         }
         self.status = None;
         self.menu = Some(OpenMenu {
-            menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor)
+            menu: Menu::new(favorites_title(), items, cursor)
                 .keeping_end_after(2)
                 .with_notes(notes)
                 .with_rules(rules)

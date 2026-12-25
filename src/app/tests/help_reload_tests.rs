@@ -216,6 +216,36 @@ fn hreload_the_favorites_hint_names_the_new_leader_key() {
     assert!(hint.starts_with(';'), "{hint}");
 }
 
+/// HDIR-366: what the favorites window says itself follows the language.
+#[test]
+fn hreload_a_new_language_reaches_the_open_favorites() {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        let (_t, cfg, mut app) = app_with_dir("");
+        app.favorites.add(Path::new("/one"), Some("first"));
+        app.favorites.add(Path::new("/two"), None);
+        let tx = start_reload(&mut app);
+        app.open_favorites(0);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let before = app.menu.as_ref().unwrap().menu.clone();
+        assert_eq!(before.title, "즐겨찾기");
+        assert_eq!(before.items[0], "+ 현재 폴더 추가");
+        assert!(before.items.len() == 3 && before.cursor == 2, "{before:?}");
+        land(&mut app, &cfg, tx, "lang = \"en\"\n");
+        let after = &app.menu.as_ref().expect("still open").menu;
+        assert_eq!(after.title, "Favorites");
+        assert_eq!(after.items[0], "+ Add current folder");
+        // nothing else about the window changes
+        assert_eq!(after.items[1..], before.items[1..]);
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.rules, before.rules);
+        assert_eq!((after.keep_end, after.lead), (before.keep_end, before.lead));
+        let hint = after.hint.as_deref().expect("the leader hint");
+        assert_eq!(hint, "\\ menu");
+    });
+}
+
 #[test]
 fn hreload_an_open_leader_submenu_that_is_gone_goes_back_to_the_top() {
     let (_t, cfg, mut app) = app_with_dir("");
