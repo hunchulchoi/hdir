@@ -1188,7 +1188,13 @@ mod tests {
                     whole_help(),
                     page_with(&users_menu()),
                     crate::screen::viewer_help_sections(&km, Vec::new()),
-                    crate::screen::key_settings_sections(None, false, "mdir", &km),
+                    crate::screen::key_settings_sections(
+                        None,
+                        false,
+                        "mdir",
+                        &km,
+                        &crate::leader::Leader::default(),
+                    ),
                 ];
                 for src in &pages {
                     // every narrow width, then steps: the names change places

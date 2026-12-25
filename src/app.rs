@@ -2140,6 +2140,8 @@ pub struct App {
     ask_job: Option<JobId>,
     /// Quit was confirmed: no job starts any more.
     quitting: bool,
+    /// `--cwd-file` was given: the end waits for it to be written.
+    pub(crate) writes_cwd_file: bool,
     /// The quit question opened by a plain letter over a job question:
     /// until then every key but Esc/n is taken for typing and restarts it.
     quit_guard: Option<Instant>,
@@ -2866,6 +2868,7 @@ impl App {
             alias_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ask_job: None,
             quitting: false,
+            writes_cwd_file: false,
             quit_guard: None,
             esc_guard: None,
             quit_problems: Vec::new(),
@@ -3299,7 +3302,8 @@ impl App {
         match kind {
             Page::Text => ("", Vec::new()),
             Page::Help => {
-                let mut sections = screen::help_sections(&self.settings.keymap);
+                let mut sections =
+                    screen::help_sections_with(&self.settings.keymap, &self.settings.leader);
                 self.add_leader_help(&mut sections, Context::Panel);
                 sections.extend(crate::leader::help_other_sections(&self.settings.leader));
                 (crate::i18n::t("도움말", "Help"), sections)
@@ -3318,6 +3322,7 @@ impl App {
                     file_exists,
                     preset.unwrap_or("mdir"),
                     &self.settings.keymap,
+                    &self.settings.leader,
                 );
                 (crate::i18n::t("키 설정", "Key settings"), sections)
             }
@@ -3376,6 +3381,10 @@ impl App {
             }
             self.leader = Some((ctx, nav));
         }
+        let [favorites, history] = self.tree_place_keys();
+        if let Some(tree) = self.tree.as_mut() {
+            tree.set_place_keys(favorites, history);
+        }
         let favorites = self.favorites_hint();
         match self
             .menu
@@ -3414,31 +3423,22 @@ impl App {
         }
     }
 
-    /// The first key bound to `action` in the panels, as a menu line names it.
-    fn panel_key(&self, action: Action) -> Option<String> {
+    /// How a label names the way to `action` (see `Leader::label_for`).
+    fn label_for(&self, ctx: Context, action: Action) -> Option<String> {
         self.settings
-            .keymap
-            .keys_for(Context::Panel, action)
-            .first()
-            .map(ToString::to_string)
+            .leader
+            .label_for(&self.settings.keymap, ctx, action)
     }
 
-    /// The leader key and the path under it that run `action` in `ctx`.
-    fn leader_path(&self, ctx: Context, action: Action) -> Option<String> {
-        let lead = *self.settings.leader.keys.first()?;
-        let menu = self.settings.leader.menu_for(ctx)?;
-        let path = menu.path_to(crate::leader::Cmd::Action(action))?;
-        let keys: Vec<String> = std::iter::once(lead)
-            .chain(path)
-            .map(String::from)
-            .collect();
-        Some(keys.join(" "))
+    /// The keys the tree's lists of favorites and recent folders name.
+    fn tree_place_keys(&self) -> [Option<String>; 2] {
+        [Action::Favorites, Action::History].map(|a| self.label_for(Context::Panel, a))
     }
 
     /// The last line of the program chooser.
     fn viewer_choice(&self) -> String {
         let label = crate::i18n::t("뷰어", "Viewer");
-        match self.panel_key(Action::View) {
+        match self.label_for(Context::Panel, Action::View) {
             // (Korean puts no space before the bracket here)
             Some(key) => format!("{label}{}({key})", crate::i18n::t("", " ")),
             None => label.to_string(),
@@ -3476,55 +3476,46 @@ impl App {
         .to_vec();
         items.push(warnings);
         items.push(choose_program_title().to_string());
-        let key = |action| self.panel_key(action);
-        // the leader menu's way where it has one, else the bound key
-        let led = |action| self.leader_path(Context::Panel, action);
-        let jobs = led(Action::JobList).or_else(|| key(Action::JobList));
+        let of = |action| self.label_for(Context::Panel, action);
         items.extend(
             [
-                (t("즐겨찾기", "Favorites"), key(Action::Favorites)),
-                (t("최근 경로", "History"), key(Action::History)),
-                (t("디렉터리 트리", "Directory tree"), key(Action::Tree)),
-                (t("정렬", "Sort"), key(Action::Sort)),
-                (t("파일 찾기", "Find files"), key(Action::FindFiles)),
-                (t("이름 일괄 변경", "Rename many"), key(Action::MultiRename)),
+                (t("즐겨찾기", "Favorites"), of(Action::Favorites)),
+                (t("최근 경로", "History"), of(Action::History)),
+                (t("디렉터리 트리", "Directory tree"), of(Action::Tree)),
+                (t("정렬", "Sort"), of(Action::Sort)),
+                (t("파일 찾기", "Find files"), of(Action::FindFiles)),
+                (t("이름 일괄 변경", "Rename many"), of(Action::MultiRename)),
                 (
                     t("파일 내용 비교", "Compare files"),
-                    key(Action::CompareFiles),
+                    of(Action::CompareFiles),
                 ),
-                (t("폴더 비교", "Compare folders"), key(Action::CompareDirs)),
-                (t("빠른 보기", "Quick view"), key(Action::QuickView)),
-                (t("로그 따라가기", "Follow log"), key(Action::FollowLog)),
+                (t("폴더 비교", "Compare folders"), of(Action::CompareDirs)),
+                (t("빠른 보기", "Quick view"), of(Action::QuickView)),
+                (t("로그 따라가기", "Follow log"), of(Action::FollowLog)),
                 (
                     t("열 구성 전환", "Next column set"),
-                    key(Action::CycleColumns),
+                    of(Action::CycleColumns),
                 ),
-                (t("파일 점프", "Jump to file"), key(Action::FileJump)),
-                (t("폴더 점프", "Jump to folder"), key(Action::DirJump)),
-                (t("작업 목록", "Job list"), jobs),
-                (
-                    t("실패 기록", "Failure log"),
-                    self.faillog_keys().or_else(|| key(Action::FailureLog)),
-                ),
-                (t("별칭 관리", "Aliases"), key(Action::Aliases)),
+                (t("파일 점프", "Jump to file"), of(Action::FileJump)),
+                (t("폴더 점프", "Jump to folder"), of(Action::DirJump)),
+                (t("작업 목록", "Job list"), of(Action::JobList)),
+                (t("실패 기록", "Failure log"), of(Action::FailureLog)),
+                (t("별칭 관리", "Aliases"), of(Action::Aliases)),
                 (
                     t("명령 팔레트", "Command palette"),
-                    key(Action::CommandPalette),
+                    of(Action::CommandPalette),
                 ),
                 (
                     t("영구 삭제", "Delete permanently"),
-                    key(Action::DeletePermanent),
+                    of(Action::DeletePermanent),
                 ),
-                (t("드라이브·서버", "Drives & servers"), None),
                 (
-                    t("셸 열기", "Open a shell here"),
-                    led(Action::Subshell).or_else(|| key(Action::Subshell)),
+                    t("드라이브·서버", "Drives & servers"),
+                    of(Action::Locations),
                 ),
+                (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
             ]
-            .map(|(label, keys)| match keys {
-                Some(keys) => format!("{label} ({keys})"),
-                None => label.to_string(),
-            }),
+            .map(|(label, keys)| crate::leader::with_keys(label, keys)),
         );
         self.status = None;
         self.menu = Some(OpenMenu {
@@ -4497,6 +4488,8 @@ impl App {
             .filter(|p| !crate::platform::same_dir(p, &here))
             .take(TREE_RECENT)
             .collect();
+        let [favorites, history] = self.tree_place_keys();
+        tree.set_place_keys(favorites, history);
         tree.set_places(&self.favorites.places(), &recent);
         let wanted = tree.wanted();
         self.tree = Some(tree);
@@ -4922,7 +4915,7 @@ impl App {
         self.status = None;
         let (left, right) = (view.left.clone(), view.right.clone());
         self.dialog = Some((
-            Dialog::confirm(crate::i18n::t("계획대로 복사", "Copy as planned"), lines),
+            Dialog::confirm(crate::i18n::t("계획대로 복사", "Copy as planned"), lines).reflow(),
             PendingAction::DirApply {
                 left,
                 right,
@@ -7332,14 +7325,22 @@ impl App {
 
     /// Running, and no question about leaving is up.
     fn staying(&self) -> bool {
-        let cancel_all = matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })));
-        self.running && !self.quit_asking() && !self.quit_block.is_open() && !cancel_all
+        self.running
+            && !self.quit_asking()
+            && !self.quit_block.is_open()
+            && !self.cancel_all_asking()
+    }
+
+    /// "Cancel all and quit?" is open.
+    fn cancel_all_asking(&self) -> bool {
+        matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })))
     }
 
     /// The person is on the way out, so no job may start: "cancel all and
-    /// quit" waits for its jobs, or "end by force?" is up.
+    /// quit" is asked or waits for its jobs, or "end by force?" is up.
     fn leaving(&self) -> bool {
         self.quit_block.cancelling_all()
+            || self.cancel_all_asking()
             || matches!(
                 self.dialog,
                 Some((Dialog::Choice { .. }, PendingAction::Quit { .. }))
@@ -7639,7 +7640,8 @@ impl App {
             // wrapped here: a red question cuts a long line in the middle
             let room = self.question_width();
             let mut lines = vec![question.to_string()];
-            let secs = self.longest_quit_wait().as_secs();
+            // rounded up: it says "up to"
+            let secs = self.longest_quit_wait().as_millis().div_ceil(1000);
             if secs > 0 {
                 let line = crate::tr!(
                     "끝내기까지 최대 {secs}초 걸립니다",
@@ -7654,7 +7656,8 @@ impl App {
     }
 
     /// The waits of the quit steps that would have something to wait for,
-    /// added up: saving the ssh config, stopping the jobs, the uploads.
+    /// added up: saving the settings, `--cwd-file`, zoxide, saving the ssh
+    /// config, stopping the jobs, the uploads.
     fn longest_quit_wait(&self) -> Duration {
         let jobs = self.job.is_some()
             || self.pack.is_some()
@@ -7662,15 +7665,20 @@ impl App {
             || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
             || self.remote_deleting();
+        let ending = crate::startup::longest_end_wait(
+            self.config_dir.is_some(),
+            self.writes_cwd_file,
+            self.settings.dir_jump.update_zoxide,
+        );
         [
-            (self.server_ui.saving(), 10),
-            (jobs, 5),
-            (self.has_uploads(), FORCED_UPLOAD_WAIT.as_secs()),
+            (self.server_ui.saving(), crate::startup::SERVER_SAVE_WAIT),
+            (jobs, crate::startup::JOBS_WAIT),
+            (self.has_uploads(), FORCED_UPLOAD_WAIT),
         ]
         .into_iter()
-        .filter(|(waits, _)| *waits)
-        .map(|(_, secs)| Duration::from_secs(secs))
-        .sum()
+        .filter_map(|(waits, wait)| waits.then_some(wait))
+        .sum::<Duration>()
+            + ending
     }
 
     /// What quitting now would cut short, one line each; empty when nothing.
@@ -7992,7 +8000,8 @@ impl App {
                 message,
                 crate::i18n::t("삭제", "Delete"),
                 crate::i18n::t("취소", "Cancel"),
-            ),
+            )
+            .reflow(),
             PendingAction::AliasDelete { name: entry.name },
         ));
     }
@@ -9376,8 +9385,21 @@ impl App {
     /// Reload every panel showing a remote location (after a reconnect).
     fn reload_remote_panels(&mut self) {
         for i in 0..2 {
-            if self.panels[i].location.is_remote() {
-                self.reload_panel(i, None);
+            if !self.panels[i].location.is_remote() {
+                continue;
+            }
+            let pending = self.panels[i].loading.as_ref().map(|r| r.id);
+            match self.window_jump {
+                // a reload of the folder still shown would take the place of
+                // a window's jump on its way: the jump itself is asked again
+                Some((kind, jump)) if pending == Some(jump) => {
+                    let id = self.next_id();
+                    if let Some(req) = self.panels[i].begin_again(id) {
+                        self.window_jump = Some((kind, id));
+                        self.dispatch(i, req);
+                    }
+                }
+                _ => self.reload_panel(i, None),
             }
         }
     }
@@ -11327,6 +11349,10 @@ impl App {
             return;
         }
         let cwd = panel.cwd.clone();
+        self.open_terminal_at(cwd);
+    }
+
+    fn open_terminal_at(&mut self, cwd: PathBuf) {
         if let Err(msg) = crate::platform::plain_only(&cwd) {
             self.status = Some(msg);
             return;
@@ -13933,6 +13959,7 @@ impl App {
             crate::i18n::t("삭제", "Delete"),
             crate::i18n::t("취소", "Cancel"),
         )
+        .reflow()
     }
 
     fn run_remote_delete(
@@ -14173,7 +14200,7 @@ impl App {
 
     /// The leader menu's keys to the job list in `ctx`, where it has them.
     fn leader_path_to_jobs(&self, ctx: Context) -> Option<String> {
-        self.leader_path(ctx, Action::JobList)
+        self.settings.leader.path_text(ctx, Action::JobList)
     }
 
     /// The keys to the job list from the panels, for messages: the leader
@@ -15491,7 +15518,8 @@ impl App {
             Dialog::danger(
                 crate::i18n::t("이름 변경 실패", "Rename failed"),
                 stranded_lines(cause, stranded),
-            ),
+            )
+            .reflow(),
             PendingAction::Notice,
         ));
     }
@@ -16146,7 +16174,7 @@ impl App {
         let msg = dialog::name_list(names);
         self.status = None;
         self.dialog = Some((
-            Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg),
+            Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg).reflow(),
             PendingAction::Trash { paths },
         ));
     }
@@ -16210,7 +16238,8 @@ impl App {
                 message,
                 crate::i18n::t("삭제", "Delete"),
                 crate::i18n::t("취소", "Cancel"),
-            ),
+            )
+            .reflow(),
             PendingAction::DeletePermanent {
                 panel: self.active,
                 cwd,
@@ -16567,7 +16596,8 @@ impl App {
             msg,
             crate::i18n::t("삭제", "Delete"),
             crate::i18n::t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {
@@ -16614,7 +16644,8 @@ impl App {
             msg,
             crate::i18n::t("비우기", "Empty"),
             crate::i18n::t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {
@@ -16883,7 +16914,7 @@ impl App {
         let Some(until) = self.quit_guard else {
             return false;
         };
-        if !self.quit_asking() {
+        if !self.quit_asking() && !self.cancel_all_asking() {
             self.quit_guard = None;
             return false;
         }
@@ -17575,11 +17606,15 @@ impl App {
                 self.quit_unless_refused(cd, ctx);
             }
             // not ended: what the question held back goes on
-            (PendingAction::Quit { .. }, _) => self.pump_queue(),
+            (PendingAction::Quit { .. }, _) => {
+                // (the wish to cancel all went with the answer)
+                self.quit_block.forget_cancel_all();
+                self.pump_queue();
+            }
             (PendingAction::CancelAllQuit { cd, ctx }, DialogResult::Chosen(0)) => {
                 self.cancel_all_and_quit(cd, ctx);
             }
-            (PendingAction::CancelAllQuit { .. }, _) => {}
+            (PendingAction::CancelAllQuit { .. }, _) => self.pump_queue(),
             (PendingAction::Update(job), DialogResult::Confirmed) => {
                 if self.quit_cuts_short() {
                     self.refuse_update();
@@ -19450,23 +19485,23 @@ mod tests {
                 "연결 프로그램 선택",
                 "즐겨찾기 (F11)",
                 "최근 경로 (F12)",
-                "디렉터리 트리 (Alt+F10)",
-                "정렬 (Ctrl+S)",
-                "파일 찾기 (Alt+F7)",
-                "이름 일괄 변경 (Ctrl+R)",
-                "파일 내용 비교 (Ctrl+K)",
-                "폴더 비교 (Ctrl+Y)",
-                "빠른 보기 (Ctrl+Q)",
-                "로그 따라가기 (Shift+F3)",
-                "열 구성 전환 (Ctrl+L)",
-                "파일 점프 (Ctrl+P)",
-                "폴더 점프 (Alt+Z)",
+                "디렉터리 트리 (\\ g t)",
+                "정렬 (\\ s)",
+                "파일 찾기 (\\ /)",
+                "이름 일괄 변경 (\\ n)",
+                "파일 내용 비교 (\\ x c)",
+                "폴더 비교 (\\ x r)",
+                "빠른 보기 (\\ v q)",
+                "로그 따라가기 (\\ x l)",
+                "열 구성 전환 (\\ v c)",
+                "파일 점프 (\\ j)",
+                "폴더 점프 (\\ g z)",
                 "작업 목록 (\\ w)",
                 "실패 기록 (\\ x h)",
-                "별칭 관리 (Alt+A)",
-                "명령 팔레트 (Ctrl+E)",
-                "영구 삭제 (Shift+F8)",
-                "드라이브·서버",
+                "별칭 관리 (\\ a)",
+                "명령 팔레트 (\\ p)",
+                "영구 삭제 (\\ D)",
+                "드라이브·서버 (\\ g d)",
                 "셸 열기 (\\ !)",
             ]
         );
@@ -24407,7 +24442,7 @@ mod tests {
             app.screen = None;
             app.open_main_menu();
             let items = menu_items(&app);
-            assert!(items[MENU_QUICK].contains("Ctrl+Q"), "{items:?}");
+            assert!(items[MENU_QUICK].contains("\\ v q"), "{items:?}");
             for _ in 0..MENU_QUICK {
                 press(&mut app, KeyCode::Down);
             }
@@ -24557,7 +24592,7 @@ mod tests {
             app.screen = None;
             app.open_main_menu();
             let items = menu_items(&app);
-            assert!(items[MENU_COLUMNS].contains("Ctrl+L"), "{items:?}");
+            assert!(items[MENU_COLUMNS].contains("\\ v c"), "{items:?}");
             for _ in 0..MENU_COLUMNS {
                 press(&mut app, KeyCode::Down);
             }
@@ -24658,7 +24693,7 @@ mod tests {
                 "Esc asks nothing"
             );
             app.open_main_menu();
-            assert!(menu_items(&app).iter().any(|i| i.contains("Alt+F7")));
+            assert!(menu_items(&app)[MENU_FIND].contains("\\ /"));
             for _ in 0..MENU_FIND {
                 press(&mut app, KeyCode::Down);
             }
@@ -25736,7 +25771,7 @@ mod tests {
             let (_t, mut app) = jump_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert!(items[MENU_JUMP].contains("Ctrl+P"), "{items:?}");
+            assert!(items[MENU_JUMP].contains("\\ j"), "{items:?}");
             for _ in 0..MENU_JUMP {
                 press(&mut app, KeyCode::Down);
             }
@@ -25918,7 +25953,7 @@ mod tests {
             app.dir_jump = None;
             app.open_main_menu();
             let items = menu_items(&app);
-            assert!(items[MENU_DIRJUMP].contains("Alt+Z"), "{items:?}");
+            assert!(items[MENU_DIRJUMP].contains("\\ g z"), "{items:?}");
             assert!(items[MENU_JOBS].contains("\\ w"), "{items:?}");
             for _ in 0..MENU_DIRJUMP {
                 press(&mut app, KeyCode::Down);
@@ -25932,7 +25967,7 @@ mod tests {
                 help.contains("Alt+Z, Ctrl+N") && help.contains("자주 가는 폴더로 점프"),
                 "{help}"
             );
-            assert!(help.contains("[폴더 점프 (Alt+Z)]"), "{help}");
+            assert!(help.contains("[폴더 점프 (\\ g z)]"), "{help}");
         }
 
         #[test]
@@ -28895,7 +28930,7 @@ mod tests {
             app.open_main_menu();
             let items = menu_items(&app);
             assert_eq!(items.len(), MENU_SUBSHELL + 1);
-            assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
+            assert!(items[MENU_RENAME].contains("\\ n"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
             for _ in 0..MENU_RENAME {
@@ -29202,7 +29237,7 @@ mod tests {
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
             assert_eq!(menu_items(&app).len(), MENU_SUBSHELL + 1);
-            assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
+            assert!(menu_items(&app)[MENU_COMPARE].contains("\\ x c"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
             }
@@ -29345,7 +29380,7 @@ mod tests {
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
             assert_eq!(menu_items(&app).len(), MENU_SUBSHELL + 1);
-            assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
+            assert!(menu_items(&app)[MENU_DIRCMP].contains("\\ x r"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
             }
@@ -36748,6 +36783,49 @@ mod tests {
             assert!(app.panels[1].location.session().unwrap().is_alive());
             assert!(app.panels[1].error.is_none(), "{:?}", app.panels[1].error);
             assert_eq!(names(&app, 1)[1], "sub");
+        }
+
+        /// HDIR-358: a reconnect reads the server's panels again while the
+        /// disk usage window's jump is still on its way.
+        #[test]
+        fn a_reload_by_a_reconnect_keeps_the_disk_usage_jump() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            let counted = |app: &mut App| {
+                let start = Instant::now();
+                while app.du.as_ref().is_some_and(|d| d.running()) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "du timed out");
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            app.panel_action(crate::keymap::Action::DiskUsage);
+            counted(&mut app);
+            // into `sub`, so that the jump leaves the folder the panel shows
+            press(&mut app, KeyCode::Home);
+            for _ in 0..3 {
+                let at = app.du.as_ref().and_then(|d| d.selected());
+                if at.is_some_and(|r| r.name == "sub") {
+                    break;
+                }
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            counted(&mut app);
+            let gate = f.list_gate.lock().unwrap();
+            press(&mut app, KeyCode::Char('o'));
+            assert!(app.window_jump.is_some(), "the panel is reading");
+            app.reload_remote_panels();
+            assert_eq!(
+                app.window_jump.map(|(_, id)| id),
+                app.panels[1].loading.as_ref().map(|r| r.id)
+            );
+            drop(gate);
+            wait_remote(&mut app);
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert_eq!(name_at(&app, 1), "deep.txt");
+            assert!(app.du.is_none(), "the window closes as the move arrives");
+            assert!(app.window_jump.is_none());
         }
 
         #[test]
@@ -47860,7 +47938,7 @@ mod tests {
             press(&mut app, KeyCode::F(9));
             let items = menu_items(&app);
             assert_eq!(items.len(), MENU_SUBSHELL + 1);
-            assert!(items[MENU_PALETTE].contains("Ctrl+E"), "{items:?}");
+            assert!(items[MENU_PALETTE].contains("\\ p"), "{items:?}");
             for _ in 0..MENU_PALETTE {
                 press(&mut app, KeyCode::Down);
             }
@@ -51014,7 +51092,7 @@ mod tests {
             app.open_main_menu();
             let items = menu_items(&app);
             assert_eq!(items.len(), MENU_SUBSHELL + 1);
-            assert!(items[MENU_PURGE].contains("Shift+F8"), "{items:?}");
+            assert!(items[MENU_PURGE].contains("\\ D"), "{items:?}");
             assert!(items[MENU_PURGE].contains("영구 삭제"), "{items:?}");
             press(&mut app, KeyCode::Esc);
             cursor_to(&mut app, "f.txt");
@@ -53250,7 +53328,7 @@ mod tests {
         fn the_main_menu_has_the_entry() {
             let (_d, _cfg, mut app) = configured_app();
             app.open_main_menu();
-            assert!(menu_items(&app)[MENU_ALIASES].contains("Alt+A"));
+            assert!(menu_items(&app)[MENU_ALIASES].contains("\\ a"));
             for _ in 0..MENU_ALIASES {
                 press(&mut app, KeyCode::Down);
             }

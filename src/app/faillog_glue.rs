@@ -154,7 +154,9 @@ impl App {
 
     /// The keys to the window from the panels, for the failure box.
     pub(super) fn faillog_keys(&self) -> Option<String> {
-        self.leader_path(Context::Panel, Action::FailureLog)
+        self.settings
+            .leader
+            .path_text(Context::Panel, Action::FailureLog)
     }
 
     pub(super) fn draw_faillog(

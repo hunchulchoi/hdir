@@ -24,6 +24,21 @@ pub(super) fn default_writer() -> Option<Arc<Writer>> {
     off.then(|| Arc::new(Writer::none()))
 }
 
+/// After that a git that talks to a remote may be waiting for an answer.
+const UNANSWERED: Duration = Duration::from_secs(10);
+
+/// Beside the time of a git that talks to a remote. `alone`: it has no
+/// terminal, and an ssh of Windows before 8.4 may wait for good there.
+fn may_wait(alone: bool, took: Duration) -> &'static str {
+    match alone && took >= UNANSWERED {
+        true => t(
+            "비밀번호를 기다릴 수 있음: 여기서는 답할 수 없음",
+            "it may wait for a password that cannot be typed here",
+        ),
+        false => "",
+    }
+}
+
 /// Before that a git that runs is not mentioned: most end at once.
 const SOON: Duration = Duration::from_millis(300);
 
@@ -299,17 +314,10 @@ impl App {
             commit.place = Place::Worker;
         }
         if order.push.is_some() || order.fetch.is_some() {
-            // (whether git and ssh fail there where they would ask, or wait
-            // for good, is not measured yet)
-            if self.batch_login {
-                let why = t(
-                    "창 버전에서는 아직 원격을 쓰지 않습니다. 터미널에서 하세요",
-                    "No fetch, pull or push from the window version yet. Use a terminal",
-                );
-                self.status = Some(why.into());
-                return;
-            }
-            order.set_place(Place::Worker);
+            order.set_place(match self.batch_login {
+                true => Place::NoTerminal,
+                false => Place::Worker,
+            });
         }
         let Some(pane) = self.git.as_mut() else {
             return;
@@ -409,7 +417,8 @@ impl App {
             ],
             t("멈추기", "Stop"),
             t("계속", "Go on"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitStop));
     }
@@ -454,7 +463,18 @@ impl App {
                 (_, Verb::Fetch) => t("받는 중", "fetching"),
                 (_, Verb::Merge) => t("합치는 중", "merging"),
             };
-            let line = job.progress.line();
+            // (what git says of a remote may have a login in it, and that is
+            // only known at the end)
+            let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push);
+            let line = match talks {
+                false => job.progress.line(),
+                true if job.stopping() => String::new(),
+                true => may_wait(
+                    cfg!(windows) && self.batch_login && !reads(&job.order),
+                    took,
+                )
+                .into(),
+            };
             let gap = if line.is_empty() { "" } else { " · " };
             format!("{doing} · {}{gap}{line}", age(took))
         });
@@ -867,8 +887,19 @@ impl App {
             ),
         };
         let boxed = said.is_some();
+        let alone = matches!(order.verb, Verb::Fetch | Verb::Push) && self.batch_login;
         if let Some(said) = said {
-            let failure = crate::fail_box::Failure::new(title, &status, said);
+            let unanswered = alone && git_push::wants_an_answer(&said.join("\n"));
+            let mut failure = crate::fail_box::Failure::new(title, &status, said);
+            if unanswered {
+                // (a long one would leave no room for what git said)
+                let at = crate::dialog::middle(&top.display().to_string(), 60);
+                failure.note = Some(crate::tr!(
+                    "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 여기서는 답할 수 없으니 이 폴더의 터미널에서 git으로 하세요: {at}",
+                    "It seems to need a password, or a yes to a new server. That cannot be answered here: use git in a terminal in {at}"
+                ));
+                failure.terminal = Some(top.clone());
+            }
             match kept {
                 Some(kept) => {
                     self.tell_failure_as(failure, &to_keep(title, kept));
@@ -1139,7 +1170,8 @@ impl App {
             message,
             t("버리기", "Drop"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         let order = Order::stash(Act::Drop(stash));
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
@@ -1193,7 +1225,8 @@ impl App {
             message,
             t("버리기", "Discard"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -1443,7 +1476,8 @@ impl App {
             message,
             t("실행 허용", "Allow"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         match consent.with {
             Some(_) => order.once = Some(consent.seal),
             None => order.run = Some((consent.own, consent.seal)),
@@ -1481,7 +1515,8 @@ impl App {
             message,
             "stage",
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -1498,7 +1533,8 @@ impl App {
             crate::dialog::wrap_line(&message, self.question_width()),
             t("계속", "Go on"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -1936,4 +1972,18 @@ fn left_behind(lock: &std::path::Path) -> String {
         "The lock: {} (hdir does not delete it. If no git runs in this repository, delete it yourself)",
         lock.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not said where the terminal is git's, nor of one that is quick.
+    #[test]
+    fn a_git_alone_for_long_may_wait_for_a_password() {
+        let long = Duration::from_secs(10);
+        assert!(may_wait(true, long).contains("비밀번호"));
+        assert_eq!(may_wait(true, long - Duration::from_millis(1)), "");
+        assert_eq!(may_wait(false, long * 9), "");
+    }
 }
