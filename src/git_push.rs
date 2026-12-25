@@ -756,7 +756,10 @@ mod tests {
     fn the_ssh_of_windows_is_told_to_ask_nobody() {
         assert!(ask_nobody(None, false).is_empty());
         let force = ("SSH_ASKPASS_REQUIRE", "force".to_string());
-        assert_eq!(ask_nobody(Some("C:/Windows"), true), [force.clone()]);
+        assert_eq!(
+            ask_nobody(Some("C:/Windows"), true),
+            std::slice::from_ref(&force)
+        );
         let nobody = "C:/Windows/System32/hdir-asks-nobody".to_string();
         let want = [force, ("SSH_ASKPASS", nobody)];
         assert_eq!(ask_nobody(Some("C:\\Windows"), false), want);
