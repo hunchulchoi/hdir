@@ -927,7 +927,13 @@ fn cursor_back<B: ratatui::backend::Backend>(
     let fresh = if gone {
         empty()
     } else {
-        Terminal::new(backend()).or_else(|_| empty())
+        Terminal::new(backend())
+            .map(|mut t| {
+                // its buffer is empty: what is on the screen goes too
+                let _ = t.clear();
+                t
+            })
+            .or_else(|_| empty())
     };
     if let Ok(fresh) = fresh {
         // dropping the old one would try the cursor once more
