@@ -236,7 +236,8 @@ impl App {
             message,
             t("믿고 열기", "Open"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitTrust(Box::new((own, seal)))));
     }

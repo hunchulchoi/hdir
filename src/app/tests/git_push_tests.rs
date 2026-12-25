@@ -147,6 +147,33 @@ fn the_menu_has_it_and_a_narrow_screen_shows_it() {
     assert!(says(&app).contains("너무 작아"), "{}", says(&app));
 }
 
+/// Narrower than the question was made for: its text wraps again, and there
+/// is no yes until the screen is as wide as before.
+#[test]
+fn a_narrower_screen_wraps_the_push_question_and_takes_no_yes() {
+    let Some((tmp, _bare)) = with_remotes(1) else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    screen(&mut app, 100, 24);
+    hit(&mut app, 'm');
+    // the last words of two long lines
+    let ends = ["실행됩니다.", "기준입니다."];
+    for width in [100, 50] {
+        let shown = screen(&mut app, width, 24);
+        for text in ends {
+            assert!(shown.contains(text), "{width}: no {text:?} in\n{shown}");
+        }
+    }
+    answer(&mut app, KeyCode::Char('y'));
+    answer(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some() && !app.git_write.running());
+    assert!(says(&app).contains("너무 작아"), "{}", says(&app));
+    screen(&mut app, 100, 24);
+    answer(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+}
+
 #[test]
 fn one_of_several_remotes_is_picked_first() {
     let Some((tmp, bare)) = with_remotes(2) else {

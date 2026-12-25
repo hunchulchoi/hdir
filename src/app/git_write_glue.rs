@@ -394,7 +394,8 @@ impl App {
             ],
             t("멈추기", "Stop"),
             t("계속", "Go on"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitStop));
     }
@@ -1074,7 +1075,8 @@ impl App {
             message,
             t("버리기", "Drop"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         let order = Order::stash(Act::Drop(stash));
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
@@ -1128,7 +1130,8 @@ impl App {
             message,
             t("버리기", "Discard"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -1280,7 +1283,8 @@ impl App {
             message,
             t("실행 허용", "Allow"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         match consent.with {
             Some(_) => order.once = Some(consent.seal),
             None => order.run = Some((consent.own, consent.seal)),
@@ -1318,7 +1322,8 @@ impl App {
             message,
             "stage",
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }
@@ -1335,7 +1340,8 @@ impl App {
             crate::dialog::wrap_line(&message, self.question_width()),
             t("계속", "Go on"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::GitWrite(Box::new(order))));
     }

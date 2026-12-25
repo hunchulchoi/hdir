@@ -4911,7 +4911,7 @@ impl App {
         self.status = None;
         let (left, right) = (view.left.clone(), view.right.clone());
         self.dialog = Some((
-            Dialog::confirm(crate::i18n::t("계획대로 복사", "Copy as planned"), lines),
+            Dialog::confirm(crate::i18n::t("계획대로 복사", "Copy as planned"), lines).reflow(),
             PendingAction::DirApply {
                 left,
                 right,
@@ -7981,7 +7981,8 @@ impl App {
                 message,
                 crate::i18n::t("삭제", "Delete"),
                 crate::i18n::t("취소", "Cancel"),
-            ),
+            )
+            .reflow(),
             PendingAction::AliasDelete { name: entry.name },
         ));
     }
@@ -13923,6 +13924,7 @@ impl App {
             crate::i18n::t("삭제", "Delete"),
             crate::i18n::t("취소", "Cancel"),
         )
+        .reflow()
     }
 
     fn run_remote_delete(
@@ -15480,7 +15482,8 @@ impl App {
             Dialog::danger(
                 crate::i18n::t("이름 변경 실패", "Rename failed"),
                 stranded_lines(cause, stranded),
-            ),
+            )
+            .reflow(),
             PendingAction::Notice,
         ));
     }
@@ -16129,7 +16132,7 @@ impl App {
         let msg = dialog::name_list(names);
         self.status = None;
         self.dialog = Some((
-            Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg),
+            Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg).reflow(),
             PendingAction::Trash { paths },
         ));
     }
@@ -16193,7 +16196,8 @@ impl App {
                 message,
                 crate::i18n::t("삭제", "Delete"),
                 crate::i18n::t("취소", "Cancel"),
-            ),
+            )
+            .reflow(),
             PendingAction::DeletePermanent {
                 panel: self.active,
                 cwd,
@@ -16550,7 +16554,8 @@ impl App {
             msg,
             crate::i18n::t("삭제", "Delete"),
             crate::i18n::t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {
@@ -16597,7 +16602,8 @@ impl App {
             msg,
             crate::i18n::t("비우기", "Empty"),
             crate::i18n::t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {

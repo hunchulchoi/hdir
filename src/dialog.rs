@@ -53,6 +53,9 @@ pub enum Dialog {
         danger: bool,
         /// Long lines wrap to the box (see [`Dialog::wrapped`]).
         wrap: bool,
+        /// Without `wrap`: long lines wrap when every row still fits (see
+        /// [`Dialog::reflow`]).
+        reflow: bool,
     },
     Choice {
         title: String,
@@ -85,6 +88,9 @@ pub enum Dialog {
         /// With `cut`: the message lines a low screen leaves out first (see
         /// [`Dialog::spare_lines`]).
         spare: Vec<usize>,
+        /// A red question's lines after the first wrap when every row still
+        /// fits (see [`Dialog::reflow`]).
+        reflow: bool,
     },
 }
 
@@ -131,6 +137,7 @@ impl Dialog {
             message,
             danger: false,
             wrap: false,
+            reflow: false,
         }
     }
 
@@ -140,6 +147,7 @@ impl Dialog {
             message,
             danger: true,
             wrap: false,
+            reflow: false,
         }
     }
 
@@ -149,6 +157,17 @@ impl Dialog {
     pub fn wrapped(mut self) -> Self {
         if let Dialog::Confirm { wrap, .. } = &mut self {
             *wrap = true;
+        }
+        self
+    }
+
+    /// A line too wide for the box wraps instead of being cut, as long as
+    /// every row still fits the height; on a lower screen each line keeps its
+    /// one row, so that none is pushed off. A choice that is not red (and has
+    /// no [`cut_lines`](Self::cut_lines)) does this without being asked.
+    pub fn reflow(mut self) -> Self {
+        if let Dialog::Confirm { reflow, .. } | Dialog::Choice { reflow, .. } = &mut self {
+            *reflow = true;
         }
         self
     }
@@ -178,6 +197,7 @@ impl Dialog {
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
+            reflow: false,
         }
     }
 
@@ -197,6 +217,7 @@ impl Dialog {
             wrap: true,
             cut: Vec::new(),
             spare: Vec::new(),
+            reflow: false,
         }
     }
 
@@ -572,6 +593,43 @@ pub(crate) fn wrap_exact(s: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// A message line, maybe wrapped for a wider screen, in rows of `width`
+/// cells. One that fits is left as it is. The rows keep its indent; with
+/// `hang` the rows after the first get two more, so that the rest of a long
+/// name does not read as the next one.
+fn rewrap(line: &str, width: usize, hang: bool) -> Vec<String> {
+    if line.width() <= width {
+        return vec![line.to_string()];
+    }
+    let body = line.trim_start_matches(' ');
+    let indent = line.len() - body.len();
+    let more = if hang { 2 } else { 0 };
+    let pad = indent + more;
+    // too narrow for an indent
+    if pad * 2 >= width {
+        return wrap_line(body, width);
+    }
+    wrap_line(body, width - pad)
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let spaces = if i == 0 { indent } else { pad };
+            format!("{}{row}", " ".repeat(spaces))
+        })
+        .collect()
+}
+
+/// All of `lines` in rows of `width`, when that is `room` rows at most. The
+/// lines after the first hang (see [`rewrap`]).
+fn rewrap_all(lines: &[String], width: usize, room: usize) -> Option<Vec<String>> {
+    let rows: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(i, m)| rewrap(m, width, i > 0))
+        .collect();
+    (rows.len() <= room).then_some(rows)
+}
+
 /// First char index to display so that the cursor cell fits in `width` columns.
 /// Stays at 0 while the cursor fits; otherwise the cursor sits at the right edge.
 pub(crate) fn input_window_start(value: &str, cursor: usize, width: usize) -> usize {
@@ -804,6 +862,7 @@ pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
 /// else the answer is not offered); the lines after go from the end
 /// when the terminal is short; the buttons and the hint always stay. `None`
 /// when even those do not fit (the dialog must not be confirmed then).
+/// With `reflow` the lines after the first wrap when all their rows fit.
 fn danger_plan(
     message: &[String],
     options: &[String],
@@ -811,6 +870,7 @@ fn danger_plan(
     area: Rect,
     base: Style,
     colors: &Colors,
+    reflow: bool,
 ) -> Option<(u16, Vec<Line<'static>>)> {
     let buttons_w =
         options.iter().map(|o| o.width() + 4).sum::<usize>() + options.len().saturating_sub(1);
@@ -844,15 +904,19 @@ fn danger_plan(
     if room < rest.len().min(1) {
         return None;
     }
-    let keep = rest.len().min(room);
+    let whole = reflow
+        .then(|| {
+            rest.iter()
+                .flat_map(|m| rewrap(&clean(m), inner_w, true))
+                .collect::<Vec<_>>()
+        })
+        .filter(|rows| rows.len() <= room);
+    let rest =
+        whole.unwrap_or_else(|| rest.iter().take(room).map(|m| middle(m, inner_w)).collect());
     let mut lines: Vec<Line<'static>> = first
         .into_iter()
+        .chain(rest)
         .map(|m| Line::styled(m, base))
-        .chain(
-            rest[..keep]
-                .iter()
-                .map(|m| Line::styled(middle(m, inner_w), base)),
-        )
         .collect();
     lines.push(Line::styled("", base));
     lines.extend(button_lines);
@@ -896,11 +960,13 @@ pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
             options,
             selected,
             danger: true,
+            reflow,
             ..
         } => {
             let theme = theme::builtin("mdir").expect("mdir is built in");
             let colors = Colors::from_theme(&theme);
-            danger_plan(message, options, *selected, area, Style::default(), &colors).is_some()
+            let style = Style::default();
+            danger_plan(message, options, *selected, area, style, &colors, *reflow).is_some()
         }
         // as `render` lays it out: nothing given up for want of height
         Dialog::Confirm {
@@ -976,14 +1042,22 @@ fn plain_plan(
                 .chain([input_line(value, *cursor, inner_w, base)])
                 .collect()
         }
-        Dialog::Confirm { message, wrap, .. } => {
+        Dialog::Confirm {
+            message,
+            wrap,
+            reflow,
+            ..
+        } => {
+            // a wrapped text gives way on a short screen, never the hint
+            let room = (area.height as usize).saturating_sub(4);
             let mut text: Vec<String> = if *wrap {
                 message.iter().flat_map(|m| wrap_line(m, inner_w)).collect()
             } else {
-                message.clone()
+                reflow
+                    .then(|| rewrap_all(message, inner_w, room))
+                    .flatten()
+                    .unwrap_or_else(|| message.clone())
             };
-            // a wrapped text gives way on a short screen, never the hint
-            let room = (area.height as usize).saturating_sub(4);
             if *wrap && text.len() > room {
                 text.truncate(room);
                 if let Some(last) = text.last_mut() {
@@ -1029,18 +1103,24 @@ fn plain_plan(
             options,
             selected,
             ..
-        } => message
-            .iter()
-            .map(|m| Line::styled(m.clone(), base))
-            .chain([Line::styled("", base)])
-            .chain(buttons_lines(options, *selected, base, inner_w, colors))
-            .chain(
-                hints
-                    .iter()
-                    .filter_map(|h| h.iter().find(|h| h.width() <= inner_w))
-                    .flat_map(|h| [Line::styled("", base), Line::styled(h.clone(), base)]),
-            )
-            .collect(),
+        } => {
+            let buttons = buttons_lines(options, *selected, base, inner_w, colors);
+            let hint: Vec<Line> = hints
+                .iter()
+                .filter_map(|h| h.iter().find(|h| h.width() <= inner_w))
+                .flat_map(|h| [Line::styled("", base), Line::styled(h.clone(), base)])
+                .collect();
+            // the border and the blank row besides
+            let room = (area.height as usize).saturating_sub(3 + buttons.len() + hint.len());
+            rewrap_all(message, inner_w, room)
+                .unwrap_or_else(|| message.clone())
+                .into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain([Line::styled("", base)])
+                .chain(buttons)
+                .chain(hint)
+                .collect()
+        }
     };
     (box_w, lines)
 }
@@ -1148,8 +1228,9 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             options,
             selected,
             danger: true,
+            reflow,
             ..
-        } => match danger_plan(message, options, *selected, area, base, &colors) {
+        } => match danger_plan(message, options, *selected, area, base, &colors, *reflow) {
             Some(p) => p,
             None => (
                 area.width.min(40),
@@ -2580,5 +2661,88 @@ mod wrap_tests {
         // when it all fits there is no ellipsis
         let r = rows(&d, 40, 40);
         assert!(!r.iter().any(|l| l.contains('…')));
+    }
+
+    /// Every row of the box ends at its right border.
+    fn closed(r: &[String]) -> bool {
+        let top = r.iter().position(|l| l.contains('┌')).unwrap();
+        let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+        r[top + 1..bottom]
+            .iter()
+            .all(|l| l.trim_end().ends_with('│'))
+    }
+
+    fn box_height(r: &[String]) -> usize {
+        r.iter().filter(|l| l.contains('│')).count()
+    }
+
+    const EXISTS: &str = "Already exists: the yearly report of Choi's 팀, final copy.txt";
+    const FROM: &str = "From the job that copies the downloads folder into the backup disk";
+
+    fn squashed(s: &str) -> String {
+        s.replace(' ', "")
+    }
+
+    #[test]
+    fn a_question_wraps_again_when_the_screen_gets_narrower_or_wider() {
+        let d = Dialog::choice(
+            "t",
+            vec![EXISTS.into(), FROM.into()],
+            vec!["Skip".into(), "Cancel".into()],
+        );
+        let wide = rows(&d, 100, 24);
+        let narrow = rows(&d, 50, 24);
+        for text in [EXISTS, FROM] {
+            assert!(boxed(&wide).contains(&squashed(text)), "{wide:#?}");
+            assert!(boxed(&narrow).contains(&squashed(text)), "{narrow:#?}");
+        }
+        assert!(closed(&narrow), "{narrow:#?}");
+        assert!(box_height(&narrow) > box_height(&wide), "{narrow:#?}");
+        assert_eq!(rows(&d, 100, 24), wide);
+    }
+
+    #[test]
+    fn a_red_question_that_reflows_loses_nothing_on_a_narrow_screen() {
+        let d = Dialog::danger_choice(
+            "t",
+            vec!["Stop it?".into(), FROM.into(), format!("  {EXISTS}")],
+            "Stop",
+            "Go on",
+        )
+        .reflow();
+        let r = rows(&d, 50, 24);
+        for text in [FROM, EXISTS] {
+            assert!(boxed(&r).contains(&squashed(text)), "{r:#?}");
+        }
+        assert!(!boxed(&r).contains('…'), "{r:#?}");
+        assert!(closed(&r), "{r:#?}");
+        // where not every row fits, each line keeps one, cut in the middle
+        let low = rows(&d, 50, 10);
+        assert!(boxed(&low).contains('…'), "{low:#?}");
+        assert!(can_answer_in(&d, Rect::new(0, 0, 50, 10)));
+    }
+
+    #[test]
+    fn a_confirm_that_reflows_wraps_where_every_row_fits() {
+        let d = Dialog::confirm("t", vec![EXISTS.into(), FROM.into()]).reflow();
+        let r = rows(&d, 50, 24);
+        for text in [EXISTS, FROM] {
+            assert!(boxed(&r).contains(&squashed(text)), "{r:#?}");
+        }
+        assert!(closed(&r), "{r:#?}");
+        // two lines, a blank row, the hint and the border: none is pushed off
+        let low = rows(&d, 50, 6);
+        assert!(boxed(&low).contains("Alreadyexists"), "{low:#?}");
+        assert!(boxed(&low).contains("Fromthejob"), "{low:#?}");
+        assert!(boxed(&low).contains("Enter:Yes"), "{low:#?}");
+    }
+
+    #[test]
+    fn a_wrapped_line_keeps_its_indent_and_hangs_the_rest() {
+        assert_eq!(rewrap("  short", 20, true), ["  short"]);
+        assert_eq!(rewrap("  aaaa bbbb", 8, false), ["  aaaa", "  bbbb"]);
+        assert_eq!(rewrap("  aaaa bbbb", 10, true), ["  aaaa", "    bbbb"]);
+        // no space to break at: the indent stays with the word
+        assert_eq!(rewrap("  abcdefgh", 6, false), ["  abcd", "  efgh"]);
     }
 }

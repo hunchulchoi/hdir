@@ -89,7 +89,8 @@ impl App {
             msg,
             crate::i18n::t("종료", "End"),
             crate::i18n::t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.dialog = Some((
             dialog,
             PendingAction::KillProcess {
