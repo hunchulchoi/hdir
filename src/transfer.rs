@@ -2920,6 +2920,16 @@ struct Waiting {
     count: Option<u64>,
     /// What was put at the destination.
     placed: Option<Landed>,
+    /// A later item of this job was written over it.
+    replaced: bool,
+}
+
+/// Mark the waiting items `name` was written over.
+fn mark_replaced(waiting: &mut [Waiting], name: &OsString) {
+    let written = fold_name(name);
+    for w in waiting {
+        w.replaced |= fold_name(&w.name) == written;
+    }
 }
 
 /// Which entry a path names: another one put in its place is not it.
@@ -3372,9 +3382,15 @@ fn item(
                 before,
                 count: sent,
                 placed: received.as_deref().and_then(landed),
+                replaced: false,
             });
         }
-        return delete_remote_source(s, spec, name, before, ctl.cancel_flag(), &mut false);
+        let mut lost = false;
+        let step = delete_remote_source(s, spec, name, before, ctl.cancel_flag(), &mut lost);
+        if lost {
+            ended_lost(r);
+        }
+        return step;
     }
     let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
     if ctl.is_cancelled() {
@@ -3742,12 +3758,14 @@ fn looked_up(
 /// Names that are one name on a disk that ignores case or the way a letter is
 /// composed (APFS): one would overwrite the other.
 fn fold_together(names: &[OsString]) -> bool {
-    use unicode_normalization::UnicodeNormalization;
     let mut seen = std::collections::HashSet::with_capacity(names.len());
-    names.iter().any(|n| {
-        let folded = n.to_string_lossy().to_lowercase();
-        !seen.insert(folded.nfd().collect::<String>())
-    })
+    names.iter().any(|n| !seen.insert(fold_name(n)))
+}
+
+/// `name` as such a disk tells names apart.
+fn fold_name(name: &OsString) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_string_lossy().to_lowercase().nfd().collect()
 }
 
 fn try_rsync_with_bin(
@@ -4238,12 +4256,12 @@ fn settle_sources(
     r: &mut OpReport,
 ) -> Result<(), Unsure> {
     let flushed = incoming.flush(ctl, r);
-    let of = waiting.len();
+    // counted over the whole job, not over this batch
+    let of = spec.names.len();
     // nothing more is asked of a server that stopped answering
     let mut lost = matches!(&spec.src, Side::Remote(s) if !s.is_alive());
-    let mut stopped = false;
     let mut shown = false;
-    for (i, w) in std::mem::take(waiting).into_iter().enumerate() {
+    for w in std::mem::take(waiting) {
         let name = lossy(&w.name);
         let there = real.map(|d| d.join(&w.name));
         let on_disk = there.as_ref().is_some_and(|there| match &flushed {
@@ -4251,26 +4269,36 @@ fn settle_sources(
             Err(Unsure::Missed(m)) => !m.iter().any(|p| p.starts_with(there)),
             Err(_) => false,
         });
+        let cancelled = || {
+            Step::Partial(crate::tr!(
+                "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
+                "Cancelled. Copied, source kept: {name}"
+            ))
+        };
         let step = match (&spec.src, there) {
             (Side::Remote(s), Some(there)) if on_disk => {
                 if ctl.is_cancelled() {
-                    stopped = true;
-                    Step::Partial(crate::tr!(
-                        "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
-                        "Cancelled. Copied, source kept: {name}"
-                    ))
+                    cancelled()
                 } else if lost {
                     Step::Partial(crate::tr!(
                         "연결이 응답하지 않아 원본을 지우지 않음 (복사는 됨): {name}",
                         "The server stopped answering. Copied, source kept: {name}"
                     ))
+                } else if w.replaced {
+                    Step::Partial(crate::tr!(
+                        "이번 전송의 다른 항목이 덮어써 원본을 지우지 않음: {name}",
+                        "Source kept: another item of this transfer replaced what was received: {name}"
+                    ))
                 } else if w.placed.is_none() || landed(&there) != w.placed {
                     Step::Partial(crate::tr!(
-                        "받은 것이 다른 것으로 바뀌었거나 없어져(대소문자만 다른 이름 등) 원본을 지우지 않음: {name}",
-                        "Source kept: what was received is gone or another item took its place (names differing only in case?): {name}"
+                        "받은 것이 다른 것으로 바뀌었거나 없어져 원본을 지우지 않음: {name}",
+                        "Source kept: what was received is gone or another item took its place: {name}"
                     ))
                 } else {
-                    match count(&spec.dst, &spec.dest_dir, &w.name, ctl.cancel_flag()) {
+                    let now = count(&spec.dst, &spec.dest_dir, &w.name, ctl.cancel_flag());
+                    match now {
+                        // the count itself gives up on Esc
+                        _ if ctl.is_cancelled() => cancelled(),
                         None => Step::Partial(crate::tr!(
                             "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}",
                             "Source kept: what was received could not be checked: {name}"
@@ -4280,13 +4308,11 @@ fn settle_sources(
                             "Source kept, what was received has changed: {name}"
                         )),
                         _ => {
-                            ctl.on_deleting(Some((i + 1, of)));
+                            let at = r.copied + r.partial + r.skipped + 1;
+                            ctl.on_deleting(Some((at, of)));
                             shown = true;
                             let cancel = ctl.cancel_flag();
-                            let step =
-                                delete_remote_source(s, spec, &w.name, w.before, cancel, &mut lost);
-                            stopped |= ctl.is_cancelled() && matches!(step, Step::Partial(_));
-                            step
+                            delete_remote_source(s, spec, &w.name, w.before, cancel, &mut lost)
                         }
                     }
                 }
@@ -4301,10 +4327,20 @@ fn settle_sources(
     if shown {
         ctl.on_deleting(None);
     }
-    if stopped && r.outcome == OpOutcome::Done {
-        r.outcome = OpOutcome::Cancelled;
+    if lost {
+        ended_lost(r);
     }
     flushed
+}
+
+/// A server that stopped answering is how the job ended.
+fn ended_lost(r: &mut OpReport) {
+    if !matches!(r.outcome, OpOutcome::Failed(_)) {
+        r.outcome = OpOutcome::Failed(crate::tr!(
+            "서버가 응답하지 않아 원본을 지우지 못함",
+            "The server stopped answering: sources were not deleted"
+        ));
+    }
 }
 
 /// Count one item and give its line.
@@ -4425,6 +4461,7 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         bytes: scanned.iter().sum(),
     });
     let mut r = report(OpOutcome::Done);
+    let is_move = spec.kind == JobKind::Move;
     let mut incoming = Received::new();
     let mut waiting: Vec<Waiting> = Vec::new();
     for (name, &sc) in spec.names.iter().zip(&scanned) {
@@ -4453,7 +4490,8 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
         let src = spec.src_dir.join(name);
         ctl.on_progress(0, &src);
-        match item(
+        let overwritten = r.overwritten;
+        let step = item(
             spec,
             &route,
             real.as_deref(),
@@ -4463,7 +4501,11 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             ctl,
             &mut r,
             &mut incoming,
-        ) {
+        );
+        if r.overwritten > overwritten {
+            mark_replaced(&mut waiting, name);
+        }
+        match step {
             Step::Later(w) => waiting.push(w),
             step @ Step::Stop(_) => {
                 tally(src, step, ctl, &mut r);
@@ -4473,18 +4515,21 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
         ctl.on_progress(sc, &src);
         ctl.on_item_done(&src);
-        if incoming.batch_is_full(waiting.len())
-            && let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settle_sources(
+        if incoming.batch_is_full(waiting.len()) {
+            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settle_sources(
                 spec,
                 real.as_deref(),
                 &mut waiting,
                 &mut incoming,
                 ctl,
                 &mut r,
-            )
-        {
-            ended_unsure(&mut r, why);
-            break;
+            ) {
+                ended_unsure(&mut r, why);
+                break;
+            }
+            if matches!(r.outcome, OpOutcome::Failed(_)) {
+                break;
+            }
         }
     }
     // also after a stop: what is in place stays, and what arrived is moved
@@ -4499,6 +4544,10 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         &mut r,
     ) {
         ended_unsure(&mut r, why);
+    }
+    // Esc that left a source behind, whenever it came
+    if is_move && ctl.is_cancelled() && r.partial > 0 && r.outcome == OpOutcome::Done {
+        r.outcome = OpOutcome::Cancelled;
     }
     r
 }
@@ -5548,6 +5597,8 @@ mod tests {
         deleting: Vec<Option<(usize, usize)>>,
         /// Esc once this many sources are being deleted.
         esc_at: Option<usize>,
+        /// Once set, Esc comes right after the next look for it.
+        esc_after_look: Arc<AtomicBool>,
     }
 
     impl Ctl {
@@ -5567,6 +5618,7 @@ mod tests {
                 lines: vec![],
                 deleting: vec![],
                 esc_at: None,
+                esc_after_look: Arc::default(),
             }
         }
     }
@@ -5588,6 +5640,10 @@ mod tests {
             }
         }
         fn is_cancelled(&self) -> bool {
+            if self.esc_after_look.swap(false, Ordering::SeqCst) {
+                self.cancel.store(true, Ordering::SeqCst);
+                return false;
+            }
             self.cancel.load(Ordering::SeqCst)
         }
         fn on_conflict(&mut self, dest: &Path) -> ConflictAction {
@@ -9886,11 +9942,17 @@ mod tests {
         #[test]
         fn the_deletes_on_the_server_are_counted() {
             let t = tempfile::tempdir().unwrap();
-            let f = host(&[], &[], "1\x001\x00");
-            let s = download(JobKind::Move, &f, &["a", "b"], t.path());
+            let f = host(&[], &[], "1\x001\x001\x00");
+            let s = download(JobKind::Move, &f, &["a", "b", "c"], t.path());
             let mut c = Ctl::new();
-            with_disk(Arc::new(Recorder::default()), || run(&s, &mut c));
-            assert_eq!(c.deleting, [Some((1, 2)), Some((2, 2)), None]);
+            let disk = Recorder {
+                batch: 2,
+                ..Recorder::default()
+            };
+            with_disk(Arc::new(disk), || run(&s, &mut c));
+            // counted over the whole job, not over each batch
+            let want = [Some((1, 3)), Some((2, 3)), None, Some((3, 3)), None];
+            assert_eq!(c.deleting, want);
         }
 
         #[test]
@@ -9947,7 +10009,8 @@ mod tests {
         // ---- what was placed is still there ----
 
         /// Where names ignore case `a` takes the place of `A`, with as many
-        /// entries as before.
+        /// entries as before. On a disk that tells case apart the two do not
+        /// meet: the test then asserts nothing about replacing.
         #[test]
         fn a_file_another_item_replaced_keeps_its_source() {
             let t = tempfile::tempdir().unwrap();
@@ -9961,6 +10024,14 @@ mod tests {
             if blind {
                 assert_eq!((r.copied, r.partial, deletions(&f)), (1, 1, 1), "{r:?}");
                 assert_eq!(r.done_sources, [p("/srv/a")]);
+                // known from the names, whatever the file system says of ids
+                assert!(
+                    r.warnings
+                        .iter()
+                        .any(|w| w.contains("다른 항목")
+                            || w.contains("another item of this transfer")),
+                    "{r:?}"
+                );
             } else {
                 assert_eq!((r.copied, deletions(&f)), (2, 2), "{r:?}");
             }
@@ -9987,6 +10058,7 @@ mod tests {
         }
 
         /// A folder and a name that opens it too: the batch is settled first.
+        /// Asserts nothing on a disk that tells case apart.
         #[test]
         fn an_item_that_lands_on_a_waiting_folder_waits_for_the_batch() {
             let t = tempfile::tempdir().unwrap();
@@ -10008,6 +10080,48 @@ mod tests {
             with_disk(Arc::new(Recorder::default()), || run(&s, &mut c));
             let marks: Vec<Mark> = c.lines.iter().map(|l| l.0).collect();
             assert_eq!(marks, [Mark::Done, Mark::Skipped], "{:?}", c.lines);
+        }
+
+        fn waiting_for(name: &str) -> Waiting {
+            Waiting {
+                name: name.into(),
+                before: None,
+                count: None,
+                placed: None,
+                replaced: false,
+            }
+        }
+
+        #[test]
+        fn what_is_written_over_under_another_spelling_is_marked() {
+            // 한글 composed and decomposed
+            let (composed, apart) = ("\u{ac00}.txt", "\u{1100}\u{1161}.TXT");
+            let mut waiting = vec![
+                waiting_for("Read Me"),
+                waiting_for(composed),
+                waiting_for("other"),
+            ];
+            mark_replaced(&mut waiting, &"read me".into());
+            mark_replaced(&mut waiting, &apart.into());
+            let marked: Vec<bool> = waiting.iter().map(|w| w.replaced).collect();
+            assert_eq!(marked, [true, true, false]);
+        }
+
+        #[test]
+        fn esc_during_the_last_count_is_a_cancel() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], "1\x00");
+            let s = download(JobKind::Move, &f, &["a"], t.path());
+            let mut c = Ctl::new();
+            let armed = Arc::clone(&c.esc_after_look);
+            let disk = Recorder {
+                meanwhile: Some(Box::new(move || armed.store(true, Ordering::SeqCst))),
+                ..Recorder::default()
+            };
+            let r = with_disk(Arc::new(disk), || run(&s, &mut c));
+            assert_eq!(r.outcome, OpOutcome::Cancelled, "{r:?}");
+            assert_eq!((r.partial, deletions(&f)), (1, 0), "{r:?}");
+            assert!(kept_as_copied(&r.warnings[0], "a"), "{r:?}");
         }
 
         #[test]
@@ -10055,6 +10169,7 @@ mod tests {
                 before: Some("1 2".into()),
                 count: None,
                 placed: None,
+                replaced: false,
             }];
             let mut r = report(OpOutcome::Done);
             let done = settle_sources(
@@ -10101,6 +10216,7 @@ mod tests {
             let r = with_disk(Arc::new(Recorder::default()), || run(&s, &mut Ctl::new()));
             assert_eq!(asked(&f, "mktemp -d .hdir-del."), 1);
             assert_eq!((r.copied, r.partial), (0, 3), "{r:?}");
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
             // the first may have been set aside before the answer was lost
             assert!(r.warnings[0].contains(".hdir-del."), "{r:?}");
             assert!(!r.warnings[1].contains(".hdir-del."), "{r:?}");
@@ -10116,6 +10232,7 @@ mod tests {
             assert_eq!(asked(&f, "mktemp -d .hdir-del."), 1);
             assert_eq!(asked(&f, "/srv/.hdir-del.Q1"), 1, "{:?}", f.remote_cmds());
             assert_eq!(r.partial, 3, "{r:?}");
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
             assert!(r.warnings[0].contains("/srv/.hdir-del.Q1/a"), "{r:?}");
         }
 
@@ -10154,13 +10271,15 @@ mod tests {
             // a new file with an old time of its own, as rsync -t leaves it;
             // made again should the file system's clock not have ticked
             let path = t.path().join("d/새 it's");
-            loop {
+            for attempt in 0.. {
+                assert!(attempt < 1000, "the file system's clock does not move");
                 let new = fs::File::create(&path).unwrap();
                 new.set_modified(std::time::UNIX_EPOCH).unwrap();
                 if changed_at(&new.metadata().unwrap()) >= start {
                     break;
                 }
                 fs::remove_file(&path).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let mut r = report(OpOutcome::Done);
             r.done_sources = vec![p("/srv/d")];

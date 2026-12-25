@@ -743,24 +743,7 @@ fn a_tree_of_empty_folders_is_flushed_on_the_way() {
     assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
     let lines = order(&rec);
     let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
-    let top = dst.join("d");
-    let mut made = vec![top.clone()];
-    made.extend((0..9).map(|n| top.join(n.to_string())));
-    assert_eq!(settles, flushes_for(&made, 4), "{lines:?}");
-}
-
-/// Flushes a cap of `within` asks for, from the folders made: each is held
-/// with the one it is in.
-fn flushes_for(folders: &[PathBuf], within: usize) -> usize {
-    let mut held = std::collections::BTreeSet::new();
-    let mut flushes = 0;
-    for f in folders {
-        held.extend([f.parent().unwrap().to_path_buf(), f.clone()]);
-        if held.len() >= within {
-            flushes += 1;
-            held.clear();
-        }
-    }
-    // and the last one at the end
-    flushes + 1
+    // each folder is held with the one it is in, so of d and d/0..d/8 the cap
+    // of 4 is reached at d/1, d/4 and d/7; the end flushes what is left
+    assert_eq!(settles, 4, "{lines:?}");
 }
