@@ -16,11 +16,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Leader;
 use crate::ports_view::is_cursor_action;
 use crate::services::{Active, Op, Scope, Unit};
 use crate::services_run::{Answer, ListResult, Lister, Transport, run_op};
@@ -613,48 +613,31 @@ pub fn matches(u: &Unit, needle: &str) -> bool {
             .any(|f| f.to_lowercase().contains(needle))
 }
 
-/// The key hint for the footer, from the live keymap: spelled out where it
-/// fits in `width` columns, else closer together, then with the least
-/// useful items left out.
-/// `menu`: the leader key, when the pane has its menu.
-pub fn hint(width: usize, menu: Option<char>) -> String {
-    // most important first
-    let mut items: Vec<(String, &str)> = vec![
-        ("Esc".into(), t("닫기", "close")),
-        ("Enter".into(), t("로그", "logs")),
-        ("f".into(), t("전체", "full")),
-        ("/".into(), t("거르기", "filter")),
-        ("F5".into(), t("재시작", "restart")),
-        ("F4".into(), t("중지", "stop")),
-        ("F2".into(), t("시작", "start")),
-        ("F6".into(), t("시스템/사용자", "system/user")),
-        ("< > =".into(), t("정렬", "sort")),
-        ("r".into(), t("새로고침", "refresh")),
-    ];
-    if let Some(c) = menu {
-        items.insert(2, (c.to_string(), t("메뉴", "menu")));
-    }
-    let join = |n: usize, sep: &str, glue: &str| {
-        let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
-        // leaving comes last on the screen
-        shown.sort_by_key(|(k, _)| k == "Esc");
-        shown
-            .iter()
-            .map(|(k, what)| format!("{k}{glue}{what}"))
-            .collect::<Vec<_>>()
-            .join(sep)
+/// The key hint for the footer, as many keys as `width` columns hold. With a
+/// leader menu the F keys are named by their way in it, which every terminal
+/// sends.
+pub fn hint(width: usize, leader: Option<&Leader>) -> String {
+    let fkey = |n: u8| {
+        leader
+            .and_then(|l| l.fkey_text(Context::Services, n))
+            .unwrap_or_else(|| format!("F{n}"))
     };
-    for n in (1..=items.len()).rev() {
-        let long = join(n, " · ", " ");
-        if long.width() <= width {
-            return long;
-        }
-        let short = join(n, " ", ":");
-        if short.width() <= width {
-            return short;
-        }
+    let mut items = vec![
+        (5, "Enter".into(), t("로그", "logs")),
+        (7, "f".into(), t("전체", "full")),
+        (2, "/".into(), t("거르기", "filter")),
+        (3, fkey(5), t("재시작", "restart")),
+        (4, fkey(4), t("중지", "stop")),
+        (6, fkey(2), t("시작", "start")),
+        (8, fkey(6), t("시스템/사용자", "system/user")),
+        (9, "< > =".into(), t("정렬", "sort")),
+        (10, "r".into(), t("새로고침", "refresh")),
+        (0, "Esc".into(), t("닫기", "close")),
+    ];
+    if let Some(c) = leader.and_then(|l| l.keys.first()) {
+        items.insert(1, (1, c.to_string(), t("메뉴", "menu")));
     }
-    fit_width(&join(1, " ", ":"), width)
+    crate::toolwin::hint_line(&items, width, true)
 }
 
 /// The columns: the unit, the active/sub state, the load state; the
@@ -853,6 +836,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::sync::atomic::Ordering as AtOrd;
     use std::time::Instant;
+    use unicode_width::UnicodeWidthStr;
 
     fn km() -> Keymap {
         Keymap::preset("mdir").unwrap()

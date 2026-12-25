@@ -1541,72 +1541,72 @@ impl GitPane {
     /// The key hint for the footer. `menu`: the leader key, when there is one.
     pub fn hint(&self, width: usize, menu: Option<char>) -> String {
         let what = &self.here().what;
-        let enter = if self.asks() {
-            t("믿고 열기", "open anyway")
-        } else {
-            what.enter_name()
-        };
-        let mut items: Vec<String> = vec![
-            self.way_out(),
-            format!("Enter {enter}"),
-            format!("g h b s {}", t("목록", "lists")),
-        ];
-        if matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
-            items.push(format!("o {}", t("패널에서 보기", "show in panel")));
+        let asks = self.asks();
+        let changes = *what == What::Changes;
+        // (the rank, the key, what it does)
+        let mut items: Vec<(u8, &str, &str)> = Vec::new();
+        match what {
+            // nothing is written before the repository is trusted
+            _ if asks => {}
+            What::Branches => items.extend([
+                (1, "u", t("전환", "switch")),
+                (6, "a", t("새 브랜치", "new branch")),
+            ]),
+            What::Stashes => items.extend([
+                (1, "u", t("꺼내기", "take out")),
+                (5, "a", t("넣기", "stash")),
+                (6, "d", t("버리기", "drop")),
+            ]),
+            _ => {}
         }
-        if *what == What::Changes {
-            let page = self.here();
+        let page = self.here();
+        if asks {
+            items.push((1, "Enter", t("믿고 열기", "open anyway")));
+        } else if !(changes && page.heading().is_some()) {
+            items.push((7, "Enter", what.enter_name()));
+        }
+        if changes && !asks {
             let first = page.chosen().first().copied();
             let section = first.and_then(|i| page.data.as_ref()?.item(i));
             let verb = match section.map(|item| item.section) {
                 Some(Section::Staged) => t("stage 빼기", "unstage"),
                 _ => "stage",
             };
-            items.insert(2, format!("t {verb}"));
-            items.insert(3, format!("a {}", t("모두 stage", "stage all")));
-            items.insert(4, format!("c {}", t("커밋", "commit")));
-            items.push(format!("d {}", t("버리기", "discard")));
-            items.push(format!("e {}", t("편집", "edit")));
-            if page.heading().is_some() {
-                items.remove(1);
-            }
+            items.push((4, "t", verb));
+            items.push((6, "a", t("모두 stage", "stage all")));
+            items.push((2, "c", t("커밋", "commit")));
+            items.push((3, "m", t("원격", "remote")));
         }
-        if *what == What::Branches {
-            items.insert(1, format!("u {}", t("전환", "switch")));
-            items.insert(2, format!("a {}", t("새 브랜치", "new branch")));
+        items.push((8, "f", t("전체", "full")));
+        items.push((11, "g h b s", t("목록", "lists")));
+        if !asks && matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
+            items.push((12, "o", t("패널에서 보기", "show in panel")));
         }
-        if *what == What::Stashes {
-            items.insert(1, format!("u {}", t("꺼내기", "take out")));
-            items.insert(2, format!("a {}", t("넣기", "stash")));
-            items.insert(3, format!("d {}", t("버리기", "drop")));
+        if changes && !asks {
+            items.push((9, "d", t("버리기", "discard")));
+            items.push((10, "e", t("편집", "edit")));
         }
-        if matches!(what, What::Changes | What::Branches) {
-            items.push(format!("m {}", t("원격", "remote")));
-        }
-        items.extend([
-            format!("/ {}", t("거르기", "filter")),
-            format!("r {}", t("새로고침", "reload")),
-        ]);
-        items.insert(4.min(items.len()), format!("f {}", t("전체", "full")));
+        items.push((13, "/", t("거르기", "filter")));
+        items.push((14, "r", t("새로고침", "reload")));
+        let mut items: Vec<_> = (items.into_iter())
+            .map(|(rank, key, what)| (rank, key.to_string(), what))
+            .collect();
         if let Some(c) = menu {
-            items.insert(1, format!("{c} {}", t("메뉴", "menu")));
+            items.insert(0, (5, c.to_string(), t("메뉴", "menu")));
         }
-        for n in (1..=items.len()).rev() {
-            // leaving comes last on the screen
-            let mut shown: Vec<&str> = items.iter().take(n).map(String::as_str).collect();
-            shown.rotate_left(1);
-            let text = shown.join(" · ");
-            if text.width() <= width {
-                return text;
-            }
-        }
-        items.swap_remove(0)
+        // leaving comes last on the screen
+        items.push((0, "Esc".into(), self.way_out_to()));
+        crate::toolwin::hint_line(&items, width, false)
     }
 
     /// What Esc does ([`Self::back`]), the part of the hint that always
     /// stays.
     pub fn way_out(&self) -> String {
-        let to = if self.says_writing().is_some() {
+        format!("Esc {}", self.way_out_to())
+    }
+
+    fn way_out_to(&self) -> &'static str {
+        if self.says_writing().is_some() {
             t("멈춤", "stop")
         } else if !self.here().filter.is_empty() {
             t("거르기 끔", "clear filter")
@@ -1614,8 +1614,7 @@ impl GitPane {
             t("위로", "up")
         } else {
             t("닫기", "close")
-        };
-        format!("Esc {to}")
+        }
     }
 }
 

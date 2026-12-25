@@ -1803,6 +1803,46 @@ fn packages_the_menu_hint_and_help_have_search_and_install() {
 }
 
 #[test]
+fn packages_the_hint_at_80_and_60_columns_has_search_and_ends_with_the_menu() {
+    for (lang, wide, narrow) in [
+        (
+            Lang::Ko,
+            "f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 Esc:닫기 \\:메뉴",
+            "/:거르기 u:업그레이드 d:삭제 i:검색 Esc:닫기 \\:메뉴",
+        ),
+        (
+            Lang::En,
+            "f:full /:filter u:upgrade d:remove i:search U:all Esc:close \\:menu",
+            "/:filter u:upgrade d:remove i:search Esc:close \\:menu",
+        ),
+    ] {
+        with_lang(lang, || {
+            let (_f, _s, _t, mut app) = searching();
+            for (width, want) in [(80, wide), (60, narrow)] {
+                let text = draw_text(&mut app, width, 24);
+                let hint = text.lines().find(|l| l.contains("Esc:")).unwrap();
+                // (at 80 the panels show at both sides)
+                let hint = hint.split('│').find(|l| l.contains("Esc:")).unwrap();
+                assert_eq!(hint.trim(), want, "{width}\n{text}");
+            }
+            search_for(&mut app, "rip");
+            for width in [80, 60] {
+                let text = draw_text(&mut app, width, 24);
+                let hint = text.lines().find(|l| l.contains("Esc:")).unwrap();
+                for want in ["I:", "i:", "\\:"] {
+                    assert!(hint.contains(want), "{width} {want}\n{text}");
+                }
+            }
+            press(&mut app, KeyCode::Esc);
+            // without a leader key there is no menu to name
+            app.settings.leader.keys.clear();
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("i:") && !text.contains("\\:"), "{text}");
+        });
+    }
+}
+
+#[test]
 fn packages_a_search_waits_for_the_list() {
     use std::sync::atomic::Ordering::SeqCst;
     with_lang(Lang::Ko, || {

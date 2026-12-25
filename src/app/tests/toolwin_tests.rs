@@ -772,6 +772,32 @@ fn toolwin_table_the_hint_says_slash_filters() {
     }
 }
 
+/// Many terminals keep the F keys: the menu's way is named instead.
+#[test]
+fn toolwin_the_hint_names_the_menu_s_way_for_the_f_keys() {
+    for (lang, stop, restart) in [(Lang::Ko, "중지", "재시작"), (Lang::En, "stop", "restart")]
+    {
+        with_lang(lang, || {
+            for kind in [Kind::Docker, Kind::Services] {
+                for w in [60, 80, 160] {
+                    let mut e = open_at(kind, w, 24);
+                    let text = draw_text(&mut e.app, w, 24);
+                    assert!(says(&text, "\\4", stop), "{kind:?} {w}\n{text}");
+                    assert!(says(&text, "\\5", restart), "{kind:?} {w}\n{text}");
+                    if w > 60 {
+                        let logs = crate::i18n::t("로그", "logs");
+                        assert!(says(&text, "Enter", logs), "{kind:?} {w}\n{text}");
+                    }
+                    // no menu: the F keys
+                    e.app.settings.leader.keys.clear();
+                    let text = draw_text(&mut e.app, w, 24);
+                    assert!(says(&text, "F4", stop), "{kind:?} {w}\n{text}");
+                }
+            }
+        });
+    }
+}
+
 fn says(text: &str, key: &str, what: &str) -> bool {
     text.contains(&format!("{key} {what}")) || text.contains(&format!("{key}:{what}"))
 }

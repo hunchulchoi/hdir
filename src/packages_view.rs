@@ -1268,61 +1268,41 @@ pub fn hint(
     } else {
         t("닫기", "close")
     };
-    // most important first
-    let mut items: Vec<(String, &str)> = vec![
-        ("Esc".into(), out),
-        ("Enter".into(), t("자세히", "details")),
-        ("f".into(), t("전체", "full")),
-        ("/".into(), t("거르기", "filter")),
-        ("u".into(), t("업그레이드", "upgrade")),
-        ("d".into(), t("삭제", "remove")),
-        ("i".into(), t("검색", "search")),
-        ("U".into(), t("전부", "all")),
-        ("r".into(), t("다시 읽기", "reload")),
-        ("R".into(), t("색인", "index")),
-        ("Space".into(), t("선택", "select")),
-        ("s".into(), t("정렬", "sort")),
-        ("y".into(), t("이름 복사", "copy name")),
-    ];
-    if several {
-        items.insert(8, ("m".into(), t("관리자", "manager")));
-    }
-    if results {
-        items = vec![
-            ("Esc".into(), out),
-            ("Enter".into(), t("자세히", "details")),
-            ("I".into(), t("설치", "install")),
-            ("i".into(), t("다시 검색", "search again")),
-            ("Space".into(), t("선택", "select")),
-            ("/".into(), t("거르기", "filter")),
-            ("f".into(), t("전체", "full")),
-            ("y".into(), t("이름 복사", "copy name")),
-        ];
-    }
-    if let Some(c) = menu {
-        items.insert(2, (c.to_string(), t("메뉴", "menu")));
-    }
-    let join = |n: usize, sep: &str, glue: &str| {
-        let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
-        // leaving comes last on the screen
-        shown.sort_by_key(|(k, _)| k == "Esc");
-        shown
-            .iter()
-            .map(|(k, what)| format!("{k}{glue}{what}"))
-            .collect::<Vec<_>>()
-            .join(sep)
+    let mut items = if results {
+        vec![
+            (6, "Enter".into(), t("자세히", "details")),
+            (2, "I".into(), t("설치", "install")),
+            (3, "i".into(), t("다시 검색", "search again")),
+            (5, "Space".into(), t("선택", "select")),
+            (4, "/".into(), t("거르기", "filter")),
+            (7, "f".into(), t("전체", "full")),
+            (8, "y".into(), t("이름 복사", "copy name")),
+        ]
+    } else {
+        vec![
+            (8, "Enter".into(), t("자세히", "details")),
+            (6, "f".into(), t("전체", "full")),
+            (4, "/".into(), t("거르기", "filter")),
+            (3, "u".into(), t("업그레이드", "upgrade")),
+            (5, "d".into(), t("삭제", "remove")),
+            (2, "i".into(), t("검색", "search")),
+            (7, "U".into(), t("전부", "all")),
+            (10, "r".into(), t("다시 읽기", "reload")),
+            (11, "R".into(), t("색인", "index")),
+            (12, "Space".into(), t("선택", "select")),
+            (13, "s".into(), t("정렬", "sort")),
+            (14, "y".into(), t("이름 복사", "copy name")),
+        ]
     };
-    for n in (1..=items.len()).rev() {
-        let long = join(n, " · ", " ");
-        if long.width() <= width {
-            return long;
-        }
-        let short = join(n, " ", ":");
-        if short.width() <= width {
-            return short;
-        }
+    if several && !results {
+        items.push((9, "m".into(), t("관리자", "manager")));
     }
-    fit_width(&join(1, " ", ":"), width)
+    items.push((0, "Esc".into(), out));
+    // last, as it has the rest
+    if let Some(c) = menu {
+        items.push((1, c.to_string(), t("메뉴", "menu")));
+    }
+    crate::toolwin::hint_line(&items, width, true)
 }
 
 /// The widths of the name, the installed and the newer version; the kind's
@@ -1895,7 +1875,9 @@ mod tests {
                     text.contains("한글") && text.contains('…') == (w < 100),
                     "{text}"
                 );
-                assert!(text.contains("f 전체") || text.contains("f:전체"), "{text}");
+                assert!(text.contains("i:검색"), "{text}");
+                // (a narrower window is the whole screen anyway)
+                assert!(w < 80 || text.contains("f:전체"), "{text}");
             }
         });
     }
@@ -2314,7 +2296,7 @@ mod tests {
                 "│   한글이름이아주긴패키지입니다… 1.0                                   formula│",
             ];
             let foot = [
-                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 Esc:닫기      │",
+                "│ f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 r:다시 읽기 Esc:닫기 \\:메뉴│",
                 "└──────────────────────────────────────────────────────────────────────────────┘",
             ];
             assert_rows(&draw(&mut p, 80, 24), 80, 24, &head, &foot);
@@ -2327,7 +2309,7 @@ mod tests {
                 "│   한글이름이아주긴패키지입니다정말로               1.0                                                        formula│",
             ];
             let foot = [
-                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 r:다시 읽기 R:색인 Space:선택 s:정렬 Esc:닫기  │",
+                "│ Enter:자세히 f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 r:다시 읽기 R:색인 Space:선택 s:정렬 Esc:닫기 \\:메뉴  │",
                 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
             ];
             assert_rows(&draw(&mut p, 120, 40), 120, 40, &head, &foot);
@@ -2340,7 +2322,7 @@ mod tests {
                 "│   한글이름이아주…  1.0                  formula│",
             ];
             let foot = [
-                "│ Enter:자세히 \\:메뉴 f:전체 /:거르기 Esc:닫기   │",
+                "│ /:거르기 u:업그레이드 i:검색 Esc:닫기 \\:메뉴   │",
                 "└────────────────────────────────────────────────┘",
             ];
             assert_rows(&draw(&mut p, 50, 20), 50, 20, &head, &foot);

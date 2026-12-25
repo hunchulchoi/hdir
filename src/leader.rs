@@ -1178,6 +1178,14 @@ impl Leader {
         self.spoken(path)
     }
 
+    /// The leader key and the path under it that press the F key `n` in the
+    /// pane of `ctx`, for a terminal that does not send it. Without blanks
+    /// (`\4`): it stands in a line of keys with blanks between them.
+    pub fn fkey_text(&self, ctx: Context, n: u8) -> Option<String> {
+        let way = self.spoken(self.menu_for(ctx)?.path_to(Cmd::Key(n))?)?;
+        Some(way.replace(' ', ""))
+    }
+
     /// The leader key and then `path`, as a label names them.
     fn spoken(&self, path: Vec<char>) -> Option<String> {
         let lead = *self.keys.first()?;
