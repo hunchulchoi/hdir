@@ -2313,9 +2313,10 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
-    /// Held once by each list reader (packages, Docker, services) still
-    /// alive, and once by an open services window, for the readers it starts
-    /// later. The windows are dropped before the count is read.
+    /// Held once by each list reader (packages, Docker, services, a
+    /// server's monitor) still alive, and once by an open services window or
+    /// server's monitor, for the readers it starts later. The windows are
+    /// dropped before the count is read.
     list_readers: Arc<()>,
     /// The longest quitting waits for those readers. A test sets its own, so
     /// that what it asserts does not race a loaded machine.
