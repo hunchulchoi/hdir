@@ -800,6 +800,9 @@ mod tests {
         let merge = next(d);
         let (from, to) = (merge.from.clone(), merge.to.clone());
         git(d, &["config", "branch.main.mergeoptions", "-s ours"]);
+        // (without a name git would fail before the commit)
+        git(d, &["config", "user.name", "t"]);
+        git(d, &["config", "user.email", "t@t"]);
         let end = carry(d, &Order::merge(merge), true);
         assert!(matches!(end, End::Failed { .. }), "{end:?}");
         // git did make a commit of its own
