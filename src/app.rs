@@ -424,6 +424,10 @@ pub enum PendingAction {
     GitEdit(PathBuf),
     /// To stage or unstage with what was asked about: the order has the yes.
     GitWrite(Box<crate::git_do::Order>),
+    /// Push this; the question was made for a screen of this size.
+    GitPush(Box<crate::git_do::Order>, (u16, u16)),
+    /// Push to one of these remotes: it is asked about next.
+    GitPushTo(Vec<String>),
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -1763,6 +1767,8 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
+    /// A reload of a config that can not be read or parsed.
+    SettingsKept(config::Unread),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -3172,12 +3178,37 @@ impl App {
         let dir = self.config_dir.clone();
         let (resolve_icons, auto) = (self.icons_resolve, self.icons_auto);
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
-            let settings = config::load_settings(dir.as_deref());
-            // `auto` reads a file, so it is decided here, off the UI thread
-            let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
-            BgResult::Settings(Box::new(settings), icons_on)
+            match config::reload_settings(dir.as_deref()) {
+                Ok(settings) => {
+                    // `auto` reads a file, so it is decided here, off the UI thread
+                    let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
+                    BgResult::Settings(Box::new(settings), icons_on)
+                }
+                Err(why) => BgResult::SettingsKept(why),
+            }
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
+    }
+
+    /// A reload found a config that can not be read or parsed: nothing
+    /// changes but the warnings, which say so once.
+    fn keep_settings(&mut self, why: config::Unread) {
+        let note = match why {
+            config::Unread::Io(e) => crate::tr!(
+                "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",
+                "config: could not read config.toml, keeping the current settings: {e}"
+            ),
+            config::Unread::Parse(why) => crate::tr!(
+                "config: config.toml 해석 실패, 지금 설정을 그대로 씀: {why}",
+                "config: config.toml could not be parsed, keeping the current settings: {why}"
+            ),
+        };
+        let settings = &mut self.settings;
+        if let Some(old) = settings.kept_note.replace(note.clone()) {
+            settings.warnings.retain(|w| *w != old);
+        }
+        settings.warnings.insert(0, note);
+        self.status = config::warning_summary(&settings.warnings);
     }
 
     fn close_hint(&self) -> String {
@@ -15305,6 +15336,7 @@ impl App {
                     }),
                 );
             }
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(why),
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -16953,6 +16985,17 @@ impl App {
         {
             result = DialogResult::Pending;
         }
+        // nor a push, on a screen that may no longer show where to
+        if result == DialogResult::Chosen(0)
+            && let Some((_, PendingAction::GitPush(_, size))) = &self.dialog
+            && (self.term_width < size.0 || self.term_height < size.1)
+        {
+            result = DialogResult::Pending;
+            self.status = Some(crate::tr!(
+                "터미널이 너무 작아 확인할 수 없음: 창을 키우세요",
+                "Terminal too small to confirm: make the window bigger"
+            ));
+        }
         if result == DialogResult::Pending {
             return;
         }
@@ -17354,6 +17397,21 @@ impl App {
             (PendingAction::GitEdit(_), _) => {}
             (PendingAction::GitWrite(order), DialogResult::Chosen(0)) => {
                 self.start_git_write(*order)
+            }
+            (PendingAction::GitPush(order, _), DialogResult::Chosen(0)) => {
+                self.start_git_write(*order)
+            }
+            (PendingAction::GitPushTo(names), DialogResult::Chosen(i)) if i < names.len() => {
+                let remote = names.into_iter().nth(i);
+                let push = crate::git_push::Push {
+                    remote,
+                    ..Default::default()
+                };
+                self.start_git_write(crate::git_do::Order::push(push));
+            }
+            (PendingAction::GitPush(..) | PendingAction::GitPushTo(_), _) => {
+                self.status =
+                    Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
             }
             (PendingAction::GitWrite(_), _) => {
                 self.status =
@@ -19045,6 +19103,231 @@ mod tests {
             st.starts_with("설정 경고: ") && st.contains("(외 1개)"),
             "{st}"
         );
+    }
+
+    /// A config that changes the keys, the leader key, the language, the
+    /// theme and the icons.
+    const OWN: &str = "lang = \"en\"\nicons = \"nerd\"\n[theme]\nclassic = \"dark\"\n\
+                       [keys]\nleader_key = \",\"\n[keys.bind]\ncopy = [\"c\"]\n";
+
+    fn reload_with(app: &mut App, cfg: &TempDir, text: impl AsRef<[u8]>) {
+        fs::write(cfg.path().join("config.toml"), text).unwrap();
+        app.reload_config();
+        settle_task(app);
+    }
+
+    fn assert_own_settings(app: &mut App) {
+        assert_eq!(app.settings.leader.keys, [',']);
+        assert_eq!(app.settings.lang, Some(crate::i18n::Lang::En));
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::En);
+        assert_eq!(app.theme.name, "dark");
+        assert!(app.icons_on);
+        press(app, KeyCode::Down);
+        press(app, KeyCode::F(5));
+        assert!(app.dialog.is_none(), "F5 was rebound");
+        press(app, KeyCode::Char('c'));
+        assert!(app.dialog.is_some(), "the own copy key");
+        press(app, KeyCode::Esc);
+        press(app, KeyCode::Up);
+    }
+
+    #[test]
+    fn reload_of_a_broken_config_keeps_the_settings_in_force() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        reload_with(&mut app, &cfg, "lang = \"ko\"\n[keys\n");
+        let st = app.status.clone().unwrap();
+        assert!(
+            st.starts_with(
+                "Config warning: config: config.toml could not be parsed, keeping the current \
+                 settings: TOML parse error at line 2"
+            ),
+            "{st}"
+        );
+        assert_own_settings(&mut app);
+    }
+
+    #[test]
+    fn repeated_broken_reloads_leave_one_note_and_a_fixed_file_applies() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        reload_with(&mut app, &cfg, "[keys\n");
+        reload_with(&mut app, &cfg, "x = 1\ny =\n");
+        let notes: Vec<_> = app.settings.warnings.iter().collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "config: config.toml 해석 실패, 지금 설정을 그대로 씀: TOML parse error at line 2"
+            ),
+            "{notes:?}"
+        );
+        assert_eq!(app.theme.name, "dark");
+        reload_with(&mut app, &cfg, "[theme]\nclassic = \"light\"\n");
+        assert_eq!(app.theme.name, "light");
+        assert!(app.settings.warnings.is_empty());
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+    }
+
+    #[test]
+    fn reload_keeps_the_settings_for_a_wrong_type_or_text_that_is_not_utf8() {
+        for (broken, said) in [
+            (&b"lang = 5\n"[..], "could not be parsed"),
+            (&b"# \xc7\xd1\n"[..], "could not read"),
+        ] {
+            let (_t, cfg, mut app) = app_with_dir(OWN);
+            reload_with(&mut app, &cfg, broken);
+            let st = app.status.clone().unwrap();
+            assert!(
+                st.contains(said) && st.contains("keeping the current settings"),
+                "{st}"
+            );
+            assert_own_settings(&mut app);
+        }
+    }
+
+    /// Reload with the config as it is on disk now, which can not be read.
+    fn assert_kept_unread(app: &mut App) {
+        app.reload_config();
+        settle_task(app);
+        let st = app.status.clone().unwrap();
+        assert!(
+            st.starts_with(
+                "Config warning: config: could not read config.toml, keeping the current settings: "
+            ),
+            "{st}"
+        );
+        assert_own_settings(app);
+    }
+
+    #[test]
+    fn reload_keeps_the_settings_when_the_config_is_a_folder() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        fs::remove_file(cfg.path().join("config.toml")).unwrap();
+        fs::create_dir(cfg.path().join("config.toml")).unwrap();
+        assert_kept_unread(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_for_a_file_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        let file = cfg.path().join("config.toml");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        // (root reads it all the same)
+        if fs::read(&file).is_ok() {
+            return;
+        }
+        assert_kept_unread(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_for_a_link_to_a_file_that_is_gone() {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        let file = cfg.path().join("config.toml");
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(cfg.path().join("gone.toml"), &file).unwrap();
+        assert_kept_unread(&mut app);
+    }
+
+    #[test]
+    fn a_read_error_is_said_in_korean_and_a_first_start_uses_the_defaults() {
+        let cfg = tempfile::tempdir().unwrap();
+        fs::create_dir(cfg.path().join("config.toml")).unwrap();
+        let (_t, mut app) = fixture();
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert_eq!(app.theme.name, "mdir");
+        let w = app.settings.warnings.join("\n");
+        assert!(w.contains("읽기 실패") && !w.contains("그대로"), "{w}");
+        app.reload_config();
+        settle_task(&mut app);
+        let note = &app.settings.warnings[0];
+        assert!(
+            note.starts_with("config: config.toml 읽기 실패, 지금 설정을 그대로 씀: "),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_kept_reload_leaves_the_earlier_warnings_and_one_note() {
+        let (_t, cfg, mut app) = app_with_dir("");
+        let file = cfg.path().join("config.toml");
+        reload_with(
+            &mut app,
+            &cfg,
+            "lang = \"xx\"\n[theme]\nclassic = \"dark\"\n",
+        );
+        let earlier = app.settings.warnings.clone();
+        assert_eq!(earlier.len(), 1, "{earlier:?}");
+        // a read failure, then a parse failure: the newer reason is said
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.settings.warnings[0].contains("읽기 실패"));
+        assert_eq!(app.settings.warnings[1..], earlier[..]);
+        fs::remove_dir(&file).unwrap();
+        reload_with(&mut app, &cfg, "[keys\n");
+        let w = &app.settings.warnings;
+        assert!(
+            w[0].starts_with("config: config.toml 해석 실패, 지금 설정을 그대로 씀: "),
+            "{w:?}"
+        );
+        assert_eq!(w[1..], earlier[..]);
+        assert_eq!(app.theme.name, "dark");
+    }
+
+    /// The folder, or one above it, is a link to a drive that is not there.
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_the_settings_when_the_way_to_the_folder_is_gone() {
+        for (link, folder) in [("hdir", "hdir"), ("dotfiles", "dotfiles/hdir")] {
+            let t = tempfile::tempdir().unwrap();
+            let drive = t.path().join("drive");
+            let dir = t.path().join(folder);
+            fs::create_dir_all(drive.join(folder.strip_prefix(link).unwrap().trim_matches('/')))
+                .unwrap();
+            std::os::unix::fs::symlink(&drive, t.path().join(link)).unwrap();
+            fs::write(dir.join("config.toml"), OWN).unwrap();
+            let (_t, mut app) = fixture();
+            app.configure(Some(dir), Some("truecolor"));
+            fs::rename(&drive, t.path().join("unplugged")).unwrap();
+            assert_kept_unread(&mut app);
+        }
+    }
+
+    #[test]
+    fn reload_without_a_config_folder_goes_back_to_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        fs::remove_dir_all(cfg.path()).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+    }
+
+    #[test]
+    fn a_first_start_with_a_broken_config_uses_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("lang = \"en\"\n[keys\n");
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.settings.lang, None);
+        let w = app.settings.warnings.join("\n");
+        assert!(w.contains("해석 실패, 기본값 사용"), "{w}");
+        // broken still: nothing to keep but the defaults
+        reload_with(&mut app, &cfg, "[keys\n");
+        assert_eq!(app.theme.name, "mdir");
+        reload_with(&mut app, &cfg, OWN);
+        assert_own_settings(&mut app);
+        assert!(app.settings.warnings.is_empty());
+    }
+
+    #[test]
+    fn reload_without_a_config_file_goes_back_to_the_defaults() {
+        let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+        fs::remove_file(cfg.path().join("config.toml")).unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert_eq!(app.theme.name, "mdir");
+        assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
     }
 
     #[test]
@@ -52120,6 +52403,8 @@ mod tests {
     mod git_pane;
     #[path = "git_list_tests.rs"]
     mod git_pane_lists;
+    #[path = "git_push_tests.rs"]
+    mod git_pane_push;
     #[path = "git_write_tests.rs"]
     mod git_pane_writes;
 

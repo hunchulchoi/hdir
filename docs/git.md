@@ -84,7 +84,7 @@
 - ← →는 쓰지 않는다. 기본 키 설정에서 패널 포커스를 옮기는 키다. 창에서는 지금처럼 아무 일도 하지 않는다.
 - `w`를 쓰지 않는다. `\ w`는 모든 도구 창에서 작업 목록이다(#294).
 - 전환을 Enter에 두지 않는다. Enter는 어디서나 "보기"이고 작업 폴더를 바꾸지 않는다.
-- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다.
+- push를 바로 하는 글자는 두지 않는다. `m` 상자에서 고른다. push만 있는 동안(3단계 1부)은 `m`이 push의 확인 창을 바로 연다.
 - 다른 창과 달리 글자를 바로 쳐서 거르지 않는다. 글자가 모두 명령이기 때문이다(cron 창과 같음).
 - 여는 키는 **`\ x g`** 다(도구 그룹에서 `g`가 비어 있음). 새 `Action::Git`(설정 이름 `git`), `Context::Git`, `[keys.leader_git]`, 팔레트 항목. 기본 키는 없다.
 
@@ -225,7 +225,7 @@
 - **확인할 수 없으면 쓰지 않는다**: 훅을 읽지 못했거나, 내려받지 않았거나, 모두 합쳐 16 MiB를 넘을 때. Windows에서는 훅 폴더의 이름이 UTF-8이 아닐 때(git은 다른 이름으로 바꿔 실행한다, 측정), `C:hooks`처럼 드라이브만 있고 온전하지 않을 때(git은 저장소에서 찾는다, 측정)와 저장소와 다른 서버(`\\서버\공유`)에 있을 때도 그렇다(사용자가 전역으로 정한 서버는 괜찮다). 들여다보기만 해도 그 서버에 로그인을 시도한다.
 - **하위 저장소에는 자기 설정이 있다.** 바깥 저장소의 설정이 모두 무해해도, 하위 저장소의 `core.fsmonitor`에 적힌 프로그램이 `add -- <하위 저장소>`, `stash push`, `stash apply`, `switch`에서 실행됐다. 다른 파일의 `add`와 `reset`, `commit -F`, `switch -c`, `merge --ff-only`에서는 실행되지 않았다(측정). 위의 판정은 바깥만 본다. 그래서 2a는 하위 저장소(`.gitmodules`에 없어도 mode 160000이면, 추적 안 하는 것은 안에 저장소가 있으면)를 stage하지 않고 터미널에서 하라고 한다. 전환은 `switch -q --no-recurse-submodules`로 부른다. `-q`이면 git이 하위 저장소를 살펴 보고하지 않아 그 프로그램이 실행되지 않는다(git 2.43, 2.54에서 측정. `-q` 없이는 실행됐다). `stash push`는 `-q`여도 하위 저장소의 `core.fsmonitor`와 `post-index-change` 훅을 실행한다(2.43, 2.54에서 측정). 그래서 꺼내 둔 하위 저장소가 있으면 넣지 않고 터미널에서 하라고 한다. `stash apply -q`와 `drop`에서는 실행되지 않았다(변경이 깨끗이 합쳐질 때, 충돌할 때, stash에 하위 저장소의 커밋이 바뀌어 있을 때 측정, 테스트 있음). 위에서 `apply`에 실행된 것은 `-q` 없이 부른 때다.
 - **훅이 작업 폴더 안에 있으면 전환이 훅을 바꾼다.** 훅 폴더나 훅 하나하나가 링크를 따라가 작업 폴더 안에 닿을 때도 그렇다(`.git/hooks`가 추적하는 폴더로 가는 링크일 때 측정). `core.hooksPath=hk`인 저장소에서 `switch other`는 `other`의 `hk/post-checkout`을 꺼내 바로 실행했다(측정). 지금의 훅을 본 허락은 여기에 통하지 않는다. 전환은 `core.hooksPath`를 저장소가 정했거나(경로를 적는 방법이 많아 어디인지 따지지 않는다) 훅 폴더나 훅까지 가는 길이 작업 폴더를 지나면(아직 없는 곳으로 가는 링크도) **매번 묻고 허락을 남기지 않는다**. 두 커밋을 비교해 "훅이 같다"고 넘어가는 방법은 버렸다: `refs/replace`, 없는 색인, sparse 규칙, Windows의 짧은 이름에서 비교와 다른 훅이 나와 실행됐다(측정). `/proc/self/cwd/hk` 같은 길은 git과 hdir에게 다른 곳이라, 거기로 가는 훅이 있으면 어떤 쓰기도 하지 않는다. 맨 위의 `.git` 안은 git이 커밋에서 쓰지 않으므로 묻지 않는다. 새 브랜치(`switch -c <이름>`)는 파일을 쓰지 않아(색인이 없어도, 측정) 지금의 훅만 판정한다. 꺼내기와 pull도 같은 판정을 쓴다.
-- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`)만 **프로그램**을 값에 적힌 경로 그대로 함께 보인다. 저장소 안의 것이면 "(이 저장소 안)"을 붙인다. 인자는 보이지 않는다. 앞의 `이름=값`도 비밀일 수 있어(`TOKEN=… git-lfs`) "(앞의 변수는 숨김)"이라고만 한다. 다른 것을 실행하는 프로그램(`sh`, `env`, `python`, `git` …)이거나 뒤에 셸 기호가 있으면 "(실행할 명령은 숨김)"을 붙인다. 경로의 한 부분이 32자를 넘거나 영문·숫자·`._+-`가 아닌 글자가 있거나, 앞의 `이름=값`에 `\`, `$`, `` ` ``, `(`가 있으면(셸이 자르는 자리가 다르다) "(값 숨김)"이다. 묻는 글에 값을 모두 보는 명령(`git config --list --show-origin`)을 적는다.
+- **값 가리기**: 설정은 이름만 보인다. 이름에 든 주소의 아이디는 §4처럼 가린다. 프로그램을 실행하는 것으로 아는 키(`filter.*.clean`·`smudge`·`process`, `core.sshCommand`, `core.fsmonitor`, `hook.*.command`, `remote.*.receivepack`·`uploadpack`, `credential.helper`, `core.askPass`, `core.gitProxy`)만 **프로그램**을 값에 적힌 경로 그대로 함께 보인다. 저장소 안의 것이면 "(이 저장소 안)"을 붙인다. 인자는 보이지 않는다. 앞의 `이름=값`도 비밀일 수 있어(`TOKEN=… git-lfs`) "(앞의 변수는 숨김)"이라고만 한다. 다른 것을 실행하는 프로그램(`sh`, `env`, `python`, `git` …)이거나 뒤에 셸 기호가 있으면 "(실행할 명령은 숨김)"을 붙인다. 경로의 한 부분이 32자를 넘거나 영문·숫자·`._+-`가 아닌 글자가 있거나, 앞의 `이름=값`에 `\`, `$`, `` ` ``, `(`가 있으면(셸이 자르는 자리가 다르다) "(값 숨김)"이다. `http.proxy`와 `remote.*.proxy`는 로그인을 가린 주소를 보인다. `push.pushOption`은 비밀일 수 있어 값을 숨긴다고만 한다. 묻는 글에 값을 모두 보는 명령(`git config --list --show-origin`)을 적는다.
 
 ### 실행
 
@@ -308,14 +308,17 @@
 |---|---|
 | fetch | `fetch --no-recurse-submodules -- <원격>` |
 | pull | `fetch --no-recurse-submodules -- <원격> refs/heads/<원격 브랜치>`, `FETCH_HEAD`를 해시로 읽은 뒤 `merge --ff-only --no-squash <해시>` |
-| push | `push --no-follow-tags --recurse-submodules=no -- <원격> refs/heads/<로컬>:refs/heads/<원격 브랜치>` |
-| 첫 push | 위에 `-u`. 원격이 여럿이면 고른다 |
+| push | `push --porcelain --no-follow-tags --recurse-submodules=no -- <원격> <해시>:refs/heads/<원격 브랜치>` |
+| 첫 push | 위의 push 뒤에 `branch --set-upstream-to=refs/remotes/<원격>/<브랜치> <로컬>`. 원격이 여럿이면 고른다 |
 
 - **`git pull`은 쓰지 않는다.** `pull --ff-only -- "--upload-pack=touch X" …`는 `--`가 있어도 `touch X`를 실행했다(측정, Linux와 Windows). pull이 이름을 fetch에 옵션으로 다시 넘기기 때문이다. 같은 이름으로 `fetch --`와 `push --`는 실행하지 않았다(측정).
 - `merge --ff-only <해시>`는 갈라진 기록을 바꾸지 않고 거절했다. 사용자 설정에 `pull.rebase=true`, `merge.ff=false`가 있어도 같다(측정).
 - `--no-squash`도 준다. `branch.<이름>.mergeoptions=--squash`가 있으면 `--ff-only`여도 성공으로 끝나면서 HEAD는 그대로 두고 변경만 stage했다(측정).
 - 이 merge도 쓰기다. clean·smudge 필터와 `post-merge`, `post-index-change`, `reference-transaction` 훅을 실행했다(측정). §5의 "첫 쓰기 전에 한 번" 묻는 대상이다.
 - **push는 항상 대상을 적는다.** 그냥 `git push`는 `remote.*.push`의 `+` 때문에 강제로 밀 수 있었고, 대상을 적으면 거절됐다(측정). `--force` 계열은 만들지 않는다.
+- **push는 이름이 아니라 해시로 한다.** 확인 창에서 본 커밋만 간다. 그 사이 다른 터미널에서 커밋해도 딸려 가지 않는다. 갈라진 기록은 해시로도 거절됐고 `remote.*.push=+…`가 있어도 같다(git 2.43, 2.54에서 측정).
+- `-u`는 해시와 함께 쓰면 아무 말 없이 upstream을 적지 않는다(측정). 그래서 뒤에 따로 적는다. fetch 설정이 그 브랜치를 받지 않게 되어 있으면 이것도 실패한다(측정). 그때는 알리기만 한다. push는 이미 됐다.
+- **주소만으로 이 컴퓨터에서 프로그램이 실행된다.** `remote.*.url`은 허용 목록에 있어 §5의 판정에 걸리지 않는다. 폴더 주소이면 git이 받는 쪽을 여기서 띄워 **그 저장소의 훅**을 실행한다(`core.hooksPath`도 따름, 측정). `이름::주소`는 `git-remote-이름`을 실행한다(측정). git은 방식의 대문자도 가려서 `HTTPS://`이면 `git-remote-HTTPS`를 실행한다(측정). 이런 것과 모르는 `이름://`에는 push하지 않고, 폴더이면 거기의 훅이 여기서 실행된다고 확인 창에 적는다.
 - 딸려 가는 것을 끈다. `push.followTags=true`면 태그가, `push.recurseSubmodules=on-demand`면 하위 저장소의 커밋이 보이지 않게 함께 올라간다. 위의 두 인자로 태그가 가지 않는 것을 확인했다(측정).
 - push 전에 원격 이름, **실제로 가는 주소**, 브랜치, 커밋 수를 보이고 묻는다. push는 `url`이 아니라 `pushurl`로 가고 여러 곳일 수 있다. `remote get-url --push --all -- <원격>`(`pushInsteadOf` 포함)의 결과를 모두 보이고, fetch 주소와 다르면 다르다고 적는다. 주소의 비밀번호 부분은 가린다. 측정에서도 `pushurl`이 둘이면 두 곳 모두에 올라갔다.
 - §5의 첫 쓰기 전 확인이 여기에도 적용된다. 저장소 설정의 `core.sshCommand`와 `credential.helper`는 프로그램을 실행한다.

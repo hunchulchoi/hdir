@@ -9,6 +9,7 @@ use crate::git_commit::{Commit, Made, Place, Ready, Seen};
 use crate::git_discard::{Discarded, Plan};
 use crate::git_do::{End, Folder, Job, Order, Verb, Writer};
 use crate::git_forms::{CommitForm, Draft, Event as FormEvent, Field};
+use crate::git_push::{self, Pushed};
 use crate::git_stash::{Act, Stashed};
 use crate::git_switch::{Switched, To};
 use crate::git_trust::{self, Kind, Seal};
@@ -82,6 +83,7 @@ impl Writing {
 fn reads(order: &Order) -> bool {
     order.verb == Verb::Commit && order.commit.is_none()
         || order.verb == Verb::Discard && order.discard.is_none()
+        || order.push.as_ref().is_some_and(|push| push.plan.is_none())
 }
 
 /// `3개`, or the name when it is one.
@@ -122,6 +124,7 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Switch => t("전환하지 못함", "Not switched"),
         Verb::Stash => t("stash를 쓰지 못함", "Stash failed"),
         Verb::Discard => t("버리지 못함", "Not discarded"),
+        Verb::Push => t("push하지 못함", "Not pushed"),
     }
 }
 
@@ -292,6 +295,19 @@ impl App {
         {
             commit.place = Place::Worker;
         }
+        if let Some(push) = order.push.as_mut() {
+            // (whether git and ssh fail there where they would ask, or wait
+            // for good, is not measured yet)
+            if self.batch_login {
+                let why = t(
+                    "창 버전에서는 아직 push하지 않습니다. 터미널에서 하세요",
+                    "No push from the window version yet. Use a terminal",
+                );
+                self.status = Some(why.into());
+                return;
+            }
+            push.place = Place::Worker;
+        }
         let Some(pane) = self.git.as_mut() else {
             return;
         };
@@ -416,6 +432,10 @@ impl App {
                     t("버릴 것을 보는 중", "looking at what would go")
                 }
                 (_, Verb::Discard) => t("버리는 중", "discarding"),
+                (_, Verb::Push) if reads(&job.order) => {
+                    t("push할 것을 보는 중", "looking at what would be pushed")
+                }
+                (_, Verb::Push) => t("push하는 중", "pushing"),
             };
             let line = job.progress.line();
             let gap = if line.is_empty() { "" } else { " · " };
@@ -459,6 +479,7 @@ impl App {
                         Verb::Switch => t("전환하지 않음", "Not switched"),
                         Verb::Stash => t("stash하지 않음", "Stash not changed"),
                         Verb::Discard => t("버리지 않음", "Not discarded"),
+                        Verb::Push => t("push하지 않음", "Not pushed"),
                     };
                     let mut status = crate::tr!(
                         "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
@@ -472,11 +493,16 @@ impl App {
                 End::AskFolders(folders) => self.ask_git_folders(order, folders),
                 End::AskDownload(files) => self.ask_git_download(order, files),
                 End::AskDiscard(plan) => self.ask_git_discard(order, *plan),
+                End::AskRemote(names) => self.ask_git_remote(names),
+                End::AskPush(plan) => self.ask_git_push(order, *plan),
                 End::AskRun(consent) => self.ask_git_run(order, *consent),
                 End::Form(ready) => self.open_commit_form(top, *ready),
                 End::Sign => {
                     if let Some(commit) = order.commit.as_mut() {
                         commit.place = Place::Terminal;
+                    }
+                    if let Some(push) = order.push.as_mut() {
+                        push.place = Place::Terminal;
                     }
                     self.git_write.sign = Some((order, top));
                 }
@@ -517,10 +543,16 @@ impl App {
     ) {
         let here = self.git.as_ref().and_then(GitPane::top) == Some(&top);
         let Some(work) = self.git_work(&order).filter(|_| here) else {
-            let gone = t(
-                "Git 창이 바뀌어 커밋하지 않음",
-                "Not committed: the Git pane is no longer there",
-            );
+            let gone = match order.push {
+                Some(_) => t(
+                    "Git 창이 바뀌어 push하지 않음",
+                    "Not pushed: the Git pane is no longer there",
+                ),
+                None => t(
+                    "Git 창이 바뀌어 커밋하지 않음",
+                    "Not committed: the Git pane is no longer there",
+                ),
+            };
             self.status = Some(gone.into());
             return;
         };
@@ -539,6 +571,7 @@ impl App {
             // what was said there goes with the screen: let it be read
             let well = match &came {
                 End::Committed(made) => made.clean,
+                End::Pushed(done) => done.ill.is_none(),
                 End::Failed { .. } | End::Stopped { .. } => false,
                 _ => true,
             };
@@ -551,11 +584,13 @@ impl App {
         drop(held);
         match (outcome, end) {
             (_, Some(end)) => {
-                let well = matches!(&end, End::Committed(made) if made.clean);
+                let well = matches!(&end, End::Committed(made) if made.clean)
+                    || matches!(&end, End::Pushed(done) if done.ill.is_none());
+                let never = not_made(&order);
                 let told = self.git_write_ended(order, top, end);
                 if interrupted() {
                     // (a question that nobody answers now: not made)
-                    let told = told.unwrap_or_else(|| Some(not_made().into()));
+                    let told = told.unwrap_or_else(|| Some(never.into()));
                     self.git_write.last = Some((told, well));
                 }
             }
@@ -576,6 +611,8 @@ impl App {
                 | End::AskFolders(_)
                 | End::AskDownload(_)
                 | End::AskDiscard(_)
+                | End::AskRemote(_)
+                | End::AskPush(_)
                 | End::Form(_)
                 | End::Sign
         ) {
@@ -619,8 +656,14 @@ impl App {
             | End::AskFolders(_)
             | End::AskDownload(_)
             | End::AskDiscard(_)
+            | End::AskRemote(_)
+            | End::AskPush(_)
             | End::Form(_)
             | End::Sign => return None,
+            End::Pushed(done) => {
+                title = t("push한 뒤", "After the push");
+                with_ill(title, pushed(&done), done.ill, &mut kept)
+            }
             End::Committed(made) => {
                 if made.clean || made.ours {
                     self.git_write.drafts.remove(&top);
@@ -636,7 +679,7 @@ impl App {
                 let what = what(order, files);
                 let mut text = match order.verb {
                     Verb::Stage => crate::tr!("stage함: {what}", "Staged: {what}"),
-                    Verb::Unstage | Verb::Commit | Verb::Switch | Verb::Stash | Verb::Discard => {
+                    _ => {
                         crate::tr!("stage에서 뺌: {what}", "Unstaged: {what}")
                     }
                 };
@@ -736,9 +779,18 @@ impl App {
                 kept = Some(format!("{title}: {record}"));
                 (format!("{title}: {why}"), Some(said))
             }
-            End::Stopped { lock } if order.verb == Verb::Commit => {
-                (not_made().into(), lock.map(|lock| vec![left_behind(&lock)]))
-            }
+            End::Stopped { .. } if order.verb == Verb::Push => (
+                t(
+                    "멈춤: push가 됐는지 알 수 없음. 원격을 확인하세요",
+                    "Stopped: it is not known whether it was pushed. Look at the remote",
+                )
+                .into(),
+                None,
+            ),
+            End::Stopped { lock } if order.verb == Verb::Commit => (
+                not_made(order).into(),
+                lock.map(|lock| vec![left_behind(&lock)]),
+            ),
             End::Stopped { lock } => (
                 // (stopped in the last hook, the change is made already)
                 t(
@@ -1094,14 +1146,71 @@ impl App {
         self.start_git_write(Order::switch(To::New(name)));
     }
 
+    fn ask_git_remote(&mut self, names: Vec<String>) {
+        let message = t("어느 원격으로 push할까요?", "Push to which remote?");
+        let mut buttons: Vec<String> = names
+            .iter()
+            .map(|name| crate::compare_view::sanitize(name))
+            .collect();
+        buttons.push(t("취소", "Cancel").into());
+        let message = crate::dialog::wrap_line(message, self.question_width());
+        let dialog = Dialog::choice_with_default("push", message, buttons, names.len());
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::GitPushTo(names)));
+    }
+
+    fn ask_git_push(&mut self, mut order: Order, plan: git_push::Plan) {
+        let (mut message, commits) = push_question(&plan, self.question_width());
+        // the frame, the buttons, the keys, and a blank line before both
+        let Some(room) = usize::from(self.term_height).checked_sub(message.len() + 6) else {
+            self.status = Some(
+                t(
+                    "push하지 않음: 터미널이 너무 작아 어디로 가는지 다 보일 수 없음. 창을 키우고 m",
+                    "Not pushed: the terminal is too small to show where it would go. Make it bigger, then m",
+                )
+                .into(),
+            );
+            return;
+        };
+        // (one line tells how many are not named)
+        let named = match plan.count <= commits.len() && commits.len() <= room {
+            true => commits.len(),
+            false => commits.len().min(room.saturating_sub(1)),
+        };
+        message.extend(commits.into_iter().take(named));
+        if named > 0
+            && let Some(more) = plan.count.checked_sub(named).filter(|n| *n > 0)
+        {
+            message.push(crate::tr!("  외 {more}개", "  and {more} more"));
+        }
+        if let Some(push) = order.push.as_mut() {
+            push.plan = Some(plan);
+        }
+        let buttons = vec!["push".to_string(), t("취소", "Cancel").to_string()];
+        let mut dialog = Dialog::choice_with_default("push", message, buttons, 1)
+            .yes_by_y()
+            .guarded(crate::dialog::SETTLE_MS);
+        // it opens by itself: a key held or on its way is no answer
+        dialog.note_key(self.mono_ms());
+        self.status = None;
+        let size = (self.term_width, self.term_height);
+        self.dialog = Some((dialog, PendingAction::GitPush(Box::new(order), size)));
+    }
+
     /// Before the first write that would run something of the repository.
     fn ask_git_run(&mut self, mut order: Order, consent: Consent) {
         let room = self.question_width();
         let wrapped = |text: &str| crate::dialog::wrap_line(text, room);
-        let mut message = wrapped(t(
-            "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
-            "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
-        ));
+        let mut message = wrapped(match order.verb {
+            Verb::Push => t(
+                "push하면 git이 이 저장소가 정한 프로그램과 설정을 씁니다. 만든 사람을 믿을 때만 허용하세요.",
+                "The push makes git use programs and settings of this repository. Allow it only if you trust who made it.",
+            ),
+            _ => t(
+                "저장소를 바꾸면 git이 이 저장소에 있는 프로그램을 실행합니다. 만든 사람을 믿을 때만 허용하세요.",
+                "Changing it makes git run programs of this repository. Allow it only if you trust who made it.",
+            ),
+        });
         if consent.with.is_none() {
             message.extend(wrapped(t(
                 "허용하면 앞으로 묻지 않고, 아래가 바뀌면 다시 묻습니다. 이것이 부르는 다른 파일은 확인하지 못합니다.",
@@ -1252,9 +1361,12 @@ impl App {
             let last = self.git_write.last.take();
             // it was to be made in the terminal next, or after a question
             let asks = self.git_write.asks.take();
-            let waits = self.git_write.sign.take().is_some()
-                || asks.is_some_and(|(order, ..)| order.commit.is_some());
-            let never = waits.then(|| (Some(not_made().to_string()), false));
+            let waits = self.git_write.sign.take().map(|(order, _)| order);
+            // (a plan that is only read is no loss)
+            let given =
+                |order: &Order| order.commit.is_some() || order.push.is_some() && !reads(order);
+            let waits = waits.or(asks.map(|(order, ..)| order).filter(given));
+            let never = waits.map(|order| (Some(not_made(&order).to_string()), false));
             let Some((text, well)) = last.or(never) else {
                 return true;
             };
@@ -1294,10 +1406,10 @@ impl App {
                 }
             }
             Some(End::Stopped { lock: Some(lock) }) if job.order.commit.is_some() => {
-                format!("{}. {}", not_made(), left_behind(&lock))
+                format!("{}. {}", not_made(&job.order), left_behind(&lock))
             }
             // (also when it did not come to git: the text is gone with hdir)
-            Some(_) if job.order.commit.is_some() => not_made().into(),
+            Some(_) if job.order.commit.is_some() => not_made(&job.order).into(),
             Some(End::Switched(done)) => {
                 let title = t("전환한 뒤", "After the switch");
                 match self.quit_ill(title, switched(&done), done.ill) {
@@ -1313,6 +1425,18 @@ impl App {
                     Some(text) => text,
                     None if well => return true,
                     None => text,
+                }
+            }
+            Some(End::Stopped { .. }) if job.order.verb == Verb::Push => t(
+                "멈춤: push가 됐는지 알 수 없음. 원격을 확인하세요",
+                "Stopped: it is not known whether it was pushed. Look at the remote",
+            )
+            .into(),
+            Some(End::Pushed(done)) => {
+                let title = t("push한 뒤", "After the push");
+                match self.quit_ill(title, pushed(&done), done.ill) {
+                    Some(text) => text,
+                    None => return true,
                 }
             }
             Some(End::Stashed(done)) => {
@@ -1331,6 +1455,11 @@ impl App {
             None if job.order.commit.is_some() => t(
                 "git이 제시간에 멈추지 않음: 커밋이 생겼을 수 있으니 git log로 확인하세요. 저장소에 index.lock이 남을 수 있음",
                 "git did not stop in time: there may be a commit, look with git log. An index.lock may be left in the repository",
+            )
+            .into(),
+            None if job.order.verb == Verb::Push => t(
+                "push가 제시간에 멈추지 않음: 됐는지 원격을 확인하세요",
+                "The push did not stop in time: look at the remote whether it is there",
             )
             .into(),
             None if job.order.verb == Verb::Discard => t(
@@ -1420,8 +1549,117 @@ fn read_text(file: &std::path::Path) -> Result<(Draft, bool), String> {
     }
 }
 
-fn not_made() -> &'static str {
-    t("멈춤: 커밋하지 않음", "Stopped: nothing was committed")
+fn not_made(order: &Order) -> &'static str {
+    match order.push {
+        Some(_) => t("멈춤: push하지 않음", "Stopped: nothing was pushed"),
+        None => t("멈춤: 커밋하지 않음", "Stopped: nothing was committed"),
+    }
+}
+
+/// What to say of a push that got somewhere.
+fn pushed(done: &Pushed) -> String {
+    let Pushed {
+        branch,
+        remote,
+        count,
+        ..
+    } = done;
+    let mut text = match done.done < done.of {
+        false if !done.sent => crate::tr!(
+            "보낸 것 없음: {remote}에 이미 있음 ({branch})",
+            "Nothing was sent: {remote} has it already ({branch})"
+        ),
+        false => crate::tr!(
+            "push함: {branch} → {remote} (커밋 {count}개)",
+            "Pushed: {branch} → {remote} ({count} commits)"
+        ),
+        true => crate::tr!(
+            "{remote}의 주소 {}곳 중 {}곳에만 push함: 어디인지는 git의 출력에서 보세요",
+            "Pushed to {remote} at only {1} of {0} addresses: what git said tells which",
+            done.of,
+            done.done
+        ),
+    };
+    match done.follows {
+        Some(false) => {
+            text += t(
+                " · 이 브랜치가 따라갈 원격 브랜치는 적지 못함",
+                " · which one the branch follows could not be noted",
+            );
+        }
+        Some(true) => {
+            text += &crate::tr!(
+                " · 이제 {remote}/{branch}을(를) 따라감",
+                " · it follows {remote}/{branch} now"
+            );
+        }
+        None => {}
+    }
+    text
+}
+
+/// The question about `plan` in lines of `width`: what has to be seen, and
+/// the commits.
+fn push_question(plan: &git_push::Plan, width: usize) -> (Vec<String>, Vec<String>) {
+    let mut must = Vec::new();
+    let clean = crate::compare_view::sanitize;
+    let (branch, remote) = (clean(&plan.branch), clean(&plan.remote));
+    let mut say = |text: &str| must.extend(crate::dialog::wrap_line(text, width));
+    say(&match plan.old {
+        Some(_) => crate::tr!(
+            "{branch}의 커밋 {}개를 {remote}(으)로 push할까요?",
+            "Push {} commits of {branch} to {remote}?",
+            plan.count
+        ),
+        None => crate::tr!(
+            "{remote}에 새 브랜치 {branch}을(를) push할까요? 거기 없는 커밋 {}개.",
+            "Push {branch} to {remote} as a new branch? {} commits are not there.",
+            plan.count
+        ),
+    });
+    say(&match plan.addresses.len() {
+        1 => t("주소:", "The address:").to_string(),
+        n => crate::tr!(
+            "주소 {n}곳 모두에 보냅니다:",
+            "It goes to all of {n} addresses:"
+        ),
+    });
+    for (address, kind) in &plan.addresses {
+        // (one that hides nothing is refused before)
+        let shown = git_push::without_login(address).unwrap_or_else(|| "?".into());
+        must.extend(crate::dialog::wrap_exact(&format!("  {shown}"), width));
+        if *kind == git_push::Kind::Folder {
+            must.extend(crate::dialog::wrap_line(
+                t(
+                    "↑ 폴더입니다: 거기 저장소의 훅이 이 컴퓨터에서 실행됩니다.",
+                    "↑ A folder: the hooks of that repository run on this computer.",
+                ),
+                width,
+            ));
+        }
+    }
+    let mut say = |text: &str| must.extend(crate::dialog::wrap_line(text, width));
+    if plan.elsewhere {
+        say(t(
+            "받아 오는 주소와 다릅니다.",
+            "It is not where fetches come from.",
+        ));
+    }
+    say(t(
+        "커밋 수는 원격을 마지막으로 본 때 기준입니다.",
+        "The commits are counted by what was last seen of the remote.",
+    ));
+    if plan.follow {
+        say(&crate::tr!(
+            "그 뒤 이 브랜치는 {remote}/{branch}을(를) 따라갑니다.",
+            "The branch follows {remote}/{branch} after it."
+        ));
+    }
+    let named = plan.commits.iter().map(|commit| {
+        let line = format!("  {} {}", commit.oid.short(), clean(&commit.subject));
+        crate::ui::fit_width(&line, width).trim_end().to_string()
+    });
+    (must, named.collect())
 }
 
 /// What to say of a commit that is there now, and where it is not what the

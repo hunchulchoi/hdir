@@ -162,47 +162,63 @@ pub fn no_file(path: &Path, e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err()
 }
 
-/// Read `<dir>/config.toml`. Missing file or no dir: defaults, no warning.
-/// Unreadable or invalid: defaults plus a warning.
-pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
+/// Why `config.toml` gave no config.
+pub enum Unread {
+    Io(std::io::Error),
+    /// The first line of the parser's message.
+    Parse(String),
+}
+
+/// Read `<dir>/config.toml`. Missing file or no dir: the defaults.
+fn read_config(dir: Option<&Path>) -> Result<Config, Unread> {
     let Some(dir) = dir else {
-        return (Config::default(), Vec::new());
+        return Ok(Config::default());
     };
     let path = config_file(dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if no_file(&path, &e) => {
-            return (Config::default(), Vec::new());
-        }
-        Err(e) => {
-            return (
-                Config::default(),
-                vec![crate::tr!(
-                    "config: {} 읽기 실패: {e}",
-                    "config: could not read {}: {e}",
-                    path.display()
-                )],
-            );
-        }
+        Err(e) if no_file(&path, &e) => return Ok(Config::default()),
+        Err(e) => return Err(Unread::Io(e)),
     };
     match toml::from_str::<Config>(&text) {
         Ok(mut c) => {
             number_servers(&mut c.servers, &text);
-            (c, Vec::new())
+            Ok(c)
         }
         Err(e) => {
             let msg = e.to_string();
             let first = msg.lines().next().unwrap_or("parse error");
-            (
-                Config::default(),
-                vec![crate::tr!(
-                    "config: {} 해석 실패, 기본값 사용: {first}",
-                    "config: could not parse {}, using defaults: {first}",
-                    path.display()
-                )],
-            )
+            Err(Unread::Parse(first.to_string()))
         }
     }
+}
+
+/// Read `<dir>/config.toml`. Missing file or no dir: defaults, no warning.
+/// Unreadable or invalid: defaults plus a warning.
+pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
+    or_defaults(dir, read_config(dir))
+}
+
+fn or_defaults(dir: Option<&Path>, read: Result<Config, Unread>) -> (Config, Vec<String>) {
+    let why = match read {
+        Ok(c) => return (c, Vec::new()),
+        Err(why) => why,
+    };
+    // (without a folder there is no file to fail on)
+    let path = dir.map(config_file).unwrap_or_default();
+    let warning = match why {
+        Unread::Io(e) => crate::tr!(
+            "config: {} 읽기 실패: {e}",
+            "config: could not read {}: {e}",
+            path.display()
+        ),
+        Unread::Parse(first) => crate::tr!(
+            "config: {} 해석 실패, 기본값 사용: {first}",
+            "config: could not parse {}, using defaults: {first}",
+            path.display()
+        ),
+    };
+    (Config::default(), vec![warning])
 }
 
 /// Give each `[[servers]]` entry the line it starts on in `text`.
@@ -796,6 +812,8 @@ pub struct Settings {
     pub update: crate::update::UpdateConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
+    /// The one of `warnings` that says a reload kept these settings.
+    pub kept_note: Option<String>,
 }
 
 impl Settings {
@@ -878,7 +896,27 @@ fn resolve_hangul_notice(value: Option<&toml::Value>) -> Result<bool, String> {
 }
 
 pub fn load_settings(dir: Option<&Path>) -> Settings {
-    let (config, mut warnings) = load_config(dir);
+    settings_from(dir, read_config(dir))
+}
+
+/// [`load_settings`] for a reload while hdir runs: a file that is there but
+/// can not be read or parsed gives `Err`, and the settings in force are to
+/// stay. So does a folder whose drive is gone, where the file only seems not
+/// to be there.
+pub fn reload_settings(dir: Option<&Path>) -> Result<Settings, Unread> {
+    let config = read_config(dir)?;
+    // (asked after the read: the drive may go while it is under way)
+    if let Some(dir) = dir.filter(|d| crate::start_files::is_lost(d)) {
+        let gone = std::fs::metadata(dir).err();
+        return Err(Unread::Io(
+            gone.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()),
+        ));
+    }
+    Ok(settings_from(dir, Ok(config)))
+}
+
+fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
+    let (config, mut warnings) = or_defaults(dir, read);
     // (nothing but a file that cannot be read warns there)
     let broken = !warnings.is_empty();
     let lang = match config.lang.as_deref().map(i18n::parse_setting) {
@@ -1035,6 +1073,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         services,
         update,
         warnings,
+        kept_note: None,
     }
 }
 
@@ -1348,7 +1387,7 @@ pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String
         }
         file.sync_all()?;
         drop(file);
-        crate::platform::rename_replace(&tmp, real)
+        crate::platform::rename_saved(&tmp, real)
     })();
     result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
