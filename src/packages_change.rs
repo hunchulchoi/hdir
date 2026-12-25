@@ -10,6 +10,7 @@ use crate::packages::{
     Kind, Listing, Manager, Package, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name,
     words,
 };
+use crate::packages_winget::{UNKNOWN_VERSION, valid_id};
 
 /// What the person asked for. The packages are those of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,11 @@ pub struct Steps {
     /// An upgrade of all where locked packages may have newer versions that
     /// are not listed.
     pub held_back: bool,
+    /// Left out of an upgrade of all, as winget does it: the version that is
+    /// installed is not known.
+    pub unknown: Vec<String>,
+    /// An upgrade of all in which something may be pinned.
+    pub pins_unread: bool,
 }
 
 /// What else a change takes away, as the manager's own dry run says.
@@ -122,6 +128,7 @@ fn check(manager: Manager, id: &str) -> Result<(), Refused> {
         Manager::Brew => valid_brew_name(id),
         Manager::Apt => valid_apt_name(id),
         Manager::Dnf => valid_dnf_name(id),
+        Manager::Winget => valid_id(id),
     };
     if valid {
         Ok(())
@@ -161,6 +168,7 @@ fn is_hdir(manager: Manager, id: &str, kind: Kind) -> bool {
         }
         Manager::Apt => id.split(':').next() == Some("hdir"),
         Manager::Dnf => id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
+        Manager::Winget => id.eq_ignore_ascii_case(crate::update::WINGET_ID),
     }
 }
 
@@ -220,13 +228,32 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
             };
             vec![command(&["dnf", verb], ids().collect())]
         }
+        // one for each: several words would be looked for in names too
+        Manager::Winget => {
+            let verb = match act {
+                Act::Upgrade => "upgrade",
+                Act::Remove => "uninstall",
+                Act::Install => "install",
+            };
+            let one = |id| {
+                let mut c = words(&["winget", verb, "--id", id, "--exact", "--source", "winget"]);
+                // it upgrades what is installed already: not asked for
+                if matches!(act, Act::Install) {
+                    c.push("--no-upgrade".into());
+                }
+                c
+            };
+            targets.iter().map(|(id, _)| one(id)).collect()
+        }
     }
 }
 
 /// The manager's own upgrade of everything, or the usable ones by name when
 /// that would take in what must be left alone: a name that may not be a word
 /// of a command, or, for brew, hdir. apt and dnf upgrade a running hdir with
-/// the rest: Linux replaces the file and the running program goes on.
+/// the rest: Linux replaces the file and the running program goes on. winget
+/// gets a command for each: its `--all` takes in hdir and what is pinned
+/// loosely.
 fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     let mut seen = HashSet::new();
     let outdated: Vec<&Package> = list
@@ -238,8 +265,12 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     for p in outdated {
         if p.pinned {
             steps.pinned.push(p.id.clone());
-        } else if manager == Manager::Brew && is_hdir(manager, &p.id, p.kind) {
+        } else if matches!(manager, Manager::Brew | Manager::Winget)
+            && is_hdir(manager, &p.id, p.kind)
+        {
             steps.hdir = true;
+        } else if manager == Manager::Winget && p.installed == UNKNOWN_VERSION {
+            steps.unknown.push(p.id.clone());
         } else if p.usable && check(manager, &p.id).is_ok() {
             targets.push((&p.id, p.kind));
         } else {
@@ -249,7 +280,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     if targets.is_empty() {
         return;
     }
-    if steps.hdir || !steps.unusable.is_empty() {
+    if manager == Manager::Winget || steps.hdir || !steps.unusable.is_empty() {
         steps.commands = named(manager, Act::Upgrade, &targets);
         return;
     }
@@ -259,6 +290,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
         Manager::Brew => &["brew", "upgrade"],
         Manager::Apt => &["apt-get", "upgrade", "--with-new-pkgs"],
         Manager::Dnf => &["dnf", "upgrade"],
+        Manager::Winget => return,
     };
     steps.commands.push(words(all));
 }
@@ -274,13 +306,17 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
                 Manager::Apt => &["apt-get", "update"],
                 // without `--refresh` what has not expired is kept
                 Manager::Dnf => &["dnf", "makecache", "--refresh"],
+                Manager::Winget => &["winget", "source", "update", "--name", "winget"],
             };
             steps.commands.push(words(refresh));
         }
         Change::Install(list) => {
             let chosen = chosen(manager, list)?;
-            let targets: Vec<_> = chosen.iter().map(|p| (&p.id, p.kind)).collect();
-            steps.commands = named(manager, Act::Install, &targets);
+            // Windows cannot replace the running one
+            let ours = |p: &&Package| manager == Manager::Winget && is_hdir(manager, &p.id, p.kind);
+            steps.hdir = chosen.iter().any(ours);
+            let targets = chosen.iter().filter(|p| !ours(p)).map(|p| (&p.id, p.kind));
+            steps.commands = named(manager, Act::Install, &targets.collect::<Vec<_>>());
         }
         Change::Upgrade(list) => {
             let chosen = chosen(manager, list)?;
@@ -310,6 +346,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
         Change::UpgradeAll(all) => {
             upgrade_all(manager, &all.packages, &mut steps);
             steps.held_back = all.held_back;
+            steps.pins_unread = all.pins_unread;
             // nothing marked in a list that was not checked is not known to
             // be up to date
             if !all.checked {
@@ -357,6 +394,8 @@ pub fn parse_preview(manager: Manager, command: &[String], out: &[u8]) -> Option
         Manager::Dnf if dnf_nothing(&lines) => Some(Vec::new()),
         Manager::Dnf => dnf_removed(&lines),
         Manager::Brew => brew_removed(command, &lines),
+        // it has no dry run
+        Manager::Winget => None,
     }
 }
 
@@ -545,7 +584,7 @@ mod tests {
             packages,
             notes: Vec::new(),
             checked: true,
-            held_back: false,
+            ..Listing::default()
         })
     }
 
@@ -671,6 +710,66 @@ mod tests {
                 assert_eq!(commands(m, &ch, None), Err(Refused::Nothing));
             }
         }
+    }
+
+    #[test]
+    fn winget_gets_a_command_for_each_and_agrees_to_nothing() {
+        let w = |id: &str| p(id, Kind::Winget);
+        let two = vec![w("Made.One"), w("Made.Two+"), w("Made.One")];
+        let tail = "--exact --source winget";
+        for (change, verb) in [
+            (Change::Upgrade(two.clone()), "upgrade"),
+            (Change::Remove(two.clone()), "uninstall"),
+            (Change::Install(two.clone()), "install"),
+            (all(two), "upgrade"),
+        ] {
+            let more = if verb == "install" {
+                " --no-upgrade"
+            } else {
+                ""
+            };
+            assert_eq!(preview_commands(Manager::Winget, &change), Ok(vec![]));
+            let want =
+                ["Made.One", "Made.Two+"].map(|id| format!("winget {verb} --id {id} {tail}{more}"));
+            assert_eq!(lines(&run(Manager::Winget, change)), want);
+        }
+        let refresh = run(Manager::Winget, Change::Refresh);
+        assert_eq!(lines(&refresh), ["winget source update --name winget"]);
+        let odd = commands(Manager::Winget, &Change::Install(vec![w("Made&One")]), None);
+        assert_eq!(odd, Err(Refused::Unusable("Made&One".into())));
+        // a search does not always know that hdir is there
+        let both = Change::Install(vec![w("hunchulchoi.hdir"), w("Made.One")]);
+        let steps = run(Manager::Winget, both);
+        assert!(steps.hdir);
+        assert_eq!(steps.commands.len(), 1);
+    }
+
+    #[test]
+    fn an_upgrade_of_all_of_winget_leaves_out_what_it_must() {
+        let w = |id: &str| p(id, Kind::Winget);
+        let mut pinned = w("Made.Pinned");
+        pinned.pinned = true;
+        let mut unknown = w("Made.Unknown");
+        unknown.installed = UNKNOWN_VERSION.into();
+        let mut old = w("Made.Current");
+        old.available = None;
+        let steps = run(
+            Manager::Winget,
+            Change::UpgradeAll(Listing {
+                packages: vec![w("Hunchulchoi.hdir"), pinned, unknown, old, w("Made.One")],
+                checked: true,
+                pins_unread: true,
+                ..Listing::default()
+            }),
+        );
+        assert_eq!(steps.commands.len(), 1);
+        assert_eq!(steps.commands[0][3], "Made.One");
+        assert!(steps.hdir && steps.pins_unread && !steps.nothing_outdated);
+        assert_eq!(steps.pinned, ["Made.Pinned"]);
+        assert_eq!(steps.unknown, ["Made.Unknown"]);
+        let me = Change::Remove(vec![w("hunchulchoi.HDIR")]);
+        let refused = commands(Manager::Winget, &me, None);
+        assert!(matches!(refused, Err(Refused::Hdir(_))));
     }
 
     #[test]
@@ -1081,6 +1180,7 @@ Remove  2 Packages
             notes: Vec::new(),
             checked: false,
             held_back: false,
+            ..Listing::default()
         })
     }
 
@@ -1096,6 +1196,7 @@ Remove  2 Packages
                     notes: Vec::new(),
                     checked: true,
                     held_back: true,
+                    ..Listing::default()
                 }),
             );
             assert!(got.held_back);

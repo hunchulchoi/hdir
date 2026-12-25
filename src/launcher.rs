@@ -421,6 +421,12 @@ pub trait Launcher: Send + Sync {
         let _ = writeln!(std::io::stdout(), "{line}");
     }
 
+    /// Whether Ctrl+C was pressed since the terminal was handed over: a
+    /// program it stopped need not say so in its exit code.
+    fn interrupted(&self) -> bool {
+        false
+    }
+
     /// Show `[exit code N]` plus the key prompt and wait for a key.
     fn wait_key_after(&self, _code: i32) {
         self.wait_key();
@@ -542,6 +548,10 @@ pub(crate) fn shell_command(argv: &[OsString], cwd: &Path) -> Result<Command, St
 }
 
 impl Launcher for SystemLauncher {
+    fn interrupted(&self) -> bool {
+        crate::term::interrupted()
+    }
+
     fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
         let status = command(argv, cwd)?.status().map_err(|e| e.to_string())?;
         if status.success() {

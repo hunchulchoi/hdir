@@ -65,6 +65,8 @@ fn env() -> Env {
     app.config_dir = Some(cfg.path().to_path_buf());
     app.monitor_tab = MonitorTab::Processes;
     app.mono = fake_mono;
+    // keys pressed here come closer together than a person's: no paste
+    app.palette_paste_gap = Duration::ZERO;
     app.ask_guard = Duration::from_millis(400);
     app.ask_idle = Some(Duration::from_secs(1));
     app.job_window_after = Some(Duration::from_millis(AFTER));

@@ -2,11 +2,12 @@
 //! commands and what they print. Pure; running them is
 //! [`crate::packages_run::search`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::packages::{
     Kind, Manager, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
 };
+use crate::packages_winget;
 
 /// The most that is listed.
 pub const MAX_FOUND: usize = 500;
@@ -19,6 +20,8 @@ pub struct Found {
     pub kind: Kind,
     pub description: String,
     pub installed: bool,
+    /// apt: not installed itself, but for this other architecture (`i386`).
+    pub other_arch: Option<String>,
     pub usable: bool,
 }
 
@@ -70,6 +73,10 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let split = text.split_whitespace();
+    if manager == Manager::Winget {
+        let command = packages_winget::search_args(&text);
+        return command.map(|c| (Kind::Winget, c)).into_iter().collect();
+    }
     let command = |head: &[&str], rest: Vec<String>| {
         let mut command = words(head);
         command.extend(rest);
@@ -124,6 +131,7 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
             let head = ["dnf", "-q", "search", "--"];
             vec![(Kind::System, command(&head, plain))]
         }
+        Manager::Winget => Vec::new(),
     }
 }
 
@@ -136,7 +144,24 @@ pub fn brew_list_args(kind: Kind) -> Vec<String> {
     words(&["brew", "list", option, "--full-name", "-1"])
 }
 
-/// What a search command printed, nothing marked installed.
+/// What `winget search` printed, nothing marked installed, and how many rows
+/// were not understood. `None`: that is no table.
+pub fn parse_winget_found(out: &[u8]) -> Option<(Vec<Found>, usize)> {
+    let (names, unread) = packages_winget::names(out)?;
+    let found = names.into_iter().map(|(name, id)| Found {
+        usable: packages_winget::valid_id(&id),
+        name,
+        id,
+        kind: Kind::Winget,
+        description: String::new(),
+        installed: false,
+        other_arch: None,
+    });
+    Some((found.collect(), unread))
+}
+
+/// What a search command printed, nothing marked installed (winget's:
+/// [`parse_winget_found`]).
 pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
     lines(out)
         .iter()
@@ -151,6 +176,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                     .split_once('\t')
                     .or_else(|| line.split_once(" : "))
                     .or_else(|| line.split_once(": "))?,
+                Manager::Winget => return None,
             };
             let id = id.trim();
             if id.is_empty() || id.contains(char::is_whitespace) {
@@ -160,6 +186,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 Manager::Brew => valid_brew_name(id),
                 Manager::Apt => valid_apt_name(id),
                 Manager::Dnf => valid_dnf_name(id),
+                Manager::Winget => false,
             };
             let name = match manager {
                 Manager::Brew => id.rsplit('/').next().unwrap_or(id),
@@ -171,6 +198,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 kind,
                 description: field(description.trim()),
                 installed: false,
+                other_arch: None,
                 usable,
             })
         })
@@ -194,6 +222,34 @@ pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
         ));
     }
     notes
+}
+
+/// Mark what is in `there`, the installed by their ids. apt's search names a
+/// package alone, and its installed list adds the architecture to one that is
+/// not the system's own (`libc6:i386`): that one is told apart, as installed
+/// for another architecture only, and the package itself can still be.
+pub fn mark_installed(manager: Manager, found: &mut [Found], there: &HashSet<(String, Kind)>) {
+    let mut others: HashMap<(&str, Kind), &str> = HashMap::new();
+    // with the system's own architecture unknown, every id has one
+    let native_known = there.iter().any(|(id, _)| !id.contains(':'));
+    if manager == Manager::Apt && native_known {
+        for (id, kind) in there {
+            if let Some((name, arch)) = id.split_once(':') {
+                // the same one each time, of several
+                let at = others.entry((name, *kind)).or_insert(arch);
+                *at = (*at).min(arch);
+            }
+        }
+    }
+    for f in found {
+        f.installed = there.contains(&(f.id.clone(), f.kind));
+        f.other_arch = match f.installed {
+            true => None,
+            false => others
+                .get(&(f.id.as_str(), f.kind))
+                .map(|a| (*a).to_string()),
+        };
+    }
 }
 
 /// Each package once, those named like `text` first, no more than
@@ -239,6 +295,35 @@ pub fn order(found: Vec<Found>, text: &str) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::parse_apt_installed;
+
+    /// Rows as `dpkg-query` prints them (see `packages::tests::DPKG`), with a
+    /// package that is there only as i386.
+    #[test]
+    fn apt_s_package_of_another_architecture_only_is_told_apart() {
+        let list = parse_apt_installed(
+            b"installed\tinstall\tdpkg\tarm64\t1.22.6ubuntu6.7\tDebian package management system\n\
+installed\tinstall\tlibwine\ti386\t9.0~repack-4build3\tWindows API implementation - library\n",
+        )
+        .unwrap();
+        let there = list.into_iter().map(|p| (p.id, p.kind)).collect();
+        let mut found = parse_found(
+            Manager::Apt,
+            Kind::System,
+            b"libwine - Windows API implementation - library\nlibwine-dev - development files\n",
+        );
+        mark_installed(Manager::Apt, &mut found, &there);
+        let marked: Vec<_> = (found.iter())
+            .map(|f| (f.id.as_str(), f.installed, f.other_arch.as_deref()))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("libwine", false, Some("i386")),
+                ("libwine-dev", false, None)
+            ]
+        );
+    }
 
     fn args(m: Manager, text: &str) -> Vec<String> {
         search_args(m, text)
@@ -430,6 +515,7 @@ dtc.aarch64: Device Tree Compiler\n";
             kind,
             description: String::new(),
             installed: false,
+            other_arch: None,
             usable: true,
         }
     }

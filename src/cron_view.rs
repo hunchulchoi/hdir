@@ -1044,8 +1044,11 @@ pub struct CronForm {
     comment_locked: bool,
     /// The comment line of the job edited, as written.
     comment_line: Option<String>,
-    /// How many more comment lines are above that one; they are kept.
+    /// How many comment lines above that one (above the job, when there is
+    /// none) are not in the field; they are kept.
     comments_above: usize,
+    /// The line that becomes the job's comment once that one is deleted.
+    next_comment: Option<String>,
     values: [String; 3],
     cursors: [usize; 3],
     pub field: usize,
@@ -1075,6 +1078,7 @@ impl CronForm {
             comment_locked: false,
             comment_line: None,
             comments_above: 0,
+            next_comment: None,
             values,
             cursors,
             field: SCHEDULE,
@@ -1104,15 +1108,21 @@ impl CronForm {
             ],
         );
         let tab = parse(&form.base);
-        if let Some((above, _)) = tab.name_comment(e.line)
+        let name = tab.name_comment(e.line).map(|(above, _)| above);
+        form.comments_above = (0..name.unwrap_or(e.line))
+            .rev()
+            .take_while(|&i| tab.body(i).is_some_and(|b| kind(b) == Kind::Comment))
+            .count();
+        if let Some(above) = name
             && let Some(body) = tab.body(above)
         {
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
             form.comment_locked = std::str::from_utf8(body).is_err();
-            form.comment_line = Some(String::from_utf8_lossy(body).into_owned());
-            form.comments_above = (0..above)
-                .rev()
-                .take_while(|&i| tab.body(i).is_some_and(|b| kind(b) == Kind::Comment))
-                .count();
+            form.comment_line = Some(text(body));
+            form.next_comment = tab
+                .name_comment(above)
+                .and_then(|(i, _)| tab.body(i))
+                .map(text);
         }
         form.cron_tz = e.cron_tz.clone();
         form
@@ -1404,10 +1414,18 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
         }
         if i == COMMENT && form.comments_above > 0 {
             let n = form.comments_above;
-            lines.extend(note(&crate::tr!(
-                "위에 {n}줄 더 있음(그대로 둠)",
-                "{n} more line(s) above (kept)"
-            )));
+            let text = if form.comment_line.is_some() {
+                crate::tr!(
+                    "위에 {n}줄 더 있음(그대로 둠)",
+                    "{n} more line(s) above (kept)"
+                )
+            } else {
+                crate::tr!(
+                    "바로 위 주석 {n}줄은 이 칸에 넣지 않음(그대로 둠)",
+                    "{n} comment line(s) above, not in this field (kept)"
+                )
+            };
+            lines.extend(note(&text));
         }
         if i == COMMAND {
             if form.command_locked() {
@@ -1436,6 +1454,13 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
                 "Delete this comment line and save?",
             )));
             lines.extend(note(line));
+            if let Some(next) = &form.next_comment {
+                lines.extend(note(t(
+                    "그러면 윗줄이 이 작업의 주석이 됩니다:",
+                    "The line above it then becomes the job's comment:",
+                )));
+                lines.extend(note(next));
+            }
         }
         let save = match removed {
             Some(_) => t("삭제하고 저장", "Delete and save"),
@@ -1931,6 +1956,53 @@ mod tests {
         }
         typed(&mut form, comment);
         form
+    }
+
+    #[test]
+    fn removing_a_comment_says_which_line_takes_its_place() {
+        for (above, next) in [
+            ("# older note", true),
+            ("# 0 * * * * old job", false),
+            ("# m h  dom mon dow   command", false),
+            ("", false),
+        ] {
+            let f = Fake::with(&format!("{above}\n# nightly\n1 * * * * a\n"));
+            let p = &mut open(&f, None);
+            let mut form = recomment(p, "");
+            form.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            for (lang, words) in [
+                (Lang::Ko, "이 작업의 주석이 됩니다"),
+                (Lang::En, "becomes the job's comment"),
+            ] {
+                let shown = with_lang(lang, || form_drawn(&form, p, 90, 24));
+                assert_eq!(shown.contains(words), next, "{above:?}: {shown}");
+                if next {
+                    assert!(shown.contains("# older note"), "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_line_the_field_leaves_out_is_counted_and_kept() {
+        let f = Fake::with("# 1~5 * * * * old\n1 * * * * a\n");
+        let p = &mut open(&f, None);
+        let mut form = recomment(p, "new");
+        assert_eq!(form.comments_above, 1);
+        let shown = with_lang(Lang::En, || form_drawn(&form, p, 90, 24));
+        assert!(shown.contains("not in this field (kept)"), "{shown}");
+        assert_eq!(
+            form.change().unwrap().new,
+            b"# 1~5 * * * * old\n# new\n1 * * * * a\n"
+        );
+        // emptied again: there was no comment, so the old line stays
+        for _ in 0..3 {
+            form.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        assert_eq!(
+            form.change().unwrap().new,
+            b"# 1~5 * * * * old\n1 * * * * a\n"
+        );
     }
 
     #[test]

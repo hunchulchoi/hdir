@@ -27,6 +27,9 @@ fn env() -> (Arc<FakeBrew>, TempDir, App) {
     let fake = FakeBrew::brew(&[("wget", "1.0"), ("zsh", "5.9")], &[("zsh", "6.0")]);
     let (t, mut app, _f) = fixture_trash();
     app.packages_local = Some(fake.clone());
+    // the keys of a test come back to back: that is no paste, except in the
+    // tests of a paste, which set the gap
+    app.palette_paste_gap = Duration::ZERO;
     (fake, t, app)
 }
 
@@ -317,6 +320,10 @@ struct Shell {
     log: std::sync::Mutex<Vec<String>>,
     cwd: std::sync::Mutex<Vec<PathBuf>>,
     code: std::sync::Mutex<i32>,
+    /// The codes of the first commands, before `code`.
+    codes: std::sync::Mutex<std::collections::VecDeque<i32>>,
+    /// Ctrl+C is pressed during this command (from 1; 0: never).
+    ctrl_c: std::sync::Mutex<usize>,
 }
 
 impl Shell {
@@ -335,11 +342,16 @@ impl Launcher for Shell {
     fn wait_key(&self) {
         self.log.lock().unwrap().push("key".into());
     }
+    fn interrupted(&self) -> bool {
+        let at = *self.ctrl_c.lock().unwrap();
+        at > 0 && self.cwd.lock().unwrap().len() >= at
+    }
     fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
         let words: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
         self.log.lock().unwrap().push(words.join(" "));
         self.cwd.lock().unwrap().push(cwd.to_path_buf());
-        Ok(*self.code.lock().unwrap())
+        let next = self.codes.lock().unwrap().pop_front();
+        Ok(next.unwrap_or_else(|| *self.code.lock().unwrap()))
     }
 }
 
@@ -350,6 +362,10 @@ thread_local! {
 
 fn mono() -> Instant {
     BASE.with(|b| *b) + Duration::from_millis(MS.with(std::cell::Cell::get))
+}
+
+fn after_ms(ms: u64) {
+    MS.with(|c| c.set(c.get() + ms));
 }
 
 /// Past the settle time of a question.
@@ -676,6 +692,327 @@ fn after(
     app.run_pending(suspend);
     read(&mut app);
     draw_text(&mut app, 120, 30)
+}
+
+/// winget with three packages to upgrade.
+fn winget() -> (Arc<Shell>, TempDir, App) {
+    let (_f, shell, t, app) = changing_with(FakeBrew::winget(&[
+        &["One", "Made.One", "1", "2"],
+        &["Two", "Made.Two", "1", "2"],
+        &["Three", "Made.Zed", "1", "2"],
+        &["hdir", "hunchulchoi.hdir", "0.1", "0.2"],
+    ]));
+    (shell, t, app)
+}
+
+/// `U` answered yes, the commands ending with `codes`.
+fn winget_all(codes: &[i32]) -> (Arc<Shell>, TempDir, App) {
+    let (shell, t, mut app) = winget();
+    shell.codes.lock().unwrap().extend(codes);
+    ask(&mut app, 'U');
+    yes(&mut app);
+    run(&mut app);
+    read(&mut app);
+    (shell, t, app)
+}
+
+/// The commands that were run, by the id.
+fn ids_run(shell: &Shell) -> Vec<String> {
+    let log = shell.log();
+    let ids = log.iter().filter_map(|l| l.split(" --id ").nth(1));
+    ids.map(|l| l.split(' ').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn packages_winget_goes_on_after_a_failure_and_tells_it_once() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget_all(&[0x8A15_010C_u32 as i32, 7]);
+        assert_eq!(ids_run(&shell), ["Made.One", "Made.Zed", "Made.Two"]);
+        assert_eq!(shell.log().iter().filter(|l| *l == "key").count(), 1);
+        assert!(app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        for part in [
+            "완료 1, 실패 2",
+            "Made.One: 설치를 취소했습니다. (0x8A15010C)",
+            "Made.Zed: 종료 코드 7",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        app.dismiss_failures();
+        assert!(!app.fail_box_visible(), "one box, not one for each");
+        assert!(draw_text(&mut app, 120, 30).contains("완료 1, 실패 2"));
+    });
+}
+
+#[test]
+fn packages_winget_stops_at_ctrl_c() {
+    with_lang(Lang::Ko, || {
+        for code in [0x8A15_0005_u32 as i32, 0xC000_013A_u32 as i32, -1] {
+            let (shell, _t, mut app) = winget_all(&[0, code]);
+            assert_eq!(ids_run(&shell).len(), 2, "{code}");
+            let text = draw_text(&mut app, 120, 30);
+            assert!(
+                text.contains("완료 1, 실패 1, 중단하여 시작하지 않음 1"),
+                "{text}"
+            );
+        }
+    });
+}
+
+/// The program Ctrl+C stopped may end with any code, or well.
+#[test]
+fn packages_winget_stops_at_ctrl_c_whatever_the_code() {
+    with_lang(Lang::Ko, || {
+        for (code, said) in [
+            (5, "완료 0, 실패 1, 중단하여 시작하지 않음 2"),
+            (0, "완료 1, 실패 0, 중단하여 시작하지 않음 2"),
+        ] {
+            let (shell, _t, mut app) = winget();
+            *shell.ctrl_c.lock().unwrap() = 1;
+            shell.codes.lock().unwrap().push_back(code);
+            ask(&mut app, 'U');
+            yes(&mut app);
+            run(&mut app);
+            read(&mut app);
+            assert_eq!(ids_run(&shell), ["Made.One"], "{code}");
+            assert!(!app.fail_box_visible(), "it was wanted");
+            let text = draw_text(&mut app, 120, 30);
+            // no success either
+            assert!(text.contains(&format!("! {said}")), "{text}");
+        }
+    });
+}
+
+#[test]
+fn packages_winget_changes_what_is_chosen() {
+    for (key, command) in [
+        ('u', "winget upgrade --id Made.One --exact --source winget"),
+        (
+            'd',
+            "winget uninstall --id Made.One --exact --source winget",
+        ),
+        ('R', "winget source update --name winget"),
+    ] {
+        let (shell, _t, mut app) = winget();
+        while app.packages.as_ref().unwrap().current().unwrap().id != "Made.One" {
+            press(&mut app, KeyCode::Down);
+        }
+        ask(&mut app, key);
+        // Enter alone is no
+        later();
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.has_pending_run(), "{key}");
+        ask(&mut app, key);
+        yes(&mut app);
+        run(&mut app);
+        let want = format!("/nonexistent-hdir-test/{command}");
+        assert_eq!(shell.log(), [want, "key".to_string()]);
+    }
+}
+
+#[test]
+fn packages_winget_without_the_terminal_runs_nothing_and_says_so() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget();
+        ask(&mut app, 'U');
+        yes(&mut app);
+        app.run_pending(|_| Err(std::io::Error::other("no tty")));
+        read(&mut app);
+        assert!(shell.log().is_empty() && !app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("명령은 실행하지 않음: no tty"), "{text}");
+        assert!(!text.contains("완료 0"), "{text}");
+
+        // run, and then the screen does not come back
+        ask(&mut app, 'U');
+        yes(&mut app);
+        app.run_pending(|f| {
+            let _ = f();
+            Err(std::io::Error::other("gone"))
+        });
+        read(&mut app);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("완료 3, 실패 0"), "{text}");
+        assert!(text.contains("명령은 실행됨): gone"), "{text}");
+    });
+}
+
+#[test]
+fn packages_winget_in_a_window_shows_every_command_to_copy() {
+    let (shell, _t, mut app) = winget();
+    app.batch_login = true;
+    press(&mut app, KeyCode::Char('U'));
+    wait_for(&mut app, "the commands", |a| a.dialog.is_some());
+    let Some((_, PendingAction::PackagesCopy(text))) = &app.dialog else {
+        panic!("a box to copy from");
+    };
+    let one = |id| format!("winget upgrade --id {id} --exact --source winget");
+    assert_eq!(
+        *text,
+        ["Made.One", "Made.Zed", "Made.Two"].map(one).join("\n")
+    );
+    assert!(shell.log().is_empty());
+}
+
+#[test]
+fn packages_winget_that_succeeds_opens_no_box() {
+    with_lang(Lang::Ko, || {
+        let (shell, _t, mut app) = winget_all(&[]);
+        assert_eq!(ids_run(&shell).len(), 3);
+        assert!(!app.fail_box_visible());
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("완료 3, 실패 0"), "{text}");
+    });
+}
+
+/// `I` on the results of a search: what is chosen, one command each.
+#[test]
+fn packages_winget_installs_what_a_search_found() {
+    use crate::packages_winget::tests::made;
+    let fake = FakeBrew::winget(&[&["One", "Made.One", "1", "2"]]);
+    let table = made(
+        &["이름", "장치 ID", "버전", "원본"],
+        &[
+            &["New A", "Made.NewA", "1", "winget"],
+            &["New B", "Made.NewB", "3", "winget"],
+        ],
+    );
+    *fake.found.lock().unwrap() = out(0, &table, "");
+    let (_f, shell, _t, mut app) = changing_with(fake);
+    search_for(&mut app, "new");
+    assert_eq!(found(&app), ["New A", "New B"]);
+    let command = |id| format!("winget install --id {id} --exact --source winget --no-upgrade");
+
+    // the one under the cursor; Enter alone is no
+    ask(&mut app, 'I');
+    let text = draw_text(&mut app, 120, 30);
+    assert!(text.contains("winget install"), "{text}");
+    assert!(text.contains("Made.NewA") && !text.contains("$ winget upgrade"));
+    later();
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.has_pending_run() && shell.log().is_empty());
+
+    // both, by selection
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(pane(&app).selected_count(), 2);
+    ask(&mut app, 'I');
+    yes(&mut app);
+    run(&mut app);
+    let ran = |id| format!("/nonexistent-hdir-test/{}", command(id));
+    assert_eq!(
+        shell.log(),
+        [ran("Made.NewA"), ran("Made.NewB"), "key".to_string()]
+    );
+}
+
+/// The window is gone before the commands run: the result is not lost, and a
+/// window opened since is not told of it.
+#[test]
+fn packages_winget_tells_the_status_line_when_the_window_is_closed() {
+    with_lang(Lang::Ko, || {
+        for (codes, said, fails) in [
+            (vec![], "완료 3, 실패 0", false),
+            (vec![7], "완료 2, 실패 1", true),
+        ] {
+            for again in [false, true] {
+                let (shell, _t, mut app) = winget();
+                shell.codes.lock().unwrap().extend(&codes);
+                ask(&mut app, 'U');
+                yes(&mut app);
+                assert!(app.has_pending_run());
+                app.packages = None;
+                if again {
+                    app.panel_action(Action::Packages);
+                    read(&mut app);
+                }
+                run(&mut app);
+                assert_eq!(ids_run(&shell).len(), 3, "it was answered yes");
+                assert_eq!(app.status.as_deref(), Some(said), "{again}");
+                assert_eq!(app.fail_box_visible(), fails, "{again}");
+                assert_eq!(app.packages.is_some(), again);
+            }
+        }
+    });
+}
+
+/// One entry for the whole run: the counts, and each id with its reason.
+#[test]
+fn packages_winget_records_a_failed_run_once() {
+    with_lang(Lang::Ko, || {
+        let kept = |codes: &[i32]| {
+            let conf = tempfile::tempdir().unwrap();
+            let (shell, _t, mut app) = winget();
+            app.configure(Some(conf.path().to_path_buf()), None);
+            shell.codes.lock().unwrap().extend(codes);
+            ask(&mut app, 'U');
+            yes(&mut app);
+            run(&mut app);
+            read(&mut app);
+            assert!(app.flush_failure_log(Duration::from_secs(60)));
+            crate::failure_log::read(conf.path())
+        };
+        let entries = kept(&[0x8A15_010C_u32 as i32, 7]);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(e.title.starts_with("winget 실패: "), "{}", e.title);
+        assert_eq!(e.summary, "완료 1, 실패 2");
+        assert_eq!(
+            e.details,
+            [
+                "Made.One: 설치를 취소했습니다. (0x8A15010C)",
+                "Made.Zed: 종료 코드 7"
+            ]
+        );
+        assert_eq!((&e.note, &e.server), (&None, &None));
+        // neither a success nor what the person stopped is a failure
+        assert!(kept(&[]).is_empty());
+        assert!(kept(&[0, -1]).is_empty());
+    });
+}
+
+/// The rule for pasted text holds for winget too: its letters start nothing,
+/// and a check the first of them started is dropped.
+#[test]
+fn packages_winget_pasted_keys_change_nothing() {
+    use crate::packages_winget::tests::made;
+    let table = made(
+        &["이름", "장치 ID", "버전", "원본"],
+        &[&["New A", "Made.NewA", "1", "winget"]],
+    );
+    for (paste, search) in [
+        ("zu", false),
+        ("zU", false),
+        ("zd", false),
+        ("zR", false),
+        ("uz", false),
+        ("Uz", false),
+        ("dz", false),
+        ("Rz", false),
+        ("zI", true),
+        ("Iz", true),
+    ] {
+        let fake = FakeBrew::winget(&[&["One", "Made.One", "1", "2"]]);
+        *fake.found.lock().unwrap() = out(0, &table, "");
+        let (_f, shell, _t, mut app) = changing_with(fake);
+        if search {
+            search_for(&mut app, "new");
+        }
+        app.palette_paste_gap = Duration::from_millis(30);
+        later();
+        for c in paste.chars() {
+            press(&mut app, KeyCode::Char(c));
+            after_ms(1);
+        }
+        assert!(!pane(&app).checking() && !pane(&app).has_ask(), "{paste}");
+        app.tick();
+        assert!(!asking(&app) && !app.has_pending_run(), "{paste}");
+        assert!(shell.log().is_empty(), "{paste}");
+        // after a pause it is a person's key
+        later();
+        ask(&mut app, if search { 'I' } else { 'u' });
+    }
 }
 
 fn one() -> Arc<FakeBrew> {
@@ -1538,6 +1875,7 @@ fn packages_a_pasted_line_break_neither_searches_nor_runs_the_rest() {
         let feed = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
         for line_break in [enter, feed] {
             let (fake, shell, _t, mut app) = searching();
+            app.palette_paste_gap = Duration::from_millis(30);
             press(&mut app, KeyCode::Char('i'));
             let asked = fake.asked();
             app.burst = true;
@@ -1637,4 +1975,147 @@ fn packages_backspace_on_an_empty_search_line_keeps_it_open() {
     press(&mut app, KeyCode::Backspace);
     keys(&mut app, "r");
     assert!(pane(&app).typing() && !pane(&app).loading());
+}
+
+/// A paste read in pieces: its line break comes alone, soon after the key
+/// before it, and is no Enter. The rest comes later than the paste gap.
+#[test]
+fn packages_a_line_break_read_on_its_own_within_the_paste_gap_does_not_search() {
+    with_lang(Lang::Ko, || {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let feed = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for line_break in [enter, feed] {
+            let (fake, shell, _t, mut app) = searching();
+            app.palette_paste_gap = Duration::from_millis(30);
+            press(&mut app, KeyCode::Char('i'));
+            later();
+            app.burst = true;
+            keys(&mut app, "lib");
+            app.burst = false;
+            after_ms(2);
+            app.handle_key(line_break);
+            after_ms(40);
+            for c in "rip d u I".chars() {
+                press(&mut app, KeyCode::Char(c));
+                after_ms(1);
+            }
+            assert!(pane(&app).search_line(), "{line_break:?}");
+            assert!(!pane(&app).searching() && !pane(&app).checking());
+            app.tick();
+            assert!(searches(&fake).is_empty() && !asking(&app));
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("검색: librip d u I_"), "{text}");
+            later();
+            press(&mut app, KeyCode::Enter);
+            answered(&mut app);
+            assert_eq!(
+                searches(&fake),
+                [
+                    "brew search --formula -- libripdui",
+                    "brew search --cask -- libripdui"
+                ]
+            );
+            assert!(!asking(&app) && shell.log().is_empty());
+        }
+    });
+}
+
+/// Keys closer together than the paste gap, outside a text field, are a
+/// paste: none of them asks for a change, the first one neither.
+#[test]
+fn packages_pasted_keys_outside_a_text_field_ask_for_nothing() {
+    with_lang(Lang::Ko, || {
+        for paste in ["ud", "du", "Uz", "zu", "zd", "zU", "zR"] {
+            let (_f, shell, _t, mut app) = changing();
+            app.palette_paste_gap = Duration::from_millis(30);
+            for c in paste.chars() {
+                press(&mut app, KeyCode::Char(c));
+                after_ms(1);
+            }
+            assert!(!pane(&app).checking(), "{paste}");
+            app.tick();
+            assert!(!asking(&app) && shell.log().is_empty(), "{paste}");
+            // after a pause it is a person's key
+            later();
+            ask(&mut app, 'u');
+        }
+    });
+}
+
+#[test]
+fn packages_a_pasted_capital_i_over_the_results_installs_nothing() {
+    let (_f, _s, _t, mut app) = searching();
+    search_for(&mut app, "rip");
+    app.palette_paste_gap = Duration::from_millis(30);
+    later();
+    press(&mut app, KeyCode::Char('z'));
+    after_ms(1);
+    press(&mut app, KeyCode::Char('I'));
+    assert!(!pane(&app).checking());
+    later();
+    ask(&mut app, 'I');
+}
+
+/// A pasted leader key opens no menu whose next key would ask.
+#[test]
+fn packages_a_pasted_leader_key_opens_no_menu() {
+    for paste in ["z\\u", "zz\\d", "\\uz"] {
+        let (_f, shell, _t, mut app) = changing();
+        app.palette_paste_gap = Duration::from_millis(30);
+        for c in paste.chars() {
+            press(&mut app, KeyCode::Char(c));
+            after_ms(1);
+        }
+        assert!(app.leader.is_none(), "{paste}");
+        assert!(app.tool_lead.is_none(), "{paste}");
+        assert!(!pane(&app).checking(), "{paste}");
+        app.tick();
+        assert!(!asking(&app) && shell.log().is_empty(), "{paste}");
+    }
+}
+
+/// Only text soon after text is a paste: a key soon after an arrow held down
+/// is a person's. (Up at the top: the cursor stays on the one with an update.)
+#[test]
+fn packages_a_key_soon_after_an_arrow_is_not_a_paste() {
+    let (_f, _s, _t, mut app) = changing();
+    app.palette_paste_gap = Duration::from_millis(30);
+    later();
+    press(&mut app, KeyCode::Up);
+    after_ms(1);
+    ask(&mut app, 'u');
+}
+
+/// Keys read in a burst after a slow screen, or over ssh, carry a paste on
+/// but start none.
+#[test]
+fn packages_a_burst_starts_no_paste() {
+    let (_f, _s, _t, mut app) = changing();
+    app.palette_paste_gap = Duration::from_millis(30);
+    app.palette_settle = Duration::from_millis(700);
+    later();
+    press(&mut app, KeyCode::Char('z'));
+    after_ms(300);
+    app.burst = true;
+    press(&mut app, KeyCode::Char('u'));
+    app.burst = false;
+    wait_for(&mut app, "the question", asking);
+}
+
+/// As the other text fields: AltGr makes text, and Ctrl+M is Enter.
+#[test]
+fn packages_the_search_line_takes_altgr_text_and_the_old_ctrl_chords() {
+    with_lang(Lang::Ko, || {
+        let (fake, _s, _t, mut app) = searching();
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.typing_text());
+        let altgr = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        app.handle_key(KeyEvent::new(KeyCode::Char('€'), altgr));
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("검색: €_"), "{text}");
+        keys(&mut app, "rip");
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+        answered(&mut app);
+        assert_eq!(searches(&fake).len(), 2);
+    });
 }

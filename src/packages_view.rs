@@ -125,6 +125,8 @@ struct Searched {
     error: Option<String>,
     /// What the search found to be installed.
     there: HashSet<Id>,
+    /// What it found installed only for another architecture, and which.
+    others: HashMap<Id, String>,
     /// What is installed could not be read, or not all of it.
     unknown: bool,
     rows: Vec<Package>,
@@ -137,16 +139,21 @@ struct Searched {
 
 /// Whether a found package is installed, as the search saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum There {
+enum There<'a> {
     Yes,
     No,
     Unknown,
+    /// Not itself, but for this other architecture (apt).
+    Other(&'a str),
 }
 
 impl Searched {
-    fn there(&self, p: &Package) -> There {
-        if self.there.contains(&id_of(p)) {
+    fn there(&self, p: &Package) -> There<'_> {
+        let id = id_of(p);
+        if self.there.contains(&id) {
             There::Yes
+        } else if let Some(arch) = self.others.get(&id) {
+            There::Other(arch)
         } else if self.unknown {
             There::Unknown
         } else {
@@ -187,6 +194,7 @@ pub struct PackagesPane {
     /// not "up to date".
     checked: bool,
     held_back: bool,
+    pins_unread: bool,
     error: Option<String>,
     /// Indexes into `rows` that pass the filter, in the order shown.
     order: Vec<usize>,
@@ -243,6 +251,7 @@ impl PackagesPane {
             notes: Vec::new(),
             checked: false,
             held_back: false,
+            pins_unread: false,
             error: None,
             order: Vec::new(),
             cursor: 0,
@@ -382,6 +391,7 @@ impl PackagesPane {
                 notes: Vec::new(),
                 error: None,
                 there: HashSet::new(),
+                others: HashMap::new(),
                 unknown: false,
                 rows: std::mem::take(&mut self.rows),
                 selected: std::mem::take(&mut self.selected),
@@ -396,6 +406,9 @@ impl PackagesPane {
             .iter()
             .filter(|f| f.installed)
             .map(|f| (f.kind, f.id.clone()))
+            .collect();
+        aside.others = (results.found.iter())
+            .filter_map(|f| Some(((f.kind, f.id.clone()), f.other_arch.clone()?)))
             .collect();
         // only what to write for an installed one
         let versions: HashMap<Id, &str> = aside
@@ -583,6 +596,7 @@ impl PackagesPane {
                 notes: self.notes.clone(),
                 checked: self.checked,
                 held_back: self.held_back,
+                pins_unread: self.pins_unread,
             }),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -648,6 +662,14 @@ impl PackagesPane {
         self.working.is_some()
     }
 
+    /// Drop the check the last key started, and the question it worked out:
+    /// that key was the start of a paste.
+    pub fn forget_ask(&mut self) {
+        self.working = None;
+        self.ready = None;
+        self.installing.clear();
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -655,6 +677,11 @@ impl PackagesPane {
     /// Say this in the window.
     pub fn tell(&mut self, said: Vec<String>) {
         self.said = said;
+    }
+
+    /// What reaches the package manager.
+    pub fn runner(&self) -> Arc<dyn Runner> {
+        Arc::clone(&self.runner)
     }
 
     /// Drop what was said.
@@ -694,6 +721,7 @@ impl PackagesPane {
                 self.notes = listing.notes;
                 self.checked = listing.checked;
                 self.held_back = listing.held_back;
+                self.pins_unread = listing.pins_unread;
                 let there: HashSet<Id> = self.rows.iter().map(id_of).collect();
                 self.selected.retain(|id| there.contains(id));
                 if let Some(id) = goto.into_iter().find(|id| there.contains(id)) {
@@ -715,6 +743,7 @@ impl PackagesPane {
         self.notes.clear();
         self.checked = false;
         self.held_back = false;
+        self.pins_unread = false;
     }
 
     /// Only Esc ends a search: its results would land on another list.
@@ -922,6 +951,8 @@ impl PackagesPane {
             KeyCode::Char(' ') => return Some(self.toggle_selected()),
             KeyCode::Char('y') => {
                 return Some(match self.current() {
+                    // its names are for people, a command takes the id
+                    Some(p) if p.kind == Kind::Winget => Outcome::Copy(sanitize(&p.id)),
                     Some(p) => Outcome::Copy(sanitize(&p.name)),
                     None => Outcome::None,
                 });
@@ -1113,6 +1144,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Formula => "formula",
         Kind::Cask => "cask",
         Kind::System => t("시스템", "system"),
+        Kind::Winget => "winget",
     }
 }
 
@@ -1343,12 +1375,13 @@ fn found_cols(width: usize) -> (usize, usize, usize) {
 
 /// What "installed" says of a found package: its version where one is
 /// known.
-fn there_text(p: &Package, there: There) -> &str {
+fn there_text(p: &Package, there: There) -> String {
     match there {
-        There::Yes if !p.installed.is_empty() => &p.installed,
-        There::Yes => t("예", "yes"),
-        There::No => t("아니오", "no"),
-        There::Unknown => "?",
+        There::Yes if !p.installed.is_empty() => p.installed.clone(),
+        There::Yes => t("예", "yes").into(),
+        There::No => t("아니오", "no").into(),
+        There::Unknown => "?".into(),
+        There::Other(arch) => crate::tr!("{arch}만", "{arch} only"),
     }
 }
 
@@ -1357,7 +1390,7 @@ fn found_row(p: &Package, selected: bool, there: There, width: usize) -> String 
     let mark = if selected { '*' } else { ' ' };
     let cells = [
         p.name.as_str(),
-        installed,
+        installed.as_str(),
         &p.description,
         kind_label(p.kind),
     ];
@@ -1429,7 +1462,7 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
 fn found_lines(p: &Package, there: There, width: usize) -> Vec<String> {
     let installed = match there {
         There::Unknown => t("알 수 없음", "unknown").into(),
-        _ => sanitize(there_text(p, there)),
+        _ => sanitize(&there_text(p, there)),
     };
     let usable = if p.usable {
         t("예", "yes")
@@ -1682,6 +1715,28 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::sync::atomic::Ordering as AtOrd;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_package_installed_for_another_architecture_only_says_which() {
+        let p = Package {
+            name: "libwine".into(),
+            id: "libwine".into(),
+            kind: Kind::System,
+            installed: String::new(),
+            available: None,
+            description: String::new(),
+            pinned: false,
+            usable: true,
+            versions_of_id: 1,
+        };
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            assert_eq!(there_text(&p, There::Other("i386")), "i386만");
+            assert_eq!(there_text(&p, There::Yes), "예");
+        });
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            assert_eq!(there_text(&p, There::Other("i386")), "i386 only");
+        });
+    }
 
     fn km() -> Keymap {
         Keymap::preset("mdir").unwrap()
@@ -2111,6 +2166,16 @@ mod tests {
             assert!(text.contains("more lines"), "{text}");
             assert!(text.contains("not all checked"), "{text}");
             assert!(text.contains("freetds"), "{text}");
+        });
+    }
+
+    #[test]
+    fn packages_of_winget_are_shown_and_copied_by_id() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&Fake::winget(&[&["가나 도구", "Made.Tool", "1.0", "1.1"]]));
+            let text = draw(&mut p, 100, 24);
+            assert!(row(&text, "가나 도구").contains("1.1"), "{text}");
+            assert_eq!(ch(&mut p, 'y'), Outcome::Copy("Made.Tool".into()));
         });
     }
 
