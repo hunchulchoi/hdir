@@ -1115,7 +1115,7 @@ impl<'a> Extractor<'a> {
     }
 
     /// Rename the finished `part` to `target`. What is there is replaced only
-    /// once `approved`, and only after `data` is on the disk: a power cut or
+    /// once `approved`, and only after `data` got to the drive: a power cut or
     /// a failed rename leaves the old file or the new one.
     /// `Some(replaced)`: in place. `None`: skipped, and the part is left over.
     fn place(
@@ -1929,7 +1929,7 @@ pub fn create_archive(
             .set_permissions(fs::Permissions::from_mode(0o644))
             .map_err(|e| e.to_string())?;
     }
-    // the old archive goes only once the new one is on the disk; on a failure
+    // the old archive goes only after the new one got to the drive; on a failure
     // `tmp` is dropped and removes itself
     let disk = durable::disk();
     let unwritten = |e: io::Error| {

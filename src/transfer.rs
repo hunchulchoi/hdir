@@ -5145,8 +5145,8 @@ fn unsure(e: Option<std::io::Error>) -> Unsure {
     e.map_or(Unsure::GivenUp, |e| Unsure::Failed(e.to_string()))
 }
 
-/// The staged file that is about to replace `dest` goes to the disk first: a
-/// power cut must leave the old file or the new one.
+/// The staged file that is about to replace `dest` gets to the drive before the
+/// rename does: a power cut must leave the old file or the new one.
 fn flush_staged(disk: &dyn Disk, staged: &Path, dest: &Path) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(staged)?.is_file() {
         return Ok(()); // a link: nothing but its entry
