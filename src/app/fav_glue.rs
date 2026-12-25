@@ -88,6 +88,7 @@ impl App {
         let pending = Arc::clone(&self.fav_pending);
         let absent = Arc::clone(&self.fav_absent);
         let unsaved = Arc::clone(&self.fav_unsaved);
+        let locked_out = Arc::clone(&self.fav_locked_out);
         let started = std::thread::Builder::new()
             .name("hdir-favorites".into())
             .spawn(move || {
@@ -148,6 +149,7 @@ impl App {
                         std::thread::sleep(std::time::Duration::from_millis(20 << attempt.min(4)));
                     }
                     unsaved.store(last.is_err(), Ordering::SeqCst);
+                    locked_out.store(last.is_err() && sync.locked_out(), Ordering::SeqCst);
                     match last {
                         Ok(None) => {}
                         Ok(Some(Synced { list, skipped })) => {

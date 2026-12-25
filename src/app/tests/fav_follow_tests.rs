@@ -273,6 +273,26 @@ fn the_last_flush_gives_up_in_time_on_a_lock_that_stays_held() {
     drop(held);
 }
 
+/// The end waits for favorites twice (before and after the jobs): the one
+/// more try with a long wait is made once, not at each.
+#[test]
+fn the_end_tries_again_once_for_all_its_waits() {
+    let (t, mut app) = fixture();
+    let _keep = t;
+    let cfg = tempfile::tempdir().unwrap();
+    with_config(&mut app, &cfg);
+    let path = here(&app).join("adir");
+    let held = save_behind_a_lock(&mut app, &cfg, &path);
+    assert!(!app.flush_favorites(Duration::from_secs(1)));
+    // a second try would wait for the lock about as long as LONG
+    let start = Instant::now();
+    assert!(!app.flush_favorites(LONG));
+    let took = start.elapsed();
+    assert!(took < LONG / 2, "{took:?}");
+    assert!(!crate::places::favorites_file(cfg.path()).exists());
+    drop(held);
+}
+
 #[test]
 fn a_move_under_a_dialog_redraws_the_list_once_the_dialog_is_gone() {
     let (t, mut app) = fixture();

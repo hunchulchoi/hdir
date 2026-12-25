@@ -2617,6 +2617,12 @@ pub struct App {
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// The last favorites save failed: said when hdir ends.
     fav_unsaved: Arc<std::sync::atomic::AtomicBool>,
+    /// The last favorites save failed for want of the lock: worth one more
+    /// try, with a longer wait, before hdir ends.
+    fav_locked_out: Arc<std::sync::atomic::AtomicBool>,
+    /// That one more try has been made: once for the whole end, not for
+    /// each of its waits.
+    fav_retried: bool,
     /// The favorites list on screen is of this one: redrawn once no dialog is
     /// over it.
     fav_stale: Option<crate::places::Hotlist>,
@@ -3139,6 +3145,8 @@ impl App {
             fav_moves: Vec::new(),
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fav_unsaved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_locked_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fav_retried: false,
             fav_stale: None,
             fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4149,7 +4157,6 @@ impl App {
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
             return false;
         }
-        let mut retried = false;
         loop {
             while self.fav_pending.load(Ordering::SeqCst) > 0 {
                 if start.elapsed() >= max {
@@ -4160,11 +4167,17 @@ impl App {
             if !self.fav_unsaved.load(Ordering::SeqCst) {
                 return true;
             }
+            // only a lock that was not had is worth waiting for again: an IO
+            // error (a full disk, a read-only folder) has had its tries
             let left = max.saturating_sub(start.elapsed());
-            if retried || left.is_zero() || !self.retry_favorites(left) {
+            if self.fav_retried
+                || !self.fav_locked_out.load(Ordering::SeqCst)
+                || left.is_zero()
+                || !self.retry_favorites(left)
+            {
                 return false;
             }
-            retried = true;
+            self.fav_retried = true;
         }
     }
 
