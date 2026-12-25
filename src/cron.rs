@@ -77,6 +77,8 @@ pub enum EditError {
     BadComment,
     /// The comment would be taken for a job or a setting switched off.
     CommentReadsAsJob,
+    /// The comment is the column header, which names no job.
+    CommentIsHeader,
     /// The line would not read back as this job (`@daily =x` is a setting).
     NotReadAsJob,
 }
@@ -205,6 +207,10 @@ impl EditError {
                 "이 글은 꺼 둔 작업(또는 설정)으로 읽힘. 앞에 글자를 붙이세요",
                 "This reads as a disabled job (or a setting); put some text in front"
             ),
+            EditError::CommentIsHeader => crate::tr!(
+                "crontab의 열 제목 줄은 작업의 주석으로 보지 않음. 다른 글을 쓰세요",
+                "A crontab's column header is never a job's comment; write something else"
+            ),
             EditError::BadComment => {
                 crate::tr!(
                     "주석은 한 줄이어야 하고 제어·보이지 않는 문자를 넣을 수 없음",
@@ -239,23 +245,39 @@ fn is_commented_out(comment: &str) -> bool {
 }
 
 /// By shape, for the schedules hdir cannot read but cron runs (`1~5`, `5-1`,
-/// `-5`): `@word`, or five words that are each a schedule field, and a sixth.
+/// `-5`): an `@word` cron knows, or five words that are each a schedule
+/// field, and a sixth.
 fn looks_like_a_job(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().take(6).collect();
-    words.first().is_some_and(|w| w.starts_with('@'))
-        || words.len() == 6 && words[..5].iter().all(|w| is_schedule_field(w))
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    // cronie: a `-` before the schedule keeps the job out of the log
+    let first = first.strip_prefix('-').unwrap_or(first);
+    if first.starts_with('@') {
+        // a lone `@word` parses only when it is one of cron's
+        return Schedule::parse(first).is_ok();
+    }
+    words.len() == 6 && is_schedule_field(first) && words[1..5].iter().all(|w| is_schedule_field(w))
 }
 
-/// Numbers, `*` and month or day names, joined by `,` `-` `/` `~`.
+/// Numbers, `*` and month or day names, joined by `,` `-` `/` `~`. Only `~`
+/// may have nothing beside it (cronie's random `~`, `~30`, `10~`).
 fn is_schedule_field(word: &str) -> bool {
     const NAMES: [&str; 19] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun",
         "mon", "tue", "wed", "thu", "fri", "sat",
     ];
-    word.split([',', '-', '/', '~']).all(|part| {
+    let value = |part: &str| {
         part == "*"
-            || part.chars().all(|c| c.is_ascii_digit())
+            || !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
             || NAMES.iter().any(|n| part.eq_ignore_ascii_case(n))
+    };
+    word.split([',', '/']).all(|range| {
+        !range.is_empty()
+            && range
+                .split('~')
+                .all(|side| side.is_empty() || side.split('-').all(value))
     })
 }
 
@@ -363,8 +385,8 @@ fn checked(draft: &Draft) -> Result<String, EditError> {
 }
 
 /// The `# text` of what was typed, without an ending; `None` when it is
-/// empty. One that would not be read back above a job as its comment (a job
-/// or a setting switched off) is refused.
+/// empty. One that would not be read back above a job as its comment (the
+/// column header, a job or a setting switched off) is refused.
 fn comment_line(typed: &str) -> Result<Option<Vec<u8>>, EditError> {
     if typed.chars().any(crate::search_view::is_unsafe) {
         return Err(EditError::BadComment);
@@ -374,6 +396,9 @@ fn comment_line(typed: &str) -> Result<Option<Vec<u8>>, EditError> {
         return Ok(None);
     }
     let line = format!("# {text}").into_bytes();
+    if comment_text(&line).is_some_and(|c| is_column_header(&c)) {
+        return Err(EditError::CommentIsHeader);
+    }
     let probe = Crontab {
         lines: vec![[&line[..], b"\n"].concat(), b"@daily x\n".to_vec()],
     };
@@ -1076,7 +1101,7 @@ junk line\n";
             ("#5-1 * * * * x SECRET", "SECRET"),
             ("# -5 9 * * mon x SECRET", "SECRET"),
             ("#hdir-off# 1~5 * * * * x SECRET", "SECRET"),
-            ("# @nightly x SECRET", "SECRET"),
+            ("# @midnight x SECRET", "SECRET"),
             ("# */5 9-17 1,15 jan,feb mon-fri x SECRET", "SECRET"),
             ("#   export_me = 'SECRET'", "SECRET"),
         ] {
@@ -1089,6 +1114,87 @@ junk line\n";
         // words about a job are still its name
         let e = tab("# backup at 3: 모든 DB\n5 * * * * a\n".as_bytes()).entries();
         assert_eq!(job_label(&e[0]), "5 * * * *");
+    }
+
+    #[test]
+    fn only_the_at_words_cron_knows_read_as_a_job() {
+        for name in [
+            "reboot", "hourly", "daily", "midnight", "weekly", "monthly", "yearly", "annually",
+        ] {
+            let text = format!("# @{name} x\n1 * * * * a\n");
+            assert_eq!(tab(text.as_bytes()).name_comment(1), None, "{name}");
+        }
+        for prose in ["@home backup", "@nightly run", "@Daily notes", "@ 3am"] {
+            let text = format!("# {prose}\n1 * * * * a\n");
+            let got = tab(text.as_bytes()).name_comment(1);
+            assert_eq!(got, Some((0, prose.to_string())));
+            assert!(
+                tab(b"1 * * * * a\n").set_comment(0, prose).is_ok(),
+                "{prose}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_schedule_field_has_no_empty_part() {
+        for prose in [
+            "- - - - - ok",
+            "1, 2, 3, 4, 5, done",
+            "* * * * -- note",
+            "* * */ * * x",
+            "* * 1- * * x",
+            "* * * * mon,,tue x",
+            "-- * * * * x",
+        ] {
+            let text = format!("# {prose}\n1 * * * * a\n");
+            let got = tab(text.as_bytes()).name_comment(1);
+            assert_eq!(got, Some((0, prose.to_string())));
+        }
+        // what cron takes, the empty sides of `~` and the `-` of cronie included
+        for off in [
+            "*/5 1-5 1,2 jan mon x",
+            "0-30/5 * * JAN-mar mon-fri x",
+            "~ * * * * x",
+            "~30 10~ * * * x",
+            "0~30/5 * * * * x",
+            "-* * * * * x",
+            "-*/5 * * * * x",
+            "-5 * * * * x",
+            "-@reboot /usr/bin/x",
+        ] {
+            let text = format!("# {off}\n1 * * * * a\n");
+            assert_eq!(tab(text.as_bytes()).name_comment(1), None, "{off}");
+        }
+        // the fields themselves, not only lines hdir reads as a whole job
+        for field in [
+            "*/5", "0-59/15", "1,2", "JAN-mar", "mon-FRI", "~", "~30", "0~30/5",
+        ] {
+            assert!(is_schedule_field(field), "{field}");
+        }
+        for field in ["", "-", "1,", "*/", "1-", "mon,,tue", "--"] {
+            assert!(!is_schedule_field(field), "{field:?}");
+        }
+        assert!(looks_like_a_job("1~5 */5 1-5 JAN mon-FRI x"));
+        assert!(looks_like_a_job("-0-59/15 * * * * x"));
+    }
+
+    #[test]
+    fn the_column_header_as_a_comment_is_refused_for_its_own_reason() {
+        let text = b"5 * * * * a\n";
+        for typed in ["m h  dom mon dow   command", "m h dom mon dow user command"] {
+            let mut c = tab(text);
+            let want = Err(EditError::CommentIsHeader);
+            assert_eq!(c.set_comment(0, typed), want, "{typed}");
+            let d = Draft {
+                comment: typed.into(),
+                ..draft("@daily", "b")
+            };
+            assert_eq!(c.add(&d), Err(EditError::CommentIsHeader), "{typed}");
+            assert_eq!(c.to_bytes(), text, "{typed}");
+        }
+        let e = EditError::CommentIsHeader;
+        assert!(with_lang(Lang::Ko, || e.message()).contains("열 제목"));
+        assert!(with_lang(Lang::En, || e.message()).contains("column header"));
     }
 
     #[test]
