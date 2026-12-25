@@ -356,6 +356,12 @@ fn a_shared_folder_is_asked_about_once() {
         app = open(tmp.path());
         app.config_dir = Some(conf.path().into());
     }
+    // the yes was for that address
+    let other = "//srv.invalid/other/x";
+    git(tmp.path(), &["config", "remote.r0.url", other]);
+    talk(&mut app, 'f');
+    shows(&mut app, 120, 24, other);
+    answer(&mut app, KeyCode::Esc);
     let kept = std::fs::read_to_string(conf.path().join("git-share.toml")).unwrap();
     assert!(kept.contains(address), "{kept}");
 }

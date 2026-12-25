@@ -170,25 +170,45 @@ fn decoded(text: &str) -> String {
 }
 
 /// The computer in `//computer/share` and the like, as Windows reads that.
+/// In doubt it is one: that only asks.
 fn computer(address: &str) -> Option<String> {
     let path = match address.strip_prefix("file://").map(decoded) {
         None => address.to_string(),
-        Some(rest) if rest.starts_with(['/', '\\']) || rest.as_bytes().get(1) == Some(&b':') => {
-            rest
-        }
+        Some(rest) if rest.starts_with('/') || rest.as_bytes().get(1) == Some(&b':') => rest,
+        // (git puts these in front of all else, a `\` too)
         Some(rest) => format!("//{rest}"),
     };
     let path = path.replace('\\', "/");
-    let mut parts = path.strip_prefix("//")?.split('/');
-    // (`//?/C:/x` is on this one, `//?/UNC/computer/share` is not)
-    let first = parts.find(|part| !matches!(*part, "" | "?" | "." | "UNC" | "unc"))?;
-    (!first.ends_with(':')).then(|| first.to_string())
+    let device = path.strip_prefix("/??/");
+    let mut parts = device
+        .or_else(|| path.strip_prefix("//"))?
+        .split('/')
+        .filter(|part| !part.is_empty());
+    let mut first = parts.next()?;
+    if device.is_none() {
+        // `//?/C:/x` and `//./C:/x` are names of devices, others are servers
+        if !matches!(first, "?" | ".") {
+            return Some(first.into());
+        }
+        first = parts.next()?;
+    }
+    if first.eq_ignore_ascii_case("UNC") {
+        return parts.next().map(String::from);
+    }
+    // (`C:/../UNC/server` leads out of the drive)
+    let drive = first.len() == 2 && first.ends_with(':');
+    (!drive || parts.any(|part| part == "..")).then(|| first.to_string())
 }
 
 /// The computer Windows would connect to for a fetch from `address`, and
 /// not the one `top` is on. Only that tells it who the user is.
 fn on_a_server(address: &str, top: &Path) -> Option<String> {
+    // (these are in this one)
+    let here = ["localhost", "wsl.localhost", "wsl$"];
     let host = computer(address).filter(|_| cfg!(windows))?;
+    if here.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
+        return None;
+    }
     let own = computer(&top.to_string_lossy());
     (!own.is_some_and(|own| own.eq_ignore_ascii_case(&host))).then_some(host)
 }
@@ -748,6 +768,13 @@ mod tests {
             ("file:////srv/share/x", "srv"),
             ("file:///%2Fsrv/share/x", "srv"),
             ("file:///%5Csrv/share/x", "srv"),
+            ("file://\\srv\\share/x", "srv"),
+            ("file://%5Csrv/share/x", "srv"),
+            ("//?/Unc/srv/share", "srv"),
+            ("/??/UNC/srv/share", "srv"),
+            ("//UNC/nas/x", "UNC"),
+            ("//./C:/../UNC/srv/share", "C:"),
+            ("file://./C:/../UNC/srv/share", "C:"),
         ] {
             assert_eq!(computer(address).as_deref(), Some(want), "{address}");
         }
@@ -756,6 +783,7 @@ mod tests {
             "../y",
             "/y",
             "//?/C:/y",
+            "//./C:/y",
             "file:///C:/y",
             "file:///C:/my%20y",
             "file://C:/y",
@@ -766,6 +794,7 @@ mod tests {
         }
         let (there, here) = (Path::new("//SRV/a"), Path::new("C:/a"));
         assert_eq!(on_a_server("//srv/b", there), None);
+        assert_eq!(on_a_server("//wsl.localhost/Ubuntu/x", here), None);
         let want = cfg!(windows).then(|| "srv".to_string());
         assert_eq!(on_a_server("//srv/b", here), want);
     }
