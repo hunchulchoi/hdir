@@ -411,3 +411,32 @@ fn a_new_archive_that_could_not_be_flushed_is_there_and_told_so() {
         assert!(dest.exists());
     }
 }
+
+/// On a drive where `._sub` goes with `sub` ([`crate::apple_double`]): neither
+/// a folder nor a file is made beside the user's own `._` file.
+#[cfg(unix)]
+#[test]
+fn unpacking_spares_the_users_file_beside_a_new_name() {
+    use crate::apple_double::{Look, with_look};
+    let text_beside = |p: &Path| {
+        let dot = p.file_name().unwrap().to_string_lossy().starts_with("._");
+        (dot && p.exists()).then_some(Look {
+            regular: true,
+            refused: true,
+            magic: false,
+        })
+    };
+    for (entry, top) in [("sub/f", "sub"), ("f", "f")] {
+        let (_t, arc, dest) = setup(entry);
+        let own = dest.join(format!("._{top}"));
+        fs::write(&own, "MINE").unwrap();
+        let r = Arc::new(Recorder::default());
+        let report = with_look(text_beside, || {
+            unpack(&arc, top, &dest, &r, &mut Ctl::new(&r))
+        });
+        assert_eq!(names(&dest), [format!("._{top}")], "{report:?}");
+        assert_eq!(read(&own), "MINE");
+        let said = format!("{report:?}");
+        assert!(said.contains(&format!("._{top} ")), "{said}");
+    }
+}

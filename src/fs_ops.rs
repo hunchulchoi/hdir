@@ -259,12 +259,20 @@ enum Why {
     /// Its copy is not what was written, or a flush could not reach it.
     Unconfirmed,
     Changed,
+    /// Deleting it would take the user's `._` file, not safely copied.
+    Paired,
     /// There is no copy of it.
     New,
 }
 
 impl Why {
-    const ALL: [Why; 4] = [Why::NotDeleted, Why::Unconfirmed, Why::Changed, Why::New];
+    const ALL: [Why; 5] = [
+        Why::NotDeleted,
+        Why::Unconfirmed,
+        Why::Changed,
+        Why::Paired,
+        Why::New,
+    ];
 
     fn said(self, count: usize, names: &str) -> String {
         match self {
@@ -279,6 +287,10 @@ impl Why {
             Why::Changed => crate::tr!(
                 "복사 뒤 바뀜 {count}개: {names}",
                 "{count} changed since the copy: {names}"
+            ),
+            Why::Paired => crate::tr!(
+                "._ 파일이 함께 지워져 남김 {count}개: {names}",
+                "{count} whose ._ file would go with it: {names}"
             ),
             Why::New => crate::tr!(
                 "복사 뒤 새로 생김 {count}개: {names}",
@@ -323,7 +335,7 @@ impl Named {
 struct Stayed {
     all: Named,
     /// By [`Why::ALL`].
-    why: [Named; 4],
+    why: [Named; 5],
     /// A delete failed (not: was refused because the entry is new or changed).
     failed: bool,
     /// Something is left that is not a new or changed [`system_file`].
@@ -395,7 +407,7 @@ fn folder_kept(src: &Path, e: &io::Error) -> String {
     {
         let mut names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
         names.sort();
-        for name in names {
+        for name in crate::apple_double::arrange_in(src, names) {
             left.add(&crate::platform::shown(Path::new(&name)));
         }
     }
@@ -428,8 +440,9 @@ fn count_left(path: &Path, root: &Path, why: &HashMap<&Path, Why>, left: &mut St
     if is_real_dir(path) {
         match fs::read_dir(path) {
             Ok(entries) => {
-                let mut entries = (entries.flatten())
-                    .map(|e| crate::platform::join_exact(path, &e.file_name()))
+                let names = entries.flatten().map(|e| e.file_name()).collect();
+                let mut entries = (crate::apple_double::arrange_in(path, names).iter())
+                    .map(|n| crate::platform::join_exact(path, n))
                     .collect::<Vec<_>>();
                 if !entries.is_empty() {
                     entries.sort();
@@ -455,16 +468,48 @@ fn count_left(path: &Path, root: &Path, why: &HashMap<&Path, Why>, left: &mut St
     left.other |= !matches!(why, Why::Changed | Why::New) || !system_file(path);
 }
 
+/// The source is still what it was when copied.
+fn same_as_copied(c: &Copied, now: &fs::Metadata) -> bool {
+    let kind = now.file_type();
+    match &c.was {
+        Was::File(s) => kind.is_file() && stamp(now) == *s,
+        Was::Link(s) => kind.is_symlink() && stamp(now) == *s,
+        Was::Dir(id) => kind.is_dir() && file_id(now) == *id,
+    }
+}
+
+/// The copy of `c` below `dest` is as it was written.
+fn copy_there(dest: &Path, c: &Copied, missed: &HashSet<PathBuf>) -> bool {
+    folders_real(dest, &c.dest)
+        && !missed.contains(&c.dest)
+        && fs::symlink_metadata(&c.dest).is_ok_and(|m| match &c.was {
+            Was::File(s) => m.file_type().is_file() && m.len() == s.len,
+            Was::Link(_) => m.file_type().is_symlink(),
+            Was::Dir(_) => m.is_dir(),
+        })
+}
+
+/// Both of the above: nothing is lost when `c` goes.
+fn safely_copied(src: &Path, dest: &Path, c: &Copied, missed: &HashSet<PathBuf>) -> bool {
+    folders_real(src, &c.src)
+        && fs::symlink_metadata(&c.src).is_ok_and(|m| same_as_copied(c, &m))
+        && copy_there(dest, c, missed)
+}
+
 /// Delete the source `src` of a move, entry by entry: only what was copied,
 /// is still what it was, and has its copy at `dest` as it was written.
 /// Folders go by [`crate::platform::remove_empty_dir`], which refuses one that
-/// is not empty, so what came in or changed meanwhile stays. `Ok`: nothing of `src` stayed.
+/// is not empty, so what came in or changed meanwhile stays. An entry whose
+/// deletion would take the user's `._` file along ([`crate::apple_double`])
+/// stays too, unless that one is safely copied (`elsewhere`: by another part
+/// of the move). `Ok`: nothing of `src` stayed.
 fn delete_copied(
     src: &Path,
     dest: &Path,
     copied: &[Copied],
     missed: &HashSet<PathBuf>,
     remove: &dyn Fn(&Path) -> io::Result<()>,
+    elsewhere: &dyn Fn(&Path) -> bool,
 ) -> Result<(), Box<Stayed>> {
     let (mut kept, mut failed) = (false, false);
     let mut why = HashMap::new();
@@ -484,25 +529,20 @@ fn delete_copied(
                 continue;
             }
         };
-        let kind = now.file_type();
-        let same = match &c.was {
-            Was::File(s) => kind.is_file() && stamp(&now) == *s,
-            Was::Link(s) => kind.is_symlink() && stamp(&now) == *s,
-            Was::Dir(id) => kind.is_dir() && file_id(&now) == *id,
-        };
-        let copy_there = || {
-            folders_real(dest, &c.dest)
-                && !missed.contains(&c.dest)
-                && fs::symlink_metadata(&c.dest).is_ok_and(|m| match &c.was {
-                    Was::File(s) => m.file_type().is_file() && m.len() == s.len,
-                    Was::Link(_) => m.file_type().is_symlink(),
-                    Was::Dir(_) => m.is_dir(),
-                })
-        };
-        if !same || !copy_there() {
+        let same = same_as_copied(c, &now);
+        if !same || !copy_there(dest, c, missed) {
             kept = true;
             let reason = if same { Why::Unconfirmed } else { Why::Changed };
             why.insert(c.src.as_path(), reason);
+            continue;
+        }
+        let safe = |p: &Path| {
+            (copied.iter()).any(|c| c.src == p && safely_copied(src, dest, c, missed))
+                || elsewhere(p)
+        };
+        if crate::apple_double::partner(&c.src).is_some_and(|p| !safe(&p)) {
+            kept = true;
+            why.insert(c.src.as_path(), Why::Paired);
             continue;
         }
         match remove(&c.src) {
@@ -648,8 +688,23 @@ fn settle_moves(ctl: &mut dyn OpControl, r: &Renamer, acc: &mut Acc) -> io::Resu
     if !flush(ctl, acc)? {
         return Ok(false);
     }
-    for p in std::mem::take(&mut acc.pending) {
-        match delete_copied(&p.src, &p.dest, &p.copied, &acc.missed, r.remove) {
+    let pending = std::mem::take(&mut acc.pending);
+    for p in &pending {
+        let elsewhere = |path: &Path| {
+            pending.iter().any(|q| {
+                (q.copied.iter())
+                    .any(|c| c.src == path && safely_copied(&q.src, &q.dest, c, &acc.missed))
+            })
+        };
+        let done = delete_copied(
+            &p.src,
+            &p.dest,
+            &p.copied,
+            &acc.missed,
+            r.remove,
+            &elsewhere,
+        );
+        match done {
             Ok(()) => acc.moved(&p.src, &p.dest),
             // Source cleanup has started: the destination copy may be the only
             // complete one, so it is kept and the leftovers stay. No undo
@@ -657,7 +712,7 @@ fn settle_moves(ctl: &mut dyn OpControl, r: &Renamer, acc: &mut Acc) -> io::Resu
             Err(left) => {
                 ctl.on_line(Mark::Failed, &p.src);
                 acc.warnings.push(left.warning(&p.src));
-                acc.left.insert(p.top);
+                acc.left.insert(p.top.clone());
             }
         }
     }
@@ -804,7 +859,8 @@ pub fn measure(sources: &[PathBuf]) -> io::Result<Totals> {
 
 pub use crate::platform::LIST_POLL;
 
-/// The names in folder `src` (through `dir` when open), asking `stop`
+/// The names in folder `src` (through `dir` when open) to copy or move
+/// ([`crate::apple_double::arrange`]), asking `stop`
 /// every [`LIST_POLL`] names so Esc works while a huge folder is listed;
 /// `None` when it said stop.
 pub fn list_names(
@@ -812,17 +868,19 @@ pub fn list_names(
     src: &Path,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<Option<Vec<OsString>>> {
-    if let Some(d) = dir {
-        return d.entries_until(stop);
-    }
-    let mut out = Vec::new();
-    for e in fs::read_dir(src)? {
-        if out.len() % LIST_POLL == 0 && stop() {
-            return Ok(None);
+    let out = if let Some(d) = dir {
+        d.entries_until(stop)?
+    } else {
+        let mut out = Vec::new();
+        for e in fs::read_dir(src)? {
+            if out.len() % LIST_POLL == 0 && stop() {
+                return Ok(None);
+            }
+            out.push(e?.file_name());
         }
-        out.push(e?.file_name());
-    }
-    Ok(Some(out))
+        Some(out)
+    };
+    Ok(out.map(|names| crate::apple_double::arrange_in(src, names)))
 }
 
 /// Like [`measure`] but polls `is_cancelled`; `Ok(None)` means cancelled.
@@ -836,8 +894,11 @@ pub fn measure_cancellable(
         }
         let m = fs::symlink_metadata(p)?;
         if m.is_dir() {
-            for e in fs::read_dir(p)? {
-                if !walk(&crate::platform::join_exact(p, &e?.file_name()), t, stop)? {
+            let Some(names) = list_names(None, p, stop)? else {
+                return Ok(false);
+            };
+            for name in names {
+                if !walk(&crate::platform::join_exact(p, &name), t, stop)? {
                     return Ok(false);
                 }
             }
@@ -991,6 +1052,7 @@ fn copy_file_in(
         }
         // Before the mode: a read-only copy could not take them afterwards.
         meta_copy = crate::platform::copy_xattrs_fd(&input, &out);
+        crate::apple_double::forgive(src, &mut meta_copy);
         // Windows access rules (nothing elsewhere)
         if let Err(e) = crate::platform::copy_dacl(src, &tmp) {
             meta_copy.lost.push("DACL".into());
@@ -1280,11 +1342,12 @@ fn copy_dir(
                 break;
             }
             // Park the existing file; it is deleted only once the copy succeeded.
+            crate::apple_double::spare(dest)?;
             backup = Some(park_aside(dest)?);
         }
         // Atomic: never adopts a directory that appeared since the conflict check.
         // Private until complete; the source mode is applied after the children.
-        match create_private_dir(dest) {
+        match crate::apple_double::spare_new(dest).and_then(|()| create_private_dir(dest)) {
             Ok(()) => {
                 acc.created.push(dest.to_path_buf());
                 acc.unflushed.folder(dest);
@@ -1340,6 +1403,7 @@ fn copy_dir(
                 Some(d) => d.copy_xattrs_to(dest),
                 None => crate::platform::copy_xattrs_path(src, dest),
             };
+            crate::apple_double::forgive(src, &mut meta_copy);
             let mode = kept_permissions(meta, meta_copy.acl_lost);
             let finish = || {
                 set_dir_modified(dest, meta.modified()?)?;
@@ -1723,9 +1787,17 @@ fn move_loop(
     // counted once their sources are gone
     let mut ran: Vec<(&PathBuf, Step, bool)> = Vec::new();
     let mut outcome = OpOutcome::Done;
-    for (src, dest) in sources.iter().zip(&dests) {
+    let order = crate::apple_double::pairs_together(sources);
+    let mut went: Option<&Path> = None;
+    for (at, &i) in order.iter().enumerate() {
+        let (src, dest) = (&sources[i], &dests[i]);
         let named_before = acc.unfinished.len();
         acc.top = Some(src.clone());
+        if took_along(src, dest, went) {
+            ran.push((src, Step::Done, false));
+            ctl.on_item_done(src);
+            continue;
+        }
         let step = match move_entry(src, dest, ctl, r, acc) {
             Ok(step) => step,
             Err(e) => {
@@ -1741,7 +1813,10 @@ fn move_loop(
         }
         ran.push((src, step, acc.unfinished.len() != named_before));
         ctl.on_item_done(src);
-        if acc.batch_is_full() {
+        went = (step == Step::Done).then_some(src.as_path());
+        let pair_next =
+            (order.get(at + 1)).is_some_and(|&n| crate::apple_double::is_beside(&sources[n], src));
+        if !pair_next && acc.batch_is_full() {
             match settle_moves(ctl, r, acc) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1779,6 +1854,11 @@ fn move_loop(
         }
     }
     Ok(outcome)
+}
+
+/// `src` is the `._` file of `went`, whose rename took it to `dest` with it.
+fn took_along(src: &Path, dest: &Path, went: Option<&Path>) -> bool {
+    went.is_some_and(|w| crate::apple_double::is_beside(src, w)) && !exists(src) && exists(dest)
 }
 
 fn move_entry(
@@ -1825,18 +1905,30 @@ fn move_one(
             let Some(children) = list_names(None, src, &stop)? else {
                 return Ok(Step::Cancelled);
             };
+            let children = crate::apple_double::lead(children, &|x| {
+                is_real_dir(&crate::platform::join_exact(src, x))
+                    && is_real_dir(&crate::platform::join_exact(dest, x))
+            });
+            let children: Vec<PathBuf> = (children.iter())
+                .map(|n| crate::platform::join_exact(src, n))
+                .collect();
             let mut complete = true;
-            for name in children {
-                let (cs, cd) = (
-                    crate::platform::join_exact(src, &name),
-                    crate::platform::join_exact(dest, &name),
-                );
-                match move_entry(&cs, &cd, ctl, r, acc)? {
+            // the child moved in whole a moment ago
+            let mut went: Option<&Path> = None;
+            for (i, cs) in children.iter().enumerate() {
+                let cd = crate::platform::join_exact(dest, cs.file_name().unwrap_or_default());
+                if took_along(cs, &cd, went) {
+                    continue;
+                }
+                went = None;
+                match move_entry(cs, &cd, ctl, r, acc)? {
                     Step::Cancelled => return Ok(Step::Cancelled),
-                    Step::Done => {}
+                    Step::Done => went = Some(cs),
                     Step::Skipped | Step::Partial | Step::SourceLeft => complete = false,
                 }
-                if acc.batch_is_full() && !settle_moves(ctl, r, acc)? {
+                let pair_next =
+                    (children.get(i + 1)).is_some_and(|n| crate::apple_double::is_beside(n, cs));
+                if !pair_next && acc.batch_is_full() && !settle_moves(ctl, r, acc)? {
                     return Ok(Step::Cancelled);
                 }
             }
@@ -1845,6 +1937,14 @@ fn move_one(
             }
             // Leftovers (skipped entries) keep the source directory in place.
             if !complete || acc.top.as_ref().is_some_and(|t| acc.left.contains(t)) {
+                return Ok(Step::Partial);
+            }
+            if crate::apple_double::partner(src).is_some() {
+                acc.warnings.push(crate::tr!(
+                    "{}: ._ 파일이 함께 지워지므로 원본 폴더를 남김",
+                    "{}: source folder kept, its ._ file would go with it",
+                    crate::platform::shown(src)
+                ));
                 return Ok(Step::Partial);
             }
             return Ok(match crate::platform::remove_empty_dir(src) {
@@ -1867,6 +1967,7 @@ fn move_one(
         if src_dir {
             // rename(dir, file) is not allowed; the user confirmed replacing the
             // file. Park it and delete it only once the move succeeded.
+            crate::apple_double::spare(dest)?;
             backup = Some(park_aside(dest)?);
         }
         // File onto file: rename replaces atomically, dest survives any failure.
@@ -2035,11 +2136,13 @@ fn move_path_with(
                         c.dest = renamed(&c.dest, &tmp, dest);
                     }
                     let missed = missed_as(&acc.missed, &tmp, dest);
-                    delete_copied(src, dest, &copied, &missed, remove_fn).map_err(|left| {
-                        // The copy at `dest` is complete; deleting it would risk the
-                        // only full copy. Keep both.
-                        io::Error::other(CleanupFailed(src.to_path_buf(), left.said()))
-                    })
+                    delete_copied(src, dest, &copied, &missed, remove_fn, &|_| false).map_err(
+                        |left| {
+                            // The copy at `dest` is complete; deleting it would risk the
+                            // only full copy. Keep both.
+                            io::Error::other(CleanupFailed(src.to_path_buf(), left.said()))
+                        },
+                    )
                 }
                 other => {
                     let _ = remove_source(&tmp);
@@ -2082,7 +2185,13 @@ impl std::error::Error for CleanupFailed {}
 
 /// Rename that never replaces an existing `to` (atomic where the OS supports it).
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_noreplace_with(from, to, &rename_noreplace_os, &|a, b| fs::hard_link(a, b))
+    crate::apple_double::spare_new(to)?;
+    #[cfg(target_os = "macos")]
+    let reserve: Option<RenameFn> = Some(&reserve_and_rename);
+    #[cfg(not(target_os = "macos"))]
+    let reserve = None;
+    let link = |a: &Path, b: &Path| fs::hard_link(a, b);
+    rename_noreplace_with(from, to, &rename_noreplace_os, &link, reserve)
 }
 
 /// [`rename_noreplace`] for a rename that may only spell the name anew (letter
@@ -2226,16 +2335,24 @@ fn recase_with(
 }
 
 /// [`rename_noreplace`] with injectable primitives: `os` is the atomic no-replace
-/// rename, `link` the hard-link used when `os` is unsupported.
+/// rename, `link` the hard-link used when `os` is unsupported, `reserve` what is
+/// left where there are no links either ([`reserve_and_rename`]).
 ///
 /// Without the atomic rename a check-then-rename would race, so regular files go
 /// through link + unlink (link fails atomically if the target exists) and
-/// anything else is refused.
-fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -> io::Result<()> {
+/// anything else is refused, unless there is `reserve`.
+fn rename_noreplace_with(
+    from: &Path,
+    to: &Path,
+    os: RenameFn,
+    link: RenameFn,
+    reserve: Option<RenameFn>,
+) -> io::Result<()> {
+    let last = || reserve.map_or_else(|| Err(unsafe_rename()), |reserve| reserve(from, to));
     match os(from, to) {
         Err(e) if is_unsupported(&e) => {
             if !fs::symlink_metadata(from)?.is_file() {
-                return Err(unsafe_rename());
+                return last();
             }
             match link(from, to) {
                 Ok(()) => {
@@ -2247,7 +2364,7 @@ fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
                 Err(e) if is_cross_device(&e) || is_unsupported(&e) || is_link_refused(&e) => {
-                    Err(unsafe_rename())
+                    last()
                 }
                 Err(e) => Err(e),
             }
@@ -2256,16 +2373,73 @@ fn rename_noreplace_with(from: &Path, to: &Path, os: RenameFn, link: RenameFn) -
     }
 }
 
+/// Move `from` to `to` where the system has neither a rename that refuses a
+/// taken name nor hard links (macOS on exFAT, HDIR-385). The name is taken
+/// first, by making an empty file or folder there, which does refuse a taken
+/// one; then `from` is renamed over that. A folder goes only over an empty
+/// one, whoever made it. For a file, what is there is looked at once more: only
+/// a write between that look and the rename could be lost. A crash between the
+/// two steps leaves the empty entry, and `from` as it was.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn reserve_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    reserve_and_rename_with(from, to, &|| {})
+}
+
+/// `meanwhile` runs between the two steps.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn reserve_and_rename_with(from: &Path, to: &Path, meanwhile: &dyn Fn()) -> io::Result<()> {
+    let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
+    // (the create refuses it too, where the drive honours that)
+    if exists(to) {
+        return Err(taken());
+    }
+    crate::apple_double::spare(to)?;
+    let kind = fs::symlink_metadata(from)?.file_type();
+    let made = if kind.is_dir() {
+        fs::create_dir(to)?;
+        fs::symlink_metadata(to)?
+    } else if kind.is_file() {
+        let new = fs::OpenOptions::new().write(true).create_new(true).open(to);
+        new?.metadata()?
+    } else {
+        return Err(unsafe_rename());
+    };
+    meanwhile();
+    let ours = || {
+        fs::symlink_metadata(to).is_ok_and(|m| {
+            file_id(&m) == file_id(&made)
+                && m.file_type() == made.file_type()
+                && (m.is_dir() || m.len() == 0)
+        })
+    };
+    if !ours() {
+        return Err(taken());
+    }
+    fs::rename(from, to).map_err(|e| {
+        if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+            return taken();
+        }
+        if ours() {
+            let _ = remove_entry(to);
+        }
+        e
+    })
+}
+
 fn unsafe_rename() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "이 파일시스템은 안전한 이름 변경을 지원하지 않음",
+        crate::i18n::t(
+            "이 파일시스템은 안전한 이름 변경을 지원하지 않음",
+            "This filesystem has no rename that never replaces a file",
+        ),
     )
 }
 
 pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     validate_name(name)?;
     let p = parent.join(name);
+    crate::apple_double::spare_new(&p)?;
     fs::create_dir(&p)?;
     Ok(p)
 }
@@ -2275,6 +2449,7 @@ pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
 pub fn make_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     validate_name(name)?;
     let p = parent.join(name);
+    crate::apple_double::spare_new(&p)?;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -5004,14 +5179,14 @@ mod tests {
         let (_t, s, d) = two_dirs();
         let link = |a: &Path, b: &Path| fs::hard_link(a, b);
         fs::write(s.join("f"), "NEW").unwrap();
-        rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &link).unwrap();
+        rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &link, None).unwrap();
         assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "NEW");
         assert!(!s.join("f").exists());
 
         fs::write(s.join("g"), "NEW2").unwrap();
         fs::write(d.join("g"), "OLD").unwrap();
-        let e =
-            rename_noreplace_with(&s.join("g"), &d.join("g"), &os_unsupported, &link).unwrap_err();
+        let e = rename_noreplace_with(&s.join("g"), &d.join("g"), &os_unsupported, &link, None)
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(d.join("g")).unwrap(), "OLD");
         assert_eq!(fs::read_to_string(s.join("g")).unwrap(), "NEW2");
@@ -5022,19 +5197,104 @@ mod tests {
         let (_t, s, d) = two_dirs();
         let link = |a: &Path, b: &Path| fs::hard_link(a, b);
         fs::create_dir(s.join("x")).unwrap();
-        let e =
-            rename_noreplace_with(&s.join("x"), &d.join("x"), &os_unsupported, &link).unwrap_err();
+        let e = rename_noreplace_with(&s.join("x"), &d.join("x"), &os_unsupported, &link, None)
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert!(s.join("x").is_dir() && !d.join("x").exists());
 
         fs::write(s.join("f"), "F").unwrap();
         for code in crate::platform::test_link_failures() {
             let bad = move |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
-            let e = rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &bad)
+            let e = rename_noreplace_with(&s.join("f"), &d.join("f"), &os_unsupported, &bad, None)
                 .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{code}");
             assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "F");
             assert!(!d.join("f").exists());
+        }
+    }
+
+    /// No atomic rename and no hard links: macOS on exFAT.
+    #[cfg(unix)]
+    fn noreplace_bare(from: &Path, to: &Path, reserve: RenameFn) -> io::Result<()> {
+        let link = |_: &Path, _: &Path| Err(crate::platform::test_unsupported());
+        rename_noreplace_with(from, to, &os_unsupported, &link, Some(reserve))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_by_reserving_the_name_never_replaces_anything() {
+        let (_t, s, d) = two_dirs();
+        fs::write(s.join("f 한"), "NEW").unwrap();
+        fs::create_dir(s.join("dir")).unwrap();
+        fs::write(s.join("dir/in"), "in").unwrap();
+        for n in ["f 한", "dir"] {
+            noreplace_bare(&s.join(n), &d.join(n), &reserve_and_rename).unwrap();
+            assert!(!s.join(n).exists(), "{n}");
+        }
+        assert_eq!(fs::read_to_string(d.join("f 한")).unwrap(), "NEW");
+        assert_eq!(fs::read_to_string(d.join("dir/in")).unwrap(), "in");
+
+        // taken by a file, an empty file, a full and an empty folder
+        fs::write(s.join("f"), "MINE").unwrap();
+        fs::create_dir(s.join("g")).unwrap();
+        fs::write(s.join("g/in"), "MINE").unwrap();
+        fs::write(d.join("file"), "OLD").unwrap();
+        fs::write(d.join("empty file"), "").unwrap();
+        fs::create_dir_all(d.join("full/x")).unwrap();
+        fs::create_dir(d.join("empty")).unwrap();
+        for from in ["f", "g"] {
+            for to in ["file", "empty file", "full", "empty"] {
+                let e = noreplace_bare(&s.join(from), &d.join(to), &reserve_and_rename);
+                let kind = e.unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::AlreadyExists, "{from} -> {to}");
+            }
+        }
+        assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(s.join("g/in")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(d.join("file")).unwrap(), "OLD");
+        assert!(d.join("full/x").is_dir() && d.join("empty").is_dir());
+        assert_eq!(fs::read_dir(d.join("empty")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_leaves_a_name_another_program_wrote_to_meanwhile() {
+        let (_t, s, d) = two_dirs();
+        fs::write(s.join("f"), "MINE").unwrap();
+        fs::create_dir(s.join("g")).unwrap();
+        fs::write(s.join("g/in"), "MINE").unwrap();
+        for (from, theirs) in [("f", "f"), ("g", "g/theirs")] {
+            let reserve = |a: &Path, b: &Path| {
+                reserve_and_rename_with(a, b, &|| {
+                    fs::write(d.join(theirs), "THEIRS").unwrap();
+                })
+            };
+            let e = noreplace_bare(&s.join(from), &d.join(from), &reserve).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{from}");
+            assert_eq!(fs::read_to_string(d.join(theirs)).unwrap(), "THEIRS");
+        }
+        assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(s.join("g/in")).unwrap(), "MINE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noreplace_takes_its_reservation_back_when_the_rename_fails() {
+        let (_t, s, d) = two_dirs();
+        for n in ["f", "g"] {
+            if n == "f" {
+                fs::write(s.join(n), "MINE").unwrap();
+            } else {
+                fs::create_dir(s.join(n)).unwrap();
+            }
+            let gone = || {
+                let _ = fs::rename(s.join(n), s.join("elsewhere"));
+            };
+            let reserve = |a: &Path, b: &Path| reserve_and_rename_with(a, b, &gone);
+            let e = noreplace_bare(&s.join(n), &d.join(n), &reserve).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{n}");
+            assert!(!exists(&d.join(n)), "{n}");
+            let _ = fs::remove_file(s.join("elsewhere"));
         }
     }
 

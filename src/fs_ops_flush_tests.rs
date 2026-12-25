@@ -1039,3 +1039,595 @@ fn a_merged_source_folder_with_a_dot_underscore_file_stays() {
         assert!(said.contains(kept), "{said}");
     }
 }
+
+// ---- `._` files beside their owners, as on exFAT (HDIR-384) ----
+
+/// Every `._` file refuses its attributes, as on such a drive.
+fn on_exfat<T>(f: impl FnOnce() -> T) -> T {
+    let look = |p: &Path| {
+        let m = fs::symlink_metadata(p).ok()?;
+        Some(crate::apple_double::Look {
+            regular: m.is_file(),
+            refused: true,
+            magic: fs::read(p).is_ok_and(|b| b.starts_with(&crate::apple_double::MAGIC)),
+        })
+    };
+    crate::apple_double::with_look(look, || with_lang(Lang::En, f))
+}
+
+fn companion(path: PathBuf) {
+    fs::write(path, [&crate::apple_double::MAGIC[..], b"attrs"].concat()).unwrap();
+}
+
+#[test]
+fn a_companion_is_neither_copied_nor_counted() {
+    let (t, _, dst) = setup(&["d/f", "d/sub/g", "d/._gone", "d/._f text"]);
+    let src = t.path().join("src/d");
+    for p in ["._f", "._sub", "sub/._g"] {
+        companion(src.join(p));
+    }
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let (totals, r) = on_exfat(|| {
+        let totals = measure(std::slice::from_ref(&src)).unwrap();
+        let r = with_disk(rec.clone(), || {
+            copy_items(std::slice::from_ref(&src), &dst, &mut ctl)
+        });
+        (totals, r)
+    });
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert_eq!(
+        tree(&dst.join("d")),
+        ["._f text", "._gone", "f", "sub", "sub/g"]
+    );
+    assert_eq!(totals.files, 4);
+}
+
+#[test]
+fn a_folder_with_companions_moves_whole() {
+    let (t, _, dst) = setup(&["d/f"]);
+    let src = t.path().join("src/d");
+    companion(src.join("._f"));
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    // what macOS does when `f` goes
+    let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+    let remove = |p: &Path| {
+        if name(p) == "f" {
+            fs::remove_file(p.with_file_name("._f"))?;
+        }
+        remove_entry(p)
+    };
+    let r = on_exfat(|| {
+        with_disk(rec.clone(), || {
+            move_items_with_remove(std::slice::from_ref(&src), &dst, &mut ctl, &exdev, &remove)
+        })
+    });
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert!(r.warnings.is_empty() && !src.exists(), "{r:?}");
+}
+
+/// A move of `src/d` (`f` and the user's own `._f`) while `meanwhile`.
+fn move_paired(
+    meanwhile: impl Fn(&Path) + Send + Sync + 'static,
+    files: &[&str],
+) -> (tempfile::TempDir, PathBuf, OpReport) {
+    let (t, _, dst) = setup(files);
+    let src = t.path().join("src/d");
+    let from = src.clone();
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || meanwhile(&from))),
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = on_exfat(|| cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl));
+    (t, src, r)
+}
+
+#[test]
+fn what_a_paired_file_is_beside_stays_with_it() {
+    // changed since its copy
+    let (_t, src, r) = move_paired(
+        |d| fs::write(d.join("._f"), "rewritten, longer").unwrap(),
+        &["d/f", "d/._f"],
+    );
+    partly(&r);
+    assert_eq!(tree(&src), ["._f", "f"], "{r:?}");
+    let said = r.warnings.join("\n");
+    assert!(
+        said.contains("1 changed since the copy: d")
+            && said.contains("1 whose ._ file would go with it: d"),
+        "{said}"
+    );
+    // new since the copy
+    let (_t, src, r) = move_paired(|d| fs::write(d.join("._f"), "mine").unwrap(), &["d/f"]);
+    partly(&r);
+    assert_eq!(tree(&src), ["._f", "f"], "{r:?}");
+}
+
+#[test]
+fn a_file_moved_alone_stays_when_the_users_own_file_would_go_with_it() {
+    let (_t, sources, dst) = setup(&["f"]);
+    let mine = sources[0].with_file_name("._f");
+    fs::write(&mine, "mine").unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = on_exfat(|| cross_move(&rec, &sources, &dst, &mut ctl));
+    assert!(sources[0].exists() && mine.exists(), "{r:?}");
+    assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+}
+
+#[test]
+fn a_pair_chosen_together_moves_across_a_batch_boundary() {
+    let (_t, sources, dst) = setup(&["._f", "f"]);
+    let rec = Arc::new(Recorder {
+        batch: 1,
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = on_exfat(|| cross_move(&rec, &sources, &dst, &mut ctl));
+    assert_eq!((r.copied, r.partial), (2, 0), "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+}
+
+#[test]
+fn a_merged_folder_takes_its_paired_file_first() {
+    let (t, _, dst) = setup(&["d/sub/g", "d/._sub"]);
+    let src = t.path().join("src/d");
+    fs::create_dir_all(dst.join("d/sub")).unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut ctl = Ctl::new(&rec, ConflictAction::Overwrite);
+    let r = on_exfat(|| cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl));
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert!(!src.exists(), "{r:?}");
+    let removed: Vec<String> = order(&rec)
+        .into_iter()
+        .filter(|l| l.starts_with("remove"))
+        .collect();
+    assert_eq!(removed, ["remove ._sub", "remove g"]);
+}
+
+#[test]
+fn a_merged_folder_stays_when_its_paired_file_did_not_move() {
+    struct SkipDot;
+    impl OpControl for SkipDot {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn on_conflict(&mut self, dest: &Path) -> ConflictAction {
+            if name(dest) == "._sub" {
+                ConflictAction::Skip
+            } else {
+                ConflictAction::Overwrite
+            }
+        }
+    }
+    let (t, _, dst) = setup(&["d/sub/g", "d/._sub"]);
+    let src = t.path().join("src/d");
+    fs::create_dir_all(dst.join("d/sub")).unwrap();
+    fs::write(dst.join("d/._sub"), "theirs").unwrap();
+    let rec = Arc::new(Recorder::default());
+    let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+    let r = on_exfat(|| {
+        with_disk(rec, || {
+            move_items_with(std::slice::from_ref(&src), &dst, &mut SkipDot, &exdev)
+        })
+    });
+    assert_eq!(tree(&src), ["._sub", "sub"], "{r:?}");
+    let said = r.warnings.join("\n");
+    assert!(said.contains("its ._ file would go with it"), "{said}");
+}
+
+/// Within one drive the rename of `f` takes the user's `._f` along.
+#[test]
+fn a_paired_file_that_a_rename_took_along_is_no_failure() {
+    let (t, _, dst) = setup(&["d/f", "d/._f"]);
+    let src = t.path().join("src/d");
+    fs::create_dir(dst.join("d")).unwrap();
+    let along = |from: &Path, to: &Path| {
+        fs::rename(from, to)?;
+        if name(from) == "f" {
+            fs::rename(from.with_file_name("._f"), to.with_file_name("._f"))?;
+        }
+        Ok(())
+    };
+    let r = Renamer {
+        replace: &along,
+        noreplace: &along,
+        remove: &remove_entry,
+    };
+    let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+    let r = on_exfat(|| move_items_impl(std::slice::from_ref(&src), &dst, &mut ctl, &r));
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    assert!(r.warnings.is_empty() && !src.exists(), "{r:?}");
+    assert_eq!(tree(&dst.join("d")), ["._f", "f"]);
+    // `f` alone brings it back: undoing `._f` on its own would find nothing
+    assert_eq!(r.moved.len(), 1, "{r:?}");
+}
+
+#[test]
+fn a_companion_that_stays_with_its_file_is_not_named() {
+    let (_t, _, r) = move_paired(
+        |d| {
+            fs::write(d.join("f"), "rewritten, longer").unwrap();
+            companion(d.join("._f"));
+        },
+        &["d/f"],
+    );
+    let said = r.warnings.join("\n");
+    assert!(
+        said.contains("1 changed since the copy") && !said.contains("new since"),
+        "{said}"
+    );
+}
+
+/// An exFAT image, detached and deleted when dropped.
+#[cfg(target_os = "macos")]
+struct ExFat {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "macos")]
+impl ExFat {
+    fn hdiutil(args: &[&std::ffi::OsStr]) -> bool {
+        std::process::Command::new("hdiutil")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let (image, mount) = (dir.path().join("image.dmg"), dir.path().join("mnt"));
+        fs::create_dir(&mount).unwrap();
+        let made = ["create", "-fs", "ExFAT", "-size", "40m", "-volname", "HDIR"];
+        let mut args: Vec<&std::ffi::OsStr> = made.iter().map(|a| a.as_ref()).collect();
+        args.push(image.as_os_str());
+        assert!(Self::hdiutil(&args), "hdiutil create");
+        let args = [
+            "attach".as_ref(),
+            "-nobrowse".as_ref(),
+            "-mountpoint".as_ref(),
+            mount.as_os_str(),
+            image.as_os_str(),
+        ];
+        assert!(Self::hdiutil(&args), "hdiutil attach");
+        ExFat { dir }
+    }
+    fn mount(&self) -> PathBuf {
+        self.dir.path().join("mnt")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ExFat {
+    fn drop(&mut self) {
+        let mount = self.mount();
+        let args = ["detach".as_ref(), "-force".as_ref(), mount.as_os_str()];
+        if !Self::hdiutil(&args) {
+            eprintln!("could not detach {}", mount.display());
+        }
+    }
+}
+
+/// Real exFAT (HDIR-384). Makes, mounts and removes a 40 MB image in a
+/// temporary folder:
+/// `cargo test --lib real_exfat -- --ignored`
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and mounts a disk image with hdiutil"]
+fn real_exfat_folders_with_tags_move_whole() {
+    use crate::platform::{xattr_get_path, xattr_set_path};
+    let image = ExFat::new();
+    let tag = |p: &Path| xattr_set_path(p, "user.tag", b"red").unwrap();
+    let tagged = |p: &Path| xattr_get_path(p, "user.tag").unwrap();
+    let text = |p: PathBuf| fs::read_to_string(p).unwrap();
+    // `f` and `sub` tagged, an orphan, and the user's own text beside `lone`
+    let make = |case: &str| {
+        let src = image.mount().join(case).join("d");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("f"), "file").unwrap();
+        fs::write(src.join("sub/g"), "inner").unwrap();
+        fs::write(src.join("._mine"), "orphan").unwrap();
+        fs::write(src.join("lone"), "alone").unwrap();
+        fs::write(src.join("._lone"), "my own text").unwrap();
+        for p in ["f", "sub", "sub/g"] {
+            tag(&src.join(p));
+        }
+        assert!(tree(&src).contains(&"._f".to_string()), "{:?}", tree(&src));
+        assert!(crate::apple_double::partner(&src.join("lone")).is_some());
+        src
+    };
+    let whole = ["._lone", "._mine", "f", "lone", "sub", "sub/g"];
+    let check = |dest: &Path| {
+        assert_eq!(tree(dest), whole);
+        assert_eq!(text(dest.join("f")), "file");
+        assert_eq!(text(dest.join("sub/g")), "inner");
+        assert_eq!(text(dest.join("lone")), "alone");
+        assert_eq!(text(dest.join("._lone")), "my own text");
+        assert_eq!(text(dest.join("._mine")), "orphan");
+        assert_eq!(tagged(&dest.join("f")), Some(b"red".to_vec()));
+        assert_eq!(tagged(&dest.join("sub/g")), Some(b"red".to_vec()));
+    };
+
+    for merge in [false, true] {
+        let case = if merge { "merge" } else { "move" };
+        let src = make(case);
+        let dst = tempdir().unwrap();
+        if merge {
+            fs::create_dir_all(dst.path().join("d/sub")).unwrap();
+        }
+        let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+        let r = move_items(std::slice::from_ref(&src), dst.path(), &mut ctl);
+        assert_eq!(r.outcome, OpOutcome::Done, "{case}: {r:?}");
+        assert!(r.warnings.is_empty(), "{case}: {:?}", r.warnings);
+        assert!(!src.exists(), "{case}: {:?}", tree(&src));
+        check(&dst.path().join("d"));
+        // a folder merged into one that is there leaves its attributes
+        if !merge {
+            assert_eq!(tagged(&dst.path().join("d/sub")), Some(b"red".to_vec()));
+        }
+    }
+
+    // copying leaves the source as it was
+    let src = make("copy");
+    let before = tree(&src);
+    let dst = tempdir().unwrap();
+    let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Cancel);
+    assert_eq!(measure(std::slice::from_ref(&src)).unwrap().files, 5);
+    let r = copy_items(std::slice::from_ref(&src), dst.path(), &mut ctl);
+    assert!(
+        r.outcome == OpOutcome::Done && r.warnings.is_empty(),
+        "{r:?}"
+    );
+    check(&dst.path().join("d"));
+    assert_eq!(tree(&src), before);
+
+    // between the copy and the delete: the user's text beside `lone` changes,
+    // and one appears where the companion of `f` was
+    let src = make("meanwhile");
+    let dst = tempdir().unwrap();
+    let from = src.clone();
+    let rec = Arc::new(Recorder {
+        meanwhile: Some(Box::new(move || {
+            fs::write(from.join("._lone"), "my own text, longer").unwrap();
+            fs::write(from.join("._f"), "new text").unwrap();
+        })),
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), dst.path(), &mut ctl);
+    assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+    assert_eq!(text(src.join("lone")), "alone", "{r:?}");
+    assert_eq!(text(src.join("._lone")), "my own text, longer");
+    assert_eq!(text(src.join("f")), "file", "{r:?}");
+    assert_eq!(text(src.join("._f")), "new text");
+
+    // a file chosen alone, not the user's file beside it
+    let src = make("alone");
+    let dst = tempdir().unwrap();
+    let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Cancel);
+    let r = move_items(&[src.join("lone")], dst.path(), &mut ctl);
+    assert_eq!((r.copied, r.partial), (0, 1), "{r:?}");
+    assert_eq!(text(src.join("._lone")), "my own text");
+    assert_eq!(text(src.join("lone")), "alone");
+}
+
+/// Writing to real exFAT, which has neither a rename that never replaces nor
+/// hard links (HDIR-385): `cargo test --lib real_exfat -- --ignored`
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and mounts a disk image with hdiutil"]
+fn real_exfat_can_be_copied_and_moved_to() {
+    use crate::platform::{xattr_get_path, xattr_set_path};
+    use crate::undo::{UndoOp, UndoStack};
+    let image = ExFat::new();
+    let drive = image.mount();
+    let text = |p: PathBuf| fs::read_to_string(p).unwrap();
+    // without the companions; macOS lists the names decomposed there
+    let shown = |d: &Path| {
+        use unicode_normalization::UnicodeNormalization;
+        let names = list_names(None, d, &|| false).unwrap().unwrap();
+        let mut names: Vec<String> = (names.iter())
+            .map(|n| n.to_str().unwrap().nfc().collect())
+            .collect();
+        names.sort();
+        names
+    };
+    let run = |sources: &[PathBuf], dest: &Path, action, copy: bool| {
+        let mut ctl = Ctl::new(&Recorder::default(), action);
+        let r = if copy {
+            copy_items(sources, dest, &mut ctl)
+        } else {
+            move_items(sources, dest, &mut ctl)
+        };
+        assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+        assert!(r.warnings.is_empty(), "{r:?}");
+        r
+    };
+
+    // onto the drive: a folder with a tag, and a file
+    let (_t, sources, _) = setup(&["한 'd'/f", "한 'd'/sub/g", "x.txt"]);
+    let (d, x) = (
+        sources[0].parent().unwrap().to_path_buf(),
+        sources[2].clone(),
+    );
+    xattr_set_path(&d.join("f"), "user.tag", b"red").unwrap();
+    let to = drive.join("to");
+    fs::create_dir(&to).unwrap();
+    run(&[d.clone(), x.clone()], &to, ConflictAction::Cancel, true);
+    let on_drive = to.join("한 'd'");
+    assert_eq!(text(on_drive.join("sub/g")), text(d.join("sub/g")));
+    let tag = xattr_get_path(&on_drive.join("f"), "user.tag").unwrap();
+    assert_eq!(tag, Some(b"red".to_vec()));
+    assert_eq!(shown(&to), ["x.txt", "한 'd'"]);
+
+    // a taken name stays, or is replaced when asked to
+    fs::write(&x, "newer").unwrap();
+    let r = run(std::slice::from_ref(&x), &to, ConflictAction::Skip, true);
+    assert_eq!((r.skipped, r.overwritten), (1, 0), "{r:?}");
+    assert_ne!(text(to.join("x.txt")), "newer");
+    let r = run(
+        std::slice::from_ref(&x),
+        &to,
+        ConflictAction::Overwrite,
+        true,
+    );
+    assert_eq!(r.overwritten, 1, "{r:?}");
+    assert_eq!(text(to.join("x.txt")), "newer");
+
+    // within the drive: moved, merged, copied
+    let other = drive.join("other");
+    fs::create_dir(&other).unwrap();
+    run(
+        std::slice::from_ref(&on_drive),
+        &other,
+        ConflictAction::Cancel,
+        false,
+    );
+    assert!(!exists(&on_drive));
+    assert_eq!(shown(&other.join("한 'd'")), ["f", "sub"]);
+    fs::create_dir_all(on_drive.join("sub")).unwrap();
+    fs::write(on_drive.join("sub/h"), "h").unwrap();
+    run(
+        std::slice::from_ref(&on_drive),
+        &other,
+        ConflictAction::Overwrite,
+        false,
+    );
+    assert!(!exists(&on_drive));
+    assert_eq!(shown(&other.join("한 'd'/sub")), ["g", "h"]);
+    run(&[other.join("한 'd'")], &to, ConflictAction::Cancel, true);
+    let tag = xattr_get_path(&on_drive.join("f"), "user.tag").unwrap();
+    assert_eq!(tag, Some(b"red".to_vec()));
+
+    // off APFS for good
+    run(
+        std::slice::from_ref(&d),
+        &drive,
+        ConflictAction::Cancel,
+        false,
+    );
+    assert!(!exists(&d) && exists(&drive.join("한 'd'/sub/g")));
+
+    // a new name, another case of it, a taken one, and back
+    let a = rename(&to.join("x.txt"), "Y.txt").unwrap();
+    let b = rename(&a, "y.TXT").unwrap();
+    assert_eq!(shown(&to), ["y.TXT", "한 'd'"]);
+    fs::write(to.join("z"), "z").unwrap();
+    for taken in ["z", "Z", "한 'd'"] {
+        let e = rename(&b, taken).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+    }
+    assert_eq!(
+        (text(b.clone()), text(to.join("z"))),
+        ("newer".into(), "z".into())
+    );
+    let folder = rename(&on_drive, "D").unwrap();
+    assert_eq!(shown(&folder), ["f", "sub"]);
+    let mut marks = crate::mark::Marks::default();
+    marks.note(&folder);
+    let mut undo = UndoStack::default();
+    undo.push(UndoOp::Rename {
+        from: on_drive.clone(),
+        to: folder,
+        marks,
+    });
+    undo.undo().unwrap();
+    assert_eq!(shown(&on_drive), ["f", "sub"]);
+
+    // the user's own `._new` is not made a companion of a new `new`, nor
+    // replaced together with an old one
+    let own = to.join("._new");
+    let kept = |what: &str| assert_eq!(text(own.clone()), "my own text", "{what}");
+    fs::write(&own, "my own text").unwrap();
+    let refused = |e: io::Error| assert!(e.to_string().contains("._new"), "{e}");
+    refused(rename(&b, "new").unwrap_err());
+    refused(make_dir(&to, "new").unwrap_err());
+    refused(make_file(&to, "new").unwrap_err());
+    assert_eq!(text(b), "newer");
+    kept("a new name");
+    let (_t, sources, _) = setup(&["new", "d/new/in"]);
+    let folder = sources[1].parent().unwrap().to_path_buf();
+    for source in [&sources[0], &folder] {
+        for there in [false, true] {
+            if there {
+                // (macOS would take `._new` for it: made before that)
+                fs::remove_file(&own).unwrap();
+                fs::write(to.join("new"), "old").unwrap();
+                let _ = fs::remove_file(&own);
+                fs::write(&own, "my own text").unwrap();
+            }
+            let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+            let r = copy_items(std::slice::from_ref(source), &to, &mut ctl);
+            let OpOutcome::Failed(why) = &r.outcome else {
+                panic!("{r:?}");
+            };
+            assert!(why.contains("._new"), "{why}");
+            kept(why);
+            assert_eq!(exists(&to.join("new")), there);
+            if there {
+                assert_eq!(text(to.join("new")), "old");
+                fs::remove_file(to.join("new")).unwrap();
+                fs::write(&own, "my own text").unwrap();
+            }
+        }
+    }
+}
+
+/// `._x` in the destination is the user's, on a drive where it goes with `x`.
+#[cfg(unix)]
+#[test]
+fn nothing_takes_the_place_of_a_name_with_the_users_file_beside_it() {
+    use crate::apple_double::{Look, with_look};
+    let text_beside = |p: &Path| {
+        let dot = name(p).starts_with("._");
+        (dot && exists(p)).then_some(Look {
+            regular: true,
+            refused: true,
+            magic: false,
+        })
+    };
+    for (lang, want) in [(Lang::Ko, "._x 파일"), (Lang::En, "own file ._x")] {
+        for (folder, there, copy) in [
+            (false, true, true),
+            (false, true, false),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let case = format!("folder {folder}, there {there}, copy {copy}");
+            let (t, sources, dst) = setup(&[if folder { "x/in" } else { "x" }]);
+            let src = t.path().join("src/x");
+            assert!(sources[0].starts_with(&src));
+            if there {
+                fs::write(dst.join("x"), "OLD").unwrap();
+            }
+            fs::write(dst.join("._x"), "MINE").unwrap();
+            let mut ctl = Ctl::new(&Recorder::default(), ConflictAction::Overwrite);
+            let r = with_lang(lang, || {
+                with_look(text_beside, || {
+                    let sources = std::slice::from_ref(&src);
+                    if copy {
+                        copy_items(sources, &dst, &mut ctl)
+                    } else {
+                        move_items(sources, &dst, &mut ctl)
+                    }
+                })
+            });
+            let OpOutcome::Failed(why) = &r.outcome else {
+                panic!("{case}: {r:?}");
+            };
+            assert!(why.contains(want), "{case}: {why}");
+            assert_eq!(r.overwritten, 0, "{case}");
+            assert_eq!(fs::read_to_string(dst.join("._x")).unwrap(), "MINE");
+            assert_eq!(exists(&dst.join("x")), there, "{case}");
+            if there {
+                assert_eq!(fs::read_to_string(dst.join("x")).unwrap(), "OLD");
+            }
+            assert!(exists(&sources[0]), "{case}");
+            assert_eq!(tree(&dst).len(), 1 + usize::from(there), "{case}");
+        }
+    }
+}

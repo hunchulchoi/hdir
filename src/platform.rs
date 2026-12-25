@@ -389,9 +389,11 @@ pub fn set_dir_modified(dir: &Path, t: std::time::SystemTime) -> io::Result<()> 
 
 // ----------------------------------------------------------------- rename
 
-/// Rename that replaces an existing `to` on purpose.
+/// Rename that replaces an existing `to` on purpose, but not the user's `._`
+/// file beside it ([`crate::apple_double::spare`]).
 #[cfg(unix)]
 pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
+    crate::apple_double::spare(to)?;
     fs::rename(from, to)
 }
 
@@ -1332,6 +1334,16 @@ fn copy_xattrs_on(from: xattr_sys::On, to: xattr_sys::On) -> MetaCopy {
         }
     }
     out
+}
+
+/// Whether listing the attributes of `path` (not followed) is refused with
+/// `EPERM`, as for a `._` file on a drive without them.
+#[cfg(target_os = "macos")]
+pub fn xattrs_refused(path: &Path) -> bool {
+    use xattr_sys::{On, cpath};
+    cpath(path).is_ok_and(|p| {
+        xattr_sys::names(On::Path(&p)).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM))
+    })
 }
 
 /// [`copy_xattrs_on`] between two open files.
