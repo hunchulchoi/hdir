@@ -864,7 +864,7 @@ fn copy_file_in(
                 });
                 ctl.on_file_done(dest);
                 // one huge folder: the list does not grow without end
-                if acc.unflushed.files.len() >= acc.disk.0.within() && !flush(ctl, acc)? {
+                if acc.unflushed.len() >= acc.disk.0.within() && !flush(ctl, acc)? {
                     return Ok(Step::Cancelled);
                 }
             } else if step == Step::Skipped {
@@ -1169,6 +1169,10 @@ fn copy_dir(
                 acc,
             )? == Step::Cancelled
             {
+                return Ok(Step::Cancelled);
+            }
+            // folders alone fill the list too
+            if acc.unflushed.len() >= acc.disk.0.within() && !flush(ctl, acc)? {
                 return Ok(Step::Cancelled);
             }
         }

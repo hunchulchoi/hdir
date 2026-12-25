@@ -956,10 +956,11 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn make_dir(&mut self, item: &PlanItem) {
+    fn make_dir(&mut self, item: &PlanItem) -> Result<(), Stop> {
         if let Err(e) = self.ensure_dir(&item.rel) {
             self.skip(&item.rel, e);
         }
+        self.flush_if_long()
     }
 
     fn skip_link(&mut self, item: &PlanItem) {
@@ -1087,8 +1088,12 @@ impl<'a> Extractor<'a> {
         }
         self.unflushed.file(&target, held.as_ref(), item.size);
         self.ctl.on_file_done(&target);
-        // one huge archive: the list does not grow without end
-        if self.unflushed.files.len() >= self.disk.within() {
+        self.flush_if_long()
+    }
+
+    /// One huge archive: the list does not grow without end.
+    fn flush_if_long(&mut self) -> Result<(), Stop> {
+        if self.unflushed.len() >= self.disk.within() {
             self.flush()?;
         }
         Ok(())
@@ -1275,7 +1280,7 @@ impl<'a> Extractor<'a> {
                 return Err(Stop::Cancelled);
             }
             match item.kind {
-                NodeKind::Dir => self.make_dir(item),
+                NodeKind::Dir => self.make_dir(item)?,
                 NodeKind::Link => self.skip_link(item),
                 NodeKind::File if item.encrypted => self.skip_encrypted(item),
                 NodeKind::File => {
@@ -1295,7 +1300,7 @@ impl<'a> Extractor<'a> {
         let mut wanted: HashMap<usize, &PlanItem> = HashMap::new();
         for item in &plan.items {
             match item.kind {
-                NodeKind::Dir => self.make_dir(item),
+                NodeKind::Dir => self.make_dir(item)?,
                 NodeKind::Link => self.skip_link(item),
                 NodeKind::File => {
                     if let Some(o) = item.ordinal {

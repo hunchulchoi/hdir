@@ -662,7 +662,7 @@ fn a_huge_folder_is_flushed_on_the_way_and_deleted_at_its_end() {
     let (t, _, dst) = setup(&["d/1", "d/2", "d/3", "d/4", "d/5"]);
     let src = t.path().join("src/d");
     let rec = Arc::new(Recorder {
-        within: 2,
+        within: 4, // files and folders
         ..Recorder::default()
     });
     let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
@@ -725,4 +725,23 @@ fn a_flush_that_fails_is_said_in_the_report_and_the_job_window() {
     let r = with_disk(rec, || copy_items(&sources, &dst, &mut ctl));
     assert!(r.not_on_disk, "{r:?}");
     assert_eq!(ctl.0, [(Mark::Unsure, dst.clone())]);
+}
+
+#[test]
+fn a_tree_of_empty_folders_is_flushed_on_the_way() {
+    let (t, _, dst) = setup(&[]);
+    let src = t.path().join("src/d");
+    for n in 0..9 {
+        fs::create_dir_all(src.join(n.to_string())).unwrap();
+    }
+    let rec = Arc::new(Recorder {
+        within: 4,
+        ..Recorder::default()
+    });
+    let mut ctl = Ctl::new(&rec, ConflictAction::Cancel);
+    let r = cross_move(&rec, std::slice::from_ref(&src), &dst, &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+    let lines = order(&rec);
+    let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
+    assert!(settles > 1, "{lines:?}");
 }

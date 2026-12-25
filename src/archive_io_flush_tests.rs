@@ -294,3 +294,24 @@ fn a_replaced_file_takes_the_name_in_the_archive() {
     assert_eq!(names(&dest), want);
     assert_eq!(read(&dest.join("Read Me")), "NEW");
 }
+
+/// Folders count like files: the list does not grow without end.
+#[test]
+fn many_empty_folders_are_flushed_on_the_way() {
+    let t = tempdir().unwrap();
+    let arc = t.path().join("a.zip");
+    let names: Vec<String> = (0..9).map(|n| format!("d/{n}/")).collect();
+    let items: Vec<Item> = names.iter().map(|n| Item::Dir(n)).collect();
+    make(Kind::Zip, &arc, &items);
+    let dest = t.path().join("out");
+    fs::create_dir(&dest).unwrap();
+    let r = Arc::new(Recorder {
+        within: 4,
+        ..Recorder::default()
+    });
+    let report = unpack(&arc, "d", &dest, &r, &mut Ctl::new(&r));
+    assert_eq!(report.outcome, OpOutcome::Done, "{report:?}");
+    let lines = r.lines();
+    let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
+    assert!(settles > 1, "{lines:?}");
+}

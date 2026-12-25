@@ -2906,6 +2906,18 @@ enum Step {
     /// The copy is in place but the source stayed; the warning says why.
     Partial(String),
     Stop(OpOutcome),
+    /// Moved from a server: its source goes after the flush of the batch.
+    Later(Waiting),
+}
+
+/// A source on a server whose copy is here and not yet known to be on the
+/// disk.
+struct Waiting {
+    name: OsString,
+    /// [`stamp`] of the source before it was sent.
+    before: Option<String>,
+    /// The entries sent.
+    count: Option<u64>,
 }
 
 fn lossy(n: &OsString) -> String {
@@ -3318,14 +3330,14 @@ fn item(
     }
     if let Side::Remote(s) = &spec.src {
         // the server's copy goes only once this one is on the disk
-        if incoming.flush(ctl, r).is_err() {
-            return Step::Partial(crate::tr!(
-                "받은 파일이 디스크에 다 써졌는지 몰라 원본을 지우지 않음: {}",
-                "Source kept, the copy may not be on the disk yet: {}",
-                lossy(name)
-            ));
+        if received.is_some() {
+            return Step::Later(Waiting {
+                name: name.clone(),
+                before,
+                count: sent,
+            });
         }
-        return delete_remote_source(s, spec, name, before, ctl);
+        return delete_remote_source(s, spec, name, before, ctl.cancel_flag());
     }
     let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
     if ctl.is_cancelled() {
@@ -3410,7 +3422,7 @@ fn delete_remote_source(
     spec: &TransferSpec,
     name: &OsString,
     before: Option<String>,
-    ctl: &mut dyn TransferCtl,
+    cancel: &AtomicBool,
 ) -> Step {
     let keep = Step::Partial;
     // "<top ctime> <tree checksum>": the ctime is checked by the quarantine
@@ -3461,13 +3473,14 @@ fn delete_remote_source(
         ));
     };
     let qdir = spec.src_dir.join(crate::platform::os_from_bytes(q));
-    let after = stamp(&spec.src, &qdir, name, ctl.cancel_flag());
+    let after = stamp(&spec.src, &qdir, name, cancel);
     let tree = after
         .as_deref()
         .and_then(|a| a.split_once(' '))
         .map(|(_, t)| t);
-    if ctl.is_cancelled() || tree != Some(t0) {
-        let why = if ctl.is_cancelled() {
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    if cancelled() || tree != Some(t0) {
+        let why = if cancelled() {
             crate::tr!(
                 "취소되어 원본을 지우지 않음: {}",
                 "Cancelled, source kept: {}",
@@ -3978,13 +3991,15 @@ struct Received {
     missed: Vec<PathBuf>,
     /// Why a flush of what is in `set` or before cannot be relied on.
     broken: Option<Unsure>,
+    /// Only what changed from then on ([`fs_clock`]) was written by us.
+    since: Option<(i64, i64)>,
 }
 
 /// Why what was received may not be on the disk.
 #[derive(Debug, Clone)]
 enum Unsure {
-    /// Some files could not be opened to be flushed.
-    Missed,
+    /// These could not be opened to be flushed.
+    Missed(Vec<PathBuf>),
     /// Esc while flushing.
     GivenUp,
     Failed(String),
@@ -3997,7 +4012,14 @@ impl Received {
             set: Unflushed::default(),
             missed: Vec::new(),
             broken: None,
+            since: None,
         }
+    }
+
+    /// Whether the `waiting` sources have waited for a flush long enough.
+    fn batch_is_full(&self, waiting: usize) -> bool {
+        let (files, bytes) = self.disk.batch();
+        waiting > 0 && (self.set.files.len().max(waiting) >= files || self.set.bytes >= bytes)
     }
 
     /// Note `path` and everything below it, now in place.
@@ -4027,11 +4049,16 @@ impl Received {
         ctl: &mut dyn TransferCtl,
     ) -> std::io::Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
+        let ours = self.since.is_none_or(|since| changed_at(&meta) >= since);
         if meta.is_dir() {
-            self.set.folder(path);
+            if ours {
+                self.set.folder(path);
+            }
             for e in std::fs::read_dir(path)? {
                 todo.push(e?.path());
             }
+        } else if !ours {
+            return Ok(());
         } else if meta.is_file() {
             match durable::open_written(path)? {
                 Some(f) => {
@@ -4040,16 +4067,16 @@ impl Received {
                 }
                 None => self.missed.push(path.to_path_buf()),
             }
-            // one huge folder: the list does not grow without end
-            if self.set.files.len() >= self.disk.within() {
-                let set = std::mem::take(&mut self.set);
-                match flush_written(ctl, Arc::clone(&self.disk), set) {
-                    Ok(missed) => self.missed.extend(missed),
-                    Err(e) => self.broken = Some(unsure(e)),
-                }
-            }
         } else {
             self.set.entry(path);
+        }
+        // one huge folder: the list does not grow without end
+        if self.set.len() >= self.disk.within() {
+            let set = std::mem::take(&mut self.set);
+            match flush_written(ctl, Arc::clone(&self.disk), set) {
+                Ok(missed) => self.missed.extend(missed),
+                Err(e) => self.broken = Some(unsure(e)),
+            }
         }
         Ok(())
     }
@@ -4059,15 +4086,16 @@ impl Received {
     fn flush(&mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) -> Result<(), Unsure> {
         let set = std::mem::take(&mut self.set);
         let done = flush_written(ctl, Arc::clone(&self.disk), set);
-        let missed = std::mem::take(&mut self.missed);
-        let why = match (self.broken.take(), done) {
-            (Some(why), _) => Some(why),
-            (None, Err(e)) => Some(unsure(e)),
-            (None, Ok(more)) => missed_warning(&[missed, more].concat()).map(|w| {
-                r.warnings.push(w);
-                Unsure::Missed
-            }),
-        };
+        let mut missed = std::mem::take(&mut self.missed);
+        if let Ok(more) = &done {
+            missed.extend_from_slice(more);
+        }
+        // told however the flush went
+        let told = missed_warning(&missed).map(|w| r.warnings.push(w));
+        let why = self.broken.take().or_else(|| match done {
+            Err(e) => Some(unsure(e)),
+            Ok(_) => told.map(|()| Unsure::Missed(missed)),
+        });
         let Some(why) = why else {
             return Ok(());
         };
@@ -4080,15 +4108,132 @@ impl Received {
 
     /// [`Received::flush`] at the end of the job: a failure is how it ended.
     fn finish(mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) {
-        match self.flush(ctl, r) {
-            Err(Unsure::Failed(e)) if !matches!(r.outcome, OpOutcome::Failed(_)) => {
-                r.outcome = OpOutcome::Failed(e);
-            }
-            Err(Unsure::GivenUp) if r.outcome == OpOutcome::Done => {
-                r.outcome = OpOutcome::Cancelled;
-            }
-            _ => {}
+        if let Err(why) = self.flush(ctl, r) {
+            ended_unsure(r, why);
         }
+    }
+}
+
+/// A flush that failed or was given up is how the job ended.
+fn ended_unsure(r: &mut OpReport, why: Unsure) {
+    match why {
+        Unsure::Failed(e) if !matches!(r.outcome, OpOutcome::Failed(_)) => {
+            r.outcome = OpOutcome::Failed(e);
+        }
+        Unsure::GivenUp if r.outcome == OpOutcome::Done => r.outcome = OpOutcome::Cancelled,
+        _ => {}
+    }
+}
+
+/// When the entry was last changed, by the file system's clock. Unlike the
+/// modification time no program can set it.
+#[cfg(unix)]
+fn changed_at(meta: &std::fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn changed_at(_: &std::fs::Metadata) -> (i64, i64) {
+    (0, 0)
+}
+
+/// Now, by the clock of the file system `dir` is on: what [`changed_at`] is
+/// held against. `None`: it keeps no change time to go by.
+#[cfg(unix)]
+fn fs_clock(dir: &Path) -> Option<(i64, i64)> {
+    let probe = tempfile::Builder::new()
+        .prefix(".hdir-mark-")
+        .tempfile_in(dir)
+        .ok()?;
+    let file = probe.as_file();
+    let now = changed_at(&file.metadata().ok()?);
+    // an old modification time must not take the change time back with it
+    file.set_modified(std::time::UNIX_EPOCH).ok()?;
+    (changed_at(&file.metadata().ok()?) >= now).then_some(now)
+}
+
+/// Windows has no such time: everything is taken in.
+#[cfg(not(unix))]
+fn fs_clock(_: &Path) -> Option<(i64, i64)> {
+    None
+}
+
+/// The sources waiting for a flush: flush, then delete each whose copy is on
+/// the disk, and tell of the others as kept.
+fn settle_sources(
+    spec: &TransferSpec,
+    real: &Path,
+    waiting: &mut Vec<Waiting>,
+    incoming: &mut Received,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) -> Result<(), Unsure> {
+    let flushed = incoming.flush(ctl, r);
+    // an Esc from before does not stop the deletes, as for the flush itself
+    let before = ctl.is_cancelled();
+    let never = AtomicBool::new(false);
+    for w in std::mem::take(waiting) {
+        let unsure = match &flushed {
+            Ok(()) => false,
+            Err(Unsure::Missed(m)) => m.iter().any(|p| p.starts_with(real.join(&w.name))),
+            Err(_) => true,
+        };
+        let step = match &spec.src {
+            Side::Remote(s) if !unsure => {
+                let cancel = if before { &never } else { ctl.cancel_flag() };
+                if cancel.load(Ordering::Relaxed) {
+                    Step::Partial(crate::tr!(
+                        "취소되어 원본을 지우지 않음: {}",
+                        "Cancelled, source kept: {}",
+                        lossy(&w.name)
+                    ))
+                } else if count(&spec.dst, &spec.dest_dir, &w.name, cancel) != w.count {
+                    Step::Partial(crate::tr!(
+                        "받은 항목이 바뀌어 원본을 지우지 않음: {}",
+                        "Source kept, what was received has changed: {}",
+                        lossy(&w.name)
+                    ))
+                } else {
+                    delete_remote_source(s, spec, &w.name, w.before, cancel)
+                }
+            }
+            _ => Step::Partial(crate::tr!(
+                "받은 항목은 대상에 있지만 디스크에 다 써졌는지 몰라 원본을 지우지 않음: {}",
+                "Source kept: the item is at the destination but may not be on the disk yet: {}",
+                lossy(&w.name)
+            )),
+        };
+        tally(spec.src_dir.join(&w.name), step, ctl, r);
+    }
+    flushed
+}
+
+/// Count one item and give its line.
+fn tally(src: PathBuf, step: Step, ctl: &mut dyn TransferCtl, r: &mut OpReport) {
+    match step {
+        Step::Done => {
+            ctl.on_line(Mark::Done, &src);
+            r.copied += 1;
+            r.done_sources.push(src);
+        }
+        Step::Skipped(w) => {
+            ctl.on_line(Mark::Skipped, &src);
+            r.skipped += 1;
+            r.warnings.extend(w);
+        }
+        Step::Partial(w) => {
+            ctl.on_line(Mark::Failed, &src);
+            r.partial += 1;
+            r.warnings.push(w);
+        }
+        Step::Stop(o) => {
+            if matches!(o, OpOutcome::Failed(_)) {
+                ctl.on_line(Mark::Failed, &src);
+            }
+            r.outcome = o;
+        }
+        Step::Later(_) => {}
     }
 }
 
@@ -4109,8 +4254,14 @@ fn flush_staged(disk: &dyn Disk, staged: &Path, dest: &Path) -> std::io::Result<
 }
 
 /// After rsync, which renames into place itself: flush what it received.
-fn settle_rsync(dir: &Path, r: &mut OpReport, ctl: &mut dyn TransferCtl) {
+fn settle_rsync(
+    dir: &Path,
+    since: Option<(i64, i64)>,
+    r: &mut OpReport,
+    ctl: &mut dyn TransferCtl,
+) {
     let mut incoming = Received::new();
+    incoming.since = since;
     for name in r.done_sources.iter().filter_map(|s| s.file_name()) {
         incoming.take_in(&dir.join(name), ctl);
     }
@@ -4153,10 +4304,14 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(c) => c,
         Err(e) => return OpReport::failed(e),
     };
+    // taken before rsync writes anything
+    let since = (spec.rsync.enabled && matches!(spec.dst, Side::Local))
+        .then(|| fs_clock(checked.real.as_deref().unwrap_or(&spec.dest_dir)))
+        .flatten();
     if let Some(mut report) = try_rsync(spec, &route, &checked, ctl) {
         if matches!(spec.dst, Side::Local) {
             let dir = checked.real.as_deref().unwrap_or(&spec.dest_dir);
-            settle_rsync(dir, &mut report, ctl);
+            settle_rsync(dir, since, &mut report, ctl);
         }
         return report;
     }
@@ -4176,6 +4331,9 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     });
     let mut r = report(OpOutcome::Done);
     let mut incoming = Received::new();
+    let mut waiting = Vec::new();
+    // where sources wait for a flush: only what is received here
+    let here = real.clone().unwrap_or_default();
     for (name, &sc) in spec.names.iter().zip(&scanned) {
         if ctl.is_cancelled() {
             r.outcome = OpOutcome::Cancelled;
@@ -4194,34 +4352,29 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             &mut r,
             &mut incoming,
         ) {
-            Step::Done => {
-                ctl.on_line(Mark::Done, &src);
-                r.copied += 1;
-                r.done_sources.push(src.clone());
-            }
-            Step::Skipped(w) => {
-                ctl.on_line(Mark::Skipped, &src);
-                r.skipped += 1;
-                r.warnings.extend(w);
-            }
-            Step::Partial(w) => {
-                ctl.on_line(Mark::Failed, &src);
-                r.partial += 1;
-                r.warnings.push(w);
-            }
-            Step::Stop(o) => {
-                if matches!(o, OpOutcome::Failed(_)) {
-                    ctl.on_line(Mark::Failed, &src);
-                }
-                r.outcome = o;
+            Step::Later(w) => waiting.push(w),
+            step @ Step::Stop(_) => {
+                tally(src, step, ctl, &mut r);
                 break;
             }
+            step => tally(src.clone(), step, ctl, &mut r),
         }
         ctl.on_progress(sc, &src);
         ctl.on_item_done(&src);
+        if incoming.batch_is_full(waiting.len())
+            && let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) =
+                settle_sources(spec, &here, &mut waiting, &mut incoming, ctl, &mut r)
+        {
+            ended_unsure(&mut r, why);
+            break;
+        }
     }
-    // also after a stop: what is in place stays
-    incoming.finish(ctl, &mut r);
+    // also after a stop: what is in place stays, and what arrived is moved
+    if waiting.is_empty() {
+        incoming.finish(ctl, &mut r);
+    } else if let Err(why) = settle_sources(spec, &here, &mut waiting, &mut incoming, ctl, &mut r) {
+        ended_unsure(&mut r, why);
+    }
     r
 }
 
@@ -9436,12 +9589,232 @@ mod tests {
             r.done_sources = vec![p("/srv/d")];
             let disk = Arc::new(Recorder::default());
             with_disk(disk.clone(), || {
-                settle_rsync(t.path(), &mut r, &mut Ctl::new())
+                settle_rsync(t.path(), None, &mut r, &mut Ctl::new())
             });
             let lines = disk.lines();
             assert_eq!(lines[0], "written x");
             assert_eq!(lines.last().unwrap(), "settle x");
             assert!(!r.not_on_disk);
+        }
+
+        // ---- batches of a move ----
+
+        const FIVE: [&str; 5] = ["a", "b 한글", "c's", "d", "e"];
+        const SCAN5: &str = "1\x001\x001\x001\x001\x00";
+
+        fn deletions(f: &FakeCmd) -> usize {
+            f.remote_cmds()
+                .iter()
+                .filter(|c| c.contains("rm -rf"))
+                .count()
+        }
+
+        /// A disk that notes, at each flush, how many sources are gone.
+        fn counting(f: &Arc<FakeCmd>, batch: usize) -> Recorder {
+            let mut disk = Recorder {
+                batch,
+                ..Recorder::default()
+            };
+            let (log, seen) = (Arc::clone(&disk.log), Arc::clone(f));
+            disk.meanwhile = Some(Box::new(move || {
+                let n = deletions(&seen);
+                log.lock().unwrap().push(format!("deleted {n}"));
+            }));
+            disk
+        }
+
+        fn flushes(disk: &Recorder) -> Vec<String> {
+            let mut l = disk.lines();
+            l.retain(|l| l.starts_with("deleted"));
+            l
+        }
+
+        #[test]
+        fn a_move_of_many_items_flushes_once_then_deletes() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], SCAN5);
+            let s = download(JobKind::Move, &f, &FIVE, t.path());
+            let disk = Arc::new(counting(&f, 0));
+            let mut c = Ctl::new();
+            let r = with_disk(disk.clone(), || run(&s, &mut c));
+            assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 5), "{r:?}");
+            assert_eq!(flushes(&disk), ["deleted 0"]);
+            assert_eq!(deletions(&f), 5);
+            assert_eq!(r.done_sources.len(), 5);
+            assert_eq!(c.items.len(), 5);
+        }
+
+        #[test]
+        fn a_long_move_deletes_batch_by_batch() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], SCAN5);
+            let s = download(JobKind::Move, &f, &FIVE, t.path());
+            let disk = Arc::new(counting(&f, 2));
+            let r = with_disk(disk.clone(), || run(&s, &mut Ctl::new()));
+            assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 5), "{r:?}");
+            assert_eq!(flushes(&disk), ["deleted 0", "deleted 2", "deleted 4"]);
+            assert_eq!(deletions(&f), 5);
+        }
+
+        /// `c` fails to arrive: `how` says what the server does from then on.
+        fn stops_at_c(code_of_c: i32, gone: bool, cancel: Option<Arc<AtomicBool>>) -> Arc<FakeCmd> {
+            let dropped = AtomicBool::new(false);
+            FakeCmd::new(move |a| {
+                if dropped.load(Ordering::SeqCst) {
+                    return code(255);
+                }
+                if a[0] == "pipe" {
+                    if pipe_ends(a).0.ends_with("c's") || a.iter().any(|x| x.contains("c'\\''s")) {
+                        dropped.store(gone, Ordering::SeqCst);
+                        if let Some(flag) = &cancel {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        return code(code_of_c);
+                    }
+                    return fake_scp(a);
+                }
+                answer(remote_cmd(a).unwrap_or_default(), &[], &[], SCAN5)
+            })
+        }
+
+        #[test]
+        fn an_error_still_flushes_and_deletes_what_arrived() {
+            let t = tempfile::tempdir().unwrap();
+            let f = stops_at_c(2, false, None);
+            let s = download(JobKind::Move, &f, &FIVE, t.path());
+            let disk = Arc::new(counting(&f, 0));
+            let r = with_disk(disk.clone(), || run(&s, &mut Ctl::new()));
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+            assert_eq!(flushes(&disk), ["deleted 0"]);
+            assert_eq!((r.copied, r.partial, deletions(&f)), (2, 0, 2), "{r:?}");
+        }
+
+        #[test]
+        fn a_dropped_connection_tells_the_pending_sources_as_kept() {
+            let t = tempfile::tempdir().unwrap();
+            let f = stops_at_c(255, true, None);
+            let s = download(JobKind::Move, &f, &FIVE, t.path());
+            let r = with_disk(Arc::new(Recorder::default()), || run(&s, &mut Ctl::new()));
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+            assert_eq!((r.copied, r.partial, deletions(&f)), (0, 2, 0), "{r:?}");
+            assert!(r.done_sources.is_empty());
+            for name in ["a", "b 한글"] {
+                assert!(
+                    r.warnings.iter().any(|w| w.contains(name)),
+                    "{name}: {:?}",
+                    r.warnings
+                );
+            }
+        }
+
+        #[test]
+        fn esc_flushes_and_deletes_what_had_arrived() {
+            let t = tempfile::tempdir().unwrap();
+            let mut c = Ctl::new();
+            let f = stops_at_c(2, false, Some(Arc::clone(&c.cancel)));
+            let s = download(JobKind::Move, &f, &FIVE, t.path());
+            let disk = Arc::new(counting(&f, 0));
+            let r = with_disk(disk.clone(), || run(&s, &mut c));
+            assert_eq!(r.outcome, OpOutcome::Cancelled, "{r:?}");
+            assert_eq!(flushes(&disk), ["deleted 0"]);
+            assert_eq!((r.copied, deletions(&f)), (2, 2), "{r:?}");
+        }
+
+        #[test]
+        fn a_failed_flush_says_the_items_are_there_and_the_sources_kept() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], "1\x001\x00");
+            let s = download(JobKind::Move, &f, &["a", "b 한글"], t.path());
+            let disk = Arc::new(Recorder {
+                fail: true,
+                ..Recorder::default()
+            });
+            let r = with_disk(disk, || run(&s, &mut Ctl::new()));
+            assert_eq!((r.copied, r.partial, deletions(&f)), (0, 2, 0), "{r:?}");
+            for name in ["a", "b 한글"] {
+                assert!(
+                    r.warnings.iter().any(|w| w.contains(name)
+                        && (w.contains("대상에 있") || w.contains("at the destination"))),
+                    "{name}: {:?}",
+                    r.warnings
+                );
+            }
+        }
+
+        #[test]
+        fn one_file_the_flush_missed_keeps_only_its_source() {
+            let t = tempfile::tempdir().unwrap();
+            let dest = t.path().canonicalize().unwrap();
+            let f = host(&[], &[], "1\x001\x00");
+            let s = download(JobKind::Move, &f, &["a", "b"], &dest);
+            let disk = Arc::new(Recorder {
+                missed: vec![dest.join("a")],
+                ..Recorder::default()
+            });
+            let r = with_disk(disk, || run(&s, &mut Ctl::new()));
+            assert_eq!((r.copied, r.partial, deletions(&f)), (1, 1, 1), "{r:?}");
+            assert_eq!(r.done_sources, [p("/srv/b")]);
+            assert!(r.not_on_disk);
+        }
+
+        #[test]
+        fn a_copy_that_went_missing_before_the_delete_keeps_its_source() {
+            let t = tempfile::tempdir().unwrap();
+            let f = host(&[], &[], "1\x00");
+            let s = download(JobKind::Move, &f, &["a"], t.path());
+            let copy = t.path().join("a");
+            let disk = Recorder {
+                meanwhile: Some(Box::new(move || fs::remove_file(&copy).unwrap())),
+                ..Recorder::default()
+            };
+            let r = with_disk(Arc::new(disk), || run(&s, &mut Ctl::new()));
+            assert_eq!((r.copied, r.partial, deletions(&f)), (0, 1, 0), "{r:?}");
+        }
+
+        #[test]
+        fn after_rsync_only_what_it_wrote_is_flushed() {
+            let t = tempfile::tempdir().unwrap();
+            fs::create_dir_all(t.path().join("d/old sub")).unwrap();
+            fs::write(t.path().join("d/old"), "1").unwrap();
+            fs::write(t.path().join("d/old sub/x"), "1").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let start = fs_clock(t.path());
+            // a new file with an old time of its own, as rsync -t leaves it
+            let new = fs::File::create(t.path().join("d/새 it's")).unwrap();
+            new.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = vec![p("/srv/d")];
+            let disk = Arc::new(Recorder::default());
+            with_disk(disk.clone(), || {
+                settle_rsync(t.path(), start, &mut r, &mut Ctl::new())
+            });
+            let lines = disk.lines();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert_eq!(lines[0], "written 새 it's");
+            // the folder of the item, and the one holding it
+            assert!(lines[1].ends_with(",d"), "{lines:?}");
+            assert_eq!(lines[2], "settle 새 it's");
+        }
+
+        #[test]
+        fn a_failed_flush_still_tells_what_could_not_be_opened() {
+            use std::os::unix::fs::PermissionsExt;
+            let t = tempfile::tempdir().unwrap();
+            fs::create_dir(t.path().join("d")).unwrap();
+            fs::write(t.path().join("d/x"), "1").unwrap();
+            fs::write(t.path().join("d/shut"), "1").unwrap();
+            fs::set_permissions(t.path().join("d/shut"), fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = vec![p("/srv/d")];
+            let disk = Arc::new(Recorder {
+                fail: true,
+                ..Recorder::default()
+            });
+            with_disk(disk, || {
+                settle_rsync(t.path(), None, &mut r, &mut Ctl::new())
+            });
+            assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
         }
     }
 }

@@ -51,6 +51,11 @@ impl Unflushed {
         self.files.is_empty() && self.dirs.is_empty()
     }
 
+    /// What the list holds, for its cap: files and folders.
+    pub fn len(&self) -> usize {
+        self.files.len() + self.dirs.len()
+    }
+
     /// `path` is a new entry (file, folder or link): its folder has to be
     /// flushed.
     pub fn entry(&mut self, path: &Path) {
