@@ -123,6 +123,11 @@ fn names_a_strategy(settings: &[Setting], branch: &str) -> bool {
         "-n",
         "--log",
         "--no-log",
+        "--signoff",
+        "--autostash",
+        "--no-autostash",
+        "-v",
+        "-q",
     ];
     let options = last(settings, &format!("branch.{branch}.mergeoptions")).unwrap_or_default();
     let twohead = last(settings, "pull.twohead").unwrap_or_default();
@@ -134,6 +139,10 @@ fn names_a_strategy(settings: &[Setting], branch: &str) -> bool {
 /// Is `address` a folder on another computer that Windows connects to? Only
 /// that tells it who the user is, and nobody was asked about the address.
 fn on_a_server(address: &str, top: &Path) -> bool {
+    // (git reads `%2F` in such an address as `/`)
+    if cfg!(windows) && address.starts_with("file://") && address.contains('%') {
+        return true;
+    }
     let other = |path: &str| git_write::on_another_server(Path::new(path), top);
     match address.strip_prefix("file://") {
         None => other(address),
@@ -146,7 +155,8 @@ fn on_a_server(address: &str, top: &Path) -> bool {
 /// fetched since.
 fn fetched_last(file: &str, branch: &str) -> Option<Oid> {
     let short = branch.strip_prefix("refs/heads/")?;
-    let mut lines = file.lines();
+    // (with `tagOpt=--tags` all the tags are there too, with this mark)
+    let mut lines = file.lines().filter(|l| !l.contains("\tnot-for-merge\t"));
     let (line, None) = (lines.next()?, lines.next()) else {
         return None;
     };
@@ -632,6 +642,7 @@ mod tests {
         assert!(!read(&line("", "a")));
         assert!(!read(&line("not-for-merge", "a/b")));
         assert!(!read(&(line("", "a/b") + &line("", "c"))));
+        assert!(read(&(line("not-for-merge", "x") + &line("", "a/b"))));
         assert!(!read(""));
     }
 
@@ -787,9 +798,26 @@ mod tests {
         let d = tmp.path();
         theirs(&other, "a", "22");
         let merge = next(d);
+        let (from, to) = (merge.from.clone(), merge.to.clone());
         git(d, &["config", "branch.main.mergeoptions", "-s ours"]);
         let end = carry(d, &Order::merge(merge), true);
         assert!(matches!(end, End::Failed { .. }), "{end:?}");
+        // git did make a commit of its own
+        let now = ask(d, &["rev-parse", "HEAD"]);
+        assert!(now != from.as_str() && now != to.as_str(), "{now}");
+    }
+
+    #[test]
+    fn a_pull_works_where_all_tags_are_fetched() {
+        let Some((tmp, _bare, other)) = three() else {
+            return;
+        };
+        let d = tmp.path();
+        theirs(&other, "a", "22");
+        git(other.path(), &["tag", "v1"]);
+        git(other.path(), &["push", "-q", "origin", "v1"]);
+        git(d, &["config", "remote.r0.tagOpt", "--tags"]);
+        assert_eq!(next(d).count, 1);
     }
 
     #[cfg(windows)]
@@ -800,6 +828,7 @@ mod tests {
             "//srv/share/x",
             "file://srv/share/x",
             "file:////srv/share/x",
+            "file:///%2Fsrv/share/x",
         ] {
             assert!(on_a_server(address, top), "{address}");
         }
