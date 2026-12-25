@@ -299,7 +299,9 @@ fn a_pull_of_two_histories_says_so() {
     let mut app = open(tmp.path());
     talk(&mut app, 'l');
     in_the_terminal(&mut app);
-    assert!(says(&app).contains("갈라짐"), "{}", says(&app));
+    // (whole on a screen of this width)
+    let told = "갈라짐(여기만 1, 원격만 1). 터미널에서 merge나 rebase";
+    shows(&mut app, 100, 24, told);
     assert!(!tmp.path().join("b").exists());
 }
 
