@@ -1858,16 +1858,18 @@ mod tests {
         assert!(r.failed[0].1.contains("시스템 폴더"), "{:?}", r.failed);
     }
 
-    /// A batch with a refused folder in it deletes nothing at all.
+    /// A batch with a refused folder in it deletes nothing at all. (Never `/`
+    /// or a real home here: what is refused is deleted if a check breaks. The
+    /// rules for those are tried on [`protected`], which deletes nothing.)
     #[test]
     fn one_protected_item_refuses_the_whole_batch() {
         let t = tempdir().unwrap();
         let home = t.path().join("home");
         let sys = t.path().join("sys");
-        let root = dir(t.path().ancestors().last().unwrap());
+        let above = dir(t.path());
         fs::create_dir(&home).unwrap();
         tree(&sys);
-        for bad in [dir(&sys), dir(&home), root] {
+        for bad in [dir(&sys), dir(&home), above] {
             let f = t.path().join("f.txt");
             fs::write(&f, "x").unwrap();
             let r = delete_all(

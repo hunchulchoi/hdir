@@ -649,8 +649,39 @@ fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
     trash::delete_all(paths).map_err(|e| e.to_string())
 }
 
+#[cfg(not(test))]
 pub fn system_store() -> Arc<dyn TrashBackend> {
     Arc::new(SystemTrash)
+}
+
+/// In unit tests: a trash that takes and gives nothing, so that none reaches
+/// the real one by forgetting to bring its own.
+#[cfg(test)]
+pub fn system_store() -> Arc<dyn TrashBackend> {
+    struct NotInTests;
+    const WHY: &str = "no real trash in unit tests";
+    impl TrashBackend for NotInTests {
+        fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+            let no = |p: &PathBuf| (p.clone(), Err(WHY.into()));
+            paths.iter().map(no).collect()
+        }
+        fn list(&self) -> Result<Vec<TrashEntry>, String> {
+            Err(WHY.into())
+        }
+        fn restore(&self, _: &[TrashEntry]) -> RestoreResult {
+            panic!("{WHY}")
+        }
+        fn purge(&self, _: &[TrashEntry]) -> Result<(), String> {
+            Err(WHY.into())
+        }
+        fn open_os_trash(&self) -> Result<(), String> {
+            Err(WHY.into())
+        }
+        fn supports_view(&self) -> bool {
+            SystemTrash.supports_view()
+        }
+    }
+    Arc::new(NotInTests)
 }
 
 impl TrashBackend for SystemTrash {
