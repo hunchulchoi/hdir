@@ -130,6 +130,8 @@ pub struct TreeView {
     cursor: PathBuf,
     /// Favorites and recent folders: rows shown above the tree.
     places: Vec<Row>,
+    /// The keys named in the headings of the favorites and recent folders.
+    place_keys: [Option<String>; 2],
     /// The cursor is on `places[i]` instead of in the tree.
     on_place: Option<usize>,
     pub scroll: usize,
@@ -204,6 +206,7 @@ impl TreeView {
             children: HashMap::new(),
             cursor: start.to_path_buf(),
             places: Vec::new(),
+            place_keys: [Some("F11".into()), Some("F12".into())],
             on_place: None,
             scroll: 0,
             favorites: Default::default(),
@@ -227,14 +230,8 @@ impl TreeView {
         let recent: Vec<(PathBuf, Option<String>)> =
             recent.iter().map(|p| (p.clone(), None)).collect();
         let sections = [
-            (
-                crate::i18n::t("★ 즐겨찾기 (F11)", "★ Favorites (F11)"),
-                favorites,
-            ),
-            (
-                crate::i18n::t("최근 방문 (F12)", "Recent (F12)"),
-                &recent[..],
-            ),
+            (self.place_title(true), favorites),
+            (self.place_title(false), &recent[..]),
         ];
         let heading = |t: &str| Row {
             path: PathBuf::new(),
@@ -248,7 +245,7 @@ impl TreeView {
             if list.is_empty() {
                 continue;
             }
-            rows.push(heading(title));
+            rows.push(heading(&title));
             rows.extend(list.iter().map(|(p, label)| Row {
                 path: p.clone(),
                 name: match label {
@@ -267,6 +264,32 @@ impl TreeView {
         self.places = rows;
         self.on_place = None;
         self.changed();
+    }
+
+    /// Name these keys in the headings of the two lists, also in those
+    /// already shown.
+    pub fn set_place_keys(&mut self, favorites: Option<String>, recent: Option<String>) {
+        self.place_keys = [favorites, recent];
+        let titles = [self.place_title(true), self.place_title(false)];
+        for row in &mut self.places {
+            if let RowKind::Heading(text) = &mut row.kind
+                && !text.is_empty()
+            {
+                let recent = !text.starts_with(MARK);
+                text.clone_from(&titles[usize::from(recent)]);
+            }
+        }
+        self.changed();
+    }
+
+    fn place_title(&self, favorites: bool) -> String {
+        let [favorite_keys, recent_keys] = &self.place_keys;
+        let (name, keys) = if favorites {
+            (crate::i18n::t("★ 즐겨찾기", "★ Favorites"), favorite_keys)
+        } else {
+            (crate::i18n::t("최근 방문", "Recent"), recent_keys)
+        };
+        crate::leader::with_keys(name, keys.clone())
     }
 
     /// Expanded folders with no listing yet; each is marked as loading.
@@ -5195,6 +5218,31 @@ mod tests {
             t.rows()[t.cursor_index(&t.rows())].kind,
             RowKind::Folder { .. }
         ));
+    }
+
+    #[test]
+    fn the_place_headings_name_the_keys_they_are_given() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let mut t = tree();
+            let headings = |t: &TreeView| -> Vec<String> {
+                let rows = t.rows();
+                rows.iter()
+                    .filter_map(|r| match &r.kind {
+                        RowKind::Heading(h) if !h.is_empty() => Some(h.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            t.set_place_keys(Some("F13".into()), None);
+            t.set_places(
+                &[(PathBuf::from("/home/me"), None)],
+                &[PathBuf::from("/usr")],
+            );
+            assert_eq!(headings(&t), ["★ Favorites (F13)", "Recent"]);
+            // those already listed are named again
+            t.set_place_keys(None, Some("\\ g r".into()));
+            assert_eq!(headings(&t), ["★ Favorites", "Recent (\\ g r)"]);
+        });
     }
 
     #[test]

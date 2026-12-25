@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::help_table::{self, Drawn, Part, Row, Section};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::{Leader, with_keys};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
@@ -780,6 +781,13 @@ fn context_label(c: Context) -> &'static str {
 /// The help page: every context's bindings, generated from the live keymap,
 /// then the fixed keys of the views.
 pub fn help_sections(km: &Keymap) -> Vec<Section> {
+    help_sections_with(km, &Leader::default())
+}
+
+/// [`help_sections`] with the leader menus in force, for the titles that
+/// name the way to a window.
+pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
+    let label = |action| leader.label_for(km, Context::Panel, action);
     let mut out = keymap_sections(
         km,
         &[
@@ -800,8 +808,8 @@ pub fn help_sections(km: &Keymap) -> Vec<Section> {
         location_section(),
         command_line_section(),
         tree_search_section(),
-        jump_section(),
-        dir_jump_section(),
+        jump_section(label(Action::FileJump)),
+        dir_jump_section(label(Action::DirJump)),
         cleanup_section(),
         update_section(),
         pane_section(),
@@ -1093,8 +1101,8 @@ pub(crate) fn cleanup_section() -> Section {
     )
 }
 
-/// The fixed keys of the folder-jump popup (Alt+Z), for the help page.
-pub(crate) fn dir_jump_section() -> Section {
+/// The fixed keys of the folder-jump popup, for the help page; `keys` open it.
+pub(crate) fn dir_jump_section(keys: Option<String>) -> Section {
     let rows: [(&str, &str); 6] = [
         (
             t("글자", "any letter"),
@@ -1133,12 +1141,12 @@ pub(crate) fn dir_jump_section() -> Section {
         ),
         ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
     ];
-    pairs(t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)"), &rows)
+    pairs(&with_keys(t("폴더 점프", "Jump to folder"), keys), &rows)
 }
 
-/// The fixed keys of the file-jump popup (Ctrl+P), for the help page. The
-/// words are typed with the fuzzy syntax listed under the tree search.
-pub(crate) fn jump_section() -> Section {
+/// The fixed keys of the file-jump popup, for the help page; `keys` open it.
+/// The words are typed with the fuzzy syntax listed under the tree search.
+pub(crate) fn jump_section(keys: Option<String>) -> Section {
     let rows: [(&str, &str); 6] = [
         (
             t("글자", "any letter"),
@@ -1174,7 +1182,7 @@ pub(crate) fn jump_section() -> Section {
         ),
         ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
     ];
-    pairs(t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)"), &rows)
+    pairs(&with_keys(t("파일 점프", "Jump to file"), keys), &rows)
 }
 
 /// The fixed keys of the tree's search line and the fuzzy query syntax, for
@@ -1349,6 +1357,7 @@ pub fn key_settings_sections(
     file_exists: bool,
     preset: &str,
     km: &Keymap,
+    leader: &Leader,
 ) -> Vec<Section> {
     let head = Section {
         title: String::new(),
@@ -1357,7 +1366,9 @@ pub fn key_settings_sections(
             .map(Row::Note)
             .collect(),
     };
-    std::iter::once(head).chain(help_sections(km)).collect()
+    std::iter::once(head)
+        .chain(help_sections_with(km, leader))
+        .collect()
 }
 
 fn key_settings_head(config_path: Option<&Path>, file_exists: bool, preset: &str) -> Vec<String> {
@@ -1658,7 +1669,7 @@ mod tests {
     /// The notes at the top of the key settings page, and the rest as text.
     fn key_settings(path: Option<&Path>, exists: bool, preset: &str) -> (Vec<Row>, Vec<String>) {
         let km = Keymap::preset("mdir").unwrap();
-        let mut sections = key_settings_sections(path, exists, preset, &km);
+        let mut sections = key_settings_sections(path, exists, preset, &km, &Leader::default());
         let head = sections.remove(0).rows;
         (head, help_table::to_lines(&sections))
     }
@@ -2084,7 +2095,7 @@ mod en_tests {
     fn english_key_settings_header() {
         with_lang(Lang::En, || {
             let km = crate::keymap::build(&Default::default()).0;
-            let head = key_settings_sections(None, false, "mdir", &km)
+            let head = key_settings_sections(None, false, "mdir", &km, &Leader::default())
                 .remove(0)
                 .rows;
             assert_eq!(

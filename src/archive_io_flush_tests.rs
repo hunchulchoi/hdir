@@ -321,3 +321,93 @@ fn many_empty_folders_are_flushed_on_the_way() {
     // of 4 is reached at d/1, d/4 and d/7; the end flushes what is left
     assert_eq!(settles, 4, "{lines:?}");
 }
+
+// ---- packing (HDIR-373) ----
+
+/// A source file and `out/` with an old archive in it.
+fn packing(kind: Kind) -> (TempDir, PathBuf, PathBuf) {
+    let t = tempdir().unwrap();
+    let src = t.path().join(NAME);
+    fs::write(&src, "NEW").unwrap();
+    let out = t.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let dest = out.join(if kind == Kind::Zip {
+        "a.zip"
+    } else {
+        "a.tar.gz"
+    });
+    fs::write(&dest, "OLD").unwrap();
+    (t, src, dest)
+}
+
+fn pack(
+    src: &Path,
+    dest: &Path,
+    kind: Kind,
+    overwrite: bool,
+    r: &Arc<Recorder>,
+) -> Result<Option<PackReport>, String> {
+    let cancel = AtomicBool::new(false);
+    with_disk(r.clone(), || {
+        let sources = [src.to_path_buf()];
+        create_archive(dest, &sources, kind, overwrite, &cancel, |_, _| {})
+    })
+}
+
+#[test]
+fn an_archive_is_on_the_disk_before_it_takes_the_old_ones_place() {
+    for kind in [Kind::Zip, Kind::TarGz] {
+        let (_t, src, dest) = packing(kind);
+        let r = Arc::new(Recorder::default());
+        pack(&src, &dest, kind, true, &r).unwrap().unwrap();
+        let name = dest.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            r.lines(),
+            [
+                format!("written {name}"),
+                format!("replace {name} (OLD)"),
+                "folders out".to_string(),
+                format!("settle {name}"),
+            ]
+        );
+        assert_ne!(fs::read(&dest).unwrap(), b"OLD");
+    }
+}
+
+#[test]
+fn a_failing_flush_keeps_the_old_archive_and_no_temporary_file() {
+    let (_t, src, dest) = packing(Kind::Zip);
+    let r = Arc::new(Recorder {
+        fail: true,
+        ..Default::default()
+    });
+    let e = pack(&src, &dest, Kind::Zip, true, &r).err().unwrap();
+    assert!(e.contains("disk gone"), "{e}");
+    assert_eq!(fs::read(&dest).unwrap(), b"OLD");
+    assert_eq!(names(dest.parent().unwrap()), ["a.zip"]);
+}
+
+/// Nothing to replace: it is in place, and the folder could not be flushed,
+/// or Esc cut the flush off. Neither is a failure or a cancel.
+#[test]
+fn a_new_archive_that_could_not_be_flushed_is_there_and_told_so() {
+    for esc in [false, true] {
+        let (_t, src, dest) = packing(Kind::Zip);
+        fs::remove_file(&dest).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r = Arc::new(Recorder {
+            fail: !esc,
+            hang: esc.then(|| Arc::clone(&cancel)),
+            ..Default::default()
+        });
+        let report = with_disk(r.clone(), || {
+            let sources = [src.to_path_buf()];
+            create_archive(&dest, &sources, Kind::Zip, false, &cancel, |_, _| {})
+        });
+        let why = report.unwrap().unwrap().unsure.unwrap();
+        assert_eq!(why.contains("disk gone"), !esc, "{why}");
+        // its own words, not those of a copy
+        assert!(!why.contains("복사") && !why.contains("copied"), "{why}");
+        assert!(dest.exists());
+    }
+}

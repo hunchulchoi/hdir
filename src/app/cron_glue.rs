@@ -137,7 +137,8 @@ impl App {
             ask.message,
             t("삭제", "Delete"),
             t("취소", "Cancel"),
-        );
+        )
+        .reflow();
         self.status = None;
         self.dialog = Some((dialog, PendingAction::CronDelete(Box::new(ask.change))));
     }
