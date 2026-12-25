@@ -1926,11 +1926,44 @@ pub fn create_archive(
             .set_permissions(fs::Permissions::from_mode(0o644))
             .map_err(|e| e.to_string())?;
     }
+    // the old archive goes only once the new one is on the disk; on a failure
+    // `tmp` is dropped and removes itself
+    let disk = durable::disk();
+    let unwritten = |e: io::Error| {
+        crate::tr!(
+            "디스크에 쓰지 못함: {e}",
+            "Could not write to the disk: {e}"
+        )
+    };
+    disk.written(tmp.as_file(), dest).map_err(unwritten)?;
     if overwrite {
-        tmp.persist(dest).map_err(|e| e.error.to_string())?;
+        disk.before_replace(tmp.as_file(), dest)
+            .map_err(unwritten)?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let file = if overwrite {
+        tmp.persist(dest).map_err(|e| e.error.to_string())?
     } else {
         tmp.persist_noclobber(dest)
-            .map_err(|e| e.error.to_string())?;
+            .map_err(|e| e.error.to_string())?
+    };
+    // and its name
+    let mut set = Unflushed::default();
+    set.file(dest, Some(&file), written);
+    // Windows: closed before anything else opens it
+    drop(file);
+    let unsure = |why: String| format!("{why} · {}", crate::job::not_on_disk_note());
+    match durable::settle(disk, set, &|| cancel.load(Ordering::Relaxed)) {
+        Ok(Some(missed)) => {
+            if let Some(w) = missed_warning(&missed) {
+                return Err(unsure(w));
+            }
+        }
+        // the archive is there: not to be told as cancelled
+        Ok(None) => return Err(unsure(crate::i18n::t("취소됨", "Cancelled").into())),
+        Err(e) => return Err(unsure(unwritten(e))),
     }
     Ok(Some(PackReport {
         bytes: written,

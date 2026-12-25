@@ -37,6 +37,12 @@
 //! [`remote_ops::delete`] with its home / `/` protections. On one server a
 //! move is a rename. Progress is per item, sized up front (`du -sk` on the
 //! host, a walk locally).
+//!
+//! A server syncs ([`sync_cmd`]) once per batch: before received items
+//! replace existing ones, and before the sources of a move are deleted.
+//! A sync that fails keeps the old files and the sources. A server without
+//! `sync` still replaces; sources that go to the trash are moved, those that
+//! would be deleted for good stay.
 
 use crate::job_window::Mark;
 use std::ffi::OsString;
@@ -612,6 +618,25 @@ pub fn acl_plan(has_acls: bool, sender_ok: bool, receiver_ok: bool) -> AclPlan {
 /// Exit code of a tar sender whose source folder is no longer the one the
 /// job started with.
 pub const SRC_MOVED: i32 = 51;
+
+/// [`sync_cmd`]: the server has no `sync`.
+pub const SYNC_MISSING: i32 = 53;
+
+/// How long the server's sync may take.
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Put what was received in `dir` on the server's disk: GNU coreutils syncs
+/// that one file system and tells when it fails; any other `sync` (busybox,
+/// macOS, BSD, old coreutils) syncs everything. The help is asked first, so
+/// that a failure of `sync -f` is not followed by a plain one that succeeds.
+pub fn sync_cmd(dir: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"command -v sync >/dev/null 2>&1 || exit 53; d=",
+        &sh_quote(dir),
+        b"; if [ -r \"$d\" ] && sync --help 2>/dev/null | grep -q -e --file-system; \
+          then sync -f -- \"$d\"; else sync; fi",
+    ])
+}
 
 /// `stat` printing `dev:inode` of the path that follows.
 fn dir_id_fmt(os: &RemoteOs) -> &'static [u8] {
@@ -2900,18 +2925,36 @@ fn report(outcome: OpOutcome) -> OpReport {
 }
 
 /// How one item ended.
-enum Step {
+enum Step<'a> {
     Done,
     Skipped(Option<String>),
     /// The copy is in place but the source stayed; the warning says why.
     Partial(String),
     Stop(OpOutcome),
-    /// Moved from a server: its source goes after the flush of the batch.
+    /// Moved: its source goes after the flush of the batch.
     Later(Waiting),
+    /// Received by a server: it replaces the old one after the sync of the
+    /// batch.
+    Staged(Box<Staged<'a>>),
 }
 
-/// A source on a server whose copy is here and not yet known to be on the
-/// disk.
+/// A received item that is not in place yet.
+struct Staged<'a> {
+    name: OsString,
+    stage: Stage<'a>,
+    overwrite: bool,
+    on_host_move: bool,
+    src_is_dir: bool,
+    /// [`stamp`] of a move's source before it was sent.
+    before: Option<Option<String>>,
+    /// Something there was shut off from other users here (Windows).
+    closed: Option<PathBuf>,
+    acls_lost: bool,
+    left_out: Option<crate::untar::Left>,
+    xattrs: XattrPlan,
+}
+
+/// A moved source whose copy is in place and not yet known to be on the disk.
 struct Waiting {
     name: OsString,
     /// [`stamp`] of the source before it was sent.
@@ -2972,8 +3015,8 @@ fn lossy(n: &OsString) -> String {
 
 /// Transfer one item. `real`: the checked local destination, if local.
 #[allow(clippy::too_many_arguments)]
-fn item(
-    spec: &TransferSpec,
+fn item<'a>(
+    spec: &'a TransferSpec,
     route: &Route,
     real: Option<&Path>,
     chain: &[String],
@@ -2982,7 +3025,7 @@ fn item(
     ctl: &mut dyn TransferCtl,
     r: &mut OpReport,
     incoming: &mut Received,
-) -> Step {
+) -> Step<'a> {
     let fail = |m: String| Step::Stop(OpOutcome::Failed(format!("{}: {m}", lossy(name))));
     let src = spec.src_dir.join(name);
     let dest = spec.dest_dir.join(name);
@@ -3184,14 +3227,13 @@ fn item(
             fail(e)
         };
     }
-    let restore = on_host_move.then_some(src.as_path());
     // Esc during a same-server move (its rename cannot be interrupted):
     // nothing is placed and the source goes back. An item that arrived in
     // full by any other route is still placed.
     if on_host_move && ctl.is_cancelled() {
-        r.warnings.extend(match (restore, stage) {
-            (Some(back), Stage::Remote(s, _, p)) => {
-                let cmd = unmove_cmd(&s.os, &p, &os_bytes(name), &b(back));
+        r.warnings.extend(match stage {
+            Stage::Remote(s, _, p) => {
+                let cmd = unmove_cmd(&s.os, &p, &os_bytes(name), &b(&src));
                 (!matches!(s.exec(&cmd), Ok(o) if o.code == Some(0))).then(|| {
                     crate::tr!(
                         "옮기던 항목이 임시 폴더에 남았을 수 있음: {}",
@@ -3200,10 +3242,56 @@ fn item(
                     )
                 })
             }
-            (_, stage) => discard(stage),
+            stage => discard(stage),
         });
         return Step::Stop(OpOutcome::Cancelled);
     }
+    let staged = Staged {
+        name: name.clone(),
+        stage,
+        overwrite,
+        on_host_move,
+        src_is_dir,
+        before,
+        closed,
+        acls_lost,
+        left_out,
+        xattrs,
+    };
+    // a server renames over the old file without a sync: that waits for one
+    if overwrite && !on_host_move && matches!(staged.stage, Stage::Remote(..)) {
+        return Step::Staged(Box::new(staged));
+    }
+    finish_item(spec, route, staged, ctl, r, incoming)
+}
+
+/// Put a received item in place and check it.
+fn finish_item<'a>(
+    spec: &TransferSpec,
+    route: &Route,
+    staged: Staged<'a>,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+    incoming: &mut Received,
+) -> Step<'a> {
+    let Staged {
+        name,
+        stage,
+        overwrite,
+        on_host_move,
+        src_is_dir,
+        before,
+        closed,
+        acls_lost,
+        left_out,
+        xattrs,
+    } = staged;
+    let name = &name;
+    let fail = |m: String| Step::Stop(OpOutcome::Failed(format!("{}: {m}", lossy(name))));
+    let src = spec.src_dir.join(name);
+    let dest = spec.dest_dir.join(name);
+    let is_move = spec.kind == JobKind::Move;
+    let restore = on_host_move.then_some(src.as_path());
     // where a download lands on this side
     let received = match &stage {
         Stage::Local(_, real) => Some(real.join(name)),
@@ -3374,31 +3462,34 @@ fn item(
             lossy(name)
         ));
     }
-    if let Side::Remote(s) = &spec.src {
-        // the server's copy goes only once this one is on the disk
-        if received.is_some() {
-            return Step::Later(Waiting {
-                name: name.clone(),
-                before,
-                count: sent,
-                placed: received.as_deref().and_then(landed),
-                replaced: false,
-            });
-        }
-        let mut lost = false;
-        let step = delete_remote_source(s, spec, name, before, ctl.cancel_flag(), &mut lost);
-        if lost {
-            ended_lost(r);
-        }
-        return step;
-    }
-    let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
-    if ctl.is_cancelled() {
-        return Step::Partial(crate::tr!(
+    // the source goes only once this copy is on the disk
+    Step::Later(Waiting {
+        name: name.clone(),
+        before,
+        count: sent,
+        placed: received.as_deref().and_then(landed),
+        replaced: false,
+    })
+}
+
+/// Delete a moved local source (to the trash) if it is still what was sent.
+fn delete_local_source(
+    spec: &TransferSpec,
+    name: &OsString,
+    before: Option<String>,
+    ctl: &mut dyn TransferCtl,
+) -> Step<'static> {
+    let src = spec.src_dir.join(name);
+    let cancelled = || {
+        Step::Partial(crate::tr!(
             "취소되어 원본을 지우지 않음: {}",
             "Cancelled, source kept: {}",
             lossy(name)
-        ));
+        ))
+    };
+    let after = stamp(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
+    if ctl.is_cancelled() {
+        return cancelled();
     }
     if before.is_none() || after != before {
         return Step::Partial(changed_msg(name));
@@ -3406,16 +3497,9 @@ fn item(
     // The local tar to a server leaves out resource forks and Finder data
     // (macOS): the copy lacks them, so the source stays. (Linux ones are
     // the xattr plan's above.)
-    if cfg!(target_os = "macos")
-        && matches!(spec.src, Side::Local)
-        && crate::platform::tree_has_lost_xattrs(&src, ctl.cancel_flag())
-    {
+    if cfg!(target_os = "macos") && crate::platform::tree_has_lost_xattrs(&src, ctl.cancel_flag()) {
         if ctl.is_cancelled() {
-            return Step::Partial(crate::tr!(
-                "취소되어 원본을 지우지 않음: {}",
-                "Cancelled, source kept: {}",
-                lossy(name)
-            ));
+            return cancelled();
         }
         return Step::Partial(crate::tr!(
             "리소스 포크·확장 속성은 서버로 옮겨지지 않아 원본을 지우지 않음: {}",
@@ -3480,7 +3564,7 @@ fn delete_remote_source(
     before: Option<String>,
     cancel: &AtomicBool,
     lost: &mut bool,
-) -> Step {
+) -> Step<'static> {
     let keep = Step::Partial;
     // "<top ctime> <tree checksum>": the ctime is checked by the quarantine
     // itself, right before the rename that changes it.
@@ -4333,6 +4417,294 @@ fn settle_sources(
     flushed
 }
 
+// ---- what a server received, and its disk ----
+
+/// What of a job to a server waits for its sync, besides the sources.
+#[derive(Default)]
+struct ServerBatch<'a> {
+    /// Items that replace something once the server has synced.
+    pending: Vec<Staged<'a>>,
+    /// Bytes of the items waiting for a sync.
+    bytes: u64,
+    /// The server has no `sync`: asked once, told once at the end.
+    no_sync: bool,
+    /// Moved sources kept because of that.
+    kept: usize,
+}
+
+impl ServerBatch<'_> {
+    fn is_full(&self, waiting: usize, (files, bytes): (usize, u64)) -> bool {
+        let n = self.pending.len() + waiting;
+        n > 0 && (n >= files || self.bytes >= bytes)
+    }
+
+    /// The one line about a server without `sync`.
+    fn tell(&self, spec: &TransferSpec, r: &mut OpReport) {
+        if !self.no_sync {
+            return;
+        }
+        r.warnings.push(if self.kept > 0 {
+            crate::tr!(
+                "서버에 sync 명령이 없어 원본 {}개를 지우지 않음 (복사는 됨)",
+                "The server has no sync command: {} sources were kept (they are copied)",
+                self.kept
+            )
+        } else if spec.kind == JobKind::Move {
+            crate::i18n::t(
+                "서버에 sync 명령이 없어 옮긴 것이 아직 디스크에 없을 수 있음 (원본은 휴지통에 있음)",
+                "The server has no sync command: what was moved may not be on its disk yet (the sources are in the trash)",
+            )
+            .to_string()
+        } else {
+            crate::i18n::t(
+                "서버에 sync 명령이 없어 덮어쓴 것이 아직 디스크에 없을 수 있음",
+                "The server has no sync command: what replaced files may not be on its disk yet",
+            )
+            .to_string()
+        });
+    }
+}
+
+/// How a sync of the server ended.
+#[derive(Debug, Clone)]
+enum Synced {
+    Yes,
+    NoCommand,
+    Not(Unsure),
+    Lost,
+}
+
+/// Sync the file system `dir` is on, on its server ([`sync_cmd`]).
+fn server_sync(s: &RemoteSession, dir: &Path, ctl: &mut dyn TransferCtl) -> Synced {
+    if !s.is_alive() {
+        return Synced::Lost;
+    }
+    ctl.on_flushing(true);
+    let out = s.exec_with_stdin(&sync_cmd(&b(dir)), b"", SYNC_TIMEOUT, ctl.cancel_flag());
+    ctl.on_flushing(false);
+    let failed = |e: String| {
+        Synced::Not(Unsure::Failed(crate::tr!(
+            "디스크에 쓰지 못함: {e}",
+            "Could not write to the disk: {e}"
+        )))
+    };
+    let done = match out {
+        Ok(o) => match o.code {
+            Some(0) => return Synced::Yes,
+            Some(SYNC_MISSING) => return Synced::NoCommand,
+            Some(255) => {
+                s.set_alive(false);
+                return Synced::Lost;
+            }
+            None => failed(first_line(&o.stderr, "sync")),
+            Some(_) => failed(code_err(&o)),
+        },
+        Err(SessionError::Disconnected) => return Synced::Lost,
+        Err(e) => failed(e.message()),
+    };
+    if ctl.is_cancelled() {
+        Synced::Not(Unsure::GivenUp)
+    } else {
+        done
+    }
+}
+
+/// The batch of a job to a server: sync, put what replaces something in
+/// place, sync again and delete the sources of a move.
+#[allow(clippy::too_many_arguments)]
+fn settle_server<'a>(
+    spec: &TransferSpec,
+    route: &Route,
+    server: &mut ServerBatch<'a>,
+    waiting: &mut Vec<Waiting>,
+    incoming: &mut Received,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) -> Result<(), Unsure> {
+    let Some(dst) = spec.dst.session() else {
+        return Ok(());
+    };
+    if server.pending.is_empty() && waiting.is_empty() {
+        return Ok(());
+    }
+    server.bytes = 0;
+    let mut failed = None;
+    let pending = std::mem::take(&mut server.pending);
+    if !pending.is_empty() {
+        let synced = if ctl.is_cancelled() {
+            Synced::Not(Unsure::GivenUp)
+        } else if server.no_sync {
+            Synced::NoCommand
+        } else {
+            server_sync(dst, &spec.dest_dir, ctl)
+        };
+        let mut go = match synced {
+            Synced::Yes => true,
+            Synced::NoCommand => {
+                server.no_sync = true;
+                true
+            }
+            Synced::Not(why) => {
+                failed = Some(why);
+                false
+            }
+            Synced::Lost => false,
+        };
+        for staged in pending {
+            let name = staged.name.clone();
+            let src = spec.src_dir.join(&name);
+            if !go || ctl.is_cancelled() || !dst.is_alive() {
+                // the old one stays, the received one goes
+                r.warnings.extend(discard(staged.stage));
+                let why = crate::tr!(
+                    "덮어쓰지 않아 원래 파일이 그대로임: {}",
+                    "Not replaced, the old one stays: {}",
+                    lossy(&name)
+                );
+                tally(src, Step::Skipped(Some(why)), ctl, r);
+                continue;
+            }
+            let overwritten = r.overwritten;
+            let step = finish_item(spec, route, staged, ctl, r, incoming);
+            if r.overwritten > overwritten {
+                mark_replaced(waiting, &name);
+            }
+            match step {
+                Step::Later(w) => waiting.push(w),
+                step => {
+                    go &= !matches!(step, Step::Stop(_));
+                    tally(src, step, ctl, r);
+                }
+            }
+        }
+        if ctl.is_cancelled() && r.outcome == OpOutcome::Done {
+            r.outcome = OpOutcome::Cancelled;
+        }
+    }
+    if !waiting.is_empty() {
+        let synced = if let Some(why) = &failed {
+            Synced::Not(why.clone())
+        } else if ctl.is_cancelled() {
+            Synced::Not(Unsure::GivenUp)
+        } else if server.no_sync {
+            Synced::NoCommand
+        } else {
+            server_sync(dst, &spec.dest_dir, ctl)
+        };
+        match &synced {
+            Synced::NoCommand => server.no_sync = true,
+            Synced::Not(why) => {
+                r.not_on_disk = true;
+                failed = Some(why.clone());
+            }
+            _ => {}
+        }
+        delete_sent(spec, server, std::mem::take(waiting), synced, ctl, r);
+    }
+    if !dst.is_alive() && spec.kind == JobKind::Move {
+        ended_lost(r);
+    } else if !dst.is_alive() && !matches!(r.outcome, OpOutcome::Failed(_)) {
+        r.outcome = OpOutcome::Failed(crate::tr!(
+            "서버가 응답하지 않아 덮어쓰지 못함",
+            "The server stopped answering: files were not replaced"
+        ));
+    }
+    match failed {
+        Some(why) => {
+            if let Unsure::Failed(e) = &why {
+                r.warnings.push(e.clone());
+            }
+            Err(why)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Delete the sources whose copies a server has on its disk. A source deleted
+/// for good stays when that cannot be known; one that goes to the trash is
+/// moved all the same when the server has no `sync`.
+fn delete_sent(
+    spec: &TransferSpec,
+    server: &mut ServerBatch,
+    waiting: Vec<Waiting>,
+    synced: Synced,
+    ctl: &mut dyn TransferCtl,
+    r: &mut OpReport,
+) {
+    let Some(dst) = spec.dst.session() else {
+        return;
+    };
+    let of = spec.names.len();
+    let mut src_lost = matches!(&spec.src, Side::Remote(s) if !s.is_alive());
+    let mut shown = false;
+    for w in waiting {
+        let name = lossy(&w.name);
+        let src = spec.src_dir.join(&w.name);
+        let lost = src_lost || !dst.is_alive();
+        let step = if ctl.is_cancelled() {
+            Step::Partial(crate::tr!(
+                "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
+                "Cancelled. Copied, source kept: {name}"
+            ))
+        } else if lost {
+            Step::Partial(crate::tr!(
+                "연결이 응답하지 않아 원본을 지우지 않음 (복사는 됨): {name}",
+                "The server stopped answering. Copied, source kept: {name}"
+            ))
+        } else if matches!(synced, Synced::Not(_) | Synced::Lost) {
+            Step::Partial(crate::tr!(
+                "받은 항목은 대상에 있지만 디스크에 다 써졌는지 몰라 원본을 지우지 않음: {name}",
+                "Source kept: the item is at the destination but may not be on the disk yet: {name}"
+            ))
+        } else if matches!(synced, Synced::NoCommand) && matches!(spec.src, Side::Remote(_)) {
+            // told in one line at the end
+            server.kept += 1;
+            r.partial += 1;
+            ctl.on_line(Mark::Failed, &src);
+            continue;
+        } else if w.replaced {
+            Step::Partial(crate::tr!(
+                "이번 전송의 다른 항목이 덮어써 원본을 지우지 않음: {name}",
+                "Source kept: another item of this transfer replaced what was received: {name}"
+            ))
+        } else {
+            match count(&spec.dst, &spec.dest_dir, &w.name, ctl.cancel_flag()) {
+                _ if ctl.is_cancelled() => Step::Partial(crate::tr!(
+                    "취소되어 원본을 지우지 않음 (복사는 됨): {name}",
+                    "Cancelled. Copied, source kept: {name}"
+                )),
+                None => Step::Partial(crate::tr!(
+                    "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}",
+                    "Source kept: what was received could not be checked: {name}"
+                )),
+                now if now != w.count => Step::Partial(crate::tr!(
+                    "받은 항목이 바뀌어 원본을 지우지 않음: {name}",
+                    "Source kept, what was received has changed: {name}"
+                )),
+                _ => {
+                    let at = r.copied + r.partial + r.skipped + 1;
+                    ctl.on_deleting(Some((at, of)));
+                    shown = true;
+                    match &spec.src {
+                        Side::Local => delete_local_source(spec, &w.name, w.before, ctl),
+                        Side::Remote(s) => {
+                            let cancel = ctl.cancel_flag();
+                            delete_remote_source(s, spec, &w.name, w.before, cancel, &mut src_lost)
+                        }
+                    }
+                }
+            }
+        };
+        tally(src, step, ctl, r);
+    }
+    if shown {
+        ctl.on_deleting(None);
+    }
+    if src_lost {
+        ended_lost(r);
+    }
+}
+
 /// A server that stopped answering is how the job ended.
 fn ended_lost(r: &mut OpReport) {
     if !matches!(r.outcome, OpOutcome::Failed(_)) {
@@ -4367,7 +4739,7 @@ fn tally(src: PathBuf, step: Step, ctl: &mut dyn TransferCtl, r: &mut OpReport) 
             }
             r.outcome = o;
         }
-        Step::Later(_) => {}
+        Step::Later(_) | Step::Staged(_) => {}
     }
 }
 
@@ -4464,6 +4836,8 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     let is_move = spec.kind == JobKind::Move;
     let mut incoming = Received::new();
     let mut waiting: Vec<Waiting> = Vec::new();
+    let to_server = spec.dst.session().is_some();
+    let mut server = ServerBatch::default();
     for (name, &sc) in spec.names.iter().zip(&scanned) {
         if ctl.is_cancelled() {
             r.outcome = OpOutcome::Cancelled;
@@ -4506,7 +4880,14 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
             mark_replaced(&mut waiting, name);
         }
         match step {
-            Step::Later(w) => waiting.push(w),
+            Step::Later(w) => {
+                server.bytes += sc;
+                waiting.push(w);
+            }
+            Step::Staged(staged) => {
+                server.bytes += sc;
+                server.pending.push(*staged);
+            }
             step @ Step::Stop(_) => {
                 tally(src, step, ctl, &mut r);
                 break;
@@ -4515,15 +4896,33 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
         ctl.on_progress(sc, &src);
         ctl.on_item_done(&src);
-        if incoming.batch_is_full(waiting.len()) {
-            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settle_sources(
-                spec,
-                real.as_deref(),
-                &mut waiting,
-                &mut incoming,
-                ctl,
-                &mut r,
-            ) {
+        let full = if to_server {
+            server.is_full(waiting.len(), incoming.disk.batch())
+        } else {
+            incoming.batch_is_full(waiting.len())
+        };
+        if full {
+            let settled = if to_server {
+                settle_server(
+                    spec,
+                    &route,
+                    &mut server,
+                    &mut waiting,
+                    &mut incoming,
+                    ctl,
+                    &mut r,
+                )
+            } else {
+                settle_sources(
+                    spec,
+                    real.as_deref(),
+                    &mut waiting,
+                    &mut incoming,
+                    ctl,
+                    &mut r,
+                )
+            };
+            if let Err(why @ (Unsure::Failed(_) | Unsure::GivenUp)) = settled {
                 ended_unsure(&mut r, why);
                 break;
             }
@@ -4533,7 +4932,20 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         }
     }
     // also after a stop: what is in place stays, and what arrived is moved
-    if waiting.is_empty() {
+    if to_server {
+        if let Err(why) = settle_server(
+            spec,
+            &route,
+            &mut server,
+            &mut waiting,
+            &mut incoming,
+            ctl,
+            &mut r,
+        ) {
+            ended_unsure(&mut r, why);
+        }
+        server.tell(spec, &mut r);
+    } else if waiting.is_empty() {
         incoming.finish(ctl, &mut r);
     } else if let Err(why) = settle_sources(
         spec,
@@ -10315,6 +10727,389 @@ mod tests {
             });
             assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
         }
+    }
+
+    // ---- the server's sync (HDIR-373) ----
+
+    fn is_sync(c: &str) -> bool {
+        c.starts_with("command -v sync")
+    }
+
+    /// What was asked of the server, in order.
+    fn steps(f: &FakeCmd) -> Vec<&'static str> {
+        let log = f.log.lock().unwrap().clone();
+        log.iter()
+            .filter_map(|a| {
+                if a[0] == "pipe" {
+                    return Some("send");
+                }
+                let c = remote_cmd(a)?;
+                Some(if is_sync(c) {
+                    "sync"
+                } else if c.ends_with("|| exit 46") {
+                    "place"
+                } else if c.contains("mktemp -d .hdir-del.") {
+                    "quarantine"
+                } else if c.starts_with("rm -rf -- '/dst/.hdir-xfer.") {
+                    "unstage"
+                } else {
+                    return None;
+                })
+            })
+            .collect()
+    }
+
+    /// A receiving server: `there` exists from the start, anything else once
+    /// it is placed. `on_sync` answers the sync.
+    fn receiver(
+        there: &[&str],
+        on_sync: impl Fn() -> CmdOutput + Send + Sync + 'static,
+    ) -> Arc<FakeCmd> {
+        let there: Mutex<Vec<String>> = Mutex::new(there.iter().map(|s| s.to_string()).collect());
+        FakeCmd::new(move |a| {
+            if a[0] == "pipe" {
+                return fake_scp(a);
+            }
+            let c = remote_cmd(a).unwrap_or_default();
+            if is_sync(c) {
+                return on_sync();
+            }
+            if c.ends_with("|| exit 46") {
+                let mut there = there.lock().unwrap();
+                for n in ["a", "b", "c", "d", "e"] {
+                    if c.contains(&format!("'/dst/{n}'")) {
+                        there.push(format!("/dst/{n}"));
+                    }
+                }
+                return code(0);
+            }
+            if let Some(path) = quoted_after(c, "if [ -L '") {
+                return code(if there.lock().unwrap().iter().any(|p| p == path) {
+                    IS_OTHER
+                } else {
+                    NOT_THERE
+                });
+            }
+            answer(c, &[], &[], "")
+        })
+    }
+
+    /// Local files `names`, sent to `f`; the trash they would go to.
+    fn sending(
+        kind: JobKind,
+        names: &[&str],
+        f: &Arc<FakeCmd>,
+    ) -> (tempfile::TempDir, TransferSpec, Arc<FakeTrash>) {
+        let t = tempfile::tempdir().unwrap();
+        for n in names {
+            fs::write(t.path().join(n), "x").unwrap();
+        }
+        let trash = Arc::new(FakeTrash::new());
+        let mut s = spec(
+            kind,
+            Side::Local,
+            t.path(),
+            names,
+            Side::Remote(session(Arc::clone(f))),
+            &p("/dst"),
+        );
+        s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+        (t, s, trash)
+    }
+
+    fn overwriting() -> Ctl {
+        Ctl::answering(&[ConflictAnswer::OverwriteAll])
+    }
+
+    #[test]
+    fn an_uploaded_file_is_synced_before_it_replaces_the_old_one() {
+        let f = receiver(&["/dst/a"], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!(
+            (&r.outcome, r.copied, r.overwritten),
+            (&OpOutcome::Done, 1, 1)
+        );
+        assert_eq!(steps(&f), ["send", "sync", "place"]);
+    }
+
+    #[test]
+    fn many_replaced_files_share_one_sync_and_new_ones_need_none() {
+        let f = receiver(&["/dst/a", "/dst/b", "/dst/c"], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a", "b", "c", "d"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((r.copied, r.overwritten), (4, 3));
+        assert_eq!(
+            steps(&f),
+            [
+                "send", "send", "send", "send", "place", "sync", "place", "place", "place"
+            ]
+        );
+        let f = receiver(&[], || ok(""));
+        let (_t, s, _) = sending(JobKind::Copy, &["a", "b"], &f);
+        assert_eq!(run(&s, &mut Ctl::new()).copied, 2);
+        assert_eq!(steps(&f), ["send", "place", "send", "place"]);
+    }
+
+    #[test]
+    fn a_move_to_a_server_syncs_once_before_the_sources_go() {
+        let at_sync = Arc::new(Mutex::new(Vec::new()));
+        let trash_then: Arc<Mutex<Option<Arc<FakeTrash>>>> = Arc::default();
+        let (seen, of) = (Arc::clone(&at_sync), Arc::clone(&trash_then));
+        let f = receiver(&[], move || {
+            let trash = of.lock().unwrap().clone().unwrap();
+            seen.lock()
+                .unwrap()
+                .push(trash.trashed.lock().unwrap().len());
+            ok("")
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b", "c"], &f);
+        *trash_then.lock().unwrap() = Some(Arc::clone(&trash));
+        let r = run(&s, &mut Ctl::new());
+        assert_eq!(
+            (&r.outcome, r.copied),
+            (&OpOutcome::Done, 3),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(
+            steps(&f),
+            ["send", "place", "send", "place", "send", "place", "sync"]
+        );
+        assert_eq!(*at_sync.lock().unwrap(), [0], "nothing trashed before");
+        assert_eq!(trash.trashed.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_move_that_replaces_syncs_before_the_rename_and_before_the_delete() {
+        let f = receiver(&["/dst/a"], || ok(""));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        assert_eq!(run(&s, &mut overwriting()).copied, 1);
+        assert_eq!(steps(&f), ["send", "sync", "place", "sync"]);
+        assert_eq!(trash.trashed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_move_syncs_once_per_batch() {
+        let f = receiver(&[], || ok(""));
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b", "c", "d", "e"], &f);
+        let disk = Arc::new(crate::fs_ops::flush_tests::Recorder {
+            batch: 2,
+            ..Default::default()
+        });
+        let r = crate::durable::with_disk(disk, || run(&s, &mut Ctl::new()));
+        assert_eq!(r.copied, 5, "{:?}", r.warnings);
+        assert_eq!(steps(&f).iter().filter(|s| **s == "sync").count(), 3);
+        assert_eq!(trash.trashed.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_sources_of_a_move() {
+        let f = receiver(&[], || fail(1, "sync: error syncing: I/O error"));
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(
+            matches!(&r.outcome, OpOutcome::Failed(m) if m.contains("I/O error")),
+            "{:?}",
+            r.outcome
+        );
+        assert_eq!((r.copied, r.partial, r.not_on_disk), (0, 2, true));
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        let kept = |w: &&String| {
+            w.contains("may not be on the disk") || w.contains("디스크에 다 써졌는지")
+        };
+        assert_eq!(
+            r.warnings.iter().filter(kept).count(),
+            2,
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_old_file_on_the_server() {
+        let f = receiver(&["/dst/a"], || fail(1, "I/O error"));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+        assert_eq!((r.copied, r.overwritten, r.skipped), (0, 0, 1));
+        assert_eq!(steps(&f), ["send", "sync", "unstage"]);
+        assert!(trash.trashed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn esc_during_the_sync_keeps_old_files_and_sources() {
+        for there in [vec![], vec!["/dst/a"]] {
+            let mut ctl = overwriting();
+            let cancel = Arc::clone(&ctl.cancel);
+            let f = receiver(&there, move || {
+                cancel.store(true, Ordering::SeqCst);
+                CmdOutput {
+                    code: None,
+                    stdout: vec![],
+                    stderr: cancelled_msg().into(),
+                }
+            });
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            let r = run(&s, &mut ctl);
+            assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?}", r.warnings);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            let done = steps(&f);
+            assert_eq!(done.iter().filter(|s| **s == "sync").count(), 1);
+            if !there.is_empty() {
+                assert!(!done.contains(&"place"), "{done:?}");
+                assert!(done.contains(&"unstage"), "{done:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sync_that_runs_out_of_time_keeps_the_source() {
+        let f = receiver(&[], || CmdOutput {
+            code: None,
+            stdout: vec![],
+            stderr: crate::session::timeout_msg().into(),
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+        assert!(trash.trashed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_connection_lost_at_the_sync_is_asked_nothing_more() {
+        for there in [vec![], vec!["/dst/a"]] {
+            let f = receiver(&there, || code(255));
+            let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+            let r = run(&s, &mut overwriting());
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{:?}", r.outcome);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            let done = steps(&f);
+            assert_eq!(done.last(), Some(&"sync"), "{done:?}");
+            if !there.is_empty() {
+                let left = r.warnings.iter().filter(|w| w.contains(STAGE)).count();
+                assert_eq!(left, 1, "{:?}", r.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_loses_the_server_says_nothing_about_sources() {
+        let f = receiver(&["/dst/a"], || code(255));
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert!(
+            matches!(&r.outcome, OpOutcome::Failed(m) if !m.contains("source") && !m.contains("원본")),
+            "{:?}",
+            r.outcome
+        );
+    }
+
+    #[test]
+    fn a_sync_cut_off_by_esc_leaves_a_move_not_known_to_be_on_the_disk() {
+        let mut ctl = Ctl::new();
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = receiver(&[], move || {
+            cancel.store(true, Ordering::SeqCst);
+            CmdOutput {
+                code: None,
+                stdout: vec![],
+                stderr: cancelled_msg().into(),
+            }
+        });
+        let (_t, s, _) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert!(r.not_on_disk);
+    }
+
+    fn no_sync_command() -> CmdOutput {
+        code(SYNC_MISSING)
+    }
+
+    #[test]
+    fn without_a_sync_command_an_upload_still_moves_and_says_so_once() {
+        let f = receiver(&["/dst/a"], no_sync_command);
+        let (_t, s, trash) = sending(JobKind::Move, &["a", "b"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 2));
+        assert_eq!(trash.trashed.lock().unwrap().len(), 2);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("sync"), "{:?}", r.warnings);
+        assert_eq!(steps(&f).iter().filter(|s| **s == "sync").count(), 1);
+        let f = receiver(&["/dst/a"], no_sync_command);
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut overwriting());
+        assert_eq!((r.copied, r.overwritten, r.warnings.len()), (1, 1, 1));
+    }
+
+    fn between(
+        kind: JobKind,
+        names: &[&str],
+        from: &Arc<FakeCmd>,
+        to: &Arc<FakeCmd>,
+    ) -> TransferSpec {
+        spec(
+            kind,
+            Side::Remote(session(Arc::clone(from))),
+            &p("/srv"),
+            names,
+            to_other(to),
+            &p("/dst"),
+        )
+    }
+
+    #[test]
+    fn a_move_between_servers_deletes_after_the_receiver_has_synced() {
+        for (sync, deletes) in [(0, true), (1, false), (SYNC_MISSING, false)] {
+            let from = host(&[], &[], "0\x000\x00");
+            let at_sync: Arc<Mutex<Vec<usize>>> = Arc::default();
+            let (seen, src) = (Arc::clone(&at_sync), Arc::clone(&from));
+            let to = receiver(&[], move || {
+                seen.lock()
+                    .unwrap()
+                    .push(steps(&src).iter().filter(|s| **s == "quarantine").count());
+                code(sync)
+            });
+            let r = run(
+                &between(JobKind::Move, &["a", "b"], &from, &to),
+                &mut Ctl::new(),
+            );
+            assert_eq!(*at_sync.lock().unwrap(), [0], "{sync}");
+            let gone = steps(&from).iter().filter(|s| **s == "quarantine").count();
+            assert_eq!(gone, if deletes { 2 } else { 0 }, "{sync} {:?}", r.warnings);
+            assert_eq!(steps(&from).iter().filter(|s| **s == "sync").count(), 0);
+            if sync == SYNC_MISSING {
+                assert_eq!((&r.outcome, r.partial), (&OpOutcome::Done, 2));
+                assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+                assert!(r.warnings[0].contains("sync"), "{:?}", r.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sync_command_takes_any_folder_name() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("-a b '한글' \"q\" $x\nz");
+        fs::create_dir(&dir).unwrap();
+        let q = b(&dir);
+        // the real one of this machine
+        assert!(sh(&sync_cmd(&q)).status.success());
+        let run = |sync: &str| {
+            let out = sh(&cat(&[sync.as_bytes(), b"; ", &sync_cmd(&q)]));
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
+        };
+        // GNU coreutils: the one file system
+        let gnu = "sync() { if [ \"$1\" = --help ]; then echo '  -f, --file-system'; \
+                   else printf '%s|' \"$@\"; fi; }";
+        assert_eq!(run(gnu), (Some(0), format!("-f|--|{}|", dir.display())));
+        // busybox, macOS, old coreutils: everything
+        let plain = "sync() { if [ \"$1\" != --help ]; then echo \"all $#\"; fi; }";
+        assert_eq!(run(plain), (Some(0), "all 0\n".into()));
+        // a failure is not hidden by a second, plain one
+        let failing = "sync() { if [ \"$1\" = --help ]; then echo --file-system; \
+                       elif [ $# = 0 ]; then return 0; else return 1; fi; }";
+        assert_eq!(run(failing).0, Some(1));
+        assert_eq!(run("PATH=/nonexistent").0, Some(SYNC_MISSING));
     }
 }
 
