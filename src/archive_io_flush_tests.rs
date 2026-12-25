@@ -313,5 +313,24 @@ fn many_empty_folders_are_flushed_on_the_way() {
     assert_eq!(report.outcome, OpOutcome::Done, "{report:?}");
     let lines = r.lines();
     let settles = lines.iter().filter(|l| l.starts_with("settle")).count();
-    assert!(settles > 1, "{lines:?}");
+    let top = dest.join("d");
+    let mut made = vec![top.clone()];
+    made.extend((0..9).map(|n| top.join(n.to_string())));
+    assert_eq!(settles, flushes_for(&made, 4), "{lines:?}");
+}
+
+/// Flushes a cap of `within` asks for, from the folders made: each is held
+/// with the one it is in.
+fn flushes_for(folders: &[PathBuf], within: usize) -> usize {
+    let mut held = std::collections::BTreeSet::new();
+    let mut flushes = 0;
+    for f in folders {
+        held.extend([f.parent().unwrap().to_path_buf(), f.clone()]);
+        if held.len() >= within {
+            flushes += 1;
+            held.clear();
+        }
+    }
+    // and the last one at the end
+    flushes + 1
 }

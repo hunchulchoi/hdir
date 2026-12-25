@@ -37,6 +37,8 @@ pub trait OpControl {
     fn on_line(&mut self, _mark: Mark, _path: &Path) {}
     /// What was copied is being made permanent (`true`), or is (`false`).
     fn on_flushing(&mut self, _on: bool) {}
+    /// Sources on a server are being deleted, the `n`th of `of`; `None`: done.
+    fn on_deleting(&mut self, _progress: Option<(usize, usize)>) {}
     fn is_cancelled(&self) -> bool;
     fn on_conflict(&mut self, dest: &Path) -> ConflictAction;
 }
