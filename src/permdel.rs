@@ -2027,6 +2027,22 @@ mod tests {
         assert_eq!(protected(Path::new("/data/other"), &h), None);
     }
 
+    /// What [`delete_all`] asks of every item, for a root: nothing is deleted
+    /// by asking, whatever the answer. (That it does ask:
+    /// `one_protected_item_refuses_the_whole_batch`.)
+    #[test]
+    fn a_root_is_refused_where_a_delete_asks() {
+        let roots: &[&str] = match cfg!(windows) {
+            true => &["/", r"C:\", r"\\?\C:\"],
+            false => &["/", "//", "/."],
+        };
+        for root in roots {
+            let why = never(Path::new(root), &[], &[], (&[], &[]), &Probe::real());
+            let root_rule = Refusal::Root.message();
+            assert_eq!(why.as_deref(), Some(&*root_rule), "{root}");
+        }
+    }
+
     #[test]
     fn no_home_to_compare_with_still_refuses_a_root() {
         assert_eq!(protected(Path::new("/"), &[]), Some(Refusal::Root));

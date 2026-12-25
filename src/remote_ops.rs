@@ -1179,10 +1179,11 @@ mod tests {
             assert!(std::fs::symlink_metadata(work.join(n)).is_err(), "{n:?}");
         }
         assert!(work.join("survivor").exists(), "glob name did not expand");
-        // "/" as cwd: the target is /name, never "//" or "/" itself (the
-        // checks alone, which delete nothing)
+        // "/" as cwd: the target is /name, not //name, and "/" itself is
+        // refused (the checks alone, which delete nothing)
         let first = std::os::unix::ffi::OsStrExt::as_bytes(work.iter().nth(1).unwrap());
-        for (name, code) in [(&b"not-here-zz"[..], 0), (first, DELETE_PROTECTED)] {
+        let refused = DELETE_PROTECTED;
+        for (name, code) in [(&b"not-here-zz"[..], 0), (first, refused), (b"", refused)] {
             let out = s.exec(&crate::remote::delete_check_cmd(b"/", &[name]));
             assert_eq!(out.unwrap().code, Some(code), "{name:?}");
         }

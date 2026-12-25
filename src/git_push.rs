@@ -1354,6 +1354,7 @@ mod tests {
         git(d, &["config", "transfer.credentialsInUrl", "die"]);
         // (git before 2.37 does not know that, and refuses nothing)
         let asked = std::process::Command::new("git")
+            .envs(alone())
             .arg("-C")
             .arg(d)
             .args(["remote", "get-url", "--push", "--all", "--", "r0"])
