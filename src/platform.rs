@@ -4401,7 +4401,6 @@ mod remove_empty_dir_tests {
         assert!(!d.exists());
     }
 
-    // not as root, who reads any folder
     #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_that_cannot_be_read_is_not_removed() {
@@ -4411,6 +4410,11 @@ mod remove_empty_dir_tests {
         fs::create_dir(&d).unwrap();
         let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
         mode(0o000);
+        if fs::read_dir(&d).is_ok() {
+            mode(0o755);
+            eprintln!("SKIPPED: the folder is readable all the same (root)");
+            return;
+        }
         let e = remove_empty_dir(&d).unwrap_err();
         mode(0o755);
         assert_eq!(e.kind(), ErrorKind::DirectoryNotEmpty);

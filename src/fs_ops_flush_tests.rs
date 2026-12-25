@@ -840,10 +840,28 @@ fn a_system_file_with_an_unconfirmed_copy_gets_the_normal_text() {
     });
     let said = r.warnings.join("\n");
     assert!(!said.contains("system files"), "{said}");
+    let named = Path::new("d").join(".DS_Store");
+    let want = format!("1 with an unconfirmed copy: {}", named.display());
     assert!(
-        said.contains("1 with an unconfirmed copy: d") && !said.contains("since the copy"),
+        said.contains(&want) && !said.contains("since the copy"),
         "{said}"
     );
+}
+
+#[test]
+fn a_source_that_went_away_meanwhile_is_not_said_to_be_left() {
+    let t = tempdir().unwrap();
+    let src = t.path().join("d");
+    for failed in [false, true] {
+        let left = Stayed {
+            failed,
+            ..Stayed::default()
+        };
+        let ko = with_lang(Lang::Ko, || left.warning(&src));
+        assert!(ko.ends_with("d: 원본이 그사이 사라짐"), "{ko}");
+        let en = with_lang(Lang::En, || left.warning(&src));
+        assert!(en.ends_with("d: the source went away meanwhile"), "{en}");
+    }
 }
 
 #[test]
@@ -922,6 +940,10 @@ fn a_folder_that_cannot_be_looked_into_is_not_called_new() {
             fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
         })
     });
+    if !src.join("sub").exists() {
+        eprintln!("SKIPPED: root looks into any folder");
+        return;
+    }
     fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
     let said = r.warnings.join("\n");
     assert!(said.contains("could not be deleted"), "{said}");

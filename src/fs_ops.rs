@@ -358,12 +358,18 @@ impl Stayed {
     fn warning(&self, src: &Path) -> String {
         let folder = is_real_dir(src);
         let src = crate::platform::shown(src);
+        if self.all.count == 0 {
+            return crate::tr!(
+                "{src}: 원본이 그사이 사라짐",
+                "{src}: the source went away meanwhile"
+            );
+        }
         if folder && self.only_system_files() {
             let count = self.all.count;
             let names = self.all.list(Named::NAMES);
             return crate::tr!(
                 "{src}: 시스템이 만든 파일만 원본에 남김 (나머지는 옮김), {count}개: {names}",
-                "{src}: only system files are left in the source (the rest has been moved), {count}: {names}"
+                "{src}: only system files are left in the source (the rest has been moved), {count} item(s): {names}"
             );
         }
         let what = self.said();
