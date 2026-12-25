@@ -1298,6 +1298,8 @@ pub struct Placing<'a> {
     pub keep_old: bool,
     /// Replace only this: the [`identity_cmd`] answer and the name.
     pub approved: Option<(&'a [u8], &'a [u8])>,
+    /// Its [`ctime_cmd`] answer then; `None`: it could not be read.
+    pub approved_ctime: Option<&'a [u8]>,
     /// Tell, however it ends, what is at the target then: its inode and
     /// ctime, ended by a NUL ([`parse_identity`]).
     pub stamp: bool,
@@ -1332,6 +1334,18 @@ pub fn placing_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], how: &Pl
             &identity_cmd(os, parent_of(to), name),
             b" ); [ \"$i\" = ",
             &sh_quote(approved),
+            format!(" ] || exit {CHANGED_SINCE}; ").as_bytes(),
+        ]);
+    }
+    if let Some(ctime) = how.approved_ctime {
+        cmd = cat(&[
+            &cmd,
+            b"[ \"$(",
+            ctime_cmd(os),
+            b" -- ",
+            &sh_quote(to),
+            b" 2>/dev/null)\" = ",
+            &sh_quote(ctime),
             format!(" ] || exit {CHANGED_SINCE}; ").as_bytes(),
         ]);
     }
@@ -1414,6 +1428,27 @@ pub fn parse_recheck(stdout: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
     let (id, ctime) = (told(parts.next()?)?, told(parts.next()?)?);
     let count = std::str::from_utf8(parts.next()?).ok()?;
     Some((id, ctime, count.trim().parse().ok()?))
+}
+
+/// What the user is asked to replace: [`identity_cmd`], then [`ctime_cmd`]
+/// (which catches a rewrite that put size and modification time back).
+pub fn approval_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"( ",
+        &identity_cmd(os, dir, name),
+        b" ) || exit 1; printf '\\0'; ",
+        ctime_cmd(os),
+        b" -- ",
+        &sh_quote(&cat(&[&into_dir(dir), name])),
+        b" 2>/dev/null; true",
+    ])
+}
+
+/// The identity, and the ctime where it could be read.
+pub fn parse_approval(stdout: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut parts = stdout.split(|&c| c == 0);
+    let id = told(parts.next()?)?;
+    Some((id, parts.next().and_then(told)))
 }
 
 /// Ask a server for the [`identity_cmd`] of `dir/name`; Esc stops it.
@@ -3146,7 +3181,7 @@ struct Staged<'a> {
     on_host_move: bool,
     src_is_dir: bool,
     /// [`identity_cmd`] of what a server replaces, as the user agreed to it.
-    approved: Option<Vec<u8>>,
+    approved: Option<(Vec<u8>, Option<Vec<u8>>)>,
     /// [`stamp`] of a move's source before it was sent.
     before: Option<Option<String>>,
     /// Something there was shut off from other users here (Windows).
@@ -3252,7 +3287,11 @@ fn item<'a>(
             // what the user is about to agree to
             if let Some(s) = spec.dst.session() {
                 let (dir, name) = (b(&spec.dest_dir), os_bytes(name));
-                approved = identity_of(s, &dir, &name, ctl.cancel_flag());
+                approved = s
+                    .exec_cancellable(&approval_cmd(&s.os, &dir, &name), ctl.cancel_flag())
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+                    .and_then(|o| parse_approval(&o.stdout));
                 if ctl.is_cancelled() {
                     return Step::Stop(OpOutcome::Cancelled);
                 }
@@ -3545,10 +3584,12 @@ fn finish_item<'a>(
     {
         identity = identity_of(s, p, &raw, ctl.cancel_flag());
     }
+    let agreed = approved.as_ref().filter(|_| deferred);
     let how = Placing {
         replace: overwrite,
         keep_old: deferred,
-        approved: approved.as_deref().filter(|_| deferred).map(|a| (a, &*raw)),
+        approved: agreed.map(|(id, _)| (id.as_slice(), &*raw)),
+        approved_ctime: agreed.and_then(|(_, ctime)| ctime.as_deref()),
         stamp: identity.is_some(),
     };
     let mut id = None;
@@ -4884,7 +4925,7 @@ fn settle_server<'a>(
             _ => {}
         }
         let aside = std::mem::take(&mut server.aside);
-        remove_old(dst, &spec.dest_dir, aside, &synced, r);
+        remove_old(dst, &spec.dest_dir, aside, &synced, ctl, r);
         delete_sent(spec, server, std::mem::take(waiting), synced, ctl, r);
     }
     if ctl.is_cancelled() && r.outcome == OpOutcome::Done {
@@ -4909,6 +4950,9 @@ fn settle_server<'a>(
     }
 }
 
+/// How long removing what was replaced may take.
+const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Remove the stages in `dir` that hold what was replaced, once the renames
 /// are on the disk (or the server has no `sync`, as before). Otherwise they
 /// stay, told in one line.
@@ -4917,13 +4961,23 @@ fn remove_old(
     dir: &Path,
     stages: Vec<Vec<u8>>,
     synced: &Synced,
+    ctl: &mut dyn TransferCtl,
     r: &mut OpReport,
 ) {
     let refs: Vec<&[u8]> = stages.iter().map(Vec::as_slice).collect();
     let safe = matches!(synced, Synced::Yes | Synced::NoCommand);
     let mut left = 0;
     for run in crate::remote::batches(&refs, unstage_all_cmd) {
-        let gone = safe && matches!(dst.exec(&unstage_all_cmd(&run)), Ok(o) if o.code == Some(0));
+        // after Esc nothing more is removed
+        let gone = safe && !ctl.is_cancelled() && {
+            let cmd = unstage_all_cmd(&run);
+            let out = dst.exec_with_stdin(&cmd, b"", REMOVE_TIMEOUT, ctl.cancel_flag());
+            let code = out.ok().and_then(|o| o.code);
+            if code == Some(255) {
+                dst.set_alive(false);
+            }
+            code == Some(0)
+        };
         if !gone {
             left += run.len();
         }
@@ -4997,9 +5051,14 @@ fn delete_sent(
             ))
         } else {
             let cmd = recheck_cmd(&dst.os, &b(&spec.dest_dir), &os_bytes(&w.name));
-            let now = dst
-                .exec_cancellable(&cmd, ctl.cancel_flag())
-                .ok()
+            let out = dst.exec_cancellable(&cmd, ctl.cancel_flag()).ok();
+            // what the server said, a folder it may not read above all
+            let why = out
+                .as_ref()
+                .map(|o| first_line(&o.stderr, ""))
+                .filter(|w| !w.is_empty())
+                .map_or_else(String::new, |w| format!(" ({w})"));
+            let now = out
                 .filter(|o| o.code == Some(0))
                 .and_then(|o| parse_recheck(&o.stdout));
             match now {
@@ -5008,8 +5067,8 @@ fn delete_sent(
                     "Cancelled. Copied, source kept: {name}"
                 )),
                 None => Step::Partial(crate::tr!(
-                    "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}",
-                    "Source kept: what was received could not be checked: {name}"
+                    "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}{why}",
+                    "Source kept: what was received could not be checked: {name}{why}"
                 )),
                 Some((id, ctime, count))
                     if Some(count) != w.count
@@ -11960,7 +12019,9 @@ mod tests {
 
     /// An identity query on its own, of something under `dir`.
     fn asks_identity(c: &str, dir: &str) -> bool {
-        c.starts_with(&format!("cd -- '{dir}' ")) && c.contains("printf 'l '")
+        c.trim_start_matches("( ")
+            .starts_with(&format!("cd -- '{dir}' "))
+            && c.contains("printf 'l '")
     }
 
     #[test]
@@ -12109,6 +12170,144 @@ mod tests {
         assert_eq!(sh(&cmd).stdout, before.stdout);
         fs::write(&file, "three").unwrap();
         assert_ne!(sh(&cmd).stdout, before.stdout);
+    }
+
+    // ---- third review (HDIR-373) ----
+
+    #[test]
+    fn the_approved_ctime_is_checked_before_the_rename() {
+        let f = instead(receiver(&["/dst/a"], || ok("")), |c| {
+            asks_identity(c, "/dst").then(|| ok("7 1\n\x009 c\n"))
+        });
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        run(&s, &mut overwriting());
+        let cmds = f.remote_cmds();
+        let placed = cmds.iter().find(|c| c.ends_with("|| exit 46")).unwrap();
+        assert!(placed.contains("= '9 c' ] || exit 55"), "{placed}");
+    }
+
+    #[test]
+    fn a_rewrite_in_place_after_the_approval_is_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let os = crate::testutil::local_os();
+        let dest = private_dir(t.path(), "dest");
+        let name = "-한글 it's \"q\"";
+        let at = dest.join(name);
+        fs::write(&at, "old").unwrap();
+        let (dir, stage, sp) = stage_in(&dest);
+        fs::write(sp.join(name), "new").unwrap();
+        let n = name.as_bytes();
+        let asked = sh(&approval_cmd(&os, &dir, n));
+        assert!(asked.status.success(), "{asked:?}");
+        let (approved, ctime) = parse_approval(&asked.stdout).expect("told");
+        // the same size, and the modification time put back
+        let was = fs::metadata(&at).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&at, "OLD").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        let from = cat(&[&stage, b"/", n]);
+        let to = cat(&[&dir, b"/", n]);
+        let how = Placing {
+            replace: true,
+            approved: Some((&approved, n)),
+            approved_ctime: ctime.as_deref(),
+            ..Placing::default()
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        assert_eq!(sh(&cmd).status.code(), Some(CHANGED_SINCE));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "OLD");
+        // no ctime to be had when asked: the identity alone decides
+        let how = Placing {
+            approved_ctime: None,
+            ..how
+        };
+        let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        assert_eq!(sh(&cmd).status.code(), Some(0));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "new");
+    }
+
+    /// Copy over two files on a server without `mv -T`, with what was
+    /// replaced left in the stages; `on_sync` sees each sync.
+    fn bsd_overwrite(
+        ctl: &mut Ctl,
+        on_sync: impl Fn(usize) -> CmdOutput + Send + Sync + 'static,
+        kept: bool,
+    ) -> (Arc<Timed>, OpReport) {
+        let syncs = std::sync::atomic::AtomicUsize::new(0);
+        let inner = receiver(&["/dst/a", "/dst/b"], move || {
+            on_sync(syncs.fetch_add(1, Ordering::SeqCst))
+        });
+        let f = instead(inner, move |c| {
+            (kept && c.ends_with("|| exit 46")).then(|| code(OLD_KEPT))
+        });
+        let timed = Arc::new(Timed {
+            inner: f,
+            esc: Arc::default(),
+            given: Mutex::default(),
+        });
+        let (_t, mut s, _) = sending(JobKind::Copy, &["a", "b"], &timed.inner);
+        s.dst = Side::Remote(Arc::new(RemoteSession::new(
+            "mac".into(),
+            crate::remote::SshTarget {
+                host: "prod-web".into(),
+                port: None,
+                control_path: p("/tmp/hdir-1/cm-%C"),
+            },
+            RemoteOs::Bsd,
+            crate::remote::ScpMode::Sftp,
+            Arc::clone(&timed) as Arc<dyn crate::session::Cmd>,
+        )));
+        let r = run(&s, ctl);
+        (timed, r)
+    }
+
+    #[test]
+    fn removing_the_replaced_files_has_a_limit_and_hears_esc() {
+        let (timed, r) = bsd_overwrite(&mut overwriting(), |_| ok(""), true);
+        assert_eq!(r.overwritten, 2, "{:?}", r.warnings);
+        // two syncs, then the removal
+        let given = timed.given.lock().unwrap().clone();
+        assert_eq!(given, [(600, false), (600, false), (30, false)]);
+        // Esc at the sync of the renames: nothing is removed, and told
+        let mut ctl = overwriting();
+        let cancel = Arc::clone(&ctl.cancel);
+        let (timed, r) = bsd_overwrite(
+            &mut ctl,
+            move |n| {
+                if n == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                ok("")
+            },
+            true,
+        );
+        assert!(!steps(&timed.inner).contains(&"unstage"));
+        let left: Vec<_> = r.warnings.iter().filter(|w| w.contains("/dst")).collect();
+        assert_eq!(left.len(), 1, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn a_recheck_that_fails_names_why() {
+        let f = registered(instead(receiver(&[], || ok("")), |c| {
+            if c.contains("| wc -c") && c.contains("printf 'l '") {
+                Some(fail(1, "find: './d/x': Permission denied\n"))
+            } else {
+                asks_identity(c, STAGE).then(|| ok("7 1\n"))
+            }
+        }));
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut Ctl::new());
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        assert!(
+            r.warnings[0].contains("Permission denied"),
+            "{:?}",
+            r.warnings
+        );
     }
 }
 
