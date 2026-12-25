@@ -140,7 +140,7 @@ impl App {
         }
         // quitting is not blocked (`q` only closes the box)
         let context = self.dispatch_context().unwrap_or(Context::Panel);
-        crate::fail_box::closes(key)
+        self.fail_box.owns(key)
             || !matches!(
                 self.settings.keymap.lookup(context, key),
                 Some(Action::Quit | Action::QuitNoCd)

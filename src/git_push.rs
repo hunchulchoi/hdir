@@ -497,9 +497,11 @@ fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
 }
 
 /// Did git or ssh end as it could not ask? They say so in English here. (Not
-/// a server whose key changed: that is a warning to read, not a question.)
+/// a server whose key changed or was revoked: that is a warning to read, not
+/// a question.)
 pub(crate) fn wants_an_answer(said: &str) -> bool {
     !said.contains("HOST IDENTIFICATION HAS CHANGED")
+        && !said.contains("REVOKED HOST KEY")
         && [
             "could not read Username",
             "could not read Password",

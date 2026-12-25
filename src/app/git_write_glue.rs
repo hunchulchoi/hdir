@@ -891,7 +891,8 @@ impl App {
             let unanswered = alone && git_push::wants_an_answer(&said.join("\n"));
             let mut failure = crate::fail_box::Failure::new(title, &status, said);
             if unanswered {
-                let at = top.display();
+                // (a long one would leave no room for what git said)
+                let at = crate::dialog::middle(&top.display().to_string(), 60);
                 failure.note = Some(crate::tr!(
                     "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 여기서는 답할 수 없으니 이 폴더의 터미널에서 git으로 하세요: {at}",
                     "It seems to need a password, or a yes to a new server. That cannot be answered here: use git in a terminal in {at}"

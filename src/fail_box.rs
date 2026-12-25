@@ -242,6 +242,11 @@ impl FailBox {
         true
     }
 
+    /// Is `key` the front box's own, whatever it is bound to?
+    pub fn owns(&self, key: &KeyEvent) -> bool {
+        closes(key) || opens(key) && self.queue.front().is_some_and(|f| f.terminal.is_some())
+    }
+
     /// The folder, after [`key`](Self::key) closed a box with `t`.
     pub fn wants_terminal(&mut self) -> Option<PathBuf> {
         self.terminal.take()
@@ -302,13 +307,18 @@ impl FailBox {
         let above = self.scroll > 0;
         let below = self.scroll + view < body.len();
 
+        // (it has to fit between the corners, with the marks)
+        let tight = f.terminal.is_some() && usize::from(width) < 54;
         let mut hint = String::from(" ");
         if f.terminal.is_some() {
-            hint += crate::i18n::t("t: 터미널 열기 · ", "t: open terminal · ");
+            hint += match tight {
+                true => crate::i18n::t("t: 터미널 · ", "t: terminal · "),
+                false => crate::i18n::t("t: 터미널 열기 · ", "t: open terminal · "),
+            };
         }
         hint += crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close");
         if above || below {
-            hint.push_str(crate::i18n::t(" · ↑↓/PgDn ", " · ↑↓/PgDn "));
+            hint.push_str(if tight { " " } else { " · ↑↓/PgDn " });
             if above {
                 hint.push('▲');
             }
@@ -505,6 +515,59 @@ mod tests {
             let all = screen(&mut b, 40, 12).join("\n");
             assert!(all.contains("Enter/Esc: close"), "{all}");
         });
+    }
+
+    fn with_terminal() -> Failure {
+        let mut f = delete_failure();
+        f.terminal = Some("there".into());
+        f
+    }
+
+    #[test]
+    fn t_closes_only_the_front_box_and_wants_its_terminal() {
+        let t = press(KeyCode::Char('t'));
+        let mut b = one(with_terminal());
+        b.push(delete_failure(), Instant::now());
+        let mut now = Instant::now() + SETTLE * 9;
+        // not drawn yet; no room to draw it
+        assert!(!b.key(&t, now, SETTLE));
+        screen(&mut b, 7, 2);
+        now += SETTLE * 9;
+        assert!(!b.key(&t, now, SETTLE));
+        screen(&mut b, 60, 20);
+        // (it was drawn at the time of the clock)
+        now = b.since.unwrap() + SETTLE / 2;
+        assert!(!b.key(&t, now, SETTLE), "too early");
+        now += SETTLE * 9;
+        let mut held = t;
+        held.kind = KeyEventKind::Repeat;
+        assert!(!b.key(&held, now, SETTLE));
+        assert_eq!(b.wants_terminal(), None);
+        now += SETTLE * 9;
+        assert!(b.owns(&t) && b.key(&t, now, SETTLE));
+        assert_eq!(b.wants_terminal(), Some("there".into()));
+        assert_eq!(b.wants_terminal(), None);
+        // the next has none
+        screen(&mut b, 60, 20);
+        now += SETTLE * 9;
+        assert!(!b.owns(&t) && !b.key(&t, now, SETTLE));
+        assert!(b.key(&press(KeyCode::Enter), now + SETTLE * 9, SETTLE));
+        assert_eq!(b.wants_terminal(), None);
+    }
+
+    #[test]
+    fn a_narrow_box_with_a_terminal_keeps_the_scroll_marks() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let mut b = one(with_terminal());
+                screen(&mut b, 40, 12);
+                b.key(&press(KeyCode::Down), Instant::now(), SETTLE);
+                let all = screen(&mut b, 40, 12).join("\n");
+                for text in ["t: ", "Enter/Esc: ", "▲▼"] {
+                    assert!(all.contains(text), "no {text:?} in\n{all}");
+                }
+            });
+        }
     }
 
     #[test]
