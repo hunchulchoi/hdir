@@ -86,6 +86,16 @@ pub fn arrange_in(dir: &Path, names: Vec<OsString>) -> Vec<OsString> {
     arrange(names, &|n| look(&crate::platform::join_exact(dir, n)))
 }
 
+/// Whether `path` is a companion: what [`arrange`] leaves out, for a walk that
+/// takes one entry at a time. Only `._` names are looked at.
+pub fn is_companion(path: &Path) -> bool {
+    let Some(x) = path.file_name().and_then(owner) else {
+        return false;
+    };
+    look(path).is_some_and(|l| l.regular && l.refused && l.magic)
+        && std::fs::symlink_metadata(path.with_file_name(x)).is_ok()
+}
+
 /// Refuses what would replace the paired `._` file of `to`: on such a drive a
 /// new entry `to`, or one renamed to it, brings its own companion.
 pub fn spare(to: &Path) -> io::Result<()> {
@@ -234,6 +244,24 @@ pub fn with_look<T>(fake: Fake, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// A drive such as exFAT for [`with_look`]: every `._` file there is refuses
+/// its attributes, and one that begins with [`MAGIC`] is a companion.
+#[cfg(test)]
+pub fn exfat_look(path: &Path) -> Option<Look> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(Look {
+        regular: m.is_file(),
+        refused: true,
+        magic: std::fs::read(path).is_ok_and(|b| b.starts_with(&MAGIC)),
+    })
+}
+
+/// What [`exfat_look`] takes for a companion.
+#[cfg(test)]
+pub fn write_companion(path: PathBuf) {
+    std::fs::write(path, [&MAGIC[..], b"attrs"].concat()).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +353,28 @@ mod tests {
         });
         // an orphan needs no look either
         assert_eq!(*asked.borrow(), ["._x"]);
+    }
+
+    #[test]
+    fn is_companion_looks_at_dot_underscore_names_only() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["x", ".hidden"] {
+            std::fs::write(t.path().join(n), "x").unwrap();
+        }
+        write_companion(t.path().join("._x"));
+        write_companion(t.path().join("._gone"));
+        let never: Fake = |p| panic!("looked at {p:?}");
+        with_look(never, || {
+            for n in ["x", ".hidden", "._"] {
+                assert!(!is_companion(&t.path().join(n)), "{n}");
+            }
+        });
+        with_look(exfat_look, || {
+            assert!(is_companion(&t.path().join("._x")));
+            assert!(!is_companion(&t.path().join("._gone")), "an orphan");
+        });
+        // one that does not refuse its attributes, as on APFS
+        assert!(!is_companion(&t.path().join("._x")));
     }
 
     #[test]

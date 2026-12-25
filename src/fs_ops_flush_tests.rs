@@ -1414,6 +1414,69 @@ fn real_exfat_folders_with_tags_move_whole() {
     assert_eq!(text(src.join("lone")), "alone");
 }
 
+/// Comparing and packing a folder on real exFAT (HDIR-386).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and mounts a disk image with hdiutil"]
+fn real_exfat_compare_and_pack_leave_companions_out() {
+    use crate::archive::Kind;
+    use crate::platform::xattr_set_path;
+    use unicode_normalization::UnicodeNormalization;
+    let image = ExFat::new();
+    let apfs = tempdir().unwrap();
+    let (left, right) = (apfs.path().join("d"), image.mount().join("d"));
+    for d in [&left, &right] {
+        fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["한 'd'", "sub/g", "lone"] {
+            fs::write(d.join(f), "same").unwrap();
+        }
+        fs::write(d.join("._lone"), "my own text").unwrap();
+    }
+    for p in ["한 'd'", "sub", "sub/g"] {
+        xattr_set_path(&right.join(p), "user.tag", b"red").unwrap();
+    }
+    assert!(tree(&right).contains(&"._sub".to_string()), "no companion");
+
+    let opts = crate::dircmp_fs::Options {
+        hidden: true,
+        content: true,
+        ..Default::default()
+    };
+    let out = crate::dircmp_fs::run(
+        &left,
+        &right,
+        opts,
+        crate::dircmp::NameRule::platform(),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let one_sided: Vec<_> = (out.rows.iter())
+        .filter(|r| r.state != crate::dircmp::State::Same)
+        .filter(|r| r.rel().to_string_lossy().contains("._"))
+        .map(|r| r.rel().to_path_buf())
+        .collect();
+    assert!(one_sided.is_empty(), "{one_sided:?}");
+
+    let zipped = apfs.path().join("a.zip");
+    let cancel = AtomicBool::new(false);
+    let sources = [right.clone()];
+    let report =
+        crate::archive_io::create_archive(&zipped, &sources, Kind::Zip, false, &cancel, |_, _| {})
+            .unwrap()
+            .unwrap();
+    assert_eq!(report.skipped, 0);
+    let mut z = zip::ZipArchive::new(fs::File::open(&zipped).unwrap()).unwrap();
+    let mut names: Vec<String> = (0..z.len())
+        .map(|i| z.by_index(i).unwrap().name().unwrap().nfc().collect())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["d/", "d/._lone", "d/lone", "d/sub/", "d/sub/g", "d/한 'd'"]
+    );
+}
+
 /// Writing to real exFAT, which has neither a rename that never replaces nor
 /// hard links (HDIR-385): `cargo test --lib real_exfat -- --ignored`
 #[cfg(target_os = "macos")]

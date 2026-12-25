@@ -1563,6 +1563,10 @@ fn collect_pack_items(
             "Too many items to archive (max {MAX_ENTRIES})"
         ));
     }
+    // part of the file it is beside, not something of its own that was skipped
+    if crate::apple_double::is_companion(path) {
+        return Ok(true);
+    }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -3628,6 +3632,70 @@ mod tests {
                 );
                 assert_eq!(read("sub/a.txt.").as_deref(), Some("A-dot"), "{kind:?}");
             }
+        }
+    }
+
+    /// The names in an archive, in its order.
+    fn packed_names(path: &Path, kind: Kind) -> Vec<String> {
+        let f = std::fs::File::open(path).unwrap();
+        if kind == Kind::Zip {
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            return (0..z.len())
+                .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
+                .collect();
+        }
+        let mut t = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        (t.entries().unwrap())
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// On a drive such as exFAT ([`crate::apple_double`], HDIR-386).
+    #[test]
+    fn a_companion_is_neither_packed_nor_counted_as_skipped() {
+        use crate::apple_double::{exfat_look, with_look, write_companion};
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["한 글 it's", "mine", "sub/g"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        std::fs::write(d.join("._mine"), "my own text").unwrap();
+        for c in ["._한 글 it's", "._sub", "sub/._g", "._gone"] {
+            write_companion(d.join(c));
+        }
+        std::fs::write(t.path().join("top"), "x").unwrap();
+        write_companion(t.path().join("._top"));
+        write_companion(t.path().join("._d"));
+        // chosen together, as with "select all"
+        let sources = ["._d", "._top", "d", "top"].map(|n| t.path().join(n));
+        let out = tempfile::tempdir().unwrap();
+        for (file, kind) in [("a.zip", Kind::Zip), ("a.tar.gz", Kind::TarGz)] {
+            let dest = out.path().join(file);
+            let report = with_look(exfat_look, || {
+                let cancel = AtomicBool::new(false);
+                create_archive(&dest, &sources, kind, false, &cancel, |_, _| {})
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!((report.entries, report.skipped), (8, 0), "{kind:?}");
+            let names: Vec<String> = (packed_names(&dest, kind).iter())
+                .map(|n| n.trim_end_matches('/').to_string())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "d",
+                    "d/._gone",
+                    "d/._mine",
+                    "d/mine",
+                    "d/sub",
+                    "d/sub/g",
+                    "d/한 글 it's",
+                    "top"
+                ],
+                "{kind:?}"
+            );
         }
     }
 
