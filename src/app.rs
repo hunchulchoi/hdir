@@ -424,10 +424,13 @@ pub enum PendingAction {
     GitEdit(PathBuf),
     /// To stage or unstage with what was asked about: the order has the yes.
     GitWrite(Box<crate::git_do::Order>),
-    /// Push this; the question was made for a screen of this size.
+    /// Push this, or fetch it from another computer; the question was made for
+    /// a screen of this size.
     GitPush(Box<crate::git_do::Order>, (u16, u16)),
-    /// Push to one of these remotes: it is asked about next.
-    GitPushTo(Vec<String>),
+    /// Do it with one of these remotes.
+    GitRemote(Box<crate::git_do::Order>, Vec<String>),
+    /// Fetch, pull or push.
+    GitTalk,
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -800,6 +803,15 @@ fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// The title of the favorites window and its first row.
+fn favorites_title() -> &'static str {
+    crate::i18n::t("즐겨찾기", "Favorites")
+}
+
+fn favorites_add_row() -> String {
+    crate::i18n::t("+ 현재 폴더 추가", "+ Add current folder").into()
 }
 
 /// `left ⇄ right` for the F11 list: one line, each side cut at the front so
@@ -2328,9 +2340,10 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
-    /// Held once by each list reader (packages, Docker, services) still
-    /// alive, and once by an open services window, for the readers it starts
-    /// later. The windows are dropped before the count is read.
+    /// Held once by each list reader (packages, Docker, services, a
+    /// server's monitor) still alive, and once by an open services window or
+    /// server's monitor, for the readers it starts later. The windows are
+    /// dropped before the count is read.
     list_readers: Arc<()>,
     /// The longest quitting waits for those readers. A test sets its own, so
     /// that what it asserts does not race a loaded machine.
@@ -2752,6 +2765,10 @@ fn quit_report(report: &OpReport, kind: JobKind) -> (Vec<String>, bool) {
         clean = !matches!(report.outcome, OpOutcome::Failed(_))
             && report.partial == 0
             && crate::job::delete_counts(report).1 == 0;
+    }
+    // some sources are still where they were
+    if kind == JobKind::Move && report.partial > 0 {
+        clean = false;
     }
     if let OpOutcome::Failed(msg) = &report.outcome {
         clean = false;
@@ -3348,8 +3365,13 @@ impl App {
                     open.menu.cursor = cursor;
                 }
             }
+            // changed in place: its cursor and rows stay
             Some((MenuKind::Favorites, _)) => {
                 if let Some(open) = self.menu.as_mut() {
+                    open.menu.title = favorites_title().to_string();
+                    if let Some(add) = open.menu.items.first_mut() {
+                        *add = favorites_add_row();
+                    }
                     open.menu.hint = favorites;
                 }
             }
@@ -3472,8 +3494,7 @@ impl App {
     /// F11: "add the current folder", then the favorites with their
     /// numbers, labels and separators; the cursor on row `cursor`.
     fn open_favorites(&mut self, cursor: usize) {
-        let mut items =
-            vec![crate::i18n::t("+ 현재 폴더 추가", "+ Add current folder").to_string()];
+        let mut items = vec![favorites_add_row()];
         let mut notes = vec![String::new()];
         let mut rules = vec![false];
         for (i, e) in self.favorites.entries().iter().enumerate() {
@@ -3519,7 +3540,7 @@ impl App {
         }
         self.status = None;
         self.menu = Some(OpenMenu {
-            menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor)
+            menu: Menu::new(favorites_title(), items, cursor)
                 .keeping_end_after(2)
                 .with_notes(notes)
                 .with_rules(rules)
@@ -17037,7 +17058,7 @@ impl App {
         {
             result = DialogResult::Pending;
         }
-        // nor a push, on a screen that may no longer show where to
+        // nor a push or a fetch, on a screen that may no longer show where
         if result == DialogResult::Chosen(0)
             && let Some((_, PendingAction::GitPush(_, size))) = &self.dialog
             && (self.term_width < size.0 || self.term_height < size.1)
@@ -17453,17 +17474,49 @@ impl App {
             (PendingAction::GitPush(order, _), DialogResult::Chosen(0)) => {
                 self.start_git_write(*order)
             }
-            (PendingAction::GitPushTo(names), DialogResult::Chosen(i)) if i < names.len() => {
+            (PendingAction::GitRemote(mut order, names), DialogResult::Chosen(i))
+                if i < names.len() =>
+            {
                 let remote = names.into_iter().nth(i);
-                let push = crate::git_push::Push {
-                    remote,
+                match (&mut order.push, &mut order.fetch) {
+                    (Some(push), _) => push.remote = remote,
+                    (_, Some(fetch)) => fetch.remote = remote,
+                    _ => {}
+                }
+                self.start_git_write(*order);
+            }
+            (PendingAction::GitTalk, DialogResult::Chosen(i @ 0..=2)) => {
+                use crate::git_do::Order;
+                let fetch = crate::git_fetch::Fetch {
+                    pull: i == 1,
                     ..Default::default()
                 };
-                self.start_git_write(crate::git_do::Order::push(push));
+                self.start_git_write(match i {
+                    2 => Order::push(Default::default()),
+                    _ => Order::fetch(fetch),
+                });
             }
-            (PendingAction::GitPush(..) | PendingAction::GitPushTo(_), _) => {
+            (PendingAction::GitRemote(..) | PendingAction::GitTalk, _) => {
+                self.status = Some(crate::i18n::t("취소", "Cancelled").into());
+            }
+            (PendingAction::GitPush(order, _) | PendingAction::GitWrite(order), _)
+                if order.fetch.is_some() =>
+            {
+                self.status =
+                    Some(crate::i18n::t("취소: 받지 않음", "Cancelled: not fetched").into());
+            }
+            (PendingAction::GitPush(..), _) => {
                 self.status =
                     Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
+            }
+            (PendingAction::GitWrite(order), _) if order.merge.is_some() => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "취소: 받았지만 합치지 않음",
+                        "Cancelled: fetched, but not merged",
+                    )
+                    .into(),
+                );
             }
             (PendingAction::GitWrite(_), _) => {
                 self.status =
@@ -21348,6 +21401,19 @@ mod tests {
                 quit_report(&report(OpOutcome::Cancelled, &["note"]), JobKind::Copy);
             assert!(clean, "a cancelled job with a harmless note is no error");
             assert_eq!(lines, ["note"]);
+        }
+
+        #[test]
+        fn a_move_that_left_items_behind_is_no_clean_end() {
+            let report = |outcome| OpReport {
+                outcome,
+                partial: 1,
+                ..OpReport::failed("")
+            };
+            for outcome in [OpOutcome::Done, OpOutcome::Cancelled] {
+                let (_, clean) = quit_report(&report(outcome), JobKind::Move);
+                assert!(!clean);
+            }
         }
 
         #[test]

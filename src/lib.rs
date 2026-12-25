@@ -63,6 +63,7 @@ pub mod git_commit;
 pub mod git_diff;
 pub mod git_discard;
 pub mod git_do;
+pub mod git_fetch;
 pub mod git_forms;
 pub mod git_lists;
 pub mod git_push;

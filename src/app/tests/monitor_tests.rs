@@ -890,3 +890,92 @@ fn a_monitor_closed_by_hand_forgets_the_jump() {
     assert!(app.monitor.is_none());
     assert!(app.window_jump.is_none());
 }
+
+// ---- quitting stops a server's monitor (HDIR-371)
+
+use super::docker_pane::{Stall, UNHURRIED, server_of};
+use crate::session::{Cmd, CmdOutput};
+use std::ffi::OsString;
+use std::sync::atomic::AtomicBool;
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_sampler_is_stopped() {
+    // the window open at the quit, and one closed just before it
+    for close_first in [false, true] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
+        app.panels[0].location = Location::Remote(stall.server());
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "the sample runs", |_| stall.started() == 1);
+        if close_first {
+            press_mods(&mut app, KeyCode::Char('m'), ALT);
+            assert!(app.monitor.is_none());
+        }
+        app.terminate();
+        let start = Instant::now();
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
+        let took = start.elapsed();
+        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert!(took < UNHURRIED, "{took:?}");
+    }
+}
+
+/// A server that answers a sample at once and holds the list of ports until
+/// it is cancelled, so that only the ports thread can keep quitting waiting.
+struct PortsStall(Arc<Stall>);
+
+impl Cmd for PortsStall {
+    // (only the cancellable reads are held)
+    fn run(&self, _: &[OsString]) -> CmdOutput {
+        CmdOutput {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+    fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+        self.run(argv)
+    }
+    fn run_cancellable(&self, argv: &[OsString], cancel: &AtomicBool) -> CmdOutput {
+        let sample = argv.iter().any(|a| {
+            a.to_string_lossy()
+                .contains(&format!("{}cpu", crate::monitor_remote::SECTION))
+        });
+        if sample {
+            return CmdOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+        }
+        self.0.until_cancelled(cancel, Duration::from_millis(300))
+    }
+    fn stop_grace(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+}
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_ports_list_is_stopped() {
+    for close_first in [false, true] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
+        app.panels[0].location =
+            Location::Remote(server_of(Arc::new(PortsStall(Arc::clone(&stall)))));
+        app.monitor_tab = Tab::Ports;
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "the list runs", |_| stall.started() == 1);
+        if close_first {
+            press_mods(&mut app, KeyCode::Char('m'), ALT);
+            assert!(app.monitor.is_none());
+        }
+        app.terminate();
+        let start = Instant::now();
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
+        let took = start.elapsed();
+        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert!(took < UNHURRIED, "{took:?}");
+    }
+}

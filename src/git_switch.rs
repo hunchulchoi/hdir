@@ -127,7 +127,7 @@ pub(crate) fn at(
 }
 
 /// The whole name of the branch HEAD is on; `None`: on none, or not known.
-fn head(reader: &Reader, repo: &Repo) -> Option<Vec<u8>> {
+pub(crate) fn head(reader: &Reader, repo: &Repo) -> Option<Vec<u8>> {
     let done = reader.ok(&git::on_branch_args(&repo.top), PLAIN, &|| false);
     Some(done.ok()?.out.trim_ascii_end().to_vec())
 }

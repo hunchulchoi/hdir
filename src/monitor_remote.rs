@@ -713,6 +713,8 @@ pub struct RemoteSampler {
     closed: Arc<AtomicBool>,
     timeout: Duration,
     prev: Option<(Raw, Instant)>,
+    /// Held as long as the worker that owns the sampler lives.
+    _reader: Arc<()>,
 }
 
 impl RemoteSampler {
@@ -722,11 +724,19 @@ impl RemoteSampler {
             closed,
             timeout: SAMPLE_TIMEOUT,
             prev: None,
+            _reader: Arc::default(),
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Count the worker in `readers` until it has ended: quitting waits for
+    /// it.
+    pub fn counted(mut self, readers: &Arc<()>) -> Self {
+        self._reader = Arc::clone(readers);
         self
     }
 }

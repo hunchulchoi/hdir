@@ -5,10 +5,10 @@ use std::ffi::OsString;
 
 use crate::git::{self, Commit, Oid};
 use crate::git_commit::Place;
-use crate::git_do::{Allowed, End, Order, Progress, Verb, Writer, failed};
+use crate::git_do::{Allowed, End, Order, Progress, Ran, Verb, Writer, failed};
 use crate::git_run::{PLAIN, Reader, Repo, Stop, Trouble};
 use crate::git_switch::ENGLISH;
-use crate::git_write;
+use crate::git_write::{self, Commands};
 use crate::gitstat::{self, Setting};
 use crate::i18n::t;
 
@@ -85,13 +85,15 @@ enum Target {
     Ask(Vec<String>),
 }
 
-/// `branch` without `refs/heads/`. `Err`: why it is not pushed.
-fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Target, String> {
-    let last = |key: String| {
-        let mut all = settings.iter().rev();
-        let set = all.find(|s| s.key == key.as_bytes())?;
-        Some(String::from_utf8_lossy(set.value.as_deref().unwrap_or_default()).into_owned())
-    };
+/// The value of `key` that counts.
+pub(crate) fn last(settings: &[Setting], key: &str) -> Option<String> {
+    let mut all = settings.iter().rev();
+    let set = all.find(|s| s.key == key.as_bytes())?;
+    Some(String::from_utf8_lossy(set.value.as_deref().unwrap_or_default()).into_owned())
+}
+
+/// The remotes that have an address, and a name to use in a command.
+pub(crate) fn names(settings: &[Setting]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for set in settings {
         let name = set.key.strip_prefix(b"remote.");
@@ -109,6 +111,33 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             names.push(name.into());
         }
     }
+    names
+}
+
+/// Would git take `name` for something else than the remote of the settings?
+/// Then nothing that is looked at here is what it uses.
+pub(crate) fn is_another(settings: &[Setting], name: &str) -> bool {
+    let (url, group) = (format!("remote.{name}.url"), format!("remotes.{name}"));
+    settings.iter().any(|s| {
+        // an empty one takes all of them back in git from 2.46 on: then the
+        // old files in `.git/remotes` count, with refspecs of their own
+        let none = s.key == url.as_bytes() && s.value.as_ref().is_none_or(Vec::is_empty);
+        // (a group: `fetch` goes to each of its members)
+        none || s.key.eq_ignore_ascii_case(group.as_bytes())
+    })
+}
+
+pub(crate) fn another(name: &str) -> String {
+    crate::tr!(
+        "설정에 원격 {name}의 빈 주소나 같은 이름의 원격 묶음(remotes.{name})이 있어 여기서 쓰지 않습니다. 터미널에서 하세요",
+        "The settings have an empty address for the remote {name}, or a group of that name (remotes.{name}), so it is not used here. Use a terminal"
+    )
+}
+
+/// `branch` without `refs/heads/`. `Err`: why it is not pushed.
+fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Target, String> {
+    let last = |key: String| last(settings, &key);
+    let mut names = names(settings);
     let of_branch = last(format!("branch.{branch}.remote"));
     let set = last(format!("branch.{branch}.pushremote"))
         .or_else(|| last("remote.pushdefault".into()))
@@ -140,6 +169,9 @@ fn target(settings: &[Setting], branch: &str, picked: Option<&str>) -> Result<Ta
             .to_string()
         })?,
     };
+    if is_another(settings, &name) {
+        return Err(another(&name));
+    }
     if last(format!("remote.{name}.vcs")).is_some() {
         return Err(crate::tr!(
             "원격 {name}은(는) 다른 프로그램으로 보내는 것이라 여기서 push하지 않습니다. 터미널에서 하세요",
@@ -347,11 +379,12 @@ fn answers(said: &str, plan: &Plan) -> Vec<Result<bool, String>> {
 
 /// What may log in at the addresses, and what to show for it: git repeats an
 /// address in what it says.
-fn secrets(plan: &Plan) -> Vec<(String, String)> {
-    let addresses = plan.addresses.iter();
+pub(crate) fn secrets<'a>(addresses: impl Iterator<Item = &'a String>) -> Vec<(String, String)> {
     addresses
-        .filter_map(|(address, _)| {
-            let shown = without_login(address)?;
+        .filter_map(|address| {
+            // (one that is not clear is refused before; hidden all the same)
+            let hidden = || t("(값 숨김)", "(value hidden)").into();
+            let shown = without_login(address).unwrap_or_else(hidden);
             (shown != *address).then(|| login_in(address, shown))
         })
         .flatten()
@@ -399,9 +432,46 @@ pub(crate) fn without(mut text: String, secrets: &[(String, String)]) -> String 
     let mut secrets: Vec<_> = secrets.iter().collect();
     secrets.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
     for (secret, instead) in secrets {
-        text = text.replace(secret, instead);
+        text = replaced(&text, secret, instead);
     }
     text
+}
+
+/// A short secret that is a word (`pass`) counts only where it stands alone,
+/// not as a part of another one.
+fn replaced(text: &str, secret: &str, instead: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if secret.len() >= 8 || !secret.chars().all(word) {
+        return text.replace(secret, instead);
+    }
+    let (mut out, mut from) = (String::new(), 0);
+    for (at, _) in text.match_indices(secret) {
+        let end = at + secret.len();
+        let inside = text[..at].ends_with(word) || text[end..].starts_with(word);
+        out += &text[from..at];
+        out += if inside { secret } else { instead };
+        from = end;
+    }
+    out + &text[from..]
+}
+
+/// How a git ended that talks to a remote and did not do it. The hooks of
+/// the other side, a server and a helper for passwords write where git does:
+/// none of it is kept in the record. (It uses no index: a lock of that says
+/// nothing here.)
+pub(crate) fn no_talk(ran: Ran, commands: &Commands) -> End {
+    if ran.stopped {
+        return End::Stopped { lock: None };
+    }
+    let code = crate::git_run::reason_in(b"", ran.code);
+    match failed(ran, commands) {
+        End::Failed { why, said, .. } => End::Failed {
+            why,
+            said,
+            record: code,
+        },
+        end => end,
+    }
 }
 
 /// A refusal in our own words, where it is known.
@@ -463,7 +533,7 @@ impl Writer {
         }
         // (first: a login may be a word of the branch too)
         let answers = answers(&ran.text(), &plan);
-        let mut secrets = secrets(&plan);
+        let mut secrets = secrets(plan.addresses.iter().map(|(address, _)| address));
         secrets.extend_from_slice(&commands.secrets);
         ran.hide(&secrets);
         let done = answers.iter().filter(|a| a.is_ok()).count();
@@ -471,23 +541,7 @@ impl Writer {
         let sent = answers.contains(&Ok(true));
         let refused = answers.into_iter().filter_map(Result::err);
         let refused: Vec<String> = refused.map(|told| without(told, &secrets)).collect();
-        // (a push does not use the index: a lock of it says nothing here)
-        let ill = (!clean).then(|| match ran.stopped {
-            true => End::Stopped { lock: None },
-            false => {
-                let code = crate::git_run::reason_in(b"", ran.code);
-                match failed(ran, &commands) {
-                    // the hooks of the other side, a server and a helper for
-                    // passwords write there as well: none of it is kept
-                    End::Failed { why, said, .. } => End::Failed {
-                        why,
-                        said,
-                        record: code,
-                    },
-                    end => end,
-                }
-            }
-        });
+        let ill = (!clean).then(|| no_talk(ran, &commands));
         if done == 0 {
             // (git ended well and said nothing of it: that is not known)
             return Ok(match ill {
@@ -542,7 +596,7 @@ pub enum Kind {
     Folder,
 }
 
-/// What `address` is for git, or why hdir does not push there. The setting is
+/// What `address` is for git, or why hdir does not use it. The setting is
 /// not one that is asked about, but its value alone can start a program:
 /// `name::x` starts `git-remote-name`.
 pub fn kind(address: &str) -> Result<Kind, String> {
@@ -555,8 +609,8 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
     let (scheme, rest) = address.split_at(end);
     if rest.starts_with("::") {
         return Err(crate::tr!(
-            "주소가 프로그램 git-remote-{scheme}을(를) 실행하는 것이라 여기서 push하지 않습니다. 터미널에서 하세요",
-            "The address starts the program git-remote-{scheme}, so there is no push to it here. Use a terminal"
+            "주소가 프로그램 git-remote-{scheme}을(를) 실행하는 것이라 여기서 쓰지 않습니다. 터미널에서 하세요",
+            "The address starts the program git-remote-{scheme}, so it is not used here. Use a terminal"
         ));
     }
     let wrong = || {
@@ -590,8 +644,8 @@ fn kind_on(address: &str, windows: bool) -> Result<Kind, String> {
             "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git" => server(after),
             "file" => Ok(Kind::Folder),
             _ => Err(crate::tr!(
-                "hdir가 모르는 주소 {scheme}://에는 push하지 않습니다. 터미널에서 하세요",
-                "hdir does not know addresses with {scheme}://, so there is no push to it here. Use a terminal"
+                "hdir가 모르는 주소 {scheme}://는 쓰지 않습니다. 터미널에서 하세요",
+                "hdir does not know addresses with {scheme}://, so it is not used here. Use a terminal"
             )),
         };
     }
@@ -835,7 +889,7 @@ mod tests {
         let plan = some_plan(&["https://me:tok:en@h/x?key=abc", "ssh://git@h/x"]);
         let said = "for 'https://me:tok:en@h/x?key=abc' and tok:en, key=abc, git ok";
         let mut ran = crate::git_do::Ran::ended(Some(1), said, false);
-        ran.hide(&secrets(&plan));
+        ran.hide(&secrets(plan.addresses.iter().map(|(a, _)| a)));
         let text = ran.text().into_owned();
         assert!(!text.contains("tok") && !text.contains("abc"), "{text}");
         assert!(text.contains("h/x") && text.ends_with("git ok"), "{text}");
