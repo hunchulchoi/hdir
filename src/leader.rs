@@ -1150,6 +1150,38 @@ impl Leader {
     pub fn is_leader(&self, c: char) -> bool {
         self.keys.contains(&c)
     }
+
+    /// The leader key and the path under it that run `action` in `ctx`.
+    pub fn path_text(&self, ctx: Context, action: Action) -> Option<String> {
+        let lead = *self.keys.first()?;
+        let path = self.menu_for(ctx)?.path_to(Cmd::Action(action))?;
+        let keys: Vec<String> = std::iter::once(lead)
+            .chain(path)
+            .map(String::from)
+            .collect();
+        Some(keys.join(" "))
+    }
+
+    /// How a label names the way to `action` (HDIR-375): its first key, but
+    /// where that one needs Shift, Alt or Ctrl, which many terminals do not
+    /// send, or there is none, the leader menu's path if it has one.
+    pub fn label_for(&self, km: &Keymap, ctx: Context, action: Action) -> Option<String> {
+        let first = km.keys_for(ctx, action).first().copied();
+        match first {
+            Some(key) if key.mods.is_empty() => Some(key.to_string()),
+            _ => self
+                .path_text(ctx, action)
+                .or_else(|| first.map(|key| key.to_string())),
+        }
+    }
+}
+
+/// `name`, with `keys` in brackets after it where there are any.
+pub fn with_keys(name: &str, keys: Option<String>) -> String {
+    match keys {
+        Some(keys) => format!("{name} ({keys})"),
+        None => name.to_string(),
+    }
 }
 
 impl Default for Leader {
