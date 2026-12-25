@@ -27,7 +27,7 @@ pub fn list_args() -> Vec<String> {
 }
 
 pub fn pins_args() -> Vec<String> {
-    words(&["winget", "pin", "list", "--disable-interactivity"])
+    words(&[&["winget", "pin", "list"][..], &READING].concat())
 }
 
 /// The search for `text`; `=`: a text like an option is none.
@@ -102,11 +102,17 @@ fn table(lines: &[String]) -> Option<(&str, Vec<&str>)> {
     Some((header, rows.filter(|l| !l.is_empty()).collect()))
 }
 
-/// The name, the id and what is after it.
-fn row(line: &str, id_at: usize) -> Option<(&str, &str, &str)> {
-    let (name, rest) = cut(line, id_at)?;
-    let (id, after) = rest.split_once(' ').unwrap_or((rest, ""));
-    (!id.is_empty()).then_some((name.trim(), id, after))
+/// The name, the id and what is from the version on. Nothing but the id is
+/// between the two columns.
+fn row(line: &str, id_at: usize, version_at: Option<usize>) -> Option<(&str, &str, &str)> {
+    let (line, after) = match version_at {
+        Some(at) => cut(line, at)?,
+        None => (line, ""),
+    };
+    let (name, id) = cut(line, id_at)?;
+    let (name, id) = (name.trim(), id.trim());
+    let one = !id.is_empty() && !id.contains(' ');
+    one.then_some((if name.is_empty() { id } else { name }, id, after))
 }
 
 /// Each package's name and id, and how many rows were not understood.
@@ -114,20 +120,22 @@ fn row(line: &str, id_at: usize) -> Option<(&str, &str, &str)> {
 pub fn names(out: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
     let lines = lines(out);
     let (header, rows) = table(&lines)?;
-    let Some(id_at) = column(&rows, &word_starts(header), 0) else {
+    let starts = word_starts(header);
+    let Some(id_at) = column(&rows, &starts, 0) else {
         return Some((Vec::new(), rows.len()));
     };
+    let version_at = column(&rows, &starts, id_at);
     let found: Vec<_> = rows
         .iter()
-        .filter_map(|line| row(line, id_at))
-        .map(|(name, id, _)| (field(if name.is_empty() { id } else { name }), field(id)))
+        .filter_map(|line| row(line, id_at, version_at))
+        .map(|(name, id, _)| (field(name), field(id)))
         .collect();
     let unread = rows.len() - found.len();
     Some((found, unread))
 }
 
 /// The packages of the answer to [`list_args`], and how many rows were not
-/// understood.
+/// (all) understood.
 pub fn parse_installed(out: &[u8]) -> Result<(Vec<Package>, usize), PackagesError> {
     let lines = lines(out);
     let (header, rows) = table(&lines).ok_or(PackagesError::Unreadable)?;
@@ -136,34 +144,44 @@ pub fn parse_installed(out: &[u8]) -> Result<(Vec<Package>, usize), PackagesErro
     let version_at = column(&rows, &starts, id_at).ok_or(PackagesError::Unreadable)?;
     // the column is only there when something has a newer version
     let newer_at = column(&rows, &starts, version_at);
-    let read = |line: &&str| {
-        let (name, id, _) = row(line, id_at)?;
-        let (before, mut version) = cut(line, version_at)?;
-        // nothing but the id is between the two columns
-        (cut(before, id_at)?.1.trim() == id).then_some(())?;
-        let mut newer = "";
-        if let Some(at) = newer_at {
-            newer = cut(line, at)?.1.trim();
-            version = cut(version, at - version_at)?.0;
+    let newer = |line: &&str| Some(cut(line, newer_at?)?.1.trim().to_string());
+    // versions have numbers, but for some of them ("latest"): when none has
+    // one it is another column
+    let odd = !rows
+        .iter()
+        .filter_map(newer)
+        .any(|v| v.contains(|c: char| c.is_ascii_digit()));
+    let mut unread = 0;
+    let mut packages = Vec::new();
+    for line in &rows {
+        let version_and_newer = |line| {
+            let (name, id, after) = row(line, id_at, Some(version_at))?;
+            let version = match newer_at {
+                Some(at) => cut(after, at - version_at)?.0,
+                None => after,
+            };
+            Some((name, id, version.trim())).filter(|r| !r.2.is_empty())
+        };
+        let Some((name, id, version)) = version_and_newer(line) else {
+            unread += 1;
+            continue;
+        };
+        let newer = newer(line).filter(|v| !v.is_empty());
+        if odd && newer.is_some() {
+            unread += 1;
         }
-        // a newer version is one word and has a number: else it is no such
-        // column
-        let odd = newer.contains(' ') || !newer.contains(|c: char| c.is_ascii_digit());
-        let version = version.trim();
-        (!version.is_empty() && (newer.is_empty() || !odd)).then(|| Package {
-            name: field(if name.is_empty() { id } else { name }),
+        packages.push(Package {
+            name: field(name),
             id: field(id),
             kind: Kind::Winget,
             installed: field(version),
-            available: (!newer.is_empty()).then(|| field(newer)),
+            available: newer.filter(|_| !odd).map(|v| field(&v)),
             description: String::new(),
             pinned: false,
             usable: valid_id(id),
             versions_of_id: 1,
-        })
-    };
-    let mut packages: Vec<Package> = rows.iter().filter_map(read).collect();
-    let unread = rows.len() - packages.len();
+        });
+    }
     let mut times: HashMap<String, usize> = HashMap::new();
     for p in &packages {
         *times.entry(p.id.clone()).or_default() += 1;
@@ -271,6 +289,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_newer_version_may_be_words() {
+        let rows: &[&[&str]] = &[
+            &["One", "Made.One", "1.0", "1.1"],
+            &["Two", "Made.Two", "2023 R2", "2024 R1 (beta)"],
+            &["Three", "Made.Three", "3", "latest"],
+        ];
+        check(&KO, rows);
+        // what a progress line left before the header
+        let table = made(&KO, rows).replacen("이름", "  - \r   \r이름", 1);
+        assert_eq!(read(&table).0.len(), 3);
+    }
+
+    #[test]
     fn a_table_as_it_was_printed() {
         let out = "이름        장치 ID     버전 사용 가능\r\n\
                    --------------------------------------\r\n\
@@ -293,9 +324,14 @@ pub(crate) mod tests {
         let bad = "2 packages have a pin and are left out of it\r\nA very long line";
         let (rows, unread) = read(&format!("{}\r\n{bad}\r\n", made(&KO, good)));
         assert_eq!((rows.len(), unread), (2, 2), "{rows:?}");
+        // a sentence with a word where the ids begin
+        let table = made(&KO, good);
+        let (found, unread) = names(format!("{table}abc and more words\r\n").as_bytes()).unwrap();
+        assert_eq!((found.len(), unread), (2, 1), "{found:?}");
         // a fourth column that is something else is no newer version
         let other: &[&[&str]] = &[&["One", "Made.One", "1.0", "winget"]];
-        assert_eq!(read(&made(&KO, other)), (Vec::new(), 1));
+        let (rows, unread) = read(&made(&KO, other));
+        assert_eq!((rows[0][3].as_str(), unread), ("", 1));
     }
 
     #[test]

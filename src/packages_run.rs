@@ -30,7 +30,7 @@ use crate::packages_search::{
 use crate::packages_winget::{self, NOTHING_FOUND};
 use crate::remote::SshTarget;
 use crate::services::MISSING_CODE;
-use crate::session::{CmdOutput, RemoteSession};
+use crate::session::{CmdOutput, RemoteSession, run_off_console};
 
 /// How long a reading command may take (brew is slow on a cold disk).
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -173,6 +173,9 @@ impl Runner for LocalRunner {
             .chain([program.into_os_string()])
             .chain(args.iter().map(OsString::from))
             .collect();
+        if cfg!(windows) {
+            return run_off_console(&full, limit, cancel);
+        }
         run_capped(&full, limit, cancel, OUTPUT_CAP)
     }
 }
@@ -342,7 +345,7 @@ fn installed(
     manager: Manager,
     cancel: &AtomicBool,
 ) -> Result<(HashSet<(String, Kind)>, bool), PackagesError> {
-    // whether any list was cut: what is not in it is then not known
+    // whether any list was not all read: what is not in it is then not known
     let mut short = false;
     let mut read = |argv: &[String]| {
         let out = answer(r, argv, READ_TIMEOUT, &[0], cancel);
@@ -388,27 +391,31 @@ fn winget_installed(
 /// asked for at the same time, each command takes seconds.
 fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesError> {
     let (list, pins) = std::thread::scope(|s| {
-        let pins = s.spawn(|| r.run(&packages_winget::pins_args(), WINGET_TIMEOUT, cancel));
+        let pins = s.spawn(|| r.run(&packages_winget::pins_args(), READ_TIMEOUT, cancel));
         (winget_installed(r, cancel), pins.join())
     });
     let (mut packages, unread) = list?;
     let mut notes = Vec::new();
     if unread > 0 {
         notes.push(crate::tr!(
-            "winget의 표에서 {unread}줄을 알아보지 못함: 목록이 모자랄 수 있음",
-            "{unread} rows of winget's table were not understood: the list may be incomplete"
+            "winget의 표에서 {unread}줄을 알아보지 못함: 목록이나 새 버전이 모자랄 수 있음",
+            "{unread} rows of winget's table were not understood: packages or newer versions may be missing"
         ));
     }
-    let pinned = pins.is_ok_and(|out| match out.code {
-        Some(0) => packages_winget::mark_pins(&mut packages, &out.stdout),
-        code => code == Some(NOTHING_FOUND),
-    });
-    if !pinned {
-        let said = t(
-            "winget의 고정(pin) 목록을 다 읽지 못함",
-            "The pins of winget could not all be read",
-        );
-        notes.push(said.into());
+    let why = match pins {
+        Ok(out) => match out.code {
+            Some(0) if packages_winget::mark_pins(&mut packages, &out.stdout) => None,
+            Some(NOTHING_FOUND) => None,
+            Some(0) => Some(PackagesError::Unreadable),
+            code => Some(packages_winget::failure(code, &out.stdout, &out.stderr)),
+        },
+        Err(_) => Some(PackagesError::Unreadable),
+    };
+    if let Some(why) = why.map(|e| e.message()) {
+        notes.push(crate::tr!(
+            "winget의 고정(pin) 목록을 다 읽지 못함: {why}",
+            "The pins of winget could not all be read: {why}"
+        ));
     }
     sort(&mut packages);
     Ok(Listing {
@@ -548,8 +555,8 @@ pub fn search(
                 results.installed_unknown = true;
                 results.notes.push(
                     t(
-                        "설치 목록이 잘림: 설치 여부를 다 알 수 없음",
-                        "The installed list was cut: not all is known to be installed or not",
+                        "설치 목록을 다 읽지 못함: 설치 여부를 다 알 수 없음",
+                        "Not all of the installed list was read: some may be installed and not marked",
                     )
                     .into(),
                 );
@@ -960,6 +967,14 @@ pub(crate) mod fake {
             }
             if argv[0] == "apt" {
                 return out(0, "", "");
+            }
+            if line.starts_with("winget list ") {
+                let rows: [&[&str]; 1] = [&["가나 도구", "Made.Tool", "1.0", "1.1"]];
+                let ko = crate::packages_winget::tests::KO;
+                return out(0, &crate::packages_winget::tests::made(&ko, &rows), "");
+            }
+            if line.starts_with("winget pin list ") {
+                return out(0, "구성된 핀이 없습니다.\r\n", "");
             }
             if argv[0] != "brew" {
                 return out(1, "", "E: no");
@@ -1930,6 +1945,7 @@ mod tests {
             assert_eq!((l.packages.len(), l.checked, l.notes.len()), (3, false, 1));
             let l = get(out(0, &made(&KO, &ROWS), ""), out(-1, "no", "")).unwrap();
             assert_eq!((l.checked, l.notes.len()), (true, 1), "only the pins");
+            assert!(l.notes[0].contains("no (0xFFFFFFFF)"), "{:?}", l.notes);
             let nothing = out(NOTHING_FOUND, "없음\r\n", "");
             let l = get(nothing, out(0, NO_PINS, "")).unwrap();
             assert!(l.packages.is_empty() && l.checked);

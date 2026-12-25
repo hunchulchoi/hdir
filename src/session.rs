@@ -373,8 +373,17 @@ pub fn run_through_files(
     cancel: Option<&AtomicBool>,
     keep_out: bool,
 ) -> (CmdOutput, Option<std::fs::File>) {
-    try_through_files(argv, stdin, limit, cancel, keep_out)
+    try_through_files(argv, stdin, limit, cancel, keep_out, false)
         .unwrap_or_else(|why| (spawn_failed(&why), None))
+}
+
+/// [`run_cancellable`] for Windows, away from hdir's own console: a program
+/// that changes the code page of its console (winget) and is killed would
+/// leave it changed for the shell hdir was started from.
+pub fn run_off_console(argv: &[OsString], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+    try_through_files(argv, None, limit, Some(cancel), false, true)
+        .unwrap_or_else(|why| (spawn_failed(&why), None))
+        .0
 }
 
 /// [`run_through_files`], `Err` when nothing was started.
@@ -384,6 +393,7 @@ fn try_through_files(
     limit: Duration,
     cancel: Option<&AtomicBool>,
     keep_out: bool,
+    off_console: bool,
 ) -> Result<(CmdOutput, Option<std::fs::File>), String> {
     use std::io::Seek;
     let moved = tar_started_in(argv).filter(|_| cfg!(windows));
@@ -413,6 +423,13 @@ fn try_through_files(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    if off_console {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = off_console;
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
@@ -667,7 +684,7 @@ impl Cmd for SystemCmd {
             Ok(f)
         });
         let file = file.map_err(|e| crate::tr!("임시 파일: {e}", "temp file: {e}"))?;
-        try_through_files(argv, Some(file), limit, Some(cancel), false).map(|r| r.0)
+        try_through_files(argv, Some(file), limit, Some(cancel), false, false).map(|r| r.0)
     }
     fn run_pipe(
         &self,
