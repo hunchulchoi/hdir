@@ -336,7 +336,11 @@ fn a_shared_folder_is_asked_about_once() {
     let conf = tempfile::tempdir().unwrap();
     let mut app = open(tmp.path());
     app.config_dir = Some(conf.path().into());
-    talk(&mut app, 'f');
+    // (the lines are cut for the width there is when it opens)
+    press(&mut app, KeyCode::Char('m'));
+    screen(&mut app, 60, 24);
+    answer(&mut app, KeyCode::Char('f'));
+    wait_for(&mut app, "the question", |a| a.dialog.is_some());
     let shown = screen(&mut app, 60, 24);
     for text in [address, "내가 누구인지", "[ 취소 ]"] {
         assert!(shown.contains(text), "no {text:?} in\n{shown}");
