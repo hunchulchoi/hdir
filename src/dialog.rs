@@ -619,14 +619,10 @@ fn rewrap(line: &str, width: usize, hang: bool) -> Vec<String> {
         .collect()
 }
 
-/// All of `lines` in rows of `width`, when that is `room` rows at most. The
-/// lines after the first hang (see [`rewrap`]).
+/// All of `lines` in rows of `width`, when that is `room` rows at most.
+/// Every line hangs (see [`rewrap`]): the first is often a name too.
 fn rewrap_all(lines: &[String], width: usize, room: usize) -> Option<Vec<String>> {
-    let rows: Vec<String> = lines
-        .iter()
-        .enumerate()
-        .flat_map(|(i, m)| rewrap(m, width, i > 0))
-        .collect();
+    let rows: Vec<String> = lines.iter().flat_map(|m| rewrap(m, width, true)).collect();
     (rows.len() <= room).then_some(rows)
 }
 
