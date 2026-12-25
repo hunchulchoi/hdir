@@ -155,7 +155,7 @@ pub enum Action {
     /// a server panel it is that server's systemd. No default key: the leader
     /// menu `\ x u` or the palette.
     Services,
-    /// The installed packages (brew, apt, dnf) in a tool window (again:
+    /// The installed packages (brew, apt, dnf, winget) in a tool window (again:
     /// close it). On a server panel they are that server's. No default key:
     /// the leader menu `\ x a` or the palette.
     Packages,

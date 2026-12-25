@@ -25,7 +25,7 @@ pub const GUI_FORMULA_URL: &str =
 /// the release.
 pub const WINGET_URL: &str =
     "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir";
-const WINGET_ID: &str = "hunchulchoi.hdir";
+pub const WINGET_ID: &str = "hunchulchoi.hdir";
 /// Where to get hdir when there is no command for it.
 pub const RELEASES_URL: &str = "https://github.com/hunchulchoi/hdir/releases";
 const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";

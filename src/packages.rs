@@ -1,5 +1,5 @@
 //! The packages window's model (HDIR-340, `docs/packages.md`): the packages
-//! of a package manager (brew, apt, dnf) as its own commands print them, and
+//! of a package manager (brew, apt, dnf, winget) as its own commands print them, and
 //! those commands.
 //!
 //! Everything here is pure. Commands are full argv lists, the program first;
@@ -23,6 +23,7 @@ pub enum Kind {
     Cask,
     /// apt's and dnf's.
     System,
+    Winget,
 }
 
 /// An installed package.
@@ -98,6 +99,8 @@ pub enum Manager {
     Brew,
     Apt,
     Dnf,
+    /// Only on this computer, never on a server.
+    Winget,
 }
 
 impl Manager {
@@ -107,11 +110,12 @@ impl Manager {
             Manager::Brew => "brew",
             Manager::Apt => "apt",
             Manager::Dnf => "dnf",
+            Manager::Winget => "winget",
         }
     }
 }
 
-/// The programs [`managers`] asks about.
+/// The programs [`managers`] asks about, on a server too.
 pub const PROGRAMS: [&str; 5] = ["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
 
 /// The managers that are there, `have` telling which programs are. The

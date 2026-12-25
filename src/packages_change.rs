@@ -10,6 +10,7 @@ use crate::packages::{
     Kind, Listing, Manager, Package, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name,
     words,
 };
+use crate::packages_winget::valid_id;
 
 /// What the person asked for. The packages are those of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +68,8 @@ pub enum Refused {
     Versions(String, usize),
     /// Nothing is marked newer, but that could not be checked.
     Unchecked,
+    /// The packages of winget are only shown.
+    OnlyShown,
 }
 
 impl Refused {
@@ -90,6 +93,11 @@ impl Refused {
             Refused::Unchecked => t(
                 "새 버전을 확인하지 못해 전부 업그레이드할 것이 있는지 알 수 없음",
                 "Could not check for newer versions: whether there is anything to upgrade is unknown",
+            )
+            .into(),
+            Refused::OnlyShown => t(
+                "winget의 패키지는 아직 보기와 검색만 됨: 바꾸는 것은 셸에서 하세요",
+                "The packages of winget can only be listed and searched so far: change them in a shell",
             )
             .into(),
             Refused::Versions(id, n) => {
@@ -122,6 +130,7 @@ fn check(manager: Manager, id: &str) -> Result<(), Refused> {
         Manager::Brew => valid_brew_name(id),
         Manager::Apt => valid_apt_name(id),
         Manager::Dnf => valid_dnf_name(id),
+        Manager::Winget => valid_id(id),
     };
     if valid {
         Ok(())
@@ -161,6 +170,7 @@ fn is_hdir(manager: Manager, id: &str, kind: Kind) -> bool {
         }
         Manager::Apt => id.split(':').next() == Some("hdir"),
         Manager::Dnf => id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
+        Manager::Winget => id.eq_ignore_ascii_case(crate::update::WINGET_ID),
     }
 }
 
@@ -220,6 +230,8 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
             };
             vec![command(&["dnf", verb], ids().collect())]
         }
+        // `commands` refuses it
+        Manager::Winget => Vec::new(),
     }
 }
 
@@ -259,6 +271,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
         Manager::Brew => &["brew", "upgrade"],
         Manager::Apt => &["apt-get", "upgrade", "--with-new-pkgs"],
         Manager::Dnf => &["dnf", "upgrade"],
+        Manager::Winget => return,
     };
     steps.commands.push(words(all));
 }
@@ -266,6 +279,9 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
 /// The commands for `change`. `root`: whether they run as root already
 /// (`None`: not known, which takes `sudo`).
 pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result<Steps, Refused> {
+    if manager == Manager::Winget {
+        return Err(Refused::OnlyShown);
+    }
     let mut steps = Steps::default();
     match change {
         Change::Refresh => {
@@ -274,6 +290,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
                 Manager::Apt => &["apt-get", "update"],
                 // without `--refresh` what has not expired is kept
                 Manager::Dnf => &["dnf", "makecache", "--refresh"],
+                Manager::Winget => &["winget", "source", "update", "--name", "winget"],
             };
             steps.commands.push(words(refresh));
         }
@@ -357,6 +374,8 @@ pub fn parse_preview(manager: Manager, command: &[String], out: &[u8]) -> Option
         Manager::Dnf if dnf_nothing(&lines) => Some(Vec::new()),
         Manager::Dnf => dnf_removed(&lines),
         Manager::Brew => brew_removed(command, &lines),
+        // it has no dry run
+        Manager::Winget => None,
     }
 }
 
@@ -670,6 +689,27 @@ mod tests {
             for m in [Manager::Brew, Manager::Apt, Manager::Dnf] {
                 assert_eq!(commands(m, &ch, None), Err(Refused::Nothing));
             }
+        }
+    }
+
+    #[test]
+    fn nothing_changes_the_packages_of_winget() {
+        let one = p("Made.One", Kind::Winget);
+        for change in [
+            Change::Refresh,
+            Change::Install(vec![one.clone()]),
+            Change::Upgrade(vec![one.clone()]),
+            Change::Remove(vec![one.clone()]),
+            Change::UpgradeAll(Listing {
+                packages: vec![one],
+                checked: true,
+                ..Listing::default()
+            }),
+        ] {
+            let got = commands(Manager::Winget, &change, None);
+            assert_eq!(got, Err(Refused::OnlyShown), "{change:?}");
+            let got = preview_commands(Manager::Winget, &change);
+            assert_eq!(got, Err(Refused::OnlyShown), "{change:?}");
         }
     }
 
@@ -1171,6 +1211,7 @@ Remove  2 Packages
             Refused::Hdir("hdir".into()),
             Refused::Versions("kernel".into(), 3),
             Refused::Unchecked,
+            Refused::OnlyShown,
         ] {
             assert!(!r.message().is_empty());
             assert!(!r.message().contains('\n'));

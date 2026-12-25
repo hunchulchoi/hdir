@@ -1113,6 +1113,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Formula => "formula",
         Kind::Cask => "cask",
         Kind::System => t("시스템", "system"),
+        Kind::Winget => "winget",
     }
 }
 

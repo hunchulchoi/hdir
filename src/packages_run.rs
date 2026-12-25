@@ -25,8 +25,9 @@ use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
 };
 use crate::packages_search::{
-    Found, Results, brew_list_args, order, parse_found, search_args, text_notes,
+    Found, Results, brew_list_args, order, parse_found, parse_winget_found, search_args, text_notes,
 };
+use crate::packages_winget::{self, NOTHING_FOUND};
 use crate::remote::SshTarget;
 use crate::services::MISSING_CODE;
 use crate::session::{CmdOutput, RemoteSession};
@@ -35,6 +36,9 @@ use crate::session::{CmdOutput, RemoteSession};
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// `dnf check-update` may download every repository's index first.
 pub const DNF_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// winget may bring its source up to date first.
+pub const WINGET_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How a package manager is reached. Every command is a full argv.
 pub trait Runner: Send + Sync {
@@ -98,11 +102,14 @@ impl LocalRunner {
     }
 
     /// The folders of `PATH`, then where Homebrew is by default (an hdir
-    /// started from the Dock has a short `PATH`).
+    /// started from the Dock has a short `PATH`) and winget.
     pub fn system() -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let brew = crate::update::BREW_PREFIXES.map(|p| Path::new(p).join("bin"));
-        Self::with_dirs(std::env::split_paths(&path).chain(brew).collect())
+        let apps = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows));
+        let apps = apps.map(|d| Path::new(&d).join("Microsoft").join("WindowsApps"));
+        let dirs = std::env::split_paths(&path).chain(brew).chain(apps);
+        Self::with_dirs(dirs.collect())
     }
 
     pub fn with_dirs(dirs: Vec<PathBuf>) -> Self {
@@ -113,7 +120,8 @@ impl LocalRunner {
     /// started in, whose files must not choose what runs.
     fn find(&self, program: &str) -> Option<PathBuf> {
         let there = self.dirs.iter().filter(|d| d.is_absolute());
-        there.map(|d| d.join(program)).find(|p| runs(p))
+        let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+        there.map(|d| d.join(&file)).find(|p| runs(p))
     }
 }
 
@@ -141,6 +149,10 @@ impl Runner for LocalRunner {
     }
 
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
+        if cfg!(windows) {
+            let there = self.find("winget").map(|_| Manager::Winget);
+            return Ok(there.into_iter().collect());
+        }
         Ok(managers(
             |p| self.find(p).is_some(),
             cfg!(target_os = "macos"),
@@ -350,8 +362,61 @@ fn installed(
         }
         Manager::Apt => ids(parse_apt_installed(&read(&apt_installed_args())?)?),
         Manager::Dnf => ids(parse_rpm_installed(&read(&dnf_installed_args())?)?),
+        Manager::Winget => {
+            let (list, unread) = winget_installed(r, cancel)?;
+            short |= unread > 0;
+            ids(list)
+        }
     };
     Ok((there, short))
+}
+
+/// winget's list, and how many of its rows were not understood.
+fn winget_installed(
+    r: &dyn Runner,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Package>, usize), PackagesError> {
+    let out = r.run(&packages_winget::list_args(), WINGET_TIMEOUT, cancel);
+    match out.code {
+        Some(0) => packages_winget::parse_installed(&out.stdout),
+        Some(NOTHING_FOUND) => Ok((Vec::new(), 0)),
+        code => Err(packages_winget::failure(code, &out.stdout, &out.stderr)),
+    }
+}
+
+/// [`fetch`] of winget: one table has the newer versions too. The pins are
+/// asked for at the same time, each command takes seconds.
+fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesError> {
+    let (list, pins) = std::thread::scope(|s| {
+        let pins = s.spawn(|| r.run(&packages_winget::pins_args(), WINGET_TIMEOUT, cancel));
+        (winget_installed(r, cancel), pins.join())
+    });
+    let (mut packages, unread) = list?;
+    let mut notes = Vec::new();
+    if unread > 0 {
+        notes.push(crate::tr!(
+            "winget의 표에서 {unread}줄을 알아보지 못함: 목록이 모자랄 수 있음",
+            "{unread} rows of winget's table were not understood: the list may be incomplete"
+        ));
+    }
+    let pinned = pins.is_ok_and(|out| match out.code {
+        Some(0) => packages_winget::mark_pins(&mut packages, &out.stdout),
+        code => code == Some(NOTHING_FOUND),
+    });
+    if !pinned {
+        let said = t(
+            "winget의 고정(pin) 목록을 다 읽지 못함",
+            "The pins of winget could not all be read",
+        );
+        notes.push(said.into());
+    }
+    sort(&mut packages);
+    Ok(Listing {
+        packages,
+        notes,
+        checked: unread == 0,
+        held_back: false,
+    })
 }
 
 /// Why a dry run did not tell what it removes.
@@ -417,6 +482,7 @@ pub fn search(
     let asked = search_args(manager, text);
     let limit = match manager {
         Manager::Dnf => DNF_CHECK_TIMEOUT,
+        Manager::Winget => WINGET_TIMEOUT,
         _ => READ_TIMEOUT,
     };
     let closed = || {
@@ -426,7 +492,7 @@ pub fn search(
             .then(|| Err(PackagesError::Other(why.into())))
     };
     let mut found: Vec<Found> = Vec::new();
-    let mut cut = false;
+    let (mut cut, mut unread) = (false, 0);
     for (kind, argv) in asked {
         if let Some(stop) = closed() {
             return stop;
@@ -436,6 +502,14 @@ pub fn search(
         let printed = String::from_utf8_lossy(&out.stdout);
         let no_match = |what: &str| said.contains(what) || printed.contains(what);
         match out.code {
+            Some(0) if manager == Manager::Winget => {
+                let read = parse_winget_found(&out.stdout);
+                (found, unread) = read.ok_or(PackagesError::Unreadable)?;
+            }
+            Some(NOTHING_FOUND) if manager == Manager::Winget => {}
+            code if manager == Manager::Winget => {
+                return Err(packages_winget::failure(code, &out.stdout, &out.stderr));
+            }
             Some(0) => {
                 cut |= out.stdout.len() >= OUTPUT_CAP;
                 found.extend(parse_found(manager, kind, &out.stdout));
@@ -451,6 +525,12 @@ pub fn search(
         results.notes.push(crate::tr!(
             "출력이 너무 커서 잘림: 결과가 모자랄 수 있음",
             "The output was too long and was cut: some may be missing"
+        ));
+    }
+    if unread > 0 {
+        results.notes.push(crate::tr!(
+            "winget의 표에서 {unread}줄을 알아보지 못함: 결과가 모자랄 수 있음",
+            "{unread} rows of winget's table were not understood: some may be missing"
         ));
     }
     if results.found.is_empty() {
@@ -666,6 +746,7 @@ pub fn fetch(
     cancel: &AtomicBool,
 ) -> Result<Listing, PackagesError> {
     let (argv, parse): (_, fn(&[u8]) -> _) = match manager {
+        Manager::Winget => return fetch_winget(r, cancel),
         Manager::Brew => (brew_installed_args(), parse_brew_installed),
         Manager::Apt => (apt_installed_args(), parse_apt_installed),
         Manager::Dnf => (dnf_installed_args(), parse_rpm_installed),
@@ -727,6 +808,7 @@ pub fn fetch(
                     notes.extend(holds);
                 }
             }
+            Manager::Winget => {}
         }
     }
     let unfinished = match manager {
@@ -1803,6 +1885,115 @@ mod tests {
             let want = Err(PackagesError::Other("Error: offline".into()));
             assert_eq!(look(&bad, m, "x"), want);
             assert_eq!(look(&Unavailable, m, "x"), Err(PackagesError::Missing));
+        }
+    }
+
+    mod winget {
+        use super::*;
+        use crate::packages_winget::tests::{KO, made};
+
+        const NO_PINS: &str = "구성된 핀이 없습니다.\r\n";
+        const ROWS: [&[&str]; 3] = [
+            &["가나 도구", "Made.Tool", "< 1.0", "1.1"],
+            &["Other", "Made.Other", "2", ""],
+            &["hdir", "hunchulchoi.hdir", "0.1.21", "0.1.22"],
+        ];
+
+        fn get(list: CmdOutput, pins: CmdOutput) -> Result<Listing, PackagesError> {
+            let r = Script::new(vec![("winget list ", list), ("winget pin list ", pins)]);
+            fetch(&r, Manager::Winget, &AtomicBool::new(false))
+        }
+
+        #[test]
+        fn the_list_has_the_newer_versions_first_and_the_pins() {
+            let header = ["이름", "장치 ID", "버전", "원본"];
+            let pins = made(&header, &[&["Other", "Made.Other", "2", "winget"]]);
+            let l = get(out(0, &made(&KO, &ROWS), ""), out(0, &pins, "")).unwrap();
+            let seen: Vec<_> = l
+                .packages
+                .iter()
+                .map(|p| (p.id.as_str(), p.available.as_deref(), p.pinned))
+                .collect();
+            let want = [
+                ("hunchulchoi.hdir", Some("0.1.22"), false),
+                ("Made.Tool", Some("1.1"), false),
+                ("Made.Other", None, true),
+            ];
+            assert_eq!(seen, want);
+            assert!(l.checked && l.notes.is_empty(), "{:?}", l.notes);
+        }
+
+        #[test]
+        fn what_was_not_understood_is_told() {
+            let table = format!("{}?\r\n", made(&KO, &ROWS));
+            let l = get(out(0, &table, ""), out(0, NO_PINS, "")).unwrap();
+            assert_eq!((l.packages.len(), l.checked, l.notes.len()), (3, false, 1));
+            let l = get(out(0, &made(&KO, &ROWS), ""), out(-1, "no", "")).unwrap();
+            assert_eq!((l.checked, l.notes.len()), (true, 1), "only the pins");
+            let nothing = out(NOTHING_FOUND, "없음\r\n", "");
+            let l = get(nothing, out(0, NO_PINS, "")).unwrap();
+            assert!(l.packages.is_empty() && l.checked);
+            let odd = get(out(0, "?", ""), out(0, NO_PINS, ""));
+            assert_eq!(odd, Err(PackagesError::Unreadable));
+            let bad = get(out(-1978335214, "원본 없음\r\n", ""), out(0, NO_PINS, ""));
+            let said = bad.unwrap_err().message();
+            assert_eq!(said, "원본 없음 (0x8A150012)");
+        }
+
+        #[test]
+        fn a_search_marks_the_installed() {
+            let header = ["이름", "장치 ID", "버전", "일치"];
+            let rows: [&[&str]; 2] = [
+                &["Tool two", "Made.Two", "1", "Tag: tool"],
+                &["Tool", "Made.Tool", "1.1", ""],
+            ];
+            let r = Script::new(vec![
+                (
+                    "winget search --query=to ol ",
+                    out(0, &made(&header, &rows), ""),
+                ),
+                ("winget list ", out(0, &made(&KO, &ROWS), "")),
+            ]);
+            let got = look(&r, Manager::Winget, " to  ol ").unwrap();
+            let seen: Vec<_> = got
+                .found
+                .iter()
+                .map(|f| (f.id.as_str(), f.installed))
+                .collect();
+            assert_eq!(seen, [("Made.Tool", true), ("Made.Two", false)]);
+            assert!(got.notes.is_empty() && !got.installed_unknown);
+        }
+
+        #[test]
+        fn a_search_without_a_match_is_empty_and_a_failure_is_told() {
+            let go = |code, said| {
+                let r = Script::new(vec![("winget search ", out(code, said, ""))]);
+                look(&r, Manager::Winget, "x")
+            };
+            assert_eq!(go(NOTHING_FOUND, "없음\r\n"), Ok(Results::default()));
+            assert_eq!(go(0, "?"), Err(PackagesError::Unreadable));
+            assert!(
+                go(-1978335214, "안 됨\r\n")
+                    .unwrap_err()
+                    .message()
+                    .contains("안 됨")
+            );
+            let gone = look(&Unavailable, Manager::Winget, "x");
+            assert_eq!(gone, Err(PackagesError::Missing));
+        }
+
+        /// On Windows it is the only one, and it is a file with `.exe`.
+        #[cfg(windows)]
+        #[test]
+        fn it_is_there_when_its_program_is() {
+            let d = tempfile::tempdir().unwrap();
+            let r = LocalRunner::with_dirs(vec![d.path().into()]);
+            let no = AtomicBool::new(false);
+            assert_eq!(r.managers(&no), Ok(vec![]));
+            std::fs::write(d.path().join("winget.exe"), "").unwrap();
+            assert_eq!(r.managers(&no), Ok(vec![Manager::Winget]));
+            let argv = r.terminal_argv(&["winget".into(), "list".into()]);
+            assert_eq!(argv[0], d.path().join("winget.exe"));
         }
     }
 
