@@ -412,6 +412,7 @@ fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, Packages
         },
         Err(_) => Some(PackagesError::Unreadable),
     };
+    let pins_unread = why.is_some();
     if let Some(why) = why.map(|e| e.message()) {
         notes.push(crate::tr!(
             "winget의 고정(pin) 목록을 다 읽지 못함: {why}",
@@ -424,7 +425,15 @@ fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, Packages
         notes,
         checked: unread == 0,
         held_back: false,
+        pins_unread,
     })
+}
+
+/// What winget says about its exit code. Short, but it blocks.
+pub fn winget_error(r: &dyn Runner, code: i32) -> Option<String> {
+    let argv = packages_winget::error_args(code);
+    let out = r.run(&argv, Duration::from_secs(10), &AtomicBool::new(false));
+    packages_winget::parse_error(&out.stdout).filter(|_| out.code == Some(0))
 }
 
 /// Why a dry run did not tell what it removes.
@@ -840,6 +849,7 @@ pub fn fetch(
         notes,
         checked,
         held_back,
+        pins_unread: false,
     })
 }
 
@@ -873,6 +883,8 @@ pub(crate) mod fake {
         pub casks: Mutex<CmdOutput>,
         /// `brew list --formula`.
         pub listed: Mutex<String>,
+        /// `winget list`.
+        pub winget: Mutex<String>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -921,7 +933,17 @@ pub(crate) mod fake {
                 found: Mutex::new(out(0, "", "")),
                 casks: Mutex::new(out(0, "", "")),
                 listed: Mutex::new(installed.iter().map(|(n, _)| format!("{n}\n")).collect()),
+                winget: Mutex::default(),
             })
+        }
+
+        /// winget with these rows: name, id, version, newer version.
+        pub fn winget(rows: &[&[&str]]) -> Arc<Fake> {
+            use crate::packages_winget::tests::{KO, made};
+            let fake = Fake::brew(&[], &[]);
+            *fake.managers.lock().unwrap() = Ok(vec![Manager::Winget]);
+            *fake.winget.lock().unwrap() = made(&KO, rows);
+            fake
         }
 
         pub fn asked(&self) -> usize {
@@ -968,9 +990,13 @@ pub(crate) mod fake {
                 return out(0, "", "");
             }
             if line.starts_with("winget list ") {
-                let rows: [&[&str]; 1] = [&["가나 도구", "Made.Tool", "1.0", "1.1"]];
-                let ko = crate::packages_winget::tests::KO;
-                return out(0, &crate::packages_winget::tests::made(&ko, &rows), "");
+                return out(0, &self.winget.lock().unwrap(), "");
+            }
+            if line.starts_with("winget search ") {
+                return copy(&self.found.lock().unwrap());
+            }
+            if line.starts_with("winget error 0x8A15010C ") {
+                return out(0, "0x8a15010c : X\n설치를 취소했습니다.\n", "");
             }
             if line.starts_with("winget pin list ") {
                 return out(0, "구성된 핀이 없습니다.\r\n", "");
@@ -1944,6 +1970,7 @@ mod tests {
             assert_eq!((l.packages.len(), l.checked, l.notes.len()), (3, false, 1));
             let l = get(out(0, &made(&KO, &ROWS), ""), out(-1, "no", "")).unwrap();
             assert_eq!((l.checked, l.notes.len()), (true, 1), "only the pins");
+            assert!(l.pins_unread);
             assert!(l.notes[0].contains("no (0xFFFFFFFF)"), "{:?}", l.notes);
             let nothing = out(NOTHING_FOUND, "없음\r\n", "");
             let l = get(nothing, out(0, NO_PINS, "")).unwrap();
@@ -1995,6 +2022,120 @@ mod tests {
             );
             let gone = look(&Unavailable, Manager::Winget, "x");
             assert_eq!(gone, Err(PackagesError::Missing));
+        }
+
+        /// The commands of hdir with the real winget: a small package is
+        /// installed, upgraded, pinned and removed. Only on a runner that is
+        /// thrown away (`.github/workflows/winget.yml`), never on a computer
+        /// of a person: `--ignored` alone does nothing.
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "changes the packages of this computer: only on a hosted runner"]
+        fn for_real_winget_installs_upgrades_and_removes() {
+            use crate::launcher::Launcher;
+            use crate::packages_change::commands;
+
+            const ID: &str = "sharkdp.fd";
+            const OLD: &str = "10.4.2";
+            let is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
+            if !is("HDIR_TRY_WINGET", "1") {
+                println!("skipped: not asked for");
+                return;
+            }
+            // (a trial that is asked for and does nothing is no success)
+            assert!(is("RUNNER_ENVIRONMENT", "github-hosted"), "not here");
+            let r = LocalRunner::system();
+            let no = AtomicBool::new(false);
+            assert_eq!(r.managers(&no), Ok(vec![Manager::Winget]));
+            let winget = |words: &[String]| {
+                println!("\n$ {}", words.join(" "));
+                let argv = r.terminal_argv(words);
+                crate::launcher::SystemLauncher.run_shell(&argv, &std::env::temp_dir())
+            };
+            let look = |when: &str| {
+                let raw = r.run(&packages_winget::list_args(), WINGET_TIMEOUT, &no);
+                println!("\n== {when}\n{}", String::from_utf8_lossy(&raw.stdout));
+                let l = fetch(&r, Manager::Winget, &no).unwrap();
+                println!("{} packages, {:?}", l.packages.len(), l.notes);
+                assert!(l.checked && l.notes.is_empty(), "{:?}", l.notes);
+                let mut ours = l.packages.iter().filter(|p| p.id == ID);
+                let one = ours.next().cloned();
+                assert!(ours.next().is_none(), "one row of it");
+                (one, l)
+            };
+            let found = || {
+                let got = search(&r, Manager::Winget, "fd", &no).unwrap();
+                got.found.into_iter().find(|f| f.id == ID).unwrap()
+            };
+            let go = |change: &Change, more: &[&str]| {
+                let steps = commands(Manager::Winget, change, None).unwrap();
+                assert_eq!(steps.commands.len(), 1, "{:?}", steps.commands);
+                let mut words = steps.commands[0].clone();
+                words.extend(more.iter().map(|w| w.to_string()));
+                assert_eq!(winget(&words), Ok(0));
+            };
+            let package = |f: Found| Package {
+                name: f.name,
+                id: f.id,
+                kind: f.kind,
+                installed: String::new(),
+                available: None,
+                description: String::new(),
+                pinned: false,
+                usable: f.usable,
+                versions_of_id: 1,
+            };
+
+            assert_eq!(look("before").0, None);
+            let new = found();
+            assert!(!new.installed && new.usable);
+            let new = package(new);
+            go(&Change::Install(vec![new.clone()]), &["--version", OLD]);
+
+            let (old, list) = look("an old one is installed");
+            let old = old.unwrap();
+            assert_eq!(old.installed, OLD);
+            let newest = old.available.clone().unwrap();
+            assert!(found().installed);
+
+            // what is pinned is known, and left out of an upgrade of all
+            let pin = |verb: &str| {
+                let words = [
+                    "winget", "pin", verb, "--id", ID, "--exact", "--source", "winget",
+                ];
+                assert_eq!(winget(&words.map(String::from)), Ok(0));
+                let raw = r.run(&packages_winget::pins_args(), READ_TIMEOUT, &no);
+                println!("{}", String::from_utf8_lossy(&raw.stdout));
+            };
+            pin("add");
+            let (pinned, all) = look("pinned");
+            assert!(pinned.unwrap().pinned);
+            let steps = commands(Manager::Winget, &Change::UpgradeAll(all), None).unwrap();
+            assert_eq!(steps.pinned, [ID]);
+            pin("remove");
+            assert!(!list.packages.iter().any(|p| p.pinned));
+
+            // of all, only this one: the others are the image's
+            let only = Listing {
+                packages: vec![old],
+                ..list
+            };
+            go(&Change::UpgradeAll(only), &[]);
+            let now = look("upgraded").0.unwrap();
+            assert_eq!((&now.installed, &now.available), (&newest, &None));
+
+            // nothing newer: winget fails, and says why
+            let again = commands(Manager::Winget, &Change::Upgrade(vec![now.clone()]), None);
+            let code = winget(&again.unwrap().commands[0]).unwrap();
+            let why = winget_error(&r, code);
+            println!("{code:#X}: {why:?}");
+            assert!(code < 0 && why.is_some());
+
+            go(&Change::Remove(vec![now]), &[]);
+            assert_eq!(look("removed").0, None);
+            go(&Change::Refresh, &[]);
+            go(&Change::Install(vec![new]), &[]);
+            assert_eq!(look("the newest").0.unwrap().installed, newest);
         }
 
         /// On Windows it is the only one, and it is a file with `.exe`.

@@ -6,11 +6,14 @@
 
 use super::docker_glue::no_docker_by_env;
 use super::*;
+use crate::fail_box::Failure;
 use crate::i18n::t;
-use crate::packages_ask::{Ask, Verb, lines, whole_lines, words_of};
+use crate::packages::Manager;
+use crate::packages_ask::{Ask, Verb, id_of, lines, whole_lines, words_of};
 use crate::packages_change::shown_lines;
-use crate::packages_run::{LocalRunner, RemoteRunner, Runner, Unavailable};
+use crate::packages_run::{LocalRunner, RemoteRunner, Runner, Unavailable, winget_error};
 use crate::packages_view::Outcome;
+use crate::packages_winget;
 use crate::toolwin::Kind;
 
 /// What a new app uses for this computer's package manager: the real one,
@@ -355,7 +358,7 @@ impl App {
     }
 
     /// The confirmed commands on the terminal, one after the other; the
-    /// first that fails ends it. Their output stays until a key.
+    /// first that fails ends it (winget: [`Self::run_each`]). Their output stays until a key.
     pub(super) fn run_packages(
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
@@ -368,9 +371,11 @@ impl App {
         let Some(job) = self.pending_packages.take() else {
             return;
         };
+        if job.ask.manager == Manager::Winget {
+            return self.run_each(job, suspend);
+        }
         // not the panel's folder: its files must not choose what runs
-        let root = if cfg!(windows) { "C:\\" } else { "/" };
-        let home = self.home_dir.clone().unwrap_or_else(|| root.into());
+        let home = self.packages_folder();
         let typed = |i: usize, host: Option<&str>| {
             shown_lines(std::slice::from_ref(&job.ask.steps.commands[i]), host)
         };
@@ -421,25 +426,151 @@ impl App {
         if let Err(e) = outcome {
             // with the failure it is one of the lines of a warning
             said.extend(done.take());
-            said.push(if started {
-                crate::tr!(
-                    "터미널 복귀 실패 (명령은 실행됨): {e}",
-                    "Terminal restore failed (the commands were run): {e}"
-                )
-            } else {
-                crate::tr!(
-                    "터미널 전환 실패, 명령은 실행하지 않음: {e}",
-                    "Could not switch the terminal, nothing was run: {e}"
-                )
-            });
+            said.push(no_terminal(started, &e));
         }
-        match self.packages.as_mut().filter(|p| p.serial() == job.serial) {
+        self.packages_ran(job.serial, said, done);
+    }
+
+    /// Where the commands run.
+    fn packages_folder(&self) -> PathBuf {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        self.home_dir.clone().unwrap_or_else(|| root.into())
+    }
+
+    /// The commands of winget, one for each package: one that fails does not
+    /// keep the others from running, only Ctrl-C does. What failed is told
+    /// in one box, and recorded once.
+    fn run_each(
+        &mut self,
+        job: PackagesJob,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let home = self.packages_folder();
+        let launcher = Arc::clone(&self.launcher);
+        let discard = Arc::clone(&self.discard_input);
+        let runner = self.packages.as_ref().map(PackagesPane::runner);
+        let commands = &job.ask.steps.commands;
+        let all = commands.len();
+        let (mut started, mut done, mut stopped) = (false, 0, false);
+        // the last of `failed` is what Ctrl-C ended
+        let mut stopped_one = false;
+        // (what, why)
+        let mut failed: Vec<(String, String)> = Vec::new();
+        let outcome = suspend(&mut || {
+            started = true;
+            // what winget says about a code, asked for once
+            let mut known: Vec<(i32, Option<String>)> = Vec::new();
+            for (i, (argv, command)) in job.ask.argv.iter().zip(commands).enumerate() {
+                // between two commands, or during one that ended well
+                if launcher.interrupted() {
+                    stopped = true;
+                    break;
+                }
+                let line = shown_lines(std::slice::from_ref(command), None).concat();
+                println!("\r\n({}/{all}) {line}", i + 1);
+                discard();
+                let (why, stop) = match launcher.run_shell(argv, &home) {
+                    Ok(0) => {
+                        done += 1;
+                        continue;
+                    }
+                    Ok(code) if launcher.interrupted() || packages_winget::stopped(code) => {
+                        (ended(-1, false).1, true)
+                    }
+                    Ok(code) if code < -1 => {
+                        if !known.iter().any(|(c, _)| *c == code) {
+                            let said = runner.as_deref().and_then(|r| winget_error(r, code));
+                            known.push((code, said));
+                        }
+                        let said = known.iter().find(|(c, _)| *c == code);
+                        let hex = format!("{code:#X}");
+                        let why = match said.and_then(|(_, said)| said.clone()) {
+                            Some(said) => format!("{said} ({hex})"),
+                            None => crate::tr!("종료 코드 {hex}", "Exit code {hex}"),
+                        };
+                        (why, false)
+                    }
+                    Ok(code) => {
+                        let (shown, why) = ended(code, false);
+                        (why, shown.is_none())
+                    }
+                    Err(e) => (e, false),
+                };
+                println!("\r\n{}", crate::compare_view::sanitize(&why));
+                failed.push((id_of(command).map_or(line, str::to_string), why));
+                if stop {
+                    (stopped, stopped_one) = (true, true);
+                    break;
+                }
+            }
+            let text = counts(done, failed.len(), all, stopped);
+            println!("\r\n{text}");
+            launcher.wait_key();
+            if failed.is_empty() { Ok(()) } else { Err(text) }
+        });
+        let mut said = Vec::new();
+        let text = counts(done, failed.len(), all, stopped);
+        let mut good = None;
+        if started {
+            if failed.is_empty() && !stopped {
+                good = Some(text.clone());
+            } else {
+                said.push(text.clone());
+            }
+        }
+        if let Err(e) = outcome {
+            said.extend(good.take());
+            said.push(no_terminal(started, &e));
+        }
+        // only what the person stopped is no failure to tell
+        if failed.len() > usize::from(stopped_one) {
+            let (title, _) = words_of(job.ask.verb);
+            let title = crate::tr!("winget 실패: {title}", "winget failed: {title}");
+            let details = failed.iter().map(|(what, why)| format!("{what}: {why}"));
+            let mut failure = Failure::new(title, text, details.collect());
+            failure.items = failed.into_iter().map(|(what, _)| what).collect();
+            self.tell_failure(failure);
+        }
+        self.packages_ran(job.serial, said, good);
+    }
+
+    /// Tell the window that asked, or the status line, how it went.
+    fn packages_ran(&mut self, serial: u64, mut said: Vec<String>, done: Option<String>) {
+        match self.packages.as_mut().filter(|p| p.serial() == serial) {
             Some(pane) => pane.after_run(said, done),
             None => {
                 said.extend(done);
                 self.status = Some(said.join(" · "));
             }
         }
+    }
+}
+
+/// How many commands did what; those after a Ctrl-C were not started.
+fn counts(done: usize, failed: usize, all: usize, stopped: bool) -> String {
+    let mut text = crate::tr!("완료 {done}, 실패 {failed}", "{done} done, {failed} failed");
+    if stopped {
+        let left = all - done - failed;
+        text.push_str(&crate::tr!(
+            ", 중단하여 시작하지 않음 {left}",
+            ", {left} not started (stopped)"
+        ));
+    }
+    text
+}
+
+/// The terminal could not be handed over, or taken back.
+fn no_terminal(started: bool, e: &std::io::Error) -> String {
+    if started {
+        crate::tr!(
+            "터미널 복귀 실패 (명령은 실행됨): {e}",
+            "Terminal restore failed (the commands were run): {e}"
+        )
+    } else {
+        crate::tr!(
+            "터미널 전환 실패, 명령은 실행하지 않음: {e}",
+            "Could not switch the terminal, nothing was run: {e}"
+        )
     }
 }
 
@@ -498,10 +629,17 @@ fn question(ask: &Ask, size: (u16, u16)) -> (Vec<String>, bool) {
     match lines(ask, width, most) {
         Some(lines) => (lines, true),
         None => {
-            let small = t(
-                "터미널이 너무 작음: 창을 키우세요",
-                "Terminal too small: make it bigger",
-            );
+            let small = if ask.steps.commands.len() > 2 {
+                t(
+                    "터미널이 너무 작음: 창을 키우거나 더 적게 고르세요",
+                    "Terminal too small: make it bigger or choose fewer",
+                )
+            } else {
+                t(
+                    "터미널이 너무 작음: 창을 키우세요",
+                    "Terminal too small: make it bigger",
+                )
+            };
             (vec![small.to_string()], false)
         }
     }
