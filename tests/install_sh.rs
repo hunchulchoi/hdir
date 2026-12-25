@@ -108,6 +108,8 @@ impl Env {
             .env("XDG_DATA_HOME", self.base.join("xdg-data"))
             .env("XDG_CONFIG_HOME", self.base.join("xdg-config"))
             .env("SHELL", "/bin/bash")
+            // (or the real `.zshrc` of who runs the tests is written)
+            .env_remove("ZDOTDIR")
             .env("HDIR_INSTALL_TEST_NO_SYSTEM", "1")
             .env_remove("HDIR_INSTALL_TEST_SHA256")
             .stdin(Stdio::null());
@@ -412,6 +414,8 @@ fn sourced(e: &Env, code: &str, extra: &[(&str, &str)]) -> String {
         .arg(format!(". \"$1\"; {code}"))
         .arg("sh")
         .arg(e.repo.join("scripts/install.sh"))
+        .env("HOME", &e.home)
+        .env_remove("ZDOTDIR")
         .env("HDIR_INSTALL_SOURCE_ONLY", "1");
     for (k, v) in extra {
         c.env(k, v);

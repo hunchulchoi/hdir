@@ -242,28 +242,15 @@ fn trash_archive_remote_and_found_lists_never_run_git() {
 #[cfg(unix)]
 #[test]
 fn a_real_repository_gets_its_badges_after_the_tick() {
-    let git_ok = std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !git_ok {
+    use crate::gitstat::testgit;
+    if !testgit::git_available() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (tmp.path().join("repo"), tmp.path().join("other"));
     fs::create_dir(&a).unwrap();
     fs::create_dir(&b).unwrap();
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&a)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?}");
-    };
+    let git = |args: &[&str]| testgit::git(&a, args);
     git(&["init", "-q", "-b", "main"]);
     fs::write(a.join(".gitignore"), "*.log\n").unwrap();
     fs::write(a.join("tracked.txt"), "1").unwrap();

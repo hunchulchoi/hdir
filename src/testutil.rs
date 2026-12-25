@@ -371,6 +371,11 @@ impl Cmd for LocalSh {
                     .arg("-c")
                     .arg(c)
                     .env("HOME", &self.home)
+                    // (not the repository that the tests run in)
+                    .current_dir(match self.home.is_dir() {
+                        true => self.home.clone(),
+                        false => std::env::temp_dir(),
+                    })
                     .output()
                     .unwrap(),
             ),

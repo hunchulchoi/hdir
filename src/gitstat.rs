@@ -1206,14 +1206,27 @@ pub(crate) mod testgit {
     use super::*;
 
     pub fn git_available() -> bool {
+        not_led_elsewhere();
         std::process::Command::new("git")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
     }
 
+    /// Stops a test that git would run in another repository than its own,
+    /// as in a hook, where git sets `GIT_DIR`: its commits and resets would
+    /// land in the repository of whoever runs the tests.
+    fn not_led_elsewhere() {
+        let set: Vec<&str> = LEAD_ELSEWHERE
+            .into_iter()
+            .filter(|n| std::env::var_os(n).is_some())
+            .collect();
+        assert!(set.is_empty(), "unset {set:?} to run the tests");
+    }
+
     /// Settings and a home that are not there.
     pub fn alone() -> Vec<(OsString, OsString)> {
+        not_led_elsewhere();
         let nowhere = std::env::temp_dir().join("hdir-test-no-such-folder");
         [
             "GIT_CONFIG_GLOBAL",
