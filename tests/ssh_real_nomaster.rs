@@ -41,15 +41,23 @@ impl TransferCtl for Ctl {
     }
 }
 
+/// A decomposed (NFD) name, as macOS makes them.
+const NFD: &str = "\u{1112}\u{1161}\u{11ab}e\u{301}.txt";
+
 /// Removes the fixed names the tests make, then the folder.
 struct RemoteDir(Arc<dyn Cmd>, SshTarget, String);
 
 impl Drop for RemoteDir {
     fn drop(&mut self) {
         let q = String::from_utf8(sh_quote(self.2.as_bytes())).unwrap();
-        let s =
-            format!("cd -- {q} && rm -f -- 'up.txt' 'down.txt' 'secret.txt'; cd / && rmdir -- {q}");
-        let _ = self.0.run(&exec_argv(&self.1, s.as_bytes()));
+        let s = format!(
+            "cd -- {q} && rm -f -- 'up.txt' 'down.txt' 'secret.txt' '{NFD}'; cd / && rmdir -- {q}"
+        );
+        let out = self.0.run(&exec_argv(&self.1, s.as_bytes()));
+        // said, not a panic: this may run while a test is failing
+        if out.code != Some(0) {
+            eprintln!("left on the server: {}", self.2);
+        }
     }
 }
 
@@ -136,9 +144,9 @@ fn every_command_logs_in_on_its_own() {
         std::fs::read(back.path().join("down.txt")).unwrap(),
         b"from there"
     );
-    // a decomposed (NFD) name, as macOS makes them, received alone keeps
-    // its name (Windows' tar.exe would compose it, HDIR-132)
-    let nfd = "\u{1112}\u{1161}\u{11ab}e\u{301}.txt";
+    // a decomposed name received alone keeps its name (Windows' tar.exe would
+    // compose it, HDIR-132)
+    let nfd = NFD;
     let mk = format!(
         "cd -- {} && printf 'nfd' > {}",
         String::from_utf8(sh_quote(dir.as_bytes())).unwrap(),
