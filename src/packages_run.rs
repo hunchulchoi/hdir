@@ -1087,7 +1087,12 @@ mod tests {
 
         fn program(dir: &Path, name: &str, body: &str, mode: u32) {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let text = format!("#!/bin/sh\n{body}\n");
+            if mode & 0o111 != 0 {
+                crate::testutil::write_script(&p, &text);
+            } else {
+                std::fs::write(&p, text).unwrap();
+            }
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
 
@@ -1644,14 +1649,12 @@ mod tests {
     #[cfg(unix)]
     mod local_apt {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         fn folder(programs: &[&str]) -> tempfile::TempDir {
             let d = tempfile::tempdir().unwrap();
             for name in programs {
                 let p = d.path().join(name);
-                std::fs::write(&p, "#!/bin/sh\nprintf '%s' \"$LC_ALL\"\n").unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                crate::testutil::write_script(&p, "#!/bin/sh\nprintf '%s' \"$LC_ALL\"\n");
             }
             d
         }

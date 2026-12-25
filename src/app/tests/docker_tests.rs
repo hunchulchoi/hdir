@@ -740,3 +740,199 @@ fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
     screen(&mut app, 80, 20);
     assert!(!app.tool_full());
 }
+
+// ---- quitting stops the list readers (HDIR-369)
+
+/// A cap on the readers' wait that no loaded machine reaches: where a test
+/// asserts that a reader has ended once quit returned, this proves the order.
+pub(super) const UNHURRIED: Duration = Duration::from_secs(30);
+
+/// A list command that runs until it is cancelled (`obeys`) or the test
+/// releases it, and takes a moment to be gone after that.
+#[derive(Default)]
+pub(super) struct Stall {
+    pub deaf: bool,
+    pub release: std::sync::atomic::AtomicBool,
+    pub started: std::sync::atomic::AtomicUsize,
+    pub ended: std::sync::atomic::AtomicUsize,
+}
+
+impl Stall {
+    pub fn deaf() -> Arc<Self> {
+        Arc::new(Self {
+            deaf: true,
+            ..Self::default()
+        })
+    }
+
+    pub fn until_cancelled(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        linger: Duration,
+    ) -> crate::session::CmdOutput {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.started.fetch_add(1, SeqCst);
+        let start = Instant::now();
+        while !(!self.deaf && cancel.load(SeqCst))
+            && !self.release.load(SeqCst)
+            && start.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(linger);
+        self.ended.fetch_add(1, SeqCst);
+        ok("")
+    }
+
+    pub fn started(&self) -> usize {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn ended(&self) -> usize {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A panel on a server whose every command is this one.
+    pub fn server(self: &Arc<Self>) -> Arc<crate::session::RemoteSession> {
+        Arc::new(crate::session::RemoteSession::new(
+            "prod".into(),
+            crate::remote::SshTarget {
+                host: "prod-web".into(),
+                port: None,
+                control_path: PathBuf::from("/tmp/hdir-1/cm-%C"),
+            },
+            crate::remote::RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            Arc::clone(self) as Arc<dyn crate::session::Cmd>,
+        ))
+    }
+}
+
+impl crate::session::Cmd for Stall {
+    fn run(&self, _: &[OsString]) -> crate::session::CmdOutput {
+        ok("")
+    }
+    fn run_interactive(&self, _: &[OsString]) -> crate::session::CmdOutput {
+        ok("")
+    }
+    fn run_cancellable(
+        &self,
+        _: &[OsString],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::session::CmdOutput {
+        self.until_cancelled(cancel, Duration::from_millis(50))
+    }
+    /// Far over the linger: the order is proved, not raced.
+    fn stop_grace(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+}
+
+impl crate::docker_run::Transport for Stall {
+    fn run(
+        &self,
+        _: &[String],
+        _: Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::session::CmdOutput {
+        self.until_cancelled(cancel, Duration::from_millis(50))
+    }
+    fn stream(&self, _: &[String]) -> Result<crate::session::Stream, String> {
+        Err(String::new())
+    }
+    fn tty_argv(&self, _: &[String]) -> Result<Vec<OsString>, crate::docker::DockerError> {
+        Ok(vec![])
+    }
+    fn host(&self) -> Option<String> {
+        None
+    }
+    fn asked_program(&self) -> Option<String> {
+        None
+    }
+}
+
+fn quit_within(app: &mut App, limit: Duration) -> Duration {
+    app.terminate();
+    let start = Instant::now();
+    app.quit_jobs(limit, &mut Vec::new());
+    start.elapsed()
+}
+
+fn quit(app: &mut App) -> Duration {
+    quit_within(app, Duration::from_secs(30))
+}
+
+#[test]
+fn quitting_waits_until_the_docker_reader_has_ended() {
+    // the window open at the quit, and one closed just before it
+    for close_first in [false, true] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
+        app.docker_local = Some(stall.clone());
+        app.panel_action(Action::Docker);
+        wait_for(&mut app, "ps runs", |_| stall.started() == 1);
+        if close_first {
+            app.panel_action(Action::Docker);
+        }
+        let took = quit(&mut app);
+        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert!(took < UNHURRIED, "{took:?}");
+    }
+}
+
+#[test]
+fn closing_the_docker_window_stops_its_reader() {
+    let stall = Arc::new(Stall::default());
+    let (_t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(stall.clone());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ps runs", |_| stall.started() == 1);
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ps is stopped", |_| stall.ended() == 1);
+}
+
+#[test]
+fn quitting_waits_only_so_long_for_a_reader_that_ignores_cancel() {
+    let stall = Stall::deaf();
+    let (_t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(stall.clone());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ps runs", |_| stall.started() == 1);
+    let took = quit(&mut app);
+    let ended = stall.ended();
+    stall
+        .release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ended, 0);
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn a_hurried_quit_does_not_wait_for_a_reader_over_its_limit() {
+    let stall = Stall::deaf();
+    let (_t, mut app, _f) = fixture_trash();
+    // a quit that overran its limit would wait all of this
+    app.reader_stop = UNHURRIED;
+    app.docker_local = Some(stall.clone());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ps runs", |_| stall.started() == 1);
+    let took = quit_within(&mut app, Duration::ZERO);
+    stall
+        .release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(took < UNHURRIED / 3, "{took:?}");
+}
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_docker_reader_is_stopped() {
+    let stall = Arc::new(Stall::default());
+    let (_t, mut app, _f) = fixture_trash();
+    app.reader_stop = UNHURRIED;
+    app.panels[0].location = Location::Remote(stall.server());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "ssh runs", |_| stall.started() == 1);
+    quit(&mut app);
+    assert_eq!(stall.ended(), 1);
+}

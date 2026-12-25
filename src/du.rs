@@ -13,13 +13,13 @@
 //! itself and is marked. What cannot be read counts as far as it can be
 //! read and is marked with an error count; the run never fails for it.
 
+use crate::coalesce;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,59 @@ fn dir_key(md: &Metadata) -> Option<(u64, u64)> {
     {
         let _ = md;
         None
+    }
+}
+
+/// The channel a count reports on: a row's newest size takes the place of the
+/// one not read yet. What ends a row, the listing and the end are all kept.
+pub fn channel() -> (coalesce::Sender<Msg>, coalesce::Receiver<Msg>) {
+    coalesce::merging(superseded, newer)
+}
+
+fn superseded(msg: &Msg) -> Option<u64> {
+    match msg {
+        Msg::Size {
+            id, done: false, ..
+        } => Some(*id as u64 * 2),
+        Msg::Skipped { id, .. } => Some(*id as u64 * 2 + 1),
+        Msg::Unreadable(_) => Some(u64::MAX),
+        _ => None,
+    }
+}
+
+/// Two counts of one thing, which may be sent out of order: all of them grow.
+fn newer(old: Msg, new: Msg) -> Msg {
+    match (old, new) {
+        (
+            Msg::Size {
+                size: a,
+                errors: ea,
+                ..
+            },
+            Msg::Size {
+                id,
+                size,
+                errors,
+                done,
+            },
+        ) => Msg::Size {
+            id,
+            size: size.max(a),
+            errors: errors.max(ea),
+            done,
+        },
+        (
+            Msg::Skipped {
+                cloud: c, away: a, ..
+            },
+            Msg::Skipped { id, cloud, away },
+        ) => Msg::Skipped {
+            id,
+            cloud: cloud.max(c),
+            away: away.max(a),
+        },
+        (Msg::Unreadable(a), Msg::Unreadable(b)) => Msg::Unreadable(a.max(b)),
+        (_, new) => new,
     }
 }
 
@@ -722,7 +775,7 @@ fn walk(
 /// A run on a worker thread. Dropping it cancels the run; the thread is
 /// never joined (a folder on a dead mount may hold it).
 pub struct Scan {
-    pub rx: Receiver<Msg>,
+    pub rx: coalesce::Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     /// Also called on cancel: a remote run kills its `ssh` child with it.
     stop: Option<Box<dyn Fn() + Send + Sync>>,
@@ -733,7 +786,7 @@ pub struct Scan {
 
 impl Scan {
     pub fn spawn(root: PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let failed = tx.clone();
@@ -781,7 +834,7 @@ impl Scan {
     /// A scan run by someone else (the remote one): `stop` is called when
     /// it is cancelled or dropped, besides setting `cancel`.
     pub fn with_stop(
-        rx: Receiver<Msg>,
+        rx: coalesce::Receiver<Msg>,
         cancel: Arc<AtomicBool>,
         stop: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -794,7 +847,7 @@ impl Scan {
     }
 
     /// A scan fed by hand (tests).
-    pub fn detached(rx: Receiver<Msg>) -> Self {
+    pub fn detached(rx: coalesce::Receiver<Msg>) -> Self {
         Self {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1638,7 +1691,7 @@ mod tests {
     fn a_scan_with_a_stop_calls_it_when_cancelled_or_dropped() {
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
-        let (_tx, rx) = mpsc::channel();
+        let (_tx, rx) = channel();
         let flag = Arc::new(AtomicBool::new(false));
         let c = Arc::clone(&calls);
         let scan = Scan::with_stop(rx, Arc::clone(&flag), move || {
@@ -1833,5 +1886,37 @@ mod tests {
         let (rows, end) = count_ruled(&root, &rules, &["away"]);
         assert!(rows.is_empty());
         assert!(matches!(end, Msg::End { error: Some(_), .. }), "{end:?}");
+    }
+
+    #[test]
+    fn sizes_nobody_reads_are_kept_as_the_newest_of_each_row() {
+        let (tx, rx) = channel();
+        let size = |id, size, done| Msg::Size {
+            id,
+            size,
+            errors: 0,
+            done,
+        };
+        for n in 1..=10_000 {
+            tx.send(size(0, n, false)).unwrap();
+            tx.send(size(1, n, false)).unwrap();
+            tx.send(Msg::Unreadable(n as u32)).unwrap();
+        }
+        // sent late by another thread: the count does not go back
+        tx.send(size(1, 5, false)).unwrap();
+        tx.send(Msg::Unreadable(5)).unwrap();
+        tx.send(size(0, 10_001, true)).unwrap();
+        tx.send(Msg::End {
+            cancelled: false,
+            error: None,
+        })
+        .unwrap();
+        let got: Vec<Msg> = rx.try_iter().collect();
+        eprintln!("HDIR-356 size messages waiting after 30,000: {}", got.len());
+        assert_eq!(got.len(), 5, "messages wait");
+        assert!(got.contains(&Msg::Unreadable(10_000)));
+        assert!(got.contains(&size(0, 10_001, true)));
+        assert!(got.contains(&size(1, 10_000, false)));
+        assert!(matches!(got.last(), Some(Msg::End { .. })));
     }
 }

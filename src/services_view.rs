@@ -75,6 +75,10 @@ pub struct ServicesPane {
     pub log_of: Option<(Scope, String)>,
     transport: Arc<dyn Transport>,
     lister: Lister,
+    /// Counts the list workers still alive: the window holds a clone of its
+    /// own for those it starts later, so it is dropped before the count is
+    /// read.
+    readers: Arc<()>,
     /// The list is of this scope (what a refresh and an action are about).
     scope: Scope,
     every: Duration,
@@ -114,11 +118,23 @@ impl ServicesPane {
     }
 
     pub fn open_every(t: Arc<dyn Transport>, scope: Scope, every: Duration) -> Self {
+        Self::open_counted(t, scope, every, &Arc::default())
+    }
+
+    /// As [`open_every`](Self::open_every), `readers` counting the list
+    /// workers still alive.
+    pub fn open_counted(
+        t: Arc<dyn Transport>,
+        scope: Scope,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel();
         Self {
             log: None,
             log_of: None,
-            lister: Lister::spawn(Arc::clone(&t), scope, every),
+            lister: Lister::spawn_counted(Arc::clone(&t), scope, every, readers),
+            readers: Arc::clone(readers),
             transport: t,
             scope,
             every,
@@ -160,7 +176,8 @@ impl ServicesPane {
     /// it are dropped, so that nothing of the old scope can land in the new.
     pub fn toggle_scope(&mut self) {
         self.scope = self.scope.other();
-        self.lister = Lister::spawn(Arc::clone(&self.transport), self.scope, self.every);
+        let t = Arc::clone(&self.transport);
+        self.lister = Lister::spawn_counted(t, self.scope, self.every, &self.readers);
         self.lister.set_paused(self.paused);
         self.rows.clear();
         self.notes.clear();
@@ -876,6 +893,14 @@ mod tests {
         }
     }
 
+    fn wait_unread(p: &ServicesPane) {
+        let start = Instant::now();
+        while p.lister.rx.waiting() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn pane_over(f: &Arc<Fake>, scope: Scope) -> ServicesPane {
         let mut p = ServicesPane::open_every(f.clone(), scope, Duration::from_secs(3600));
         wait(&mut p, "the list", |p| !p.loading());
@@ -963,6 +988,46 @@ mod tests {
         p.refresh();
         wait(&mut p, "one row", |p| p.shown().len() == 1);
         assert_eq!(p.selected().unwrap().name, "ssh.service");
+    }
+
+    #[test]
+    fn a_clearing_error_followed_by_a_hiccup_still_clears_the_list() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let asks = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let list = sample();
+        let f = Fake::new({
+            let (asks, go) = (Arc::clone(&asks), Arc::clone(&go));
+            move |a| {
+                if !(a.iter().any(|w| w == "list-units")) {
+                    return testutil::ok("");
+                }
+                let n = asks.fetch_add(1, SeqCst);
+                if n == 0 {
+                    return testutil::ok(&list);
+                }
+                // held until the pane has taken the good list
+                while !go.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                match n {
+                    1 => testutil::fail(1, "Failed to connect to bus: No such file or directory"),
+                    _ => testutil::fail(1, "Error response: busy"),
+                }
+            }
+        });
+        let mut p = ServicesPane::open_every(f.clone(), Scope::System, Duration::from_millis(1));
+        wait(&mut p, "the list", |p| !p.shown().is_empty());
+        go.store(true, SeqCst);
+        // the terminal is away: nothing ticks for many intervals
+        wait_unread(&p);
+        std::thread::sleep(Duration::from_millis(100));
+        p.tick();
+        assert!(p.shown().is_empty(), "the rows of the old list stay");
+        wait(&mut p, "the hiccup", |p| {
+            p.error() == Some("Error response: busy")
+        });
+        assert!(p.shown().is_empty());
     }
 
     #[test]
