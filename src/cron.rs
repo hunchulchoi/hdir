@@ -252,14 +252,13 @@ fn looks_like_a_job(text: &str) -> bool {
     let Some(&first) = words.first() else {
         return false;
     };
+    // cronie: a `-` before the schedule keeps the job out of the log
+    let first = first.strip_prefix('-').unwrap_or(first);
     if first.starts_with('@') {
         // a lone `@word` parses only when it is one of cron's
         return Schedule::parse(first).is_ok();
     }
-    // cronie: a `-` before the schedule keeps the job out of the log
-    words.len() == 6
-        && is_schedule_field(first.strip_prefix('-').unwrap_or(first))
-        && words[1..5].iter().all(|w| is_schedule_field(w))
+    words.len() == 6 && is_schedule_field(first) && words[1..5].iter().all(|w| is_schedule_field(w))
 }
 
 /// Numbers, `*` and month or day names, joined by `,` `-` `/` `~`. Only `~`
@@ -1161,10 +1160,22 @@ junk line\n";
             "-* * * * * x",
             "-*/5 * * * * x",
             "-5 * * * * x",
+            "-@reboot /usr/bin/x",
         ] {
             let text = format!("# {off}\n1 * * * * a\n");
             assert_eq!(tab(text.as_bytes()).name_comment(1), None, "{off}");
         }
+        // the fields themselves, not only lines hdir reads as a whole job
+        for field in [
+            "*/5", "0-59/15", "1,2", "JAN-mar", "mon-FRI", "~", "~30", "0~30/5",
+        ] {
+            assert!(is_schedule_field(field), "{field}");
+        }
+        for field in ["", "-", "1,", "*/", "1-", "mon,,tue", "--"] {
+            assert!(!is_schedule_field(field), "{field:?}");
+        }
+        assert!(looks_like_a_job("1~5 */5 1-5 JAN mon-FRI x"));
+        assert!(looks_like_a_job("-0-59/15 * * * * x"));
     }
 
     #[test]
