@@ -902,6 +902,12 @@ fn ended(app: &mut App, left: usize) {
         std::thread::sleep(Duration::from_millis(2));
     }
     app.tick();
+    // (a look-up frees its place before it sends the answer)
+    while left == 0 && app.cd_waiting() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+        std::thread::sleep(Duration::from_millis(2));
+        app.tick();
+    }
     settle_loads(app);
 }
 
