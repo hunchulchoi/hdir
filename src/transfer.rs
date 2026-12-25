@@ -45,8 +45,9 @@
 //! would be deleted for good stay. After Esc what has arrived is synced (30 s)
 //! and put in place, and no source is deleted.
 //!
-//! What a server replaces must still be what the user agreed to, and a moved
-//! source goes only if what was placed is still there ([`identity_cmd`]).
+//! What a server replaces must still be what the user agreed to (one that
+//! cannot be identified is not replaced), and a moved source goes only if
+//! what was placed is still there, by [`identity_cmd`] and by its ctime.
 //! Without `mv -T` the replaced files stay in their stages until the renames
 //! are synced.
 
@@ -1297,9 +1298,9 @@ pub struct Placing<'a> {
     pub keep_old: bool,
     /// Replace only this: the [`identity_cmd`] answer and the name.
     pub approved: Option<(&'a [u8], &'a [u8])>,
-    /// Tell the identity of the staged item of this name first, ended by a
-    /// NUL ([`parse_identity`]).
-    pub identify: Option<&'a [u8]>,
+    /// Tell, however it ends, what is at the target then: its inode and
+    /// ctime, ended by a NUL ([`parse_identity`]).
+    pub stamp: bool,
 }
 
 /// `path` without its last name.
@@ -1311,15 +1312,17 @@ fn parent_of(path: &[u8]) -> &[u8] {
     }
 }
 
-/// [`place_cmd`] with the checks of `how`. The identity is taken in the
-/// private stage, where nobody else can have changed the item.
+/// [`place_cmd`] with the checks of `how`.
 pub fn placing_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], how: &Placing) -> Vec<u8> {
     let mut cmd = Vec::new();
-    if let Some(name) = how.identify {
+    if how.stamp {
+        // a trap: read after all the body does, whichever way it leaves
         cmd = cat(&[
-            b"( ",
-            &identity_cmd(os, parent_of(from), name),
-            b" ); printf '\\0'; ",
+            b"hdir_to=",
+            &sh_quote(to),
+            b"; hdir_after() { printf '%s\\0' \"$(",
+            ctime_cmd(os),
+            b" -- \"$hdir_to\" 2>/dev/null)\"; }; trap hdir_after EXIT; ",
         ]);
     }
     if let Some((approved, name)) = how.approved {
@@ -1338,10 +1341,26 @@ pub fn placing_cmd(os: &RemoteOs, from: &[u8], to: &[u8], stage: &[u8], how: &Pl
     ])
 }
 
+/// Inode and ctime of one entry: a rewrite that puts size and modification
+/// time back still changes it. A rename and a removed hard link do too, so
+/// it is read after those.
+fn ctime_cmd(os: &RemoteOs) -> &'static [u8] {
+    match os {
+        RemoteOs::Bsd => b"TZ=UTC0 stat -f '%i:%Fc'",
+        RemoteOs::Linux | RemoteOs::Other(_) => b"TZ=UTC0 stat -c '%i:%z'",
+    }
+}
+
 /// What `dir/name` is now: a link's target, or a checksum of the inodes,
 /// sizes and modification times of the tree. A rename does not change it.
+///
+/// With `stat`: `%y` has nanoseconds on GNU and busybox (whose `%.9Y` is
+/// whole seconds). Without it, what `ls` shows (times to the minute).
 pub fn identity_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
-    let (top, fmt) = stat_words(os);
+    let stat: &[u8] = match os {
+        RemoteOs::Bsd => b"stat -f '%d:%i:%z:%Fm:%N'",
+        RemoteOs::Linux | RemoteOs::Other(_) => b"stat -c '%d:%i:%s:%y:%n'",
+    };
     let n = cat(&[b"./", &sh_quote(name)]);
     cat(&[
         b"cd -- ",
@@ -1350,42 +1369,59 @@ pub fn identity_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
         &n,
         b" ]; then printf 'l '; readlink ",
         &n,
-        b"; else t=$(",
-        top,
-        b" -- ",
+        b"; else export LC_ALL=C TZ=UTC0; s=$(find ",
         &n,
-        b") || exit 1; s=$(find ",
+        b" -exec ",
+        stat,
+        b" {} + 2>/dev/null) && [ -n \"$s\" ] || s=$(find ",
         &n,
-        b" -mindepth 1 -exec ",
-        fmt,
-        b" {} +) || exit 1; printf '%s\\n%s\\n' \"$t\" \"$s\" | LC_ALL=C sort | cksum; fi",
+        b" -exec ls -lnid {} \\;) || exit 1; [ -n \"$s\" ] || exit 1; \
+          printf '%s\\n' \"$s\" | sort | cksum; fi",
     ])
 }
 
-/// [`identity_cmd`] and [`count_cmd`] in one round trip.
+/// [`identity_cmd`], [`ctime_cmd`] and [`count_cmd`] in one round trip.
 pub fn recheck_cmd(os: &RemoteOs, dir: &[u8], name: &[u8]) -> Vec<u8> {
     cat(&[
         b"( ",
         &identity_cmd(os, dir, name),
-        b" ); printf '\\0'; ( ",
+        b" ); printf '\\0'; ",
+        ctime_cmd(os),
+        b" -- ",
+        &sh_quote(&cat(&[&into_dir(dir), name])),
+        b" 2>/dev/null; printf '\\0'; ( ",
         &count_cmd(dir, name),
         b" )",
     ])
 }
 
-/// The identity before the first NUL; `None` when it could not be told.
-pub fn parse_identity(stdout: &[u8]) -> Option<Vec<u8>> {
-    let end = stdout.iter().position(|&c| c == 0)?;
-    let id = stdout[..end].trim_ascii_end();
-    (!id.is_empty()).then(|| id.to_vec())
+/// What a command printed, without the newlines at its end (as `$(...)`
+/// drops them); `None` when nothing is left.
+fn told(out: &[u8]) -> Option<Vec<u8>> {
+    let end = out.iter().rposition(|&c| c != b'\n')? + 1;
+    Some(out[..end].to_vec())
 }
 
-/// What [`recheck_cmd`] printed.
-pub fn parse_recheck(stdout: &[u8]) -> Option<(Vec<u8>, u64)> {
-    let id = parse_identity(stdout)?;
-    let rest = stdout.splitn(2, |&c| c == 0).nth(1)?;
-    let count = std::str::from_utf8(rest).ok()?.trim().parse().ok()?;
-    Some((id, count))
+/// [`told`] of what stands before the first NUL.
+pub fn parse_identity(stdout: &[u8]) -> Option<Vec<u8>> {
+    let end = stdout.iter().position(|&c| c == 0)?;
+    told(&stdout[..end])
+}
+
+/// What [`recheck_cmd`] printed: identity, ctime, entry count.
+pub fn parse_recheck(stdout: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
+    let mut parts = stdout.split(|&c| c == 0);
+    let (id, ctime) = (told(parts.next()?)?, told(parts.next()?)?);
+    let count = std::str::from_utf8(parts.next()?).ok()?;
+    Some((id, ctime, count.trim().parse().ok()?))
+}
+
+/// Ask a server for the [`identity_cmd`] of `dir/name`; Esc stops it.
+fn identity_of(s: &RemoteSession, dir: &[u8], name: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+    let out = s
+        .exec_cancellable(&identity_cmd(&s.os, dir, name), cancel)
+        .ok()?;
+    (out.code == Some(0)).then(|| told(&out.stdout)).flatten()
 }
 
 /// Rename `from` onto `to`, never following `to`, then remove the (empty)
@@ -2206,11 +2242,11 @@ fn left_behind(path: &str) -> String {
 enum Placed {
     /// In place; maybe with a warning (the stage stayed).
     Done(Option<String>),
-    /// In place on a server ([`Placing`]): its identity, and the stage that
+    /// In place on a server ([`Placing`]): its ctime, and the stage that
     /// still holds what it replaced.
     Server {
         warning: Option<String>,
-        id: Option<Vec<u8>>,
+        ctime: Option<Vec<u8>>,
         old: Option<Vec<u8>>,
     },
     /// What was to be replaced changed since the user agreed.
@@ -2339,8 +2375,14 @@ fn place(
                     });
                 }
             };
-            let id = how.identify.and_then(|_| parse_identity(&out.stdout));
-            let placed = |warning, old| Ok(Placed::Server { warning, id, old });
+            let ctime = how.stamp.then(|| parse_identity(&out.stdout)).flatten();
+            let placed = |warning, old| {
+                Ok(Placed::Server {
+                    warning,
+                    ctime,
+                    old,
+                })
+            };
             match out.code {
                 Some(0) => return placed(None, None),
                 Some(OLD_KEPT) if how.keep_old => return placed(None, Some(p)),
@@ -3123,8 +3165,8 @@ struct Waiting {
     count: Option<u64>,
     /// What was put at the destination.
     placed: Option<Landed>,
-    /// Its [`identity_cmd`] answer, on a server.
-    id: Option<Vec<u8>>,
+    /// Its [`identity_cmd`] answer and ctime, on a server.
+    id: Option<(Vec<u8>, Vec<u8>)>,
     /// A later item of this job was written over it.
     replaced: bool,
 }
@@ -3209,12 +3251,11 @@ fn item<'a>(
             }
             // what the user is about to agree to
             if let Some(s) = spec.dst.session() {
-                let cmd = identity_cmd(&s.os, &b(&spec.dest_dir), &os_bytes(name));
-                approved = s
-                    .exec_cancellable(&cmd, ctl.cancel_flag())
-                    .ok()
-                    .filter(|o| o.code == Some(0))
-                    .and_then(|o| parse_identity(&cat(&[&o.stdout, b"\0"])));
+                let (dir, name) = (b(&spec.dest_dir), os_bytes(name));
+                approved = identity_of(s, &dir, &name, ctl.cancel_flag());
+                if ctl.is_cancelled() {
+                    return Step::Stop(OpOutcome::Cancelled);
+                }
             }
             match ctl.on_conflict(&dest) {
                 ConflictAction::Overwrite => overwrite = true,
@@ -3258,6 +3299,16 @@ fn item<'a>(
             }
             _ => false,
         };
+    // what replaces something on a server waits for the sync: without the
+    // identity of what was agreed to, that could be anything by then
+    if overwrite && !on_host_move && approved.is_none() && spec.dst.session().is_some() {
+        r.warnings.extend(discard(stage));
+        return Step::Skipped(Some(crate::tr!(
+            "덮어쓸 파일을 확인할 수 없어 덮어쓰지 않음: {}",
+            "Not replaced: the old file could not be identified: {}",
+            lossy(name)
+        )));
+    }
     // A move deletes the source only if it is still what was sent: not
     // changed meanwhile, and not replaced by the copy (the same file reached
     // through two connections, ssh to localhost).
@@ -3485,11 +3536,20 @@ fn finish_item<'a>(
     let raw = os_bytes(name);
     // one that waited for the sync of its batch
     let deferred = overwrite && !on_host_move;
+    // a move's item is identified while only we can reach it, and can be
+    // stopped there; after Esc its source stays anyway
+    let mut identity = None;
+    if before.is_some()
+        && !ctl.is_cancelled()
+        && let Stage::Remote(s, _, p) = &stage
+    {
+        identity = identity_of(s, p, &raw, ctl.cancel_flag());
+    }
     let how = Placing {
         replace: overwrite,
         keep_old: deferred,
         approved: approved.as_deref().filter(|_| deferred).map(|a| (a, &*raw)),
-        identify: before.is_some().then_some(&*raw),
+        stamp: identity.is_some(),
     };
     let mut id = None;
     match place(stage, name, how, restore) {
@@ -3501,18 +3561,18 @@ fn finish_item<'a>(
         }
         Ok(Placed::Server {
             warning,
-            id: told,
+            ctime,
             old,
         }) => {
             r.warnings.extend(warning);
-            id = told;
+            id = identity.zip(ctime);
             aside.extend(old);
         }
         Ok(Placed::Changed(warning)) => {
             r.warnings.extend(warning);
             return Step::Skipped(Some(crate::tr!(
-                "승인한 뒤에 대상이 바뀌어 덮어쓰지 않음: {}",
-                "Not replaced: the target changed after you agreed: {}",
+                "승인한 뒤에 대상이 바뀌었거나 확인할 수 없어 덮어쓰지 않음: {}",
+                "Not replaced: the target changed after you agreed, or cannot be told: {}",
                 lossy(name)
             )));
         }
@@ -4824,7 +4884,7 @@ fn settle_server<'a>(
             _ => {}
         }
         let aside = std::mem::take(&mut server.aside);
-        remove_old(dst, aside, &synced, r);
+        remove_old(dst, &spec.dest_dir, aside, &synced, r);
         delete_sent(spec, server, std::mem::take(waiting), synced, ctl, r);
     }
     if ctl.is_cancelled() && r.outcome == OpOutcome::Done {
@@ -4849,20 +4909,32 @@ fn settle_server<'a>(
     }
 }
 
-/// Remove the stages that hold what was replaced, once the renames are on the
-/// disk (or the server has no `sync`, as before). Otherwise they stay, named.
-fn remove_old(dst: &RemoteSession, stages: Vec<Vec<u8>>, synced: &Synced, r: &mut OpReport) {
-    if stages.is_empty() {
-        return;
-    }
+/// Remove the stages in `dir` that hold what was replaced, once the renames
+/// are on the disk (or the server has no `sync`, as before). Otherwise they
+/// stay, told in one line.
+fn remove_old(
+    dst: &RemoteSession,
+    dir: &Path,
+    stages: Vec<Vec<u8>>,
+    synced: &Synced,
+    r: &mut OpReport,
+) {
     let refs: Vec<&[u8]> = stages.iter().map(Vec::as_slice).collect();
     let safe = matches!(synced, Synced::Yes | Synced::NoCommand);
+    let mut left = 0;
     for run in crate::remote::batches(&refs, unstage_all_cmd) {
         let gone = safe && matches!(dst.exec(&unstage_all_cmd(&run)), Ok(o) if o.code == Some(0));
         if !gone {
-            let left = run.iter().map(|p| left_behind(&String::from_utf8_lossy(p)));
-            r.warnings.extend(left);
+            left += run.len();
         }
+    }
+    if left > 0 {
+        r.warnings.push(crate::tr!(
+            "덮어쓰기 전의 파일 {}개가 {}의 임시 폴더(.hdir-xfer.*)에 남음",
+            "{} replaced files stayed in temp folders (.hdir-xfer.*) in {}",
+            left,
+            dir.display()
+        ));
     }
 }
 
@@ -4939,7 +5011,10 @@ fn delete_sent(
                     "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}",
                     "Source kept: what was received could not be checked: {name}"
                 )),
-                Some((id, count)) if Some(count) != w.count || Some(&id) != w.id.as_ref() => {
+                Some((id, ctime, count))
+                    if Some(count) != w.count
+                        || w.id.as_ref().is_none_or(|(i, c)| *i != id || *c != ctime) =>
+                {
                     Step::Partial(crate::tr!(
                         "받은 항목이 바뀌었거나 확인할 수 없어 원본을 지우지 않음: {name}",
                         "Source kept, what was received has changed or cannot be told: {name}"
@@ -6482,17 +6557,17 @@ mod tests {
     ) -> Arc<FakeCmd> {
         FakeCmd::new(move |a| {
             let c = remote_cmd(a).unwrap_or_default();
-            if !c.contains("printf 'l '") {
+            if !c.contains("printf 'l '") && !c.contains("trap hdir_after") {
                 return respond(a);
             }
-            let told = |mut o: CmdOutput| {
+            let after = |mut o: CmdOutput, head: &[u8]| {
                 if o.code == Some(0) || o.code == Some(OLD_KEPT) {
-                    o.stdout = [b"7 1\n\0".as_slice(), &o.stdout].concat();
+                    o.stdout = [head, &o.stdout].concat();
                 }
                 o
             };
             if c.ends_with("|| exit 46") {
-                return told(respond(a));
+                return after(respond(a), b"9 c\n\0");
             }
             let Some((_, count)) = c.split_once("printf '\\0'; ( ") else {
                 return ok("7 1\n");
@@ -6500,18 +6575,21 @@ mod tests {
             let mut a = a.to_vec();
             let at = a.iter().position(|w| w == "--").unwrap() + 2;
             a[at] = count.strip_suffix(" )").unwrap().to_string();
-            told(respond(&a))
+            after(respond(&a), b"7 1\n\x009 c\n\0")
         })
     }
 
-    /// What an [`identity_cmd`] is answered with: beside a placing, before
-    /// the entry count, or alone.
+    /// What the identity commands are answered with: beside a placing,
+    /// before the entry count, or alone.
     fn identified(c: &str, id: &str, n: u64) -> Option<CmdOutput> {
+        if c.contains("trap hdir_after") {
+            return Some(ok("9 c\n\0"));
+        }
         c.contains("printf 'l '").then(|| {
             if c.ends_with("|| exit 46") {
-                ok(&format!("{id}\n\0"))
+                ok("")
             } else if c.contains("| wc -c") {
-                ok(&format!("{id}\n\0{n}\n"))
+                ok(&format!("{id}\n\x009 c\n\0{n}\n"))
             } else {
                 ok(&format!("{id}\n"))
             }
@@ -11571,32 +11649,16 @@ mod tests {
     #[test]
     fn a_source_stays_unless_the_placed_item_is_known_to_be_the_same() {
         // replaced by another client, or its identity not to be had
-        for (placed, later) in [("7 1", "8 1"), ("", "7 1")] {
+        for (staged, later) in [("7 1", "8 1"), ("", "7 1")] {
             for between_servers in [true, false] {
                 let from = host(&[], &[], "0\x00");
-                let to = {
-                    let inner = receiver(&[], || ok(""));
-                    FakeCmd::new(move |a| {
-                        if a[0] == "pipe" {
-                            return fake_scp(a);
-                        }
-                        let c = remote_cmd(a).unwrap_or_default();
-                        let words: Vec<OsString> = a.iter().map(OsString::from).collect();
-                        let mut o = crate::session::Cmd::run(&*inner, &words);
-                        if c.ends_with("|| exit 46") {
-                            o.stdout = if placed.is_empty() {
-                                b"\0".to_vec()
-                            } else {
-                                format!("{placed}\n\0").into_bytes()
-                            };
-                        } else if c.contains("| wc -c")
-                            && let Some(told) = identified(c, later, 1)
-                        {
-                            return told;
-                        }
-                        o
-                    })
-                };
+                let to = registered(instead(receiver(&[], || ok("")), move |c| {
+                    if c.contains("| wc -c") && c.contains("printf 'l '") {
+                        identified(c, later, 1)
+                    } else {
+                        asks_identity(c, STAGE).then(|| ok(&format!("{staged}\n")))
+                    }
+                }));
                 let (r, gone) = if between_servers {
                     let s = between(JobKind::Move, &["a"], &from, &to);
                     let r = run(&s, &mut Ctl::new());
@@ -11608,10 +11670,21 @@ mod tests {
                     let gone = !trash.trashed.lock().unwrap().is_empty();
                     (r, gone)
                 };
-                assert!(!gone, "{placed} {later} {between_servers}");
+                assert!(!gone, "{staged} {later} {between_servers}");
                 assert_eq!((r.copied, r.partial), (0, 1), "{:?}", r.warnings);
             }
         }
+    }
+
+    /// `f`, with anything it was asked to place found there afterwards.
+    fn registered(f: Arc<FakeCmd>) -> Arc<FakeCmd> {
+        let sent = AtomicBool::new(false);
+        instead(f, move |c| {
+            if c.ends_with("|| exit 46") {
+                sent.store(true, Ordering::SeqCst);
+            }
+            (sent.load(Ordering::SeqCst) && c.starts_with("if [ -L '")).then(|| code(IS_OTHER))
+        })
     }
 
     #[test]
@@ -11634,16 +11707,34 @@ mod tests {
             let n = name.as_bytes();
             let from = cat(&[&stage, b"/", n]);
             let to = cat(&[&dir, b"/", n]);
+            let identity = told(&sh(&identity_cmd(&os, &stage, n)).stdout).expect("told");
             let how = Placing {
-                identify: Some(n),
+                stamp: true,
                 ..Placing::default()
             };
             let out = sh(&placing_cmd(&os, &from, &to, &stage, &how));
             assert_eq!(out.status.code(), Some(0), "{kind} {out:?}");
-            let placed = parse_identity(&out.stdout).expect("told");
-            let now = sh(&recheck_cmd(&os, &dir, n));
+            let ctime = parse_identity(&out.stdout).expect("a ctime");
             let count = if *kind == "folder" { 2 } else { 1 };
-            assert_eq!(parse_recheck(&now.stdout), Some((placed.clone(), count)));
+            let now = sh(&recheck_cmd(&os, &dir, n));
+            let want = Some((identity.clone(), ctime.clone(), count));
+            assert_eq!(parse_recheck(&now.stdout), want, "{kind}");
+            if *kind == "file" {
+                // rewritten in place, size and modification time put back
+                let at = dest.join(&name);
+                let was = fs::metadata(&at).unwrap().modified().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                fs::write(&at, "NEW").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .unwrap()
+                    .set_modified(was)
+                    .unwrap();
+                let now = parse_recheck(&sh(&recheck_cmd(&os, &dir, n)).stdout).unwrap();
+                assert_eq!(now.0, identity);
+                assert_ne!(now.1, ctime);
+            }
             // another one put in its place
             let at = dest.join(&name);
             match *kind {
@@ -11654,7 +11745,7 @@ mod tests {
                 }
             }
             let now = sh(&recheck_cmd(&os, &dir, n));
-            assert_ne!(parse_recheck(&now.stdout).unwrap().0, placed, "{kind}");
+            assert_ne!(parse_recheck(&now.stdout).unwrap().0, identity, "{kind}");
         }
     }
 
@@ -11681,6 +11772,9 @@ mod tests {
             ..Placing::default()
         };
         let cmd = placing_cmd(&os, &from, &to, &stage, &how);
+        let stamped = Placing { stamp: true, ..how };
+        let with = placing_cmd(&os, &from, &to, &stage, &stamped);
+        assert_eq!(sh(&with).status.code(), Some(CHANGED_SINCE));
         assert_eq!(sh(&cmd).status.code(), Some(CHANGED_SINCE));
         assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(sp.join(name)).unwrap(), "new");
@@ -11797,8 +11891,9 @@ mod tests {
                 assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
             } else {
                 assert!(matches!(r.outcome, OpOutcome::Failed(_)));
-                let left = r.warnings.iter().filter(|w| w.contains(STAGE)).count();
-                assert_eq!(left, 2, "{:?}", r.warnings);
+                let left: Vec<_> = r.warnings.iter().filter(|w| w.contains("/dst")).collect();
+                assert_eq!(left.len(), 1, "{:?}", r.warnings);
+                assert!(left[0].contains('2'), "{left:?}");
             }
             assert_eq!(steps(&f), want, "{kind:?} {second}");
             let moved = if kind == JobKind::Move { 2 } else { 0 };
@@ -11842,6 +11937,178 @@ mod tests {
     fn an_item_over_a_whole_batch_has_one_to_itself() {
         let done = between_of("1\x00300000\x001\x00", &["a", "b", "c"]);
         assert_eq!(done, ["place", "sync", "place", "sync", "place", "sync"]);
+    }
+
+    // ---- second review (HDIR-373) ----
+
+    /// `inner`, with the commands `but` answers itself.
+    fn instead(
+        inner: Arc<FakeCmd>,
+        but: impl Fn(&str) -> Option<CmdOutput> + Send + Sync + 'static,
+    ) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            if a[0] == "pipe" {
+                return fake_scp(a);
+            }
+            if let Some(o) = but(remote_cmd(a).unwrap_or_default()) {
+                return o;
+            }
+            let words: Vec<OsString> = a.iter().map(OsString::from).collect();
+            crate::session::Cmd::run(&*inner, &words)
+        })
+    }
+
+    /// An identity query on its own, of something under `dir`.
+    fn asks_identity(c: &str, dir: &str) -> bool {
+        c.starts_with(&format!("cd -- '{dir}' ")) && c.contains("printf 'l '")
+    }
+
+    #[test]
+    fn an_old_file_that_cannot_be_identified_is_not_replaced() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let f = instead(receiver(&["/dst/a"], || ok("")), |c| {
+                asks_identity(c, "/dst").then(|| fail(1, "stat: not found"))
+            });
+            let (_t, s, trash) = sending(kind, &["a"], &f);
+            let r = run(&s, &mut overwriting());
+            assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+            assert_eq!((r.copied, r.overwritten, r.skipped), (0, 0, 1));
+            assert_eq!(steps(&f), ["unstage"]);
+            assert!(trash.trashed.lock().unwrap().is_empty());
+            assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn esc_while_the_old_file_is_looked_at_is_a_cancel() {
+        let mut ctl = overwriting();
+        // the answer was given before, for all of them
+        ctl.policy.decide(ConflictAnswer::OverwriteAll);
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = instead(receiver(&["/dst/a"], || ok("")), move |c| {
+            asks_identity(c, "/dst").then(|| {
+                cancel.store(true, Ordering::SeqCst);
+                cut_off()
+            })
+        });
+        let (_t, s, _) = sending(JobKind::Copy, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?}", r.warnings);
+        assert!(steps(&f).is_empty(), "{:?}", steps(&f));
+        assert!(ctl.conflicts.is_empty());
+    }
+
+    #[test]
+    fn the_staged_item_is_identified_on_its_own_before_it_is_placed() {
+        for esc in [false, true] {
+            let mut ctl = Ctl::new();
+            let cancel = Arc::clone(&ctl.cancel);
+            let f = instead(receiver(&[], || ok("")), move |c| {
+                (esc && asks_identity(c, STAGE)).then(|| {
+                    cancel.store(true, Ordering::SeqCst);
+                    cut_off()
+                })
+            });
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            run(&s, &mut ctl);
+            let cmds = f.remote_cmds();
+            let asked = cmds.iter().position(|c| asks_identity(c, STAGE));
+            let placed = cmds.iter().position(|c| c.ends_with("|| exit 46"));
+            assert!(asked.unwrap() < placed.unwrap(), "{cmds:?}");
+            assert!(!cmds[placed.unwrap()].contains("cksum"), "{cmds:?}");
+            // it can be stopped
+            let cancellable = f.cancellable.lock().unwrap().clone();
+            assert!(
+                cancellable
+                    .iter()
+                    .any(|a| remote_cmd(a).is_some_and(|c| asks_identity(c, STAGE)))
+            );
+            // Esc: what arrived is placed, the source stays
+            assert_eq!(trash.trashed.lock().unwrap().is_empty(), esc);
+        }
+    }
+
+    #[test]
+    fn esc_at_the_recheck_keeps_the_source() {
+        let mut ctl = Ctl::new();
+        let cancel = Arc::clone(&ctl.cancel);
+        let f = instead(receiver(&[], || ok("")), move |c| {
+            (c.contains("| wc -c") && c.contains("printf 'l '")).then(|| {
+                cancel.store(true, Ordering::SeqCst);
+                cut_off()
+            })
+        });
+        let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+        let r = run(&s, &mut ctl);
+        assert!(trash.trashed.lock().unwrap().is_empty(), "{:?}", r.warnings);
+    }
+
+    /// The ctime read right after the rename, and again before deleting.
+    #[test]
+    fn a_source_stays_unless_the_ctime_of_what_was_placed_is_the_same() {
+        for (placed, later, goes) in [
+            ("9 c", "9 c", true),
+            // rewritten in place, its size and mtime as before
+            ("9 c", "9 d", false),
+            ("", "9 c", false),
+            ("9 c", "", false),
+        ] {
+            let f = instead(receiver(&[], || ok("")), move |c| {
+                if c.ends_with("|| exit 46") {
+                    Some(ok(&format!("{placed}\n\0")))
+                } else if c.contains("| wc -c") && c.contains("printf 'l '") {
+                    Some(ok(&format!("7 1\n\0{later}\n\x001\n")))
+                } else {
+                    asks_identity(c, STAGE).then(|| ok("7 1\n"))
+                }
+            });
+            let f = registered(f);
+            let (_t, s, trash) = sending(JobKind::Move, &["a"], &f);
+            let r = run(&s, &mut Ctl::new());
+            let gone = !trash.trashed.lock().unwrap().is_empty();
+            assert_eq!(gone, goes, "{placed:?} {later:?} {:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn a_link_target_keeps_its_trailing_spaces() {
+        assert_eq!(
+            parse_identity(b"l to where  \n\0"),
+            Some(b"l to where  ".to_vec())
+        );
+    }
+
+    /// Without `stat` there is still something to go by.
+    #[test]
+    fn an_identity_without_stat_still_tells_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let tools = t.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        for tool in ["find", "ls", "sort", "cksum", "readlink"] {
+            let at = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap();
+            std::os::unix::fs::symlink(at, tools.join(tool)).unwrap();
+        }
+        let file = t.path().join("-a '한글'");
+        fs::write(&file, "one").unwrap();
+        let os = crate::testutil::local_os();
+        let cmd = cat(&[
+            b"PATH=",
+            &sh_quote(&b(&tools)),
+            b"; ",
+            &identity_cmd(&os, &b(t.path()), b"-a '\xed\x95\x9c\xea\xb8\x80'"),
+        ]);
+        let before = sh(&cmd);
+        assert!(
+            before.status.success() && !before.stdout.is_empty(),
+            "{before:?}"
+        );
+        assert_eq!(sh(&cmd).stdout, before.stdout);
+        fs::write(&file, "three").unwrap();
+        assert_ne!(sh(&cmd).stdout, before.stdout);
     }
 }
 
@@ -12450,7 +12717,10 @@ mod windows_place_tests {
         let r = place(
             Stage::Local(stage, dest.clone()),
             &"a.txt".into(),
-            true,
+            Placing {
+                replace: true,
+                ..Default::default()
+            },
             None,
         );
         assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
@@ -12581,7 +12851,15 @@ mod windows_place_tests {
             crate::platform::make_private(&top.join(p)).unwrap();
         }
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"top".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"top".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         for (p, open) in [
@@ -12610,7 +12888,15 @@ mod windows_place_tests {
         fs::create_dir(&top).unwrap();
         link_dir(&outside, &top.join("ln"));
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"top".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"top".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
@@ -12619,7 +12905,15 @@ mod windows_place_tests {
         link_dir(&outside, &st.path().join("ln"));
         assert!(crate::platform::make_private(&st.path().join("ln")).is_err());
         assert!(matches!(
-            place(Stage::Local(st, d.clone()), &"ln".into(), false, None),
+            place(
+                Stage::Local(st, d.clone()),
+                &"ln".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None
+            ),
             Ok(Placed::Done(None))
         ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
@@ -12734,7 +13028,15 @@ mod windows_place_tests {
                 } else {
                     fs::write(st.path().join(name), "x").unwrap();
                 }
-                let r = place(Stage::Local(st, d.clone()), &name.into(), false, None);
+                let r = place(
+                    Stage::Local(st, d.clone()),
+                    &name.into(),
+                    Placing {
+                        replace: false,
+                        ..Default::default()
+                    },
+                    None,
+                );
                 assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
             }
             for f in ["file", "dir\\in"] {
@@ -12753,7 +13055,15 @@ mod windows_place_tests {
         let st = LocalStage::create(STAGE_PREFIX, &d, false).unwrap();
         assert!(!st.is_private() && everyone(st.path()));
         fs::write(st.path().join("a"), "x").unwrap();
-        let r = place(Stage::Local(st, d.clone()), &"a".into(), false, None);
+        let r = place(
+            Stage::Local(st, d.clone()),
+            &"a".into(),
+            Placing {
+                replace: false,
+                ..Default::default()
+            },
+            None,
+        );
         assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
         assert!(everyone(&d.join("a")));
     }
@@ -12776,7 +13086,15 @@ mod windows_place_tests {
             fs::write(st.path().join("a"), "x").unwrap();
             let w = keep_private(listed.clone(), &"a".into(), &st, &no).unwrap();
             assert_eq!(w.is_some(), warned, "{listed:?} {w:?}");
-            let r = place(Stage::Local(st, d.clone()), &"a".into(), false, None);
+            let r = place(
+                Stage::Local(st, d.clone()),
+                &"a".into(),
+                Placing {
+                    replace: false,
+                    ..Default::default()
+                },
+                None,
+            );
             assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
             assert_eq!(!everyone(&d.join("a")), private, "{listed:?}");
             // where nothing can be private: received all the same, and said

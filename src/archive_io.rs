@@ -1958,8 +1958,20 @@ pub fn create_archive(
     drop(file);
     // the archive is in place: neither a failure nor a cancel from here on
     let unsure = match durable::settle(disk, set, &|| cancel.load(Ordering::Relaxed)) {
-        Ok(Some(missed)) => missed_warning(&missed),
-        Ok(None) => Some(crate::job::not_on_disk_note().to_string()),
+        Ok(Some(missed)) => (!missed.is_empty()).then(|| {
+            crate::i18n::t(
+                "압축 파일을 열 수 없어 디스크에 쓰였는지 확인하지 못함",
+                "the archive could not be opened to be written to the disk",
+            )
+            .to_string()
+        }),
+        Ok(None) => Some(
+            crate::i18n::t(
+                "디스크에 쓰기를 멈춤",
+                "stopped while writing it to the disk",
+            )
+            .to_string(),
+        ),
         Err(e) => Some(unwritten(e)),
     };
     Ok(Some(PackReport {

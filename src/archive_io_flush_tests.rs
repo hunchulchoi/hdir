@@ -406,6 +406,8 @@ fn a_new_archive_that_could_not_be_flushed_is_there_and_told_so() {
         });
         let why = report.unwrap().unwrap().unsure.unwrap();
         assert_eq!(why.contains("disk gone"), !esc, "{why}");
+        // its own words, not those of a copy
+        assert!(!why.contains("복사") && !why.contains("copied"), "{why}");
         assert!(dest.exists());
     }
 }
