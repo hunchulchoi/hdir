@@ -579,6 +579,25 @@ fn the_hint_tells_the_keys_at_every_width() {
     assert!(!shown.contains("차이 보기"), "{shown}");
 }
 
+/// A key that would only be refused is not named.
+#[test]
+fn the_hint_leaves_out_the_keys_that_do_nothing_here() {
+    let Some(tmp) = two_branches() else { return };
+    let mut app = open(tmp.path());
+    branches(&mut app);
+    let shown = screen(&mut app, 160, 24);
+    assert!(!shown.contains("m 원격"), "{shown}");
+    let Some(tmp) = super::git_pane::odd() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    let shown = screen(&mut app, 160, 24);
+    assert!(shown.contains("Enter 믿고 열기 · "), "{shown}");
+    for key in ["t stage", "c 커밋", "m 원격", "d 버리기"] {
+        assert!(!shown.contains(key), "{key}\n{shown}");
+    }
+}
+
 #[test]
 fn the_hint_has_commit_and_remote_at_every_width() {
     use crate::i18n::{Lang, with_lang};

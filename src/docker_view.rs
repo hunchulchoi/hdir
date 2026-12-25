@@ -617,16 +617,16 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
             .unwrap_or_else(|| format!("F{n}"))
     };
     let mut items = vec![
-        (9, "Enter".into(), t("로그", "logs")),
-        (3, "f".into(), t("전체", "full")),
+        (7, "Enter".into(), t("로그", "logs")),
+        (9, "f".into(), t("전체", "full")),
         (2, "/".into(), t("거르기", "filter")),
-        (4, fkey(4), t("중지", "stop")),
-        (5, fkey(2), t("시작", "start")),
-        (6, fkey(5), t("재시작", "restart")),
-        (7, fkey(6), t("셸", "shell")),
-        (8, fkey(8), t("삭제", "rm")),
-        (10, "< > =".into(), t("정렬", "sort")),
-        (11, "r".into(), t("새로고침", "refresh")),
+        (3, fkey(4), t("중지", "stop")),
+        (4, fkey(2), t("시작", "start")),
+        (5, fkey(5), t("재시작", "restart")),
+        (8, fkey(6), t("셸", "shell")),
+        (10, fkey(8), t("삭제", "rm")),
+        (11, "< > =".into(), t("정렬", "sort")),
+        (12, "r".into(), t("새로고침", "refresh")),
         (0, "Esc".into(), t("닫기", "close")),
     ];
     if let Some(c) = leader.and_then(|l| l.keys.first()) {

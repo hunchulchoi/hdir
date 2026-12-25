@@ -82,18 +82,19 @@ pub type HintKey<'a> = (u8, String, &'a str);
 
 /// The keys of a window's bottom line in the order of `items`, as many as
 /// `width` columns hold. One that does not fit is left out whole; the most
-/// needed is always there. `tight`: they may stand closer together.
+/// needed is always there. `tight`: they may stand closer together, a key of
+/// several strokes without its blanks (`\4:stop`).
 pub fn hint_line(items: &[HintKey], width: usize, tight: bool) -> String {
-    let join = |kept: &[usize], sep: &str, glue: &str| {
+    let join = |kept: &[usize], sep: &str, one: fn(&HintKey) -> String| {
         let kept = (0..items.len()).filter(|i| kept.contains(i));
-        kept.map(|i| format!("{}{glue}{}", items[i].1, items[i].2))
-            .collect::<Vec<_>>()
-            .join(sep)
+        kept.map(|i| one(&items[i])).collect::<Vec<_>>().join(sep)
     };
-    let wide = |kept: &[usize]| join(kept, " · ", " ");
+    let wide = |kept: &[usize]| join(kept, " · ", |(_, key, what)| format!("{key} {what}"));
     let close = |kept: &[usize]| {
         if tight {
-            join(kept, " ", ":")
+            join(kept, " ", |(_, key, what)| {
+                format!("{}:{what}", key.replace(' ', ""))
+            })
         } else {
             wide(kept)
         }
@@ -182,6 +183,9 @@ mod tests {
             assert_eq!(hint_line(&keys, width, tight), want, "{width} {tight}");
         }
         assert_eq!(hint_line(&[], 10, true), "");
+        let way = [(0, "\\ 4".to_string(), "중지")];
+        assert_eq!(hint_line(&way, 8, true), "\\ 4 중지");
+        assert_eq!(hint_line(&way, 7, true), "\\4:중지");
     }
 
     #[test]

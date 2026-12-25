@@ -1825,6 +1825,15 @@ fn packages_the_hint_at_80_and_60_columns_has_search_and_ends_with_the_menu() {
                 let hint = hint.split('│').find(|l| l.contains("Esc:")).unwrap();
                 assert_eq!(hint.trim(), want, "{width}\n{text}");
             }
+            search_for(&mut app, "rip");
+            for width in [80, 60] {
+                let text = draw_text(&mut app, width, 24);
+                let hint = text.lines().find(|l| l.contains("Esc:")).unwrap();
+                for want in ["I:", "i:", "\\:"] {
+                    assert!(hint.contains(want), "{width} {want}\n{text}");
+                }
+            }
+            press(&mut app, KeyCode::Esc);
             // without a leader key there is no menu to name
             app.settings.leader.keys.clear();
             let text = draw_text(&mut app, 80, 24);

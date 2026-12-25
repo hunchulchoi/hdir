@@ -1541,10 +1541,13 @@ impl GitPane {
     /// The key hint for the footer. `menu`: the leader key, when there is one.
     pub fn hint(&self, width: usize, menu: Option<char>) -> String {
         let what = &self.here().what;
+        let asks = self.asks();
         let changes = *what == What::Changes;
         // (the rank, the key, what it does)
         let mut items: Vec<(u8, &str, &str)> = Vec::new();
         match what {
+            // nothing is written before the repository is trusted
+            _ if asks => {}
             What::Branches => items.extend([
                 (1, "u", t("전환", "switch")),
                 (6, "a", t("새 브랜치", "new branch")),
@@ -1557,12 +1560,12 @@ impl GitPane {
             _ => {}
         }
         let page = self.here();
-        if self.asks() {
+        if asks {
             items.push((1, "Enter", t("믿고 열기", "open anyway")));
         } else if !(changes && page.heading().is_some()) {
             items.push((7, "Enter", what.enter_name()));
         }
-        if changes {
+        if changes && !asks {
             let first = page.chosen().first().copied();
             let section = first.and_then(|i| page.data.as_ref()?.item(i));
             let verb = match section.map(|item| item.section) {
@@ -1572,8 +1575,6 @@ impl GitPane {
             items.push((4, "t", verb));
             items.push((6, "a", t("모두 stage", "stage all")));
             items.push((2, "c", t("커밋", "commit")));
-        }
-        if matches!(what, What::Changes | What::Branches) {
             items.push((3, "m", t("원격", "remote")));
         }
         items.push((8, "f", t("전체", "full")));
@@ -1581,8 +1582,10 @@ impl GitPane {
         if matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
             items.push((12, "o", t("패널에서 보기", "show in panel")));
         }
-        if changes {
+        if changes && !asks {
             items.push((9, "d", t("버리기", "discard")));
+        }
+        if changes {
             items.push((10, "e", t("편집", "edit")));
         }
         items.push((13, "/", t("거르기", "filter")));
