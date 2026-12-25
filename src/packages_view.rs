@@ -648,6 +648,14 @@ impl PackagesPane {
         self.working.is_some()
     }
 
+    /// Drop the check the last key started, and the question it worked out:
+    /// that key was the start of a paste.
+    pub fn forget_ask(&mut self) {
+        self.working = None;
+        self.ready = None;
+        self.installing.clear();
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial
     }

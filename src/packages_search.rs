@@ -196,6 +196,23 @@ pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
     notes
 }
 
+/// Mark what is in `there`, the installed by their ids. apt's search names a
+/// package alone, and its installed list adds the architecture to one that is
+/// not the system's own (`libc6:i386`): that is the package installed too.
+pub fn mark_installed(manager: Manager, found: &mut [Found], there: &HashSet<(String, Kind)>) {
+    let of_another: HashSet<(&str, Kind)> = match manager {
+        Manager::Apt => there
+            .iter()
+            .filter_map(|(id, kind)| Some((id.split_once(':')?.0, *kind)))
+            .collect(),
+        Manager::Brew | Manager::Dnf => HashSet::new(),
+    };
+    for f in found {
+        f.installed = there.contains(&(f.id.clone(), f.kind))
+            || of_another.contains(&(f.id.as_str(), f.kind));
+    }
+}
+
 /// Each package once, those named like `text` first, no more than
 /// [`MAX_FOUND`].
 pub fn order(found: Vec<Found>, text: &str) -> Results {
@@ -239,6 +256,27 @@ pub fn order(found: Vec<Found>, text: &str) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::parse_apt_installed;
+
+    /// Rows as `dpkg-query` prints them (see `packages::tests::DPKG`), with a
+    /// package that is there only as i386.
+    #[test]
+    fn apt_s_package_of_another_architecture_only_is_installed() {
+        let list = parse_apt_installed(
+            b"installed\tinstall\tdpkg\tarm64\t1.22.6ubuntu6.7\tDebian package management system\n\
+installed\tinstall\tlibwine\ti386\t9.0~repack-4build3\tWindows API implementation - library\n",
+        )
+        .unwrap();
+        let there = list.into_iter().map(|p| (p.id, p.kind)).collect();
+        let mut found = parse_found(
+            Manager::Apt,
+            Kind::System,
+            b"libwine - Windows API implementation - library\nlibwine-dev - development files\n",
+        );
+        mark_installed(Manager::Apt, &mut found, &there);
+        let marked: Vec<_> = found.iter().map(|f| (f.id.as_str(), f.installed)).collect();
+        assert_eq!(marked, [("libwine", true), ("libwine-dev", false)]);
+    }
 
     fn args(m: Manager, text: &str) -> Vec<String> {
         search_args(m, text)

@@ -72,12 +72,12 @@ impl App {
         self.packages = Some(pane);
     }
 
-    /// A paste into the search line comes as keys read in a burst, and only
-    /// its first line is taken: the line break ends nothing, and what follows
-    /// it must not act on the window. As the alias form, a key soon after the
-    /// one dropped before is still that paste. Esc always gets through.
-    fn packages_paste_drops(&mut self, key: &KeyEvent) -> bool {
-        let now = (self.mono)();
+    /// A paste into the search line comes as keys, and only its first line is
+    /// taken: a line break read with others, or soon after the key before it
+    /// (`pasted`), ends nothing, and what follows it must not act on the
+    /// window. As the alias form, a key soon after the one dropped before is
+    /// still that paste. Esc always gets through.
+    fn packages_paste_drops(&mut self, key: &KeyEvent, now: Instant, pasted: bool) -> bool {
         if let Some(at) = self.packages_pasted {
             let since = now.saturating_duration_since(at);
             let fresh =
@@ -88,11 +88,8 @@ impl App {
             }
             self.packages_pasted = None;
         }
-        // a line feed is Ctrl+J in raw mode
-        let line_break = key.code == KeyCode::Enter
-            || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL);
-        if self.burst
-            && line_break
+        if (self.burst || pasted)
+            && line_break(key)
             && self
                 .packages
                 .as_ref()
@@ -105,8 +102,29 @@ impl App {
     }
 
     pub(super) fn handle_packages_key(&mut self, key: KeyEvent) {
-        if self.packages_paste_drops(&key) {
+        let now = (self.mono)();
+        let last = self.packages_last_key.replace((now, false));
+        // the app's rule for keys that come as a paste
+        let pasted = last.is_some_and(|(at, _)| {
+            let since = now.saturating_duration_since(at);
+            since < self.palette_paste_gap || (self.burst && since < self.palette_settle)
+        });
+        if self.packages_paste_drops(&key, now, pasted) {
             return;
+        }
+        // pasted outside a text field: it asks for no change
+        if pasted
+            && of_text(&key)
+            && let Some(pane) = self.packages.as_mut()
+            && !pane.typing()
+        {
+            // the key that started the check was the paste's too
+            if last.is_some_and(|(_, started)| started) {
+                pane.forget_ask();
+            }
+            if matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I')) {
+                return;
+            }
         }
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
@@ -118,7 +136,11 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        let was_checking = pane.checking();
         let out = pane.key(key, &self.settings.keymap);
+        if !was_checking && pane.checking() {
+            self.packages_last_key = Some((now, true));
+        }
         self.packages_outcome(out);
     }
 
@@ -375,6 +397,21 @@ impl App {
             }
         }
     }
+}
+
+/// A line feed is Ctrl+J in raw mode.
+fn line_break(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+}
+
+/// A key that pasted text comes as: a character or a line break, no arrow and
+/// no chord.
+fn of_text(key: &KeyEvent) -> bool {
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    line_break(key) || (plain && matches!(key.code, KeyCode::Char(_)))
 }
 
 /// How a command that did not succeed ended: the status to show at the wait

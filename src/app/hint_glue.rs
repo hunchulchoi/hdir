@@ -151,6 +151,11 @@ impl App {
             || self.git_write.form.is_some()
             || self.git_typing()
             || self.faillog.as_ref().is_some_and(|p| p.typing())
+            || (self.packages_takes_keys()
+                && self
+                    .packages
+                    .as_ref()
+                    .is_some_and(PackagesPane::search_line))
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }
 
