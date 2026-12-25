@@ -1579,13 +1579,11 @@ impl GitPane {
         }
         items.push((8, "f", t("전체", "full")));
         items.push((11, "g h b s", t("목록", "lists")));
-        if matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
+        if !asks && matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
             items.push((12, "o", t("패널에서 보기", "show in panel")));
         }
         if changes && !asks {
             items.push((9, "d", t("버리기", "discard")));
-        }
-        if changes {
             items.push((10, "e", t("편집", "edit")));
         }
         items.push((13, "/", t("거르기", "filter")));

@@ -593,7 +593,14 @@ fn the_hint_leaves_out_the_keys_that_do_nothing_here() {
     let mut app = open(tmp.path());
     let shown = screen(&mut app, 160, 24);
     assert!(shown.contains("Enter 믿고 열기 · "), "{shown}");
-    for key in ["t stage", "c 커밋", "m 원격", "d 버리기"] {
+    for key in [
+        "t stage",
+        "c 커밋",
+        "m 원격",
+        "d 버리기",
+        "e 편집",
+        "o 패널",
+    ] {
         assert!(!shown.contains(key), "{key}\n{shown}");
     }
 }

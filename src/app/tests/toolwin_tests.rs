@@ -782,12 +782,8 @@ fn toolwin_the_hint_names_the_menu_s_way_for_the_f_keys() {
                 for w in [60, 80, 160] {
                     let mut e = open_at(kind, w, 24);
                     let text = draw_text(&mut e.app, w, 24);
-                    let names = |n: char, what| {
-                        says(&text, &format!("\\ {n}"), what)
-                            || says(&text, &format!("\\{n}"), what)
-                    };
-                    assert!(names('4', stop), "{kind:?} {w}\n{text}");
-                    assert!(names('5', restart), "{kind:?} {w}\n{text}");
+                    assert!(says(&text, "\\4", stop), "{kind:?} {w}\n{text}");
+                    assert!(says(&text, "\\5", restart), "{kind:?} {w}\n{text}");
                     if w > 60 {
                         let logs = crate::i18n::t("로그", "logs");
                         assert!(says(&text, "Enter", logs), "{kind:?} {w}\n{text}");
