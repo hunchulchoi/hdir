@@ -92,18 +92,32 @@ impl MonitorPane {
 
     /// A server's monitor: its script is run every two seconds over the
     /// ssh session on a worker, its ports and process ending go there too.
-    /// Closing the pane stops what runs.
+    /// Closing the pane stops what runs. Its readers are not counted, so
+    /// quitting does not wait for them: hdir opens a server's monitor with
+    /// [`open_remote_counted`](Self::open_remote_counted).
     pub fn open_remote(session: Arc<RemoteSession>, tab: Tab) -> Self {
         Self::open_remote_every(session, tab, monitor_remote::REMOTE_EVERY)
     }
 
     /// [`open_remote`](Self::open_remote) with another interval.
     pub fn open_remote_every(session: Arc<RemoteSession>, tab: Tab, every: Duration) -> Self {
+        Self::open_remote_counted(session, tab, every, &Arc::default())
+    }
+
+    /// As [`open_remote_every`](Self::open_remote_every), `readers` counting
+    /// the sampling and port-listing workers still alive.
+    pub fn open_remote_counted(
+        session: Arc<RemoteSession>,
+        tab: Tab,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
         let guard = monitor_remote::CloseGuard::new();
-        let sampler = monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag());
+        let sampler =
+            monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag()).counted(readers);
         let worker = Worker::spawn(move || Box::new(sampler), every, tab != Tab::Ports);
         let ports = PortsPane::deferred(
-            crate::ports_remote::ports_source(Arc::clone(&session), guard.flag()),
+            crate::ports_remote::ports_source_counted(Arc::clone(&session), guard.flag(), readers),
             Arc::new(SystemRunner::default()),
             Platform::Linux,
         )

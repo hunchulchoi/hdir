@@ -2,7 +2,7 @@
 //! in a temp folder.
 
 use super::git_pane::{later, screen, shows, wait_for};
-use super::git_pane_writes::{done, hit, open, says};
+use super::git_pane_writes::{done, open, says};
 use super::*;
 use crate::git_run::testrepo::{commit_all, repo, write};
 use crate::gitstat::testgit::{alone, git};
@@ -35,13 +35,28 @@ fn answer(app: &mut App, code: KeyCode) {
     press(app, code);
 }
 
+/// `m`, and push in the box.
+fn ask_push(app: &mut App) {
+    talk(app, 'p');
+}
+
+fn talk(app: &mut App, letter: char) {
+    press(app, KeyCode::Char('m'));
+    shows(app, 120, 24, "fetch(f)");
+    answer(app, KeyCode::Char(letter));
+    // (one that waits for the terminal is not done)
+    wait_for(app, "the question or the terminal", |a| {
+        a.dialog.is_some() || a.has_pending_monitor() || !a.git_write.running()
+    });
+}
+
 #[test]
 fn m_asks_and_then_pushes_in_the_terminal() {
     let Some((tmp, bare)) = with_remotes(1) else {
         return;
     };
     let mut app = open(tmp.path());
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     let shown = screen(&mut app, 120, 24);
     for text in ["새 브랜치 main", "폴더입니다", "one", "[ 취소 ]"] {
         assert!(shown.contains(text), "no {text:?} in\n{shown}");
@@ -50,7 +65,7 @@ fn m_asks_and_then_pushes_in_the_terminal() {
     answer(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none() && !app.git_write.running());
     assert_eq!(says(&app), "취소: push하지 않음");
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     answer(&mut app, KeyCode::Char('y'));
     assert!(app.dialog.is_some(), "y only picks it");
     answer(&mut app, KeyCode::Enter);
@@ -60,7 +75,7 @@ fn m_asks_and_then_pushes_in_the_terminal() {
     assert!(says(&app).contains("push함: main → r0"), "{}", says(&app));
     assert_eq!(there(&bare[0]), "refs/heads/main one\n");
     done(&mut app);
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     assert!(says(&app).contains("보낼 커밋이 없음"), "{}", says(&app));
 }
 
@@ -80,7 +95,7 @@ fn the_programs_of_the_push_are_named_before_it() {
     answer(&mut app, KeyCode::Char('y'));
     answer(&mut app, KeyCode::Enter);
     done(&mut app);
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     answer(&mut app, KeyCode::Char('y'));
     answer(&mut app, KeyCode::Enter);
     wait_for(&mut app, "the question", |a| a.dialog.is_some());
@@ -101,9 +116,11 @@ fn the_window_version_does_not_push_yet() {
     };
     let mut app = open(tmp.path());
     app.batch_login = true;
-    press(&mut app, KeyCode::Char('m'));
-    assert!(app.dialog.is_none() && !app.git_write.running());
-    assert!(says(&app).contains("아직 push하지"), "{}", says(&app));
+    for letter in ['f', 'l', 'p'] {
+        talk(&mut app, letter);
+        assert!(app.dialog.is_none() && !app.git_write.running());
+        assert!(says(&app).contains("아직 원격을"), "{}", says(&app));
+    }
     assert_eq!(there(&bare[0]), "");
 }
 
@@ -129,6 +146,8 @@ fn the_menu_has_it_and_a_narrow_screen_shows_it() {
     screen(&mut app, 60, 24);
     press(&mut app, KeyCode::Char('\\'));
     press(&mut app, KeyCode::Char('m'));
+    shows(&mut app, 60, 24, "[ 취소 ]");
+    answer(&mut app, KeyCode::Char('p'));
     done(&mut app);
     shows(&mut app, 60, 24, "새 브랜치 main");
     shows(&mut app, 60, 24, "[ push ]");
@@ -142,7 +161,8 @@ fn the_menu_has_it_and_a_narrow_screen_shows_it() {
     assert!(app.dialog.is_none());
     // and none is asked where it does not fit
     screen(&mut app, 60, 9);
-    hit(&mut app, 'm');
+    app.start_git_write(crate::git_do::Order::push(Default::default()));
+    done(&mut app);
     assert!(app.dialog.is_none());
     assert!(says(&app).contains("너무 작아"), "{}", says(&app));
 }
@@ -180,7 +200,7 @@ fn one_of_several_remotes_is_picked_first() {
         return;
     };
     let mut app = open(tmp.path());
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     shows(&mut app, 120, 24, "[ r0 ] [ r1 ] [ 취소 ]");
     later(&mut app);
     press(&mut app, KeyCode::Left);
@@ -208,7 +228,7 @@ fn the_question_names_every_address_without_its_login() {
         );
     }
     let mut app = open(tmp.path());
-    hit(&mut app, 'm');
+    ask_push(&mut app);
     let shown = screen(&mut app, 120, 24);
     for text in [
         "주소 2곳",
@@ -223,4 +243,110 @@ fn the_question_names_every_address_without_its_login() {
         "{shown}"
     );
     answer(&mut app, KeyCode::Esc);
+}
+
+/// Another one pushes a new `b` to the remote that `main` follows.
+fn with_news() -> Option<(TempDir, Vec<TempDir>)> {
+    let (tmp, bare) = with_remotes(1)?;
+    let d = tmp.path();
+    git(d, &["push", "-q", "-u", "r0", "main"]);
+    git(d, &["switch", "-q", "-c", "other"]);
+    write(d, "b", "new");
+    commit_all(d, "theirs");
+    let at = bare[0].path().to_str().unwrap();
+    git(d, &["push", "-q", at, "other:main"]);
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-D", "other"]);
+    Some((tmp, bare))
+}
+
+fn in_the_terminal(app: &mut App) {
+    wait_for(app, "the terminal", |a| a.has_pending_monitor());
+    app.run_monitor(|f| Ok(f()));
+    done(app);
+}
+
+#[test]
+fn a_fetch_from_the_box_tells_what_is_new() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    // Cancel is chosen
+    press(&mut app, KeyCode::Char('m'));
+    answer(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none() && !app.git_write.running());
+    assert!(!app.has_pending_monitor());
+    talk(&mut app, 'f');
+    in_the_terminal(&mut app);
+    assert!(says(&app).contains("합칠 커밋 1개"), "{}", says(&app));
+    assert!(!tmp.path().join("b").exists());
+}
+
+#[test]
+fn a_pull_from_the_box_goes_through_to_the_files() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    talk(&mut app, 'l');
+    in_the_terminal(&mut app);
+    assert!(
+        says(&app).contains("pull함: main ← r0/main (커밋 1개)"),
+        "{}",
+        says(&app)
+    );
+    assert!(tmp.path().join("b").exists());
+    talk(&mut app, 'l');
+    in_the_terminal(&mut app);
+    assert!(says(&app).contains("이미 최신"), "{}", says(&app));
+}
+
+#[test]
+fn a_pull_leaves_what_it_would_write_over() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    write(tmp.path(), "b", "mine");
+    let mut app = open(tmp.path());
+    talk(&mut app, 'l');
+    in_the_terminal(&mut app);
+    shows(&mut app, 120, 30, "합치지 못함");
+    let kept = std::fs::read_to_string(tmp.path().join("b")).unwrap();
+    assert_eq!(kept, "mine");
+}
+
+#[test]
+fn a_pull_of_two_histories_says_so() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    write(tmp.path(), "c", "ours");
+    commit_all(tmp.path(), "ours");
+    let mut app = open(tmp.path());
+    talk(&mut app, 'l');
+    in_the_terminal(&mut app);
+    // (whole on a screen of this width)
+    let told = "갈라짐(여기만 1, 원격만 1). 터미널에서 merge나 rebase";
+    shows(&mut app, 100, 24, told);
+    assert!(!tmp.path().join("b").exists());
+}
+
+/// With Hangul on, the letters of the box come as jamo.
+#[test]
+fn a_jamo_in_the_box_starts_nothing() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    for jamo in ['ㄹ', 'ㅣ', 'ㅔ'] {
+        press(&mut app, KeyCode::Char('m'));
+        answer(&mut app, KeyCode::Char(jamo));
+        assert!(!app.git_write.running() && !app.has_pending_monitor());
+        assert!(app.hangul_notice.is_some(), "{jamo}");
+        press(&mut app, KeyCode::Esc);
+        while app.dialog.is_some() {
+            answer(&mut app, KeyCode::Esc);
+        }
+    }
 }

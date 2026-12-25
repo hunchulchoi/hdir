@@ -333,10 +333,23 @@ pub fn ports_source(
     session: Arc<RemoteSession>,
     closed: Arc<AtomicBool>,
 ) -> Box<dyn Fn() -> Receiver<Snapshot> + Send> {
+    ports_source_counted(session, closed, &Arc::default())
+}
+
+/// As [`ports_source`], `readers` counting the workers still alive.
+pub fn ports_source_counted(
+    session: Arc<RemoteSession>,
+    closed: Arc<AtomicBool>,
+    readers: &Arc<()>,
+) -> Box<dyn Fn() -> Receiver<Snapshot> + Send> {
+    let readers = Arc::clone(readers);
     Box::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         let (session, closed) = (Arc::clone(&session), Arc::clone(&closed));
+        // counted before the thread starts
+        let alive = Arc::clone(&readers);
         std::thread::spawn(move || {
+            let _alive = alive;
             let cmd = ports_cmd(&session.os);
             let snap = match crate::monitor_remote::run_bounded(
                 &session,

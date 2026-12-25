@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::git::{self, Item, Section, Status};
 use crate::git_commit;
 use crate::git_discard;
+use crate::git_fetch;
 use crate::git_push;
 use crate::git_run::{Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_stash;
@@ -41,6 +42,10 @@ pub enum Verb {
     Discard,
     /// See [`Order::push`]; it has no items.
     Push,
+    /// See [`Order::fetch`].
+    Fetch,
+    /// See [`Order::merge`].
+    Merge,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -101,9 +106,26 @@ pub struct Order {
     pub discard: Option<git_discard::Plan>,
     /// Where to, and what the user said may go, with [`Verb::Push`].
     pub push: Option<git_push::Push>,
+    /// Where from, with [`Verb::Fetch`].
+    pub fetch: Option<git_fetch::Fetch>,
+    /// What to go on to, with [`Verb::Merge`].
+    pub merge: Option<git_fetch::Merge>,
 }
 
 impl Order {
+    /// Where git runs, for an order that may need a terminal.
+    pub(crate) fn set_place(&mut self, place: crate::git_commit::Place) {
+        if let Some(commit) = self.commit.as_mut() {
+            commit.place = place;
+        }
+        if let Some(push) = self.push.as_mut() {
+            push.place = place;
+        }
+        if let Some(fetch) = self.fetch.as_mut() {
+            fetch.place = place;
+        }
+    }
+
     pub fn commit(commit: Option<git_commit::Commit>) -> Order {
         Order {
             commit,
@@ -127,12 +149,14 @@ impl Order {
             stash: None,
             discard: None,
             push: None,
+            fetch: None,
+            merge: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Switched`, `Stashed`, `Discarded`, `Pushed`, `Failed` or `Stopped`.
+/// `Switched`, `Stashed`, `Discarded`, `Pushed`, `Fetched`, `Merged`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
@@ -153,6 +177,8 @@ pub enum End {
     /// Ask whether this may be pushed.
     AskPush(Box<git_push::Plan>),
     Pushed(Box<git_push::Pushed>),
+    Fetched(Box<git_fetch::Fetched>),
+    Merged(Box<git_fetch::Merged>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -303,6 +329,12 @@ impl Writer {
             }
             Verb::Push => {
                 return self.try_push(reader, &repo, order, allowed, progress, stop);
+            }
+            Verb::Fetch => {
+                return self.try_fetch(reader, &repo, order, allowed, progress, stop);
+            }
+            Verb::Merge => {
+                return self.try_merge(reader, &repo, order, allowed, progress, stop);
             }
             Verb::Stage | Verb::Unstage => {}
         }

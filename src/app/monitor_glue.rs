@@ -25,9 +25,12 @@ impl App {
         self.git = None;
         // a panel on a server: the monitor of that server, not of this computer
         let mut pane = match &self.panels[self.active].location {
-            Location::Remote(session) => {
-                MonitorPane::open_remote(Arc::clone(session), self.monitor_tab)
-            }
+            Location::Remote(session) => MonitorPane::open_remote_counted(
+                Arc::clone(session),
+                self.monitor_tab,
+                crate::monitor_remote::REMOTE_EVERY,
+                &self.list_readers,
+            ),
             _ => MonitorPane::open(self.monitor_tab),
         };
         pane.full = self.tool_sizes.full(Kind::Monitor);
