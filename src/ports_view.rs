@@ -325,7 +325,11 @@ impl PortsPane {
                     return Outcome::None;
                 }
                 KeyCode::Esc => return self.back(),
-                KeyCode::F(8) | KeyCode::Delete => return self.kill_request(),
+                KeyCode::Char('q') => return Outcome::Close,
+                KeyCode::Char('o') => return self.enter(),
+                KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => {
+                    return self.kill_request();
+                }
                 _ => {}
             }
         }
@@ -335,17 +339,10 @@ impl PortsPane {
             return self.kill_request();
         }
         let action = km.lookup(Context::Panel, &key);
-        // a plain character is text for the filter, whatever the keymap
-        // makes of it (`q` quits and `d` deletes in some presets); only the
-        // cursor keys of a preset (`j` `k`) keep their job
-        if let KeyCode::Char(c) = key.code
-            && plain
-            && !c.is_control()
-            && !is_cursor_action(action)
+        if !self.typing
+            && let Some(no) = no_use_for(&key, action)
         {
-            self.typing = true;
-            self.push_filter(c);
-            return Outcome::None;
+            return no;
         }
         match action {
             Some(Action::CursorUp) => self.move_by(-1),
@@ -378,12 +375,6 @@ impl PortsPane {
             self.set_filter(f);
         }
         Some(Outcome::None)
-    }
-
-    fn push_filter(&mut self, c: char) {
-        let mut f = self.filter.clone();
-        f.push(c);
-        self.set_filter(f);
     }
 
     fn set_filter(&mut self, f: String) {
@@ -493,6 +484,21 @@ pub fn busy() -> &'static str {
         "앞선 요청이 아직 끝나지 않음",
         "The last request has not finished yet",
     )
+}
+
+/// What the monitor says to a plain letter none of its tabs has a use for;
+/// `None`: the key's `action` is looked at.
+pub fn no_use_for(key: &KeyEvent, action: Option<Action>) -> Option<Outcome> {
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    let chord = (key.modifiers).intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let used = is_cursor_action(action)
+        || matches!(
+            action,
+            Some(Action::Enter | Action::Delete | Action::Cancel | Action::Quit | Action::Monitor)
+        );
+    (!chord && !used && !c.is_control()).then(|| Outcome::Notice(crate::toolwin::no_such_key(c)))
 }
 
 /// The keys that move the cursor (in a preset they may be letters).
@@ -1165,11 +1171,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn typing_without_the_slash_starts_the_filter() {
+    fn a_letter_or_digit_without_a_use_begins_no_filter() {
         let mut p = pane();
-        press(&mut p, KeyCode::Char('5'));
-        assert!(p.typing());
-        press(&mut p, KeyCode::Char('4'));
+        for c in ['5', 'x', 'N'] {
+            let out = press(&mut p, KeyCode::Char(c));
+            assert_eq!(out, Outcome::Notice(crate::toolwin::no_such_key(c)));
+            assert!(!p.typing() && p.filter().is_empty());
+        }
+        for c in "/54".chars() {
+            press(&mut p, KeyCode::Char(c));
+        }
         assert_eq!(p.filter(), "54");
         assert_eq!(ports_shown(&p), [5432]);
     }

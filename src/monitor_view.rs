@@ -383,6 +383,11 @@ impl MonitorPane {
                     self.full = !self.full;
                     return Outcome::None;
                 }
+                KeyCode::Char('q') => return Outcome::Close,
+                KeyCode::Char('r') if matches!(self.tab, Tab::Overview | Tab::Processes) => {
+                    let each = t("1초마다 새로 읽는 중", "It is read again every second");
+                    return Outcome::Notice(each.into());
+                }
                 _ => {}
             }
         }
@@ -432,6 +437,11 @@ impl MonitorPane {
 
     fn overview_key(&mut self, key: &KeyEvent, km: &Keymap) -> Outcome {
         let action = lookup(key, km);
+        if let KeyCode::Char(c) = key.code
+            && ports_view::no_use_for(key, action).is_some()
+        {
+            return Outcome::Notice(crate::toolwin::no_such_key_nor_filter(c));
+        }
         self.common_key(action).unwrap_or(Outcome::None)
     }
 
@@ -476,25 +486,17 @@ impl MonitorPane {
                 KeyCode::Char('>') => return self.step_sort(1),
                 KeyCode::Char('<') => return self.step_sort(-1),
                 KeyCode::Char('=') => return self.reverse_sort(),
-                // a plain way to F8 (not while the filter is typed)
-                KeyCode::Char('!') | KeyCode::F(8) | KeyCode::Delete => {
+                // plain ways to F8 (not while the filter is typed)
+                KeyCode::Char('d' | '!') | KeyCode::F(8) | KeyCode::Delete => {
                     return self.kill_request();
                 }
+                KeyCode::Char('o') => return self.folder_request(),
                 _ => {}
             }
         }
         let action = lookup(key, km);
-        // a plain character is text for the filter, whatever the keymap
-        // makes of it (`q` quits and `d` deletes in some presets); only the
-        // cursor keys of a preset keep their job
-        if let KeyCode::Char(c) = key.code
-            && plain
-            && !c.is_control()
-            && !ports_view::is_cursor_action(action)
-        {
-            self.typing = true;
-            self.push_filter(c);
-            return Outcome::None;
+        if let Some(no) = ports_view::no_use_for(key, action) {
+            return no;
         }
         match action {
             Some(Action::CursorUp) => self.move_by(-1),
@@ -503,16 +505,19 @@ impl MonitorPane {
             Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
             Some(Action::Home) => self.cursor = 0,
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
-            Some(Action::Enter) => {
-                return match self.selected() {
-                    Some(p) => self.ports.cwd_outcome(Some(p.pid)),
-                    None => Outcome::None,
-                };
-            }
+            Some(Action::Enter) => return self.folder_request(),
             Some(Action::Delete) => return self.kill_request(),
             other => return self.common_key(other).unwrap_or(Outcome::None),
         }
         Outcome::None
+    }
+
+    /// The files go to the folder it works in.
+    fn folder_request(&self) -> Outcome {
+        match self.selected() {
+            Some(p) => self.ports.cwd_outcome(Some(p.pid)),
+            None => Outcome::None,
+        }
     }
 
     fn kill_request(&self) -> Outcome {
@@ -615,7 +620,7 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
             tabs,
             view,
             ("/".into(), t("거르기", "filter")),
-            ("!/F8".into(), t("종료", "end")),
+            ("d".into(), t("종료", "end")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("< > =".into(), t("정렬", "sort")),
         ],
@@ -632,7 +637,7 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
             tabs,
             view,
             ("/".into(), t("거르기", "filter")),
-            ("!/F8".into(), t("종료", "end")),
+            ("d".into(), t("종료", "end")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("r".into(), t("새로고침", "refresh")),
         ],
@@ -1716,37 +1721,52 @@ mod tests {
     }
 
     #[test]
-    fn letters_and_digits_never_sort_they_start_the_filter() {
-        for word in ["nginx", "cmpn", "qemu", "mysql", "python3", "9p"] {
-            let mut r = rig(Tab::Processes);
-            r.feed(snap(true));
-            assert_eq!(
-                r.key(KeyCode::Char(word.chars().next().unwrap())),
-                Outcome::None
-            );
-            assert!(r.pane.typing(), "{word}");
-            r.chars(&word[1..]);
-            assert_eq!(r.pane.filter(), word);
-            assert_eq!(r.pane.sort(), (SortKey::Cpu, false), "{word}: no sort");
-            assert_eq!(r.pane.tab(), Tab::Processes, "{word}: the pane is open");
+    fn a_letter_without_a_use_says_so_and_neither_sorts_nor_filters() {
+        for tab in Tab::ALL {
+            for c in ['n', 'c', 'm', 'p', '9', 'N'] {
+                let mut r = rig(tab);
+                r.feed(snap(true));
+                r.pane.tick();
+                let says = match tab {
+                    Tab::Overview => crate::toolwin::no_such_key_nor_filter(c),
+                    _ => crate::toolwin::no_such_key(c),
+                };
+                assert_eq!(r.key(KeyCode::Char(c)), Outcome::Notice(says), "{tab:?}");
+                assert!(!r.pane.typing_now(), "{tab:?} {c}");
+                assert_eq!(r.pane.sort(), (SortKey::Cpu, false), "{c}: no sort");
+            }
         }
-        // typed text with a capital and a Shift flag
-        let mut r = rig(Tab::Processes);
-        r.feed(snap(true));
-        r.pane.key(
-            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
-            &km(),
-        );
-        assert_eq!(r.pane.filter(), "N");
     }
 
     #[test]
-    fn q_and_the_other_keys_of_the_vim_preset_are_text_in_both_filter_tabs() {
+    fn the_common_letters_do_the_same_in_every_tab_and_preset() {
+        for km in [km(), Keymap::preset("vim").unwrap()] {
+            for tab in Tab::ALL {
+                let mut r = rig(tab);
+                r.feed(snap(true));
+                r.pane.tick();
+                let mut hit = |c| {
+                    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                    r.pane.key(key, &km)
+                };
+                assert_eq!(hit('q'), Outcome::Close, "{tab:?}");
+                assert_ne!(hit('r'), Outcome::Close, "{tab:?}");
+                assert_eq!(hit('f'), Outcome::None, "{tab:?}");
+                if tab == Tab::Processes {
+                    assert!(matches!(hit('d'), Outcome::Kill { .. }));
+                    assert!(matches!(hit('o'), Outcome::Cwd(_)));
+                }
+                assert!(r.pane.full, "{tab:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_typed_behind_the_slash_is_text_whatever_the_letters_do() {
         let vim = Keymap::preset("vim").unwrap();
         for tab in [Tab::Processes, Tab::Ports] {
             for km in [km(), vim.clone()] {
-                // q (quit in both presets), d (delete in vim), v (view in vim)
-                for word in ["qemu", "dev", "vim"] {
+                for word in ["/qemu", "/dev", "/vim", "/for"] {
                     let mut r = rig(tab);
                     r.feed(snap(true));
                     r.pane.tick();
@@ -1761,7 +1781,7 @@ mod tests {
                         Tab::Processes => r.pane.filter().to_string(),
                         _ => r.pane.ports().filter().to_string(),
                     };
-                    assert_eq!(typed, word, "{tab:?}");
+                    assert_eq!(typed, word[1..], "{tab:?}");
                 }
             }
         }
@@ -1815,7 +1835,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_filters_by_name_or_pid_and_typing_starts_the_filter() {
+    fn slash_filters_by_name_or_pid() {
         let mut r = rig(Tab::Processes);
         r.feed(snap(true));
         r.key(KeyCode::Char('/'));
@@ -1834,11 +1854,10 @@ mod tests {
         r.key(KeyCode::Enter);
         assert!(!r.pane.typing());
         assert_eq!(r.pane.filter(), "77", "Enter keeps the filter");
-        // a digit starts typing without the slash
         r.key(KeyCode::Esc); // closes: the filter was not being typed
         let mut r = rig(Tab::Processes);
         r.feed(snap(true));
-        r.key(KeyCode::Char('2'));
+        r.chars("/2");
         assert!(r.pane.typing());
         assert!(pids(&r).contains(&20));
         assert!(pids(&r).len() < 7);
@@ -1846,7 +1865,7 @@ mod tests {
         r.key(KeyCode::Backspace);
         assert_eq!(pids(&r).len(), 7);
         // the filter shows in the title and the footer
-        r.chars("hdir");
+        r.chars("/hdir");
         let s = draw(&mut r.pane, 100, 12);
         assert!(s.contains("/hdir"), "{s}");
         assert!(s.contains("1/7"), "{s}");
@@ -2062,7 +2081,7 @@ mod tests {
         }
         let p = hint(200, Tab::Processes, None);
         assert!(
-            p.contains("F8") && p.contains('/') && p.contains("[ ]"),
+            p.contains("d ") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
         assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");

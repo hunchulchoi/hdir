@@ -368,6 +368,7 @@ impl FailPane {
                 Outcome::None
             }
             KeyCode::Esc => Outcome::Close,
+            KeyCode::Char('q') if !chord => Outcome::Close,
             KeyCode::Char('/') if !chord && !self.inside => {
                 self.typing = true;
                 Outcome::None

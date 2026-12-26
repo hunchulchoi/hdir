@@ -319,21 +319,19 @@ impl DockerPane {
             return out;
         }
         let action = km.lookup(Context::Panel, &key);
-        // a plain character is text for the filter, whatever the keymap
-        // makes of it (`q` quits and `d` deletes in some presets); only the
-        // cursor keys of a preset (`j` `k`) keep their job
-        if let KeyCode::Char(c) = key.code
-            && plain
-            && !c.is_control()
-            && !is_cursor_action(action)
-        {
-            self.typing = true;
-            self.push_filter(c);
-            return Outcome::None;
-        }
-        match action {
-            Some(action) => self.act(action),
-            None => Outcome::None,
+        // (letters of a preset: the cursor, and what the pane does anyway)
+        let used = is_cursor_action(action)
+            || matches!(
+                action,
+                Some(
+                    Action::Enter | Action::Cancel | Action::Delete | Action::Quit | Action::Docker
+                )
+            );
+        match key.code {
+            KeyCode::Char(c) if plain && !self.typing && !used && !c.is_control() => {
+                Outcome::Notice(crate::toolwin::no_such_key(c))
+            }
+            _ => action.map_or(Outcome::None, |action| self.act(action)),
         }
     }
 
@@ -374,11 +372,13 @@ impl DockerPane {
                 Outcome::None
             }
             KeyCode::Esc => self.back(),
+            KeyCode::Char('q') => Outcome::Close,
+            KeyCode::Char('t' | ' ') => self.toggle_request(),
             KeyCode::F(2) => self.start_request(),
             KeyCode::F(4) => self.stop_request(),
-            KeyCode::F(5) => self.restart_request(),
+            KeyCode::Char('R') | KeyCode::F(5) => self.restart_request(),
             KeyCode::F(6) => self.exec_request(),
-            KeyCode::F(8) | KeyCode::Delete => self.remove_request(),
+            KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.remove_request(),
             _ => return None,
         };
         Some(out)
@@ -483,6 +483,14 @@ impl DockerPane {
             name: c.name.clone(),
             image: c.image.clone(),
             live: live(c),
+        }
+    }
+
+    /// Start what stands still, stop what runs.
+    fn toggle_request(&self) -> Outcome {
+        match self.selected() {
+            Some(c) if c.state.is_live() => self.stop_request(),
+            _ => self.start_request(),
         }
     }
 
@@ -620,11 +628,10 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
         (7, "Enter".into(), t("로그", "logs")),
         (9, "f".into(), t("전체", "full")),
         (2, "/".into(), t("거르기", "filter")),
-        (3, fkey(4), t("중지", "stop")),
-        (4, fkey(2), t("시작", "start")),
-        (5, fkey(5), t("재시작", "restart")),
+        (3, "t".into(), t("시작/중지", "start/stop")),
+        (5, "R".into(), t("재시작", "restart")),
         (8, fkey(6), t("셸", "shell")),
-        (10, fkey(8), t("삭제", "rm")),
+        (10, "d".into(), t("삭제", "rm")),
         (11, "< > =".into(), t("정렬", "sort")),
         (12, "r".into(), t("새로고침", "refresh")),
         (0, "Esc".into(), t("닫기", "close")),
@@ -1133,10 +1140,12 @@ mod tests {
     #[test]
     fn typing_filters_by_name_image_id_ports_and_status() {
         let (_f, mut p) = pane();
-        // a plain letter starts the filter, even one that is a command elsewhere
-        press(&mut p, ch('q'));
+        // once `/` was pressed the letters that are commands are text
+        for c in "/qtRd".chars() {
+            press(&mut p, ch(c));
+        }
         assert!(p.typing());
-        assert_eq!(p.filter(), "q");
+        assert_eq!(p.filter(), "qtRd");
         assert!(p.shown().is_empty());
         press(&mut p, key(KeyCode::Esc));
         assert!(!p.typing());
@@ -1260,6 +1269,19 @@ mod tests {
     }
 
     #[test]
+    fn the_letters_every_pane_has_ask_the_same() {
+        let (_f, mut p) = pane();
+        for c in ['t', ' '] {
+            assert_eq!(press(&mut p, ch(c)), ask(Op::Stop, "web", true));
+        }
+        assert_eq!(press(&mut p, ch('R')), ask(Op::Restart, "web", true));
+        assert_eq!(press(&mut p, ch('d')), ask(Op::RemoveForce, "web", true));
+        cursor_to(&mut p, "db");
+        assert_eq!(press(&mut p, ch('t')), ask(Op::Start, "db", false));
+        assert_eq!(press(&mut p, ch('d')), ask(Op::Remove, "db", false));
+    }
+
+    #[test]
     fn removing_a_running_container_asks_for_force_and_a_stopped_one_does_not() {
         let (_f, mut p) = pane();
         assert_eq!(
@@ -1331,14 +1353,29 @@ mod tests {
         assert!(p.full, "Esc never changes the size");
         press(&mut p, key(KeyCode::F(3)));
         assert!(p.full, "F3 is no size key here");
-        assert_eq!(
-            press(
-                &mut p,
-                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)
-            ),
-            Outcome::None,
-            "a letter is the filter"
-        );
+        for c in ['k', '5', 'x', 'ㅋ'] {
+            assert_eq!(
+                press(&mut p, ch(c)),
+                Outcome::Notice(crate::toolwin::no_such_key(c))
+            );
+            assert!(
+                !p.typing() && p.filter().is_empty(),
+                "{c}: no filter begins"
+            );
+        }
+        assert_eq!(press(&mut p, ch('q')), Outcome::Close);
+    }
+
+    #[test]
+    fn a_letter_the_config_made_a_delete_key_asks_too() {
+        let cfg: crate::keymap::KeysConfig =
+            toml::from_str("bind = { delete = [\"f8\", \"x\"] }").unwrap();
+        let (km, warnings) = crate::keymap::build(&cfg);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (_f, mut p) = pane();
+        let by_f8 = p.key(key(KeyCode::F(8)), &km);
+        assert!(matches!(by_f8, Outcome::Ask { .. }), "{by_f8:?}");
+        assert_eq!(p.key(ch('x'), &km), by_f8);
     }
 
     #[test]
@@ -1652,6 +1689,7 @@ mod tests {
             "{s}"
         );
         let (_f, mut p) = pane();
+        press(&mut p, ch('/'));
         press(&mut p, ch('z'));
         press(&mut p, ch('z'));
         let (s, _) = draw(&mut p, 80, 8);
@@ -1701,6 +1739,7 @@ mod tests {
         let mut p = pane_over(&f);
         let (s, _) = draw(&mut p, 100, 8);
         assert!(s.lines().next().unwrap().contains("prod"), "{s}");
+        press(&mut p, ch('/'));
         press(&mut p, ch('n'));
         let (s, _) = draw(&mut p, 100, 8);
         assert!(s.lines().next().unwrap().contains("/n"), "the filter: {s}");
@@ -1709,7 +1748,7 @@ mod tests {
     #[test]
     fn the_hint_fits_and_shortens_with_the_width() {
         let long = hint(200, None);
-        for key in ["Enter", "F2", "F4", "F5", "F6", "F8"] {
+        for key in ["Enter", "t ", "R ", "F6", "d ", "/ ", "r "] {
             assert!(long.contains(key), "{long}");
         }
         for w in [20, 40, 60, 80, 100] {

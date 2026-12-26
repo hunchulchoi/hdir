@@ -403,9 +403,12 @@ impl DuPane {
             Some(Action::Delete) => {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
-            None if plain && key.code == KeyCode::Char('o') => return self.jump(),
-            // a plain way to F8, where function keys do not arrive
-            _ if chordless && key.code == KeyCode::Char('!') => {
+            // (the letters every pane has: docs/keys.md)
+            _ if plain && key.code == KeyCode::Char('o') => return self.jump(),
+            _ if plain && key.code == KeyCode::Char('q') => return Outcome::Close,
+            _ if plain && key.code == KeyCode::Char('r') => self.refresh(),
+            // plain ways to F8, where function keys do not arrive
+            _ if chordless && matches!(key.code, KeyCode::Char('d' | '!')) => {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
             _ => {}
@@ -587,8 +590,7 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     };
     // the plain keys for the two F keys
     let key = |a: Action| match (a, key(a)) {
-        (Action::Delete, k) if k.is_empty() => "!".to_string(),
-        (Action::Delete, k) => format!("!/{k}"),
+        (Action::Delete, _) => "d".to_string(),
         (Action::View, _) => "f".to_string(),
         (_, k) => k,
     };
@@ -1416,6 +1418,12 @@ mod tests {
             Outcome::Close
         );
         assert_eq!(press(&mut p, KeyCode::Tab), Outcome::None);
+        for c in ['d', '!'] {
+            assert_eq!(
+                press(&mut p, KeyCode::Char(c)),
+                Outcome::Delete(PathBuf::from("/x/dir"))
+            );
+        }
         assert_eq!(
             press(&mut p, KeyCode::F(8)),
             Outcome::Delete(PathBuf::from("/x/dir"))
@@ -1758,6 +1766,14 @@ mod tests {
                 drop(more);
             });
         }
+    }
+
+    #[test]
+    fn r_counts_the_folder_again() {
+        let (mut p, tx, runs) = refreshable("/x");
+        listed(&mut p, &tx);
+        assert_eq!(press(&mut p, KeyCode::Char('r')), Outcome::None);
+        assert_eq!(runs.borrow().len(), 1);
     }
 
     #[test]

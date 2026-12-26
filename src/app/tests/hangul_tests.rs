@@ -118,15 +118,17 @@ fn views_with_command_keys_show_the_box() {
 }
 
 #[test]
-fn a_pane_shows_the_box_for_its_commands_and_filters_with_other_hangul() {
+fn a_pane_shows_the_box_for_any_hangul_letter_and_filters_with_it_behind_the_slash() {
     let (_t, mut app) = docker();
     slow(&mut app);
-    press(&mut app, KeyCode::Char('ㄱ'));
-    assert_eq!(notice(&app), Some('ㄱ'), "r is refresh there");
-    assert!(!app.docker.as_ref().unwrap().typing());
-    press(&mut app, KeyCode::Esc);
-    assert!(app.docker.is_some(), "Esc closed the box only");
-    hit(&mut app, "ㅂㄱ가");
+    for c in ['ㄱ', 'ㅂ'] {
+        press(&mut app, KeyCode::Char(c));
+        assert_eq!(notice(&app), Some(c), "each letter is a key or nothing");
+        assert!(!app.docker.as_ref().unwrap().typing());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.docker.is_some(), "Esc closed the box only");
+    }
+    hit(&mut app, "/ㅂㄱ가");
     assert!(notice(&app).is_none());
     assert_eq!(app.docker.as_ref().unwrap().filter(), "ㅂㄱ가");
 }

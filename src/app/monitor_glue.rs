@@ -57,6 +57,12 @@ impl App {
         }
         self.monitor_tab = pane.tab();
         match out {
+            // back to its place beside the files first
+            Outcome::Close if key.code == KeyCode::Esc && self.monitor_could_shrink() => {
+                if let Some(p) = self.monitor.as_mut() {
+                    p.full = false;
+                }
+            }
             Outcome::Close => {
                 self.monitor = None;
                 self.window_jump = None;
@@ -65,7 +71,7 @@ impl App {
             Outcome::Copy(value) => self.copy_value(&value),
             Outcome::Kill { pid, name, port } => {
                 self.ask_kill(pid, &name, port);
-                if key.code == KeyCode::Char('!') {
+                if matches!(key.code, KeyCode::Char(_)) {
                     self.guard_new_question(key.code);
                 }
             }

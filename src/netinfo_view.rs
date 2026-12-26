@@ -21,7 +21,7 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::monitor::NetSnap;
 use crate::netinfo::{Addr, Collected, Iface, Info, Kind, Source};
-use crate::ports_view::{Outcome, filter_input, is_cursor_action};
+use crate::ports_view::{Outcome, filter_input};
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size};
 
@@ -232,16 +232,10 @@ impl NetPane {
             }
         }
         let action = km.lookup(Context::Panel, &key);
-        // a plain character is text for the filter, as in the ports tab
-        if let KeyCode::Char(c) = key.code
-            && plain
-            && !c.is_control()
-            && !is_cursor_action(action)
+        if !self.typing
+            && let Some(no) = crate::ports_view::no_use_for(&key, action)
         {
-            self.typing = true;
-            let f = format!("{}{c}", self.filter);
-            self.set_filter(f);
-            return Outcome::None;
+            return no;
         }
         match action {
             Some(Action::CursorUp) => self.move_by(-1),
@@ -1028,17 +1022,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn letters_filter_by_name_type_and_address() {
+    fn the_filter_takes_name_type_and_address() {
         with_lang(Lang::En, || {
             let mut p = pane();
-            type_str(&mut p, "tun");
+            type_str(&mut p, "/tun");
             assert!(p.typing());
             assert_eq!((p.filter(), shown(&p)), ("tun", vec!["utun4".to_string()]));
             press(&mut p, KeyCode::Esc);
             type_str(&mut p, "/ethernet");
             assert_eq!(shown(&p), ["en5"]);
             press(&mut p, KeyCode::Esc);
-            type_str(&mut p, "2001:db8");
+            type_str(&mut p, "/2001:db8");
             assert_eq!(shown(&p), ["en0"]);
             press(&mut p, KeyCode::Backspace);
             press(&mut p, KeyCode::Enter);
@@ -1046,7 +1040,7 @@ pub(crate) mod tests {
             assert_eq!(p.filter(), "2001:db");
             press(&mut p, KeyCode::Char('/'));
             press(&mut p, KeyCode::Esc);
-            type_str(&mut p, "nothing");
+            type_str(&mut p, "/nothing");
             assert!(draw(&mut p, 80, 12).contains("Nothing matches"));
         });
     }
@@ -1110,7 +1104,7 @@ pub(crate) mod tests {
     #[test]
     fn esc_closes_the_box_then_the_filter_then_the_window() {
         let mut p = pane();
-        type_str(&mut p, "en0");
+        type_str(&mut p, "/en0");
         press(&mut p, KeyCode::Enter); // the filter is kept
         press(&mut p, KeyCode::Enter); // the values
         assert!(p.box_open());

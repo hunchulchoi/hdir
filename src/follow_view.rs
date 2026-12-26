@@ -265,6 +265,10 @@ impl FollowPane {
             Action::ToggleJson => self.core.toggle_json(),
             Action::FollowFull => self.full = !self.full,
             Action::SwitchPanel => return Outcome::Unfocus,
+            // one step back: the filter and the search, the size, the log
+            Action::Cancel if self.core.filter().is_some() || self.core.query().is_some() => {
+                self.clear_narrowing();
+            }
             Action::Cancel if self.full => self.full = false,
             Action::FollowLog if self.can_reopen() => {
                 // a local pane never gets here (`can_reopen` wants a session)
@@ -297,6 +301,12 @@ impl FollowPane {
 }
 
 impl FollowPane {
+    fn clear_narrowing(&mut self) {
+        // an empty pattern is never refused
+        let _ = self.core.set_filter("");
+        self.core.clear_search();
+    }
+
     /// A key for the log inside a tool window, where there is no panel to go
     /// to and the window has the size (`f` never gets here). Esc clears the
     /// filter and the search before it leaves. [`Outcome::Close`]: back to
@@ -322,9 +332,7 @@ impl FollowPane {
         }
         match bound {
             Some(Action::Cancel) if self.core.filter().is_some() || self.core.query().is_some() => {
-                // an empty pattern is never refused
-                let _ = self.core.set_filter("");
-                self.core.clear_search();
+                self.clear_narrowing();
             }
             Some(Action::Cancel | Action::Quit | Action::FollowLog) => return Outcome::Close,
             Some(Action::FollowFull | Action::SwitchPanel) => {}
@@ -957,7 +965,7 @@ mod tests {
             let mut p = pane();
             p.key(KeyEvent::new(KeyCode::Char('&'), KeyModifiers::SHIFT), &km);
             assert!(p.typing());
-            assert!(hint(&km, 100, false).contains("f/& 필터"));
+            assert!(hint(&km, 100, false).contains("& 필터"));
         });
     }
 
@@ -1121,7 +1129,7 @@ mod tests {
         let mut p = pane();
         feed(&mut p, "a\n");
         let km = Keymap::preset("mdir").unwrap();
-        p.key(key(KeyCode::Char('f')), &km);
+        p.key(key(KeyCode::Char('&')), &km);
         for c in "한x".chars() {
             p.key(key(KeyCode::Char(c)), &km);
         }
@@ -1417,11 +1425,21 @@ mod tests {
         assert!(p.core.current_match().is_some());
         p.key(key(KeyCode::Char('n')), &km);
         assert!(p.core.current_match().is_some());
-        p.key(key(KeyCode::Char('f')), &km);
+        p.key(key(KeyCode::Char('&')), &km);
         assert_eq!(
             p.core.input.as_ref().unwrap().kind,
             crate::follow::InputKind::Filter
         );
+        p.key(key(KeyCode::Char('5')), &km);
+        p.key(key(KeyCode::Enter), &km);
+        // `f` is the size, as in every pane; Esc: one step back each time
+        p.key(key(KeyCode::Char('f')), &km);
+        assert!(p.full && p.core.input.is_none());
+        assert_eq!(p.key(key(KeyCode::Esc), &km), Outcome::None);
+        assert!(p.full && p.core.filter().is_none() && p.core.query().is_none());
+        assert_eq!(p.key(key(KeyCode::Esc), &km), Outcome::None);
+        assert!(!p.full);
+        assert_eq!(p.key(key(KeyCode::Esc), &km), Outcome::Close);
     }
 
     #[test]

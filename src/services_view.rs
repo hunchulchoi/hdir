@@ -362,21 +362,17 @@ impl ServicesPane {
             return out;
         }
         let action = km.lookup(Context::Panel, &key);
-        // a plain character is text for the filter, whatever the keymap
-        // makes of it (`q` quits and `d` deletes in some presets); only the
-        // cursor keys of a preset (`j` `k`) keep their job
-        if let KeyCode::Char(c) = key.code
-            && plain
-            && !c.is_control()
-            && !is_cursor_action(action)
-        {
-            self.typing = true;
-            self.push_filter(c);
-            return Outcome::None;
-        }
-        match action {
-            Some(action) => self.act(action),
-            None => Outcome::None,
+        // (letters of a preset: the cursor, and what the pane does anyway)
+        let used = is_cursor_action(action)
+            || matches!(
+                action,
+                Some(Action::Enter | Action::Cancel | Action::Quit | Action::Services)
+            );
+        match key.code {
+            KeyCode::Char(c) if plain && !self.typing && !used && !c.is_control() => {
+                Outcome::Notice(crate::toolwin::no_such_key(c))
+            }
+            _ => action.map_or(Outcome::None, |action| self.act(action)),
         }
     }
 
@@ -416,9 +412,11 @@ impl ServicesPane {
                 Outcome::None
             }
             KeyCode::Esc => self.back(),
+            KeyCode::Char('q') => Outcome::Close,
+            KeyCode::Char('t' | ' ') => self.toggle_request(),
             KeyCode::F(2) => self.start_request(),
             KeyCode::F(4) => self.stop_request(),
-            KeyCode::F(5) => self.restart_request(),
+            KeyCode::Char('R') | KeyCode::F(5) => self.restart_request(),
             KeyCode::F(6) => {
                 self.toggle_scope();
                 Outcome::None
@@ -524,6 +522,14 @@ impl ServicesPane {
         }
     }
 
+    /// Start what stands still, stop what runs.
+    fn toggle_request(&self) -> Outcome {
+        match self.selected() {
+            Some(u) if u.active.is_live() => self.stop_request(),
+            _ => self.start_request(),
+        }
+    }
+
     fn start_request(&self) -> Outcome {
         match self.selected() {
             Some(u) if u.active.is_live() => {
@@ -626,9 +632,8 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
         (5, "Enter".into(), t("로그", "logs")),
         (7, "f".into(), t("전체", "full")),
         (2, "/".into(), t("거르기", "filter")),
-        (3, fkey(5), t("재시작", "restart")),
-        (4, fkey(4), t("중지", "stop")),
-        (6, fkey(2), t("시작", "start")),
+        (3, "t".into(), t("시작/중지", "start/stop")),
+        (4, "R".into(), t("재시작", "restart")),
         (8, fkey(6), t("시스템/사용자", "system/user")),
         (9, "< > =".into(), t("정렬", "sort")),
         (10, "r".into(), t("새로고침", "refresh")),
@@ -1204,10 +1209,12 @@ mod tests {
     #[test]
     fn typing_filters_by_name_description_and_state() {
         let (_f, mut p) = pane();
-        // a plain letter starts the filter, even one that is a command elsewhere
-        press(&mut p, ch('q'));
+        // once `/` was pressed the letters that are commands are text
+        for c in "/qtRd".chars() {
+            press(&mut p, ch(c));
+        }
         assert!(p.typing());
-        assert_eq!(p.filter(), "q");
+        assert_eq!(p.filter(), "qtRd");
         assert!(p.shown().is_empty());
         press(&mut p, key(KeyCode::Esc));
         assert!(!p.typing());
@@ -1304,6 +1311,23 @@ mod tests {
     }
 
     #[test]
+    fn the_letters_every_pane_has_ask_the_same() {
+        let (_f, mut p) = pane();
+        let foo = |op| ask(op, "foo.service", "Foo daemon");
+        for c in ['t', ' '] {
+            assert_eq!(press(&mut p, ch(c)), foo(Op::Start));
+        }
+        assert_eq!(press(&mut p, ch('R')), foo(Op::Restart));
+        cursor_to(&mut p, "ssh.service");
+        assert!(matches!(
+            press(&mut p, ch('t')),
+            Outcome::Ask { op: Op::Stop, .. }
+        ));
+        // a unit is not removed here
+        assert!(matches!(press(&mut p, ch('d')), Outcome::Notice(_)));
+    }
+
+    #[test]
     fn with_nothing_listed_the_action_keys_do_nothing() {
         let f = Fake::listing("");
         let mut p = pane_over(&f, Scope::System);
@@ -1323,11 +1347,17 @@ mod tests {
         assert!(p.full, "Esc never changes the size");
         press(&mut p, key(KeyCode::F(3)));
         assert!(p.full, "F3 is no size key here");
-        assert_eq!(
-            press(&mut p, ch('k')),
-            Outcome::None,
-            "a letter is the filter"
-        );
+        for c in ['k', '5', 'x', 'ㅋ'] {
+            assert_eq!(
+                press(&mut p, ch(c)),
+                Outcome::Notice(crate::toolwin::no_such_key(c))
+            );
+            assert!(
+                !p.typing() && p.filter().is_empty(),
+                "{c}: no filter begins"
+            );
+        }
+        assert_eq!(press(&mut p, ch('q')), Outcome::Close);
     }
 
     #[test]
@@ -1678,6 +1708,7 @@ mod tests {
             "{s}"
         );
         let (_f, mut p) = pane();
+        press(&mut p, ch('/'));
         press(&mut p, ch('z'));
         press(&mut p, ch('z'));
         let (s, _) = draw(&mut p, 80, 8);
@@ -1716,6 +1747,7 @@ mod tests {
         let mut p = pane_over(&f, Scope::System);
         let (s, _) = draw(&mut p, 100, 8);
         assert!(s.lines().next().unwrap().contains("prod"), "{s}");
+        press(&mut p, ch('/'));
         press(&mut p, ch('n'));
         let (s, _) = draw(&mut p, 100, 8);
         assert!(s.lines().next().unwrap().contains("/n"), "the filter: {s}");
@@ -1724,7 +1756,7 @@ mod tests {
     #[test]
     fn the_hint_fits_and_shortens_with_the_width() {
         let long = hint(200, None);
-        for key in ["Enter", "F2", "F4", "F5", "F6"] {
+        for key in ["Enter", "t ", "R ", "F6", "/ ", "r "] {
             assert!(long.contains(key), "{long}");
         }
         for w in [20, 40, 60, 80, 100] {

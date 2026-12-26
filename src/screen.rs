@@ -817,6 +817,7 @@ pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
         dir_jump_section(label(Action::DirJump)),
         cleanup_section(leader),
         update_section(leader),
+        common_section(),
         pane_section(leader),
         log_filter_section(),
     ]);
@@ -932,7 +933,7 @@ pub(crate) fn location_section(leader: &Leader) -> Section {
     pairs(t("드라이브·서버", "Drives & servers"), &rows)
 }
 
-/// The log filter (`f` in the follow pane and the F3 viewer), for the help
+/// The log filter (`&` in a followed log and the F3 viewer), for the help
 /// pages: what the field syntax is and how plain lines are treated.
 pub(crate) fn log_filter_section() -> Section {
     let rows: [(&str, &str); 6] = [
@@ -973,7 +974,34 @@ pub(crate) fn log_filter_section() -> Section {
             ),
         ),
     ];
-    pairs(t("로그 필터 (f)", "Log filter (f)"), &rows)
+    pairs(t("로그 필터 (&)", "Log filter (&)"), &rows)
+}
+
+/// The keys that are the same in every pane beside the files and every tool
+/// window (docs/keys.md).
+pub(crate) fn common_section() -> Section {
+    let rows: [(&str, &str); 7] = [
+        ("f, q", t("전체 화면, 닫기", "full screen, close")),
+        ("Esc", t("한 단계 뒤로", "one step back")),
+        (
+            "r, /",
+            t(
+                "새로고침, 거르기 (로그: 찾기)",
+                "refresh, filter (a log: search)",
+            ),
+        ),
+        ("&", t("로그의 줄 거르기", "filter the lines of a log")),
+        (
+            "d, t, R",
+            t(
+                "삭제·종료 (물음), 켜고 끄기, 재시작",
+                "delete or end (asks), on/off, restart",
+            ),
+        ),
+        ("o, y", t("패널에서 보기, 복사", "show in the panel, copy")),
+        ("< > =, [ ]", t("정렬, 탭", "sort, tabs")),
+    ];
+    pairs(t("패널·도구 창 공통", "Every pane and tool window"), &rows)
 }
 
 /// The plain keys for F keys where there is no leader menu (HDIR-266); the
@@ -989,27 +1017,13 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 6] = [
         ("Enter", log.as_str()),
         (
             "Enter",
             t(
                 "모니터 네트워크: 주소 목록, 복사",
                 "monitor, network: copy an address",
-            ),
-        ),
-        (
-            "!",
-            t(
-                "디스크 사용량·모니터: F8 (삭제·종료, 확인 창)",
-                "disk usage, monitor: F8 (delete, end; asks)",
-            ),
-        ),
-        (
-            "f",
-            t(
-                "디스크 사용량·모니터: 전체 화면",
-                "disk usage, monitor: full screen",
             ),
         ),
         (
