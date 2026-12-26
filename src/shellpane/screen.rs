@@ -71,11 +71,10 @@ impl vt100::Callbacks for Events {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if let [b"7", rest @ ..] = params
-            // the parser splits at every `;`, a path may hold them
-            && let Some(folder) = parse_folder(&rest.join(&b';'))
-        {
-            self.folder = Some(folder);
+        if let [b"7", rest @ ..] = params {
+            // the parser splits at every `;`, a path may hold them. One that
+            // cannot be read: it is not in the last one any more either
+            self.folder = parse_folder(&rest.join(&b';'));
         }
     }
 }
@@ -683,6 +682,12 @@ mod tests {
             assert!(folder(n).is_none_or(|len| len == n + 1), "{n}");
         }
         assert_eq!(folder(5000), None);
+        // nor is the one before it, which it has left
+        let long = format!(
+            "\x1b]7;file://h/w\x07\x1b]7;file://h/{}\x07",
+            "a".repeat(5000)
+        );
+        assert!(screen(2, 20, long.as_bytes()).folder().is_none());
     }
 
     #[test]

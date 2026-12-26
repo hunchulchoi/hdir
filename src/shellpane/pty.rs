@@ -20,7 +20,8 @@ use super::screen::{Screen, clamp_size};
 
 /// The most bytes waiting to be written.
 pub const MAX_QUEUED: usize = 1 << 20;
-/// What may wait at most for the answer to a program's question to be added.
+/// The most bytes of answers to a program's questions among them, apart from
+/// the keys: neither takes the other's room.
 const MAX_ANSWERS: usize = 64 * 1024;
 const READ_SIZE: usize = 64 * 1024;
 /// How long after SIGHUP what is left is killed.
@@ -135,9 +136,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What waits to be written.
 #[derive(Default)]
 struct Waiting {
-    chunks: VecDeque<Vec<u8>>,
-    /// Bytes in `chunks` and in the one being written.
-    bytes: usize,
+    /// Each with whether it is an answer.
+    chunks: VecDeque<(Vec<u8>, bool)>,
+    /// Bytes in `chunks` and in the one being written: of keys, of answers.
+    bytes: [usize; 2],
     closed: bool,
 }
 
@@ -149,18 +151,24 @@ struct Queue {
 
 impl Queue {
     fn push(&self, bytes: &[u8]) -> bool {
-        self.push_within(bytes, MAX_QUEUED)
+        self.add(bytes, false, MAX_QUEUED)
     }
 
-    /// Only while no more than `most` waits, `bytes` included.
-    fn push_within(&self, bytes: &[u8], most: usize) -> bool {
+    /// The answer to a program's question.
+    fn answer(&self, bytes: &[u8]) -> bool {
+        self.add(bytes, true, MAX_ANSWERS)
+    }
+
+    /// Only while no more than `most` of its kind waits, `bytes` included.
+    fn add(&self, bytes: &[u8], answer: bool, most: usize) -> bool {
         let mut w = lock(&self.waiting);
-        if w.closed || w.bytes + bytes.len() > most {
+        let of = usize::from(answer);
+        if w.closed || w.bytes[of] + bytes.len() > most {
             return false;
         }
         if !bytes.is_empty() {
-            w.bytes += bytes.len();
-            w.chunks.push_back(bytes.to_vec());
+            w.bytes[of] += bytes.len();
+            w.chunks.push_back((bytes.to_vec(), answer));
             self.more.notify_one();
         }
         true
@@ -176,7 +184,7 @@ impl Queue {
 
     fn write_to(&self, mut out: impl Write) {
         loop {
-            let chunk = {
+            let (chunk, answer) = {
                 let mut w = lock(&self.waiting);
                 loop {
                     if w.closed {
@@ -192,7 +200,7 @@ impl Queue {
                 self.close();
                 return;
             }
-            lock(&self.waiting).bytes -= chunk.len();
+            lock(&self.waiting).bytes[usize::from(answer)] -= chunk.len();
         }
     }
 }
@@ -336,7 +344,7 @@ fn read(mut from: impl Read, screen: &Mutex<Screen>, changed: &AtomicBool, queue
         changed.store(true, Ordering::Release);
         // a program that asks and never reads must not take the keys' room
         if !replies.is_empty() {
-            queue.push_within(&replies, MAX_ANSWERS);
+            queue.answer(&replies);
         }
     }
     changed.store(true, Ordering::Release);
@@ -497,6 +505,16 @@ impl Drop for LocalPty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_and_answers_do_not_take_each_others_room() {
+        let q = Queue::default();
+        assert!(q.push(&vec![b'x'; MAX_QUEUED]) && !q.push(b"x"));
+        assert!(q.answer(b"\x1b[1;1R"), "with a large paste waiting");
+        let q = Queue::default();
+        assert!(q.answer(&vec![b'x'; MAX_ANSWERS]) && !q.answer(b"x"));
+        assert!(q.push(b"\x03"), "of a program that asks and never reads");
+    }
 
     #[test]
     fn the_variables_of_the_outer_terminal_are_known() {

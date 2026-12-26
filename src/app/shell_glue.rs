@@ -564,10 +564,9 @@ impl App {
         };
         p.lively = Some(now);
         p.typed = true;
-        // what a program is given never gets to the prompt; Enter, Ctrl+C and
-        // Ctrl+U leave it empty
+        // what a program is given never gets to the prompt
         if !matches!(&p.stage, Stage::Live(pty) if pty.busy()) {
-            p.line = !matches!(bytes.last(), Some(b'\r' | 0x03 | 0x15));
+            p.line = line_after(p.line, bytes);
         }
         p.back = false;
         p.on_screen(Screen::scroll_to_end);
@@ -783,5 +782,55 @@ impl App {
     /// The name for the path row of the half it covers.
     pub(super) fn shell_name(&self) -> String {
         (self.shell_pane.as_ref()).map_or_else(String::new, |p| p.name.clone())
+    }
+}
+
+/// Is there text on the prompt after `sent`, given whether there was? Yes
+/// where that is not sure; keys that bring none onto an empty prompt leave it
+/// as it was.
+fn line_after(line: bool, sent: &[u8]) -> bool {
+    match sent {
+        // Enter, Ctrl+C, Ctrl+U; a pasted line that was not bracketed
+        [.., b'\r' | 0x03 | 0x15] => false,
+        // Backspace, Esc, Ctrl+A B D E F K L
+        [0x7f | 0x1b | 0x01 | 0x02 | 0x04..=0x06 | 0x0b | 0x0c] => line,
+        // Left, Home, End; Home, Delete, End, PgUp, PgDn
+        [0x1b, b'[' | b'O', b'D' | b'H' | b'F'] => line,
+        [0x1b, b'[', b'1' | b'3'..=b'8', b'~'] => line,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_may_bring_text_makes_a_line() {
+        for sent in [
+            "\x1b", "\x7f", "\x0c", "\x1b[D", "\x1bOH", "\x1b[3~", "\x1b[5~",
+        ] {
+            assert!(!line_after(false, sent.as_bytes()), "{sent:?}");
+            assert!(line_after(true, sent.as_bytes()), "{sent:?}");
+        }
+        // history, a suggestion taken, completion, Alt+. and a paste
+        for sent in [
+            "a",
+            "한",
+            " ",
+            "\t",
+            "\x10",
+            "\x12",
+            "\x1b[A",
+            "\x1bOB",
+            "\x1b[C",
+            "\x1b.",
+            "\x1b[200~x\x1b[201~",
+        ] {
+            assert!(line_after(false, sent.as_bytes()), "{sent:?}");
+        }
+        for sent in ["\r", "\x03", "\x15", "ls\r"] {
+            assert!(!line_after(true, sent.as_bytes()), "{sent:?}");
+        }
     }
 }
