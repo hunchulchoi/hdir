@@ -198,12 +198,13 @@ impl App {
     }
 
     /// A move to the trash cannot be stopped, except a cleanup's, which
-    /// looks between its items.
+    /// looks between its items, and one the Finder leaves waiting.
     fn cannot_cancel(&self, id: JobId) -> bool {
         self.queue
             .get(id)
             .is_some_and(|j| j.meta.kind == tasks::Kind::Trash)
             && self.cleanup_delete.as_ref().is_none_or(|d| d.id() != id)
+            && !self.finder_offered(id)
     }
 
     /// What is held back until no window is open.
@@ -542,11 +543,12 @@ impl App {
             tasks::Kind::Archive => t("압축", "added"),
             _ => t("복사", "copied"),
         };
+        let fixed = self.cannot_cancel(id);
         let mut face = Face {
             title: kind.label().to_string(),
             done_word: done_word.to_string(),
-            fixed: self.cannot_cancel(id),
-            note: w.refused.then(|| {
+            fixed,
+            note: (w.refused && fixed).then(|| {
                 t(
                     "휴지통 이동은 시작한 뒤에는 취소할 수 없음",
                     "A move to the trash cannot be cancelled once it has started",
@@ -581,6 +583,7 @@ impl App {
         if let Some(d) = self.cleanup_delete.as_ref().filter(|d| d.id() == id) {
             face.cancelling = d.cancelling();
         }
+        self.finder_face(id, &mut face);
         if let Some(job) = self.job.as_ref().filter(|j| j.id == id) {
             let v = &job.view;
             face.cancelling = job.cancelling;

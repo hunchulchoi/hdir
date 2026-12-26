@@ -61,7 +61,7 @@ struct Moved {
 /// goes with it, and the app is told so.
 pub(super) struct CleanupJob {
     items: Vec<Candidate>,
-    cancel: Arc<AtomicBool>,
+    pub(super) watch: Arc<trash::Watch>,
     done: Arc<AtomicUsize>,
     tx: mpsc::Sender<Moved>,
 }
@@ -92,12 +92,16 @@ impl CleanupJob {
                 // asked right before this one goes, not all up front
                 let why = match refused {
                     Some(why) => Some(Left::Refused(why)),
-                    None => checker.recheck(c, &self.cancel).err().map(Left::Stale),
+                    None => checker
+                        .recheck(c, &self.watch.cancel)
+                        .err()
+                        .map(Left::Stale),
                 };
                 match why {
                     Some(why) => left.push(why),
                     None => {
-                        results.extend(trash.delete_after(std::slice::from_ref(&c.path), &mut load))
+                        let one = std::slice::from_ref(&c.path);
+                        results.extend(trash.delete_watched(one, &mut load, &self.watch))
                     }
                 }
                 self.done.fetch_add(1, Ordering::Relaxed);
@@ -128,7 +132,7 @@ impl CleanupJob {
 /// The app's end of a [`CleanupJob`].
 pub(super) struct CleanupDelete {
     rx: Receiver<Moved>,
-    cancel: Arc<AtomicBool>,
+    watch: Arc<trash::Watch>,
     done: Arc<AtomicUsize>,
     total: usize,
     id: JobId,
@@ -137,7 +141,7 @@ pub(super) struct CleanupDelete {
 
 impl CleanupDelete {
     pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.watch.cancel();
     }
 
     /// Its job in the line.
@@ -146,7 +150,7 @@ impl CleanupDelete {
     }
 
     pub(super) fn cancelling(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.watch.cancelled()
     }
 }
 
@@ -178,6 +182,10 @@ fn summary(m: &Moved, undo: bool) -> String {
     if let Some(first) = m.failed.first() {
         let n = m.failed.len();
         parts.push(crate::tr!("실패 {n}개: {first}", "{n} failed: {first}"));
+        // the Finder was cut off, and its box stays
+        if m.failed.iter().any(|w| w == trash::finder_cancelled_msg()) {
+            parts.push(trash::finder_box_msg().to_string());
+        }
     }
     if n > 0 {
         let lost = m.lost;
@@ -350,11 +358,11 @@ impl App {
     pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: &[JobId]) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let watch = Arc::new(trash::Watch::default());
         let done = Arc::new(AtomicUsize::new(0));
         let job = CleanupJob {
             items,
-            cancel: Arc::clone(&cancel),
+            watch: Arc::clone(&watch),
             done: Arc::clone(&done),
             tx,
         };
@@ -374,7 +382,7 @@ impl App {
         };
         self.cleanup_delete = Some(CleanupDelete {
             rx,
-            cancel,
+            watch,
             done,
             total,
             id,
