@@ -2763,7 +2763,7 @@ mod tests {
     /// Two files in a folder of their own.
     fn two_files() -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
         let tmp = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = ["a 가", "b \"q\""]
+        let paths: Vec<_> = ["a 가", "b 'q'"]
             .iter()
             .map(|n| tmp.path().join(n))
             .collect();
