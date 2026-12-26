@@ -54,12 +54,14 @@ pub(super) fn starts_git(app: &mut App) {
     });
 }
 
-/// Until the box has `text` on its screen.
+/// Until the box has `text` on its screen, and takes the keys: a program may
+/// write before the box has it, and what is typed then is for nobody.
 pub(super) fn box_shows(app: &mut App, text: &str) {
     let start = Instant::now();
     loop {
+        let starts = app.box_is_open() && !app.box_takes_text() && !app.box_waits_for_a_key();
         let shot = draw_text(app, 80, 24);
-        if shot.contains(text) {
+        if shot.contains(text) && !starts {
             return;
         }
         let late = start.elapsed().as_secs() >= 30;
