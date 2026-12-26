@@ -1124,16 +1124,21 @@ pub mod fake {
     impl FakeTrash {
         /// Linux-like: the in-panel view works.
         pub fn new() -> Self {
-            Self::build(true)
+            Self::build(true, tempfile::tempdir().unwrap())
         }
 
         /// macOS-like: no view, only "open the OS trash".
         pub fn mac() -> Self {
-            Self::build(false)
+            Self::build(false, tempfile::tempdir().unwrap())
         }
 
-        fn build(view: bool) -> Self {
-            let tmp = tempfile::tempdir().unwrap();
+        /// On the drive of `dir`, for what is deleted there.
+        #[cfg(target_os = "macos")]
+        pub fn beside(dir: &Path) -> Self {
+            Self::build(false, tempfile::tempdir_in(dir).unwrap())
+        }
+
+        fn build(view: bool, tmp: tempfile::TempDir) -> Self {
             let dir = tmp.path().join("Trash");
             fs::create_dir_all(&dir).unwrap();
             Self {
