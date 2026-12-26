@@ -294,8 +294,13 @@ mod tests {
             "{lo:?}"
         );
         assert!(info.ifaces.iter().all(|i| !i.name.is_empty()), "{info:?}");
-        // (the computers of the tests are online)
-        assert!(!info.gateways.is_empty(), "{info:?}");
+        // (a computer that is offline has none)
+        let ways = [OUTSIDE4.into(), OUTSIDE6.into()].map(way_out);
+        assert_eq!(
+            info.gateways.len(),
+            ways.iter().flatten().count(),
+            "{info:?}"
+        );
         for g in &info.gateways {
             let by = info.ifaces.iter().find(|i| i.name == g.iface);
             assert!(by.is_some_and(|i| i.up), "{info:?}");

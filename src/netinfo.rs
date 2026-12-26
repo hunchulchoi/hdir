@@ -518,10 +518,19 @@ fn v6_of_hex(hex: &str) -> Option<Ipv6Addr> {
     u128::from_str_radix(hex, 16).ok().map(Ipv6Addr::from)
 }
 
-/// The default route of `/proc/net/route`: up, of the lowest metric; the
+/// The default route of `/proc/net/route`: up, of the lowest metric; the two
 /// halves a VPN lays over it (`0.0.0.0/1` with `128.0.0.0/1`) go before. The
 /// addresses are the bytes of the network read as a little-endian number.
 fn route4(lines: &[&str]) -> Option<Gateway> {
+    let up = |flags: &str| u32::from_str_radix(flags, 16).is_ok_and(|f| f & 1 != 0);
+    // the interfaces with the upper half
+    let upper: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 8 && f[1] == "00000080" && f[7] == "00000080" && up(f[3])).then(|| f[0])
+        })
+        .collect();
     lines
         .iter()
         .filter_map(|l| {
@@ -531,10 +540,10 @@ fn route4(lines: &[&str]) -> Option<Gateway> {
             }
             let whole = match f[7] {
                 "00000000" => true,
-                "00000080" => false,
+                "00000080" if upper.contains(&f[0]) => false,
                 _ => return None,
             };
-            if u32::from_str_radix(f[3], 16).ok()? & 1 == 0 {
+            if !up(f[3]) {
                 return None;
             }
             let metric: u64 = f[6].parse().ok()?;
@@ -556,6 +565,20 @@ fn route4(lines: &[&str]) -> Option<Gateway> {
 /// that `lo` has. As in [`route4`] a VPN's go before: `::/1` (with `8000::/1`)
 /// or `2000::/3`, all global addresses.
 fn route6(lines: &[&str]) -> Option<Gateway> {
+    let up =
+        |flags: &str| u32::from_str_radix(flags, 16).is_ok_and(|f| f & 1 != 0 && f & 0x200 == 0);
+    // the interfaces with the upper half
+    let upper: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let [dest, "01", _, _, _, _, _, _, flags, iface] = f[..] else {
+                return None;
+            };
+            (v6_of_hex(dest)?.segments() == [0x8000, 0, 0, 0, 0, 0, 0, 0] && up(flags))
+                .then_some(iface)
+        })
+        .collect();
     lines
         .iter()
         .filter_map(|l| {
@@ -565,15 +588,15 @@ fn route6(lines: &[&str]) -> Option<Gateway> {
             };
             let whole = match (v6_of_hex(dest)?.segments(), plen) {
                 ([0, 0, 0, 0, 0, 0, 0, 0], "00") => true,
-                ([0, 0, 0, 0, 0, 0, 0, 0], "01") | ([0x2000, 0, 0, 0, 0, 0, 0, 0], "03") => false,
+                ([0, 0, 0, 0, 0, 0, 0, 0], "01") if upper.contains(&iface) => false,
+                ([0x2000, 0, 0, 0, 0, 0, 0, 0], "03") => false,
                 _ => return None,
             };
             if iface == "lo" {
                 return None;
             }
-            let flags = u32::from_str_radix(flags, 16).ok()?;
             let metric = u32::from_str_radix(metric, 16).ok()?;
-            if flags & 1 == 0 || flags & 0x200 != 0 || metric == u32::MAX {
+            if !up(flags) || metric == u32::MAX {
                 return None;
             }
             let via = v6_of_hex(via)?;
@@ -1453,10 +1476,51 @@ eth0 1 0x1003 up 1500 02:00:00:00:00:01 0 0 0 1
             .map(|g| (g.iface.as_str(), g.addr.as_ref().map(|a| a.ip)))
             .collect();
         assert_eq!(got, [("tun9", Some(ip("198.51.100.1"))), ("tun9", None)]);
-        // half of it alone is no way to everywhere: it has to be the first one
-        let out = "@@hdir:os\nLinux\n@@hdir:route\n\
-                   tun9\t00000080\t016433C6\t0003\t0\t0\t50\t00000080\t0\t0\t0\n";
-        assert_eq!(parse(out.as_bytes()).unwrap().gateways, []);
+        // one half alone, or the other one of another interface or down, is
+        // no way to everywhere: the default route stays
+        let v4 = |other: &str| {
+            format!(
+                "@@hdir:os\nLinux\n@@hdir:route\n\
+                 eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+                 tun9\t00000000\t016433C6\t0003\t0\t0\t50\t00000080\t0\t0\t0\n{other}"
+            )
+        };
+        let v6 = |other: &str| {
+            format!(
+                "@@hdir:os\nLinux\n@@hdir:route6\n\
+                 {zero} 00 {zero} 00 fe800000000000000000000000000001 00000001 00000001 00000000 00000003 eth0\n\
+                 {zero} 01 {zero} 00 {zero} 00000400 00000001 00000000 00000001 tun9\n{other}"
+            )
+        };
+        let half6 = |flags: &str, iface: &str| {
+            format!(
+                "8{} 01 {zero} 00 {zero} 00000400 00000001 00000000 {flags} {iface}\n",
+                "0".repeat(31)
+            )
+        };
+        for (out, by) in [
+            (v4(""), "eth0"),
+            (
+                v4("tun8\t00000080\t0\t0001\t0\t0\t50\t00000080\t0\t0\t0\n"),
+                "eth0",
+            ),
+            (
+                v4("tun9\t00000080\t0\t0000\t0\t0\t50\t00000080\t0\t0\t0\n"),
+                "eth0",
+            ),
+            (
+                v4("tun9\t00000080\t0\t0001\t0\t0\t50\t00000080\t0\t0\t0\n"),
+                "tun9",
+            ),
+            (v6(""), "eth0"),
+            (v6(&half6("00000001", "tun8")), "eth0"),
+            (v6(&half6("00000200", "tun9")), "eth0"),
+            (v6(&half6("00000001", "tun9")), "tun9"),
+        ] {
+            let i = parse(out.as_bytes()).unwrap();
+            let got: Vec<&str> = i.gateways.iter().map(|g| g.iface.as_str()).collect();
+            assert_eq!(got, [by], "{out}");
+        }
         // a Mac is asked for the way to an address, which tells the same
         assert!(script().contains("route -n get 203.0.113.1 "));
         assert!(script().contains("route -n get -inet6 2001:db8::1 "));

@@ -43,11 +43,11 @@ macOS와 Linux는 이 컴퓨터와 서버가 같은 스크립트와 같은 해�
 | DNS | `/etc/resolv.conf` | macOS `scutil --dns`, 나머지는 `/etc/resolv.conf` | 같은 호출 |
 | 누적 | `/proc/net/dev` | `netstat -ibn` | `GetIfTable2` |
 
-- Linux: `/sys/class/net`에는 폴더가 아닌 `bonding_masters`가 있을 수 있어 폴더만 읽는다. `operstate`의 `unknown`(lo, 터널)은 `flags`의 UP으로 정한다. `/proc/net/route`의 주소는 16진수이고 바이트 순서가 거꾸로다. 기본 경로는 UP이고 metric이 가장 작은 것. VPN이 기본 경로 위에 덮는 반쪽 둘(`0.0.0.0/1`과 `128.0.0.0/1`, IPv6은 `::/1`이나 `2000::/3`)이 있으면 그쪽이 먼저다. `/proc/net/ipv6_route`에는 `lo`의 거부 경로(metric ffffffff)가 있어 뺀다.
+- Linux: `/sys/class/net`에는 폴더가 아닌 `bonding_masters`가 있을 수 있어 폴더만 읽는다. `operstate`의 `unknown`(lo, 터널)은 `flags`의 UP으로 정한다. `/proc/net/route`의 주소는 16진수이고 바이트 순서가 거꾸로다. 기본 경로는 UP이고 metric이 가장 작은 것. VPN이 기본 경로 위에 덮는 반쪽 둘(`0.0.0.0/1`과 `128.0.0.0/1`, IPv6은 `::/1`과 `8000::/1`, 또는 `2000::/3`)이 같은 인터페이스에 다 있으면 그쪽이 먼저다. `/proc/net/ipv6_route`에는 `lo`의 거부 경로(metric ffffffff)가 있어 뺀다.
 - Linux: `nameserver`가 `127.0.0.53`뿐이면 `/run/systemd/resolve/resolv.conf`의 실제 서버를 보인다.
 - Linux: `ip`도 `ifconfig`도 없으면(작은 컨테이너) 서버에서는 IPv4를 모른다고 적는다. 이 컴퓨터에서는 `sysinfo`의 주소로 채운다.
 - macOS와 Windows는 문서용 주소로 가는 길을 자기 경로 표에서 찾는다. 밖으로 나가는 것은 없고, VPN이 덮은 경로도 그대로 보인다.
-- macOS: `scutil --dns`의 첫 부분만 읽고(`for scoped queries` 앞까지), `domain`이 있는 resolver(그 도메인 전용, mdns)는 뺀다. `domain`이 없으면 `Supplemental`이어도 모든 이름에 쓰이므로(`man scutil`) 넣는다. Tailscale이 그렇다.
+- macOS: `scutil --dns`의 첫 부분만 읽고(`for scoped queries` 앞까지), `domain`이 있는 resolver(그 도메인 전용, mdns)는 뺀다. `domain`이 없으면 `Supplemental`이어도 모든 이름에 쓰이므로(`man scutil`) 넣는다. Tailscale이 그렇고, 실제로 이름을 찾을 때 그쪽으로 나가는 것을 패킷 수로 확인했다.
 - Windows: `Get-NetAdapter`는 3초, `Get-NetRoute`는 1.4초가 걸려(실기기, 2026-12-26) 쓰지 않는다. `ipconfig` 출력은 표시 언어와 코드 페이지를 탄다. `sysinfo`는 MAC이 없는 인터페이스(Tailscale, WireGuard)를 빼므로 그 속도는 `GetIfTable2`로 따로 재고, 개요의 합계에는 넣지 않는다. DNS는 켜진 어댑터 모두의 것이다(Windows가 모두에게 묻는다).
 - 정책 라우팅과 VPN의 별도 경로 표는 보지 않는다.
 - 주소는 `IpAddr`로 해석되는 것만 보이고 복사한다. 이름은 화면에 쓰기 전에 제어 문자를 없앤다.
