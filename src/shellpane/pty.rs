@@ -947,8 +947,11 @@ mod tests {
         fn a_program_in_it_is_seen_and_ctrl_c_ends_it() {
             let (_dir, at) = folder();
             let mut pty = cmd(&at);
-            assert!(pty.send(b"ping -n 60 127.0.0.1 >nul\r"));
+            assert!(pty.send(b"ping -n 60 127.0.0.1\r"));
             until("ping", &pty, || pty.front() == Front::Program);
+            // a program is there a moment before it is on the console, and a
+            // key of that moment is only the shell's: wait for its output
+            until("an answer", &pty, || text(&pty).contains("TTL="));
             assert!(pty.send(b"\x03"));
             // (it would end by itself after a minute)
             let sent = Instant::now();
