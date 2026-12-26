@@ -1125,13 +1125,20 @@ pub fn sftp_glob_escape(path: &[u8]) -> Vec<u8> {
     o
 }
 
+/// Whether `[user@]host` names a host, and none that ssh or scp could read
+/// as an option.
+pub fn is_destination(dest: &str) -> bool {
+    let host = dest.rsplit_once('@').map_or(dest, |(_, h)| h);
+    !dest.starts_with('-') && !host.is_empty() && !host.starts_with('-')
+}
+
 fn remote_arg(
     t: &SshTarget,
     path: &[u8],
     mode: ScpMode,
     is_source: bool,
 ) -> Result<OsString, String> {
-    if t.host.is_empty() || t.host.starts_with('-') {
+    if !is_destination(&t.host) {
         return Err(format!("invalid host: {:?}", t.host));
     }
     let mut b = t.host.as_bytes().to_vec();
@@ -2947,6 +2954,28 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     #[test]
     fn rmdir_cmd_quotes() {
         assert_eq!(s(rmdir_cmd(b"/d/-x y")), "rmdir -- '/d/-x y'");
+    }
+
+    #[test]
+    fn scp_gets_no_host_that_reads_as_an_option() {
+        for (host, ok) in [
+            ("web", true),
+            ("a-b@c-d", true),
+            ("a@dom@h", true),
+            ("", false),
+            ("-oX=y", false),
+            ("x@-oX=y", false),
+            ("a@b@-oX=y", false),
+            ("x@", false),
+        ] {
+            let t = SshTarget {
+                host: host.into(),
+                port: None,
+                control_path: PathBuf::new(),
+            };
+            let got = remote_arg(&t, b"/a", ScpMode::Sftp, true);
+            assert_eq!(got.is_ok(), ok, "{host}: {got:?}");
+        }
     }
 
     #[test]

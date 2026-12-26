@@ -123,6 +123,13 @@ fn shown(text: &str) -> String {
     }
 }
 
+/// The first line of what ssh said: a later one only says that it ends.
+fn first_words(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    shown(&crate::failure_log::mask(line.unwrap_or_default()))
+}
+
 /// Reads up to the `SSH-` line; other lines may come before it.
 pub fn read_banner(r: &mut dyn Read, deadline: Instant, cancel: &AtomicBool) -> Banner {
     let ssh = |line: &[u8]| {
@@ -181,7 +188,8 @@ pub enum Step {
         port: u16,
     },
     Via,
-    NoConfig,
+    /// With what ssh said.
+    NoConfig(String),
     Resolved(Vec<IpAddr>),
     NotResolved,
     /// There are addresses, but none that `AddressFamily` allows.
@@ -221,11 +229,16 @@ impl Step {
                 "Settings: goes through a jump host (ProxyJump/ProxyCommand), cannot be tried directly",
             )
             .into(),
-            Step::NoConfig => t(
-                "설정: ssh 설정을 읽지 못함 · 위의 ssh 메시지를 확인",
-                "Settings: ssh did not give them · see the ssh message above",
-            )
-            .into(),
+            Step::NoConfig(said) => {
+                let head = t(
+                    "설정: ssh 설정을 읽지 못함",
+                    "Settings: ssh did not give them",
+                );
+                match said.as_str() {
+                    "" => head.into(),
+                    said => format!("{head} · {said}"),
+                }
+            }
             Step::Resolved(ips) => {
                 let more = ips.len().saturating_sub(MAX_ADDRS);
                 let mut ips: Vec<String> =
@@ -413,7 +426,7 @@ impl Worker {
             return;
         }
         let Some(route) = parse_config(&out.stdout).filter(|_| out.code == Some(0)) else {
-            return self.say(Step::NoConfig);
+            return self.say(Step::NoConfig(first_words(&out.stderr)));
         };
         if route.via {
             return self.say(Step::Via);
@@ -851,10 +864,25 @@ pub(crate) mod tests {
 
     #[test]
     fn netcheck_says_when_ssh_gives_no_settings() {
-        let cmd = FakeCmd::new(|_| output(255, "", "Bad configuration option: s3cret"));
-        let net = fake(&[], vec![]);
-        assert_eq!(run(cmd, net), [Step::NoConfig]);
-        assert!(!Step::NoConfig.text().contains("s3cret"));
+        let said = |stderr: &'static str| {
+            let got = run(
+                FakeCmd::new(move |_| output(255, "", stderr)),
+                fake(&[], vec![]),
+            );
+            assert_eq!(got.len(), 1, "{got:?}");
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || got[0].text())
+        };
+        // the first line says what it is, a later one only that it ends
+        assert_eq!(
+            said("\r\nconfig: line 3: Bad configuration option: foo\r\nconfig: terminating\r\n"),
+            "설정: ssh 설정을 읽지 못함 · config: line 3: Bad configuration option: foo"
+        );
+        assert_eq!(said(" \n"), "설정: ssh 설정을 읽지 못함");
+        let hidden = said("bad argument password=s3cret\x1b[31m\n");
+        assert!(
+            !hidden.contains("s3cret") && !hidden.contains('\x1b'),
+            "{hidden}"
+        );
     }
 
     #[test]
@@ -1094,7 +1122,7 @@ pub(crate) mod tests {
                 port: 22,
             },
             Step::Via,
-            Step::NoConfig,
+            Step::NoConfig("odd".into()),
             Step::Resolved(vec![ip("192.0.2.9"), ip("2001:db8::9")]),
             Step::NotResolved,
             Step::WrongFamily,
@@ -1117,7 +1145,7 @@ pub(crate) mod tests {
         let ko = [
             "설정: 192.0.2.9 포트 22로 접속",
             "설정: 중간 서버를 거치는 설정(ProxyJump/ProxyCommand)이라 직접 확인할 수 없음",
-            "설정: ssh 설정을 읽지 못함 · 위의 ssh 메시지를 확인",
+            "설정: ssh 설정을 읽지 못함 · odd",
             "이름 찾기: 됨 (192.0.2.9, 2001:db8::9)",
             "이름 찾기: 실패 · 서버 이름의 철자, DNS, VPN을 확인",
             "설정: AddressFamily 설정에 맞는 주소가 없음 · ssh 설정을 확인",

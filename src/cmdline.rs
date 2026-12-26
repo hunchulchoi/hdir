@@ -464,7 +464,8 @@ impl CmdLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocationCmd {
     Local,
-    /// `:ssh host[:/path]`; `host` is a server name or an ssh destination.
+    /// `:ssh host[:/path]`; `host` is a server name, an ssh destination, or
+    /// one of them with options ([`parse_ssh_line`]).
     Ssh {
         host: String,
         path: Option<String>,
@@ -498,8 +499,153 @@ pub fn parse_location_cmd(cmd: &str) -> Option<LocationCmd> {
     })
 }
 
+/// What stands before the path in `:ssh`: a server, and the options of ssh
+/// that hdir takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshLine {
+    pub server: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// What is wrong with such a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshLineError {
+    Usage,
+    Port(String),
+    /// An option of ssh that hdir does not take.
+    Option(String),
+}
+
+impl SshLine {
+    /// What the panel calls the server; `:ssh` with it opens the same again.
+    pub fn name(&self) -> String {
+        let mut name = self.server.clone();
+        if let Some(user) = &self.user {
+            name += &format!(" -l {user}");
+        }
+        if let Some(port) = self.port {
+            name += &format!(" -p {port}");
+        }
+        name
+    }
+}
+
+/// Read `[-p port] [-l user] server`, the options on either side. Of an
+/// option given twice the first counts, as in ssh.
+pub fn parse_ssh_line(words: &str) -> Result<SshLine, SshLineError> {
+    let mut words = words.split_whitespace().peekable();
+    let mut server = String::new();
+    let (mut user, mut port) = (None, None);
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            if !server.is_empty() {
+                return Err(SshLineError::Usage);
+            }
+            // (a name of `[[servers]]` may hold spaces)
+            server = word.to_string();
+            while let Some(more) = words.next_if(|w| !w.starts_with('-')) {
+                server = format!("{server} {more}");
+            }
+            continue;
+        }
+        let (option, value) = match word.char_indices().nth(2) {
+            Some((at, _)) => word.split_at(at),
+            None => (word, ""),
+        };
+        if !matches!(option, "-p" | "-l") {
+            // (without what follows it: that may be a password)
+            return Err(SshLineError::Option(option.to_string()));
+        }
+        let value = match value {
+            "" => words.next().unwrap_or_default(),
+            value => value,
+        };
+        if option == "-p" {
+            match value.parse::<u16>() {
+                Ok(n) if n > 0 => port = port.or(Some(n)),
+                _ => return Err(SshLineError::Port(value.to_string())),
+            }
+        } else if value.is_empty() || value.starts_with('-') {
+            return Err(SshLineError::Usage);
+        } else if user.is_none() && !server.contains('@') {
+            // (the user of `user@host` counts when it stands first)
+            user = Some(value.to_string());
+        }
+    }
+    if user.is_some()
+        && let Some((_, host)) = server.rsplit_once('@')
+    {
+        server = host.to_string();
+    }
+    if !crate::remote::is_destination(&server) {
+        return Err(SshLineError::Usage);
+    }
+    Ok(SshLine { server, user, port })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_line_takes_a_port_and_a_user_on_either_side_of_the_server() {
+        let line = |server: &str, user: Option<&str>, port| {
+            Ok(SshLine {
+                server: server.into(),
+                user: user.map(String::from),
+                port,
+            })
+        };
+        for (words, want) in [
+            ("web", line("web", None, None)),
+            ("web -p 2222", line("web", None, Some(2222))),
+            ("-p 2222 web", line("web", None, Some(2222))),
+            ("-p2222 web", line("web", None, Some(2222))),
+            ("web -l root -p 1", line("web", Some("root"), Some(1))),
+            (
+                "-lroot web -p 65535",
+                line("web", Some("root"), Some(65535)),
+            ),
+            ("  -p  22   choi@h  ", line("choi@h", None, Some(22))),
+            // a name of `[[servers]]` may hold spaces
+            ("My Server -p 22", line("My Server", None, Some(22))),
+            // as ssh does: the first of two counts
+            ("web -p 1 -p 2", line("web", None, Some(1))),
+            ("choi@h -l root", line("choi@h", None, None)),
+            ("-l root choi@h", line("h", Some("root"), None)),
+        ] {
+            assert_eq!(parse_ssh_line(words), want, "{words}");
+        }
+    }
+
+    #[test]
+    fn ssh_line_says_what_it_does_not_take() {
+        let port = |s: &str| Err(SshLineError::Port(s.into()));
+        let option = |s: &str| Err(SshLineError::Option(s.into()));
+        for (words, want) in [
+            ("web -p 0", port("0")),
+            ("web -p 70000", port("70000")),
+            ("web -p x", port("x")),
+            ("web -p", port("")),
+            ("-A web", option("-A")),
+            ("web -i ~/key -p 22", option("-i")),
+            ("web --", option("--")),
+            ("web -", option("-")),
+            ("web -l", Err(SshLineError::Usage)),
+            ("web -l -x", Err(SshLineError::Usage)),
+            // no value of it: a password may be in there
+            ("web -opassword=s3cret", option("-o")),
+            ("web -한글", option("-한")),
+            // ssh takes no such host either
+            ("x@-oProxyCommand=true", Err(SshLineError::Usage)),
+            ("x@ -p 22", Err(SshLineError::Usage)),
+            ("-p 22", Err(SshLineError::Usage)),
+            ("web -p 22 uptime", Err(SshLineError::Usage)),
+            ("", Err(SshLineError::Usage)),
+        ] {
+            assert_eq!(parse_ssh_line(words), want, "{words}");
+        }
+    }
+
     #[test]
     fn location_cmd_parsing() {
         let ssh = |h: &str, p: Option<&str>| {
