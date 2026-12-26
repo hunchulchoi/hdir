@@ -229,6 +229,41 @@ fn a_press_takes_the_title_away_and_does_no_more() {
 }
 
 #[test]
+fn a_press_closes_the_word_about_hangul_and_does_no_more() {
+    let (_t, mut app) = two_folders();
+    app.palette_paste_gap = Duration::ZERO;
+    press(&mut app, KeyCode::Char('ㅁ'));
+    assert!(app.hangul_notice.is_some());
+    click(&mut app, RIGHT, TOP + 1);
+    assert!(app.hangul_notice.is_none());
+    assert_eq!((app.active, app.panels[1].cursor), (0, 0));
+    click(&mut app, RIGHT, TOP + 1);
+    assert_eq!((app.active, app.panels[1].cursor), (1, 1));
+}
+
+/// The list of what goes with Alt leaves the keys and the panels beside it
+/// as they are; what is below it cannot be seen, nor pressed.
+#[test]
+fn the_panel_under_the_list_of_keys_is_not_pressed() {
+    let (_t, mut app) = two_folders();
+    app.hints.show_sticky(crate::key_hints::Mod::Alt);
+    draw_app(&mut app, W, H);
+    let wall = |app: &App, col, row| {
+        let spot = app.mouse.spots.at(col, row);
+        matches!(spot, Some((crate::spots::Spot::Wall, _)))
+    };
+    let cells = (1..H - 1).flat_map(|row| (0..W).map(move |col| (col, row)));
+    let below: Vec<(u16, u16)> = cells.filter(|(c, r)| wall(&app, *c, *r)).collect();
+    assert!(below.len() > 50, "the list is on the screen");
+    app.panels[0].cursor = 3;
+    for (col, row) in below.into_iter().step_by(7) {
+        click_unseen(&mut app, (col, row));
+    }
+    let now = (app.active, app.panels[0].cursor, app.panels[1].cursor);
+    assert_eq!(now, (0, 3, 0));
+}
+
+#[test]
 fn a_narrow_screen_has_only_the_panel_it_shows() {
     let (_t, mut app) = two_folders();
     let row = row_of(&app, 0, "f.txt");
@@ -739,17 +774,25 @@ fn the_lists_of_the_searches_and_jumps_take_presses() {
 fn two_presses_open_the_row() {
     let (_t, mut app) = two_folders();
     app.panel_action(Action::CommandPalette);
+    app.palette_paste_gap = Duration::ZERO;
+    super::shell_tests::keys(&mut app, "선택");
     draw_app(&mut app, W, 24);
     advance(1000);
     let lines = app.mouse.spots.lines();
-    let line = lines[2];
+    // a command that changes no file
+    let offered = app.palette.as_ref().unwrap().rows_shown();
+    let names: Vec<&str> = offered.iter().map(|e| e.name.as_str()).collect();
+    let n = names.iter().skip(1).position(|n| *n == "select_all");
+    let n = n.expect("it is offered") + 1;
+    let line = lines[n];
+    let other = lines[if n == 1 { 2 } else { 1 }];
     click_unseen(&mut app, (line.x + 1, line.y));
     assert!(app.palette.is_some(), "one press only goes there");
     let cursor = |app: &App| app.palette.as_ref().unwrap().cursor;
-    assert_eq!(cursor(&app), 2);
+    assert_eq!(cursor(&app), n);
     // not drawn yet: how far another row is away is not known
-    click_unseen(&mut app, (line.x + 1, lines[4].y));
-    assert_eq!(cursor(&app), 2);
+    click_unseen(&mut app, (line.x + 1, other.y));
+    assert_eq!(cursor(&app), n);
     draw_app(&mut app, W, 24);
     advance(1000);
     click_unseen(&mut app, (line.x + 1, line.y));

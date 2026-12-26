@@ -567,7 +567,8 @@ pub fn clear(frame: &mut Frame, rect: Rect) {
     clear_place(frame, rect);
 }
 
-/// [`clear`] for what leaves the keys to the rest of the screen.
+/// [`clear`] for what leaves the keys to the rest of the screen: only what
+/// is below it cannot be pressed.
 pub fn clear_place(frame: &mut Frame, rect: Rect) {
     let buf = frame.buffer_mut();
     let rect = rect.intersection(buf.area);

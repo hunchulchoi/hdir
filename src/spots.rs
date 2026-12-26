@@ -92,13 +92,15 @@ pub(crate) fn note_stops(
 ) {
     note(area, Spot::Turns);
     let stops = |rows: std::ops::Range<usize>| rows.filter(|i| stop(*i)).count() as i32;
-    let start = match first <= cursor {
-        true => -stops(first..cursor),
-        false => stops(cursor + 1..first) + 1,
-    };
-    let shown = (area.y..area.bottom()).zip(first..len);
-    for (steps, (y, _)) in (start..).zip(shown.filter(|(_, i)| stop(*i))) {
-        note_line(area, y, steps);
+    for (y, i) in (area.y..area.bottom()).zip(first..len) {
+        if stop(i) {
+            // (the cursor itself may be on a heading)
+            let steps = match i <= cursor {
+                true => -stops(i..cursor),
+                false => stops(cursor + 1..i + 1),
+            };
+            note_line(area, y, steps);
+        }
     }
 }
 
@@ -214,5 +216,8 @@ mod tests {
         let odd = |i| i % 2 == 1;
         assert_eq!(steps(2, 5, odd), [None, Some(-1), None, Some(0)]);
         assert_eq!(steps(4, 1, odd), [None, Some(2), None, Some(3)]);
+        // the cursor on one: either way the next row is one arrow away
+        assert_eq!(steps(2, 4, odd), [None, Some(-1), None, Some(1)]);
+        assert_eq!(steps(4, 2, odd), [None, Some(2), None, Some(3)]);
     }
 }

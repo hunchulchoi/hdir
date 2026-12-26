@@ -43,8 +43,14 @@ impl App {
     /// Returns true when the screen changes.
     pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
         let before = self.mouse.pressed.take();
-        if matches!(event.kind, MouseEventKind::Down(_)) && self.splash.take().is_some() {
-            return true;
+        if matches!(event.kind, MouseEventKind::Down(_)) {
+            if self.splash.take().is_some() {
+                return true;
+            }
+            if self.hangul_notice.is_some() && !self.fail_box_visible() {
+                self.close_hangul_notice();
+                return true;
+            }
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         let now = (self.mono)();
