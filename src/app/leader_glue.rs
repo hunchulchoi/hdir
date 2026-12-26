@@ -186,7 +186,7 @@ impl App {
             }
             (Context::Shell, _) if self.shell_types_both(&key, &nav) => return true,
             (Context::Panel | Context::Trash, KeyCode::Tab) if self.shell_shown() => {
-                self.toggle_shell();
+                self.focus_shell();
                 return true;
             }
             _ => {}

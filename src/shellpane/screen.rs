@@ -5,6 +5,7 @@
 //! passed on to the outer terminal but characters and colours, and nothing
 //! it says is acted on here.
 
+use std::ffi::OsString;
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -39,12 +40,23 @@ pub struct Folder {
     pub path: Vec<u8>,
 }
 
+/// What a shell on a server said of itself before anything else was written
+/// (see [`super::server::report_script`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub pid: u32,
+    pub shell: OsString,
+}
+
 /// What the output asked for besides drawing. The clipboard and the title
 /// are left to the parser's defaults, which do nothing.
 #[derive(Default)]
 struct Events {
     replies: Vec<u8>,
     folder: Option<Folder>,
+    /// The first one, readable or not: what comes later may be from any
+    /// program.
+    report: Option<Option<Report>>,
     bell: bool,
 }
 
@@ -76,7 +88,19 @@ impl vt100::Callbacks for Events {
             // cannot be read: it is not in the last one any more either
             self.folder = parse_folder(&rest.join(&b';'));
         }
+        if let [b"7337", b"hdir", pid, shell @ ..] = params
+            && self.report.is_none()
+        {
+            self.report = Some(parse_report(pid, &shell.join(&b';')));
+        }
     }
+}
+
+fn parse_report(pid: &[u8], shell: &[u8]) -> Option<Report> {
+    let pid = std::str::from_utf8(pid).ok()?.parse().ok()?;
+    let shell = std::str::from_utf8(shell).ok()?.into();
+    // (0 and 1 are no shell of the user's)
+    (pid > 1).then_some(Report { pid, shell })
 }
 
 /// `file://host/path`, percent-encoded or not.
@@ -179,6 +203,10 @@ impl Screen {
     /// The answers to send back to the program.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.parser.callbacks_mut().replies)
+    }
+
+    pub fn report(&self) -> Option<&Report> {
+        self.parser.callbacks().report.as_ref()?.as_ref()
     }
 
     pub fn folder(&self) -> Option<&Folder> {

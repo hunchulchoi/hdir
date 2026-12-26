@@ -2594,6 +2594,8 @@ pub struct App {
     finder: Option<finder_glue::FinderRun>,
     /// The shell in the other panel's place, shown or hidden (HDIR-401).
     shell_pane: Option<shell_glue::ShellPane>,
+    /// Those of other places (this computer, servers), hidden (HDIR-406).
+    shells_behind: Vec<shell_glue::ShellPane>,
     /// How it is started; tests put a stand-in here.
     shell_start: Arc<shell_glue::Starter>,
     /// Shells told to end: hdir waits for that before it leaves.
@@ -3188,6 +3190,7 @@ impl App {
             cleanup_delete: None,
             finder: None,
             shell_pane: None,
+            shells_behind: Vec::new(),
             shell_start: shell_glue::starter(),
             shells_ending: Vec::new(),
             cleanup_rescan: false,
@@ -7407,7 +7410,7 @@ impl App {
         self.running = false;
         self.quit_block.close();
         self.close_tool_log();
-        self.drop_shell();
+        self.drop_shells();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -53295,6 +53298,9 @@ mod tests {
 
     #[path = "shell_tests.rs"]
     mod shell_tests;
+
+    #[path = "shell_server_tests.rs"]
+    mod shell_server_tests;
 
     #[path = "quit_tests.rs"]
     mod quit_blocked;

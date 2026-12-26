@@ -434,12 +434,32 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
 /// the login folder: an exit status could not tell it from an `exit` typed in
 /// the shell.
 pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
+    tty_login_argv(t, &login_shell_script(cwd))
+}
+
+/// The same for the shell in a panel (HDIR-406): it first tells hdir which
+/// process it is, and `ssh` keeps no key for itself (`~` and then Ctrl+Z
+/// would stop it where no shell can go on with it).
+pub fn remote_panel_shell_argv(t: &SshTarget, cwd: &[u8], truecolor: bool) -> Vec<OsString> {
+    let colours: &[u8] = if truecolor {
+        b"COLORTERM=truecolor; export COLORTERM; "
+    } else {
+        b""
+    };
+    let report = crate::shellpane::server::report_script();
+    let script = cat(&[report, colours, &login_shell_script(cwd)]);
+    let mut argv = tty_login_argv(t, &script);
+    argv.splice(1..1, [os("-e"), os("none")]);
+    argv
+}
+
+fn login_shell_script(cwd: &[u8]) -> Vec<u8> {
     let shown = crate::compare_view::sanitize(&String::from_utf8_lossy(cwd));
     let gone = crate::tr!(
         "서버에서 폴더를 열 수 없음: {shown}. 로그인 폴더에서 엽니다",
         "Cannot open the folder on the server: {shown}. Opening in the login folder"
     );
-    let script = cat(&[
+    cat(&[
         b"cd -- ",
         &sh_quote(cwd),
         b" || { printf '%s\\n' ",
@@ -449,8 +469,7 @@ pub fn remote_login_shell_argv(t: &SshTarget, cwd: &[u8]) -> Vec<OsString> {
         b"=1; export ",
         crate::subshell::ENV.as_bytes(),
         b"; exec \"${SHELL:-/bin/sh}\" -l",
-    ]);
-    tty_login_argv(t, &script)
+    ])
 }
 
 /// Like [`remote_shell_argv`], but a `cwd` that is gone does not stop the
@@ -3625,6 +3644,21 @@ mod login_shell_tests {
             "cd -- '/srv' || { printf '%s\\n' '서버에서 폴더를 열 수 없음: /srv. 로그인 폴더에서 엽니다'; cd; }; \
 HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
         );
+    }
+
+    #[test]
+    fn the_panels_shell_says_first_which_process_it_is() {
+        let read = |truecolor| {
+            let argv = remote_panel_shell_argv(&target(), b"/srv", truecolor);
+            let at = argv.iter().position(|a| a == "-e").unwrap();
+            assert_eq!(argv[at + 1], "none", "`~` is the shell's too");
+            assert!(at < argv.iter().position(|a| a == "--").unwrap());
+            login_unwrap(argv.last().unwrap().as_encoded_bytes()).unwrap()
+        };
+        let plain = [crate::shellpane::server::report_script(), &script(b"/srv")].concat();
+        assert_eq!(read(false), plain);
+        let coloured = String::from_utf8(read(true)).unwrap();
+        assert!(coloured.contains("COLORTERM=truecolor; export COLORTERM; cd -- '/srv'"));
     }
 
     #[test]

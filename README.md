@@ -231,7 +231,10 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - 이름은 셸에 맞게 인용하고, 셸이 같은 폴더에 있으면 이름만, 아니면 전체 경로를 넣습니다. `-`로 시작하는 이름에는 `./`를 붙입니다. 안전하게 적을 수 없는 이름이 하나라도 있으면 아무것도 넣지 않고 알립니다. 따옴표 쓰는 법을 모르는 셸(csh, nu 등)에는 따옴표가 필요 없는 이름만 넣습니다.
 - `\` `c`와 `\` `n`은 셸이 프롬프트에 있을 때만 됩니다. hdir이 셸에서 명령을 실행하는 일은 없습니다. 넣은 것은 직접 Enter를 눌러야 실행됩니다. `\` `c`는 이미 친 글자가 있으면 하지 않습니다.
 - 마우스는 셸에 전달하지 않습니다. 셸에서 `cd`하면 패널이 따라가게 하려면 `config.toml`에 `panel_follows_shell = true`를 적으세요(기본은 끔, 셸에 있는 동안만 따라감). 파일 패널로 돌아오면 목록과 Git 표시를 다시 읽습니다.
-- 아직 안 되는 곳: 서버 패널(`\` `!`를 쓰세요), Windows, `hdir-gui`, 휴지통·압축 파일·찾기 목록.
+- **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
+  - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
+  - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
+- 아직 안 되는 곳: Windows, `hdir-gui`, 휴지통·압축 파일·찾기 목록.
 
 ### A shell in the panel
 
@@ -260,7 +263,10 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - Names are quoted for the shell; where the shell is in the same folder they are names alone, else whole paths, and one that starts with `-` gets `./`. If one of the names cannot be written safely nothing is typed. A shell whose quoting is not known (csh, nu and others) only gets names that need no quotes.
 - `\` `c` and `\` `n` work only at the shell's prompt. hdir never runs anything in the shell: what it types there runs when you press Enter. `\` `c` does nothing while something is typed already.
 - The mouse is not passed on. With `panel_follows_shell = true` in `config.toml` the panel goes where a `cd` in the shell goes, while you are in the shell (off by default). Back in the files, the lists and Git marks are read again.
-- Not yet: on a server panel (use `\` `!`), on Windows, in `hdir-gui`; not in the trash, an archive or a list of found files.
+- On a **server panel** `\` `;` opens your login shell on that server, in the panel's folder, over the connection there is. The shell of this computer and one for each server live side by side, and one of them is on screen: `\` `;` calls the shell of the place the active panel is in, `\` Tab goes to the one you see.
+  - `\` `n` `c` `g` work while the active panel is on that server. What runs in the shell is asked of the server, so they may take a moment; where the server does not tell, nothing is done and you are told.
+  - When the connection breaks, the last screen stays and hdir says so. What ran in the shell ends once the server notices, which may take a while; use tmux or `nohup` there to keep it.
+- Not yet: on Windows, in `hdir-gui`; not in the trash, an archive or a list of found files.
 
 ## 기본 키 (`mdir` 프리셋)
 
