@@ -14,7 +14,8 @@ use crate::config::KeyboardMode;
 
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -419,6 +420,33 @@ trait TermOps {
     fn handed_over(&self) -> bool;
 }
 
+/// The terminal hands pastes over in one piece now.
+static PASTE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal to hand a paste over in one piece, or take that back;
+/// nothing is written when it is so already. Not on Windows: the console
+/// gives crossterm the brackets as keys.
+pub fn set_paste(on: bool) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    switch_paste(&mut io::stdout(), &PASTE_ON, on)
+}
+
+/// [`set_paste`] on `out`; `state` is what the terminal was last told.
+fn switch_paste(out: &mut impl io::Write, state: &AtomicBool, on: bool) -> io::Result<()> {
+    if state.load(Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    if on {
+        execute!(out, EnableBracketedPaste)?;
+    } else {
+        execute!(out, DisableBracketedPaste)?;
+    }
+    state.store(on, Ordering::SeqCst);
+    Ok(())
+}
+
 /// The real terminal on stdout.
 struct CrosstermOps;
 
@@ -439,6 +467,8 @@ impl TermOps for CrosstermOps {
     }
     fn leave_screen(&mut self) -> io::Result<()> {
         SCREEN_HELD.store(false, Ordering::SeqCst);
+        // what runs next, or the shell hdir came from, asks for itself
+        let _ = set_paste(false);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
     }
     fn clear_all(&mut self) -> io::Result<()> {
@@ -640,7 +670,8 @@ pub fn quiet_panic<R>(f: impl FnOnce() -> R) -> R {
 
 /// What the panic hook does: a panic on the UI thread restores the terminal,
 /// then lets the previous hook print; a panic anywhere else only has
-/// `record` called (no restore, no print).
+/// `record` called (no restore, no print). One that is expected, on either,
+/// does nothing.
 fn hook_body(
     ui: std::thread::ThreadId,
     current: std::thread::ThreadId,
@@ -648,9 +679,11 @@ fn hook_body(
     restore: impl FnOnce(),
     previous: impl FnOnce(),
 ) {
-    if panic_ends_screen(ui, current) {
+    if panic_is_expected() {
+        // caught: the screen and hdir go on
+    } else if panic_ends_screen(ui, current) {
         run_hook(restore, previous);
-    } else if !panic_is_expected() {
+    } else {
         record();
     }
 }
@@ -983,6 +1016,27 @@ fn reenter<B: ratatui::backend::Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_pastes_are_asked_for_once_and_again_after_a_failed_write() {
+        struct Shut;
+        impl io::Write for Shut {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let state = AtomicBool::new(false);
+        assert!(switch_paste(&mut Shut, &state, true).is_err());
+        let mut out = Vec::new();
+        for on in [true, true, false, false] {
+            switch_paste(&mut out, &state, on).unwrap();
+        }
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
 
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
     use ratatui::buffer::Cell;
@@ -1333,6 +1387,16 @@ mod tests {
         assert_eq!(noted.get(), 1, "other panics are still kept");
         let _ = std::panic::catch_unwind(|| quiet_panic(|| panic!("boom")));
         assert!(!panic_is_expected());
+        // on the UI thread it is caught as well: the screen goes on
+        quiet_panic(|| {
+            hook_body(
+                ui,
+                ui,
+                || panic!("record"),
+                || panic!("restore"),
+                || panic!("previous"),
+            )
+        });
     }
 
     #[test]

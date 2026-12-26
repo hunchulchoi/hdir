@@ -291,7 +291,7 @@ impl App {
             return;
         }
         // the terminal is taken from what runs
-        if self.quit_cuts_short() {
+        if self.jobs_run() {
             return self.refuse_packages();
         }
         let Some(serial) = self.packages.as_ref().map(PackagesPane::serial) else {
@@ -362,7 +362,7 @@ impl App {
         if !self.packages_is(&job) {
             return;
         }
-        if self.quit_cuts_short() {
+        if self.jobs_run() {
             return self.refuse_packages();
         }
         self.pending_packages = Some(job);
@@ -375,7 +375,7 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         // a job may have started since the question was answered
-        if self.pending_packages.is_some() && self.quit_cuts_short() {
+        if self.pending_packages.is_some() && self.jobs_run() {
             self.pending_packages = None;
             return self.refuse_packages();
         }

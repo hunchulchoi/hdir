@@ -329,7 +329,7 @@ impl App {
             }
         };
         // these replace the program (the answer of a check comes here too)
-        if self.quit_cuts_short() {
+        if self.jobs_run() {
             return self.refuse_update();
         }
         lines.push(
@@ -374,7 +374,7 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         // a job may have started since the question was answered
-        if self.pending_update.is_some() && self.quit_cuts_short() {
+        if self.pending_update.is_some() && self.jobs_run() {
             self.pending_update = None;
             return self.refuse_update();
         }

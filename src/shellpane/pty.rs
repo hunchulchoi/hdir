@@ -1,0 +1,949 @@
+//! The program in the panel, in its own pseudo terminal.
+//!
+//! The caller never reads or writes it: a thread reads into the [`Screen`]
+//! and another writes what is queued, since writing blocks for as long as a
+//! program does not read.
+
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use super::screen::{Screen, clamp_size};
+
+/// The most bytes waiting to be written.
+pub const MAX_QUEUED: usize = 1 << 20;
+/// The most bytes of answers to a program's questions among them, apart from
+/// the keys: neither takes the other's room.
+const MAX_ANSWERS: usize = 64 * 1024;
+const READ_SIZE: usize = 64 * 1024;
+/// How long after SIGHUP what is left is killed.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// Variables of the terminal hdir runs in, which the shell is not in: its
+/// settings would use what is not there. A final `*` stands for the rest.
+pub const OUTER_ENV: [&str; 15] = [
+    "ITERM_*",
+    "TERM_SESSION_ID",
+    "KITTY_*",
+    "WEZTERM_*",
+    "GHOSTTY_*",
+    "ALACRITTY_*",
+    "TERM_PROGRAM_VERSION",
+    "LC_TERMINAL*",
+    "VTE_VERSION",
+    "WT_SESSION",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    // exported ones would win over the size of the panel
+    "LINES",
+    "COLUMNS",
+];
+
+pub fn is_outer_env(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    OUTER_ENV.iter().any(|p| match p.strip_suffix('*') {
+        Some(start) => name.starts_with(start),
+        None => name == *p,
+    })
+}
+
+/// For [`spawn`]: the variables to set, and which of `names` (those hdir
+/// has) to remove.
+pub fn shell_env(
+    names: impl IntoIterator<Item = OsString>,
+    truecolor: bool,
+) -> (Vec<(OsString, OsString)>, Vec<OsString>) {
+    let mut set = vec![
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "hdir"),
+        (crate::subshell::ENV, "1"),
+    ];
+    let mut remove: Vec<OsString> = names.into_iter().filter(|n| is_outer_env(n)).collect();
+    if truecolor {
+        set.push(("COLORTERM", "truecolor"));
+    } else {
+        // an inherited one would claim colours the outer terminal lacks
+        remove.push("COLORTERM".into());
+    }
+    let set = set.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    (set, remove)
+}
+
+/// What to give `kill`: the foreground group (negative) and the shell. The
+/// most dangerous thing here to get wrong: 0 and -1 mean many processes, 1 is
+/// init, `own_group` is hdir itself, and once the shell is `reaped` its
+/// number may be another process's.
+pub fn signal_targets(
+    shell: Option<i32>,
+    foreground: Option<i32>,
+    own_group: i32,
+    reaped: bool,
+) -> Vec<i32> {
+    let safe = |n: &i32| *n > 1 && *n != own_group;
+    let mut targets = Vec::new();
+    if let Some(group) = foreground.filter(safe)
+        && !(reaped && Some(group) == shell)
+    {
+        targets.push(-group);
+    }
+    if let Some(shell) = shell.filter(safe)
+        && !reaped
+    {
+        targets.push(shell);
+    }
+    targets
+}
+
+/// What the app needs of the shell; tests of the app give it a fake.
+pub trait Pty: Send {
+    /// Queues bytes for the program, without waiting. `false`: the queue is
+    /// full or the shell is being ended, and none of them was taken.
+    fn send(&mut self, bytes: &[u8]) -> bool;
+    fn resize(&mut self, rows: u16, cols: u16);
+    fn screen(&self) -> Arc<Mutex<Screen>>;
+    /// Whether output arrived since the last call.
+    fn take_changed(&self) -> bool;
+    /// Whether something runs in front of the shell. Always `false` on
+    /// Windows for now.
+    fn busy(&self) -> bool;
+    /// The exit code, once the shell has ended. Does not wait.
+    fn ended(&mut self) -> Option<u32>;
+    /// Hangs up, and kills after a moment what is still there. Returns at
+    /// once.
+    fn end(&mut self);
+    /// Waits until [`Pty::end`] has done its work: half a second if something
+    /// ignores the hangup, a second if even the kill has to wait. For
+    /// quitting, where the process would leave before the kill.
+    fn finish(&mut self);
+}
+
+/// Locks, also after another thread panicked while holding it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What waits to be written.
+#[derive(Default)]
+struct Waiting {
+    /// Each with whether it is an answer.
+    chunks: VecDeque<(Vec<u8>, bool)>,
+    /// Bytes in `chunks` and in the one being written: of keys, of answers.
+    bytes: [usize; 2],
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    more: Condvar,
+}
+
+impl Queue {
+    fn push(&self, bytes: &[u8]) -> bool {
+        self.add(bytes, false, MAX_QUEUED)
+    }
+
+    /// The answer to a program's question.
+    fn answer(&self, bytes: &[u8]) -> bool {
+        self.add(bytes, true, MAX_ANSWERS)
+    }
+
+    /// Only while no more than `most` of its kind waits, `bytes` included.
+    fn add(&self, bytes: &[u8], answer: bool, most: usize) -> bool {
+        let mut w = lock(&self.waiting);
+        let of = usize::from(answer);
+        if w.closed || w.bytes[of] + bytes.len() > most {
+            return false;
+        }
+        if !bytes.is_empty() {
+            w.bytes[of] += bytes.len();
+            w.chunks.push_back((bytes.to_vec(), answer));
+            self.more.notify_one();
+        }
+        true
+    }
+
+    /// Nothing more is written.
+    fn close(&self) {
+        let mut w = lock(&self.waiting);
+        w.closed = true;
+        w.chunks.clear();
+        self.more.notify_one();
+    }
+
+    fn write_to(&self, mut out: impl Write) {
+        loop {
+            let (chunk, answer) = {
+                let mut w = lock(&self.waiting);
+                loop {
+                    if w.closed {
+                        return;
+                    }
+                    if let Some(chunk) = w.chunks.pop_front() {
+                        break chunk;
+                    }
+                    w = self.more.wait(w).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            if out.write_all(&chunk).and_then(|()| out.flush()).is_err() {
+                self.close();
+                return;
+            }
+            lock(&self.waiting).bytes[usize::from(answer)] -= chunk.len();
+        }
+    }
+}
+
+/// The shell process. Only [`Shell::poll`] reaps it, under the lock that also
+/// guards signalling it: its number cannot pass to another process between
+/// the look and the signal.
+struct Shell {
+    child: Box<dyn Child + Send + Sync>,
+    code: Option<u32>,
+}
+
+impl Shell {
+    fn poll(&mut self) -> Option<u32> {
+        if self.code.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.code = Some(status.exit_code());
+        }
+        self.code
+    }
+}
+
+pub struct LocalPty {
+    shell: Arc<Mutex<Shell>>,
+    pid: Option<u32>,
+    /// Taken when the shell is ended.
+    master: Option<Box<dyn MasterPty + Send>>,
+    screen: Arc<Mutex<Screen>>,
+    changed: Arc<AtomicBool>,
+    queue: Arc<Queue>,
+    ending: Option<JoinHandle<()>>,
+}
+
+/// Starts `argv` in `cwd` on a terminal of `rows` by `cols`, with hdir's
+/// environment less `remove` plus `set`.
+pub fn spawn(
+    argv: &[OsString],
+    cwd: &Path,
+    set: &[(OsString, OsString)],
+    remove: &[OsString],
+    rows: u16,
+    cols: u16,
+) -> anyhow::Result<LocalPty> {
+    let failed = || crate::i18n::t("셸을 시작하지 못했습니다", "could not start the shell");
+    anyhow::ensure!(!argv.is_empty(), "{}", failed());
+    // portable-pty would quietly start it in the home folder instead
+    anyhow::ensure!(
+        cwd.is_dir(),
+        "{}: {}",
+        crate::i18n::t("폴더가 없습니다", "no such folder"),
+        cwd.display()
+    );
+    let (rows, cols) = clamp_size(rows, cols);
+    let pair = native_pty_system()
+        .openpty(size(rows.get(), cols.get()))
+        .with_context(failed)?;
+    let mut command = CommandBuilder::from_argv(argv.to_vec());
+    for name in remove {
+        command.env_remove(name);
+    }
+    // a shell keeps the path it was given, through links, if this agrees
+    #[cfg(unix)]
+    command.env("PWD", cwd);
+    for (name, value) in set {
+        command.env(name, value);
+    }
+    command.cwd(cwd);
+
+    // everything that can fail goes before the program starts
+    let reader = pair.master.try_clone_reader().with_context(failed)?;
+    let writer = writer(pair.master.as_ref()).with_context(failed)?;
+    let child = pair.slave.spawn_command(command).with_context(failed)?;
+    drop(pair.slave);
+
+    let pty = LocalPty {
+        pid: child.process_id(),
+        shell: Arc::new(Mutex::new(Shell { child, code: None })),
+        master: Some(pair.master),
+        screen: Arc::new(Mutex::new(Screen::new(rows.get(), cols.get()))),
+        changed: Arc::new(AtomicBool::new(false)),
+        queue: Arc::new(Queue::default()),
+        ending: None,
+    };
+    // on failure `pty` is dropped, which ends the program
+    let queue = pty.queue.clone();
+    std::thread::Builder::new()
+        .name("shell-write".into())
+        .spawn(move || queue.write_to(writer))
+        .with_context(failed)?;
+    let (screen, changed, queue) = (pty.screen.clone(), pty.changed.clone(), pty.queue.clone());
+    std::thread::Builder::new()
+        .name("shell-read".into())
+        .spawn(move || read(reader, &screen, &changed, &queue))
+        .with_context(failed)?;
+    Ok(pty)
+}
+
+/// Its own copy of the terminal to write to. portable-pty's writer types
+/// Enter and Ctrl+D when dropped, which would run a half-typed command.
+#[cfg(unix)]
+fn writer(master: &dyn MasterPty) -> std::io::Result<std::fs::File> {
+    use std::os::fd::BorrowedFd;
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| std::io::Error::from(ErrorKind::Unsupported))?;
+    // SAFETY: the master is borrowed, so its descriptor is open
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    Ok(fd.try_clone_to_owned()?.into())
+}
+
+#[cfg(not(unix))]
+fn writer(master: &dyn MasterPty) -> anyhow::Result<Box<dyn Write + Send>> {
+    master.take_writer()
+}
+
+fn size(rows: u16, cols: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+/// The reader thread: ends when nothing has the terminal open any more.
+fn read(mut from: impl Read, screen: &Mutex<Screen>, changed: &AtomicBool, queue: &Queue) {
+    let mut buf = vec![0; READ_SIZE];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let replies = {
+            let mut screen = lock(screen);
+            screen.process(&buf[..n]);
+            screen.take_replies()
+        };
+        changed.store(true, Ordering::Release);
+        // a program that asks and never reads must not take the keys' room
+        if !replies.is_empty() {
+            queue.answer(&replies);
+        }
+    }
+    changed.store(true, Ordering::Release);
+}
+
+impl LocalPty {
+    /// The shell's process number.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The process group in front on the terminal.
+    #[cfg(unix)]
+    fn foreground(&self) -> Option<i32> {
+        self.master.as_ref()?.process_group_leader()
+    }
+}
+
+/// Sends `signal` to the shell and `foreground`, as far as that is safe.
+/// Returns whether anything of them is left.
+#[cfg(unix)]
+fn signal(shell: &Mutex<Shell>, pid: Option<i32>, foreground: Option<i32>, signal: i32) -> bool {
+    let mut shell = lock(shell);
+    let reaped = shell.poll().is_some();
+    // SAFETY: asks for this process's group
+    let own = unsafe { libc::getpgrp() };
+    let mut left = !reaped;
+    for target in signal_targets(pid, foreground, own, reaped) {
+        // SAFETY: a plain kill, of a target `signal_targets` allows
+        left |= unsafe { libc::kill(target, signal) } == 0;
+    }
+    left
+}
+
+impl Pty for LocalPty {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        self.queue.push(bytes)
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = clamp_size(rows, cols);
+        lock(&self.screen).resize(rows.get(), cols.get());
+        if let Some(master) = &self.master {
+            // fails only when the terminal is gone, which ended() tells
+            let _ = master.resize(size(rows.get(), cols.get()));
+        }
+    }
+
+    fn screen(&self) -> Arc<Mutex<Screen>> {
+        self.screen.clone()
+    }
+
+    fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn busy(&self) -> bool {
+        #[cfg(unix)]
+        {
+            lock(&self.shell).poll().is_none()
+                && self
+                    .foreground()
+                    .is_some_and(|group| Some(group) != self.pid.map(|p| p as i32))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn ended(&mut self) -> Option<u32> {
+        lock(&self.shell).poll()
+    }
+
+    fn end(&mut self) {
+        let Some(master) = self.master.take() else {
+            return;
+        };
+        self.queue.close();
+        let shell = self.shell.clone();
+
+        // hung up here and now: hdir may be about to leave
+        #[cfg(unix)]
+        let (pid, foreground) = {
+            let pid = self.pid.and_then(|p| i32::try_from(p).ok());
+            // of a reaped shell's terminal the number means nothing
+            let foreground = lock(&shell)
+                .poll()
+                .is_none()
+                .then(|| master.process_group_leader())
+                .flatten();
+            signal(&shell, pid, foreground, libc::SIGHUP);
+            (pid, foreground)
+        };
+
+        let later = move || {
+            let until = Instant::now() + GRACE;
+            #[cfg(unix)]
+            {
+                // signal 0 only asks whether anything is left
+                while signal(&shell, pid, foreground, 0) {
+                    if Instant::now() >= until {
+                        signal(&shell, pid, foreground, libc::SIGKILL);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut shell = lock(&shell);
+                if shell.poll().is_none() {
+                    let _ = shell.child.kill();
+                }
+            }
+            // collect it, so that no dead process stays
+            while lock(&shell).poll().is_none() && Instant::now() < until + GRACE {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // on Windows closing it can wait for the output to be read
+            drop(master);
+        };
+        // without a thread it is done here, late as that makes the caller
+        let thread = std::thread::Builder::new().name("shell-end".into());
+        let later = Arc::new(Mutex::new(Some(later)));
+        let run = later.clone();
+        match thread.spawn(move || {
+            if let Some(later) = lock(&run).take() {
+                later();
+            }
+        }) {
+            Ok(handle) => self.ending = Some(handle),
+            Err(_) => {
+                if let Some(later) = lock(&later).take() {
+                    later();
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(thread) = self.ending.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for LocalPty {
+    fn drop(&mut self) {
+        self.end();
+        // hdir is falling: nobody else waits for the kill
+        if std::thread::panicking() {
+            self.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_answers_do_not_take_each_others_room() {
+        let q = Queue::default();
+        assert!(q.push(&vec![b'x'; MAX_QUEUED]) && !q.push(b"x"));
+        assert!(q.answer(b"\x1b[1;1R"), "with a large paste waiting");
+        let q = Queue::default();
+        assert!(q.answer(&vec![b'x'; MAX_ANSWERS]) && !q.answer(b"x"));
+        assert!(q.push(b"\x03"), "of a program that asks and never reads");
+    }
+
+    #[test]
+    fn the_variables_of_the_outer_terminal_are_known() {
+        for name in [
+            "ITERM_SESSION_ID",
+            "ITERM_PROFILE",
+            "TERM_SESSION_ID",
+            "KITTY_WINDOW_ID",
+            "WEZTERM_PANE",
+            "GHOSTTY_RESOURCES_DIR",
+            "ALACRITTY_SOCKET",
+            "TERM_PROGRAM_VERSION",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "VTE_VERSION",
+            "WT_SESSION",
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "LINES",
+            "COLUMNS",
+        ] {
+            assert!(is_outer_env(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "TERMINFO",
+            "TMUX_TMPDIR",
+            "STYLE",
+            "ITERM",
+            "MY_KITTY_X",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!is_outer_env(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_the_shell_is_told_and_what_it_is_not() {
+        let names = || ["PATH", "TMUX", "ITERM_PROFILE", "COLORTERM"].map(OsString::from);
+        let pair = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let (set, remove) = shell_env(names(), true);
+        assert_eq!(
+            set,
+            [
+                pair("TERM", "xterm-256color"),
+                pair("TERM_PROGRAM", "hdir"),
+                pair(crate::subshell::ENV, "1"),
+                pair("COLORTERM", "truecolor"),
+            ]
+        );
+        assert_eq!(remove, ["TMUX", "ITERM_PROFILE"].map(OsString::from));
+        // an inherited COLORTERM would claim colours the screen has not got
+        let (set, remove) = shell_env(names(), false);
+        assert!(set.iter().all(|(k, _)| k != "COLORTERM"));
+        assert_eq!(
+            remove,
+            ["TMUX", "ITERM_PROFILE", "COLORTERM"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn only_the_shell_and_its_foreground_group_are_signalled() {
+        let t = |shell, fg, reaped| signal_targets(shell, fg, 500, reaped);
+        assert_eq!(t(Some(100), Some(200), false), [-200, 100]);
+        assert_eq!(t(Some(100), Some(100), false), [-100, 100]);
+        assert_eq!(t(Some(100), None, false), [100]);
+        assert_eq!(t(None, Some(200), false), [-200]);
+        // a reaped shell's number may be someone else's by now
+        assert_eq!(t(Some(100), Some(200), true), [-200]);
+        assert!(t(Some(100), Some(100), true).is_empty());
+        assert!(t(Some(100), None, true).is_empty());
+        // never everything, never init, never hdir itself
+        for bad in [0, 1, -1, -200, i32::MIN, 500] {
+            assert!(t(Some(bad), Some(bad), false).is_empty(), "{bad}");
+            assert_eq!(t(Some(100), Some(bad), false), [100], "{bad}");
+            assert_eq!(t(Some(bad), Some(200), false), [-200], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_missing_program_or_folder_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = |s: &str| [OsString::from(s)];
+        let gone = dir.path().join("no-such-program");
+        for (argv, cwd) in [
+            (&argv(gone.to_str().unwrap())[..], dir.path()),
+            (&argv("hdir-no-such-program")[..], dir.path()),
+            (&[][..], dir.path()),
+            // portable-pty would quietly start in the home folder instead
+            (&argv("/bin/sh")[..], gone.as_path()),
+        ] {
+            assert!(spawn(argv, cwd, &[], &[], 10, 40).is_err(), "{argv:?}");
+        }
+    }
+
+    /// Real programs: only `/bin/sh`, with a home and a folder of its own.
+    #[cfg(unix)]
+    mod real {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+
+        /// Waits for `what` instead of sleeping a fixed time.
+        fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let end = Instant::now() + LIMIT;
+            while !done() {
+                assert!(Instant::now() < end, "gave up waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn alive(pid: i32) -> bool {
+            // SAFETY: signal 0 only asks whether there is such a process
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        /// Kills what a broken end() left behind, if it is still that program.
+        #[derive(Default)]
+        struct Rescue(Vec<(i32, String)>);
+
+        impl Drop for Rescue {
+            fn drop(&mut self) {
+                for (pid, command) in &self.0 {
+                    let ps = std::process::Command::new("ps")
+                        .args(["-o", "args=", "-p", &pid.to_string()])
+                        .output();
+                    if ps.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == command) {
+                        // SAFETY: a program this test started
+                        unsafe { libc::kill(*pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        }
+
+        struct Sh {
+            pty: LocalPty,
+            rescue: Rescue,
+            _home: tempfile::TempDir,
+        }
+
+        impl Drop for Sh {
+            fn drop(&mut self) {
+                self.pty.end();
+                self.pty.finish();
+                if self.pty.ended().is_none()
+                    && let Some(pid) = self.pty.pid()
+                {
+                    // SAFETY: not reaped, so the number is still our child's
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+            }
+        }
+
+        /// `/bin/sh args` in a home of its own.
+        fn open(
+            args: &[&str],
+            remove: &[&str],
+            (rows, cols): (u16, u16),
+        ) -> (LocalPty, tempfile::TempDir) {
+            let home = tempfile::tempdir().unwrap();
+            let argv: Vec<OsString> = std::iter::once("/bin/sh")
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let set = [
+                (OsString::from("HOME"), home.path().as_os_str().to_owned()),
+                (OsString::from("PS1"), OsString::from("$ ")),
+            ];
+            let remove: Vec<OsString> = ["ENV", "BASH_ENV", "HISTFILE"]
+                .iter()
+                .chain(remove)
+                .map(OsString::from)
+                .collect();
+            let pty = spawn(&argv, home.path(), &set, &remove, rows, cols).unwrap();
+            (pty, home)
+        }
+
+        fn start(args: &[&str]) -> Sh {
+            start_with(args, &[], (10, 80))
+        }
+
+        fn start_with(args: &[&str], remove: &[&str], size: (u16, u16)) -> Sh {
+            let (pty, home) = open(args, remove, size);
+            Sh {
+                pty,
+                rescue: Rescue::default(),
+                _home: home,
+            }
+        }
+
+        fn text(pty: &LocalPty) -> String {
+            pty.screen().lock().unwrap().text()
+        }
+
+        fn see(pty: &LocalPty, wanted: &str) {
+            let end = Instant::now() + LIMIT;
+            while !text(pty).contains(wanted) {
+                assert!(
+                    Instant::now() < end,
+                    "no {wanted:?} on the screen:\n{}",
+                    text(pty)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn type_in(pty: &mut LocalPty, s: &str) {
+            assert!(pty.send(s.as_bytes()));
+        }
+
+        /// An interactive shell with `marker` (a sleep) in front of it, run
+        /// by a `sh` that does `job` first. Returns the numbers of both.
+        fn job_in_front(
+            pty: &mut LocalPty,
+            rescue: &mut Rescue,
+            before: &str,
+            job: &str,
+            marker: &str,
+        ) -> (i32, i32) {
+            let shell = pty.pid().unwrap() as i32;
+            rescue.0.push((shell, "/bin/sh -i".into()));
+            see(pty, "$ ");
+            type_in(pty, before);
+            type_in(pty, &format!("sh -c '{job}echo PID=$$.; exec {marker}'\r"));
+            let mut pid = None;
+            until("the pid of the job", || {
+                pid = text(pty).split("PID=").skip(1).find_map(|rest| {
+                    rest.split_once('.')
+                        .and_then(|(n, _)| n.parse::<i32>().ok())
+                });
+                pid.is_some()
+            });
+            let pid = pid.unwrap();
+            rescue.0.push((pid, marker.into()));
+            until("the job in front", || pty.busy());
+            (shell, pid)
+        }
+
+        fn gone(shell: i32, job: i32) {
+            until("the shell to be gone", || !alive(shell));
+            until("its job to be gone", || !alive(job));
+        }
+
+        #[test]
+        fn output_arrives_and_is_marked_as_changed() {
+            let sh = start(&["-c", "echo one$((1+1)); exec sleep 30"]);
+            see(&sh.pty, "one2");
+            // (marked a moment after it is on the screen)
+            until("the mark", || sh.pty.take_changed());
+            assert!(!sh.pty.take_changed());
+        }
+
+        #[test]
+        fn the_shell_gets_the_folder_and_the_size() {
+            let script = "stty size; [ \"$(pwd -P)\" = \"$(cd \"$HOME\" && pwd -P)\" ] && echo here; \
+                          exec sleep 30";
+            let sh = start_with(&["-c", script], &[], (12, 70));
+            see(&sh.pty, "12 70");
+            see(&sh.pty, "here");
+        }
+
+        #[test]
+        fn an_inherited_variable_can_be_removed_and_one_set() {
+            let dir = tempfile::tempdir().unwrap();
+            // `sh -c` reads no startup files, whatever HOME says
+            let argv = [
+                "/bin/sh",
+                "-c",
+                "echo \"h=${HOME:+kept}${HOME:-none} s=$HDIR_T.\"; exec sleep 30",
+            ]
+            .map(OsString::from);
+            let set = [(OsString::from("HDIR_T"), OsString::from("set"))];
+            for (remove, wanted) in [
+                (&[][..], "h=kept"),
+                (&["HOME", "BASH_ENV"][..], "h=none s=set."),
+            ] {
+                let remove: Vec<OsString> = remove.iter().map(OsString::from).collect();
+                let pty = spawn(&argv, dir.path(), &set, &remove, 10, 200).unwrap();
+                see(&pty, wanted);
+            }
+        }
+
+        #[test]
+        fn hangul_goes_in_and_comes_out_decomposed_too() {
+            let mut sh = start(&[
+                "-c",
+                "stty -echo; echo ready; read x; printf 'got:%s:\\n' \"$x\"; \
+                 printf %s \"$x\" | od -An -tx1; exec sleep 30",
+            ]);
+            see(&sh.pty, "ready");
+            let nfd = "\u{1112}\u{1161}\u{11ab}";
+            type_in(&mut sh.pty, &format!("한{nfd}\r"));
+            see(&sh.pty, &format!("got:한{nfd}:"));
+            // od spaces its columns differently from system to system
+            until("the bytes it read", || {
+                let words: Vec<String> = text(&sh.pty)
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                words
+                    .join(" ")
+                    .contains("ed 95 9c e1 84 92 e1 85 a1 e1 86 ab")
+            });
+        }
+
+        #[test]
+        fn a_question_gets_its_answer_back() {
+            let sh = start(&[
+                "-c",
+                "stty raw -echo; printf '\\033[6n'; dd bs=1 count=6 2>/dev/null | od -c; exec sleep 30",
+            ]);
+            see(&sh.pty, "033   [   1   ;   1   R");
+        }
+
+        #[test]
+        fn a_program_that_does_not_read_does_not_block_send() {
+            let mut sh = start(&["-c", "stty raw -echo; echo ready; exec sleep 30"]);
+            see(&sh.pty, "ready");
+            let shell = sh.pty.pid().unwrap() as i32;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let pty = &mut sh.pty;
+                scope.spawn(move || {
+                    let chunk = vec![b'x'; 64 * 1024];
+                    let taken = (0..200).take_while(|_| pty.send(&chunk)).count();
+                    let _ = tx.send((taken, pty.send(&vec![b'x'; MAX_QUEUED + 1])));
+                });
+                let got = rx.recv_timeout(LIMIT);
+                if got.is_err() {
+                    // or the scope would wait for the blocked writer for ever
+                    // SAFETY: our own child, not reaped yet
+                    unsafe { libc::kill(shell, libc::SIGKILL) };
+                }
+                let (taken, too_big) = got.expect("send blocked");
+                // the queue took what it holds, then said no instead of growing
+                assert!((8..200).contains(&taken), "{taken}");
+                assert!(!too_big);
+            });
+        }
+
+        #[test]
+        fn a_new_size_reaches_the_program_and_the_screen() {
+            let mut sh = start(&["-i"]);
+            see(&sh.pty, "$ ");
+            sh.pty.resize(14, 66);
+            assert_eq!(sh.pty.screen().lock().unwrap().size(), (14, 66));
+            type_in(&mut sh.pty, "stty size\r");
+            see(&sh.pty, "14 66");
+        }
+
+        #[test]
+        fn busy_while_a_program_runs_in_front_and_not_after() {
+            let mut sh = start(&["-i"]);
+            see(&sh.pty, "$ ");
+            assert!(!sh.pty.busy());
+            type_in(&mut sh.pty, "sleep 30\r");
+            until("busy", || sh.pty.busy());
+            type_in(&mut sh.pty, "\x03");
+            until("not busy", || !sh.pty.busy());
+        }
+
+        #[test]
+        fn end_leaves_neither_the_shell_nor_its_job() {
+            let mut sh = start(&["-i"]);
+            let (shell, job) = job_in_front(&mut sh.pty, &mut sh.rescue, "", "", "sleep 30.11");
+            sh.pty.end();
+            gone(shell, job);
+            until("the exit code", || sh.pty.ended().is_some());
+            assert!(!sh.pty.busy());
+            assert!(!sh.pty.send(b"x"), "nothing is taken after the end");
+        }
+
+        #[test]
+        fn a_shell_that_ignores_hangup_is_killed() {
+            let mut sh = start(&["-i"]);
+            let (shell, job) = job_in_front(
+                &mut sh.pty,
+                &mut sh.rescue,
+                "trap '' HUP\r",
+                "",
+                "sleep 30.12",
+            );
+            let before = Instant::now();
+            sh.pty.end();
+            // a caller that waited for the kill would take the whole grace
+            assert!(before.elapsed() < GRACE, "end blocked");
+            sh.pty.finish();
+            gone(shell, job);
+        }
+
+        #[test]
+        fn a_job_that_ignores_hangup_is_killed_after_its_shell_left() {
+            let mut sh = start(&["-i"]);
+            let (shell, job) = job_in_front(
+                &mut sh.pty,
+                &mut sh.rescue,
+                "",
+                "trap \"\" HUP; ",
+                "sleep 30.13",
+            );
+            sh.pty.end();
+            sh.pty.finish();
+            gone(shell, job);
+        }
+
+        #[test]
+        fn dropping_without_end_leaves_nothing() {
+            for (before, marker) in [("", "sleep 30.14"), ("trap '' HUP\r", "sleep 30.15")] {
+                let mut rescue = Rescue::default();
+                let (mut pty, _home) = open(&["-i"], &[], (10, 80));
+                let (shell, job) = job_in_front(&mut pty, &mut rescue, before, "", marker);
+                drop(pty);
+                gone(shell, job);
+            }
+        }
+
+        #[test]
+        fn the_exit_code_is_reported() {
+            let mut sh = start(&["-i"]);
+            see(&sh.pty, "$ ");
+            assert_eq!(sh.pty.ended(), None);
+            type_in(&mut sh.pty, "exit 7\r");
+            until("the end", || sh.pty.ended().is_some());
+            assert_eq!(sh.pty.ended(), Some(7));
+            assert!(!sh.pty.busy());
+        }
+    }
+}

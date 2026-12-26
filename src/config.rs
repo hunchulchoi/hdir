@@ -1487,13 +1487,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write_cfg(
             tmp.path(),
-            "[keys]\nleader_key = \";\"\n[keys.bind]\nhelp = [\"Ctrl+J\"]\n[keys.leader]\nz = \"undo\"\n",
+            "[keys]\nleader_key = \",\"\n[keys.bind]\nhelp = [\"Ctrl+J\"]\n[keys.leader]\nz = \"undo\"\n",
         );
         let (c, w) = load_config(Some(tmp.path()));
         assert!(w.is_empty(), "{w:?}");
         assert!(c.keys.bind.contains_key("help"), "the bindings survived");
         let s = load_settings(Some(tmp.path()));
-        assert_eq!(s.leader.keys, vec![';']);
+        assert_eq!(s.leader.keys, vec![',']);
         assert!(s.leader.panel.get('z').is_some());
         assert!(s.warnings.is_empty(), "{:?}", s.warnings);
         assert_eq!(

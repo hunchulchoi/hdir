@@ -79,13 +79,14 @@ pub struct Leader {
     pub packages: Group,
     pub cron: Group,
     pub git: Group,
+    pub shell: Group,
     pub favorites: Group,
     pub aliases: Group,
     pub locations: Group,
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 13] = [
+pub const MENUS: [(Context, &str); 14] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -96,6 +97,7 @@ pub const MENUS: [(Context, &str); 13] = [
     (Context::Packages, "keys.leader_packages"),
     (Context::Cron, "keys.leader_cron"),
     (Context::Git, "keys.leader_git"),
+    (Context::Shell, "keys.leader_shell"),
     (Context::Favorites, "keys.leader_favorites"),
     (Context::Aliases, "keys.leader_aliases"),
     (Context::Locations, "keys.leader_locations"),
@@ -342,6 +344,22 @@ impl Cmd {
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
                     )
             }
+            (Context::Shell, Cmd::Letter(c)) => matches!(c, ';' | 'f' | '[' | 'q'),
+            // what stands over the shell, and comes back to it
+            (Context::Shell, Cmd::Action(a)) => matches!(
+                a,
+                A::Monitor
+                    | A::SystemMonitor
+                    | A::DiskUsage
+                    | A::Docker
+                    | A::Services
+                    | A::Packages
+                    | A::Cron
+                    | A::Git
+                    | A::FailureLog
+                    | A::JobList
+                    | A::Help
+            ),
             (Context::Git, Cmd::Key(n)) => matches!(n, 2 | 5 | 7 | 8),
             (Context::Git, Cmd::Letter(c)) => matches!(c, 'g' | 'h' | 'b' | 's' | 'c' | 'u' | 'm'),
             (Context::Git, Cmd::Action(a)) => {
@@ -654,6 +672,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::OpenIde => ("IDE 열기", "Open IDE"),
         A::OpenTerminal => ("터미널 열기", "Open terminal"),
         A::Subshell => ("셸 열기", "Shell here"),
+        A::PanelShell => ("패널 셸", "Panel shell"),
         A::ToggleExec => ("실행 권한", "Exec bit"),
         A::MakeSymlink => ("심볼릭 링크", "Symlink"),
         A::NewFile => ("새 파일", "New file"),
@@ -753,6 +772,7 @@ fn panel_menu() -> Group {
         act('c', A::CommandLine),
         // the shell escape of less, vim and ftp
         act('!', A::Subshell),
+        act(';', A::PanelShell),
         act('u', A::Undo),
         act('i', A::Properties),
         act('o', A::OpenWith),
@@ -1092,6 +1112,37 @@ fn git_menu() -> Group {
     ])
 }
 
+/// The shell keeps every key but the leader: this is all hdir has there. The
+/// app itself takes Tab (to the files) and the leader key again (typed into
+/// the shell).
+fn shell_menu() -> Group {
+    use Action as A;
+    root(vec![
+        letter('f', "전체 화면·되돌리기", "Full screen, back"),
+        letter(';', "숨기기", "Hide"),
+        letter('[', "지난 출력", "Earlier output"),
+        group(
+            'x',
+            "도구",
+            "Tools",
+            vec![
+                act('m', A::Monitor),
+                act('d', A::DiskUsage),
+                act('b', A::SystemMonitor),
+                act('k', A::Docker),
+                act('u', A::Services),
+                act('a', A::Packages),
+                act('e', A::Cron),
+                act('g', A::Git),
+                act('h', A::FailureLog),
+            ],
+        ),
+        act('w', A::JobList),
+        act('?', A::Help),
+        letter('q', "셸 끝내기", "End the shell"),
+    ])
+}
+
 fn cron_menu() -> Group {
     use Action as A;
     root(vec![
@@ -1166,6 +1217,7 @@ impl Leader {
             Context::Packages => Some(packages_menu()),
             Context::Cron => Some(cron_menu()),
             Context::Git => Some(git_menu()),
+            Context::Shell => Some(shell_menu()),
             Context::Favorites => Some(favorites_menu()),
             Context::Aliases => Some(aliases_menu()),
             Context::Locations => Some(locations_menu()),
@@ -1196,6 +1248,7 @@ impl Leader {
             Context::Packages => Some(&self.packages),
             Context::Cron => Some(&self.cron),
             Context::Git => Some(&self.git),
+            Context::Shell => Some(&self.shell),
             Context::Favorites => Some(&self.favorites),
             Context::Aliases => Some(&self.aliases),
             Context::Locations => Some(&self.locations),
@@ -1214,6 +1267,7 @@ impl Leader {
             Context::Packages => &mut self.packages,
             Context::Cron => &mut self.cron,
             Context::Git => &mut self.git,
+            Context::Shell => &mut self.shell,
             Context::Favorites => &mut self.favorites,
             Context::Aliases => &mut self.aliases,
             Context::Locations => &mut self.locations,
@@ -1302,6 +1356,7 @@ impl Default for Leader {
             packages: packages_menu(),
             cron: cron_menu(),
             git: git_menu(),
+            shell: shell_menu(),
             favorites: favorites_menu(),
             aliases: aliases_menu(),
             locations: locations_menu(),
@@ -1796,7 +1851,8 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         );
     }
     check_leader_keys(&l, km, &mut warns);
-    let tables = [
+    // one for each of `MENUS`, in its order
+    let tables: [Option<&toml::Value>; MENUS.len()] = [
         cfg.leader.as_ref(),
         cfg.leader_trash.as_ref(),
         cfg.leader_viewer.as_ref(),
@@ -1807,6 +1863,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_packages.as_ref(),
         cfg.leader_cron.as_ref(),
         cfg.leader_git.as_ref(),
+        cfg.leader_shell.as_ref(),
         cfg.leader_favorites.as_ref(),
         cfg.leader_aliases.as_ref(),
         cfg.leader_locations.as_ref(),
@@ -1996,6 +2053,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
         (Context::Packages, t("패키지", "Packages")),
         (Context::Cron, t("예약 작업", "Scheduled jobs")),
         (Context::Git, "Git"),
+        (Context::Shell, t("패널 셸", "Panel shell")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
         (Context::Aliases, t("별칭", "Aliases")),
         (Context::Locations, t("드라이브·서버", "Drives & servers")),
@@ -2176,6 +2234,7 @@ mod tests {
             act("p", A::CommandPalette),
             act("c", A::CommandLine),
             act("!", A::Subshell),
+            act(";", A::PanelShell),
             act("u", A::Undo),
             act("i", A::Properties),
             act("o", A::OpenWith),
@@ -2276,6 +2335,7 @@ mod tests {
             "p 명령 팔레트|Commands",
             "c 명령줄|Command line",
             "! 셸 열기|Shell here",
+            "; 패널 셸|Panel shell",
             "u 되돌리기|Undo",
             "i 속성|Properties",
             "o 연결 프로그램|Open with",
@@ -3095,7 +3155,7 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("leader_key") && w[0].contains('e'), "{w:?}");
         // a key no menu uses is fine
-        let (_, w) = build(&cfg("[keys]\nleader_key = \";\"\n"));
+        let (_, w) = build(&cfg("[keys]\nleader_key = \",\"\n"));
         assert!(w.is_empty(), "{w:?}");
         // the trash and viewer menus count too
         let (_, w) = build(&cfg("[keys]\nleader_key = \"x\"\n"));
@@ -3104,15 +3164,15 @@ mod tests {
 
     #[test]
     fn a_leader_key_the_keymap_binds_warns() {
-        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.bind]\nhelp = [\";\"]\n");
+        let (_, w) = build_both("[keys]\nleader_key = \",\"\n[keys.bind]\nhelp = [\",\"]\n");
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
             w[0].contains("leader_key") && w[0].contains("keys.bind"),
             "{w:?}"
         );
-        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.viewer]\nhelp = [\";\"]\n");
+        let (_, w) = build_both("[keys]\nleader_key = \",\"\n[keys.viewer]\nhelp = [\",\"]\n");
         assert_eq!(w.len(), 1, "{w:?}");
-        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.trash]\nquick_view = [\";\"]\n");
+        let (_, w) = build_both("[keys]\nleader_key = \",\"\n[keys.trash]\nquick_view = [\",\"]\n");
         assert_eq!(w.len(), 1, "{w:?}");
         // the default keys are free in all three
         let (_, w) = build_both("[keys]\n");
@@ -4299,6 +4359,8 @@ z = "view"
 [keys.leader_services]
 y = "f4"
 z = "f8"
+[keys.leader_shell]
+h = "key_;"
 [keys.leader_aliases]
 d = "none"
 "#));
@@ -4308,6 +4370,7 @@ d = "none"
         );
         assert_eq!(cmd_at(&l, Context::Services, "y"), Some(Cmd::Key(4)));
         assert_eq!(cmd_at(&l, Context::Aliases, "d"), None);
+        assert_eq!(cmd_at(&l, Context::Shell, "h"), Some(Cmd::Letter(';')));
         assert_eq!(w.len(), 1, "services has no F8: {w:?}");
     }
 
