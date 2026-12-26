@@ -373,23 +373,31 @@ pub fn hint(km: &Keymap, width: usize, inside: bool) -> String {
     hint_with(km, width, inside, None)
 }
 
-/// Does `key`, pressed on the files (`ctx`) with the log beside them, close
-/// the log? The plain letters that quit in both: `q`. F10 stays hdir's.
-pub fn closes_from_files(km: &Keymap, ctx: Context, key: &KeyEvent) -> bool {
+/// Does `key`, pressed on the files (`ctx`) with a pane beside them whose
+/// keys are those of `inside`, close the pane? The plain letters that quit in
+/// both: `q`. F10 stays hdir's.
+pub fn closes_from_files(km: &Keymap, ctx: Context, inside: Context, key: &KeyEvent) -> bool {
     let chord = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
     matches!(key.code, KeyCode::Char(_))
         && !key.modifiers.intersects(chord)
         && km.lookup(ctx, key) == Some(Action::Quit)
-        && km.lookup(Context::Follow, key) == Some(Action::Quit)
+        && km.lookup(inside, key) == Some(Action::Quit)
 }
 
-/// The hint while the files (`ctx`) have the keys: only what works there.
-pub fn hint_from_files(km: &Keymap, ctx: Context, width: usize) -> String {
+/// The hint of a pane while the files (`ctx`) have the keys: only what works
+/// there. `to` says where Tab goes.
+pub fn hint_from_files(
+    km: &Keymap,
+    ctx: Context,
+    inside: Context,
+    to: &str,
+    width: usize,
+) -> String {
     let first = |a: Action| km.keys_for(ctx, a).first().map(ToString::to_string);
     let close = (km.keys_for(ctx, Action::Quit).iter())
-        .find(|k| closes_from_files(km, ctx, &KeyEvent::new(k.code, k.mods)))
+        .find(|k| closes_from_files(km, ctx, inside, &KeyEvent::new(k.code, k.mods)))
         .map(ToString::to_string);
-    let to = first(Action::SwitchPanel).map(|k| format!("{k} {}", t("로그로", "to the log")));
+    let to = first(Action::SwitchPanel).map(|k| format!("{k} {to}"));
     let close = close.map(|k| format!("{k} {}", t("닫기", "close")));
     let both = [to.clone(), close.clone()].into_iter().flatten();
     let both = both.collect::<Vec<_>>().join(" · ");

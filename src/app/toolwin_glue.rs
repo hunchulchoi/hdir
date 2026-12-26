@@ -27,13 +27,28 @@ impl App {
         }
     }
 
-    /// The tool window on screen.
+    /// The monitor stands in the other panel's place, as a followed log does,
+    /// and the files beside it can have the keys.
+    pub(super) fn monitor_beside(&self) -> bool {
+        self.monitor.is_some() && !self.monitor_covers()
+    }
+
+    /// The monitor is open and lies over the panels: full screen, or no room
+    /// for it beside one.
+    fn monitor_covers(&self) -> bool {
+        self.monitor
+            .as_ref()
+            .is_some_and(|p| p.full || self.no_side() || self.no_room_around())
+    }
+
+    /// The tool window on screen that has the keys. (The monitor beside the
+    /// files is none while they have them: [`App::monitor_beside`].)
     pub(super) fn tool_window(&self) -> Option<Kind> {
         if self.du.is_some() {
             Some(Kind::DiskUsage)
         } else if self.faillog.is_some() {
             Some(Kind::FailureLog)
-        } else if self.monitor.is_some() {
+        } else if self.monitor.as_ref().is_some_and(|p| p.focused) || self.monitor_covers() {
             Some(Kind::Monitor)
         } else if self.docker.is_some() {
             Some(Kind::Docker)
@@ -371,7 +386,8 @@ impl App {
             }
             Kind::Monitor => {
                 let tab = self.monitor.as_ref().map(MonitorPane::tab);
-                monitor_view::hint(width, tab.unwrap_or(self.monitor_tab))
+                let tab = tab.unwrap_or(self.monitor_tab);
+                monitor_view::hint(width, tab, None)
             }
             Kind::Docker => crate::docker_view::hint(width, Some(leader)),
             Kind::Services => crate::services_view::hint(width, Some(leader)),
@@ -419,6 +435,10 @@ impl App {
         kind: Kind,
         notice: &Option<String>,
     ) {
+        if kind == Kind::Monitor && self.monitor_beside() {
+            self.draw_monitor_beside(frame);
+            return;
+        }
         let full = self.tool_full();
         let area = if full {
             frame.area()
@@ -443,6 +463,8 @@ impl App {
             }
             Kind::Monitor => {
                 if let Some(p) = self.monitor.as_mut() {
+                    // over the panels it has the keys
+                    p.focused = true;
                     monitor_view::render(frame, area, p, theme, &hint);
                 }
             }

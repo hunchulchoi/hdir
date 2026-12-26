@@ -296,7 +296,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | Alt+Z / Ctrl+N | 폴더 점프 (즐겨찾기·자주 간 폴더·zoxide를 퍼지로 찾아 이동) | | |
 | Shift+F3 / Alt+V | 로그 따라가기 (`tail -f`, 반대편 패널 자리, 원격 파일도) | | |
 | Alt+B | 디스크 사용량 분석 (큰 항목 찾기, 두 패널 위의 창, 로컬·원격) | | |
-| Alt+M | 시스템 모니터 (개요·프로세스·열린 포트·연결·네트워크 탭, `[` `]`로 전환, 두 패널 위의 창, 로컬) | | |
+| Alt+M | 시스템 모니터 (개요·프로세스·열린 포트·연결·네트워크 탭, `[` `]`로 전환, 반대쪽 패널 자리, 로컬) | | |
 | `\ x b` | 외부 시스템 모니터 실행 (btop → htop → top, 서버 패널이면 그 서버에서; 기본 키 없음) | | |
 | Alt+J | 작업 목록 (대기·진행·완료, 하나씩 취소) | | |
 | Alt+A | 별칭 관리 (이름 붙인 명령, 명령줄·셸에서 사용) | | |
@@ -659,7 +659,9 @@ PowerShell에서는:
 JSON 로그(NDJSON): 로그 따라가기와 F3 뷰어에서 `J`를 누르면 JSON 줄을 시각·수준·메시지와 몇 개의 필드로 줄여 보여 주고(다 못 보인 필드는 `…+N`), `f` 필터(로그 따라가기는 `&`도, Docker·서비스 창 안의 로그는 `&`·`\ f`·Ctrl+F)에 필드 조건을 쓸 수 있습니다: `level=error req_id`(공백은 모두 만족), `key=값` `key!=값` `key~부분`, `.key`(있음) `!key`(없음). 배열은 원소 하나만 같아도 `=`에 맞습니다. 필드 필터(key=값)는 JSON 줄에만 적용됩니다. 일반 줄은 식 전체를 글자로 찾고, 잘렸거나 너무 긴 JSON 줄은 필드 조건에 맞지 않습니다. 정규식으로 쓸 수 없는 식이나 일반 줄이 대부분인 로그에 필드 필터를 걸면 상태줄에 알립니다. 요약 줄에도 검색·필터 일치가 강조되며, 요약에 보이지 않는 곳에서 맞은 줄은 원문으로 보입니다.
 
 
-시스템 모니터 창(Alt+M, 명령 팔레트): btop 스타일 도구 창을 엽니다. 제목에 현재 탭이 `[개요]`처럼 나오고 `[`·`]`로 탭을 넘깁니다(필터를 입력하는 중에는 글자로 입력됨). 마지막으로 본 탭을 hdir가 떠 있는 동안 기억하고 처음에는 개요입니다. 다른 도구 창이나 로그 따라가기를 열면 닫히고, `f` 전체 화면 전환, Alt+M 닫기, Esc(필터 지우기 다음 닫기)는 모든 탭에서 같습니다. 1초마다 작업 스레드(`sysinfo`)가 상태를 읽고 창을 닫으면 그 스레드도 끝나며 화면은 멈추지 않습니다. CPU 사용률과 네트워크 속도는 표본이 둘 있어야 하므로 첫 화면은 0% 대신 `측정 중…`을 보입니다.
+시스템 모니터(Alt+M, 명령 팔레트): btop 스타일 모니터를 반대편(활성이 아닌) 패널 자리에 엽니다. 열면 모니터가 키를 받고, Tab 또는 파일 쪽을 향한 ←/→가 파일 패널로, 파일 패널의 Tab 또는 모니터 쪽을 향한 ←/→가 다시 모니터로 옮깁니다. 파일 패널에서 일하는 동안에도 모니터는 계속 갱신됩니다. 파일 패널에서 Alt+M은 모니터로 가고 `q`는 모니터를 먼저 닫습니다(hdir을 끝내려면 한 번 더 누르거나 F10). `f`는 전체 화면과 반쪽을 바꿉니다. 화면이 80칸보다 좁거나 20줄보다 낮거나 한 패널만 쓸 때는 옆에 둘 자리가 없으므로 패널 위의 창으로 열리고, 닫을 때까지 모든 키를 받습니다. 열린 동안 정보 열과 빠른 보기는 숨고 닫으면 돌아옵니다. 셸 패널을 열어 둔 상태에서 열면 셸은 뒤에 살아 있습니다.
+
+제목에 현재 탭이 `[개요]`처럼 나오고 `[`·`]`로 탭을 넘깁니다(필터를 입력하는 중에는 글자로 입력됨). 마지막으로 본 탭을 hdir가 떠 있는 동안 기억하고 처음에는 개요입니다. 다른 도구 창, 로그 따라가기, 셸 패널을 열면 닫히고, `f` 전체 화면 전환, Alt+M 닫기, Esc(필터 지우기 다음 닫기)는 모든 탭에서 같습니다. 1초마다 작업 스레드(`sysinfo`)가 상태를 읽고 창을 닫으면 그 스레드도 끝나며 화면은 멈추지 않습니다. CPU 사용률과 네트워크 속도는 표본이 둘 있어야 하므로 첫 화면은 0% 대신 `측정 중…`을 보입니다.
 
 - **개요**: CPU 합계 막대와 코어별 막대(코어가 많으면 여러 열로 접힘), 부하 평균(Unix), 메모리·스왑(사용/전체), 마운트된 디스크별 사용/전체 막대(sysinfo가 가상 파일시스템을 빼고 알려 주는 대로), 네트워크 수신·송신 속도 합계(루프백 제외)와 인터페이스별 속도, 가동 시간, CPU 상위 5개 프로세스. 반쪽 폭이나 낮은 창에서는 위의 줄부터 보이고 넘치는 줄은 잘립니다.
 - **프로세스**: 모든 프로세스의 PID, 사용자, CPU%, 메모리(RSS), 명령(없으면 이름). `>`·`<`로 정렬 기준을 CPU → 메모리 → PID → 이름 순으로 넘기고(`<`는 거꾸로), `=`로 순서를 뒤집으며, 기준과 방향은 제목 줄에 ▼▲로 나옵니다. 일반 글자·숫자(`q` 포함, 크기를 바꾸는 `f`는 제외)는 모두 이름이나 PID 필터 입력이라 `nginx`를 그대로 치면 되고(`/`로 시작해도 같음, Enter 확정, Esc 지움), vim 프리셋의 커서 키(`j` `k` 등)만 이동으로 남습니다. 갱신돼도 커서는 같은 PID에 남습니다. Enter는 활성 패널을 그 프로세스의 작업 폴더로 옮기고(macOS `lsof`, Linux `/proc/PID/cwd`, Windows는 안내만), F8·Delete는 아래 포트 탭과 같은 빨간 두 버튼 확인(Enter만 누르면 취소)·PID 0/1과 hdir 자신 거부·신호 직전 이름 재확인·작업 스레드 실행을 거칩니다.
@@ -667,7 +669,9 @@ JSON 로그(NDJSON): 로그 따라가기와 F3 뷰어에서 `J`를 누르면 JSO
 - **연결**: 지금 누구와 연결되어 있는지 보여 줍니다. 줄마다 종류, 상대(주소와 포트; IPv6는 `[주소]:포트`), 이쪽, 상태, PID, 프로세스 이름이 나오고, 창이 좁으면 이쪽은 포트만, 더 좁으면 상태를 숨깁니다. 밖으로 나간 연결이 먼저, 이 컴퓨터 안의 연결(상대가 루프백)은 뒤이며, 그 안에서는 프로세스 이름, 상대 주소, 상대 포트 순입니다(프로세스를 모르는 것은 뒤). 듣는 소켓, 상대가 없는 UDP, `TIME_WAIT`는 빼고, 20,000개를 넘으면 자르고 알립니다. 탭에 들어올 때와 `r`에서만 읽습니다. 키는 포트 탭과 같습니다(Enter 작업 폴더, F8·`!` 종료, `r`, `f`, Esc). 거르기는 상대 주소, 상대 포트, 이쪽 포트, 프로세스 이름, 상태에서 찾습니다. macOS는 `lsof`, Linux는 `ss -tunp`(없으면 `lsof`), Windows는 `netstat -ano`(TCP만)와 `tasklist`를 씁니다. 서버 패널에서는 그 서버의 것이며 `ss`, `netstat`, `lsof`, BSD `netstat`(프로세스 없음) 중 있는 것을 씁니다. 이름 찾기(역방향 DNS)는 하지 않습니다.
 - **네트워크**: 인터페이스마다 켜짐(●)·꺼짐(○), 이름, 종류, 주소, 받기·보내기 속도를 보여 주고, 맨 위에 기본 게이트웨이와 DNS 서버, 아래에 선택한 인터페이스의 MTU·MAC·모든 주소·누적 받은 양과 보낸 양을 보여 줍니다. 기본 게이트웨이가 있는 것, 주소가 있는 것, 주소가 없는 것, 꺼진 것 순이고 같은 묶음 안에서는 이름순(숫자는 수로)입니다. 탭에 들어올 때와 `r`에서만 작업 스레드에서 수집하며(속도는 개요의 1초 표본을 이름으로 이어 붙여 처음에는 `-`), 새로 수집하는 동안과 실패했을 때는 앞의 목록을 그대로 둡니다. 서버 패널에서는 그 서버의 것입니다. 창 안 키: 포트 탭처럼 이동, `/` 또는 글자로 이름·종류·주소 거르기, `r` 새로 수집, `f` 크기, `[` `]` 탭, Esc. **Enter**는 선택한 인터페이스의 값(IPv4, IPv6, MAC, 게이트웨이, DNS) 상자를 열고, 거기서 Enter가 그 값을 클립보드에 복사합니다(접두 길이 없이; Esc는 상자만 닫음). 낮은 창에서는 아래 설명을, 좁은 창에서는 종류·보내기·받기 순으로 숨깁니다. macOS는 `ifconfig`·`networksetup`·`route`·`scutil`·`netstat`, Linux는 `/sys/class/net`·`ip`(없으면 `ifconfig`)·`/proc/net`·`resolv.conf`, Windows는 `GetAdaptersAddresses`를 씁니다. Linux에 `ip`와 `ifconfig`가 모두 없으면 서버의 IPv4는 알 수 없다고 적습니다. 정책 라우팅과 VPN의 별도 경로 표는 보지 않고, 설정을 바꾸지 않으며, 바깥 서비스에 묻지 않습니다(공인 IP 등은 보이지 않음).
 
-System monitor pane (Alt+M, command palette): opens a btop-style tool window. The title shows the current tab as `[Overview]`; `[` and `]` go through the tabs (while a filter is being typed they are text). hdir remembers the last tab while it runs and starts on the overview. Opening another tool window or a log follow closes it, and `f` (size), Alt+M (close) and Esc (clear the filter, then close) work the same on every tab. A worker thread (`sysinfo`) samples every second and ends when the pane closes; the screen never waits. CPU load and network rates need two samples, so the first frame says `measuring…` instead of 0%.
+System monitor (Alt+M, command palette): a btop-style monitor in the other (not active) panel's place. It opens with the keys; Tab or the arrow towards the files goes to the file panel, and Tab or the arrow towards the monitor goes back. It goes on updating while you work in the files. From the files Alt+M goes to the monitor and `q` closes it first (press it again, or F10, to quit hdir). `f` switches between full screen and half. Under 80 columns or 20 rows, or with one panel, there is no room beside the files: it opens as a window over them and takes every key until closed. The info column and the quick view hide while it is open and come back afterwards. A panel shell it is opened over stays alive behind it.
+
+The title shows the current tab as `[Overview]`; `[` and `]` go through the tabs (while a filter is being typed they are text). hdir remembers the last tab while it runs and starts on the overview. Opening a tool window, a log follow or the panel shell closes it, and `f` (size), Alt+M (close) and Esc (clear the filter, then close) work the same on every tab. A worker thread (`sysinfo`) samples every second and ends when the pane closes; the screen never waits. CPU load and network rates need two samples, so the first frame says `measuring…` instead of 0%.
 
 - **Overview**: a total CPU bar and per-core bars (wrapping into columns when there are many), the load average (Unix), memory and swap (used/total), a used/total bar per mounted disk (as sysinfo lists them, without pseudo filesystems), summed network rx/tx rates (loopback left out) and per-interface rates, uptime, and the top 5 processes by CPU. In a half-width or short window the top lines show first and the rest is cut.
 - **Processes**: every process with PID, user, CPU%, memory (RSS) and command (the name when there is none). `c` CPU, `m` memory, `p` PID, `n` name sort, the same key again reverses, and the title row shows ▼▲. `>` and `<` step the sort key through CPU, memory, PID, name (`<` goes back) and `=` reverses the direction; the key and direction show as ▼▲ in the header. Every plain letter or digit (`q` included; `f` switches the size) is filter input by name or PID, so typing `nginx` just works (`/` starts it too; Enter keeps it, Esc clears); only the cursor keys of the vim preset (`j`, `k`, ...) keep moving. The cursor stays on its PID across refreshes. Enter moves the active panel to the process's working folder (macOS `lsof`, Linux `/proc/PID/cwd`; Windows only says so). F8 or Delete goes through the same safety path as the ports tab: a red two-button question where a bare Enter cancels, PID 0, 1 and hdir itself refused, the name re-checked right before the signal, and a worker thread.
@@ -719,11 +723,11 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·패키지·모니터·디스크 사용량·실패 기록)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록)
 
-여덟 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 예전처럼 반대편 패널 자리에 열고 Tab·←/→로 패널과 포커스를 오가는 동작은 없어졌습니다. 패널을 쓰려면 창을 닫으세요. 파일의 로그 따라가기(Shift+F3)와 빠른 보기는 지금도 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
+일곱 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 패널을 쓰려면 창을 닫으세요. 시스템 모니터(Alt+M), 파일의 로그 따라가기(Shift+F3), 셸 패널, 빠른 보기는 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·패키지·모니터·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·패키지·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
 - **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트·연결·네트워크, Git 목록, 실패 기록은 `/`로 거르기를 시작합니다. `f`는 크기 키이므로 `f`로 시작하는 이름은 `/`를 먼저 누릅니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
@@ -733,12 +737,12 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, packages, monitor, disk usage, failure log) lie over both panels and take every key until closed. They no longer sit in the other panel's place, and there is no Tab or ←/→ to move the focus to a panel: close the window. Following a file (Shift+F3) and quick view stay beside the panel; the Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log) lie over both panels and take every key until closed: close the window to use a panel. The system monitor (Alt+M), a followed file (Shift+F3), the panel shell and quick view stand beside the panel; the Docker and services logs open inside their window.
 
 - **Filtering** starts with `/` in Docker, services, packages, the monitor's processes, ports, connections and network, the Git lists and the failure log. `f` is the size key, so press `/` first for a name that starts with it.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: Git, scheduled jobs and Docker open full screen; services, packages, monitor, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
+- **Size**: Git, scheduled jobs and Docker open full screen; services, packages, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
 - **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
@@ -1043,7 +1047,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지모니터디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|

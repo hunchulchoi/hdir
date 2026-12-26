@@ -9,10 +9,16 @@ use crate::ports_view::{self, Outcome, Reply};
 use crate::toolwin::Kind;
 
 impl App {
-    /// Alt+M: the monitor over the panels (on the tab it had last), or close
-    /// it.
+    /// Alt+M: the monitor in the other panel's place (on the tab it had last),
+    /// with the keys. From the files beside it: go to it; from it: close it.
     pub(super) fn toggle_monitor(&mut self) {
         self.window_jump = None;
+        if self.tool_window().is_none()
+            && let Some(p) = self.monitor.as_mut()
+        {
+            p.focused = true;
+            return;
+        }
         if self.monitor.take().is_some() {
             return;
         }
@@ -39,10 +45,16 @@ impl App {
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {
+        let leaves = self.monitor_beside() && self.monitor_leave_key(&key);
         let Some(pane) = self.monitor.as_mut() else {
             return;
         };
+        // (a filter that was typed ends with it)
         let out = pane.key(key, &self.settings.keymap);
+        if leaves {
+            self.leave_monitor();
+            return;
+        }
         self.monitor_tab = pane.tab();
         match out {
             Outcome::Close => {
@@ -69,6 +81,69 @@ impl App {
         }
     }
 
+    /// Tab, and the arrow towards the files, where the pane has no use for it.
+    fn monitor_leave_key(&self, key: &KeyEvent) -> bool {
+        match self.settings.keymap.lookup(Context::Panel, key) {
+            Some(Action::SwitchPanel) => true,
+            Some(Action::FocusLeft) => self.active == 0 && !self.pane_typing(),
+            Some(Action::FocusRight) => self.active == 1 && !self.pane_typing(),
+            _ => false,
+        }
+    }
+
+    /// The keys go to the files; the monitor stays beside them.
+    pub(super) fn leave_monitor(&mut self) {
+        if let Some(p) = self.monitor.as_mut() {
+            p.focused = false;
+        }
+        // nor to a shell it stands over, once it is closed
+        self.leave_shell();
+    }
+
+    /// A key on the files with the monitor beside them: to it, or `q`, which
+    /// closes it first.
+    pub(super) fn monitor_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if !self.monitor_beside() || self.tool_window().is_some() {
+            return false;
+        }
+        let ctx = self.files_context();
+        if follow_view::closes_from_files(&self.settings.keymap, ctx, Context::Panel, key) {
+            self.monitor = None;
+            self.window_jump = None;
+            self.closed_from_files(key);
+            return true;
+        }
+        let goes = self.towards_side(ctx, key);
+        if goes && let Some(p) = self.monitor.as_mut() {
+            p.focused = true;
+        }
+        goes
+    }
+
+    pub(super) fn draw_monitor_beside(&mut self, frame: &mut Frame) {
+        let area = ui::follow_area(self.mode, frame.area(), self.active);
+        // the box and the leading space are not for the hint
+        let width = usize::from(area.width.saturating_sub(3));
+        let Some(tab) = self.monitor.as_ref().map(MonitorPane::tab) else {
+            return;
+        };
+        let hint = if self.monitor_takes_keys() {
+            let km = &self.settings.keymap;
+            let to_files = km.keys_for(Context::Panel, Action::SwitchPanel);
+            let to_files = to_files.first().map(ToString::to_string);
+            monitor_view::hint(width, tab, to_files.as_deref())
+        } else {
+            let to = crate::i18n::t("모니터로", "to the monitor");
+            self.side_hint(Context::Panel, to, width)
+        };
+        crate::dialog::clear(frame, area);
+        if let Some(p) = self.monitor.as_mut() {
+            monitor_view::render(frame, area, p, &self.theme, &hint);
+        }
+        let label = crate::i18n::t("모니터", "Monitor");
+        ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
+    }
+
     /// The two-button question before a process is asked to end: a bare
     /// Enter cancels.
     pub(super) fn ask_kill(&mut self, pid: u32, name: &str, port: Option<u16>) {
@@ -88,6 +163,16 @@ impl App {
             },
             signal.to_string(),
         ];
+        // (the files beside it may be on another computer by now)
+        let msg = match self.monitor.as_ref().and_then(|p| p.host()) {
+            Some(host) => {
+                let host = crate::compare_view::sanitize(host);
+                let mut msg = msg;
+                msg.insert(1, crate::tr!("서버 {host}", "Server {host}"));
+                msg
+            }
+            None => msg,
+        };
         self.status = None;
         let dialog = Dialog::danger_choice(
             crate::i18n::t("프로세스 종료", "End process"),
@@ -159,7 +244,13 @@ impl App {
     /// in an archive or in the trash view is left as it is: moving it would
     /// take it off its place.
     pub(super) fn go_to_process_dir(&mut self, idx: usize, dir: PathBuf) {
-        let why = if self.panels[idx].location.is_remote() {
+        let of_a_server = self.monitor.as_ref().is_some_and(|p| p.host().is_some());
+        let why = if of_a_server && !self.panels[idx].location.is_remote() {
+            Some(crate::i18n::t(
+                "서버의 폴더라 이 컴퓨터의 패널에서 열지 않음",
+                "A folder of the server: not opened in a panel of this computer",
+            ))
+        } else if self.panels[idx].location.is_remote() {
             Some(crate::i18n::t(
                 "이 패널은 서버에 있어 이동하지 않음",
                 "This panel is on a server: not moved",

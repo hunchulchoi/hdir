@@ -276,6 +276,10 @@ fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
 fn toolwin_table_has_no_panel_focus_keys() {
     with_lang(Lang::Ko, || {
         for kind in Kind::ALL {
+            // it stands beside the files (`monitor_tests::beside`)
+            if kind == Kind::Monitor {
+                continue;
+            }
             let mut e = open_at(kind, 120, 40);
             let before = (e.app.active, e.app.panels[0].cursor, e.app.panels[1].cursor);
             for key in [

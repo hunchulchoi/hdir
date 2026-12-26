@@ -832,6 +832,87 @@ fn a_found_list_is_not_left_for_the_shells_folder() {
     assert_eq!(seen.take_sent(), "");
 }
 
+/// The shell prints something and its folder is looked at.
+fn settle(app: &mut App, seen: &Seen) {
+    seen.says("$ ");
+    app.tick();
+    advance(1000);
+    app.tick();
+}
+
+#[test]
+fn following_leaves_a_found_list_and_a_panel_that_is_there() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    app.settings.panel_follows_shell = true;
+    let left = app.panels[0].cwd.clone();
+    let right = app.panels[1].cwd.clone();
+    let shell_in = |dir: &Path| *seen.folder.lock().unwrap() = Some(dir.to_path_buf());
+    shell_in(&right);
+    settle(&mut app, &seen);
+    // to where the panel is: it keeps its marks
+    app.panels[0].selected = [OsString::from("a.txt")].into();
+    shell_in(&left);
+    settle(&mut app, &seen);
+    assert!(app.place_wanted.is_none() && app.panels[0].loading.is_none());
+    assert_eq!(app.panels[0].selected.len(), 1);
+    let list = crate::feed::ListSession::new(left.clone(), "a".into(), false, None);
+    app.panels[0].location = Location::List(Arc::new(list));
+    shell_in(&right);
+    settle(&mut app, &seen);
+    assert!(app.place_wanted.is_none() && app.panels[0].is_list());
+}
+
+#[test]
+fn a_move_while_the_panel_is_on_its_way_is_followed_afterwards() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    app.settings.panel_follows_shell = true;
+    let left = app.panels[0].cwd.clone();
+    let right = app.panels[1].cwd.clone();
+    *seen.folder.lock().unwrap() = Some(left.clone());
+    settle(&mut app, &seen);
+    // the folder before is still being read when the shell goes on
+    let _ = app.panels[0].begin_change_dir(9_999, left.clone(), None, LoadKind::Enter);
+    *seen.folder.lock().unwrap() = Some(right.clone());
+    settle(&mut app, &seen);
+    assert!(app.place_wanted.is_none(), "one after the other");
+    app.panels[0].loading = None;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !crate::platform::same_dir(&app.panels[0].cwd, &right) {
+        assert!(Instant::now() < end, "never followed");
+        advance(200);
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_folder_chosen_while_another_is_checked_wins() {
+    let (_tmp, mut app, _seen, _) = app_of(120, 30);
+    let left = app.panels[0].cwd.clone();
+    let right = app.panels[1].cwd.clone();
+    let checked = |app: &App| PlaceChoice {
+        panel: 0,
+        remote: false,
+        generation: app.connect_gen,
+        from: (left.clone(), None),
+        dir: right.clone(),
+    };
+    // a re-read of the folder it is in is no choice
+    app.place_wanted = Some(checked(&app));
+    let _ = app.panels[0].begin_change_dir(9_998, left.clone(), None, LoadKind::Reload);
+    app.apply_place_answer((right.clone(), true));
+    assert_eq!(app.panels[0].loading.as_ref().unwrap().dir, right);
+    let other = left.parent().unwrap().to_path_buf();
+    app.panels[0].loading = None;
+    app.place_wanted = Some(checked(&app));
+    let _ = app.panels[0].begin_change_dir(9_999, other.clone(), None, LoadKind::Enter);
+    app.apply_place_answer((right.clone(), true));
+    assert_eq!(app.panels[0].loading.as_ref().unwrap().dir, other);
+    assert!(app.place_wanted.is_none());
+}
+
 #[test]
 fn going_to_the_folder_it_is_in_leaves_the_panel_alone() {
     let (_tmp, mut app, seen, _) = app_of(120, 30);

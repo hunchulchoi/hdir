@@ -85,6 +85,8 @@ pub struct MonitorPane {
     page: usize,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
+    /// It has the keys; else the files beside it have them.
+    pub focused: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
     /// The last sample was an error and the data on screen is the one
@@ -190,6 +192,7 @@ impl MonitorPane {
             top: 0,
             page: 10,
             full: false,
+            focused: true,
             host: None,
             stale_error: None,
             _guard: None,
@@ -598,12 +601,14 @@ fn lookup(key: &KeyEvent, km: &Keymap) -> Option<Action> {
 /// The key hint for the footer, from the live keymap: spelled out where it
 /// fits in `width` columns, else closer together, then with the least
 /// useful items left out.
-pub fn hint(width: usize, tab: Tab) -> String {
+/// `beside`: the pane stands beside the files, which Tab goes to.
+/// `to_files`: the key that goes to the files, when it stands beside them.
+pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
     let view = ("f".to_string(), t("전체", "full"));
     let close = ("Esc".to_string(), t("닫기", "close"));
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
     // most important first
-    let items: Vec<(String, &str)> = match tab {
+    let mut items: Vec<(String, &str)> = match tab {
         Tab::Overview => vec![close, tabs, view],
         Tab::Processes => vec![
             close,
@@ -632,11 +637,15 @@ pub fn hint(width: usize, tab: Tab) -> String {
             ("r".into(), t("새로고침", "refresh")),
         ],
     };
+    if let Some(key) = to_files {
+        items.insert(1, (key.to_string(), t("파일", "files")));
+    }
     // screen order: the keys of the tab first, how to leave last
     let join = |n: usize, sep: &str, glue: &str| {
         let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
         shown.sort_by_key(|(k, _)| match k.as_str() {
-            "Esc" => 2,
+            "Esc" => 3,
+            k if Some(k) == to_files => 2,
             "[ ]" => 1,
             _ => 0,
         });
@@ -892,8 +901,13 @@ fn proc_line(p: Option<&ProcSnap>, measured: bool, marks: [&str; 5], w: usize) -
             marks[4].into(),
         ),
     };
-    let text = format!(" {pid:>7} {} {cpu:>6} {mem:>9} {cmd}", fit_width(&user, 9));
-    fit_width(&text, w)
+    // (in half of a small screen the user would leave no room for the name)
+    let user = if w < 50 {
+        String::new()
+    } else {
+        format!(" {}", fit_width(&user, 9))
+    };
+    fit_width(&format!(" {pid:>7}{user} {cpu:>6} {mem:>9} {cmd}"), w)
 }
 
 fn title_text(pane: &MonitorPane, width: usize) -> String {
@@ -956,10 +970,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let border_style = Style::default()
-        .fg(theme.border_active)
-        .bg(theme.preview_bg)
-        .add_modifier(Modifier::BOLD);
+    let border_style = if pane.focused {
+        base.fg(theme.border_active).add_modifier(Modifier::BOLD)
+    } else {
+        base.fg(theme.border)
+    };
     let title = title_text(pane, usize::from(area.width).saturating_sub(2));
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1293,7 +1308,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            let hint = hint(usize::from(w), pane.tab());
+            let hint = hint(usize::from(w), pane.tab(), None);
             render(f, area, pane, &th(), &hint);
         })
         .unwrap();
@@ -2041,19 +2056,19 @@ mod tests {
     fn the_hint_names_the_keys_of_the_tab_and_fits_its_width() {
         for tab in Tab::ALL {
             for w in [10, 30, 60, 120] {
-                let h = hint(w, tab);
+                let h = hint(w, tab, (w % 4 == 0).then_some("Tab"));
                 assert!(h.width() <= w, "{tab:?} {w}: {h}");
             }
         }
-        let p = hint(200, Tab::Processes);
+        let p = hint(200, Tab::Processes, None);
         assert!(
             p.contains("F8") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
         assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
-        let o = hint(200, Tab::Overview);
+        let o = hint(200, Tab::Overview, None);
         assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
-        assert!(hint(200, Tab::Ports).contains("[ ]"));
+        assert!(hint(200, Tab::Ports, None).contains("[ ]"));
     }
 
     struct Fake(Arc<AtomicUsize>);
@@ -2322,12 +2337,12 @@ mod tests {
             (crate::i18n::Lang::En, ["filter", "values", "refresh"]),
         ] {
             crate::i18n::with_lang(lang, || {
-                let h = hint(120, Tab::Network);
+                let h = hint(120, Tab::Network, None);
                 for w in want {
                     assert!(h.contains(w), "{w}: {h}");
                 }
                 assert!(!h.contains("!/F8"), "{h}");
-                assert!(hint(20, Tab::Network).width() <= 20);
+                assert!(hint(20, Tab::Network, None).width() <= 20);
             });
         }
     }
