@@ -820,7 +820,7 @@ fn system_runner_env(timeout: Duration, envs: Vec<(OsString, OsString)>) -> Runn
 /// `name` (plus each of `exts`) in the absolute folders of `path`; a
 /// relative folder (the current one) is never searched.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn find_in_path(name: &str, path: &OsStr, exts: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str, path: &OsStr, exts: &[&str]) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|d| d.is_absolute())
         .find_map(|d| {

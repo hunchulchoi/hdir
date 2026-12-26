@@ -29,6 +29,44 @@ pub fn local_argv(shell: &OsStr, os: TargetOs) -> Vec<OsString> {
     v
 }
 
+/// PowerShell's own `cd` does not move its process, so nobody else can tell
+/// where it is: its prompt says so (as Windows Terminal's guide has it), in
+/// front of what the person's own prompt gives. That one is called first: it
+/// may look at how the last command ended. Where it gives nothing, `PS>` is
+/// what PowerShell itself puts there. (No double quotes in here: they would
+/// have to survive the command line.)
+const TELLS_FOLDER: &str = "$global:HdirPrompt = $function:prompt; \
+function global:prompt { \
+$p = @(& $global:HdirPrompt) -join ''; \
+if (-not $p) { $p = 'PS>' }; \
+$at = $ExecutionContext.SessionState.Path.CurrentLocation; \
+if ($at.Provider.Name -eq 'FileSystem') { \
+'{0}]9;9;{1}{2}{3}' -f [char]27, $at.ProviderPath, [char]7, $p \
+} else { $p } }";
+
+/// As [`local_argv`], for the shell in a panel.
+pub fn panel_argv(shell: &OsStr, os: TargetOs) -> Vec<OsString> {
+    let mut v = local_argv(shell, os);
+    if os == TargetOs::Windows && shell_kind(shell) == ShellKind::PowerShell {
+        // (after the person's own settings are read)
+        v.extend(["-NoExit", "-Command", TELLS_FOLDER].map(OsString::from));
+    }
+    v
+}
+
+/// The line that goes to the folder `word`, quoted for `shell` already.
+pub fn cd_line(shell: &OsStr, word: &str) -> String {
+    match shell_kind(shell) {
+        // else `[1]` in a name is a pattern
+        ShellKind::PowerShell if word.contains(['[', ']', '*', '?', '`']) => {
+            format!("Set-Location -LiteralPath {word}")
+        }
+        // else another drive is only remembered
+        ShellKind::Cmd => format!("cd /d {word}"),
+        _ => format!("cd {word}"),
+    }
+}
+
 /// A shell known to take `-i` and `-l` together.
 fn takes_flags(shell: &OsStr) -> bool {
     let name = shell.to_string_lossy().to_ascii_lowercase();
@@ -103,6 +141,38 @@ mod tests {
             assert_eq!(argv(shell, TargetOs::Linux), [shell, "-i"], "{shell}");
             assert_eq!(argv(shell, TargetOs::Mac), [shell, "-l", "-i"], "{shell}");
         }
+    }
+
+    #[test]
+    fn powershell_in_a_panel_tells_where_it_is_after_its_own_settings() {
+        for shell in ["pwsh", "C:\\Windows\\powershell.exe"] {
+            let v = panel_argv(OsStr::new(shell), TargetOs::Windows);
+            assert_eq!(v[..4], [shell, "-NoLogo", "-NoExit", "-Command"]);
+            assert_eq!(v.len(), 5);
+            let script = v[4].to_str().unwrap();
+            assert!(!script.contains(['"', '\n']) && !script.contains("-NoProfile"));
+        }
+        for (shell, os) in [
+            ("cmd.exe", TargetOs::Windows),
+            ("bash.exe", TargetOs::Windows),
+            ("pwsh", TargetOs::Mac),
+            ("/bin/zsh", TargetOs::Mac),
+        ] {
+            let shell = OsStr::new(shell);
+            assert_eq!(panel_argv(shell, os), local_argv(shell, os));
+        }
+    }
+
+    #[test]
+    fn going_to_a_folder_is_written_as_the_shell_needs_it() {
+        let of = |shell: &str, word: &str| cd_line(OsStr::new(shell), word);
+        assert_eq!(of("/bin/zsh", "'/a [1]'"), "cd '/a [1]'");
+        assert_eq!(of("pwsh", "'D:\\a b'"), "cd 'D:\\a b'");
+        assert_eq!(
+            of("pwsh", "'D:\\a [1]'"),
+            "Set-Location -LiteralPath 'D:\\a [1]'"
+        );
+        assert_eq!(of("cmd.exe", "\"D:\\a b\""), "cd /d \"D:\\a b\"");
     }
 
     #[test]

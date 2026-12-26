@@ -222,7 +222,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 | `\` `g` | 패널을 셸이 있는 폴더로 |
 | `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
 
-- 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste. zsh, fish, 새 bash) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다. 구분하지 못하면(macOS의 `/bin/bash`·`sh` 등) 터미널에서처럼 줄마다 실행됩니다.
+- 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste. zsh, fish, 새 bash) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다. 구분하지 못하면(macOS의 `/bin/bash`·`sh`, Windows의 PowerShell·cmd 등) 터미널에서처럼 줄마다 실행됩니다.
 - 화면이 좁아 패널이 하나만 보일 때는 셸이 화면 전체를 쓰고, `\` Tab으로 파일 패널과 번갈아 봅니다.
 - 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
 - 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
@@ -234,8 +234,9 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
   - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
   - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
-- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. 서버 패널은 묻지 않고 되는 로그인일 때 열립니다.
-- 아직 안 되는 곳: Windows, 휴지통·압축 파일·찾기 목록.
+- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. 서버 패널은 묻지 않고 되는 로그인일 때 열립니다.
+- **Windows**에서는 `pwsh`(없으면 `powershell`)가 프로필까지 읽고 열립니다(Windows 10 1809부터). `\` `g`와 `panel_follows_shell`이 셸의 폴더를 알 수 있게, 프로필을 읽은 뒤 프롬프트 앞에 폴더를 알리는 보이지 않는 표시(OSC 9;9)를 붙입니다. 세션에서 프롬프트를 새로 정의하면 폴더를 모르게 되고, 그때 `\` `n`은 전체 경로를 넣습니다. "프로그램이 돌고 있음"은 셸이 띄운 콘솔 프로그램이 있는지로 봅니다(메모장 같은 창 프로그램은 세지 않음).
+- 안 되는 곳: 휴지통·압축 파일·찾기 목록.
 
 ### A shell in the panel
 
@@ -255,7 +256,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `\` `g` | The panel goes to the shell's folder |
 | `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
 
-- A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste (zsh, fish, a recent bash), several lines go in as one piece and are not run at once. Where it does not (`/bin/bash` and `sh` on macOS), each line runs, as in any terminal.
+- A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste (zsh, fish, a recent bash), several lines go in as one piece and are not run at once. Where it does not (`/bin/bash` and `sh` on macOS, PowerShell and cmd on Windows), each line runs, as in any terminal.
 - With room for one panel only, the shell takes the whole screen and `\` Tab changes between it and the files.
 - While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
 - It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
@@ -267,8 +268,9 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - On a **server panel** `\` `;` opens your login shell on that server, in the panel's folder, over the connection there is. The shell of this computer and one for each server live side by side, and one of them is on screen: `\` `;` calls the shell of the place the active panel is in, `\` Tab goes to the one you see.
   - `\` `n` `c` `g` work while the active panel is on that server. What runs in the shell is asked of the server, so they may take a moment; where the server does not tell, nothing is done and you are told.
   - When the connection breaks, the last screen stays and hdir says so. What ran in the shell ends once the server notices, which may take a while; use tmux or `nohup` there to keep it.
-- The `hdir-gui` window has it too. Cmd+V pastes (on Linux Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. On a server panel it opens where the login asks nothing.
-- Not yet: on Windows; not in the trash, an archive or a list of found files.
+- The `hdir-gui` window has it too. Cmd+V pastes (on Linux and Windows Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. On a server panel it opens where the login asks nothing.
+- On **Windows** `pwsh` (or `powershell`) opens with your profile (Windows 10 1809 or later). So that `\` `g` and `panel_follows_shell` know its folder, hdir puts an invisible mark that tells it (OSC 9;9) in front of your prompt once the profile is read. If you define another prompt in the session the folder is no longer known, and `\` `n` types whole paths. A program is running when the shell started one that uses the console (one with windows, such as Notepad, does not count).
+- Not in the trash, an archive or a list of found files.
 
 ## 기본 키 (`mdir` 프리셋)
 

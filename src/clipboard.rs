@@ -214,7 +214,7 @@ pub fn os_command(
 }
 
 /// The command that writes what is on the clipboard to stdout, where `copy`
-/// (see [`os_command`]) puts it there. None on Windows yet.
+/// (see [`os_command`]) puts it there. None on Windows: `read_system`.
 pub fn read_command(copy: &OsCommand) -> Option<OsCommand> {
     let (program, args): (_, &'static [&'static str]) = match copy.program {
         "pbcopy" => ("pbpaste", &[]),
@@ -228,6 +228,64 @@ pub fn read_command(copy: &OsCommand) -> Option<OsCommand> {
         args,
         ..copy.clone()
     })
+}
+
+/// The text on Windows' clipboard. Blocks up to `timeout` while another
+/// program has it open.
+#[cfg(windows)]
+pub fn read_system(timeout: Duration) -> Result<String, String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const UNICODE_TEXT: u32 = 13;
+
+    let failed = || std::io::Error::last_os_error().to_string();
+    let until = std::time::Instant::now() + timeout;
+    // SAFETY: no window has to be named to read
+    while unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        if std::time::Instant::now() >= until {
+            return Err(failed());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the clipboard is open, and closed only behind the last use of
+    // what is in it; no more is read than the block holds
+    let text = unsafe {
+        let data = GetClipboardData(UNICODE_TEXT);
+        let start = if data.is_null() {
+            std::ptr::null_mut()
+        } else {
+            GlobalLock(data)
+        };
+        if start.is_null() {
+            None
+        } else {
+            let units = (GlobalSize(data) / 2).min(MAX_READ + 1);
+            let text = std::slice::from_raw_parts(start.cast::<u16>(), units).to_vec();
+            GlobalUnlock(data);
+            Some(text)
+        }
+    };
+    // SAFETY: this thread opened it
+    unsafe { CloseClipboard() };
+    // (no text on it, as with a picture: nothing to paste)
+    text.map_or(Ok(String::new()), |t| text_from_units(&t))
+}
+
+/// UTF-16 up to the zero that ends it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn text_from_units(units: &[u16]) -> Result<String, String> {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..end]);
+    if end > MAX_READ || text.len() > MAX_READ {
+        return Err(too_much());
+    }
+    Ok(text)
+}
+
+fn too_much() -> String {
+    crate::i18n::t("클립보드의 글이 너무 큼", "Too much text on the clipboard").into()
 }
 
 /// The most text taken from the clipboard at once.
@@ -266,9 +324,7 @@ pub fn read(cmd: &OsCommand, timeout: Duration) -> Result<String, String> {
         .map_err(|_| failed(&"timeout"))?
         .map_err(|e| failed(&e))?;
     if text.len() > MAX_READ {
-        return Err(
-            crate::i18n::t("클립보드의 글이 너무 큼", "Too much text on the clipboard").into(),
-        );
+        return Err(too_much());
     }
     String::from_utf8(text).map_err(|_| {
         crate::i18n::t(
@@ -614,6 +670,18 @@ mod tests {
             Some(("xsel", "--clipboard --output".into(), none))
         );
         assert_eq!(of(Platform::Windows, false, false, "clip.exe"), None);
+    }
+
+    #[test]
+    fn the_text_of_windows_ends_at_its_zero() {
+        let of = |s: &str| text_from_units(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(of("한글\r\n😀\0rest").as_deref(), Ok("한글\r\n😀"));
+        assert_eq!(of("no end").as_deref(), Ok("no end"));
+        assert_eq!(of("").as_deref(), Ok(""));
+        assert_eq!(text_from_units(&[0xD800, 0]).as_deref(), Ok("\u{fffd}"));
+        assert!(of(&"a".repeat(MAX_READ)).is_ok());
+        assert!(of(&"a".repeat(MAX_READ + 1)).is_err());
+        assert!(of(&"한".repeat(MAX_READ / 2)).is_err(), "counted as UTF-8");
     }
 
     #[cfg(unix)]

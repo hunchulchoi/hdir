@@ -8,13 +8,14 @@
 use std::ffi::OsString;
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use super::keys;
+use super::{keys, win};
 
 /// Lines kept above the screen.
 pub const SCROLLBACK: usize = 2000;
@@ -54,6 +55,8 @@ pub struct Report {
 struct Events {
     replies: Vec<u8>,
     folder: Option<Folder>,
+    /// What a shell on Windows told last (see [`super::win`]).
+    told: Option<PathBuf>,
     /// The first one, readable or not: what comes later may be from any
     /// program.
     report: Option<Option<Report>>,
@@ -87,6 +90,11 @@ impl vt100::Callbacks for Events {
             // the parser splits at every `;`, a path may hold them. One that
             // cannot be read: it is not in the last one any more either
             self.folder = parse_folder(&rest.join(&b';'));
+        }
+        if let [b"9", b"9", rest @ ..] = params {
+            let path = rest.join(&b';');
+            let whole = path.len() <= MAX_FOLDER - 2;
+            self.told = win::told_folder(&path).filter(|_| whole);
         }
         if let [b"7337", b"hdir", pid, shell @ ..] = params
             && self.report.is_none()
@@ -211,6 +219,17 @@ impl Screen {
 
     pub fn folder(&self) -> Option<&Folder> {
         self.parser.callbacks().folder.as_ref()
+    }
+
+    /// The folder a shell on Windows told with its last prompt.
+    pub fn told_folder(&self) -> Option<&Path> {
+        self.parser.callbacks().told.as_deref()
+    }
+
+    /// A command is on its way: where the shell is after it is not known
+    /// until it tells again.
+    pub fn forget_told_folder(&mut self) {
+        self.parser.callbacks_mut().told = None;
     }
 
     /// Whether the bell rang since the last call.
@@ -716,6 +735,28 @@ mod tests {
             "a".repeat(5000)
         );
         assert!(screen(2, 20, long.as_bytes()).folder().is_none());
+    }
+
+    #[test]
+    fn a_shell_on_windows_tells_its_folder_until_the_next_command() {
+        let told = |s: &Screen| s.told_folder().map(|p| p.to_string_lossy().into_owned());
+        let mut s = screen(2, 20, "\x1b]9;9;C:\\작업;1\x07PS> ".as_bytes());
+        assert_eq!(told(&s).as_deref(), Some("C:\\작업;1"));
+        assert_eq!(s.text().trim(), "PS>");
+        assert!(s.folder().is_none(), "nothing for a server's shell");
+        s.forget_told_folder();
+        assert_eq!(told(&s), None);
+        s.process(b"\x1b]9;9;\"D:\\x\"\x1b\\");
+        assert_eq!(told(&s).as_deref(), Some("D:\\x"));
+        // progress and notes of other programs, and what cannot be believed
+        s.process(b"\x1b]9;4;1;50\x07\x1b]9;hello\x07");
+        assert_eq!(told(&s).as_deref(), Some("D:\\x"));
+        s.process(b"\x1b]9;9;\\\\host\\share\x07");
+        assert_eq!(told(&s), None, "nor the one before it");
+        for n in 1000..1100 {
+            s.process(format!("\x1b]9;9;C:\\{}\x07", "a".repeat(n)).as_bytes());
+            assert!(told(&s).is_none_or(|p| p.len() == n + 3), "{n}");
+        }
     }
 
     #[test]
