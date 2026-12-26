@@ -4,6 +4,8 @@ use winit::event::{ElementState, Ime, Modifiers};
 use winit::keyboard::{Key, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey};
 
 use super::input::{GuiKey, GuiMods, KeyState};
+use super::syllable::Plain;
+use crate::hangul;
 
 pub fn gui_key(key: &Key) -> GuiKey {
     match key {
@@ -185,6 +187,29 @@ pub fn is_paste(key: &Key, physical: PhysicalKey, cmd: bool, mods: GuiMods, mac:
     v && held == (false, true, true, false) || insert && held == (false, false, true, false)
 }
 
+/// What a key pressed where text is typed is to a syllable that is not
+/// finished yet.
+pub fn plain_key(key: &Key, cmd: bool, mods: GuiMods) -> Plain {
+    use NamedKey as N;
+    let chord = cmd || mods.ctrl || mods.alt;
+    match key {
+        Key::Character(s) if !chord => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if hangul::latin(c).is_some() => {
+                    Plain::Jamo(hangul::compatibility(c))
+                }
+                _ => Plain::Other,
+            }
+        }
+        Key::Named(N::Backspace) if !chord => Plain::Backspace,
+        Key::Named(
+            N::Shift | N::Control | N::Alt | N::AltGraph | N::Super | N::Meta | N::Fn | N::CapsLock,
+        ) => Plain::Modifier,
+        _ => Plain::Other,
+    }
+}
+
 /// Which Option winit takes the symbols and dead keys away from, giving the
 /// key on the keyboard instead: the one that is Alt (see [`held_mods`]).
 #[cfg(target_os = "macos")]
@@ -320,6 +345,29 @@ mod tests {
         Event, KeyCode as CtCode, KeyEvent, KeyEventKind, KeyModifiers,
     };
     use winit::keyboard::KeyCode;
+
+    #[test]
+    fn a_plain_hangul_letter_is_part_of_a_syllable_and_a_chord_is_not() {
+        let of = |key: Key, mods: GuiMods| plain_key(&key, false, mods);
+        let ch = |s: &str| Key::Character(s.into());
+        let none = GuiMods::default();
+        let (mut shift, mut ctrl, mut alt) = (none, none, none);
+        (shift.shift, ctrl.ctrl, alt.alt) = (true, true, true);
+        assert_eq!(of(ch("ㅎ"), none), Plain::Jamo('ㅎ'));
+        assert_eq!(of(ch("ㄲ"), shift), Plain::Jamo('ㄲ'));
+        assert_eq!(of(ch("\u{1112}"), none), Plain::Jamo('ㅎ'));
+        for key in [ch("a"), ch(" "), ch("한"), ch("ㅎㅏ"), Key::Dead(None)] {
+            assert_eq!(of(key.clone(), none), Plain::Other, "{key:?}");
+        }
+        for key in [ch("ㅎ"), Key::Named(NamedKey::Backspace)] {
+            assert_eq!(of(key.clone(), ctrl), Plain::Other, "{key:?}");
+            assert_eq!(of(key.clone(), alt), Plain::Other, "{key:?}");
+            assert_eq!(plain_key(&key, true, none), Plain::Other, "{key:?}");
+        }
+        assert_eq!(of(Key::Named(NamedKey::Backspace), none), Plain::Backspace);
+        assert_eq!(of(Key::Named(NamedKey::Shift), shift), Plain::Modifier);
+        assert_eq!(of(Key::Named(NamedKey::Enter), none), Plain::Other);
+    }
 
     #[test]
     fn characters_keep_korean_text() {

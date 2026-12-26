@@ -30,6 +30,7 @@ use super::input;
 use super::macos_menu::MenuQuit;
 use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
+use super::syllable::Loose;
 use super::winit_keys;
 use crate::term;
 
@@ -100,6 +101,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         redraws: Redraws::new(),
         mods: Modifiers::default(),
         ime: winit_keys::ImeGate::default(),
+        loose: Loose::default(),
         dumped: false,
         #[cfg(target_os = "macos")]
         menu_quit: None,
@@ -218,6 +220,8 @@ struct Gui<'a> {
     redraws: Redraws,
     mods: Modifiers,
     ime: winit_keys::ImeGate,
+    /// The letter the input method left out (macOS).
+    loose: Loose,
     dumped: bool,
     /// Cmd+Q and the application menu's Quit.
     #[cfg(target_os = "macos")]
@@ -325,6 +329,29 @@ impl Gui<'_> {
         {
             w.set_ime_allowed(allowed);
         }
+        // like what the input method had begun: not an answer to a question
+        if !text && !self.loose.take().is_empty() {
+            self.show_made("");
+        }
+    }
+
+    /// Shows what the input method has `made` so far where the cursor is.
+    fn show_made(&mut self, made: &str) {
+        let shown = self.loose.shown(made);
+        if let Some(t) = self.terminal.as_mut()
+            && t.backend_mut().set_preedit(&shown)
+        {
+            self.redraws.changed();
+        }
+    }
+
+    /// Types what is kept of a syllable (see [`crate::gui::syllable`]).
+    fn finish_syllable(&mut self) {
+        let done = self.loose.take();
+        if !done.is_empty() {
+            self.feed(input::ime_commit_events(&done));
+            self.show_made("");
+        }
     }
 
     fn handle(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -366,6 +393,7 @@ impl Gui<'_> {
             // a modifier let go while another window had the focus is never
             // reported: the list must not stay for it
             WindowEvent::Focused(false) => {
+                self.finish_syllable();
                 let old = self.held();
                 self.mods = Modifiers::default();
                 self.gate_ime();
@@ -394,6 +422,22 @@ impl Gui<'_> {
                     return;
                 }
                 let state = winit_keys::key_state(event.state, event.repeat);
+                if cfg!(target_os = "macos")
+                    && state != input::KeyState::Released
+                    && self.session.app().is_some_and(|app| app.takes_text())
+                {
+                    let cmd = self.mods.state().super_key();
+                    let plain = winit_keys::plain_key(&event.logical_key, cmd, mods);
+                    let (done, kept) = self.loose.key(plain);
+                    // (else the input method may be composing: Shift is held)
+                    if kept || !done.is_empty() {
+                        self.feed(input::ime_commit_events(&done));
+                        self.show_made("");
+                    }
+                    if kept {
+                        return;
+                    }
+                }
                 if state != input::KeyState::Released
                     && winit_keys::is_paste(
                         &event.logical_key,
@@ -444,16 +488,13 @@ impl Gui<'_> {
                     Ime::Preedit(text, _) => text.as_str(),
                     _ => "",
                 };
-                if let Some(t) = self.terminal.as_mut()
-                    && t.backend_mut().set_preedit(made)
-                {
-                    self.redraws.changed();
-                }
-                if let Ime::Commit(text) = ime
+                if let Ime::Commit(text) = &ime
                     && self.redraws.accepts_input()
                 {
-                    self.feed(input::ime_commit_events(&text));
+                    let done = self.loose.commit(text);
+                    self.feed(input::ime_commit_events(&done));
                 }
+                self.show_made(made);
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
