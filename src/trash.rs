@@ -499,6 +499,15 @@ impl Watch {
         self.cut.load(Ordering::SeqCst)
     }
 
+    /// For the end of what is told: the box of a Finder that was cut off is
+    /// still open. One that answered has none.
+    pub fn box_note(&self) -> String {
+        match self.is_cut() {
+            true => format!(" · {}", finder_box_msg()),
+            false => String::new(),
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }

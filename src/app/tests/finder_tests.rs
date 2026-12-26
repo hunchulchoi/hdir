@@ -477,6 +477,8 @@ fn a_cancel_of_a_delete_lets_a_quick_call_answer_although_one_was_slow() {
     done(&mut app);
     assert_eq!(trash.calls.load(Ordering::SeqCst), 2, "started after it");
     assert_eq!(left(&tmp), [false, true]);
+    // it answered: no box of its own is left to close
+    assert_eq!(app.status.as_deref(), Some("휴지통: 1개, 취소함 1개"));
 }
 
 /// Without this the Finder would go on after hdir is gone, with what hdir

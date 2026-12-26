@@ -64,8 +64,8 @@ impl FinderWait {
 pub(super) struct FinderEnd {
     /// Some of it may not have been started.
     pub(super) cancelled: bool,
-    /// The Finder was cut off: a box of its own may still be open.
-    pub(super) cut: bool,
+    /// What to add when the Finder was cut off.
+    pub(super) box_note: String,
 }
 
 /// A delete that runs.
@@ -162,7 +162,7 @@ impl App {
         let watch = self.finder.take().map(|r| r.wait.watch);
         FinderEnd {
             cancelled: watch.as_ref().is_some_and(|w| w.cancelled()),
-            cut: watch.is_some_and(|w| w.is_cut()),
+            box_note: watch.map(|w| w.box_note()).unwrap_or_default(),
         }
     }
 }

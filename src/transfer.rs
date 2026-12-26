@@ -4219,10 +4219,10 @@ fn delete_local_source(
     match delete_source(spec, name, ctl.finder()) {
         Ok(()) => Step::Done,
         Err(e) if e == crate::trash::finder_cancelled_msg() => Step::Partial(crate::tr!(
-            "복사는 끝났고 원본은 그대로 둠({e}): {} · {}",
-            "Copied, and the source stays ({e}): {} · {}",
+            "복사는 끝났고 원본은 그대로 둠({e}): {}{}",
+            "Copied, and the source stays ({e}): {}{}",
             lossy(name),
-            crate::trash::finder_box_msg()
+            ctl.finder().box_note()
         )),
         Err(e) => Step::Partial(crate::tr!(
             "원본을 지우지 못함: {} ({e})",
@@ -8833,8 +8833,8 @@ mod tests {
     /// The Finder does not answer and the user cancels (HDIR-410).
     #[test]
     fn moving_up_keeps_the_source_that_the_finder_was_not_waited_for() {
-        /// Asks for ever, until it is cancelled.
-        struct Silent(AtomicBool);
+        /// Asks until it is cancelled, or cut off.
+        struct Silent(AtomicBool, bool);
         impl TrashBackend for Silent {
             fn delete(&self, _: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
                 panic!("nobody could cancel this")
@@ -8846,7 +8846,10 @@ mod tests {
                 watch: &crate::trash::Watch,
             ) -> Vec<(PathBuf, Result<(), String>)> {
                 // (the user's part of it)
-                watch.cancel();
+                match self.1 {
+                    true => watch.cut(),
+                    false => watch.cancel(),
+                }
                 self.0.store(watch.cancelled(), Ordering::SeqCst);
                 let why = crate::trash::finder_cancelled_msg();
                 paths.iter().map(|p| (p.clone(), Err(why.into()))).collect()
@@ -8867,29 +8870,31 @@ mod tests {
                 false
             }
         }
-        let t = tempfile::tempdir().unwrap();
-        fs::write(t.path().join("a"), "x").unwrap();
-        let trash = Arc::new(Silent(AtomicBool::new(false)));
-        let mut s = spec(
-            JobKind::Move,
-            Side::Local,
-            t.path(),
-            &["a"],
-            Side::Remote(session(appears_after_scp())),
-            &p("/dst"),
-        );
-        s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
-        let mut ctl = Ctl::new();
-        let r = run(&s, &mut ctl);
-        assert!(trash.0.load(Ordering::SeqCst) && ctl.finder.cancelled());
-        assert_eq!((r.copied, r.partial), (0, 1));
-        assert!(t.path().join("a").exists());
-        let told = r.warnings.join(" ");
-        assert!(
-            told.contains("복사는 끝났고 원본은 그대로 둠(취소함): a")
-                && told.contains(crate::trash::finder_box_msg()),
-            "{told}"
-        );
+        for cut in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            fs::write(t.path().join("a"), "x").unwrap();
+            let trash = Arc::new(Silent(AtomicBool::new(false), cut));
+            let mut s = spec(
+                JobKind::Move,
+                Side::Local,
+                t.path(),
+                &["a"],
+                Side::Remote(session(appears_after_scp())),
+                &p("/dst"),
+            );
+            s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+            let mut ctl = Ctl::new();
+            let r = run(&s, &mut ctl);
+            assert!(trash.0.load(Ordering::SeqCst) && ctl.finder.cancelled());
+            assert_eq!((r.copied, r.partial), (0, 1));
+            assert!(t.path().join("a").exists());
+            let told = r.warnings.join(" ");
+            let kept = told.contains("복사는 끝났고 원본은 그대로 둠(취소함): a");
+            assert!(kept, "{told}");
+            // (only one that was cut off has left a box)
+            let boxed = told.contains(crate::trash::finder_box_msg());
+            assert_eq!(boxed, cut, "{told}");
+        }
     }
 
     /// tar to a server drops resource forks, Finder data (macOS) and `user.*`

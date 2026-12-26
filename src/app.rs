@@ -15232,8 +15232,8 @@ impl App {
                 if lost > 0 {
                     status.push_str(crate::i18n::t(" · 되돌리기 정보 없음", " · no undo info"));
                 }
-                if finder.cut && left > 0 {
-                    status = format!("{status} · {}", trash::finder_box_msg());
+                if left > 0 {
+                    status += &finder.box_note;
                 }
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });

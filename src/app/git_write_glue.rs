@@ -202,10 +202,10 @@ fn discarded(order: &Order, done: &Discarded) -> String {
     }
     if done.cut_off > 0 {
         text += &crate::tr!(
-            " · {}개는 취소해서 그대로 둠 · {}",
-            " · {} stay as they are, cancelled · {}",
+            " · {}개는 취소해서 그대로 둠{}",
+            " · {} stay as they are, cancelled{}",
             done.cut_off,
-            crate::trash::finder_box_msg()
+            done.box_note
         );
     }
     if let Some((files, _)) = &done.kept {
