@@ -3,6 +3,7 @@
 //! line keeps its short summary: the box holds every item and its reason.
 
 use crate::dialog::clean;
+use crate::remote::SshTarget;
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -38,6 +39,8 @@ pub struct Failure {
     pub place: Option<String>,
     /// `t` opens a terminal in this folder, where it can go on.
     pub terminal: Option<PathBuf>,
+    /// `c` looks where the connection to this server is stuck.
+    pub check: Option<SshTarget>,
 }
 
 impl Failure {
@@ -53,6 +56,7 @@ impl Failure {
             items: Vec::new(),
             place: None,
             terminal: None,
+            check: None,
         }
     }
 
@@ -80,8 +84,14 @@ fn lines(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// What the check of the front box says so far.
+struct CheckLines {
+    lines: Vec<String>,
+    running: bool,
+}
+
 /// The scrolled part of a box.
-fn body_rows(f: &Failure, extra: usize, text_w: usize) -> Vec<String> {
+fn body_rows(f: &Failure, extra: usize, check: Option<&CheckLines>, text_w: usize) -> Vec<String> {
     let mut body = lines(&f.summary, text_w);
     if !f.details.is_empty() {
         body.push(String::new());
@@ -103,6 +113,19 @@ fn body_rows(f: &Failure, extra: usize, text_w: usize) -> Vec<String> {
             ),
             text_w,
         ));
+    }
+    if let Some(check) = check {
+        body.push(String::new());
+        body.extend(lines(
+            crate::i18n::t("접속 점검", "Connection check"),
+            text_w,
+        ));
+        for line in &check.lines {
+            body.extend(lines(line, text_w));
+        }
+        if check.running {
+            body.extend(lines(crate::i18n::t("확인 중…", "checking…"), text_w));
+        }
     }
     body
 }
@@ -130,6 +153,12 @@ pub struct FailBox {
     longest: Option<usize>,
     /// Where the box that was closed last wants a terminal.
     terminal: Option<PathBuf>,
+    /// The last drawing showed the end: new lines of a check are followed.
+    at_end: bool,
+    /// The check of the front box, once `c` asked for it.
+    check: Option<CheckLines>,
+    /// What `c` asked to check, until it is taken.
+    wanted: Option<SshTarget>,
 }
 
 impl FailBox {
@@ -197,6 +226,8 @@ impl FailBox {
         self.seen = false;
         self.wrapped = None;
         self.longest = None;
+        self.check = None;
+        self.wanted = None;
         self.since = Some(now);
     }
 
@@ -229,6 +260,20 @@ impl FailBox {
             .is_none_or(|at| now.saturating_duration_since(at) >= settle);
         self.since = Some(now);
         let opens = self.seen && opens(key) && self.queue[0].terminal.is_some();
+        if self.seen
+            && settled
+            && checks(key)
+            && let Some(target) = &self.queue[0].check
+        {
+            self.wanted = Some(target.clone());
+            self.check = Some(CheckLines {
+                lines: Vec::new(),
+                running: true,
+            });
+            self.at_end = true;
+            self.show_end();
+            return false;
+        }
         if !((self.seen || self.tiny) && settled && (closes(key) || opens)) {
             return false;
         }
@@ -244,7 +289,44 @@ impl FailBox {
 
     /// Is `key` the front box's own, whatever it is bound to?
     pub fn owns(&self, key: &KeyEvent) -> bool {
-        closes(key) || opens(key) && self.queue.front().is_some_and(|f| f.terminal.is_some())
+        let front = self.queue.front();
+        closes(key)
+            || opens(key) && front.is_some_and(|f| f.terminal.is_some())
+            || checks(key) && front.is_some_and(|f| f.check.is_some())
+    }
+
+    /// The front box shows a check, running or done.
+    pub fn has_check(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// What to check, after `c` was pressed.
+    pub fn wants_check(&mut self) -> Option<SshTarget> {
+        self.wanted.take()
+    }
+
+    pub fn check_line(&mut self, line: String) {
+        if let Some(check) = &mut self.check {
+            check.lines.push(line);
+            self.show_end();
+        }
+    }
+
+    pub fn check_done(&mut self) {
+        if let Some(check) = &mut self.check {
+            check.running = false;
+            self.show_end();
+        }
+    }
+
+    /// Wrap again and scroll to the newest line, unless the user scrolled up.
+    fn show_end(&mut self) {
+        self.rev += 1;
+        self.wrapped = None;
+        if self.at_end {
+            // (the drawing keeps it within what there is)
+            self.scroll = usize::MAX;
+        }
     }
 
     /// The folder, after [`key`](Self::key) closed a box with `t`.
@@ -279,11 +361,16 @@ impl FailBox {
         let max_w = area.width.min(MAX_WIDTH);
         let wanted = u16::try_from((longest.max(title.width()) + 4).min(usize::from(MAX_WIDTH)))
             .unwrap_or(MAX_WIDTH);
-        let width = wanted.max(max_w.min(50)).min(max_w);
+        // the check's lines are long, and a box that grows with each would jump
+        let width = match self.check {
+            Some(_) => max_w,
+            None => wanted.max(max_w.min(50)).min(max_w),
+        };
         let text_w = usize::from(width) - 4;
 
         if self.wrapped.as_ref().is_none_or(|(w, _)| *w != text_w) {
-            self.wrapped = Some((text_w, body_rows(f, self.extra, text_w)));
+            let rows = body_rows(f, self.extra, self.check.as_ref(), text_w);
+            self.wrapped = Some((text_w, rows));
         }
         let body: &[String] = self.wrapped.as_ref().map_or(&[], |(_, b)| b);
         // the warning stands apart from the list, on rows of its own
@@ -306,9 +393,10 @@ impl FailBox {
         self.scroll = self.scroll.min(body.len().saturating_sub(view));
         let above = self.scroll > 0;
         let below = self.scroll + view < body.len();
+        self.at_end = !below;
 
         // (it has to fit between the corners, with the marks)
-        let tight = f.terminal.is_some() && usize::from(width) < 54;
+        let mut tight = f.terminal.is_some() && usize::from(width) < 54;
         let mut hint = String::from(" ");
         if f.terminal.is_some() {
             hint += match tight {
@@ -316,8 +404,28 @@ impl FailBox {
                 false => crate::i18n::t("t: 터미널 열기 · ", "t: open terminal · "),
             };
         }
-        hint += crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close");
-        if above || below {
+        let close = crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close");
+        let arrows = usize::from(above) + usize::from(below);
+        if f.check.is_some() {
+            let long = crate::i18n::t("c: 어디서 막혔는지 확인 · ", "c: find where it is stuck · ");
+            // the corners and the last space
+            let used = hint.width() + close.width() + 3;
+            let room = usize::from(width).saturating_sub(used);
+            let marks = |sep: usize| if arrows > 0 { sep + arrows } else { 0 };
+            if long.width() + marks(1) <= room {
+                hint += long;
+                tight |= long.width() + marks(" · ↑↓/PgDn ".width()) > room;
+            } else {
+                let short = crate::i18n::t("c: 막힌 곳 확인 · ", "c: where stuck · ");
+                // (`c` works without it; how to close the box must be read)
+                if short.width() + marks(1) <= room {
+                    hint += short;
+                }
+                tight = true;
+            }
+        }
+        hint += close;
+        if arrows > 0 {
             hint.push_str(if tight { " " } else { " · ↑↓/PgDn " });
             if above {
                 hint.push('▲');
@@ -372,6 +480,13 @@ fn opens(key: &KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         && matches!(key.code, KeyCode::Char('t' | 'T' | 'ㅅ'))
+}
+
+/// `ㅊ` is `c` with the Korean input source on.
+fn checks(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        && matches!(key.code, KeyCode::Char('c' | 'C' | 'ㅊ'))
 }
 
 /// Does `key` close the box? `ㅂ` is `q` with the Korean input source on.
@@ -668,6 +783,198 @@ mod tests {
         let f = b.waiting().next().unwrap();
         for text in [&f.title, &f.summary, f.note.as_ref().unwrap()] {
             assert_eq!(text.chars().count(), MAX_ITEM_CHARS + 1);
+        }
+    }
+
+    fn server(host: &str) -> SshTarget {
+        SshTarget {
+            host: host.into(),
+            port: Some(2222),
+            control_path: "/tmp/hdir %C".into(),
+        }
+    }
+
+    fn connect_failure() -> Failure {
+        let mut f = Failure::new(
+            "서버 연결 실패",
+            "대상: box.example",
+            vec!["ssh: connect to host box.example port 22: Connection refused".into()],
+        );
+        f.check = Some(server("box.example"));
+        f
+    }
+
+    /// Drawn, and long enough ago for a key.
+    fn seen(b: &mut FailBox) -> Instant {
+        screen(b, 80, 24);
+        b.since.unwrap() + SETTLE * 2
+    }
+
+    #[test]
+    fn fail_c_asks_for_a_check_and_keeps_the_box() {
+        for c in ['c', 'C', 'ㅊ'] {
+            let key = press(KeyCode::Char(c));
+            let mut b = one(connect_failure());
+            assert!(b.owns(&key));
+            let early = Instant::now() + SETTLE * 9;
+            assert!(!b.key(&key, early, SETTLE));
+            assert_eq!(b.wants_check(), None, "not drawn yet");
+            let now = seen(&mut b);
+            b.key(&key, b.since.unwrap() + SETTLE / 2, SETTLE);
+            assert_eq!(b.wants_check(), None, "too early");
+            let mut held = key;
+            held.kind = KeyEventKind::Repeat;
+            b.key(&held, now + SETTLE * 3, SETTLE);
+            assert_eq!(b.wants_check(), None, "held");
+            let rev = b.rev();
+            assert!(!b.key(&key, now + SETTLE * 9, SETTLE), "it stays open");
+            assert_eq!(b.wants_check(), Some(server("box.example")), "{c}");
+            assert_eq!(b.wants_check(), None);
+            assert!(b.has_check() && !b.is_empty() && b.rev() != rev);
+        }
+        let chord = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut b = one(connect_failure());
+        let now = seen(&mut b);
+        assert!(!b.owns(&chord));
+        b.key(&chord, now, SETTLE);
+        assert_eq!(b.wants_check(), None);
+        // a box with nothing to check has no `c`
+        let c = press(KeyCode::Char('c'));
+        let mut b = one(delete_failure());
+        let now = seen(&mut b);
+        assert!(!b.owns(&c));
+        b.key(&c, now, SETTLE);
+        assert_eq!(b.wants_check(), None);
+        assert!(!b.has_check());
+        let all = screen(&mut b, 80, 24).join("\n");
+        assert!(!all.contains(" c: "), "{all}");
+    }
+
+    fn checking() -> FailBox {
+        let mut b = one(connect_failure());
+        let now = seen(&mut b);
+        b.key(&press(KeyCode::Char('c')), now, SETTLE);
+        b.wants_check();
+        b
+    }
+
+    #[test]
+    fn fail_check_lines_show_under_the_details_as_they_come() {
+        let mut b = checking();
+        let text = |b: &mut FailBox| screen(b, 80, 14).join("\n");
+        let first = text(&mut b);
+        assert!(
+            first.contains("접속 점검") && first.contains("확인 중…"),
+            "{first}"
+        );
+        for i in 0..8 {
+            let rev = b.rev();
+            b.check_line(format!("줄 {i}\u{1b}"));
+            assert_ne!(b.rev(), rev);
+            // the newest is in view
+            let all = text(&mut b);
+            assert!(all.contains(&format!("줄 {i}?")), "{all}");
+            assert!(all.contains("확인 중…"), "{all}");
+        }
+        b.check_done();
+        let all = text(&mut b);
+        assert!(all.contains("줄 7") && !all.contains("확인 중"), "{all}");
+        // the rest is a scroll away, and who reads there is left there
+        b.key(&press(KeyCode::Home), Instant::now(), SETTLE);
+        assert!(text(&mut b).contains("대상: box.example"));
+        b.check_line("줄 8".into());
+        let all = text(&mut b);
+        assert!(
+            all.contains("대상: box.example") && !all.contains("줄 8"),
+            "{all}"
+        );
+        b.key(&press(KeyCode::End), Instant::now(), SETTLE);
+        assert!(text(&mut b).contains("줄 8"));
+        b.check_line("줄 9".into());
+        assert!(text(&mut b).contains("줄 9"));
+        // `c` again starts from the beginning
+        b.key(
+            &press(KeyCode::Char('c')),
+            Instant::now() + SETTLE * 9,
+            SETTLE,
+        );
+        assert!(b.wants_check().is_some());
+        let all = screen(&mut b, 80, 40).join("\n");
+        assert!(!all.contains("줄 7") && all.contains("확인 중…"), "{all}");
+    }
+
+    #[test]
+    fn fail_check_is_forgotten_with_its_box() {
+        let mut b = checking();
+        b.check_line("첫 상자의 줄".into());
+        b.push(connect_failure(), Instant::now());
+        assert!(b.has_check(), "one that waits changes nothing");
+        let now = seen(&mut b);
+        assert!(b.key(&press(KeyCode::Esc), now, SETTLE));
+        assert!(!b.has_check() && !b.is_empty());
+        let rev = b.rev();
+        b.check_line("늦은 줄".into());
+        b.check_done();
+        assert_eq!(b.rev(), rev);
+        let all = screen(&mut b, 80, 24).join("\n");
+        assert!(!all.contains("접속 점검") && !all.contains("줄"), "{all}");
+        let mut b = checking();
+        b.take();
+        assert!(!b.has_check());
+    }
+
+    #[test]
+    fn fail_check_hint_fits_narrow_and_wide_boxes() {
+        use crate::i18n::Lang;
+        for (lang, long, short, close) in [
+            (
+                Lang::Ko,
+                "c: 어디서 막혔는지 확인",
+                "c: 막힌 곳 확인",
+                "Enter/Esc: 닫기",
+            ),
+            (
+                Lang::En,
+                "c: find where it is stuck",
+                "c: where stuck",
+                "Enter/Esc: close",
+            ),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                for (w, c) in [(40, short), (50, long), (80, long)] {
+                    let mut b = one(connect_failure());
+                    let all = screen(&mut b, w, 24).join("\n");
+                    assert!(all.contains(c) && all.contains(close), "{w}\n{all}");
+                }
+                // too narrow for both: how to close it stays
+                for w in 20..40 {
+                    let mut b = one(connect_failure());
+                    let all = screen(&mut b, w, 24).join("\n");
+                    assert!(all.contains(close), "{w}\n{all}");
+                    let now = seen(&mut b);
+                    b.key(&press(KeyCode::Char('c')), now, SETTLE);
+                    let all = screen(&mut b, w, 6).join("\n");
+                    assert!(all.contains(close) && all.contains('┘'), "{w}\n{all}");
+                }
+                // with the scroll marks, between the corners
+                for w in [40, 50, 60, 80] {
+                    let mut b = one(connect_failure());
+                    for _ in 0..9 {
+                        let now = seen(&mut b);
+                        b.key(&press(KeyCode::Char('c')), now, SETTLE);
+                        b.check_line("line".into());
+                    }
+                    for _ in 0..3 {
+                        b.check_line("line".into());
+                    }
+                    screen(&mut b, w, 8);
+                    b.key(&press(KeyCode::Up), Instant::now(), SETTLE);
+                    let all = screen(&mut b, w, 8).join("\n");
+                    for text in ["c: ", close, "▲▼", "┘"] {
+                        assert!(all.contains(text), "{w}: no {text:?} in\n{all}");
+                    }
+                }
+            });
         }
     }
 }

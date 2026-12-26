@@ -2474,7 +2474,10 @@ pub struct App {
     /// Per panel: generation of the connect attempt in flight.
     connecting: [Option<u64>; 2],
     /// The server that attempt is for.
-    connect_host: [String; 2],
+    connect_to: [Option<SshTarget>; 2],
+    /// The check of the front failure box, while it runs.
+    netcheck: Option<crate::netcheck::Check>,
+    net: Arc<dyn crate::netcheck::Net>,
     connect_gen: u64,
     /// The `cancel` of the last attempt of each panel.
     connect_cancel: [Arc<AtomicBool>; 2],
@@ -3068,7 +3071,9 @@ impl App {
             drive_slow_after: Duration::from_millis(1500),
             local_cwds: [None, None],
             connecting: [None, None],
-            connect_host: Default::default(),
+            connect_to: Default::default(),
+            netcheck: None,
+            net: Arc::new(crate::netcheck::SystemNet),
             connect_gen: 0,
             connect_cancel: Default::default(),
             connect_tx,
@@ -9067,7 +9072,7 @@ impl App {
             unshared: None,
         };
         self.connecting[idx] = Some(job.attempt);
-        self.connect_host[idx] = job.target.host.clone();
+        self.connect_to[idx] = Some(job.target.clone());
         self.pending_master.retain(|j| j.idx != idx);
         self.note_connect(idx, job.attempt, &job.kind);
         self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
@@ -14781,6 +14786,7 @@ impl App {
     /// Poll background loads and the job; returns true when the screen needs a redraw.
     pub fn tick(&mut self) -> bool {
         let boxes = self.fail_box.rev();
+        self.tick_netcheck();
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
