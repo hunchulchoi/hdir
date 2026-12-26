@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -226,7 +226,7 @@ pub fn render(frame: &mut Frame, form: &ServerForm, theme: &Theme) {
             let mut spans = vec![Span::raw(format!(" {}{pad} ", label(i)))];
             if i == form.field {
                 let (before, under, after) = window(&form.values[i], form.cursors[i], room);
-                let cursor = base.add_modifier(Modifier::REVERSED);
+                let cursor = base.add_modifier(crate::dialog::CARET);
                 spans.extend([
                     Span::raw(before),
                     Span::styled(under, cursor),

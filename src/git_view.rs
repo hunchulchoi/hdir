@@ -28,7 +28,7 @@ use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
-use crate::ui::{fit_width, tail_width};
+use crate::ui::{CARET, fit_width, tail_width};
 
 /// What a key asks of the app.
 pub enum Outcome {
@@ -1733,7 +1733,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
         let keys = t("Enter 끝 · Esc 지움", "Enter done · Esc clear");
         let room = w.saturating_sub(keys.width() + 6);
         let typed = tail_width(&sanitize(&pane.here().filter), room);
-        format!("/{typed}_  {keys}")
+        format!("/{typed}{CARET}  {keys}")
     } else {
         hint.to_string()
     };

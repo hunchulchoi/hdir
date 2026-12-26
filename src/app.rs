@@ -18462,6 +18462,9 @@ impl App {
                 self.draw_tool_window(frame, kind, &notice);
             }
         }
+        // (what is drawn over it later may have a field of its own)
+        let typed = self.takes_text();
+        ui::show_caret(frame, typed);
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
         }
@@ -18524,8 +18527,10 @@ impl App {
         }
         self.draw_completion(frame);
         self.draw_job_window(frame);
+        ui::show_caret(frame, typed);
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
+            ui::show_caret(frame, typed);
         }
         self.draw_fail_box(frame);
         self.draw_hints(frame);
@@ -53320,6 +53325,8 @@ mod tests {
     #[path = "services_tests.rs"]
     mod services_pane;
 
+    #[path = "caret_tests.rs"]
+    mod caret_shown;
     #[path = "cron_tests.rs"]
     mod cron_pane;
     #[path = "git_tests.rs"]

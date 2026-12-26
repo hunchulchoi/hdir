@@ -25,7 +25,7 @@ use crate::ports_view::is_cursor_action;
 use crate::services::{Active, Op, Scope, Unit};
 use crate::services_run::{Answer, ListResult, Lister, Transport, run_op};
 use crate::theme::Theme;
-use crate::ui::fit_width;
+use crate::ui::{CARET, fit_width};
 
 /// What the rows are ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -813,7 +813,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut ServicesPane, theme: &Th
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
         format!(
-            " /{}_ · Enter {} · Esc {}",
+            " /{}{CARET} · Enter {} · Esc {}",
             sanitize(&pane.filter),
             t("확인", "ok"),
             t("지우기", "clear")
@@ -1716,7 +1716,10 @@ mod tests {
             s.contains(crate::i18n::t("일치하는 항목 없음", "Nothing matches")),
             "{s}"
         );
-        assert!(s.contains("/zz_"), "the filter being typed: {s}");
+        assert!(
+            s.contains(&format!("/zz{CARET}")),
+            "the filter being typed: {s}"
+        );
     }
 
     #[test]

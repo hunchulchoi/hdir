@@ -17,7 +17,7 @@ use crate::i18n::t;
 use crate::keymap::Action;
 use crate::preview::Preview;
 use crate::theme::Theme;
-use crate::ui::{fit_width, human_size};
+use crate::ui::{CARET, fit_width, human_size};
 
 /// Columns moved by one Left/Right press.
 const HSTEP: usize = 8;
@@ -1097,8 +1097,10 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
             (Some(q), _) => {
                 let q = crate::compare_view::sanitize(q);
                 match v.input_kind {
-                    ViewerInputKind::Search => format!(" /{q}_"),
-                    ViewerInputKind::Filter => crate::tr!(" 필터: {q}_", " Filter: {q}_"),
+                    ViewerInputKind::Search => format!(" /{q}{CARET}"),
+                    ViewerInputKind::Filter => {
+                        crate::tr!(" 필터: {q}{CARET}", " Filter: {q}{CARET}")
+                    }
                 }
             }
             (None, Some(n)) => format!(" {n}"),
@@ -1949,7 +1951,7 @@ mod en_tests {
             .join("\n");
         assert!(pretty_screen.contains("[JSON+]"), "{pretty_screen}");
         assert!(
-            pretty_screen.contains("level=error req_id_"),
+            pretty_screen.contains(&format!("level=error req_id{CARET}")),
             "{pretty_screen}"
         );
         v.input = None;

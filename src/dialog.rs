@@ -648,6 +648,10 @@ pub(crate) fn input_window_start(value: &str, cursor: usize, width: usize) -> us
     start
 }
 
+/// The cell the next letter goes to. No terminal gets to see the blink: it
+/// tells [`crate::ui::show_caret`] where the cursor belongs.
+pub(crate) const CARET: Modifier = Modifier::REVERSED.union(Modifier::RAPID_BLINK);
+
 pub(crate) fn input_line(value: &str, cursor: usize, width: usize, base: Style) -> Line<'static> {
     let start = input_window_start(value, cursor, width);
     let chars: Vec<char> = value.chars().collect();
@@ -663,10 +667,7 @@ pub(crate) fn input_line(value: &str, cursor: usize, width: usize, base: Style) 
             if !buf.is_empty() {
                 spans.push(Span::styled(std::mem::take(&mut buf), base));
             }
-            spans.push(Span::styled(
-                c.to_string(),
-                base.add_modifier(Modifier::REVERSED),
-            ));
+            spans.push(Span::styled(c.to_string(), base.add_modifier(CARET)));
         } else {
             buf.push(c);
         }
@@ -676,7 +677,7 @@ pub(crate) fn input_line(value: &str, cursor: usize, width: usize, base: Style) 
         spans.push(Span::styled(buf, base));
     }
     if cursor >= chars.len() && used < width {
-        spans.push(Span::styled(" ", base.add_modifier(Modifier::REVERSED)));
+        spans.push(Span::styled(" ", base.add_modifier(CARET)));
     }
     Line::from(spans)
 }

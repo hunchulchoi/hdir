@@ -31,7 +31,7 @@ use crate::packages_change::Change;
 use crate::packages_run::{Runner, fetch, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
-use crate::ui::fit_width;
+use crate::ui::{CARET, fit_width};
 
 /// What the rows are ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1672,14 +1672,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         let room = w.saturating_sub(head.width() + 2);
         let text = sanitize(text);
         format!(
-            "{head}{}_ · Enter {} · Esc {}",
+            "{head}{}{CARET} · Enter {} · Esc {}",
             tail(&text, room),
             t("검색", "search"),
             t("취소", "cancel")
         )
     } else if pane.typing {
         format!(
-            " /{}_ · Enter {} · Esc {}",
+            " /{}{CARET} · Enter {} · Esc {}",
             sanitize(&pane.filter),
             t("확인", "ok"),
             t("지우기", "clear")

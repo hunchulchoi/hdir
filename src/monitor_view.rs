@@ -24,7 +24,7 @@ use crate::ports::{self, Platform, SystemRunner};
 use crate::ports_view::{self, Outcome, PortsPane, Reply};
 use crate::session::RemoteSession;
 use crate::theme::Theme;
-use crate::ui::{fit_width, human_size};
+use crate::ui::{CARET, fit_width, human_size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -1031,7 +1031,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
     }
     let foot = if pane.tab == Tab::Processes && pane.typing {
         format!(
-            " /{}_ · Enter {} · Esc {}",
+            " /{}{CARET} · Enter {} · Esc {}",
             sanitize(&pane.filter),
             t("확인", "ok"),
             t("지우기", "clear")

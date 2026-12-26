@@ -23,7 +23,7 @@ use crate::monitor::NetSnap;
 use crate::netinfo::{Addr, Collected, Iface, Info, Kind, Source};
 use crate::ports_view::{Outcome, filter_input};
 use crate::theme::Theme;
-use crate::ui::{fit_width, human_size};
+use crate::ui::{CARET, fit_width, human_size};
 
 /// The most rows the details under the list take.
 const DETAIL_ROWS: usize = 6;
@@ -624,7 +624,7 @@ pub fn render_inner(
         format!(" Enter {} · Esc {}", t("복사", "copy"), t("닫기", "close"))
     } else if pane.typing {
         format!(
-            " /{}_ · Enter {} · Esc {}",
+            " /{}{CARET} · Enter {} · Esc {}",
             sanitize(&pane.filter),
             t("확인", "ok"),
             t("지우기", "clear")

@@ -800,7 +800,7 @@ fn typed(app: &mut App, text: &str) {
 }
 
 /// `a` of [`three`] staged, somebody to commit as, and the pane open.
-fn to_commit() -> Option<(TempDir, App)> {
+pub(super) fn to_commit() -> Option<(TempDir, App)> {
     let tmp = three()?;
     let d = tmp.path();
     git(d, &["config", "user.name", "t"]);
@@ -818,7 +818,7 @@ fn subjects(dir: &Path) -> String {
 }
 
 /// `c`, and the form that comes.
-fn form(app: &mut App) {
+pub(super) fn form(app: &mut App) {
     press(app, KeyCode::Char('c'));
     wait_for(app, "the form", |a| a.git_write.form.is_some());
 }

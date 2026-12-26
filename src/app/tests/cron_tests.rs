@@ -66,7 +66,7 @@ fn utc(ts: i64) -> Option<crate::clock::LocalTime> {
 }
 
 /// An app whose crontab is `tab`, with the pane open and its list in.
-fn open(tab: &str) -> (Arc<Fake>, TempDir, TempDir, App) {
+pub(super) fn open(tab: &str) -> (Arc<Fake>, TempDir, TempDir, App) {
     let fake = Fake::with(tab);
     let (t, mut app, _f) = fixture_trash();
     let backups = tempfile::tempdir().unwrap();

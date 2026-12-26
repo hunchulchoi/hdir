@@ -485,12 +485,13 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
         Span::styled(fit_width(t("글자를 입력하세요", "type here"), room), dim)
     } else {
         let tail = crate::ui::tail_width(&screen.query, room.saturating_sub(1));
-        Span::styled(format!("{tail}▏"), base)
+        Span::styled(tail, base)
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(prompt, accent), text])).style(base),
-        row,
-    );
+    let mut spans = vec![Span::styled(prompt, accent), text];
+    if !screen.query.is_empty() {
+        spans.push(Span::styled("▏", base.add_modifier(Modifier::RAPID_BLINK)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), row);
 }
 
 /// Display name of an action in both languages: `(Korean, English)`.

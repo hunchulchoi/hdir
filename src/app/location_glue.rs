@@ -192,7 +192,7 @@ impl App {
         let title = if query.is_empty() {
             side.to_string()
         } else {
-            format!("{side} /{query}")
+            format!("{side} /{query}{}", ui::CARET)
         };
         let cursor = on
             .and_then(|on| rows.iter().position(|r| same(r, on)))
