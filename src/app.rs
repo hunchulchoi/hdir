@@ -12257,9 +12257,10 @@ impl App {
     }
 
     /// Width the info column would have, whatever covers the screen: none in
-    /// Dev mode or while a log follow takes a panel's half.
+    /// Dev mode or while a log follow or the shell takes a panel's half.
     fn third_wanted_width(&self) -> u16 {
-        if self.mode != Mode::Classic || self.follow.is_some() {
+        let shell_beside = self.shell_shown() && !self.no_side();
+        if self.mode != Mode::Classic || self.follow.is_some() || shell_beside {
             return 0;
         }
         let (setting, min) = self.third_setting();
@@ -18172,7 +18173,7 @@ impl App {
         let follow_full = self.follow_full();
         let follow_rect =
             (self.follow.is_some() && !follow_full && !(self.no_side() && self.follow_makes_way()))
-                .then(|| ui::follow_area(self.mode, frame.area(), self.active, third_w));
+                .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
         let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
@@ -18352,15 +18353,13 @@ impl App {
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
                     crate::compare_view::sanitize(&n.to_string_lossy())
                 });
-                let at = (self.active, third_w);
-                ui::draw_follow_path(frame, self.mode, at, &name, &self.theme);
+                ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
             }
             if self.shell_shown() && !self.no_side() {
                 self.draw_shell(frame, frame.area(), None);
                 let label = crate::i18n::t("셸", "Shell");
                 let name = self.shell_name();
-                let at = (self.active, third_w);
-                ui::draw_side_path(frame, self.mode, at, label, &name, &self.theme);
+                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
             }
             // over both panels
             if let Some(kind) = window.filter(|_| !window_full) {

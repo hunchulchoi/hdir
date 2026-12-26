@@ -191,13 +191,7 @@ impl App {
             // the files have the one place there is
             None
         } else {
-            let third = self.third_width_now();
-            Some(Place::Side(ui::follow_area(
-                self.mode,
-                area,
-                self.active,
-                third,
-            )))
+            Some(Place::Side(ui::follow_area(self.mode, area, self.active)))
         }
     }
 

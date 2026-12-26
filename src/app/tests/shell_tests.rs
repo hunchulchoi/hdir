@@ -761,23 +761,23 @@ fn a_quick_failure_out_of_sight_takes_no_keys() {
 }
 
 #[test]
-fn it_stands_beside_the_info_column_not_on_it() {
+fn the_info_column_makes_way_for_it_as_for_a_log() {
     let (_tmp, mut app, seen, _) = app_of(200, 16);
     app.third_override = Some(true);
-    // its first row below the title, counted from the right edge
-    let column = |shot: &str| -> String {
-        let wide = ui::third_width(200, config::ThirdColumn::On, 180) as usize;
-        let row: Vec<char> = shot.lines().nth(3).unwrap().chars().collect();
-        row[row.len() - wide..].iter().collect()
-    };
-    let without = draw_text(&mut app, 200, 16);
+    assert!(draw_text(&mut app, 200, 16).contains("┌ 명령"));
     open(&mut app);
-    keys(&mut app, "x");
-    let with = draw_text(&mut app, 200, 16);
-    assert!(with.contains("┌ 셸: zsh"), "{with}");
-    assert_eq!(column(&with), column(&without), "{with}");
-    assert!(with.lines().nth(1).unwrap().contains("셸: zsh"), "{with}");
-    assert!(with.contains("┌ 미리보기"), "{with}");
-    let (_, cols) = seen.screen.lock().unwrap().size();
-    assert!(cols < 75, "{cols}");
+    let shot = draw_text(&mut app, 200, 16);
+    assert!(
+        shot.contains("┌ 셸: zsh") && !shot.contains("┌ 명령"),
+        "{shot}"
+    );
+    assert_eq!(seen.screen.lock().unwrap().size().1, 98);
+    // hidden, and with one panel only, where the files have the screen
+    keys(&mut app, "\\;");
+    assert!(draw_text(&mut app, 200, 16).contains("┌ 명령"));
+    keys(&mut app, "\\;");
+    app.toggle_panel_count();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    assert!(draw_text(&mut app, 200, 16).contains("┌ 명령"));
 }

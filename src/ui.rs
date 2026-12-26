@@ -936,11 +936,10 @@ fn body_split(mode: Mode, body: u16) -> (u16, u16) {
 
 /// Where the log follow pane goes: the half of the panels that is not the
 /// active one (Classic: the body's half, as Quick View's; Dev: the panel's box).
-/// `third`: the info column's width; the pane stands beside it.
-pub fn follow_area(mode: Mode, area: Rect, active: usize, third: u16) -> Rect {
+pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
     let covered = 1 - active.min(1);
     if mode == Mode::Classic {
-        return halves(classic_areas_with(area, third).body)[covered];
+        return halves(classic_areas(area).body)[covered];
     }
     Layout::default()
         .direction(Direction::Horizontal)
@@ -950,22 +949,16 @@ pub fn follow_area(mode: Mode, area: Rect, active: usize, third: u16) -> Rect {
 
 /// Classic: the path row of the half the follow pane covers names the
 /// followed file, as Quick View's does. Dev has no such row.
-pub fn draw_follow_path(
-    frame: &mut Frame,
-    mode: Mode,
-    (active, third): (usize, u16),
-    title: &str,
-    theme: &Theme,
-) {
+pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &str, theme: &Theme) {
     let label = crate::i18n::t("로그 따라가기", "Log follow");
-    draw_side_path(frame, mode, (active, third), label, title, theme);
+    draw_side_path(frame, mode, active, label, title, theme);
 }
 
 /// [`draw_follow_path`] for any pane in that place: `label: title`.
 pub fn draw_side_path(
     frame: &mut Frame,
     mode: Mode,
-    (active, third): (usize, u16),
+    active: usize,
     label: &str,
     title: &str,
     theme: &Theme,
@@ -974,7 +967,7 @@ pub fn draw_side_path(
         return;
     }
     let area = frame.area();
-    let r = halves(classic_areas_with(area, third).path)[1 - active.min(1)].intersection(area);
+    let r = halves(classic_areas(area).path)[1 - active.min(1)].intersection(area);
     if r.width == 0 || r.height == 0 {
         return;
     }
@@ -3782,20 +3775,20 @@ mod tests {
     fn the_follow_area_is_the_inactive_half_in_both_layouts() {
         let area = Rect::new(0, 0, 100, 30);
         for active in [0usize, 1] {
-            let r = follow_area(Mode::Classic, area, active, 0);
+            let r = follow_area(Mode::Classic, area, active);
             let body = classic_areas(area).body;
             assert_eq!(r.y, body.y);
             assert_eq!(r.height, body.height);
             assert_eq!(r.width, 50);
             assert_eq!(r.x, if active == 0 { 50 } else { 0 });
-            let d = follow_area(Mode::Dev, area, active, 0);
+            let d = follow_area(Mode::Dev, area, active);
             let panels = layout(Mode::Dev, area).panels;
             assert_eq!((d.y, d.height), (panels.y, panels.height));
             assert_eq!(d.x, if active == 0 { 50 } else { 0 });
         }
         // a window of nothing does not panic
-        let _ = follow_area(Mode::Classic, Rect::new(0, 0, 0, 0), 0, 0);
-        let _ = follow_area(Mode::Dev, Rect::new(0, 0, 1, 1), 1, 50);
+        let _ = follow_area(Mode::Classic, Rect::new(0, 0, 0, 0), 0);
+        let _ = follow_area(Mode::Dev, Rect::new(0, 0, 1, 1), 1);
     }
 
     #[test]

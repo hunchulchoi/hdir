@@ -537,7 +537,7 @@ mod tests {
                         view: Some(OtherView::Follow),
                         ..input(w)
                     });
-                    let today = crate::ui::follow_area(screen, area, active, 0);
+                    let today = crate::ui::follow_area(screen, area, active);
                     assert_eq!(l.other, Place::Side(today), "{screen:?} {w}");
                     let mine = l.panels[active].unwrap();
                     assert_eq!(mine.width + today.width, body.width, "{screen:?} {w}");
