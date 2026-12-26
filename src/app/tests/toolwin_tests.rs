@@ -1595,6 +1595,64 @@ fn log_at(kind: Kind, w: u16, h: u16, lines: usize) -> (Env, FakeChild) {
     (e, child)
 }
 
+/// The colour of the first letter of `piece` on the screen.
+fn colour_on_screen(app: &mut App, piece: &str) -> ratatui::style::Color {
+    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let buf = t.backend().buffer();
+    let letters: Vec<String> = piece.chars().map(String::from).collect();
+    let (x, y) = (0..40)
+        .flat_map(|y| (0..120).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            (letters.iter().zip(x..)).all(|(c, x)| x < 120 && buf[(x, y)].symbol() == c)
+        })
+        .unwrap_or_else(|| panic!("{piece} is not on the screen"));
+    buf[(x, y)].fg
+}
+
+#[test]
+fn toollog_the_setting_switches_the_colours_of_every_log() {
+    for kind in LOG_KINDS {
+        let mut e = open_at(kind, 120, 40);
+        let child = open_log(&mut e, kind, 1);
+        child.stdout(b"FATAL no answer\n");
+        tick_until(&mut e.app, "the line is read", |a| log(a).core.total() >= 2);
+        let plain = e.app.theme.fg;
+        assert_ne!(colour_on_screen(&mut e.app, "FATAL"), plain, "{kind:?}");
+        e.app.settings.log_colors = false;
+        assert_eq!(colour_on_screen(&mut e.app, "FATAL"), plain, "{kind:?}");
+    }
+    let (t, mut app, _f) = fixture_trash();
+    let path = t.path().join("app.log");
+    fs::write(&path, "FATAL no answer\n").unwrap();
+    let plain = app.theme.fg;
+    // beside the files and full
+    for full in [false, true] {
+        app.settings.log_colors = true;
+        let mut pane = FollowPane::detached(path.clone());
+        pane.ingest(crate::follow_src::Event::Data(
+            b"FATAL no answer\n".to_vec(),
+        ));
+        pane.full = full;
+        app.follow = Some(pane);
+        assert_ne!(colour_on_screen(&mut app, "FATAL"), plain, "full: {full}");
+        app.settings.log_colors = false;
+        assert_eq!(colour_on_screen(&mut app, "FATAL"), plain, "full: {full}");
+    }
+    app.follow = None;
+    // F3
+    app.settings.log_colors = true;
+    let mut v = crate::viewer::Viewer::loading(path);
+    v.set_preview(crate::preview::Preview::Text {
+        lines: vec!["FATAL no answer".into()],
+        truncated: false,
+    });
+    app.viewer = Some(v);
+    assert_ne!(colour_on_screen(&mut app, "FATAL"), plain);
+    app.settings.log_colors = false;
+    assert_eq!(colour_on_screen(&mut app, "FATAL"), plain);
+}
+
 #[test]
 fn toollog_enter_opens_it_inside_the_same_window_at_its_size() {
     with_lang(Lang::Ko, || {

@@ -18361,6 +18361,7 @@ impl App {
             screen::render(frame, scr, &self.theme);
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
+            v.log_colours = self.settings.log_colors;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let menu = leader_key
@@ -18417,6 +18418,7 @@ impl App {
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
         } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
+            pane.colours = self.settings.log_colors;
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
         } else if let Some(kind) = window.filter(|_| window_full) {
             self.draw_tool_window(frame, kind, &notice);
@@ -18430,6 +18432,7 @@ impl App {
             let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
             ui::draw_hosted(frame, &view, host, &self.owners);
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
+                pane.colours = self.settings.log_colors;
                 follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
                     crate::compare_view::sanitize(&n.to_string_lossy())
