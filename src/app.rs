@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::assoc::{self, AssocRule, DefaultAction, RunMode};
-use crate::cmdline::{self, CdTarget, CmdEvent, CmdLine, History, LocationCmd};
+use crate::cmdline::{self, CdTarget, CmdEvent, CmdLine, History, LocationCmd, SshLineError};
 use crate::config::{self, Mode, Settings};
 use crate::dialog::{self, Dialog, DialogResult};
 use crate::editor::{self, EditResult, EditorRunner};
@@ -2823,6 +2823,32 @@ fn quit_report(report: &OpReport, kind: JobKind) -> (Vec<String>, bool) {
         *l = crate::compare_view::sanitize(l);
     }
     (lines, clean)
+}
+
+/// What to say to a `:ssh` line that is not understood.
+fn ssh_line_error(e: SshLineError) -> String {
+    let clean = crate::search_view::clean;
+    match e {
+        SshLineError::Usage => crate::i18n::t(
+            "사용법: ssh [-p 포트] [-l 사용자] 호스트[:경로]",
+            "Usage: ssh [-p port] [-l user] host[:path]",
+        )
+        .into(),
+        SshLineError::Port(p) => {
+            let p = clean(&p);
+            crate::tr!(
+                "ssh: 포트는 1~65535: '{p}'",
+                "ssh: a port is 1-65535: '{p}'"
+            )
+        }
+        SshLineError::Option(o) => {
+            let o = clean(&o);
+            crate::tr!(
+                "ssh: {o}는 받지 않음 (-p, -l만) · ~/.ssh/config에 적으면 적용됨",
+                "ssh: {o} is not taken (only -p, -l) · put it in ~/.ssh/config"
+            )
+        }
+    }
 }
 
 impl App {
@@ -8914,13 +8940,8 @@ impl App {
         if let Some(lc) = cmdline::parse_location_cmd(cmd) {
             match lc {
                 LocationCmd::Local => self.switch_local(self.active),
-                LocationCmd::Ssh { host, path } => self.connect_by_name(self.active, &host, path),
-                LocationCmd::SshUsage => {
-                    self.status = Some(
-                        crate::i18n::t("사용법: ssh 호스트[:경로]", "Usage: ssh host[:path]")
-                            .into(),
-                    )
-                }
+                LocationCmd::Ssh { host, path } => self.connect_by_line(self.active, &host, path),
+                LocationCmd::SshUsage => self.status = Some(ssh_line_error(SshLineError::Usage)),
             }
             return;
         }
@@ -9030,10 +9051,45 @@ impl App {
         servers::merge(&self.ssh_hosts, &self.settings.config.servers).0
     }
 
-    /// `:ssh host[:path]`: a known server name, else an ssh destination as is.
+    /// `:ssh [-p port] [-l user] host[:path]`. A name hdir knows is a name,
+    /// whatever it looks like.
+    fn connect_by_line(&mut self, idx: usize, host: &str, path: Option<String>) {
+        let servers = self.servers();
+        let known = |name: &str| servers.iter().any(|s| s.name == name);
+        if known(host) {
+            return self.connect_by_name(idx, host, path);
+        }
+        let line = match cmdline::parse_ssh_line(host) {
+            // (ssh would run the rest on the server, hdir opens a panel)
+            Ok(l) if l.server.contains(' ') && !known(&l.server) => Err(SshLineError::Usage),
+            line => line,
+        };
+        match line {
+            Ok(line) => {
+                let mut server = self.server_named(&line.server);
+                server.name = line.name();
+                if let Some(user) = &line.user {
+                    let host = server
+                        .host
+                        .rsplit_once('@')
+                        .map_or(&*server.host, |(_, h)| h);
+                    server.host = format!("{user}@{host}");
+                }
+                server.port = line.port.or(server.port);
+                self.connect_server(idx, server, path);
+            }
+            Err(e) => self.status = Some(ssh_line_error(e)),
+        }
+    }
+
+    /// A known server name, else an ssh destination as is.
     fn connect_by_name(&mut self, idx: usize, host: &str, path: Option<String>) {
-        let server = self
-            .servers()
+        let server = self.server_named(host);
+        self.connect_server(idx, server, path);
+    }
+
+    fn server_named(&self, host: &str) -> Server {
+        self.servers()
             .into_iter()
             .find(|s| s.name == host)
             .unwrap_or_else(|| Server {
@@ -9043,8 +9099,7 @@ impl App {
                 start_path: None,
                 theme: None,
                 from_ssh_config: false,
-            });
-        self.connect_server(idx, server, path);
+            })
     }
 
     fn connect_server(&mut self, idx: usize, server: Server, path: Option<String>) {
@@ -9537,8 +9592,14 @@ impl App {
         let Some(sess) = self.panels[idx].location.session() else {
             return self.theme.clone();
         };
+        // (opened with options: the theme is that of the server's own name)
+        let own = |c: &servers::ServerConfig| c.name.as_ref() == Some(&sess.name);
+        let name = match cmdline::parse_ssh_line(&sess.name) {
+            Ok(line) if !self.settings.config.servers.iter().any(own) => line.server,
+            _ => sess.name.clone(),
+        };
         let server = Server {
-            name: sess.name.clone(),
+            name,
             host: sess.target.host.clone(),
             port: sess.target.port,
             start_path: None,
@@ -36863,6 +36924,88 @@ mod tests {
             wait_remote(&mut app);
             assert_eq!(app.panels[0].cwd, PathBuf::from("/srv/data"));
             assert_eq!(app.panels[0].location.session().unwrap().name, "prod");
+        }
+
+        /// Panel 0's server: name, address and port.
+        fn server_of(app: &App) -> (String, String, Option<u16>) {
+            let s = app.panels[0].location.session().expect("a server");
+            (s.name.clone(), s.target.host.clone(), s.target.port)
+        }
+
+        #[test]
+        fn ssh_command_takes_a_port_and_a_user() {
+            for (line, name, host, port) in [
+                ("ssh web -p 2222", "web -p 2222", "web", Some(2222)),
+                (
+                    "ssh -p 2222 -l root web:/srv/data/sub",
+                    "web -l root -p 2222",
+                    "root@web",
+                    Some(2222),
+                ),
+                (
+                    "ssh choi@box.example -p 22",
+                    "choi@box.example -p 22",
+                    "choi@box.example",
+                    Some(22),
+                ),
+                // of a server hdir knows the rest stays
+                ("ssh prod -l root", "prod -l root", "root@prod-web", None),
+            ] {
+                let (_t, mut app, _f) = env();
+                submit(&mut app, line);
+                wait_remote(&mut app);
+                assert_eq!(server_of(&app), (name.into(), host.into(), port), "{line}");
+                // its name opens the same server again
+                submit(&mut app, "local");
+                submit(&mut app, &format!("ssh {name}"));
+                wait_remote(&mut app);
+                assert_eq!(server_of(&app), (name.into(), host.into(), port), "{name}");
+                submit(&mut app, "local");
+                submit(&mut app, &format!("ssh {name}:/srv/data/sub"));
+                wait_remote(&mut app);
+                assert_eq!(server_of(&app), (name.into(), host.into(), port), "{name}");
+                assert_eq!(app.panels[0].cwd, PathBuf::from("/srv/data/sub"));
+            }
+        }
+
+        #[test]
+        fn ssh_command_keeps_the_start_folder_and_theme_of_a_known_server() {
+            let (_t, mut app, _f) = env();
+            submit(&mut app, "ssh prod");
+            wait_remote(&mut app);
+            let plain = app.panel_theme(0).name;
+            assert_ne!(plain, app.theme.name);
+            submit(&mut app, "ssh prod -p 2222");
+            wait_remote(&mut app);
+            assert_eq!(server_of(&app).2, Some(2222));
+            assert_eq!(app.panels[0].cwd, PathBuf::from("/srv/data"));
+            assert_eq!(app.panel_theme(0).name, plain);
+        }
+
+        #[test]
+        fn ssh_command_opens_a_known_name_that_looks_like_an_option() {
+            let (_t, mut app, _f) = env();
+            app.settings.config.servers[0].name = Some("My Server -p".into());
+            submit(&mut app, "ssh My Server -p");
+            wait_remote(&mut app);
+            assert_eq!(server_of(&app).0, "My Server -p");
+        }
+
+        #[test]
+        fn ssh_command_says_what_it_does_not_take_and_connects_nowhere() {
+            for (line, want) in [
+                ("ssh -A web", "-A"),
+                ("ssh web -p 70000", "70000"),
+                ("ssh web uptime", "사용법"),
+                ("ssh web -p 22 uptime", "사용법"),
+            ] {
+                let (_t, mut app, _f) = env();
+                submit(&mut app, line);
+                let said = app.status.clone().unwrap_or_default();
+                assert!(said.contains(want), "{line}: {said}");
+                assert!(!app.is_connecting() && !app.panels[0].location.is_remote());
+                assert!(!app.has_pending_shell() && app.fail_box.is_empty());
+            }
         }
 
         #[test]
