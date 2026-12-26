@@ -19,6 +19,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::panels_layout::{Input, OtherView, PanelsLayout, Place, Rule, compute};
 use crate::preview::Preview;
+use crate::spots::{self, Spot};
 use crate::theme::Theme;
 use crate::trash::{TrashEntry, TrashSort, TrashView, format_local};
 use crate::vfs::Location;
@@ -572,6 +573,12 @@ fn row_text(e: &Entry, selected: bool, favorite: bool, width: usize, icons: bool
 }
 
 /// The Dev box of panel `i`; `side` numbers it when it is shown alone.
+/// Panel `side` is drawn at `area`, its list at `list`.
+fn note_panel(area: Rect, list: Rect, side: usize, first: usize) {
+    spots::note(area, Spot::Side(side));
+    spots::note(list, Spot::Rows { side, first });
+}
+
 fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option<&str>) {
     let (panel, theme) = (view.panels[i], view.panel_themes[i]);
     let (active, assoc, icons) = (view.active == i, view.assoc, view.icons);
@@ -592,6 +599,7 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    note_panel(area, inner, i, panel.scroll);
     let look = RowLook {
         favorites: view.favorites,
         classic: None,
@@ -1159,15 +1167,19 @@ pub fn draw(frame: &mut Frame, view: &View) {
         };
         let side = shown.label();
         match view.trash[i] {
-            Some(tv) => draw_trash_panel(
-                frame,
-                r,
-                tv,
-                view.active == i,
-                view.panel_themes[i],
-                view.icons,
-                side,
-            ),
+            Some(tv) => {
+                draw_trash_panel(
+                    frame,
+                    r,
+                    tv,
+                    view.active == i,
+                    view.panel_themes[i],
+                    view.icons,
+                    side,
+                );
+                let inner = Block::default().borders(Borders::ALL).inner(r);
+                note_panel(r, inner, i, tv.scroll);
+            }
             None => draw_panel(frame, r, view, i, side),
         }
     }
@@ -1704,6 +1716,9 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             (None, Place::Side(r)) => (r, true),
             (None, _) => continue,
         };
+        if !covered {
+            spots::note(r, Spot::Side(i));
+        }
         let label = if covered {
             ""
         } else {
@@ -1804,6 +1819,7 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             Paragraph::new(lines).style(Style::default().fg(pt.fg).bg(pt.bg)),
             list,
         );
+        note_panel(r, list, i, scroll);
         draw_scrollbar(
             frame,
             bar,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
 use crate::assoc::{self, AssocRule, DefaultAction, RunMode};
@@ -2254,6 +2254,7 @@ pub struct App {
     /// Background directory reader; tests may swap in a gated one.
     pub loader: Loader,
     next_load_id: u64,
+    mouse: mouse_glue::Mouse,
     page_height: usize,
     /// Computes the git badges of the folders shown, off the UI thread
     /// (`None` = nothing is computed; tests start without one).
@@ -2999,6 +3000,7 @@ impl App {
             undo: UndoStack::default(),
             loader: Loader::default(),
             next_load_id: 0,
+            mouse: Default::default(),
             page_height: 1,
             fetcher: if cfg!(test) {
                 None
@@ -7086,7 +7088,7 @@ impl App {
                 ) =>
             {
                 self.last_input = Some((self.mono)());
-                self.cancel_cd_on_click()
+                self.cancel_cd_on_click() | self.mouse(m)
             }
             // a key let go is activity too: a red question counts it
             Event::Key(key) => {
@@ -18246,6 +18248,13 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
+        // (what another picture on this thread noted is not of this one)
+        crate::spots::take();
+        self.draw_all(frame);
+        self.mouse.spots = crate::spots::take();
+    }
+
+    fn draw_all(&mut self, frame: &mut Frame) {
         self.settle_splash();
         self.term_width = frame.area().width;
         self.term_height = frame.area().height;
@@ -19133,6 +19142,7 @@ mod hint_glue;
 mod leader_glue;
 mod location_glue;
 mod monitor_glue;
+mod mouse_glue;
 mod packages_glue;
 mod server_glue;
 mod services_glue;
@@ -53510,6 +53520,8 @@ mod tests {
     mod leader_views;
     #[path = "location_tests.rs"]
     mod location_list;
+    #[path = "mouse_tests.rs"]
+    mod mouse;
     #[path = "subshell_tests.rs"]
     mod open_shell_here;
     #[path = "server_tests.rs"]

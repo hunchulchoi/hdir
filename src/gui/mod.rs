@@ -21,6 +21,7 @@ pub mod input;
 #[cfg(all(feature = "gui", target_os = "macos"))]
 mod macos_menu;
 pub mod mask;
+pub mod mouse;
 pub mod palette;
 pub mod picture;
 pub mod raster;

@@ -1,0 +1,135 @@
+//! What a press or a turn of the mouse does (docs/mouse.md). Only the window
+//! version sends them: a terminal keeps its mouse to itself.
+
+use super::*;
+use crate::spots::{Spot, Spots};
+use ratatui::crossterm::event::MouseButton;
+
+/// Two presses within this are one double click.
+const TWICE: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+pub(super) struct Mouse {
+    /// Of the last picture.
+    pub(super) spots: Spots,
+    /// The last press, unless it was the second of two.
+    pressed: Option<Pressed>,
+}
+
+/// Which entry of which panel was pressed, and when.
+#[derive(PartialEq)]
+struct Pressed {
+    at: Instant,
+    side: usize,
+    entry: OsString,
+}
+
+impl App {
+    /// Returns true when the screen changes.
+    pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
+        let before = self.mouse.pressed.take();
+        if matches!(event.kind, MouseEventKind::Down(_)) && self.splash.take().is_some() {
+            return true;
+        }
+        if !self.files_take_presses() {
+            return false;
+        }
+        let spot = self.mouse.spots.at(event.column, event.row);
+        let (side, index) = match spot {
+            Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
+            Some((Spot::Side(side), _)) => (*side, None),
+            None => return false,
+        };
+        let selects = match event.kind {
+            MouseEventKind::ScrollUp => return index.is_some() && self.roll(side, false),
+            MouseEventKind::ScrollDown => return index.is_some() && self.roll(side, true),
+            MouseEventKind::Down(MouseButton::Left) => {
+                event.modifiers.contains(KeyModifiers::CONTROL)
+            }
+            MouseEventKind::Down(MouseButton::Right) => true,
+            _ => return false,
+        };
+        self.focus_panel(side);
+        let entry = index.and_then(|index| Some((index, self.entry_id(side, index)?)));
+        if let Some((index, entry)) = entry {
+            *self.list_place(side).0 = index;
+            self.status = None;
+            if selects {
+                self.select_pressed(side, entry);
+            } else {
+                let at = (self.mono)();
+                let twice = before.is_some_and(|b| {
+                    (b.side, &b.entry) == (side, &entry)
+                        && at.saturating_duration_since(b.at) <= TWICE
+                });
+                if twice {
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                    return true;
+                }
+                self.mouse.pressed = Some(Pressed { at, side, entry });
+            }
+        }
+        // as after a key
+        self.sync_filter();
+        self.sync_leader();
+        true
+    }
+
+    /// Do the panels have the keys? Then a press is for them too.
+    fn files_take_presses(&self) -> bool {
+        self.hint_context()
+            .is_some_and(|c| matches!(c, Context::Panel | Context::Trash))
+            && self.leader.is_none()
+            && !self.jobwin.is_open()
+            && !self.quit_block.is_open()
+            && !self.fail_box_visible()
+    }
+
+    /// The cursor, the first row shown and the number of the entries.
+    fn list_place(&mut self, side: usize) -> (&mut usize, &mut usize, usize) {
+        match self.trash_views[side].as_mut() {
+            Some(v) => (&mut v.cursor, &mut v.scroll, v.entries.len()),
+            None => {
+                let p = &mut self.panels[side];
+                (&mut p.cursor, &mut p.scroll, p.entries.len())
+            }
+        }
+    }
+
+    /// What tells entry `index` from the others.
+    fn entry_id(&self, side: usize, index: usize) -> Option<OsString> {
+        match &self.trash_views[side] {
+            Some(v) => Some(v.entries.get(index)?.id().to_os_string()),
+            None => Some(self.panels[side].entries.get(index)?.os_name.clone()),
+        }
+    }
+
+    /// The list moves a row; the cursor only as it would leave the screen.
+    fn roll(&mut self, side: usize, down: bool) -> bool {
+        let rows = self.page_height;
+        let (cursor, scroll, len) = self.list_place(side);
+        let was = *scroll;
+        *scroll = match down {
+            true => (was + 1).min(len.saturating_sub(rows)).max(was),
+            false => was.saturating_sub(1),
+        };
+        *cursor = (*cursor).clamp(*scroll, *scroll + rows - 1);
+        *scroll != was
+    }
+
+    fn select_pressed(&mut self, side: usize, entry: OsString) {
+        let selected = match self.trash_views[side].as_mut() {
+            Some(v) => &mut v.selected,
+            None => {
+                let p = &mut self.panels[side];
+                if p.current().is_none_or(|e| e.kind == EntryKind::Parent) {
+                    return;
+                }
+                &mut p.selected
+            }
+        };
+        if !selected.remove(&entry) {
+            selected.insert(entry);
+        }
+    }
+}
