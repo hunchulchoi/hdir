@@ -201,6 +201,9 @@ pub const OPTION_AS_ALT: winit::platform::macos::OptionAsAlt =
 #[derive(Debug)]
 pub struct ImeGate {
     composing: bool,
+    /// What is being composed was handed over already (see
+    /// [`ImeGate::held_back`]).
+    given: bool,
     /// What the window was last told.
     allowed: bool,
 }
@@ -210,6 +213,7 @@ impl Default for ImeGate {
     fn default() -> Self {
         Self {
             composing: false,
+            given: false,
             allowed: true,
         }
     }
@@ -222,6 +226,24 @@ impl ImeGate {
             Ime::Commit(_) | Ime::Disabled => self.composing = false,
             Ime::Enabled => {}
         }
+        if matches!(ime, Ime::Enabled | Ime::Disabled) {
+            self.given = false;
+        }
+    }
+
+    /// Where a letter is a command (`text` false) and the input method is
+    /// about to be switched off for it, the letters it has begun to compose
+    /// are a key already: `Some` of them, once. What else comes of the same
+    /// syllable is `Some("")`. `None`: an event like any other.
+    pub fn held_back<'a>(&mut self, ime: &'a Ime, text: bool) -> Option<&'a str> {
+        match ime {
+            Ime::Preedit(_, _) | Ime::Commit(_) if self.given => Some(""),
+            Ime::Preedit(made, _) if !text && !made.is_empty() => {
+                self.given = true;
+                Some(made)
+            }
+            _ => None,
+        }
     }
 
     /// What to tell the window now that `alt` is held or not, and that text is
@@ -229,15 +251,6 @@ impl ImeGate {
     pub fn switch(&mut self, alt: bool, text: bool) -> Option<bool> {
         let allowed = text && (!alt || self.composing);
         (std::mem::replace(&mut self.allowed, allowed) != allowed).then_some(allowed)
-    }
-}
-
-/// The letters an input method began to compose where a letter is a command
-/// (`text` false): hdir gets them at once, not with the key after them.
-pub fn held_back(ime: &Ime, text: bool) -> Option<&str> {
-    match ime {
-        Ime::Preedit(made, _) if !text && !made.is_empty() => Some(made),
-        _ => None,
     }
 }
 
@@ -511,10 +524,18 @@ mod tests {
         let mut gate = ImeGate::default();
         assert_eq!(gate.switch(false, false), Some(false));
         // one that came before it was off is not held back either
-        assert_eq!(held_back(&preedit("ㅌ"), false), Some("ㅌ"));
-        assert_eq!(held_back(&preedit("ㅌ"), true), None, "text");
-        assert_eq!(held_back(&preedit(""), false), None);
-        assert_eq!(held_back(&Ime::Commit("ㅌ".into()), false), None);
+        assert_eq!(gate.held_back(&preedit("ㅌ"), true), None, "text");
+        assert_eq!(gate.held_back(&preedit(""), false), None);
+        assert_eq!(gate.held_back(&Ime::Commit("ㅌ".into()), false), None);
+        assert_eq!(gate.held_back(&preedit("ㅌ"), false), Some("ㅌ"));
+        // the next key was there before it was off: no letter comes twice
+        for more in [preedit("타"), preedit(""), Ime::Commit("타".into())] {
+            gate.heard(&more);
+            assert_eq!(gate.held_back(&more, false), Some(""), "{more:?}");
+            assert_eq!(gate.held_back(&more, true), Some(""), "{more:?}");
+        }
+        gate.heard(&Ime::Disabled);
+        assert_eq!(gate.held_back(&preedit("ㅌ"), true), None, "a new one");
         assert_eq!(gate.switch(true, false), None);
         assert_eq!(gate.switch(false, false), None);
         assert_eq!(gate.switch(false, true), Some(true));

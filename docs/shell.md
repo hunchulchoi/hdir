@@ -119,5 +119,5 @@ UI 스레드  : tick에서 표시를 보고 그린다. 키는 쓰기 스레드�
 
 ### 창 버전과 Windows
 
-- `hdir-gui`(HDIR-407): 같은 코드가 그대로 돈다. 창이 따로 하는 것은 셋이다. 커서와 조합 중인 한글을 그림 위에 덧그리고(`src/gui/raster.rs`의 `lay_cursor`, 다음 그림 전에 걷어 냄), 붙여넣기 키(Cmd+V, Linux는 Ctrl+Shift+V·Shift+Insert)에 클립보드를 워커에서 읽어 셸에 넣고, 셸이 답하는 동안 더 자주 본다(`App::next_look`). macOS에서는 글을 받는 자리(`App::takes_text`)에서만 입력기를 켠다. 글자 하나로 답하는 창에서 켜 두면 첫 글자가 조합 중인 글자로 잡혀 hdir에 오지 않는다.
+- `hdir-gui`(HDIR-407): 같은 코드가 그대로 돈다. 창이 따로 하는 것은 셋이다. 커서와 조합 중인 한글을 그림 위에 덧그리고(`src/gui/raster.rs`의 `lay_cursor`, 다음 그림 전에 걷어 냄), 붙여넣기 키(Cmd+V, Linux는 Ctrl+Shift+V·Shift+Insert)에 클립보드를 워커에서 읽어 셸에 넣고, 셸이 답하는 동안 더 자주 본다(`App::next_look`). macOS에서는 글을 받는 자리(`App::takes_text`)에서만 입력기를 켠다. 글자 하나로 답하는 창에서 켜 두면 첫 글자가 조합 중인 글자로 잡혀 hdir에 오지 않는다. 조합하던 중에 그런 창이 뜨면 그 글자는 버린다(질문의 답이 되지 않게).
 - Windows(HDIR-408): ConPTY. 앞쪽 프로세스 그룹이 없으므로 "돌고 있음"은 셸의 자식 프로세스가 있는지로 본다.

@@ -428,8 +428,10 @@ impl Gui<'_> {
             // so turning the input method off does not lose it
             WindowEvent::Ime(ime) => {
                 self.ime.heard(&ime);
-                let text = self.session.app().is_none_or(|app| app.takes_text());
-                if let Some(letters) = winit_keys::held_back(&ime, text) {
+                // (elsewhere it is never switched off, and commits them later)
+                let text = !cfg!(target_os = "macos")
+                    || self.session.app().is_none_or(|app| app.takes_text());
+                if let Some(letters) = self.ime.held_back(&ime, text) {
                     if self.redraws.accepts_input() {
                         self.feed(input::ime_commit_events(letters));
                     }

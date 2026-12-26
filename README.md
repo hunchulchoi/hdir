@@ -222,7 +222,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 | `\` `g` | 패널을 셸이 있는 폴더로 |
 | `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
 
-- 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다.
+- 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste. zsh, fish, 새 bash) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다. 구분하지 못하면(macOS의 `/bin/bash`·`sh` 등) 터미널에서처럼 줄마다 실행됩니다.
 - 화면이 좁아 패널이 하나만 보일 때는 셸이 화면 전체를 쓰고, `\` Tab으로 파일 패널과 번갈아 봅니다.
 - 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
 - 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
@@ -255,7 +255,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `\` `g` | The panel goes to the shell's folder |
 | `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
 
-- A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste, several lines go in as one piece and are not run at once.
+- A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste (zsh, fish, a recent bash), several lines go in as one piece and are not run at once. Where it does not (`/bin/bash` and `sh` on macOS), each line runs, as in any terminal.
 - With room for one panel only, the shell takes the whole screen and `\` Tab changes between it and the files.
 - While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
 - It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
