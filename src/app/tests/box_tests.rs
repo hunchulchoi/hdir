@@ -323,6 +323,7 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
             let _ = hands.launcher.run_shell(&["one".into()], Path::new("/"));
             hands.say("and now two");
             let _ = hands.launcher.run_shell(&["two".into()], Path::new("/"));
+            hands.say("done");
             hands.launcher.wait_key_after(0);
         },
         |_, (), _, _| {},
@@ -346,13 +347,25 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
     }
     until(&mut app, |a| a.box_waits_for_a_key());
     let shot = draw_text(&mut app, 80, 24);
-    let lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
-    assert_eq!(
-        lines[..6],
-        ["looking", "found?[6n", "first", "", "and now two", "second"],
-        "{shot}"
-    );
-    assert!(!shot.contains("full"), "{shot}");
+    let mut lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
+    let whole = app.box_text();
+    let mut said = vec![
+        "looking",
+        "found?[6n",
+        "first",
+        "",
+        "and now two",
+        "second",
+        "done",
+    ];
+    if cfg!(windows) {
+        // each program begins on an empty screen
+        assert_eq!(lines[0], "second", "{shot}");
+        lines = whole.lines().filter(|l| !l.is_empty()).collect();
+        said.remove(3);
+    }
+    assert_eq!(lines[..said.len()], said, "{shot}");
+    assert!(!whole.contains("full"), "{whole}");
 }
 
 /// What it wrote last may come after its end.

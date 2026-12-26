@@ -210,8 +210,10 @@ impl Line {
     }
 }
 
-/// The main screen, plain arrows, plain paste, a cursor, no colours.
-const AS_IT_WAS: &[u8] = b"\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[m";
+/// The main screen, plain arrows, plain paste, a cursor, no colours. (Not
+/// `?1049l`: that puts the cursor where it was saved last, which is the top
+/// after a program that never left the main screen.)
+const AS_IT_WAS: &[u8] = b"\x1b[?47l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[m";
 
 /// The commands of work that is done in the box: a login is typed there.
 struct BoxCmd {
@@ -726,6 +728,15 @@ impl App {
         self.box_left = true;
         self.terminal_returned();
         work.after(self, Ok(()));
+    }
+
+    /// All that was written in the box so far: on Windows what was there
+    /// before a program is not on its screen.
+    #[cfg(test)]
+    pub(super) fn box_text(&self) -> String {
+        let b = self.work_box.as_ref().expect("a box");
+        b.shared
+            .on_screen(crate::shellpane::screen::Screen::whole_text)
     }
 
     /// Programs are being replaced: no queued job starts.

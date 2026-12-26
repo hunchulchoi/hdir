@@ -637,7 +637,7 @@ fn the_window_from_homebrew_updates_itself_in_its_box() {
             let argv: Vec<_> = start.argv.iter().map(|a| a.to_string_lossy()).collect();
             assert!(argv.join(" ").ends_with(want), "{argv:?}");
             let shown = screen(app, 100, 30);
-            assert!(shown.contains(want), "{shown}");
+            assert!(app.box_text().contains(want), "{}", app.box_text());
             assert!(shown.contains("hdir 업데이트"), "{shown}");
             seen.exits(0);
         }

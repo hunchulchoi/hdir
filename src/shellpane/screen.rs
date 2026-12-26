@@ -281,6 +281,19 @@ impl Screen {
         self.parser.screen().contents()
     }
 
+    /// The earlier output and what is shown, without colours.
+    #[cfg(test)]
+    pub(crate) fn whole_text(&mut self) -> String {
+        self.scroll_up(1_000_000);
+        let mut whole = String::new();
+        while self.scrolled() > 0 {
+            whole += self.text().lines().next().unwrap_or_default();
+            whole.push('\n');
+            self.scroll_down(1);
+        }
+        whole + &self.text()
+    }
+
     /// Whether the arrows are sent in their application form.
     pub fn application_cursor(&self) -> bool {
         self.parser.screen().application_cursor()

@@ -854,8 +854,13 @@ fn packages_winget_in_a_window_runs_in_its_box() {
                 super::shell_tests::until(&mut app, |_| starts.lock().unwrap().len() > i);
                 super::shell_tests::until(&mut app, |a| a.box_takes_text());
                 assert!(app.box_is_alone());
-                let shown = draw_text(&mut app, 120, 30);
-                assert!(shown.contains("$ winget upgrade --id"), "{shown}");
+                draw_text(&mut app, 120, 30);
+                let said = app.box_text();
+                assert_eq!(
+                    said.matches("$ winget upgrade --id").count(),
+                    i + 1,
+                    "{said}"
+                );
                 if closes && i == 1 {
                     app.request_quit();
                     let shown = draw_text(&mut app, 120, 30);
