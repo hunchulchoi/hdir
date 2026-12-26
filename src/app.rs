@@ -12862,7 +12862,8 @@ impl App {
         self.reload_git();
         // a late editor: the panel may have moved on since the key, and a
         // file of the same name elsewhere is not the one that was edited
-        let listed = job.listed && self.panels[job.panel].cwd == from;
+        let still_there = crate::platform::same_dir(&self.panels[job.panel].cwd, from);
+        let listed = job.listed && still_there;
         let focus = remote.as_ref().map_or(listed, |ctx| {
             let p = &self.panels[job.panel];
             p.location
