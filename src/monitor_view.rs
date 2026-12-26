@@ -915,7 +915,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
                 .snap
                 .as_ref()
                 .filter(|s| s.measured && s.error.is_none())
-                .map(|s| s.nets.as_slice());
+                .map(|s| [&s.nets[..], &s.nets_apart[..]].concat());
+            let rates = rates.as_deref();
             netinfo_view::render_inner(frame, inner, &mut pane.net, theme, hint, rates);
             return;
         }
@@ -1072,6 +1073,7 @@ mod tests {
 
     fn snap(measured: bool) -> Snapshot {
         Snapshot {
+            nets_apart: Vec::new(),
             measured,
             cpu_total: 37.5,
             cpu_cores: vec![10.0, 90.0, 55.5, 0.0],
@@ -2199,6 +2201,16 @@ mod tests {
         let s = draw(&mut r.pane, 100, 24);
         assert!(s.contains(&format!("{}/s", size(1_500_000))), "{s}");
         assert!(s.contains("· 3"), "the count is in the title\n{s}");
+        // one that the totals leave out has its rate here too
+        let mut vpn = snap(true);
+        vpn.nets_apart = vec![crate::monitor::NetSnap {
+            name: "utun4".into(),
+            rx: 3_000_000,
+            tx: 0,
+        }];
+        r.feed(vpn);
+        let s = draw(&mut r.pane, 100, 24);
+        assert!(s.contains(&format!("{}/s", size(3_000_000))), "{s}");
         // brackets in a filter are text
         r.key(KeyCode::Char('/'));
         assert!(r.pane.typing_now());

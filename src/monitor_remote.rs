@@ -497,6 +497,7 @@ pub fn to_snapshot(cur: &Raw, prev: Option<(&Raw, f64)>, procs: bool) -> Snapsho
             })
             .collect();
     Snapshot {
+        nets_apart: Vec::new(),
         measured: prev.is_some(),
         cpu_total,
         cpu_cores,

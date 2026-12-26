@@ -73,6 +73,9 @@ pub struct Snapshot {
     pub swap_total: u64,
     pub disks: Vec<DiskSnap>,
     pub nets: Vec<NetSnap>,
+    /// Interfaces that `nets` leaves out, so no total counts them: on Windows
+    /// those without a hardware address, such as a VPN's.
+    pub nets_apart: Vec<NetSnap>,
     pub uptime: u64,
     pub procs: Vec<ProcSnap>,
     /// The sampler could not start or stopped (the text says why).
@@ -91,6 +94,29 @@ impl Snapshot {
         let outside = self.nets.iter().filter(|n| !is_loopback(&n.name));
         outside.fold((0, 0), |(r, t), n| (r + n.rx, t + n.tx))
     }
+}
+
+/// The byte counters of interfaces by name: received, sent.
+pub type Counters = std::collections::HashMap<String, (u64, u64)>;
+
+/// The rates of the interfaces in `now` that `listed` does not have. One that
+/// `last` does not know yet, or whose counter went back, has none.
+pub fn rates_apart(now: &Counters, last: &Counters, listed: &[NetSnap], secs: f64) -> Vec<NetSnap> {
+    let mut out: Vec<NetSnap> = now
+        .iter()
+        .filter(|(name, _)| !listed.iter().any(|n| &n.name == *name))
+        .map(|(name, &(rx, tx))| {
+            let (rx0, tx0) = last.get(name).copied().unwrap_or((rx, tx));
+            let per_sec = |now: u64, then: u64| (now.saturating_sub(then) as f64 / secs) as u64;
+            NetSnap {
+                name: name.clone(),
+                rx: per_sec(rx, rx0),
+                tx: per_sec(tx, tx0),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 pub fn is_loopback(name: &str) -> bool {
@@ -237,6 +263,8 @@ pub struct SysinfoSampler {
     nets: sysinfo::Networks,
     users: sysinfo::Users,
     last_net: Option<std::time::Instant>,
+    #[cfg(windows)]
+    counters: Counters,
     samples: u32,
 }
 
@@ -249,6 +277,8 @@ impl SysinfoSampler {
             nets: sysinfo::Networks::new_with_refreshed_list().map_err(err)?,
             users: sysinfo::Users::new_with_refreshed_list().map_err(err)?,
             last_net: None,
+            #[cfg(windows)]
+            counters: Counters::new(),
             samples: 0,
         })
     }
@@ -296,6 +326,15 @@ impl Sampler for SysinfoSampler {
             })
             .collect();
         nets.sort_by(|a, b| a.name.cmp(&b.name));
+        #[cfg(windows)]
+        let nets_apart = {
+            let now = crate::netinfo_win::counters();
+            let apart = rates_apart(&now, &self.counters, &nets, secs);
+            self.counters = now;
+            apart
+        };
+        #[cfg(not(windows))]
+        let nets_apart = Vec::new();
         let mut disks: Vec<DiskSnap> = Vec::new();
         for d in &self.disks {
             let total = d.total_space();
@@ -353,6 +392,7 @@ impl Sampler for SysinfoSampler {
             swap_total: self.sys.total_swap(),
             disks,
             nets,
+            nets_apart,
             uptime: sysinfo::System::uptime().unwrap_or(0),
             procs: procs_list,
             error: None,
@@ -790,6 +830,42 @@ mod tests {
         let snap = Failed("no access".into()).sample(true);
         assert_eq!(snap.error.as_deref(), Some("no access"));
         assert!(!snap.measured);
+    }
+
+    #[test]
+    fn interfaces_that_the_samples_leave_out_get_their_rates_apart() {
+        let counters = |list: &[(&str, u64, u64)]| -> Counters {
+            list.iter()
+                .map(|&(n, rx, tx)| (n.to_string(), (rx, tx)))
+                .collect()
+        };
+        let listed = [NetSnap {
+            name: "Wi-Fi".into(),
+            rx: 7,
+            tx: 7,
+        }];
+        let last = counters(&[("Wi-Fi", 0, 0), ("VPN", 1_000, 500), ("Reset", 900, 900)]);
+        let now = counters(&[
+            ("Wi-Fi", 100, 100),
+            ("VPN", 5_000, 1_500),
+            ("Reset", 10, 10),
+            ("New", 1 << 40, 1 << 40),
+        ]);
+        let apart = rates_apart(&now, &last, &listed, 2.0);
+        assert_eq!(
+            apart
+                .iter()
+                .map(|n| (n.name.as_str(), n.rx, n.tx))
+                .collect::<Vec<_>>(),
+            [("New", 0, 0), ("Reset", 0, 0), ("VPN", 2_000, 500)]
+        );
+        // the total is of the others
+        let s = Snapshot {
+            nets: listed.to_vec(),
+            nets_apart: apart,
+            ..Snapshot::default()
+        };
+        assert_eq!(s.net_total(), (7, 7));
     }
 
     #[test]

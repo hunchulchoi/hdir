@@ -6,15 +6,17 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
+    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
     IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
 };
 
+use crate::monitor::Counters;
 use crate::netinfo::{Adapter, Addr, Iface, Info, Kind, assemble, mac_text};
 
 /// How often the buffer is made bigger when the adapters grew meanwhile.
@@ -190,17 +192,40 @@ unsafe fn sockaddr(a: &SOCKET_ADDRESS) -> Option<Addr> {
     }
 }
 
-/// The bytes of each interface, from the source of the monitor's samples
-/// (the same names).
-fn totals(info: &mut Info) {
-    let Ok(nets) = sysinfo::Networks::new_with_refreshed_list() else {
-        return;
+/// The bytes received and sent of every interface by its name, also of those
+/// that sysinfo leaves out for having no hardware address (a VPN's). None when
+/// Windows does not tell.
+pub fn counters() -> Counters {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `table` is a valid place for the pointer the call gives.
+    if unsafe { GetIfTable2(&mut table) } != ERROR_SUCCESS || table.is_null() {
+        return Counters::new();
+    }
+    // SAFETY: the call succeeded: `table` points at a count and as many rows,
+    // which stay until `FreeMibTable`. The rows are reached from the pointer
+    // to the whole table, as the type names only the first.
+    let rows = unsafe {
+        let first = (&raw const (*table).Table).cast::<MIB_IF_ROW2>();
+        std::slice::from_raw_parts(first, (*table).NumEntries as usize)
     };
-    for (name, data) in &nets {
-        let name = name.to_string_lossy();
-        if let Some(i) = info.ifaces.iter_mut().find(|i| i.name == name) {
-            i.rx_total = Some(data.total_received());
-            i.tx_total = Some(data.total_transmitted());
+    let mut out = Counters::new();
+    for row in rows {
+        let end = row.Alias.iter().position(|&c| c == 0);
+        let name = String::from_utf16_lossy(&row.Alias[..end.unwrap_or(row.Alias.len())]);
+        if !name.is_empty() {
+            out.insert(name, (row.InOctets, row.OutOctets));
+        }
+    }
+    // SAFETY: the table came from `GetIfTable2`, and `rows` is not used below.
+    unsafe { FreeMibTable(table.cast()) };
+    out
+}
+
+fn totals(info: &mut Info) {
+    let all = counters();
+    for i in &mut info.ifaces {
+        if let Some(&(rx, tx)) = all.get(&i.name) {
+            (i.rx_total, i.tx_total) = (Some(rx), Some(tx));
         }
     }
 }
@@ -232,18 +257,18 @@ mod tests {
         for g in &info.gateways {
             assert!(info.ifaces.iter().any(|i| i.name == g.iface), "{info:?}");
         }
-        // (a sample does not list every adapter, such as one that is off)
         let sample = crate::monitor::SysinfoSampler::new().unwrap().sample(false);
-        let joined = |i: &Iface| sample.nets.iter().any(|n| n.name == i.name);
+        let sampled: Vec<_> = sample.nets.iter().chain(&sample.nets_apart).collect();
+        let sampled: Vec<_> = sampled.iter().map(|n| &n.name).collect();
+        let joined = |i: &Iface| sampled.contains(&&i.name);
         let with_addr = |i: &&Iface| i.up && !i.v4.is_empty();
         let missing: Vec<_> = info
             .ifaces
             .iter()
             .filter(with_addr)
-            .filter(|i| i.kind != Kind::Loopback && !(joined(i) && i.rx_total.is_some()))
+            .filter(|i| !(joined(i) && i.rx_total.is_some()))
             .map(|i| &i.name)
             .collect();
-        let sampled: Vec<_> = sample.nets.iter().map(|n| &n.name).collect();
         assert!(missing.is_empty(), "{missing:?} not in {sampled:?}");
     }
 }
