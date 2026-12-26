@@ -200,15 +200,15 @@ fn discarded(order: &Order, done: &Discarded) -> String {
             " · only those shown, the list was cut",
         );
     }
-    if let Some((files, why)) = &done.kept
-        && why == crate::trash::finder_cancelled_msg()
-    {
+    if done.cut_off > 0 {
         text += &crate::tr!(
-            " · {files}개는 취소해서 그대로 둠 · {}",
-            " · {files} stay as they are, cancelled · {}",
+            " · {}개는 취소해서 그대로 둠 · {}",
+            " · {} stay as they are, cancelled · {}",
+            done.cut_off,
             crate::trash::finder_box_msg()
         );
-    } else if let Some((files, _)) = &done.kept {
+    }
+    if let Some((files, _)) = &done.kept {
         text += &crate::tr!(
             " · {files}개는 휴지통에 넣지 못해 되돌리지 않음",
             " · {files} could not go to the trash and were not put back"
@@ -441,6 +441,8 @@ impl App {
         if let Some(end) = ended
             && let Some(job) = self.git_write.job.take()
         {
+            // (what starts next has its own)
+            self.git_write.finder = None;
             // there is nothing to stop any more
             if matches!(self.dialog, Some((_, PendingAction::GitStop))) {
                 self.dialog = None;
@@ -722,7 +724,7 @@ impl App {
         if let Some(pane) = self.git.as_mut()
             && pane.top() == Some(&top)
         {
-            let gone = |d: &Discarded| d.kept.is_none() && d.missing.is_empty();
+            let gone = |d: &Discarded| d.kept.is_none() && d.cut_off == 0 && d.missing.is_empty();
             if matches!(end, End::Done(_)) || matches!(&end, End::Discarded(d) if gone(d)) {
                 pane.go_on(order);
             }
@@ -823,10 +825,7 @@ impl App {
                 title = t("버린 뒤", "After discarding");
                 let (text, mut said) =
                     with_ill(title, discarded(order, &done), done.ill, &mut kept);
-                // (a cancel is no failure)
-                let asked = crate::trash::finder_cancelled_msg();
-                let kept = done.kept.iter().filter(|(_, why)| why != asked);
-                for (_, why) in kept.chain(&done.doubt) {
+                for (_, why) in done.kept.iter().chain(&done.doubt) {
                     said.get_or_insert_default().push(why.clone());
                 }
                 if !done.missing.is_empty() {
@@ -1648,7 +1647,10 @@ impl App {
             }
             Some(End::Discarded(done)) => {
                 let title = t("버린 뒤", "After discarding");
-                let well = done.kept.is_none() && done.missing.is_empty() && done.unseen == 0;
+                let well = done.kept.is_none()
+                    && done.cut_off == 0
+                    && done.missing.is_empty()
+                    && done.unseen == 0;
                 let text = discarded(&job.order, &done);
                 match self.quit_ill(title, text.clone(), done.ill) {
                     Some(text) => text,

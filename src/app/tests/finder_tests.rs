@@ -441,11 +441,11 @@ fn a_cancel_of_a_move_waits_for_a_finder_that_is_not_slow_yet() {
 }
 
 #[test]
-fn hdir_does_not_wait_for_the_finder_when_it_ends() {
+fn hdir_ends_in_time_although_the_finder_does_not_answer() {
     let trash = Slow::new();
     let (tmp, mut app) = moving(&trash);
     let mut said = Vec::new();
-    app.quit_job(Duration::from_secs(20), &mut said);
+    app.quit_job(Duration::from_secs(4), &mut said);
     let said = String::from_utf8(said).unwrap();
     assert!(!said.contains("아직 끝나지 않음"), "{said}");
     assert!(tmp.path().join("a.txt").exists());

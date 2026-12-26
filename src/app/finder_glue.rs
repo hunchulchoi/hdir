@@ -44,11 +44,11 @@ impl FinderWait {
     }
 
     /// The same for work that can be stopped at any time: a stop gets to the
-    /// Finder too, but only once it is slow. It nearly always answers at once,
-    /// and what it does when it is cut off is not known.
+    /// Finder too, but only to a call that has waited long. It nearly always
+    /// answers at once, and what it does when it is cut off is not known.
     pub(super) fn tick_stoppable(&mut self, now: Instant, stopping: bool) -> bool {
         let changed = self.tick(now);
-        if self.offered && stopping {
+        if self.slow && stopping {
             self.watch.cancel();
         }
         changed
@@ -135,5 +135,29 @@ impl App {
     /// The move is over; true when the Finder was cut off.
     pub(super) fn end_finder(&mut self) -> bool {
         (self.finder.take()).is_some_and(|r| r.wait.offered && r.wait.watch.cancelled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first of many sources was slow: a stop still lets the next answer.
+    #[test]
+    fn a_stop_cuts_off_only_the_call_that_is_slow() {
+        let watch = Arc::new(Watch::default());
+        let mut wait = FinderWait::new(Arc::clone(&watch));
+        let start = Instant::now();
+        watch.asking(|| {
+            wait.tick_stoppable(start, false);
+            assert!(wait.tick_stoppable(start + SLOW, false) && wait.is_slow());
+        });
+        wait.tick_stoppable(start + SLOW, false);
+        watch.asking(|| {
+            wait.tick_stoppable(start + 2 * SLOW, true);
+            assert!(!watch.cancelled() && !wait.is_slow());
+            wait.tick_stoppable(start + 3 * SLOW, true);
+            assert!(watch.cancelled());
+        });
     }
 }
