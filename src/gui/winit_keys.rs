@@ -3,6 +3,7 @@
 use winit::event::{ElementState, Ime, Modifiers};
 use winit::keyboard::{Key, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey};
 
+use super::grid::Zoom;
 use super::input::{GuiKey, GuiMods, KeyState};
 use super::syllable::Plain;
 use crate::hangul;
@@ -187,6 +188,25 @@ pub fn is_paste(key: &Key, physical: PhysicalKey, cmd: bool, mods: GuiMods, mac:
     v && held == (false, true, true, false) || insert && held == (false, false, true, false)
 }
 
+/// The window's keys for the size of the letters: Cmd (macOS) or Ctrl with
+/// `+` (or `=`, the same key without Shift), `-` and `0`.
+pub fn zoom_of(key: &Key, cmd: bool, mods: GuiMods, mac: bool) -> Option<Zoom> {
+    let held = match mac {
+        true => cmd && !mods.ctrl,
+        false => mods.ctrl && !cmd,
+    };
+    if !held || mods.alt {
+        return None;
+    }
+    let Key::Character(s) = key else { return None };
+    match (s.as_str(), mods.shift) {
+        ("+" | "=", _) => Some(Zoom::In),
+        ("-", false) => Some(Zoom::Out),
+        ("0", false) => Some(Zoom::Reset),
+        _ => None,
+    }
+}
+
 /// What a key pressed where text is typed is to a syllable that is not
 /// finished yet.
 pub fn plain_key(key: &Key, cmd: bool, mods: GuiMods) -> Plain {
@@ -345,6 +365,44 @@ mod tests {
         Event, KeyCode as CtCode, KeyEvent, KeyEventKind, KeyModifiers,
     };
     use winit::keyboard::KeyCode;
+
+    #[test]
+    fn the_keys_for_the_letters_are_the_systems_own() {
+        let key = |s: &str| Key::Character(s.into());
+        let none = GuiMods::default();
+        let ctrl = GuiMods { ctrl: true, ..none };
+        let ctrl_shift = GuiMods {
+            shift: true,
+            ..ctrl
+        };
+        let shift = GuiMods {
+            shift: true,
+            ..none
+        };
+        for (text, shifted, want) in [
+            ("=", false, Some(Zoom::In)),
+            ("+", true, Some(Zoom::In)),
+            ("+", false, Some(Zoom::In)),
+            ("-", false, Some(Zoom::Out)),
+            ("0", false, Some(Zoom::Reset)),
+            ("_", true, None),
+            ("1", false, None),
+        ] {
+            let (on_mac, elsewhere) = match shifted {
+                true => (shift, ctrl_shift),
+                false => (none, ctrl),
+            };
+            assert_eq!(zoom_of(&key(text), true, on_mac, true), want, "{text}");
+            assert_eq!(zoom_of(&key(text), false, elsewhere, false), want, "{text}");
+            // hdir's own keys: + and - select, Ctrl is a key on a Mac too
+            assert_eq!(zoom_of(&key(text), false, on_mac, true), None);
+            assert_eq!(zoom_of(&key(text), false, on_mac, false), None);
+            assert_eq!(zoom_of(&key(text), false, elsewhere, true), None);
+        }
+        let alt = GuiMods { alt: true, ..ctrl };
+        assert_eq!(zoom_of(&key("="), false, alt, false), None);
+        assert_eq!(zoom_of(&Key::Named(NamedKey::F8), false, ctrl, false), None);
+    }
 
     #[test]
     fn a_plain_hangul_letter_is_part_of_a_syllable_and_a_chord_is_not() {

@@ -32,6 +32,7 @@ use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::syllable::Loose;
 use super::winit_keys;
+use crate::restore::Window as Kept;
 use crate::term;
 
 /// Initial size in cells.
@@ -97,6 +98,8 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         terminal: None,
         surface_size: None,
         cell: CellSize { w: 0, h: 0 },
+        font: grid::FONT,
+        settling: Settling::default(),
         ime_at: None,
         redraws: Redraws::new(),
         mods: Modifiers::default(),
@@ -157,12 +160,97 @@ impl Ticker {
     }
 }
 
-/// The display scale changed: the renderer gets the font size for it. Gives
-/// the event that tells the app the grid of a `size` window, if it changed.
-fn rescaled(terminal: &mut Terminal<Raster>, scale: f64, size: (u32, u32)) -> Option<Event> {
-    let cell = terminal.backend_mut().rescale(grid::font_px(scale))?;
+/// The display scale changed, or the `font` (its height at a scale of 1): the
+/// renderer gets the font size for it. Gives the event that tells the app the
+/// grid of a `size` window, if it changed.
+fn rescaled(
+    terminal: &mut Terminal<Raster>,
+    font: u32,
+    scale: f64,
+    size: (u32, u32),
+) -> Option<Event> {
+    let cell = terminal.backend_mut().rescale(grid::font_px(font, scale))?;
     let Ok(()) = terminal.clear();
     grid::resize_event(size.0, size.1, cell)
+}
+
+/// [`rescaled`] from one font to another in a window that keeps its `size`.
+/// `None`: it has no room for a usable screen of larger letters, and they are
+/// as they were.
+fn zoomed(
+    terminal: &mut Terminal<Raster>,
+    (from, to): (u32, u32),
+    scale: f64,
+    size: (u32, u32),
+) -> Option<Event> {
+    let event = rescaled(terminal, to, scale, size);
+    let (min_w, min_h) = grid::min_window_px(terminal.backend().cell_size());
+    if event.is_none() || to > from && (size.0 < min_w || size.1 < min_h) {
+        rescaled(terminal, from, scale, size);
+        return None;
+    }
+    event
+}
+
+/// Tells when the window has had its size for a moment: it has many while it
+/// is dragged, or while it grows to the whole screen.
+#[derive(Default)]
+struct Settling {
+    seen: Option<((u32, u32), Instant)>,
+    told: bool,
+}
+
+impl Settling {
+    const FOR: Duration = Duration::from_millis(500);
+
+    /// True once for each size.
+    fn settled(&mut self, now: Instant, size: (u32, u32)) -> bool {
+        match self.seen {
+            Some((seen, since)) if seen == size => {
+                let settled = !self.told && now.saturating_duration_since(since) >= Self::FOR;
+                self.told |= settled;
+                settled
+            }
+            _ => {
+                self.seen = Some((size, now));
+                self.told = false;
+                false
+            }
+        }
+    }
+}
+
+/// How the window stands on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    Free,
+    Maximized,
+    /// Full screen or minimized: not how the next one is to open.
+    Apart,
+}
+
+fn stands(window: &Window) -> Stands {
+    if window.fullscreen().is_some() || window.is_minimized() == Some(true) {
+        Stands::Apart
+    } else if window.is_maximized() {
+        Stands::Maximized
+    } else {
+        Stands::Free
+    }
+}
+
+/// What to keep of a window that shows `cols` x `rows`, after what `was` kept.
+fn kept(was: Option<Kept>, font: u32, (cols, rows): (u16, u16), stands: Stands) -> Kept {
+    let was = was.unwrap_or(Kept::sized(font, COLS, ROWS));
+    match stands {
+        Stands::Free => Kept::sized(font, cols, rows),
+        Stands::Maximized => Kept {
+            font,
+            maximized: true,
+            ..was
+        },
+        Stands::Apart => Kept { font, ..was },
+    }
 }
 
 /// Where a due tick runs around an event, besides `about_to_wait`.
@@ -214,6 +302,9 @@ struct Gui<'a> {
     /// The size the surface was last told, to resize it only when it changes.
     surface_size: Option<(u32, u32)>,
     cell: CellSize,
+    /// The height of the letters, at a display scale of 1.
+    font: u32,
+    settling: Settling,
     /// The cell the input method was last told that text is typed in.
     ime_at: Option<(u16, u16, CellSize)>,
     /// Every decision about when and how to draw; this file carries them out.
@@ -238,12 +329,15 @@ impl Gui<'_> {
     ) -> anyhow::Result<(Arc<Window>, Surface, Terminal<Raster>)> {
         let attrs = window_attributes();
         let window = Arc::new(event_loop.create_window(attrs)?);
+        // as the last one was
+        let was = self.session.app().and_then(|app| app.restore.window);
+        self.font = was.map_or(grid::FONT, |w| w.font);
         window.set_ime_allowed(true);
         let fonts = self.fonts.take().context("the fonts were already used")?;
         let mut set = FontSet::from_fonts(
             fonts.regular,
             fonts.bold,
-            grid::font_px(window.scale_factor()),
+            grid::font_px(self.font, window.scale_factor()),
         )?;
         if !fonts.lazy.is_empty() {
             set = set.with_fallback(fonts.lazy, Box::new(fontset::read_file), Box::new(note));
@@ -252,13 +346,23 @@ impl Gui<'_> {
         if self.cell.w == 0 {
             return Err(anyhow!("the font has no usable width"));
         }
-        let (w, h) = grid::window_px(COLS, ROWS, self.cell);
+        let (cols, rows) = was.map_or((COLS, ROWS), |w| (w.cols, w.rows));
+        let screen = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .map(|m| (m.size().width, m.size().height))
+            .filter(|&(w, h)| w > 0 && h > 0);
+        let (cols, rows) = grid::fitting(cols, rows, self.cell, screen);
+        let (w, h) = grid::window_px(cols, rows, self.cell);
         if w > 0 && h > 0 {
             let _ = window.request_inner_size(PhysicalSize::new(w, h));
         }
         let (min_w, min_h) = grid::min_window_px(self.cell);
         if min_w > 0 && min_h > 0 {
             window.set_min_inner_size(Some(PhysicalSize::new(min_w, min_h)));
+        }
+        if was.is_some_and(|w| w.maximized) {
+            window.set_maximized(true);
         }
         let context = softbuffer::Context::new(window.clone())
             .map_err(|e| anyhow!("no display to draw on: {e}"))?;
@@ -282,9 +386,58 @@ impl Gui<'_> {
         let Some(app) = self.session.app() else {
             return;
         };
-        if self.ticker.due(now) && app.running && app.tick() {
-            self.redraws.changed();
+        if self.ticker.due(now) && app.running {
+            if app.tick() {
+                self.redraws.changed();
+            }
+            let size = self.terminal.as_ref().map(|t| t.backend().px_size());
+            if size.is_some_and(|size| self.settling.settled(now, size)) {
+                self.keep_window();
+            }
         }
+    }
+
+    /// Note how the window is, for the next one.
+    fn keep_window(&mut self) {
+        let (Some(window), Some(terminal)) = (self.window.as_ref(), self.terminal.as_ref()) else {
+            return;
+        };
+        let (w, h) = terminal.backend().px_size();
+        let cells = grid::grid_size(w, h, self.cell);
+        let stands = stands(window);
+        if let Some(app) = self.session.app() {
+            app.restore.window = Some(kept(app.restore.window, self.font, cells, stands));
+        }
+    }
+
+    /// The keys for larger and smaller letters.
+    fn zoom(&mut self, zoom: grid::Zoom) {
+        let (Some(window), Some(terminal)) = (self.window.as_ref(), self.terminal.as_mut()) else {
+            return;
+        };
+        let (from, to) = (self.font, grid::zoomed(self.font, zoom));
+        let mut said = crate::tr!("글자 크기 {to}", "Letter size {to}");
+        if from != to {
+            let size = window.inner_size();
+            let scale = window.scale_factor();
+            match zoomed(terminal, (from, to), scale, (size.width, size.height)) {
+                Some(event) => {
+                    self.font = to;
+                    self.cells_changed(Some(event));
+                    self.keep_window();
+                }
+                None => {
+                    said = crate::tr!(
+                        "창이 작아서 글자를 {to}(으)로 키울 수 없음: 창을 먼저 키우세요",
+                        "No room for letters of size {to}: make the window larger first"
+                    );
+                }
+            }
+        }
+        if let Some(app) = self.session.app() {
+            app.status = Some(said);
+        }
+        self.redraws.changed();
     }
 
     /// What the app asked for while handling events or ticking: actions this
@@ -438,6 +591,18 @@ impl Gui<'_> {
                         return;
                     }
                 }
+                let cmd = self.mods.state().super_key();
+                if state != input::KeyState::Released
+                    && let Some(zoom) = winit_keys::zoom_of(
+                        &event.logical_key,
+                        cmd,
+                        mods,
+                        cfg!(target_os = "macos"),
+                    )
+                {
+                    self.zoom(zoom);
+                    return;
+                }
                 if state != input::KeyState::Released
                     && winit_keys::is_paste(
                         &event.logical_key,
@@ -507,7 +672,17 @@ impl Gui<'_> {
             return;
         };
         let size = window.inner_size();
-        let event = rescaled(terminal, scale_factor, (size.width, size.height));
+        let event = rescaled(terminal, self.font, scale_factor, (size.width, size.height));
+        self.cells_changed(event);
+    }
+
+    /// The letters have another size, the window has not; `event` tells the
+    /// app of its new grid.
+    fn cells_changed(&mut self, event: Option<Event>) {
+        let (Some(window), Some(terminal)) = (self.window.as_ref(), self.terminal.as_ref()) else {
+            return;
+        };
+        let size = window.inner_size();
         self.cell = terminal.backend().cell_size();
         let (min_w, min_h) = grid::min_window_px(self.cell);
         if min_w > 0 && min_h > 0 {
@@ -910,7 +1085,7 @@ mod tests {
     }
 
     fn fake_terminal(scale: f64, size: (u32, u32)) -> Terminal<Raster> {
-        let px = grid::font_px(scale);
+        let px = grid::font_px(grid::FONT, scale);
         let cell = CellSize { w: px / 2, h: px };
         let mut raster = Raster::new(Box::new(FakeFont::new(cell.w, cell.h)), cell);
         raster.resize(size.0, size.1);
@@ -931,7 +1106,7 @@ mod tests {
         paint(&mut t);
         assert!(t.backend().cache_len() > 0);
 
-        let ev = rescaled(&mut t, 2.0, size);
+        let ev = rescaled(&mut t, grid::FONT, 2.0, size);
         assert_eq!(t.backend().cell_size(), CellSize { w: 20, h: 40 });
         assert_eq!(ev, Some(Event::Resize(40, 10)));
         assert_eq!(t.backend().cache_len(), 0, "no mask of the old scale");
@@ -954,12 +1129,62 @@ mod tests {
         let mut t = fake_terminal(2.0, size);
         paint(&mut t);
         // no Resized follows when the window keeps its pixel size
-        let ev = rescaled(&mut t, 1.0, size);
+        let ev = rescaled(&mut t, grid::FONT, 1.0, size);
         assert_eq!(ev, Some(Event::Resize(80, 20)));
         paint(&mut t);
         let mut fresh = fake_terminal(1.0, size);
         paint(&mut fresh);
         assert_eq!(t.backend().pixels(), fresh.backend().pixels());
+    }
+
+    #[test]
+    fn larger_letters_are_fewer_in_a_window_that_keeps_its_size() {
+        let size = (800, 400);
+        let mut t = fake_terminal(1.0, size);
+        paint(&mut t);
+        let ev = zoomed(&mut t, (20, 16), 1.0, size);
+        assert_eq!(ev, Some(Event::Resize(100, 25)));
+        assert_eq!(t.backend().px_size(), size);
+        assert_eq!(t.backend().damage(), Damage::Full);
+        let ev = zoomed(&mut t, (16, 40), 1.0, size);
+        assert_eq!(ev, Some(Event::Resize(40, 10)));
+        // one more step has no room: nothing changes
+        assert_eq!(zoomed(&mut t, (40, 48), 1.0, size), None);
+        assert_eq!(t.backend().cell_size(), CellSize { w: 20, h: 40 });
+        // but smaller ones always may be had
+        assert!(zoomed(&mut t, (40, 36), 1.0, (100, 60)).is_some());
+    }
+
+    #[test]
+    fn a_size_counts_once_it_has_stayed_for_a_moment() {
+        let mut s = Settling::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!s.settled(at(0), (800, 400)));
+        assert!(!s.settled(at(400), (800, 400)));
+        // dragged on
+        assert!(!s.settled(at(600), (810, 400)));
+        assert!(!s.settled(at(1000), (810, 400)));
+        assert!(s.settled(at(1100), (810, 400)));
+        assert!(!s.settled(at(1700), (810, 400)), "once");
+        assert!(!s.settled(at(1800), (800, 400)));
+        assert!(s.settled(at(2300), (800, 400)));
+    }
+
+    #[test]
+    fn a_maximized_or_full_window_keeps_the_size_it_had_before() {
+        let free = kept(None, 20, (120, 35), Stands::Free);
+        assert_eq!(free, Kept::sized(20, 120, 35));
+        let max = kept(Some(free), 24, (200, 60), Stands::Maximized);
+        assert_eq!((max.cols, max.rows, max.maximized), (120, 35, true));
+        assert_eq!(max.font, 24);
+        // full screen from there, and back to a free one
+        assert_eq!(kept(Some(max), 24, (210, 64), Stands::Apart), max);
+        let free = kept(Some(max), 24, (90, 30), Stands::Free);
+        assert_eq!((free.cols, free.rows, free.maximized), (90, 30, false));
+        // one that was maximized from the start
+        let max = kept(None, 20, (200, 60), Stands::Maximized);
+        assert_eq!((max.cols, max.rows, max.maximized), (COLS, ROWS, true));
     }
 
     #[test]

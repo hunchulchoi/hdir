@@ -4298,6 +4298,8 @@ impl App {
         let Some(saved) = saved else {
             return;
         };
+        // (a window that was made meanwhile is as it is)
+        self.restore.window = self.restore.window.or(saved.window);
         let plan = crate::restore::plan(&saved, run.keeps_start());
         if plan.places.iter().all(Option::is_none) {
             return;
@@ -4464,6 +4466,7 @@ impl App {
             crate::restore::Saved {
                 active: self.active.min(1),
                 panels,
+                window: self.restore.window,
             },
         ))
     }

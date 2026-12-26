@@ -14,6 +14,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -84,12 +85,60 @@ pub struct Place {
     pub name: Option<OsString>,
 }
 
+/// How the window of `hdir-gui` was. (Not where: the display may be gone.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// The height of the letters, in pixels at a display scale of 1.
+    pub font: u32,
+    /// Its size in cells while it was neither maximized nor full screen: as
+    /// much is seen on a display of another scale.
+    pub cols: u16,
+    pub rows: u16,
+    pub maximized: bool,
+}
+
+impl Window {
+    /// What a file may ask for.
+    pub const FONT: RangeInclusive<u32> = 10..=48;
+    const COLS: RangeInclusive<u16> = 40..=1000;
+    const ROWS: RangeInclusive<u16> = 10..=1000;
+
+    /// One of `cols` x `rows` that [`Self::read`] takes.
+    pub fn sized(font: u32, cols: u16, rows: u16) -> Window {
+        Window {
+            font,
+            cols: cols.clamp(*Self::COLS.start(), *Self::COLS.end()),
+            rows: rows.clamp(*Self::ROWS.start(), *Self::ROWS.end()),
+            maximized: false,
+        }
+    }
+
+    /// `None`: something in it is missing or cannot be.
+    fn read(table: &toml::Value) -> Option<Window> {
+        fn number<T: TryFrom<i64> + PartialOrd>(
+            v: Option<&toml::Value>,
+            may: RangeInclusive<T>,
+        ) -> Option<T> {
+            let n = T::try_from(v?.as_integer()?).ok()?;
+            may.contains(&n).then_some(n)
+        }
+        Some(Window {
+            font: number(table.get("font"), Self::FONT)?,
+            cols: number(table.get("cols"), Self::COLS)?,
+            rows: number(table.get("rows"), Self::ROWS)?,
+            maximized: table.get("maximized").and_then(toml::Value::as_bool) == Some(true),
+        })
+    }
+}
+
 /// What the file holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     /// 0 = left, 1 = right.
     pub active: usize,
     pub panels: [Option<Place>; 2],
+    /// `None`: no window has written it.
+    pub window: Option<Window>,
 }
 
 // ---- the file text ----
@@ -186,6 +235,17 @@ pub fn encode(saved: &Saved) -> String {
             put(&mut out, "name", n);
         }
     }
+    if let Some(w) = &saved.window {
+        let Window {
+            font,
+            cols,
+            rows,
+            maximized,
+        } = w;
+        out.push_str(&format!(
+            "\n[window]\nfont = {font}\ncols = {cols}\nrows = {rows}\nmaximized = {maximized}\n"
+        ));
+    }
     out
 }
 
@@ -205,6 +265,8 @@ struct File {
     active: Option<i64>,
     left: Option<Row>,
     right: Option<Row>,
+    /// Anything: what is wrong in it does not cost the folders.
+    window: Option<toml::Value>,
 }
 
 impl Row {
@@ -237,6 +299,7 @@ pub fn decode(text: &str) -> Option<Saved> {
     Some(Saved {
         active: usize::from(file.active == Some(1)),
         panels,
+        window: file.window.as_ref().and_then(Window::read),
     })
 }
 
@@ -758,6 +821,8 @@ pub struct Session {
     /// The folder each panel was taken back to, while it is there: that was
     /// not the user's visit.
     pub landed: [Option<PathBuf>; 2],
+    /// How the window was, and is: a terminal run only hands it on.
+    pub window: Option<Window>,
     /// How long a saved folder may take.
     pub wait: Duration,
     /// Where a failed save is noted for the next start (the window has no
@@ -774,6 +839,7 @@ impl Default for Session {
             from: [None, None],
             held: [None, None],
             landed: [None, None],
+            window: None,
             wait: FIND_WAIT,
             report: None,
         }
@@ -800,6 +866,62 @@ mod tests {
         Saved {
             active,
             panels: [a, b],
+            window: None,
+        }
+    }
+
+    const WINDOW: Window = Window {
+        font: 24,
+        cols: 130,
+        rows: 40,
+        maximized: true,
+    };
+
+    #[test]
+    fn the_window_is_kept_beside_the_folders() {
+        let mut s = saved(Some(place(std::env::temp_dir(), None)), None, 0);
+        round_trip(&s);
+        s.window = Some(WINDOW);
+        round_trip(&s);
+    }
+
+    #[test]
+    fn any_window_there_was_can_be_read_again() {
+        for (cols, rows) in [(0, 0), (90, 25), (u16::MAX, u16::MAX)] {
+            let mut s = saved(Some(place(std::env::temp_dir(), None)), None, 0);
+            s.window = Some(Window::sized(20, cols, rows));
+            round_trip(&s);
+        }
+    }
+
+    /// Nor is a window made that nobody can use.
+    #[test]
+    fn a_wrong_window_does_not_cost_the_folders() {
+        let folders = saved(Some(place(std::env::temp_dir(), None)), None, 0);
+        let good = "font = 24\ncols = 130\nrows = 40";
+        for (table, want) in [
+            (format!("[window]\n{good}\nmaximized = true"), Some(WINDOW)),
+            (
+                format!("[window]\n{good}\nmaximized = 3\nlater = 1"),
+                Some(Window {
+                    maximized: false,
+                    ..WINDOW
+                }),
+            ),
+            (format!("[window]\n{}", good.replace("24", "4")), None),
+            (format!("[window]\n{}", good.replace("24", "4000")), None),
+            (format!("[window]\n{}", good.replace("130", "-1")), None),
+            (format!("[window]\n{}", good.replace("130", "70000")), None),
+            (format!("[window]\n{}", good.replace("40", "\"40\"")), None),
+            (format!("[window]\n{}", good.replace("rows", "row")), None),
+            ("[[window]]\nfont = 24".into(), None),
+        ] {
+            let d = decode(&format!("{}\n{table}\n", encode(&folders)));
+            let want = Saved {
+                window: want,
+                ..folders.clone()
+            };
+            assert_eq!(d, Some(want), "{table}");
         }
     }
 
@@ -1282,6 +1404,7 @@ mod tests {
         let saved = Saved {
             panels: [here.clone(), here],
             active: 0,
+            window: None,
         };
         save(t.path(), &saved).unwrap();
         assert_eq!(found(), (true, false, false));
@@ -1344,6 +1467,7 @@ mod tests {
                 None,
             ],
             active: 0,
+            window: None,
         };
         let now = std::time::SystemTime::now();
         let hour = Duration::from_secs(3600);
@@ -1593,6 +1717,30 @@ mod tests {
             assert!(here(&app, 0, &t.start), "the given folder stays");
             assert!(here(&app, 1, &t.b), "the right panel still goes back");
             assert_eq!(app.active, 0, "the given folder's panel is the active one");
+        }
+
+        /// A terminal run has no window, and does not lose what it was.
+        #[test]
+        fn the_window_is_saved_as_it_is_and_handed_on_by_the_terminal() {
+            for program in [Program::Gui, Program::Terminal] {
+                let t = tree();
+                let mut saved = two_places(&t, 0);
+                saved.window = Some(WINDOW);
+                write_saved(&t.cfg, &saved);
+                let mut app = app_on(&t, program, false, "restore = true\n");
+                assert_eq!(app.restore.window, Some(WINDOW), "known at once");
+                let kept = |a: &App| a.place_to_save().unwrap().1.window;
+                assert_eq!(kept(&app), Some(WINDOW));
+                let now = Window { cols: 90, ..WINDOW };
+                app.restore.window = Some(now);
+                assert_eq!(kept(&app), Some(now));
+            }
+            let t = tree();
+            let mut saved = two_places(&t, 0);
+            saved.window = Some(WINDOW);
+            write_saved(&t.cfg, &saved);
+            let app = app_on(&t, Program::Gui, false, "restore = false\n");
+            assert_eq!(app.restore.window, None);
         }
 
         #[test]
