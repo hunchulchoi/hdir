@@ -478,3 +478,52 @@ fn a_cancel_of_a_delete_lets_a_quick_call_answer_although_one_was_slow() {
     assert_eq!(trash.calls.load(Ordering::SeqCst), 2, "started after it");
     assert_eq!(left(&tmp), [false, true]);
 }
+
+/// Without this the Finder would go on after hdir is gone, with what hdir
+/// said was not moved. No tick runs any more by then.
+#[test]
+fn a_delete_the_finder_does_not_answer_is_cut_off_when_hdir_is_ended() {
+    let (tmp, mut app, trash) = silent();
+    app.terminate();
+    let mut said = Vec::new();
+    let start = Instant::now();
+    assert!(!app.quit_jobs(Duration::from_secs(4), &mut said));
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "waited to the end"
+    );
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("취소함 2개"), "{said}");
+    assert!(!said.contains("진행 중"), "{said}");
+    assert_eq!(trash.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(left(&tmp), [true, true]);
+}
+
+/// One that answers in that time is done, and nothing more is started.
+#[test]
+fn a_finder_that_answers_while_hdir_ends_is_not_cut_off() {
+    for fails in [false, true] {
+        let (tmp, mut app, trash) = silent();
+        trash.fail_next.store(fails, Ordering::SeqCst);
+        app.terminate();
+        trash.answer.store(true, Ordering::SeqCst);
+        let mut said = Vec::new();
+        let clean = app.quit_jobs(Duration::from_secs(30), &mut said);
+        assert_eq!(clean, !fails);
+        assert_eq!(trash.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(left(&tmp), [fails, fails]);
+    }
+}
+
+/// What else hdir waits for at its end may have used up the time.
+#[test]
+fn the_finder_is_cut_off_also_when_no_time_is_left() {
+    let (tmp, mut app, _trash) = silent();
+    app.terminate();
+    let mut said = Vec::new();
+    app.quit_jobs(Duration::ZERO, &mut said);
+    assert!(app.task.is_none(), "not taken in");
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("취소함 2개"), "{said}");
+    assert_eq!(left(&tmp), [true, true]);
+}

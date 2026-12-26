@@ -644,7 +644,8 @@ pub fn both_ways(
 ) -> Result<(), TrashError> {
     let asked = finder();
     if watch.cancelled() || asked == Err(stopped_by_cancel()) {
-        return Err(stopped_by_cancel());
+        // (an error of its own is still the reason)
+        return asked.and(Err(stopped_by_cancel()));
     }
     let done = system();
     asked.and(done)
@@ -701,12 +702,9 @@ pub fn delete_with(
                         if !e.last && !watch.cancelled() {
                             return Err(e.why);
                         }
-                        let why = match watch.cancelled() {
-                            true => finder_cancelled_msg().to_string(),
-                            false => e.why,
-                        };
-                        stopped = Some(why.clone());
-                        gone_or(p, &why)
+                        let r = gone_or(p, &e.why);
+                        stopped = Some(e.why);
+                        r
                     }),
                 },
             };
@@ -3070,12 +3068,13 @@ mod tests {
                 },
             );
             assert_eq!(calls.get(), 1, "{cancel}");
-            let why = if cancel {
-                super::finder_cancelled_msg()
+            // the one that failed says why, the other was not started
+            let want = if cancel {
+                ["one", super::finder_cancelled_msg()]
             } else {
-                "late"
+                ["late", "late"]
             };
-            assert_eq!(whys(&r), [Some(why), Some(why)]);
+            assert_eq!(whys(&r), want.map(Some));
         }
     }
 
@@ -3091,6 +3090,13 @@ mod tests {
             || panic!("started after a cancel"),
         );
         assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+        // an error of its own is still the reason
+        let r = super::both_ways(
+            &w,
+            || Err(failed("not allowed")),
+            || panic!("started after a cancel"),
+        );
+        assert_eq!(r, Err(failed("not allowed")));
         // cancelled in the Finder's own box
         let r = super::both_ways(
             &super::Watch::default(),

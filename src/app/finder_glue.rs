@@ -60,6 +60,14 @@ impl FinderWait {
     }
 }
 
+/// How a move ended.
+pub(super) struct FinderEnd {
+    /// Some of it may not have been started.
+    pub(super) cancelled: bool,
+    /// The Finder was cut off: a box of its own may still be open.
+    pub(super) cut: bool,
+}
+
 /// A delete that runs.
 pub(super) struct FinderRun {
     id: JobId,
@@ -133,9 +141,29 @@ impl App {
         }
     }
 
-    /// The move is over; true when the Finder was cut off.
-    pub(super) fn end_finder(&mut self) -> bool {
-        (self.finder.take()).is_some_and(|r| r.wait.offered && r.wait.watch.cancelled())
+    /// hdir ends: nothing more is asked for, whether a cancel was offered or
+    /// not.
+    pub(super) fn quit_finder(&self) {
+        if let Some(run) = &self.finder {
+            run.wait.watch.cancel();
+        }
+    }
+
+    /// The last moment before hdir is gone. Left alone, the Finder could
+    /// still move what was reported as not moved.
+    pub(super) fn cut_finder(&self) {
+        if let Some(run) = &self.finder {
+            run.wait.watch.cut();
+        }
+    }
+
+    /// The move is over.
+    pub(super) fn end_finder(&mut self) -> FinderEnd {
+        let watch = self.finder.take().map(|r| r.wait.watch);
+        FinderEnd {
+            cancelled: watch.as_ref().is_some_and(|w| w.cancelled()),
+            cut: watch.is_some_and(|w| w.is_cut()),
+        }
     }
 }
 
