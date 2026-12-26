@@ -2565,6 +2565,8 @@ pub struct App {
     /// The folder the open cleanup view reads, to read it again.
     cleanup_folder: Option<cleanup_glue::Folder>,
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
+    /// The move to the trash that runs, as far as the Finder is waited for.
+    finder: Option<finder_glue::FinderRun>,
     cleanup_rescan: bool,
     /// Per panel: the load that goes up from a folder a job of hdir's took
     /// away, and what vanished there (see [`App::follow_removed`]).
@@ -3152,6 +3154,7 @@ impl App {
             downloads_dir: cleanup_glue::default_downloads(),
             cleanup_folder: None,
             cleanup_delete: None,
+            finder: None,
             cleanup_rescan: false,
             leaving: [None, None],
             tree_gen: 0,
@@ -8517,7 +8520,7 @@ impl App {
 
     /// Cancel the job with this id, waiting or running.
     fn cancel_job_by_id(&mut self, id: JobId) {
-        if self.cancel_beside(id) || self.cancel_cleanup(id) {
+        if self.cancel_beside(id) || self.cancel_cleanup(id) || self.cancel_finder(id) {
             return;
         }
         match self.queue.cancel(id) {
@@ -14536,6 +14539,7 @@ impl App {
             What::Cleanup { job, blockers } => {
                 let trash = Arc::clone(&self.trash);
                 self.task_job = Some(id);
+                self.watch_finder(id, Arc::clone(&job.watch));
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
                     BgResult::Trash(job.run(&*trash, &blockers))
                 }));
@@ -14551,6 +14555,8 @@ impl App {
                 let expect = if waited { expect } else { Vec::new() };
                 let trash = Arc::clone(&self.trash);
                 self.task_job = Some(id);
+                let watch = Arc::new(trash::Watch::default());
+                self.watch_finder(id, Arc::clone(&watch));
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
                     // links and `..` are resolved here, off the UI thread
                     let stopped = blockers.stops(&paths);
@@ -14561,7 +14567,7 @@ impl App {
                         .filter(|p| !stopped_paths.contains(p))
                         .cloned()
                         .collect();
-                    let mut done = trash::delete_checked(&*trash, &live, &expect);
+                    let mut done = trash::delete_checked(&*trash, &live, &expect, &watch);
                     for (p, why) in stopped {
                         done.results.push((p, Err(why)));
                     }
@@ -14918,7 +14924,8 @@ impl App {
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
-        let window = self.tick_job_window();
+        let finder = self.tick_finder();
+        let window = self.tick_job_window() | finder;
         let asking = self.tick_quit_block() | self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
         job || window
@@ -15033,6 +15040,8 @@ impl App {
             return false;
         };
         let queued = self.task_job.take();
+        // was the Finder cut off?
+        let cut_off = self.end_finder();
         let changes = task.kind.changes_something();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
@@ -15057,8 +15066,21 @@ impl App {
                     .and_then(|(_, r)| r.as_ref().err())
                     .cloned()
                     .unwrap_or_default();
+                let left = failed.iter().filter(|(_, r)| {
+                    r.as_ref()
+                        .is_err_and(|why| why == trash::finder_cancelled_msg())
+                });
+                let left = left.count();
+                // (it may have come too late)
+                let cut_off = cut_off && left > 0;
+                // nothing but what the cancel left: not a problem to report
+                let cancelled = cut_off && left == failed.len();
                 let mut status = match failed.len() {
                     0 => crate::tr!("휴지통: {ok}개", "Trash: {ok} items"),
+                    n if cancelled => crate::tr!(
+                        "휴지통: {ok}개, 취소함 {n}개",
+                        "Trash: {ok} items, {n} cancelled"
+                    ),
                     _ if ok == 0 => crate::tr!("오류: {first}", "Error: {first}"),
                     n => crate::tr!(
                         "휴지통: {ok}개, 실패 {n}개: {first}",
@@ -15068,11 +15090,16 @@ impl App {
                 if lost > 0 {
                     status.push_str(crate::i18n::t(" · 되돌리기 정보 없음", " · no undo info"));
                 }
+                if cut_off {
+                    status = format!("{status} · {}", trash::finder_box_msg());
+                }
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
                 // quitting: no box is seen, `quit_jobs` prints the lines
-                if !self.running && !failed.is_empty() {
+                if cancelled {
+                    // (the status says it)
+                } else if !self.running && !failed.is_empty() {
                     let n = failed.len();
                     if n == 1 {
                         self.quit_problems.push(status.clone());
@@ -15112,6 +15139,8 @@ impl App {
                 }
                 let state = if failed.is_empty() {
                     tasks::State::Done
+                } else if cancelled {
+                    tasks::State::Cancelled
                 } else {
                     tasks::State::Failed
                 };
@@ -18804,6 +18833,7 @@ mod fail_glue;
 mod faillog_glue;
 mod fav_glue;
 mod fetch_glue;
+mod finder_glue;
 mod goto_glue;
 mod hangul_glue;
 mod jobwin_glue;
@@ -52989,6 +53019,9 @@ mod tests {
 
     #[path = "help_reload_tests.rs"]
     mod help_reload_tests;
+
+    #[path = "finder_tests.rs"]
+    mod finder_tests;
 
     #[path = "jobwin_tests.rs"]
     mod job_window;

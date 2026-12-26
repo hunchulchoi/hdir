@@ -163,6 +163,10 @@ impl App {
                 b.cancellable = true;
                 b.cancelling = d.cancelling();
             }
+            if let Some(cancelling) = self.finder_blocker(id) {
+                b.cancellable = true;
+                b.cancelling = cancelling;
+            }
             task_listed |= self.task_job == Some(id) && self.task.is_some();
             out.push(b);
         }
@@ -385,6 +389,7 @@ impl App {
         if let Some(d) = &self.cleanup_delete {
             d.cancel();
         }
+        self.stop_finder();
         self.stop_git_write();
         let left = self.blockers();
         if left.is_empty() {
@@ -426,6 +431,8 @@ impl App {
         // one asked for earlier that only now reaches the line
         if self.quit_block.cancelling_all() {
             self.cancel_waiting_jobs();
+            // one the Finder has only now left waiting too long
+            self.stop_finder();
         }
         let left = self.blockers();
         let now = (self.mono)();

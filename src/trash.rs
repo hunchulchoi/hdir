@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use trash::TrashItem;
 
@@ -140,6 +142,16 @@ pub trait TrashBackend: Send + Sync {
         _load: &mut crate::recycle::Load,
     ) -> Vec<(PathBuf, Result<(), String>)> {
         self.delete(paths)
+    }
+    /// [`delete_after`](Self::delete_after) that can be watched and cancelled
+    /// (only the Finder of macOS can keep a call waiting).
+    fn delete_watched(
+        &self,
+        paths: &[PathBuf],
+        load: &mut crate::recycle::Load,
+        _watch: &Watch,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        self.delete_after(paths, load)
     }
     /// Newest first. Only meaningful when [`supports_view`](Self::supports_view).
     fn list(&self) -> Result<Vec<TrashEntry>, String>;
@@ -368,9 +380,15 @@ pub fn delete_checked(
     store: &dyn TrashBackend,
     paths: &[PathBuf],
     expect: &[(PathBuf, crate::tasks::Stamp)],
+    watch: &Watch,
 ) -> TrackedDelete {
+    let run = |paths: &[PathBuf]| {
+        delete_tracked_by(store, || {
+            store.delete_watched(paths, &mut Default::default(), watch)
+        })
+    };
     if expect.is_empty() {
-        return delete_tracked(store, paths);
+        return run(paths);
     }
     let bad = crate::tasks::stamps_changed_since(expect);
     let bad_set: std::collections::HashSet<&PathBuf> = bad.iter().map(|(b, _)| b).collect();
@@ -379,7 +397,7 @@ pub fn delete_checked(
         .filter(|p| !bad_set.contains(p))
         .cloned()
         .collect();
-    let mut done = delete_tracked(store, &live);
+    let mut done = run(&live);
     for (p, why) in bad {
         done.results.push((p, Err(why)));
     }
@@ -453,32 +471,239 @@ pub fn delete_tracked_by(
     }
 }
 
+/// What a move to the trash and the app tell each other.
+#[derive(Debug, Default)]
+pub struct Watch {
+    pub cancel: AtomicBool,
+    /// The Finder's calls, begun and ended: odd while one is out.
+    calls: AtomicUsize,
+}
+
+impl Watch {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Run `call`, which waits for the Finder.
+    pub fn asking<T>(&self, call: impl FnOnce() -> T) -> T {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = call();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        answer
+    }
+
+    /// Which call is waiting for the Finder now.
+    pub fn unanswered(&self) -> Option<usize> {
+        let calls = self.calls.load(Ordering::SeqCst);
+        (calls % 2 == 1).then_some(calls)
+    }
+}
+
+/// Why a call that trashes failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashError {
+    pub why: String,
+    /// Calling again would only wait or ask again.
+    pub last: bool,
+}
+
+impl From<String> for TrashError {
+    fn from(why: String) -> Self {
+        Self { why, last: false }
+    }
+}
+
+fn stopped_by_cancel() -> TrashError {
+    TrashError {
+        why: finder_cancelled_msg().into(),
+        last: true,
+    }
+}
+
+pub fn finder_cancelled_msg() -> &'static str {
+    crate::i18n::t("취소함", "cancelled")
+}
+
+/// The Finder answers only once its own box (a password, an error) is closed,
+/// and that box outlives the program that asked.
+pub fn finder_box_msg() -> &'static str {
+    crate::i18n::t(
+        "Finder가 띄운 창이 남아 있으면 닫으세요(암호를 넣으면 옮겨질 수 있음)",
+        "close its box if one is still open (a password there may still move the item)",
+    )
+}
+
+/// The AppleScript that asks the Finder to put `paths` in the trash.
+pub fn finder_script(paths: &[&str]) -> String {
+    let files: Vec<String> = paths
+        .iter()
+        .map(|p| format!("POSIX file \"{}\"", applescript_text(p)))
+        .collect();
+    let files = files.join(", ");
+    format!("tell application \"Finder\" to delete {{ {files} }}")
+}
+
+/// The inside of an AppleScript string. These are all the escapes it has; it
+/// takes every other character, controls too, as it is.
+fn applescript_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// What `osascript` printed, in words: by the AppleScript error number at its
+/// end, else the text on one line.
+pub fn finder_error(stderr: &[u8]) -> TrashError {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let text = lines.join(" ").trim().to_string();
+    let number = text.strip_suffix(')').and_then(|t| t.rsplit_once('('));
+    let why = match number.map(|(_, n)| n) {
+        Some("-128") => return stopped_by_cancel(),
+        Some("-1712") => {
+            let close = finder_box_msg();
+            return TrashError {
+                why: crate::tr!(
+                    "Finder가 답하지 않음 · {close}",
+                    "The Finder did not answer · {close}"
+                ),
+                last: true,
+            };
+        }
+        Some("-1743") => crate::i18n::t(
+            "Finder를 제어할 권한이 없음 · 시스템 설정 > 개인정보 보호 및 보안 > 자동화",
+            "Not allowed to control the Finder · System Settings > Privacy & Security > Automation",
+        )
+        .to_string(),
+        _ if text.is_empty() => {
+            crate::i18n::t("Finder에 시키지 못함", "Asking the Finder failed").to_string()
+        }
+        _ => text,
+    };
+    why.into()
+}
+
+/// Ask the Finder to trash `paths` through `program` (`osascript`), which a
+/// cancel kills.
+pub fn ask_finder(
+    program: &[OsString],
+    paths: &[&str],
+    limit: Duration,
+    watch: &Watch,
+) -> Result<(), TrashError> {
+    let mut argv = program.to_vec();
+    argv.extend(["-e".into(), finder_script(paths).into()]);
+    let out = watch.asking(|| crate::session::run_cancellable(&argv, limit, &watch.cancel));
+    match out.code {
+        Some(0) => Ok(()),
+        _ if watch.cancelled() => Err(stopped_by_cancel()),
+        None if out.stderr == crate::session::timeout_msg().as_bytes() => {
+            Err(finder_error(b"(-1712)"))
+        }
+        _ => Err(finder_error(&out.stderr)),
+    }
+}
+
+/// The Finder's part of a move, then the system call's: not once cancelled,
+/// but its items do not depend on a Finder that fails.
+pub fn both_ways(
+    watch: &Watch,
+    finder: impl FnOnce() -> Result<(), TrashError>,
+    system: impl FnOnce() -> Result<(), TrashError>,
+) -> Result<(), TrashError> {
+    let asked = finder();
+    if watch.cancelled() || asked == Err(stopped_by_cancel()) {
+        return Err(stopped_by_cancel());
+    }
+    let done = system();
+    asked.and(done)
+}
+
+/// The system call's failure, `away` when an item is not on the disk of the
+/// home trash.
+pub fn system_error(e: &str, away: bool) -> String {
+    if away {
+        crate::tr!(
+            "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
+            "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
+        )
+    } else {
+        crate::tr!(
+            "휴지통으로 보내지 못해 그대로 둠: {e}",
+            "Not moved to the trash, and left as it was: {e}"
+        )
+    }
+}
+
 /// Trash `paths`: one bulk call, and when it fails, each path that is still
-/// there is retried alone so partial failures are reported per path.
+/// there is retried alone so partial failures are reported per path. After a
+/// cancel, or a failure that would only repeat, nothing more is called: each
+/// path is only looked at.
 pub fn delete_with(
     paths: &[PathBuf],
-    bulk: impl FnOnce(&[PathBuf]) -> Result<(), String>,
-    single: impl Fn(&Path) -> Result<(), String>,
+    watch: &Watch,
+    bulk: impl FnOnce(&[PathBuf]) -> Result<(), TrashError>,
+    single: impl Fn(&Path) -> Result<(), TrashError>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
-    if paths.len() > 1 && bulk(paths).is_ok() {
-        return paths.iter().map(|p| (p.clone(), Ok(()))).collect();
+    let mut stopped = None;
+    if paths.len() > 1 {
+        match bulk(paths) {
+            Ok(()) => return paths.iter().map(|p| (p.clone(), Ok(()))).collect(),
+            Err(e) if e.last => stopped = Some(e.why),
+            Err(_) => {}
+        }
     }
     paths
         .iter()
         .map(|p| {
-            // After a failed bulk call a path is "trashed" only when it is
-            // really gone; any other stat error is a failure for that path.
-            let r = match paths.len() > 1 {
-                true => match p.symlink_metadata() {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e.to_string()),
-                    Ok(_) => single(p),
+            if watch.cancelled() {
+                stopped = Some(finder_cancelled_msg().to_string());
+            }
+            let r = match &stopped {
+                Some(why) => gone_or(p, why),
+                // After a failed bulk call a path is "trashed" only when it
+                // is really gone; any other stat error is a failure for it.
+                None => match (paths.len() > 1).then(|| p.symlink_metadata()) {
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Some(Err(e)) => Err(e.to_string()),
+                    _ => single(p).or_else(|e| {
+                        if !e.last && !watch.cancelled() {
+                            return Err(e.why);
+                        }
+                        let why = match watch.cancelled() {
+                            true => finder_cancelled_msg().to_string(),
+                            false => e.why,
+                        };
+                        stopped = Some(why.clone());
+                        gone_or(p, &why)
+                    }),
                 },
-                false => single(p),
             };
             (p.clone(), r)
         })
         .collect()
+}
+
+/// Has `path` gone after all? Else `why`.
+fn gone_or(path: &Path, why: &str) -> Result<(), String> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err(why.to_string()),
+    }
 }
 
 pub fn now_secs() -> i64 {
@@ -590,8 +815,8 @@ fn by_finder(
     mounted_there: bool,
     link: bool,
 ) -> bool {
-    // for a link the Finder (macOS 27) asks for a password, and once it has
-    // it neither moves the link nor answers: two minutes, then an error
+    // for a link the Finder (macOS 27) asks for a password, fails all the
+    // same, and answers only when its box with the error is closed
     !link && !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
 }
 
@@ -602,6 +827,17 @@ fn home_trash(home: &Path) -> Option<Volume> {
     let trash = home.join(".Trash");
     let real = trash.symlink_metadata().is_ok_and(|m| m.is_dir());
     volume(&trash).filter(|t| real && volume(home).as_ref() == Some(t))
+}
+
+/// Is `path` (folder resolved) somewhere else than on the disk of the trash?
+#[cfg(target_os = "macos")]
+fn away_from(path: &Path, trash: Option<&Volume>) -> bool {
+    // a link lies where its folder is; anything else may be a mounted disk
+    let at = match path.is_symlink() {
+        true => path.parent(),
+        false => Some(path),
+    };
+    trash.is_none() || at.and_then(volume).as_ref() != trash
 }
 
 /// `path` with its folder resolved, and whether the Finder may take it: what
@@ -631,36 +867,57 @@ fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
 }
 
 #[cfg(target_os = "macos")]
-fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
+fn to_the_trash(paths: &[PathBuf], watch: &Watch) -> Result<(), TrashError> {
     use trash::macos::{DeleteMethod, TrashContextExtMacos};
     let (mut finder, mut system) = (Vec::new(), Vec::new());
     for path in paths {
         let (path, by_finder) = way_for(path).map_err(|e| e.to_string())?;
         if by_finder { &mut finder } else { &mut system }.push(path);
     }
-    let mut ctx = trash::TrashContext::default();
-    if !finder.is_empty() {
-        ctx.set_delete_method(DeleteMethod::Finder);
-        ctx.delete_all(finder).map_err(|e| e.to_string())?;
-    }
-    if !system.is_empty() {
+    let by_finder = || {
+        // (`way_for` has refused every other name)
+        let finder: Vec<&str> = finder.iter().filter_map(|p| p.to_str()).collect();
+        if finder.is_empty() {
+            return Ok(());
+        }
+        let program = [OsString::from("/usr/bin/osascript")];
+        ask_finder(&program, &finder, FINDER_LIMIT, watch)
+    };
+    let by_system = || {
+        if system.is_empty() {
+            return Ok(());
+        }
+        let mut ctx = trash::TrashContext::default();
         ctx.set_delete_method(DeleteMethod::NsFileManager);
-        ctx.delete_all(system).map_err(|e| {
-            crate::tr!(
-                "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
-                "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
-            )
-        })?;
-    }
-    Ok(())
+        ctx.delete_all(&system).map_err(|e| {
+            let trash = dirs::home_dir().and_then(|h| home_trash(&h));
+            let away = system.iter().any(|p| away_from(p, trash.as_ref()));
+            TrashError::from(system_error(&e.to_string(), away))
+        })
+    };
+    both_ways(watch, by_finder, by_system)
 }
+
+/// Longer than the two minutes after which AppleScript gives up by itself.
+#[cfg(target_os = "macos")]
+const FINDER_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
 
+#[cfg(not(windows))]
+fn trash_watched(paths: &[PathBuf], watch: &Watch) -> Vec<(PathBuf, Result<(), String>)> {
+    delete_with(
+        paths,
+        watch,
+        |all| to_the_trash(all, watch),
+        |p| to_the_trash(&[p.to_path_buf()], watch),
+    )
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
-fn to_the_trash(paths: &[PathBuf]) -> Result<(), String> {
-    trash::delete_all(paths).map_err(|e| e.to_string())
+fn to_the_trash(paths: &[PathBuf], _watch: &Watch) -> Result<(), TrashError> {
+    trash::delete_all(paths).map_err(|e| e.to_string().into())
 }
 
 #[cfg(not(test))]
@@ -705,7 +962,17 @@ impl TrashBackend for SystemTrash {
         #[cfg(windows)]
         return self.delete_after(paths, &mut Default::default());
         #[cfg(not(windows))]
-        delete_with(paths, to_the_trash, |p| to_the_trash(&[p.to_path_buf()]))
+        trash_watched(paths, &Watch::default())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn delete_watched(
+        &self,
+        paths: &[PathBuf],
+        _load: &mut crate::recycle::Load,
+        watch: &Watch,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        trash_watched(paths, watch)
     }
 
     #[cfg(windows)]
@@ -1103,7 +1370,7 @@ pub mod fake {
     use std::collections::HashMap;
     use std::fs;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicI64;
 
     /// Functional fake backed by a temp directory: `delete` really moves the
     /// file away, `restore` moves it back (never overwriting).
@@ -1525,6 +1792,7 @@ mod tests {
             static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
+            // (not `-quiet`: that leaves out why it failed)
             let run = |cmd: &mut std::process::Command| {
                 let out = cmd.output().unwrap();
                 assert!(out.status.success(), "{out:?}");
@@ -1533,11 +1801,11 @@ mod tests {
             std::fs::create_dir(&at).unwrap();
             let tool = || std::process::Command::new("/usr/bin/hdiutil");
             run(tool()
-                .args(["create", "-quiet", "-size", "10m", "-fs", "HFS+"])
+                .args(["create", "-size", "10m", "-fs", "HFS+"])
                 .args(["-volname", "hdir-test"])
                 .arg(&image));
             run(tool()
-                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .args(["attach", "-nobrowse", "-mountpoint"])
                 .args([&at, &image]));
             Self { tmp, _one: one }
         }
@@ -1873,7 +2141,12 @@ mod tests {
     #[test]
     fn delete_with_bulk_success_reports_every_path_ok() {
         let paths = vec![PathBuf::from("/x/a"), PathBuf::from("/x/b")];
-        let r = delete_with(&paths, |_| Ok(()), |_| panic!("no single calls"));
+        let r = delete_with(
+            &paths,
+            &Default::default(),
+            |_| Ok(()),
+            |_| panic!("no single calls"),
+        );
         assert!(r.iter().all(|(_, r)| r.is_ok()) && r.len() == 2);
     }
 
@@ -1891,11 +2164,12 @@ mod tests {
         let singles = RefCell::new(Vec::new());
         let r = delete_with(
             &paths,
-            |_| Err("bulk".into()),
+            &Default::default(),
+            |_| Err(failed("bulk")),
             |p| {
                 singles.borrow_mut().push(p.to_path_buf());
                 if p == bad {
-                    Err("denied".into())
+                    Err(failed("denied"))
                 } else {
                     Ok(())
                 }
@@ -1917,7 +2191,13 @@ mod tests {
         let weird = file.join("child");
         let gone = dir.path().join("gone");
         let paths = vec![gone.clone(), weird.clone()];
-        let r = delete_with(&paths, |_| Err("bulk".into()), |_| Err("single".into()));
+        let w = Default::default();
+        let r = delete_with(
+            &paths,
+            &w,
+            |_| Err(failed("bulk")),
+            |_| Err(failed("single")),
+        );
         assert_eq!(r[0], (gone, Ok(())));
         assert_eq!(r[1].0, weird);
         assert!(r[1].1.is_err(), "not-found only; other errors are failures");
@@ -1926,7 +2206,8 @@ mod tests {
     #[test]
     fn delete_with_single_path_skips_the_bulk_call() {
         let paths = vec![PathBuf::from("/x/a")];
-        let r = delete_with(&paths, |_| panic!("no bulk"), |_| Err("e".into()));
+        let w = Default::default();
+        let r = delete_with(&paths, &w, |_| panic!("no bulk"), |_| Err(failed("e")));
         assert_eq!(r, [(PathBuf::from("/x/a"), Err("e".into()))]);
     }
 
@@ -2466,5 +2747,332 @@ mod tests {
         v.select_all();
         let total = crate::ui::human_size(u64::MAX);
         assert!(v.selection_summary().unwrap().ends_with(&total));
+    }
+
+    fn failed(why: &str) -> super::TrashError {
+        why.to_string().into()
+    }
+
+    fn last(why: &str) -> super::TrashError {
+        super::TrashError {
+            why: why.into(),
+            last: true,
+        }
+    }
+
+    /// Two files in a folder of their own.
+    fn two_files() -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = ["a 가", "b 'q'"]
+            .iter()
+            .map(|n| tmp.path().join(n))
+            .collect();
+        for p in &paths {
+            std::fs::write(p, "x").unwrap();
+        }
+        (tmp, paths)
+    }
+
+    fn whys(r: &[(std::path::PathBuf, Result<(), String>)]) -> Vec<Option<&str>> {
+        r.iter()
+            .map(|(_, r)| r.as_ref().err().map(String::as_str))
+            .collect()
+    }
+
+    #[test]
+    fn the_script_names_every_path_as_a_literal() {
+        let script = super::finder_script(&["/t/a b", "/t/한글 'q' \"d\" \\e"]);
+        assert_eq!(
+            script,
+            "tell application \"Finder\" to delete { POSIX file \"/t/a b\", \
+             POSIX file \"/t/한글 'q' \\\"d\\\" \\\\e\" }"
+        );
+    }
+
+    /// AppleScript writes these three as escapes and takes every other
+    /// character literally.
+    #[test]
+    fn control_characters_in_a_name_stay_inside_the_literal() {
+        let script = super::finder_script(&["/t/a\nb\rc\td\u{1}e"]);
+        assert!(
+            script.contains("POSIX file \"/t/a\\nb\\rc\\td\u{1}e\""),
+            "{script:?}"
+        );
+        assert!(
+            !script.contains('\n') && !script.contains('\r'),
+            "{script:?}"
+        );
+    }
+
+    #[test]
+    fn the_finder_errors_are_told_in_words() {
+        use crate::i18n::{Lang, with_lang};
+        let told = |n: &str| {
+            let text = format!("29:95: execution error: Finder got an error: x. ({n})\n");
+            super::finder_error(text.as_bytes())
+        };
+        with_lang(Lang::Ko, || {
+            assert_eq!(
+                told("-1712"),
+                last(
+                    "Finder가 답하지 않음 · Finder가 띄운 창이 남아 있으면 닫으세요(암호를 넣으면 옮겨질 수 있음)"
+                )
+            );
+            assert_eq!(told("-128"), last("취소함"));
+            let denied = told("-1743");
+            assert!(!denied.last);
+            assert_eq!(
+                denied.why,
+                "Finder를 제어할 권한이 없음 · 시스템 설정 > 개인정보 보호 및 보안 > 자동화"
+            );
+        });
+        with_lang(Lang::En, || {
+            assert_eq!(
+                told("-1712").why,
+                "The Finder did not answer · close its box if one is still open (a password there may still move the item)"
+            );
+            assert_eq!(told("-128").why, "cancelled");
+            assert!(told("-1743").why.contains("Automation"));
+        });
+        // others: what it said, on one line; a number in a name is not one
+        let other = super::finder_error(b"error: \"/t/(-128)\"\n  is locked. (-5000)\n");
+        assert_eq!(other, failed("error: \"/t/(-128)\" is locked. (-5000)"));
+        assert!(!super::finder_error(b"").why.is_empty());
+    }
+
+    #[test]
+    fn only_items_off_the_home_disk_get_the_no_trash_hint() {
+        use crate::i18n::{Lang, with_lang};
+        for (lang, hint, kept) in [
+            (Lang::Ko, "휴지통이 없을 수 있음", "그대로 둠"),
+            (Lang::En, "may have no trash", "left as it was"),
+        ] {
+            with_lang(lang, || {
+                let home = super::system_error("denied", false);
+                assert!(!home.contains(hint), "{home}");
+                assert!(home.contains(kept) && home.ends_with(": denied"), "{home}");
+                let away = super::system_error("denied", true);
+                assert!(away.contains(hint) && away.ends_with(": denied"), "{away}");
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_is_away_only_when_it_is_not_on_the_disk_of_the_trash() {
+        let disk = Disk::new();
+        let dir = disk.tmp.path().canonicalize().unwrap();
+        let trash = super::volume(&dir);
+        std::fs::write(disk.at().join("a"), "1").unwrap();
+        std::os::unix::fs::symlink(disk.at(), dir.join("link")).unwrap();
+        std::fs::write(dir.join("f"), "1").unwrap();
+        let away = |p: std::path::PathBuf| super::away_from(&p, trash.as_ref());
+        assert!(!away(dir.join("f")));
+        // a link is where it lies, not where it leads
+        assert!(!away(dir.join("link")));
+        assert!(away(disk.at().canonicalize().unwrap().join("a")));
+        // the disk itself, mounted in a folder of that disk
+        assert!(away(dir.join("disk")));
+        assert!(super::away_from(&dir.join("f"), None));
+    }
+
+    #[test]
+    fn each_call_of_the_finder_has_its_own_number() {
+        let watch = super::Watch::default();
+        assert_eq!(watch.unanswered(), None);
+        let first = watch.asking(|| watch.unanswered());
+        assert_eq!(watch.unanswered(), None);
+        let second = watch.asking(|| watch.unanswered());
+        assert!(first.is_some() && second.is_some() && first != second);
+    }
+
+    /// A stand-in for `osascript`: `body` run by sh with `mark` as `$1`.
+    #[cfg(unix)]
+    fn stand_in(body: &str) -> (tempfile::TempDir, Vec<std::ffi::OsString>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("osascript");
+        std::fs::write(&script, body).unwrap();
+        let program = vec![
+            "/bin/sh".into(),
+            script.into(),
+            tmp.path().join("mark").into(),
+        ];
+        (tmp, program)
+    }
+
+    #[cfg(unix)]
+    const PLENTY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[cfg(unix)]
+    #[test]
+    fn the_finder_is_asked_through_the_program() {
+        let (tmp, program) = stand_in("printf '%s\\n' \"$2\" \"$3\" > \"$1\"\n");
+        let watch = super::Watch::default();
+        let asked = super::ask_finder(&program, &["/t/a b"], PLENTY, &watch);
+        assert_eq!(asked, Ok(()));
+        let got = std::fs::read_to_string(tmp.path().join("mark")).unwrap();
+        assert_eq!(got, format!("-e\n{}\n", super::finder_script(&["/t/a b"])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_error_of_the_program_comes_back_in_words() {
+        let (_t, program) = stand_in("echo 'error: timed out. (-1712)' >&2\nexit 1\n");
+        let watch = super::Watch::default();
+        let asked = super::ask_finder(&program, &["/t/a"], PLENTY, &watch);
+        let want = super::finder_error(b"(-1712)");
+        assert_eq!(asked, Err(want));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_stops_the_program_that_waits() {
+        let (tmp, program) = stand_in("echo > \"$1\"\nsleep 40\n");
+        let watch = super::Watch::default();
+        let mark = tmp.path().join("mark");
+        let start = std::time::Instant::now();
+        let asked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !mark.exists() && start.elapsed() < PLENTY {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                assert!(watch.unanswered().is_some());
+                watch.cancel();
+            });
+            super::ask_finder(&program, &["/t/a"], PLENTY, &watch)
+        });
+        assert_eq!(asked, Err(last(super::finder_cancelled_msg())));
+        assert!(start.elapsed().as_secs() < 30, "it was waited for");
+        assert_eq!(watch.unanswered(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_never_ends_is_a_finder_that_did_not_answer() {
+        let (_t, program) = stand_in("sleep 40\n");
+        let watch = super::Watch::default();
+        let limit = std::time::Duration::from_millis(50);
+        let asked = super::ask_finder(&program, &["/t/a"], limit, &watch);
+        assert_eq!(asked, Err(super::finder_error(b"(-1712)")));
+    }
+
+    #[test]
+    fn a_bulk_call_that_would_only_wait_again_is_not_repeated() {
+        let (_t, paths) = two_files();
+        let w = super::Watch::default();
+        let r = super::delete_with(
+            &paths,
+            &w,
+            |all| {
+                // the Finder did one before it gave up
+                std::fs::remove_file(&all[0]).unwrap();
+                Err(last("late"))
+            },
+            |_| panic!("asked again"),
+        );
+        assert_eq!(whys(&r), [None, Some("late")]);
+    }
+
+    #[test]
+    fn after_a_cancel_nothing_more_is_started_and_each_path_is_looked_at() {
+        let (_t, paths) = two_files();
+        let w = super::Watch::default();
+        let r = super::delete_with(
+            &paths,
+            &w,
+            |all| {
+                w.cancel();
+                std::fs::remove_file(&all[1]).unwrap();
+                Err(failed("killed"))
+            },
+            |_| panic!("started after a cancel"),
+        );
+        assert_eq!(whys(&r), [Some(super::finder_cancelled_msg()), None]);
+        // one item alone, gone by the time it was stopped
+        let w = super::Watch::default();
+        let r = super::delete_with(
+            &paths[..1],
+            &w,
+            |_| panic!("no bulk"),
+            |p| {
+                w.cancel();
+                std::fs::remove_file(p).unwrap();
+                Err(last("late"))
+            },
+        );
+        assert_eq!(whys(&r), [None]);
+    }
+
+    #[test]
+    fn a_cancel_or_a_last_error_between_single_calls_stops_the_rest() {
+        for cancel in [true, false] {
+            let (_t, paths) = two_files();
+            let w = super::Watch::default();
+            let calls = std::cell::Cell::new(0);
+            let r = super::delete_with(
+                &paths,
+                &w,
+                |_| Err(failed("bulk")),
+                |_| {
+                    calls.set(calls.get() + 1);
+                    if cancel {
+                        w.cancel();
+                        Err(failed("one"))
+                    } else {
+                        Err(last("late"))
+                    }
+                },
+            );
+            assert_eq!(calls.get(), 1, "{cancel}");
+            let why = if cancel {
+                super::finder_cancelled_msg()
+            } else {
+                "late"
+            };
+            assert_eq!(whys(&r), [Some(why), Some(why)]);
+        }
+    }
+
+    #[test]
+    fn the_system_part_does_not_start_after_a_cancel() {
+        let w = super::Watch::default();
+        let r = super::both_ways(
+            &w,
+            || {
+                w.cancel();
+                Ok(())
+            },
+            || panic!("started after a cancel"),
+        );
+        assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+        // cancelled in the Finder's own box
+        let r = super::both_ways(
+            &super::Watch::default(),
+            || Err(super::finder_error(b"User canceled. (-128)")),
+            || panic!("started after a cancel in the Finder"),
+        );
+        assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+    }
+
+    #[test]
+    fn a_finder_that_fails_does_not_keep_the_system_part_from_its_items() {
+        for finder in [last("no answer"), failed("not allowed")] {
+            for system in [Ok(()), Err(failed("system"))] {
+                let ran = std::cell::Cell::new(false);
+                let r = super::both_ways(
+                    &super::Watch::default(),
+                    || Err(finder.clone()),
+                    || {
+                        ran.set(true);
+                        system.clone()
+                    },
+                );
+                assert!(ran.get(), "{finder:?}");
+                assert_eq!(r, Err(finder.clone()), "the Finder's error is told");
+            }
+        }
+        let w = super::Watch::default();
+        let r = super::both_ways(&w, || Ok(()), || Err(failed("system")));
+        assert_eq!(r, Err(failed("system")));
     }
 }
