@@ -1334,7 +1334,7 @@ Active Connections
             ["lsof", "-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"]
         );
         assert_eq!(lsof_udp_argv(), ["lsof", "-nP", "+c0", "-iUDP", "-FpcnPt"]);
-        // no `-H`: the ss of CentOS 7 does not know it and prints nothing
+        // no `-H`: the ss of Ubuntu 16.04 does not know it and prints nothing
         assert_eq!(ss_argv(), ["ss", "-tulpn"]);
         assert_eq!(netstat_argv(), ["netstat", "-ano"]);
         assert_eq!(tasklist_argv(), ["tasklist", "/FO", "CSV", "/NH"]);
