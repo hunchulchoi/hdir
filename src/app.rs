@@ -30,6 +30,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 use crate::panels_layout::{Input, OtherView, Rule, compute, is_single};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
+use work::{Hands, Work, or_not_run};
 
 use crate::cron_view::{CronForm, CronPane};
 use crate::docker_view::DockerPane;
@@ -9441,46 +9442,55 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        let work = self.master_work();
+        self.run_here(work, suspend);
+    }
+
+    fn master_work(&mut self) -> Option<Work> {
         self.fail_box.hide();
         let job = loop {
-            let Some(job) = self.pending_master.pop_front() else {
-                return;
-            };
+            let job = self.pending_master.pop_front()?;
             if self.connecting[job.idx] == Some(job.attempt) {
                 break job;
             } // else superseded
         };
-        let cmd = Arc::clone(&self.cmd);
-        let mut job = job;
-        let mut result: EditResult = Err(crate::i18n::t("실행되지 않음", "Not run").into());
-        let discard = Arc::clone(&self.discard_input);
-        // (see `ConnectJob::take_sharing`)
-        let alone = matches!(job.kind, ConnectKind::New { .. });
-        let outcome = suspend(&mut || {
-            discard();
-            result = session::start_master_at(
-                &*cmd,
-                &job.target,
-                job.socket.clone(),
-                alone,
-                &mut std::io::stderr(),
-            )
-            .and_then(|sharing| job.take_sharing(sharing));
-            result.clone()
-        });
-        match (outcome, result) {
-            (Err(e), _) => {
+        Some(Work::new(
+            job,
+            |job, hands| {
+                hands.discard();
+                // (see `ConnectJob::take_sharing`)
+                let alone = matches!(job.kind, ConnectKind::New { .. });
+                session::start_master_at(
+                    &*hands.cmd,
+                    &job.target,
+                    job.socket.clone(),
+                    alone,
+                    &mut hands.out(),
+                )
+                .and_then(|sharing| job.take_sharing(sharing))
+            },
+            |app, job, came, left| app.logged_in(job, left.map(|()| or_not_run(came))),
+        ))
+    }
+
+    /// The login on the terminal is done.
+    fn logged_in(&mut self, job: ConnectJob, outcome: std::io::Result<EditResult>) {
+        if self.connecting[job.idx] != Some(job.attempt) {
+            return; // superseded
+        }
+        match outcome {
+            Err(e) => {
                 self.connecting[job.idx] = None;
                 self.status = Some(crate::tr!(
                     "터미널 복귀 실패: {e}",
                     "Terminal restore failed: {e}"
                 ));
             }
-            (Ok(_), Ok(())) => {
+            Ok(Ok(())) => {
                 self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
                 self.spawn_connect(job, true);
             }
-            (Ok(_), Err(e)) => {
+            Ok(Err(e)) => {
                 self.connecting[job.idx] = None;
                 self.tell_connect_failure(job.idx, &e);
                 let e = session::in_one_line(&e);
@@ -9722,15 +9732,16 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        let work = self.shell_work();
+        self.run_here(work, suspend);
+    }
+
+    fn shell_work(&mut self) -> Option<Work> {
         self.fail_box.hide();
-        let Some(job) = self.pending_shell.take() else {
-            return;
-        };
+        let job = self.pending_shell.take()?;
         let Some(cmd) = job.cmd else {
-            self.run_subshell(job.cwd, job.session, suspend);
-            return;
+            return Some(self.subshell_work(job.cwd, job.session));
         };
-        let launcher = Arc::clone(&self.launcher);
         // A remote command runs through the local `ssh`; the local process
         // has no meaningful cwd of its own.
         let (argv, run_cwd) = match &job.session {
@@ -9744,23 +9755,31 @@ impl App {
             ),
             None => (cmdline::shell_argv(&self.shell_path, &cmd), job.cwd.clone()),
         };
-        let mut result: Result<i32, String> =
-            Err(crate::i18n::t("실행되지 않음", "Not run").into());
-        let outcome = suspend(&mut || {
-            let r = launcher.run_shell(&argv, &run_cwd);
-            if let Ok(code) = &r {
-                launcher.wait_key_after(*code);
-            }
-            let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
-            result = r;
-            out
-        });
+        Some(Work::new(
+            cmd,
+            move |_, hands| {
+                let r = hands.launcher.run_shell(&argv, &run_cwd);
+                if let Ok(code) = &r {
+                    hands.launcher.wait_key_after(*code);
+                }
+                r
+            },
+            |app, cmd, came, left| app.command_ran(&cmd, or_not_run(came), left),
+        ))
+    }
+
+    fn command_ran(
+        &mut self,
+        cmd: &str,
+        result: Result<i32, String>,
+        outcome: std::io::Result<()>,
+    ) {
         self.reload_git();
         self.reload_both();
         if let Err(e) = &result
             && outcome.is_ok()
         {
-            self.tell_not_started(&cmd, e);
+            self.tell_not_started(cmd, e);
         }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
@@ -9774,14 +9793,8 @@ impl App {
     /// The second half of [`open_subshell`](Self::open_subshell), with the
     /// TUI down: no key prompt after it, and what the shell ends with is that
     /// of its last command, so it is not told.
-    fn run_subshell(
-        &mut self,
-        cwd: PathBuf,
-        session: Option<Arc<RemoteSession>>,
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
+    fn subshell_work(&mut self, cwd: PathBuf, session: Option<Arc<RemoteSession>>) -> Work {
         let os = launcher::TargetOs::current();
-        let launcher = Arc::clone(&self.launcher);
         let (argv, run_cwd) = match &session {
             Some(s) => (
                 remote::remote_login_shell_argv(
@@ -9800,51 +9813,66 @@ impl App {
         if cfg!(unix) && session.is_none() {
             env.push(("PWD".into(), cwd.clone().into_os_string()));
         }
-        let fallback = match session {
+        let fallback = match &session {
             Some(_) => None,
             None => crate::subshell::fallback_argv(&self.shell_path, os),
         };
-        let kind = match session {
+        let kind = match &session {
             // the server's shell is taken for a POSIX one
             Some(_) => cmdline::ShellKind::Posix,
             None => cmdline::shell_kind(&self.shell_path),
         };
         let banner = crate::subshell::banner(kind, !self.blockers().is_empty());
-        let discard = Arc::clone(&self.discard_input);
         let local = session.is_none();
-        let mut gone = false;
-        let mut result: Result<i32, String> =
-            Err(crate::i18n::t("실행되지 않음", "Not run").into());
-        let outcome = suspend(&mut || {
-            launcher.say(&banner);
-            // typed ahead at hdir: no command for the shell
-            discard();
-            let mut r =
-                crate::term::keeping_the_terminal(|| launcher.run_subshell(&argv, &run_cwd, &env));
-            if r.is_err()
-                && let Some(argv) = &fallback
-            {
-                r = crate::term::keeping_the_terminal(|| {
-                    launcher.run_subshell(argv, &run_cwd, &env)
+        let program = argv[0].to_string_lossy().into_owned();
+        Work::new(
+            (cwd, session),
+            move |_, hands| {
+                let launcher = &hands.launcher;
+                launcher.say(&banner);
+                // typed ahead at hdir: no command for the shell
+                hands.discard();
+                let mut r = crate::term::keeping_the_terminal(|| {
+                    launcher.run_subshell(&argv, &run_cwd, &env)
                 });
-            }
-            // typed or pasted beyond `exit`: no keys for hdir
-            discard();
-            // asked here, with the screen down: a drive that does not answer
-            // has held up the start already
-            gone = r.is_err() && local && !run_cwd.is_dir();
-            let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
-            result = r;
-            out
-        });
+                if r.is_err()
+                    && let Some(argv) = &fallback
+                {
+                    r = crate::term::keeping_the_terminal(|| {
+                        launcher.run_subshell(argv, &run_cwd, &env)
+                    });
+                }
+                // typed or pasted beyond `exit`: no keys for hdir
+                hands.discard();
+                // asked here, with the screen down: a drive that does not
+                // answer has held up the start already
+                let gone = r.is_err() && local && !run_cwd.is_dir();
+                (r, gone)
+            },
+            move |app, (cwd, session), came, left| {
+                let (result, gone) = came.unzip();
+                let ran = (or_not_run(result), gone.unwrap_or(false));
+                app.subshell_ended(&program, &cwd, session, ran, left);
+            },
+        )
+    }
+
+    /// The shell is done; `gone`: its folder is no longer there.
+    fn subshell_ended(
+        &mut self,
+        program: &str,
+        cwd: &Path,
+        session: Option<Arc<RemoteSession>>,
+        (result, gone): (Result<i32, String>, bool),
+        outcome: std::io::Result<()>,
+    ) {
         self.reload_git();
         self.reload_both();
-        let program = argv[0].to_string_lossy().into_owned();
         if let Err(e) = &result
             && outcome.is_ok()
             && !gone
         {
-            self.tell_not_started(&program, e);
+            self.tell_not_started(program, e);
         }
         self.status = match (outcome, result, session) {
             (Err(e), ..) => Some(crate::tr!(
@@ -10047,29 +10075,39 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        let work = self.monitor_work();
+        self.run_here(work, suspend);
+    }
+
+    fn monitor_work(&mut self) -> Option<Work> {
         self.fail_box.hide();
         if let Some((order, top)) = self.git_write.sign.take() {
-            return self.run_signed(order, top, suspend);
+            return self.signed_work(order, top);
         }
-        let Some(job) = self.pending_monitor.take() else {
-            return;
-        };
-        let launcher = Arc::clone(&self.launcher);
-        let mut result: Result<i32, String> =
-            Err(crate::i18n::t("실행되지 않음", "Not run").into());
-        let outcome = suspend(&mut || {
-            let r = launcher.run_shell_env(&job.argv, &job.cwd, &job.env);
-            // what ssh or the program said on the terminal goes away with
-            // the alternate screen: let it be read first
-            match &r {
-                Ok(0) => {}
-                Ok(code) => launcher.wait_key_after(*code),
-                Err(_) => launcher.wait_key(),
-            }
-            let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
-            result = r;
-            out
-        });
+        Some(Work::new(
+            self.pending_monitor.take()?,
+            |job, hands| {
+                let launcher = &hands.launcher;
+                let r = launcher.run_shell_env(&job.argv, &job.cwd, &job.env);
+                // what ssh or the program said on the terminal goes away with
+                // the alternate screen: let it be read first
+                match &r {
+                    Ok(0) => {}
+                    Ok(code) => launcher.wait_key_after(*code),
+                    Err(_) => launcher.wait_key(),
+                }
+                r
+            },
+            |app, job, came, left| app.monitor_ended(&job, or_not_run(came), left),
+        ))
+    }
+
+    fn monitor_ended(
+        &mut self,
+        job: &MonitorJob,
+        result: Result<i32, String>,
+        outcome: std::io::Result<()>,
+    ) {
         if job.reload {
             self.reload_both();
         }
@@ -12764,32 +12802,49 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        let work = self.edit_work();
+        self.run_here(work, suspend);
+    }
+
+    fn edit_work(&mut self) -> Option<Work> {
         self.fail_box.hide();
         let (job, remote) = if let Some(job) = self.pending_edit.take() {
             if let Some(dir) = self.git_write.editing.take() {
-                return self.run_commit_editor(dir, &job.argv, suspend);
+                return Some(self.commit_editor_work(dir, job.argv));
             }
             (job, None)
-        } else if let Some(w) = self.waiting_edit.take() {
-            (w.job, Some(w.ctx))
         } else {
-            return;
+            let w = self.waiting_edit.take()?;
+            (w.job, Some(w.ctx))
         };
         if std::mem::take(&mut self.server_ui.editing) {
             // (after the editor: the list is read as it was saved)
             self.server_ui.reread = true;
         }
-        let runner = Arc::clone(&self.editor_runner);
-        let argv = job.argv;
-        let discard = remote.is_some().then(|| Arc::clone(&self.discard_input));
-        let outcome = suspend(&mut || {
-            if let Some(discard) = &discard {
-                discard();
-            }
-            runner(&argv)
-        });
-        let cwd = self.panels[job.panel].cwd.clone();
-        if crate::platform::same_dir(&self.panels[1 - job.panel].cwd, &cwd)
+        let from = self.panels[job.panel].cwd.clone();
+        Some(Work::new(
+            (job, remote),
+            |(job, remote), hands| {
+                if remote.is_some() {
+                    hands.discard();
+                }
+                (hands.editor)(&job.argv)
+            },
+            move |app, (job, remote), came, left| {
+                app.edited(job, remote, &from, left.map(|()| or_not_run(came)));
+            },
+        ))
+    }
+
+    /// The editor is done; `from` is the folder the panel showed then.
+    fn edited(
+        &mut self,
+        job: EditJob,
+        remote: Option<RemoteEditCtx>,
+        from: &Path,
+        outcome: std::io::Result<EditResult>,
+    ) {
+        if crate::platform::same_dir(&self.panels[1 - job.panel].cwd, from)
             || self.panels[1 - job.panel].is_list()
         {
             self.reload_after_op(1 - job.panel, None);
@@ -12810,7 +12865,9 @@ impl App {
         self.reload_git();
         // a late editor: the panel may have moved on since the key, and a
         // file of the same name elsewhere is not the one that was edited
-        let focus = remote.as_ref().map_or(job.listed, |ctx| {
+        let still_there = crate::platform::same_dir(&self.panels[job.panel].cwd, from);
+        let listed = job.listed && still_there;
+        let focus = remote.as_ref().map_or(listed, |ctx| {
             let p = &self.panels[job.panel];
             p.location
                 .session()
@@ -13708,47 +13765,65 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
+        let work = self.run_work();
+        self.run_here(work, suspend);
+    }
+
+    fn run_work(&mut self) -> Option<Work> {
         self.fail_box.hide();
         let late = self.run_is_late();
-        let (job, discard) = if let Some(job) = self.pending_run.take() {
-            (job, None)
+        let (job, fetched) = if let Some(job) = self.pending_run.take() {
+            (job, false)
         } else if let Some((_, job)) = self.waiting_run.take_if(|_| late) {
-            (job, Some(Arc::clone(&self.discard_input)))
+            (job, true)
         } else if self.pending_packages.is_some() {
-            return self.run_packages(suspend);
+            return self.packages_work();
         } else {
-            return self.run_update(suspend);
+            return self.update_work();
         };
-        let launcher = Arc::clone(&self.launcher);
-        let wait = job.mode == RunMode::Wait;
-        let mut not_started = None;
-        let outcome = suspend(&mut || {
-            if let Some(discard) = &discard {
-                discard();
-            }
-            // nothing ran: no output to wait for
-            let (argv, script) = match job.plan.clone().prepare() {
-                Ok(a) => a,
-                Err(e) => {
-                    not_started = Some(e.clone());
-                    return Err(e);
+        Some(Work::new(
+            job,
+            move |job, hands| {
+                if fetched {
+                    hands.discard();
                 }
-            };
-            let r = launcher.run(&argv, &job.cwd).map_err(|e| {
-                let never_ran = launcher::did_not_start(&e);
-                let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
-                let said = guard.map_or(e, str::to_string);
-                if never_ran {
-                    not_started = Some(said.clone());
+                let launcher = &hands.launcher;
+                // nothing ran: no output to wait for
+                let (argv, script) = match job.plan.clone().prepare() {
+                    Ok(a) => a,
+                    Err(e) => return (Err(e.clone()), Some(e)),
+                };
+                let mut not_started = None;
+                let r = launcher.run(&argv, &job.cwd).map_err(|e| {
+                    let never_ran = launcher::did_not_start(&e);
+                    let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
+                    let said = guard.map_or(e, str::to_string);
+                    if never_ran {
+                        not_started = Some(said.clone());
+                    }
+                    said
+                });
+                assoc::remove_script(script);
+                if job.mode == RunMode::Wait {
+                    launcher.wait_key();
                 }
-                said
-            });
-            assoc::remove_script(script);
-            if wait {
-                launcher.wait_key();
-            }
-            r
-        });
+                (r, not_started)
+            },
+            |app, job, came, left| {
+                let (result, not_started) = came.unzip();
+                let outcome = left.map(|()| or_not_run(result));
+                app.program_ran(&job, not_started.flatten(), outcome);
+            },
+        ))
+    }
+
+    /// The program is done; `not_started`: why it did not even begin.
+    fn program_ran(
+        &mut self,
+        job: &RunJob,
+        not_started: Option<String>,
+        outcome: std::io::Result<EditResult>,
+    ) {
         for i in 0..2 {
             // a list holds files of many folders: the program may have
             // changed any of them
@@ -19040,6 +19115,7 @@ mod start_glue;
 mod sudoedit_glue;
 mod toolwin_glue;
 mod update_glue;
+mod work;
 
 #[cfg(test)]
 mod tests {
@@ -53391,6 +53467,8 @@ mod tests {
     mod viewport_fetch;
     #[path = "waiting_tests.rs"]
     mod waiting;
+    #[path = "work_tests.rs"]
+    mod work_tests;
 
     mod disk_usage {
         use super::*;

@@ -369,49 +369,56 @@ impl App {
     /// index or cache) also ends well, so the installed program is asked for
     /// its version: here, while the terminal is still the commands' own, and
     /// within [`crate::update::System::output`]'s deadline.
-    pub(super) fn run_update(
-        &mut self,
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
+    pub(super) fn update_work(&mut self) -> Option<Work> {
         // a job may have started since the question was answered
         if self.pending_update.is_some() && self.jobs_run() {
             self.pending_update = None;
-            return self.refuse_update();
+            self.refuse_update();
+            return None;
         }
-        let (Some(job), Some(u)) = (self.pending_update.take(), self.update.as_ref()) else {
-            return;
-        };
+        let (job, u) = (self.pending_update.take()?, self.update.as_ref()?);
         // not the panel's folder: a `.` in PATH or a rust-toolchain file
         // there must not choose what runs
         let home = u.env.home.clone();
         let system = Arc::clone(&u.env.system);
-        let mut installed = None;
-        let launcher = Arc::clone(&self.launcher);
-        let outcome = suspend(&mut || {
-            for argv in &job.commands {
-                println!("\r\n$ {}", shown(argv));
-                match launcher.run_shell(argv, &home) {
-                    Ok(0) => {}
-                    Ok(code) => {
-                        launcher.wait_key_after(code);
-                        return Err(crate::tr!("종료 코드 {code}", "Exit code {code}"));
-                    }
-                    Err(e) => {
-                        println!("{e}");
-                        launcher.wait_key();
-                        return Err(e);
+        Some(Work::new(
+            job,
+            move |job, hands| {
+                let launcher = &hands.launcher;
+                for argv in &job.commands {
+                    hands.say(&format!("$ {}", shown(argv)));
+                    match launcher.run_shell(argv, &home) {
+                        Ok(0) => {}
+                        Ok(code) => {
+                            launcher.wait_key_after(code);
+                            return Err(crate::tr!("종료 코드 {code}", "Exit code {code}"));
+                        }
+                        Err(e) => {
+                            launcher.say(&e);
+                            launcher.wait_key();
+                            return Err(e);
+                        }
                     }
                 }
-            }
-            let ask = [job.program.clone().into_os_string(), "--version".into()];
-            installed = system
-                .output(&ask, 200)
-                .and_then(|out| crate::update::printed_version(&out));
-            launcher.wait_key();
-            Ok(())
-        });
+                let ask = [job.program.clone().into_os_string(), "--version".into()];
+                let installed = system
+                    .output(&ask, 200)
+                    .and_then(|out| crate::update::printed_version(&out));
+                launcher.wait_key();
+                Ok(installed)
+            },
+            |app, job, came, left| app.updated(&job, left.map(|()| or_not_run(came))),
+        ))
+    }
+
+    /// The commands of the update are done; it gives the version there now.
+    fn updated(
+        &mut self,
+        job: &UpdateJob,
+        outcome: std::io::Result<Result<Option<Version>, String>>,
+    ) {
         self.status = Some(match outcome {
-            Ok(Ok(())) => match installed {
+            Ok(Ok(installed)) => match installed {
                 Some(v) if v >= job.version => {
                     if let Some(u) = self.update.as_mut() {
                         u.upgraded = true;

@@ -370,76 +370,40 @@ impl App {
 
     /// The confirmed commands on the terminal, one after the other; the
     /// first that fails ends it (winget: [`Self::run_each`]). Their output stays until a key.
-    pub(super) fn run_packages(
-        &mut self,
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
+    pub(super) fn packages_work(&mut self) -> Option<Work> {
         // a job may have started since the question was answered
         if self.pending_packages.is_some() && self.jobs_run() {
             self.pending_packages = None;
-            return self.refuse_packages();
+            self.refuse_packages();
+            return None;
         }
-        let Some(job) = self.pending_packages.take() else {
-            return;
-        };
+        let job = self.pending_packages.take()?;
         if job.ask.manager == Manager::Winget {
-            return self.run_each(job, suspend);
+            return Some(self.each_work(job));
         }
         // not the panel's folder: its files must not choose what runs
         let home = self.packages_folder();
-        let typed = |i: usize, host: Option<&str>| {
-            shown_lines(std::slice::from_ref(&job.ask.steps.commands[i]), host)
-        };
-        let launcher = Arc::clone(&self.launcher);
-        let discard = Arc::clone(&self.discard_input);
-        let mut said = Vec::new();
-        let mut started = false;
-        let mut succeeded = false;
-        let outcome = suspend(&mut || {
-            started = true;
-            for (i, argv) in job.ask.argv.iter().enumerate() {
-                for line in typed(i, job.ask.host.as_deref()) {
-                    println!("\r\n{line}");
+        Some(Work::new(
+            job,
+            move |job, hands| run_all(&job.ask, &home, hands),
+            |app, job, came, left| {
+                let started = came.is_some();
+                let mut said = came.unwrap_or_default();
+                let mut done = (started && said.is_empty()).then(|| {
+                    t(
+                        "명령을 마침 (종료 코드 0)",
+                        "The commands ran (exit code 0)",
+                    )
+                    .to_string()
+                });
+                if let Err(e) = left {
+                    // with the failure it is one of the lines of a warning
+                    said.extend(done.take());
+                    said.push(no_terminal(started, &e));
                 }
-                // an Enter on its way is no answer to the manager's question
-                discard();
-                let (code, why) = match launcher.run_shell(argv, &home) {
-                    Ok(0) => continue,
-                    Ok(code) => ended(code, job.ask.host.is_some()),
-                    Err(e) => (None, e),
-                };
-                let line = typed(i, None).concat();
-                said.push(crate::tr!("실패 ({why}): {line}", "Failed ({why}): {line}"));
-                for next in i + 1..job.ask.argv.len() {
-                    let line = typed(next, None).concat();
-                    said.push(crate::tr!("실행하지 않음: {line}", "Not run: {line}"));
-                }
-                for line in &said {
-                    println!("\r\n{}", crate::compare_view::sanitize(line));
-                }
-                match code {
-                    Some(code) => launcher.wait_key_after(code),
-                    None => launcher.wait_key(),
-                }
-                return Err(why);
-            }
-            succeeded = true;
-            launcher.wait_key();
-            Ok(())
-        });
-        let mut done = succeeded.then(|| {
-            t(
-                "명령을 마침 (종료 코드 0)",
-                "The commands ran (exit code 0)",
-            )
-            .to_string()
-        });
-        if let Err(e) = outcome {
-            // with the failure it is one of the lines of a warning
-            said.extend(done.take());
-            said.push(no_terminal(started, &e));
-        }
-        self.packages_ran(job.serial, said, done);
+                app.packages_ran(job.serial, said, done);
+            },
+        ))
     }
 
     /// Where the commands run.
@@ -451,74 +415,25 @@ impl App {
     /// The commands of winget, one for each package: one that fails does not
     /// keep the others from running, only Ctrl-C does. What failed is told
     /// in one box, and recorded once.
-    fn run_each(
-        &mut self,
-        job: PackagesJob,
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
+    fn each_work(&mut self, job: PackagesJob) -> Work {
         let home = self.packages_folder();
-        let launcher = Arc::clone(&self.launcher);
-        let discard = Arc::clone(&self.discard_input);
         let runner = self.packages.as_ref().map(PackagesPane::runner);
-        let commands = &job.ask.steps.commands;
-        let all = commands.len();
-        let (mut started, mut done, mut stopped) = (false, 0, false);
-        // the last of `failed` is what Ctrl-C ended
-        let mut stopped_one = false;
-        // (what, why)
-        let mut failed: Vec<(String, String)> = Vec::new();
-        let outcome = suspend(&mut || {
-            started = true;
-            // what winget says about a code, asked for once
-            let mut known: Vec<(i32, Option<String>)> = Vec::new();
-            for (i, (argv, command)) in job.ask.argv.iter().zip(commands).enumerate() {
-                // between two commands, or during one that ended well
-                if launcher.interrupted() {
-                    stopped = true;
-                    break;
-                }
-                let line = shown_lines(std::slice::from_ref(command), None).concat();
-                println!("\r\n({}/{all}) {line}", i + 1);
-                discard();
-                let (why, stop) = match launcher.run_shell(argv, &home) {
-                    Ok(0) => {
-                        done += 1;
-                        continue;
-                    }
-                    Ok(code) if launcher.interrupted() || packages_winget::stopped(code) => {
-                        (ended(-1, false).1, true)
-                    }
-                    Ok(code) if code < -1 => {
-                        if !known.iter().any(|(c, _)| *c == code) {
-                            let said = runner.as_deref().and_then(|r| winget_error(r, code));
-                            known.push((code, said));
-                        }
-                        let said = known.iter().find(|(c, _)| *c == code);
-                        let hex = format!("{code:#X}");
-                        let why = match said.and_then(|(_, said)| said.clone()) {
-                            Some(said) => format!("{said} ({hex})"),
-                            None => crate::tr!("종료 코드 {hex}", "Exit code {hex}"),
-                        };
-                        (why, false)
-                    }
-                    Ok(code) => {
-                        let (shown, why) = ended(code, false);
-                        (why, shown.is_none())
-                    }
-                    Err(e) => (e, false),
-                };
-                println!("\r\n{}", crate::compare_view::sanitize(&why));
-                failed.push((id_of(command).map_or(line, str::to_string), why));
-                if stop {
-                    (stopped, stopped_one) = (true, true);
-                    break;
-                }
-            }
-            let text = counts(done, failed.len(), all, stopped);
-            println!("\r\n{text}");
-            launcher.wait_key();
-            if failed.is_empty() { Ok(()) } else { Err(text) }
-        });
+        Work::new(
+            job,
+            move |job, hands| run_each(&job.ask, &home, runner.as_deref(), hands),
+            |app, job, came, left| app.each_ran(&job, came, left),
+        )
+    }
+
+    fn each_ran(&mut self, job: &PackagesJob, came: Option<Each>, outcome: std::io::Result<()>) {
+        let started = came.is_some();
+        let Each {
+            done,
+            stopped,
+            stopped_one,
+            failed,
+        } = came.unwrap_or_default();
+        let all = job.ask.steps.commands.len();
         let mut said = Vec::new();
         let text = counts(done, failed.len(), all, stopped);
         let mut good = None;
@@ -555,6 +470,111 @@ impl App {
             }
         }
     }
+}
+
+/// The commands one after the other, up to the first that fails; gives the
+/// lines that tell of it, none when all went well.
+fn run_all(ask: &Ask, home: &Path, hands: &Hands) -> Vec<String> {
+    let typed = |i: usize, host: Option<&str>| {
+        shown_lines(std::slice::from_ref(&ask.steps.commands[i]), host)
+    };
+    let mut said = Vec::new();
+    for (i, argv) in ask.argv.iter().enumerate() {
+        for line in typed(i, ask.host.as_deref()) {
+            hands.say(&line);
+        }
+        // an Enter on its way is no answer to the manager's question
+        hands.discard();
+        let (code, why) = match hands.launcher.run_shell(argv, home) {
+            Ok(0) => continue,
+            Ok(code) => ended(code, ask.host.is_some()),
+            Err(e) => (None, e),
+        };
+        let line = typed(i, None).concat();
+        said.push(crate::tr!("실패 ({why}): {line}", "Failed ({why}): {line}"));
+        for next in i + 1..ask.argv.len() {
+            let line = typed(next, None).concat();
+            said.push(crate::tr!("실행하지 않음: {line}", "Not run: {line}"));
+        }
+        for line in &said {
+            hands.say(&crate::compare_view::sanitize(line));
+        }
+        match code {
+            Some(code) => hands.launcher.wait_key_after(code),
+            None => hands.launcher.wait_key(),
+        }
+        return said;
+    }
+    hands.launcher.wait_key();
+    said
+}
+
+/// What came of the commands of [`run_each`].
+#[derive(Default)]
+struct Each {
+    done: usize,
+    stopped: bool,
+    /// The last of `failed` is what Ctrl-C ended.
+    stopped_one: bool,
+    /// (what, why)
+    failed: Vec<(String, String)>,
+}
+
+/// All of the commands, also after one that fails; only Ctrl-C ends it.
+fn run_each(ask: &Ask, home: &Path, runner: Option<&dyn Runner>, hands: &Hands) -> Each {
+    let launcher = &hands.launcher;
+    let commands = &ask.steps.commands;
+    let all = commands.len();
+    let mut came = Each::default();
+    // what winget says about a code, asked for once
+    let mut known: Vec<(i32, Option<String>)> = Vec::new();
+    for (i, (argv, command)) in ask.argv.iter().zip(commands).enumerate() {
+        // between two commands, or during one that ended well
+        if launcher.interrupted() {
+            came.stopped = true;
+            break;
+        }
+        let line = shown_lines(std::slice::from_ref(command), None).concat();
+        hands.say(&format!("({}/{all}) {line}", i + 1));
+        hands.discard();
+        let (why, stop) = match launcher.run_shell(argv, home) {
+            Ok(0) => {
+                came.done += 1;
+                continue;
+            }
+            Ok(code) if launcher.interrupted() || packages_winget::stopped(code) => {
+                (ended(-1, false).1, true)
+            }
+            Ok(code) if code < -1 => {
+                if !known.iter().any(|(c, _)| *c == code) {
+                    let said = runner.and_then(|r| winget_error(r, code));
+                    known.push((code, said));
+                }
+                let said = known.iter().find(|(c, _)| *c == code);
+                let hex = format!("{code:#X}");
+                let why = match said.and_then(|(_, said)| said.clone()) {
+                    Some(said) => format!("{said} ({hex})"),
+                    None => crate::tr!("종료 코드 {hex}", "Exit code {hex}"),
+                };
+                (why, false)
+            }
+            Ok(code) => {
+                let (shown, why) = ended(code, false);
+                (why, shown.is_none())
+            }
+            Err(e) => (e, false),
+        };
+        hands.say(&crate::compare_view::sanitize(&why));
+        let what = id_of(command).map_or(line, str::to_string);
+        came.failed.push((what, why));
+        if stop {
+            (came.stopped, came.stopped_one) = (true, true);
+            break;
+        }
+    }
+    hands.say(&counts(came.done, came.failed.len(), all, came.stopped));
+    launcher.wait_key();
+    came
 }
 
 /// How many commands did what; those after a Ctrl-C were not started.
