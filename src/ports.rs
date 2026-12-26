@@ -107,7 +107,7 @@ pub fn lsof_udp_argv() -> Vec<String> {
 }
 
 pub fn ss_argv() -> Vec<String> {
-    argv(&["ss", "-H", "-tulpn"])
+    argv(&["ss", "-tulpn"])
 }
 
 pub fn netstat_argv() -> Vec<String> {
@@ -141,7 +141,7 @@ pub fn conns_tcp_argv() -> Vec<String> {
 
 /// `ss` without `-l`: it leaves out listening and TIME-WAIT sockets itself.
 pub fn ss_conns_argv() -> Vec<String> {
-    argv(&["ss", "-H", "-tunp"])
+    argv(&["ss", "-tunp"])
 }
 
 /// `lsof` for the working folder of a process.
@@ -499,14 +499,14 @@ fn parse_ss_users(s: &str) -> Vec<(String, u32)> {
     out
 }
 
-/// The rows of `ss -H -tulpn`.
+/// The rows of `ss -tulpn` (its header is no socket).
 pub fn parse_ss(out: &str) -> Vec<PortRow> {
     let mut rows = Vec::new();
     ss_sockets(out, |_, row| rows.push(row));
     rows
 }
 
-/// The connections of `ss -H -tunp`.
+/// The connections of `ss -tunp`.
 pub fn parse_ss_conns(out: &str) -> Vec<PortRow> {
     let mut rows = Vec::new();
     ss_sockets(out, |f, row| {
@@ -1334,7 +1334,8 @@ Active Connections
             ["lsof", "-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"]
         );
         assert_eq!(lsof_udp_argv(), ["lsof", "-nP", "+c0", "-iUDP", "-FpcnPt"]);
-        assert_eq!(ss_argv(), ["ss", "-H", "-tulpn"]);
+        // no `-H`: the ss of CentOS 7 does not know it and prints nothing
+        assert_eq!(ss_argv(), ["ss", "-tulpn"]);
         assert_eq!(netstat_argv(), ["netstat", "-ano"]);
         assert_eq!(tasklist_argv(), ["tasklist", "/FO", "CSV", "/NH"]);
         assert_eq!(
@@ -1777,7 +1778,7 @@ Active Connections
             conns_tcp_argv(),
             ["lsof", "-nP", "+c0", "-iTCP", "-sTCP:^LISTEN", "-FpcnPtT"]
         );
-        assert_eq!(ss_conns_argv(), ["ss", "-H", "-tunp"]);
+        assert_eq!(ss_conns_argv(), ["ss", "-tunp"]);
     }
 
     #[test]
@@ -1873,6 +1874,20 @@ Active Connections
         assert_eq!(snap.rows[1].addr, "192.0.2.23%eth0");
         assert_eq!(snap.rows[2].peer.as_ref().unwrap().state, "FIN_WAIT_1");
         assert_eq!(snap.rows[3].peer.as_ref().unwrap().addr, "::ffff:127.0.0.1");
+    }
+
+    #[test]
+    fn the_header_of_ss_is_no_socket() {
+        let old = "Netid  State      Recv-Q Send-Q Local Address:Port               Peer Address:Port              \n";
+        let new = "Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                         \n";
+        for head in [old, new] {
+            assert_eq!(parse_ss(head), []);
+            assert_eq!(parse_ss_conns(head), []);
+            assert_eq!(
+                parse_ss_conns(&format!("{head}{SS_CONNS}")),
+                parse_ss_conns(SS_CONNS)
+            );
+        }
     }
 
     #[test]

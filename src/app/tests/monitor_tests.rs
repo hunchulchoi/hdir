@@ -825,7 +825,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
     fn the_connections_tab_asks_the_server_once_on_entering() {
         let cmd = FakeCmd::new(|argv| {
             let c = crate::testutil::remote_cmd(argv).unwrap_or_default();
-            if c.contains("ss -H -tunp") {
+            if c.contains("ss -tunp") {
                 ok(
                     "@@hdir:ss\ntcp ESTAB 0 0 192.0.2.23:22 198.51.100.4:5000 users:((\"sshd\",pid=7,fd=3))\n@@hdir:uid\n0\n",
                 )
@@ -847,7 +847,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         let asked = cmd
             .remote_cmds()
             .iter()
-            .filter(|c| c.contains("ss -H -tunp"))
+            .filter(|c| c.contains("ss -tunp"))
             .count();
         assert_eq!(asked, 1);
     }

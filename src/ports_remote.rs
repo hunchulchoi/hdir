@@ -49,7 +49,7 @@ pub fn ports_cmd(os: &RemoteOs) -> Vec<u8> {
     script_cmd(
         os,
         Tools {
-            ss: "ss -Hltnup 2>/dev/null",
+            ss: "ss -ltnup 2>/dev/null",
             netstat: "netstat -ltnup 2>/dev/null",
             lsof,
         },
@@ -65,7 +65,7 @@ pub fn conns_cmd(os: &RemoteOs) -> Vec<u8> {
     script_cmd(
         os,
         Tools {
-            ss: "ss -H -tunp 2>/dev/null",
+            ss: "ss -tunp 2>/dev/null",
             // `-W`: long IPv6 addresses are cut without it; not every
             // netstat knows it
             netstat: "netstat -W -tunp 2>/dev/null || netstat -tunp 2>/dev/null",
@@ -150,7 +150,13 @@ pub fn parse_conns(out: &[u8]) -> Snapshot {
 
 fn read_sections(out: &[u8], parse: Parsers) -> (Vec<PortRow>, Vec<String>) {
     use crate::i18n::t;
-    let text = String::from_utf8_lossy(out);
+    let cut = out.len() >= crate::monitor_remote::OUTPUT_CAP;
+    // the cap may end in the middle of a line, even of a number
+    let whole = match out.iter().rposition(|&b| b == b'\n') {
+        Some(end) if cut => &out[..end],
+        _ => out,
+    };
+    let text = String::from_utf8_lossy(whole);
     let mut sec: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
     let mut cur: Option<&str> = None;
     for line in text.lines() {
@@ -207,7 +213,7 @@ fn read_sections(out: &[u8], parse: Parsers) -> (Vec<PortRow>, Vec<String>) {
             .into(),
         );
     }
-    if out.len() >= crate::monitor_remote::OUTPUT_CAP {
+    if cut {
         notes.push(crate::monitor_remote::cut_note());
     }
     (rows, notes)
@@ -567,7 +573,7 @@ mod tests {
     fn the_ports_command_is_one_sh_c_that_tries_ss_then_netstat_on_linux() {
         let c = text(&RemoteOs::Linux);
         assert!(c.starts_with("sh -c '"), "{c}");
-        let ss = c.find("ss -Hltnup").expect("ss");
+        let ss = c.find("ss -ltnup").expect("ss");
         let ns = c.find("netstat -ltnup").expect("netstat");
         assert!(ss < ns, "ss first: {c}");
         assert!(c.contains("command -v ss"), "{c}");
@@ -976,7 +982,7 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
     fn the_connections_command_tries_the_tools_in_the_order_of_the_ports_one() {
         let c = conns_text(&RemoteOs::Linux);
         assert!(c.starts_with("sh -c '"), "{c}");
-        let ss = c.find("ss -H -tunp").expect("ss");
+        let ss = c.find("ss -tunp").expect("ss");
         let ns = c.find("netstat -W -tunp").expect("netstat");
         let ls = c.find("lsof -nP").expect("lsof");
         assert!(ss < ns && ns < ls, "{c}");
@@ -991,7 +997,7 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
         );
         let c = conns_text(&RemoteOs::Other("SunOS".into()));
         assert!(
-            c.find("ss -H").unwrap() < c.find("lsof -nP").unwrap(),
+            c.find("ss -tunp").unwrap() < c.find("lsof -nP").unwrap(),
             "{c}"
         );
     }
@@ -1014,6 +1020,32 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
                 )
             })
             .collect()
+    }
+
+    /// The cap may cut a line in the middle of a number: `pid=4242` is then
+    /// `pid=42`, another process.
+    #[test]
+    fn the_line_the_cap_cuts_is_not_read() {
+        let line =
+            "tcp ESTAB 0 0 192.0.2.23:50000 198.51.100.4:443 users:((\"curl\",pid=4242,fd=5))\n";
+        let listen = "tcp LISTEN 0 0 192.0.2.23:80 0.0.0.0:* users:((\"web\",pid=4242,fd=5))\n";
+        for (line, parse) in [
+            (line, parse_conns as fn(&[u8]) -> Snapshot),
+            (listen, parse_ports),
+        ] {
+            let mut out = b"@@hdir:ss\n".to_vec();
+            out.extend(line.bytes());
+            let cut = line.find("42,").unwrap();
+            // comment lines of no meaning up to the cap
+            let fill = crate::monitor_remote::OUTPUT_CAP - out.len() - cut;
+            out.extend(std::iter::repeat_n(b'\n', fill));
+            out.extend(line[..cut].bytes());
+            assert_eq!(out.len(), crate::monitor_remote::OUTPUT_CAP);
+            let s = parse(&out);
+            assert_eq!(s.rows.len(), 1, "{:?}", s.rows);
+            assert_eq!(s.rows[0].pid, Some(4242));
+            assert_eq!(s.notes.len(), 1);
+        }
     }
 
     #[test]

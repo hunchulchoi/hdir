@@ -73,7 +73,7 @@ macOS와 Linux는 이 컴퓨터와 서버가 같은 스크립트와 같은 해�
 | 곳 | 명령 |
 |---|---|
 | macOS | `lsof -nP +c0 -iTCP -sTCP:^LISTEN -FpcnPtT`, `lsof -nP +c0 -iUDP -FpcnPt`(`->`가 있는 것만) |
-| Linux | `ss -H -tunp`(듣는 것과 `TIME_WAIT`는 원래 빠짐), 없으면 `lsof` |
+| Linux | `ss -tunp`(듣는 것과 `TIME_WAIT`는 원래 빠짐), 없으면 `lsof`. `-H`는 쓰지 않는다: CentOS 7의 `ss`가 모르고, 그러면 아무것도 나오지 않는다 |
 | Windows | `netstat -ano`에서 상대가 있는 TCP. `TIME_WAIT`는 PID가 0이라 언어와 상관없이 가려낸다. 이름은 `tasklist` |
 | 서버 | 포트 탭과 같은 차례: `ss`, `netstat -W -tunp`(`-W`를 모르면 없이; 긴 IPv6 주소가 잘리지 않게), `lsof`, BSD의 `netstat -an -p tcp`(프로세스 없음). 도구가 없거나 root가 아니면 같은 안내를 보인다 |
 
