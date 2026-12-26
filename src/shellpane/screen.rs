@@ -54,8 +54,9 @@ pub struct Report {
 struct Events {
     replies: Vec<u8>,
     folder: Option<Folder>,
-    /// The first one: what comes later may be from any program.
-    report: Option<Report>,
+    /// The first one, readable or not: what comes later may be from any
+    /// program.
+    report: Option<Option<Report>>,
     bell: bool,
 }
 
@@ -90,7 +91,7 @@ impl vt100::Callbacks for Events {
         if let [b"7337", b"hdir", pid, shell @ ..] = params
             && self.report.is_none()
         {
-            self.report = parse_report(pid, &shell.join(&b';'));
+            self.report = Some(parse_report(pid, &shell.join(&b';')));
         }
     }
 }
@@ -205,7 +206,7 @@ impl Screen {
     }
 
     pub fn report(&self) -> Option<&Report> {
-        self.parser.callbacks().report.as_ref()
+        self.parser.callbacks().report.as_ref()?.as_ref()
     }
 
     pub fn folder(&self) -> Option<&Folder> {

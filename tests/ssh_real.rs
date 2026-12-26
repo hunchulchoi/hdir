@@ -1345,7 +1345,7 @@ fn the_panel_shell_tells_what_runs_in_it_and_leaves_nothing_behind() {
     use std::time::{Duration, Instant};
 
     // a length nothing else on the server sleeps for
-    const SECS: u32 = 86_406;
+    const SECS: u32 = 4_067;
     let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
     let (_cleanup, cmd, est) = connect(host);
     let target = est.session.target.clone();
@@ -1360,8 +1360,8 @@ fn the_panel_shell_tells_what_runs_in_it_and_leaves_nothing_behind() {
     let (set, remove) = pty::shell_env(std::env::vars_os().map(|(name, _)| name), true);
     let ssh = pty::spawn(&argv, "/".as_ref(), &set, &remove, 24, 80).unwrap();
     let session = Arc::clone(&est.session);
-    let ask = move |pid| {
-        let out = session.exec_cancellable_quiet(&question(pid), &AtomicBool::new(false));
+    let ask = move |pid, stop: &AtomicBool| {
+        let out = session.exec_cancellable_quiet(&question(pid), stop);
         parse_answer(&out.ok()?.stdout)
     };
     let mut shell = ServerPty::new(Box::new(ssh), Arc::new(ask), Instant::now);

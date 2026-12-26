@@ -67,6 +67,10 @@ fn to_files(app: &mut App) {
     assert!(!app.shell_takes_keys());
 }
 
+fn ctrl_r(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+}
+
 fn said(app: &App) -> &str {
     app.status.as_deref().unwrap_or_default()
 }
@@ -150,7 +154,7 @@ fn a_connection_that_breaks_is_told() {
         app.tick();
         assert_eq!(
             said(&app),
-            "서버와 끊겨 셸이 끝남: prod · 아무 키나 누르면 닫힘"
+            "셸이 끝남, 서버와 끊긴 것으로 보임: prod · 아무 키나 누르면 닫힘"
         );
         assert!(draw_text(&mut app, 120, 30).contains("last words"));
         press(&mut app, KeyCode::Enter);
@@ -162,7 +166,7 @@ fn a_connection_that_breaks_is_told() {
         advance(60_000);
         shells.seen(1).exits(255);
         app.tick();
-        assert_eq!(said(&app), "서버와 끊겨 셸이 끝남: prod");
+        assert_eq!(said(&app), "셸이 끝남, 서버와 끊긴 것으로 보임: prod");
         assert!(app.shell_takes_keys());
         // 255 of a shell here is its own
         to_files(&mut app);
@@ -299,6 +303,13 @@ fn a_command_waits_for_the_servers_word() {
     assert_eq!(seen.take_sent(), "");
     assert!(app.status.is_some());
     seen.busy.store(false, Ordering::SeqCst);
+    // a search in the history was begun: its line is not the prompt's
+    ctrl_r(&mut app);
+    seen.take_sent();
+    keys(&mut app, "\\c");
+    assert_eq!(seen.take_sent(), "");
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    seen.take_sent();
     // a key typed meanwhile, or the files, end the wait
     for ends in [KeyCode::Char('x'), KeyCode::Tab] {
         seen.unknown.store(true, Ordering::SeqCst);

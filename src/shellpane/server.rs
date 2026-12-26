@@ -8,6 +8,7 @@
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,6 +22,13 @@ const QUIET: Duration = Duration::from_millis(250);
 /// first and at most (it doubles).
 const AGAIN: Duration = Duration::from_secs(1);
 const AGAIN_AT_MOST: Duration = Duration::from_secs(16);
+/// Output this long after a key is not its echo.
+const ECHO: Duration = Duration::from_secs(1);
+/// A shell that was found at its prompt is looked at once more after this
+/// long: it may have been busy by itself and started a program then.
+const CONFIRM: Duration = Duration::from_secs(3);
+/// How long an answer is waited for.
+const PATIENCE: Duration = Duration::from_secs(15);
 
 /// For the shell that becomes the user's: tells hdir its process number and
 /// which shell it will be. Before anything else is written, so that no other
@@ -66,17 +74,32 @@ pub fn parse_answer(out: &[u8]) -> Option<Answer> {
     })
 }
 
-/// Can `bytes`, typed at a prompt, start no program? Text, Backspace, Tab and
-/// the arrows that move in the line.
+/// Can `bytes`, typed at a prompt, start no program? Text, Backspace and the
+/// arrows that move in the line. (Tab may: a menu to choose from.)
 fn starts_nothing(bytes: &[u8]) -> bool {
     match bytes {
         [0x1b, b'[' | b'O', b'A'..=b'D' | b'F' | b'H'] => true,
-        _ => bytes.iter().all(|&b| b >= b' ' || b == b'\t'),
+        _ => bytes.iter().all(|&b| b >= b' '),
     }
 }
 
-/// Asks the server; runs on a thread of its own.
-pub type Ask = dyn Fn(u32) -> Option<Answer> + Send + Sync;
+/// Asks the server, until the flag is set; runs on a thread of its own.
+pub type Ask = dyn Fn(u32, &AtomicBool) -> Option<Answer> + Send + Sync;
+
+/// A question that is out. Dropped, it is stopped.
+struct Asked {
+    answer: Receiver<Option<Answer>>,
+    since: Instant,
+    /// Something happened after it was put.
+    late: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 pub struct ServerPty {
     inner: Box<dyn Pty>,
@@ -88,8 +111,11 @@ pub struct ServerPty {
     stale: bool,
     /// When the last of it did.
     since: Instant,
-    /// The question that is out, and whether something happened after it.
-    asked: Option<(Receiver<Option<Answer>>, bool)>,
+    /// When something was last typed.
+    typed: Option<Instant>,
+    /// When to look once more at a shell that is at its prompt.
+    confirm: Option<Instant>,
+    asked: Option<Asked>,
     /// Not before.
     next: Instant,
     again: Duration,
@@ -106,6 +132,8 @@ impl ServerPty {
             answer: None,
             stale: true,
             since: now,
+            typed: None,
+            confirm: None,
             asked: None,
             next: now,
             again: AGAIN,
@@ -114,10 +142,15 @@ impl ServerPty {
 
     fn happened(&mut self) {
         self.stale = true;
+        self.confirm = None;
         self.since = (self.clock)();
-        if let Some((_, after)) = &mut self.asked {
-            *after = true;
+        if let Some(asked) = &mut self.asked {
+            asked.late = true;
         }
+    }
+
+    fn at_prompt(&self) -> bool {
+        self.front() == Front::Shell
     }
 
     /// Take an answer that came, and ask when it is time to.
@@ -128,14 +161,21 @@ impl ServerPty {
             let screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
             self.report = screen.report().cloned();
         }
-        if let Some((rx, after)) = &self.asked {
-            let answer = match rx.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => None,
+        if let Some(asked) = &self.asked {
+            let answer = match asked.answer.try_recv() {
+                Err(TryRecvError::Empty)
+                    if now.saturating_duration_since(asked.since) < PATIENCE =>
+                {
+                    return;
+                }
+                Err(_) => None,
                 Ok(answer) => answer,
             };
-            self.stale = *after || answer.is_none();
+            let first = self.stale;
+            self.stale = asked.late || answer.is_none();
             self.asked = None;
+            let at_prompt = answer.as_ref().is_some_and(|a| !a.program);
+            self.confirm = (first && !self.stale && at_prompt).then(|| now + CONFIRM);
             let waits = answer.as_ref().is_none_or(|a| a.program);
             self.answer = answer;
             self.next = now + self.again;
@@ -146,22 +186,31 @@ impl ServerPty {
             };
         }
         let quiet = now.saturating_duration_since(self.since) >= QUIET;
-        if self.stale && quiet && now >= self.next {
-            self.put_question();
+        let confirms = self.confirm.is_some_and(|at| now >= at);
+        if (self.stale && quiet && now >= self.next) || confirms {
+            self.confirm = None;
+            self.put_question(now);
         }
     }
 
-    fn put_question(&mut self) {
+    fn put_question(&mut self, now: Instant) {
         let Some(pid) = self.report.as_ref().map(|r| r.pid) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
         let ask = Arc::clone(&self.ask);
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Asked {
+            answer: rx,
+            since: now,
+            late: false,
+            stop: Arc::clone(&stop),
+        };
         let started = std::thread::Builder::new()
             .name("shell-ask".into())
-            .spawn(move || drop(tx.send(ask(pid))));
+            .spawn(move || drop(tx.send(ask(pid, &stop))));
         if started.is_ok() {
-            self.asked = Some((rx, false));
+            self.asked = Some(asked);
         }
     }
 }
@@ -169,10 +218,14 @@ impl ServerPty {
 impl Pty for ServerPty {
     fn send(&mut self, bytes: &[u8]) -> bool {
         let taken = self.inner.send(bytes);
-        let at_prompt = !self.stale && self.answer.as_ref().is_some_and(|a| !a.program);
-        if taken && !(at_prompt && starts_nothing(bytes)) {
-            self.happened();
-            self.again = AGAIN;
+        if taken {
+            let now = (self.clock)();
+            self.typed = Some(now);
+            if !(self.at_prompt() && starts_nothing(bytes)) {
+                self.happened();
+                self.next = now;
+                self.again = AGAIN;
+            }
         }
         taken
     }
@@ -187,9 +240,9 @@ impl Pty for ServerPty {
 
     fn take_changed(&mut self) -> bool {
         let changed = self.inner.take_changed();
-        // (at the prompt it is the echo of what is typed)
-        let at_prompt = !self.stale && self.answer.as_ref().is_some_and(|a| !a.program);
-        if changed && !at_prompt {
+        let now = (self.clock)();
+        let echo = (self.typed).is_some_and(|at| now.saturating_duration_since(at) < ECHO);
+        if changed && !(self.at_prompt() && echo) {
             self.happened();
         }
         self.poll();
@@ -223,6 +276,7 @@ impl Pty for ServerPty {
     }
 
     fn end(&mut self) {
+        self.asked = None;
         self.inner.end();
     }
 

@@ -59,9 +59,8 @@ pub(super) fn starter() -> Arc<Starter> {
         let Some(session) = s.server else {
             return Ok(pty);
         };
-        let ask = move |pid| {
-            let never = std::sync::atomic::AtomicBool::new(false);
-            let out = session.exec_cancellable_quiet(&server::question(pid), &never);
+        let ask = move |pid, stop: &std::sync::atomic::AtomicBool| {
+            let out = session.exec_cancellable_quiet(&server::question(pid), stop);
             server::parse_answer(&out.ok()?.stdout)
         };
         Ok(Box::new(ServerPty::new(pty, Arc::new(ask), Instant::now)))
@@ -482,7 +481,8 @@ impl App {
     }
 
     fn shell_failed(&mut self, why: &str) {
-        let program = match self.shell_pane.take() {
+        let shell = self.shell_pane.take();
+        let program = match &shell {
             Some(p) if p.server.is_some() => "ssh".to_string(),
             _ => self.shell_path.to_string_lossy().into_owned(),
         };
@@ -490,7 +490,10 @@ impl App {
             "오류: {program}: {why}",
             "Error: {program}: {why}"
         ));
-        self.tell_not_started(&program, why);
+        // (no box over other work for one that was put away meanwhile)
+        if shell.is_none_or(|p| p.shown) {
+            self.tell_not_started(&program, why);
+        }
     }
 
     /// Follow the shells; true when the screen changed.
@@ -564,14 +567,14 @@ impl App {
                     return self.follow_shell_folder(now) | due;
                 };
                 let brief = code != 0 && now.saturating_duration_since(p.began) < BRIEF;
-                // (what `ssh` ends with when it is cut off)
+                // (what `ssh` ends with when it is cut off, as `exit 255` does)
                 let lost = code == 255 && p.server.is_some();
                 if brief || lost {
                     let name = &p.name;
                     let said = if lost {
                         crate::tr!(
-                            "서버와 끊겨 셸이 끝남: {name}",
-                            "The connection broke and ended the shell: {name}"
+                            "셸이 끝남, 서버와 끊긴 것으로 보임: {name}",
+                            "The shell ended, the connection seems to have broken: {name}"
                         )
                     } else {
                         crate::tr!(

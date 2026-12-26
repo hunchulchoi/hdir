@@ -20,6 +20,9 @@ fn later(ms: u64) {
 struct Seen {
     changed: AtomicBool,
     asked: AtomicUsize,
+    /// The server does not answer.
+    hangs: AtomicBool,
+    stopped: AtomicUsize,
     pid: AtomicU32,
     /// What the server says next.
     answer: Mutex<Option<Answer>>,
@@ -59,8 +62,14 @@ fn server() -> (ServerPty, Arc<Seen>, Arc<Mutex<Screen>>) {
     let screen = Arc::new(Mutex::new(Screen::new(5, 40)));
     let fake = Fake(Arc::clone(&seen), Arc::clone(&screen));
     let of = Arc::clone(&seen);
-    let ask = move |pid| {
+    let ask = move |pid, stop: &AtomicBool| {
         of.pid.store(pid, Ordering::SeqCst);
+        while of.hangs.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if stop.load(Ordering::SeqCst) {
+            of.stopped.fetch_add(1, Ordering::SeqCst);
+        }
         let answer = of.answer.lock().unwrap().clone();
         of.asked.fetch_add(1, Ordering::SeqCst);
         answer
@@ -102,7 +111,9 @@ fn at_prompt() -> (ServerPty, Arc<Seen>, Arc<Mutex<Screen>>) {
     settle(&mut pty);
     later(QUIET.as_millis() as u64);
     settle(&mut pty);
-    assert_eq!(pty.front(), Front::Shell);
+    later(CONFIRM.as_millis() as u64);
+    settle(&mut pty);
+    assert_eq!((seen.times(), pty.front()), (2, Front::Shell));
     (pty, seen, screen)
 }
 
@@ -127,7 +138,7 @@ fn the_shell_is_asked_about_by_the_number_it_gave() {
     // quiet: nothing more is asked
     later(60_000);
     settle(&mut pty);
-    assert_eq!(seen.times(), 1);
+    assert_eq!(seen.times(), 2, "and once more to be sure");
 }
 
 #[test]
@@ -138,25 +149,86 @@ fn a_number_a_program_gives_later_is_not_believed() {
     settle(&mut pty);
     later(5000);
     settle(&mut pty);
-    assert_eq!(seen.times(), 2);
+    assert!(seen.times() > 1);
     assert_eq!(seen.pid.load(Ordering::SeqCst), 4242);
     for bad in ["1;/bin/sh", "0;/bin/sh", "-5;/bin/sh", ";", "x;/bin/sh"] {
         let (pty, seen, screen) = server();
         seen.writes(&screen, &format!("\x1b]7337;hdir;{bad}\x07"));
         assert_eq!(screen.lock().unwrap().report(), None, "{bad}");
+        // (one that comes behind it is some program's)
+        seen.writes(&screen, REPORT);
+        assert_eq!(screen.lock().unwrap().report(), None, "{bad}");
         drop(pty);
     }
+}
+
+/// The shell is busy by itself for a while and starts a program then.
+#[test]
+fn a_program_that_starts_late_is_seen() {
+    for says_something in [true, false] {
+        let (mut pty, seen, screen) = at_prompt();
+        pty.send(b"\r");
+        later(QUIET.as_millis() as u64);
+        settle(&mut pty);
+        assert_eq!((seen.times(), pty.front()), (3, Front::Shell));
+        seen.says(true, "/srv");
+        later(ECHO.as_millis() as u64);
+        if says_something {
+            seen.writes(&screen, "compiling");
+            settle(&mut pty);
+            assert_eq!(pty.front(), Front::Unknown, "nobody typed that");
+        }
+        later(CONFIRM.as_millis() as u64);
+        settle(&mut pty);
+        assert_eq!(pty.front(), Front::Program, "{says_something}");
+    }
+    // looked at twice, no more
+    let (mut pty, seen, _) = at_prompt();
+    pty.send(b"\r");
+    for _ in 0..100 {
+        later(1000);
+        settle(&mut pty);
+    }
+    assert_eq!((seen.times(), pty.front()), (4, Front::Shell));
+}
+
+#[test]
+fn a_question_without_an_answer_is_given_up() {
+    let (mut pty, seen, _screen) = at_prompt();
+    seen.hangs.store(true, Ordering::SeqCst);
+    pty.send(b"\r");
+    later(QUIET.as_millis() as u64);
+    pty.take_changed();
+    assert!(pty.asked.is_some());
+    later(PATIENCE.as_millis() as u64);
+    pty.take_changed();
+    assert_eq!(pty.front(), Front::Unknown);
+    let stopped = |n| {
+        let start = Instant::now();
+        while seen.stopped.load(Ordering::SeqCst) != n {
+            assert!(start.elapsed().as_secs() < 30, "it is not stopped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    stopped(1);
+    // and with the shell
+    later(60_000);
+    pty.take_changed();
+    assert!(pty.asked.is_some());
+    drop(pty);
+    stopped(2);
 }
 
 #[test]
 fn text_at_the_prompt_asks_nothing_and_enter_does() {
     let (mut pty, seen, screen) = at_prompt();
-    for typed in ["ls 한글", "\t", "\x7f", "\x1b[D", "\x1b[A", "\x1bOF"] {
+    for typed in ["ls 한글", "\x7f", "\x1b[D", "\x1b[A", "\x1bOF"] {
         pty.send(typed.as_bytes());
         seen.writes(&screen, "x");
+        settle(&mut pty);
         later(5000);
         settle(&mut pty);
-        assert_eq!((seen.times(), pty.front()), (1, Front::Shell), "{typed:?}");
+        assert_eq!((seen.times(), pty.front()), (2, Front::Shell), "{typed:?}");
     }
     pty.send(b"\r");
     assert_eq!((pty.front(), pty.folder()), (Front::Unknown, None));
@@ -278,7 +350,7 @@ fn the_scripts_tell_of_a_real_shell() {
     ];
     let remove = ["ENV".into(), "BASH_ENV".into()];
     let inner = super::super::pty::spawn(&argv, home.path(), &set, &remove, 10, 80).unwrap();
-    let ask = |pid| {
+    let ask = |pid, _: &AtomicBool| {
         let script = String::from_utf8(question(pid)).unwrap();
         let out = Command::new("/bin/sh").arg("-c").arg(script).output();
         parse_answer(&out.unwrap().stdout)
