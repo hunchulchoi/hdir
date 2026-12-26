@@ -1060,6 +1060,7 @@ mod tests {
             dest_dir: dest,
         });
         app.job = Some(RunningJob {
+            finder: finder_glue::FinderWait::new(Default::default()),
             handle,
             view: ProgressView::new(JobKind::Copy),
             kind: JobKind::Copy,

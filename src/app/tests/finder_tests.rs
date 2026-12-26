@@ -97,6 +97,67 @@ fn wait_for(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
     super::job_window::tick_until(app, what, ok);
 }
 
+/// A move to a server that is at its last step: the source of `a.txt`.
+fn moving(trash: &Arc<Slow>) -> (TempDir, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    fs::write(&file, "A").unwrap();
+    let dir = tmp.path().to_path_buf();
+    let mut app = App::with_trash(dir.clone(), dir.clone(), trash.clone());
+    app.mono = fake_mono;
+    app.ask_guard = Duration::ZERO;
+    app.job_window_after = Some(Duration::from_millis(500));
+    let meta = tasks::Meta {
+        kind: tasks::Kind::Move,
+        ..Default::default()
+    };
+    let spec = Queued {
+        what: What::Batches(Vec::new()),
+        kind: JobKind::Move,
+        src_panel: 0,
+        src_at: (None, dir.clone()),
+    };
+    let id = app.queue.enqueue(meta, spec).id;
+    app.queue.next_start();
+    let its = Arc::clone(trash);
+    let handle = JobHandle::spawn_scripted(move |ctl| {
+        let went = its.delete_watched(&[file], &mut Load::default(), ctl.finder());
+        let mut report = OpReport::failed("");
+        report.outcome = OpOutcome::Done;
+        match &went[0].1 {
+            Ok(()) => report.copied = 1,
+            Err(why) => {
+                report.partial = 1;
+                report.warnings.push(why.clone());
+            }
+        }
+        report
+    });
+    app.job = Some(RunningJob {
+        finder: finder_glue::FinderWait::new(handle.finder()),
+        handle,
+        view: ProgressView::new(JobKind::Move),
+        kind: JobKind::Move,
+        id,
+        cancelling: false,
+        src_panel: 0,
+        src_cwd: dir,
+        src_server: None,
+    });
+    asked(&mut app, trash);
+    (tmp, app)
+}
+
+/// The Finder was asked, and the app has seen it.
+fn asked(app: &mut App, trash: &Slow) {
+    let start = Instant::now();
+    while trash.calls.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed().as_secs() < 30, "never asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+}
+
 /// Both files of the left folder are on their way to a Finder that is silent.
 fn silent() -> (TempDir, App, Arc<Slow>) {
     let tmp = tempfile::tempdir().unwrap();
@@ -116,12 +177,7 @@ fn silent() -> (TempDir, App, Arc<Slow>) {
     assert_eq!(app.panels[0].selected.len(), 2);
     press(&mut app, KeyCode::F(8));
     press(&mut app, KeyCode::Enter);
-    let start = Instant::now();
-    while trash.calls.load(Ordering::SeqCst) == 0 {
-        assert!(start.elapsed().as_secs() < 30, "never asked");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    app.tick();
+    asked(&mut app, &trash);
     (tmp, app, trash)
 }
 
@@ -341,4 +397,56 @@ fn the_quit_window_agrees_with_the_job_window() {
     assert!(shot.contains("· 취소 중…"), "{shot}");
     wait_for(&mut app, "quit", |a| !a.running);
     assert_eq!(left(&tmp), [true, true]);
+}
+
+/// HDIR-410: the source of a move to a server goes to the trash too.
+#[test]
+fn a_move_to_a_server_says_that_the_finder_is_waited_for_and_a_cancel_ends_it() {
+    let trash = Slow::new();
+    let (tmp, mut app) = moving(&trash);
+    later(&mut app, SLOW - 1);
+    let before = screen(&mut app);
+    assert!(!flat(&before).contains("Finder의답"), "{before}");
+    later(&mut app, 1);
+    let after = screen(&mut app);
+    assert!(flat(&after).contains("Finder의답을기다리는중"), "{after}");
+    press(&mut app, KeyCode::Char('x'));
+    wait_for(&mut app, "the job ends", |a| a.job.is_none());
+    assert_eq!(trash.calls.load(Ordering::SeqCst), 1);
+    assert!(tmp.path().join("a.txt").exists());
+}
+
+/// A Finder that answers soon is let finish: what it does once it is cut off
+/// is not known.
+#[test]
+fn a_cancel_of_a_move_waits_for_a_finder_that_is_not_slow_yet() {
+    let trash = Slow::new();
+    let (tmp, mut app) = moving(&trash);
+    later(&mut app, 600);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.job.as_ref().unwrap().cancelling);
+    later(&mut app, SLOW - 601);
+    assert!(!app.job.as_ref().unwrap().handle.finder().cancelled());
+    trash.answer.store(true, Ordering::SeqCst);
+    wait_for(&mut app, "the job ends", |a| a.job.is_none());
+    assert!(!tmp.path().join("a.txt").exists());
+    // the same cancel gets to one that is slow by then
+    let trash = Slow::new();
+    let (tmp, mut app) = moving(&trash);
+    later(&mut app, 600);
+    press(&mut app, KeyCode::Char('x'));
+    later(&mut app, SLOW);
+    wait_for(&mut app, "the job ends", |a| a.job.is_none());
+    assert!(tmp.path().join("a.txt").exists());
+}
+
+#[test]
+fn hdir_does_not_wait_for_the_finder_when_it_ends() {
+    let trash = Slow::new();
+    let (tmp, mut app) = moving(&trash);
+    let mut said = Vec::new();
+    app.quit_job(Duration::from_secs(20), &mut said);
+    let said = String::from_utf8(said).unwrap();
+    assert!(!said.contains("아직 끝나지 않음"), "{said}");
+    assert!(tmp.path().join("a.txt").exists());
 }

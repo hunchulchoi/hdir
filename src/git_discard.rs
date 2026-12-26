@@ -318,7 +318,7 @@ impl Writer {
         let went = crate::trash::delete_tracked_by(&**trash, || {
             let mut went = match there.is_empty() {
                 true => Vec::new(),
-                false => trash.delete(&there),
+                false => trash.delete_watched(&there, &mut Default::default(), &progress.finder),
             };
             for (path, result) in &mut went {
                 if result.is_ok() && path.symlink_metadata().is_ok() {

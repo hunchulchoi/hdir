@@ -45,6 +45,8 @@ const SOON: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub(super) struct Writing {
     pub(super) job: Option<Job>,
+    /// Its waits for the Finder.
+    finder: Option<finder_glue::FinderWait>,
     /// It ended, and there is something to ask once nothing else is open.
     asks: Option<(Order, PathBuf, End)>,
     /// Another window was open since it ended: a question is not asked any
@@ -198,7 +200,15 @@ fn discarded(order: &Order, done: &Discarded) -> String {
             " · only those shown, the list was cut",
         );
     }
-    if let Some((files, _)) = &done.kept {
+    if let Some((files, why)) = &done.kept
+        && why == crate::trash::finder_cancelled_msg()
+    {
+        text += &crate::tr!(
+            " · {files}개는 취소해서 그대로 둠 · {}",
+            " · {files} stay as they are, cancelled · {}",
+            crate::trash::finder_box_msg()
+        );
+    } else if let Some((files, _)) = &done.kept {
         text += &crate::tr!(
             " · {files}개는 휴지통에 넣지 못해 되돌리지 않음",
             " · {files} could not go to the trash and were not put back"
@@ -437,6 +447,14 @@ impl App {
             }
             let _ = self.git_write_ended(job.order, job.top, end);
         }
+        let writing = &mut self.git_write;
+        writing.finder = writing.job.as_ref().map(|job| {
+            let new = || finder_glue::FinderWait::new(Arc::clone(&job.progress.finder));
+            let mut wait = writing.finder.take().unwrap_or_else(new);
+            wait.tick_stoppable(now, job.stopping());
+            wait
+        });
+        let slow = (self.git_write.finder.as_ref()).is_some_and(|wait| wait.is_slow());
         let says = self.git_write.job.as_ref().map(|job| {
             let took = now.saturating_duration_since(job.since);
             if took < SOON {
@@ -467,6 +485,11 @@ impl App {
             // only known at the end)
             let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push);
             let line = match talks {
+                _ if slow => t(
+                    "Finder의 답을 기다리는 중(암호·오류 창이 가려져 있을 수 있음)",
+                    "waiting for the Finder (a password or error box may be hidden)",
+                )
+                .into(),
                 false => job.progress.line(),
                 true if job.stopping() => String::new(),
                 true => may_wait(
@@ -800,7 +823,10 @@ impl App {
                 title = t("버린 뒤", "After discarding");
                 let (text, mut said) =
                     with_ill(title, discarded(order, &done), done.ill, &mut kept);
-                for (_, why) in done.kept.iter().chain(&done.doubt) {
+                // (a cancel is no failure)
+                let asked = crate::trash::finder_cancelled_msg();
+                let kept = done.kept.iter().filter(|(_, why)| why != asked);
+                for (_, why) in kept.chain(&done.doubt) {
                     said.get_or_insert_default().push(why.clone());
                 }
                 if !done.missing.is_empty() {

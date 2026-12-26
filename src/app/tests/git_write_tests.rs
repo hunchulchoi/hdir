@@ -1973,6 +1973,117 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     assert!(says(&app).contains("먼저 t"), "{}", says(&app));
 }
 
+/// A trash that waits, as for the Finder, until it is cancelled.
+struct Silent(crate::trash::fake::FakeTrash);
+
+impl crate::trash::TrashBackend for Silent {
+    fn delete(&self, _: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+        panic!("nobody could cancel this")
+    }
+    fn delete_watched(
+        &self,
+        paths: &[PathBuf],
+        _: &mut crate::recycle::Load,
+        watch: &crate::trash::Watch,
+    ) -> Vec<(PathBuf, Result<(), String>)> {
+        let start = std::time::Instant::now();
+        watch.asking(|| {
+            while !watch.cancelled() {
+                assert!(start.elapsed().as_secs() < 60, "never cancelled");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let why = crate::trash::finder_cancelled_msg();
+        paths.iter().map(|p| (p.clone(), Err(why.into()))).collect()
+    }
+    fn list(&self) -> Result<Vec<crate::trash::TrashEntry>, String> {
+        self.0.list()
+    }
+    fn restore(&self, items: &[crate::trash::TrashEntry]) -> crate::trash::RestoreResult {
+        self.0.restore(items)
+    }
+    fn purge(&self, items: &[crate::trash::TrashEntry]) -> Result<(), String> {
+        self.0.purge(items)
+    }
+    fn open_os_trash(&self) -> Result<(), String> {
+        self.0.open_os_trash()
+    }
+    fn supports_view(&self) -> bool {
+        false
+    }
+}
+
+/// HDIR-410: the pane says why nothing goes on, and the stop ends it.
+#[test]
+fn a_discard_that_waits_for_the_finder_says_so_and_can_be_stopped() {
+    let Some(tmp) = three() else { return };
+    let was = std::fs::read(tmp.path().join("a")).unwrap();
+    let mut app = open(tmp.path());
+    app.trash = Arc::new(Silent(crate::trash::fake::FakeTrash::new()));
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 'd');
+    yes(&mut app);
+    let finder = |a: &App| {
+        a.git_write
+            .job
+            .as_ref()
+            .map(|j| Arc::clone(&j.progress.finder))
+    };
+    wait_for(&mut app, "the Finder", |a| {
+        finder(a).is_some_and(|f| f.unanswered().is_some())
+    });
+    // (the app sees the call before the clock moves)
+    app.tick();
+    app.stop_git_write();
+    for _ in 0..3 {
+        super::git_pane::later(&mut app);
+    }
+    app.tick();
+    assert!(!finder(&app).unwrap().cancelled(), "it may answer yet");
+    super::git_pane::later(&mut app);
+    app.tick();
+    wait_for(&mut app, "the end", |a| a.git_write.job.is_none());
+    assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), was);
+    let told = says(&app);
+    assert!(
+        told.contains("1개는 취소해서 그대로 둠") && told.contains("Finder가 띄운 창"),
+        "{told}"
+    );
+    assert!(app.fail_box.is_empty());
+}
+
+#[test]
+fn the_pane_tells_of_a_finder_that_does_not_answer() {
+    let Some(tmp) = three() else { return };
+    let mut app = open(tmp.path());
+    app.trash = Arc::new(Silent(crate::trash::fake::FakeTrash::new()));
+    stand_on(&mut app, "a · 바뀜");
+    hit(&mut app, 'd');
+    yes(&mut app);
+    let finder = |a: &App| {
+        a.git_write
+            .job
+            .as_ref()
+            .map(|j| Arc::clone(&j.progress.finder))
+    };
+    wait_for(&mut app, "the Finder", |a| {
+        finder(a).is_some_and(|f| f.unanswered().is_some())
+    });
+    // (the app sees the call before the clock moves)
+    app.tick();
+    let writing = |a: &App| a.git.as_ref().unwrap().writing.clone().unwrap_or_default();
+    for _ in 0..3 {
+        super::git_pane::later(&mut app);
+    }
+    app.tick();
+    assert!(!writing(&app).contains("Finder"), "{}", writing(&app));
+    super::git_pane::later(&mut app);
+    app.tick();
+    assert!(writing(&app).contains("Finder의 답을"), "{}", writing(&app));
+    finder(&app).unwrap().cancel();
+    wait_for(&mut app, "the end", |a| a.git_write.job.is_none());
+}
+
 /// hdir ends while the files are on their way to the trash.
 #[test]
 fn quitting_in_the_middle_of_a_discard_tells_where_to_look() {
