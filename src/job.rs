@@ -201,6 +201,7 @@ struct Worker {
     events: coalesce::Sender<JobEvent>,
     answers: Receiver<ConflictAnswer>,
     cancel: Arc<AtomicBool>,
+    finder: Arc<crate::trash::Watch>,
     policy: ConflictPolicy,
     files_done: u64,
     bytes_done: u64,
@@ -320,6 +321,9 @@ impl TransferCtl for Worker {
     }
     fn cancel_flag(&self) -> &AtomicBool {
         &self.cancel
+    }
+    fn finder(&self) -> &crate::trash::Watch {
+        &self.finder
     }
 }
 
@@ -710,6 +714,7 @@ pub struct JobHandle {
     events: coalesce::Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
     cancel: Arc<AtomicBool>,
+    finder: Arc<crate::trash::Watch>,
     thread: JoinHandle<()>,
     lines: Sink,
 }
@@ -835,12 +840,14 @@ impl JobHandle {
         let (etx, erx) = coalesce::channel(superseded);
         let (atx, arx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let finder = Arc::<crate::trash::Watch>::default();
         let lines = Sink::default();
         let mut worker = Worker {
             lines: lines.clone(),
             events: etx.clone(),
             answers: arx,
             cancel: Arc::clone(&cancel),
+            finder: Arc::clone(&finder),
             policy: ConflictPolicy::default(),
             files_done: 0,
             bytes_done: 0,
@@ -866,6 +873,7 @@ impl JobHandle {
             events: erx,
             answers: atx,
             cancel,
+            finder,
             thread,
             lines,
         }
@@ -904,6 +912,11 @@ impl JobHandle {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         let _ = self.answers.send(ConflictAnswer::Cancel);
+    }
+
+    /// Its waits for the Finder, which [`cancel`](Self::cancel) does not end.
+    pub fn finder(&self) -> Arc<crate::trash::Watch> {
+        Arc::clone(&self.finder)
     }
 
     pub fn is_finished(&self) -> bool {

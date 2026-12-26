@@ -220,6 +220,9 @@ pub struct Progress {
     pub ready: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     /// The last line that git or a hook wrote.
     line: Mutex<String>,
+    /// What waits for the Finder (a discard's files go to the trash). A stop
+    /// alone does not end that.
+    pub finder: Arc<crate::trash::Watch>,
 }
 
 impl Progress {
@@ -998,6 +1001,7 @@ impl Job {
     pub fn kill(&self) {
         self.stop();
         self.progress.kill.store(true, Ordering::SeqCst);
+        self.progress.finder.cancel();
     }
 
     pub fn stopping(&self) -> bool {

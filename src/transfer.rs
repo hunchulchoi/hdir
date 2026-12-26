@@ -140,6 +140,12 @@ pub struct TransferSpec {
 pub trait TransferCtl: OpControl {
     fn started(&mut self, totals: Totals);
     fn cancel_flag(&self) -> &AtomicBool;
+    /// For what goes to the trash. (Here: nobody watches.)
+    fn finder(&self) -> &crate::trash::Watch {
+        static NOBODY: std::sync::LazyLock<crate::trash::Watch> =
+            std::sync::LazyLock::new(Default::default);
+        &NOBODY
+    }
 }
 
 // ---- command construction ----
@@ -3518,7 +3524,11 @@ fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
 }
 
 /// Remove a moved source once its copy is in place.
-fn delete_source(spec: &TransferSpec, name: &OsString) -> Result<(), String> {
+fn delete_source(
+    spec: &TransferSpec,
+    name: &OsString,
+    finder: &crate::trash::Watch,
+) -> Result<(), String> {
     match &spec.src {
         Side::Local => {
             let src = spec.src_dir.join(name);
@@ -3531,7 +3541,11 @@ fn delete_source(spec: &TransferSpec, name: &OsString) -> Result<(), String> {
                     crate::platform::shown(&p)
                 ));
             }
-            match spec.trash.delete(std::slice::from_ref(&src)).pop() {
+            let one = std::slice::from_ref(&src);
+            let mut went = spec
+                .trash
+                .delete_watched(one, &mut Default::default(), finder);
+            match went.pop() {
                 Some((_, r)) => r,
                 None => Err(crate::tr!(
                     "휴지통 이동 결과 없음",
@@ -4202,8 +4216,14 @@ fn delete_local_source(
             lossy(name)
         ));
     }
-    match delete_source(spec, name) {
+    match delete_source(spec, name, ctl.finder()) {
         Ok(()) => Step::Done,
+        Err(e) if e == crate::trash::finder_cancelled_msg() => Step::Partial(crate::tr!(
+            "복사는 끝났고 원본은 그대로 둠({e}): {} · {}",
+            "Copied, and the source stays ({e}): {} · {}",
+            lossy(name),
+            crate::trash::finder_box_msg()
+        )),
         Err(e) => Step::Partial(crate::tr!(
             "원본을 지우지 못함: {} ({e})",
             "Cannot delete the source: {} ({e})",
@@ -6883,6 +6903,7 @@ mod tests {
         esc_at: Option<usize>,
         /// Once set, Esc comes right after the next look for it.
         esc_after_look: Arc<AtomicBool>,
+        finder: crate::trash::Watch,
     }
 
     impl Ctl {
@@ -6903,6 +6924,7 @@ mod tests {
                 deleting: vec![],
                 esc_at: None,
                 esc_after_look: Arc::default(),
+                finder: Default::default(),
             }
         }
     }
@@ -6949,6 +6971,9 @@ mod tests {
         }
         fn cancel_flag(&self) -> &AtomicBool {
             &self.cancel
+        }
+        fn finder(&self) -> &crate::trash::Watch {
+            &self.finder
         }
     }
 
@@ -8803,6 +8828,68 @@ mod tests {
         assert_eq!((r.outcome, r.copied), (OpOutcome::Done, 1));
         assert_eq!(*trash.trashed.lock().unwrap(), vec![t.path().join("a")]);
         assert!(r.moved.is_empty(), "remote moves are not undoable");
+    }
+
+    /// The Finder does not answer and the user cancels (HDIR-410).
+    #[test]
+    fn moving_up_keeps_the_source_that_the_finder_was_not_waited_for() {
+        /// Asks for ever, until it is cancelled.
+        struct Silent(AtomicBool);
+        impl TrashBackend for Silent {
+            fn delete(&self, _: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+                panic!("nobody could cancel this")
+            }
+            fn delete_watched(
+                &self,
+                paths: &[PathBuf],
+                _: &mut crate::recycle::Load,
+                watch: &crate::trash::Watch,
+            ) -> Vec<(PathBuf, Result<(), String>)> {
+                // (the user's part of it)
+                watch.cancel();
+                self.0.store(watch.cancelled(), Ordering::SeqCst);
+                let why = crate::trash::finder_cancelled_msg();
+                paths.iter().map(|p| (p.clone(), Err(why.into()))).collect()
+            }
+            fn list(&self) -> Result<Vec<crate::trash::TrashEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn restore(&self, _: &[crate::trash::TrashEntry]) -> crate::trash::RestoreResult {
+                unreachable!()
+            }
+            fn purge(&self, _: &[crate::trash::TrashEntry]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn open_os_trash(&self) -> Result<(), String> {
+                unreachable!()
+            }
+            fn supports_view(&self) -> bool {
+                false
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a"), "x").unwrap();
+        let trash = Arc::new(Silent(AtomicBool::new(false)));
+        let mut s = spec(
+            JobKind::Move,
+            Side::Local,
+            t.path(),
+            &["a"],
+            Side::Remote(session(appears_after_scp())),
+            &p("/dst"),
+        );
+        s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+        let mut ctl = Ctl::new();
+        let r = run(&s, &mut ctl);
+        assert!(trash.0.load(Ordering::SeqCst) && ctl.finder.cancelled());
+        assert_eq!((r.copied, r.partial), (0, 1));
+        assert!(t.path().join("a").exists());
+        let told = r.warnings.join(" ");
+        assert!(
+            told.contains("복사는 끝났고 원본은 그대로 둠(취소함): a")
+                && told.contains(crate::trash::finder_box_msg()),
+            "{told}"
+        );
     }
 
     /// tar to a server drops resource forks, Finder data (macOS) and `user.*`
@@ -15048,7 +15135,7 @@ mod alias_202_windows_tests {
         let mut s = spec(true, d.root().to_path_buf(), &["sub"], &cmd);
         s.kind = JobKind::Move;
         s.trash = fake.clone();
-        let err = delete_source(&s, &OsString::from("sub")).unwrap_err();
+        let err = delete_source(&s, &OsString::from("sub"), &Default::default()).unwrap_err();
         assert!(err.contains("foo.") || err.contains("a.txt."), "{err}");
         assert!(d.exists("sub/foo./x"), "the source stays");
         assert_eq!(fake.count(), 0, "the trash was not asked");

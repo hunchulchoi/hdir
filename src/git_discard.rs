@@ -42,6 +42,8 @@ pub struct Discarded {
     pub unseen: usize,
     /// These could not go there, and git did not write them: the first reason.
     pub kept: Option<(usize, String)>,
+    /// So many more stay: the user did not wait for the Finder any longer.
+    pub cut_off: usize,
     /// The trash said that these did not go, but they are not where they
     /// were: the first reason. git writes them again.
     pub doubt: Option<(usize, String)>,
@@ -312,13 +314,13 @@ impl Writer {
         }
         // from here on something changes: no error may hide that
         let (mut kept, mut doubt) = (None::<(usize, String)>, None::<(usize, String)>);
-        let mut trashed = 0;
+        let (mut trashed, mut cut_off) = (0, 0);
         let mut left = Vec::new();
         let (mut part, mut ill) = (Vec::new(), None);
         let went = crate::trash::delete_tracked_by(&**trash, || {
             let mut went = match there.is_empty() {
                 true => Vec::new(),
-                false => trash.delete(&there),
+                false => trash.delete_watched(&there, &mut Default::default(), &progress.finder),
             };
             for (path, result) in &mut went {
                 if result.is_ok() && path.symlink_metadata().is_ok() {
@@ -337,7 +339,11 @@ impl Writer {
                         doubt.get_or_insert_with(|| (0, why.clone())).0 += 1;
                     }
                     Err(why) => {
-                        kept.get_or_insert_with(|| (0, why.clone())).0 += 1;
+                        if why == crate::trash::finder_cancelled_msg() {
+                            cut_off += 1;
+                        } else {
+                            kept.get_or_insert_with(|| (0, why.clone())).0 += 1;
+                        }
                         left.push(path.clone());
                     }
                 }
@@ -363,6 +369,7 @@ impl Writer {
             trashed,
             unseen: went.lost,
             kept,
+            cut_off,
             doubt,
             missing,
             ill,
@@ -525,6 +532,14 @@ mod tests {
         let trash = Says(Box::new(|_| {}), Err("no".into()));
         let done = with_answer(d, &Progress::default(), trash);
         assert_eq!((done.doubt, done.kept), (None, Some((1, "no".into()))));
+        assert_eq!(read(d, "a"), "mine");
+        // the user's own cancel is no error
+        let trash = Says(
+            Box::new(|_| {}),
+            Err(crate::trash::finder_cancelled_msg().into()),
+        );
+        let done = with_answer(d, &Progress::default(), trash);
+        assert_eq!((done.items, done.cut_off, &done.kept), (0, 1, &None));
         assert_eq!(read(d, "a"), "mine");
     }
 

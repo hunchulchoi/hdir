@@ -1,5 +1,6 @@
-//! HDIR-399: a move to the trash that waits long for the Finder says so, and
-//! can then be cancelled.
+//! HDIR-399, HDIR-410: a move to the trash that waits long for the Finder says
+//! so, and can then be cancelled: a delete, the sources of a move to a server,
+//! and what is discarded in the Git pane.
 
 use super::*;
 use crate::job_window::Face;
@@ -8,8 +9,8 @@ use crate::trash::Watch;
 /// How long the Finder may take before it is said.
 const SLOW: Duration = Duration::from_secs(4);
 
-pub(super) struct FinderRun {
-    id: JobId,
+/// Times what waits for the Finder.
+pub struct FinderWait {
     watch: Arc<Watch>,
     /// The call that waits, and when it was first seen.
     since: Option<(usize, Instant)>,
@@ -19,38 +20,73 @@ pub(super) struct FinderRun {
     offered: bool,
 }
 
+impl FinderWait {
+    pub(super) fn new(watch: Arc<Watch>) -> Self {
+        Self {
+            watch,
+            since: None,
+            slow: false,
+            offered: false,
+        }
+    }
+
+    /// Time the call that waits; true when what is said of it changed.
+    fn tick(&mut self, now: Instant) -> bool {
+        let call = self.watch.unanswered();
+        if call != self.since.map(|(call, _)| call) {
+            self.since = call.map(|call| (call, now));
+        }
+        let slow = self
+            .since
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SLOW);
+        self.offered |= slow;
+        std::mem::replace(&mut self.slow, slow) != slow
+    }
+
+    /// The same for work that can be stopped at any time: a stop gets to the
+    /// Finder too, but only to a call that has waited long. It nearly always
+    /// answers at once, and what it does when it is cut off is not known.
+    pub(super) fn tick_stoppable(&mut self, now: Instant, stopping: bool) -> bool {
+        let changed = self.tick(now);
+        if self.slow && stopping {
+            self.watch.cancel();
+        }
+        changed
+    }
+
+    pub(super) fn is_slow(&self) -> bool {
+        self.slow && !self.watch.cancelled()
+    }
+}
+
+/// A delete that runs.
+pub(super) struct FinderRun {
+    id: JobId,
+    wait: FinderWait,
+}
+
 impl App {
     /// Job `id` moves to the trash, telling and asked through `watch`.
     pub(super) fn watch_finder(&mut self, id: JobId, watch: Arc<Watch>) {
         self.finder = Some(FinderRun {
             id,
-            watch,
-            since: None,
-            slow: false,
-            offered: false,
+            wait: FinderWait::new(watch),
         });
     }
 
-    /// Time the call that waits; true when the screen changed.
+    /// Time the calls that wait; true when the screen changed.
     pub(super) fn tick_finder(&mut self) -> bool {
         let now = (self.mono)();
-        let Some(run) = self.finder.as_mut() else {
-            return false;
-        };
-        let call = run.watch.unanswered();
-        if call != run.since.map(|(call, _)| call) {
-            run.since = call.map(|call| (call, now));
-        }
-        let slow = run
-            .since
-            .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SLOW);
-        run.offered |= slow;
-        std::mem::replace(&mut run.slow, slow) != slow
+        let run = self.finder.as_mut().is_some_and(|r| r.wait.tick(now));
+        let job = self.job.as_mut();
+        job.is_some_and(|j| j.finder.tick_stoppable(now, j.cancelling)) || run
     }
 
     /// The run of job `id`, once its cancel is offered.
     fn offered_run(&self, id: JobId) -> Option<&FinderRun> {
-        self.finder.as_ref().filter(|r| r.offered && r.id == id)
+        self.finder
+            .as_ref()
+            .filter(|r| r.wait.offered && r.id == id)
     }
 
     pub(super) fn finder_offered(&self, id: JobId) -> bool {
@@ -59,16 +95,18 @@ impl App {
 
     /// For the quit window: may job `id` be cancelled, and has it been?
     pub(super) fn finder_blocker(&self, id: JobId) -> Option<bool> {
-        self.offered_run(id).map(|r| r.watch.cancelled())
+        self.offered_run(id).map(|r| r.wait.watch.cancelled())
     }
 
     pub(super) fn finder_face(&self, id: JobId, face: &mut Face) {
-        let Some(run) = self.finder.as_ref().filter(|r| r.id == id) else {
+        let run = self.finder.as_ref().filter(|r| r.id == id);
+        let job = self.job.as_ref().filter(|j| j.id == id);
+        let Some(wait) = run.map(|r| &r.wait).or(job.map(|j| &j.finder)) else {
             return;
         };
-        if run.offered && run.watch.cancelled() {
+        if wait.offered && wait.watch.cancelled() {
             face.cancelling = true;
-        } else if run.slow {
+        } else if wait.slow {
             let note = crate::i18n::t(
                 "Finder의 답을 기다리는 중 · Finder가 띄운 창(암호·오류)이 가려져 있을 수 있음",
                 "Waiting for the Finder · a box of its own (password, error) may be hidden behind this window",
@@ -82,20 +120,44 @@ impl App {
         let Some(run) = self.offered_run(id) else {
             return false;
         };
-        run.watch.cancel();
+        run.wait.watch.cancel();
         self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
         true
     }
 
     /// Cancel all: the move too, if it may be.
     pub(super) fn stop_finder(&self) {
-        if let Some(run) = self.finder.as_ref().filter(|r| r.offered) {
-            run.watch.cancel();
+        if let Some(run) = self.finder.as_ref().filter(|r| r.wait.offered) {
+            run.wait.watch.cancel();
         }
     }
 
     /// The move is over; true when the Finder was cut off.
     pub(super) fn end_finder(&mut self) -> bool {
-        (self.finder.take()).is_some_and(|r| r.offered && r.watch.cancelled())
+        (self.finder.take()).is_some_and(|r| r.wait.offered && r.wait.watch.cancelled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first of many sources was slow: a stop still lets the next answer.
+    #[test]
+    fn a_stop_cuts_off_only_the_call_that_is_slow() {
+        let watch = Arc::new(Watch::default());
+        let mut wait = FinderWait::new(Arc::clone(&watch));
+        let start = Instant::now();
+        watch.asking(|| {
+            wait.tick_stoppable(start, false);
+            assert!(wait.tick_stoppable(start + SLOW, false) && wait.is_slow());
+        });
+        wait.tick_stoppable(start + SLOW, false);
+        watch.asking(|| {
+            wait.tick_stoppable(start + 2 * SLOW, true);
+            assert!(!watch.cancelled() && !wait.is_slow());
+            wait.tick_stoppable(start + 3 * SLOW, true);
+            assert!(watch.cancelled());
+        });
     }
 }

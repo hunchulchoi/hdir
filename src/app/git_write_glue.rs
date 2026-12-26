@@ -45,6 +45,8 @@ const SOON: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub(super) struct Writing {
     pub(super) job: Option<Job>,
+    /// Its waits for the Finder.
+    finder: Option<finder_glue::FinderWait>,
     /// It ended, and there is something to ask once nothing else is open.
     asks: Option<(Order, PathBuf, End)>,
     /// Another window was open since it ended: a question is not asked any
@@ -196,6 +198,14 @@ fn discarded(order: &Order, done: &Discarded) -> String {
         text += t(
             " · 목록이 잘려 보이는 것만 함",
             " · only those shown, the list was cut",
+        );
+    }
+    if done.cut_off > 0 {
+        text += &crate::tr!(
+            " · {}개는 취소해서 그대로 둠 · {}",
+            " · {} stay as they are, cancelled · {}",
+            done.cut_off,
+            crate::trash::finder_box_msg()
         );
     }
     if let Some((files, _)) = &done.kept {
@@ -431,12 +441,22 @@ impl App {
         if let Some(end) = ended
             && let Some(job) = self.git_write.job.take()
         {
+            // (what starts next has its own)
+            self.git_write.finder = None;
             // there is nothing to stop any more
             if matches!(self.dialog, Some((_, PendingAction::GitStop))) {
                 self.dialog = None;
             }
             let _ = self.git_write_ended(job.order, job.top, end);
         }
+        let writing = &mut self.git_write;
+        writing.finder = writing.job.as_ref().map(|job| {
+            let new = || finder_glue::FinderWait::new(Arc::clone(&job.progress.finder));
+            let mut wait = writing.finder.take().unwrap_or_else(new);
+            wait.tick_stoppable(now, job.stopping());
+            wait
+        });
+        let slow = (self.git_write.finder.as_ref()).is_some_and(|wait| wait.is_slow());
         let says = self.git_write.job.as_ref().map(|job| {
             let took = now.saturating_duration_since(job.since);
             if took < SOON {
@@ -467,6 +487,11 @@ impl App {
             // only known at the end)
             let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push);
             let line = match talks {
+                _ if slow => t(
+                    "Finder의 답을 기다리는 중(암호·오류 창이 가려져 있을 수 있음)",
+                    "waiting for the Finder (a password or error box may be hidden)",
+                )
+                .into(),
                 false => job.progress.line(),
                 true if job.stopping() => String::new(),
                 true => may_wait(
@@ -699,7 +724,7 @@ impl App {
         if let Some(pane) = self.git.as_mut()
             && pane.top() == Some(&top)
         {
-            let gone = |d: &Discarded| d.kept.is_none() && d.missing.is_empty();
+            let gone = |d: &Discarded| d.kept.is_none() && d.cut_off == 0 && d.missing.is_empty();
             if matches!(end, End::Done(_)) || matches!(&end, End::Discarded(d) if gone(d)) {
                 pane.go_on(order);
             }
@@ -1622,7 +1647,10 @@ impl App {
             }
             Some(End::Discarded(done)) => {
                 let title = t("버린 뒤", "After discarding");
-                let well = done.kept.is_none() && done.missing.is_empty() && done.unseen == 0;
+                let well = done.kept.is_none()
+                    && done.cut_off == 0
+                    && done.missing.is_empty()
+                    && done.unseen == 0;
                 let text = discarded(&job.order, &done);
                 match self.quit_ill(title, text.clone(), done.ill) {
                     Some(text) => text,

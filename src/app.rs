@@ -1412,6 +1412,8 @@ pub struct RunningJob {
     pub id: JobId,
     /// Esc was pressed; keep the "취소 중…" status until the worker finishes.
     pub cancelling: bool,
+    /// Its waits for the Finder: a source it moved goes to the trash.
+    pub finder: finder_glue::FinderWait,
     /// Panel the job was started from, and its directory at that time.
     pub src_panel: usize,
     pub src_cwd: PathBuf,
@@ -7658,6 +7660,10 @@ impl App {
         }
         let start = Instant::now();
         while !job.handle.is_finished() {
+            // (one that answers does so long before this)
+            if start.elapsed() >= timeout / 2 {
+                job.handle.finder().cancel();
+            }
             if start.elapsed() >= timeout {
                 let why = if kind == JobKind::Delete {
                     crate::i18n::t(
@@ -14608,6 +14614,7 @@ impl App {
             ..
         } = q;
         let running = |handle: JobHandle| RunningJob {
+            finder: finder_glue::FinderWait::new(handle.finder()),
             handle,
             view: ProgressView::new(kind),
             kind,
@@ -20405,6 +20412,7 @@ mod tests {
 
         fn job_of(handle: JobHandle) -> RunningJob {
             RunningJob {
+                finder: finder_glue::FinderWait::new(handle.finder()),
                 handle,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
@@ -29944,6 +29952,7 @@ mod tests {
                 (t, h)
             };
             app.job = Some(RunningJob {
+                finder: finder_glue::FinderWait::new(Default::default()),
                 handle: h,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
@@ -47596,6 +47605,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             app.job = Some(RunningJob {
+                finder: finder_glue::FinderWait::new(Default::default()),
                 handle,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
@@ -47742,6 +47752,7 @@ mod tests {
                 Some(hook),
             );
             app.job = Some(RunningJob {
+                finder: finder_glue::FinderWait::new(Default::default()),
                 handle,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
@@ -48365,6 +48376,7 @@ mod tests {
             let (_t, mut app) = fixture();
             let dest = tempfile::tempdir().unwrap();
             app.job = Some(RunningJob {
+                finder: finder_glue::FinderWait::new(Default::default()),
                 handle: JobHandle::spawn(JobSpec {
                     kind: JobKind::Copy,
                     sources: vec![],
@@ -51661,6 +51673,7 @@ mod tests {
             calm(&mut app); // the records are in before the other job starts
             let dest = tempfile::tempdir().unwrap();
             app.job = Some(RunningJob {
+                finder: finder_glue::FinderWait::new(Default::default()),
                 handle: JobHandle::spawn(JobSpec {
                     kind: JobKind::Copy,
                     sources: vec![],
