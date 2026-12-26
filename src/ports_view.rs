@@ -1,5 +1,6 @@
 //! The listening ports pane: the rows the worker of [`crate::ports`]
-//! collected, the filter, the cursor and its drawing.
+//! collected, the filter, the cursor and its drawing. The connections tab of
+//! the system monitor is the same pane ([`PortsPane::connections`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +74,8 @@ pub struct PortsPane {
     runner: Arc<dyn Runner>,
     platform: Platform,
     ops: Option<Arc<dyn ProcOps>>,
+    /// Connections, not listening ports.
+    conns: bool,
     own_pid: u32,
     rows: Vec<PortRow>,
     /// Indexes into `rows` that pass the filter.
@@ -122,6 +125,7 @@ impl PortsPane {
             runner,
             platform,
             ops: None,
+            conns: false,
             own_pid: std::process::id(),
             rows: Vec::new(),
             order: Vec::new(),
@@ -138,6 +142,13 @@ impl PortsPane {
             reply_rx,
             full: false,
         }
+    }
+
+    /// The list is of connections ([`ports::collect_conns_with`]): other
+    /// columns, and an end request names no port.
+    pub fn connections(mut self) -> Self {
+        self.conns = true;
+        self
     }
 
     /// Let `ops` end processes and read folders (a server's pane).
@@ -177,6 +188,20 @@ impl PortsPane {
             }
         }
         changed
+    }
+
+    /// A pane that lists nothing and collects nothing.
+    pub fn empty() -> Self {
+        let source: Source = Box::new(|| {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(Snapshot::default());
+            rx
+        });
+        Self::deferred(
+            source,
+            Arc::new(SystemRunner::default()),
+            Platform::current(),
+        )
     }
 
     /// An answer of a worker, if one came.
@@ -394,7 +419,10 @@ impl PortsPane {
 
     fn kill_request(&self) -> Outcome {
         match self.selected() {
-            Some(row) => self.kill_outcome(row.pid, &row.name, Some(row.port)),
+            Some(row) => {
+                let port = (!self.conns).then_some(row.port);
+                self.kill_outcome(row.pid, &row.name, port)
+            }
             None => Outcome::None,
         }
     }
@@ -489,18 +517,32 @@ fn no_pid() -> &'static str {
     )
 }
 
-type Identity = (ports::Proto, String, u16, Option<u32>);
+/// What tells a row from the others; a connection also by its peer.
+type Identity = (
+    ports::Proto,
+    String,
+    u16,
+    Option<(String, u16)>,
+    Option<u32>,
+);
 
 fn identity(r: &PortRow) -> Identity {
-    (r.proto, r.addr.clone(), r.port, r.pid)
+    let peer = r.peer.as_ref().map(|p| (p.addr.clone(), p.port));
+    (r.proto, r.addr.clone(), r.port, peer, r.pid)
 }
 
 /// Whether the row shows for the filter (`needle` is lowercase): the port
-/// number or the process name contains it.
+/// number or the process name contains it; for a connection also the peer
+/// and the state.
 pub fn matches(row: &PortRow, needle: &str) -> bool {
     needle.is_empty()
         || row.port.to_string().contains(needle)
         || row.name.to_lowercase().contains(needle)
+        || row.peer.as_ref().is_some_and(|p| {
+            p.addr.to_lowercase().contains(needle)
+                || p.port.to_string().contains(needle)
+                || p.state.to_lowercase().contains(needle)
+        })
 }
 
 /// The key hint for the footer, from the live keymap.
@@ -577,6 +619,149 @@ pub fn row_text(row: &PortRow, width: usize) -> String {
     )
 }
 
+// ------------------------------------------------- the connection columns
+
+/// The widths of the columns of a connection in a row this wide. A narrow
+/// row shows only the port of this side (`local_port`), a narrower one no
+/// state, a tiny one only the peer, the PID and the process.
+struct ConnCols {
+    kind: bool,
+    peer: usize,
+    /// 0: not shown.
+    local: usize,
+    local_port: bool,
+    state: bool,
+}
+
+const STATE_WIDTH: usize = 11;
+/// The longest endpoint: a full IPv6 address in brackets and its port.
+const ENDPOINT_WIDTH: usize = 47;
+
+fn conn_cols(width: usize) -> ConnCols {
+    if width >= 84 {
+        // marker, proto, state, pid and the gaps between
+        let avail = width - 29;
+        let rest = avail - (avail / 5).clamp(10, 16);
+        let local = (rest / 2).min(ENDPOINT_WIDTH);
+        ConnCols {
+            kind: true,
+            peer: (rest - local).min(ENDPOINT_WIDTH),
+            local,
+            local_port: false,
+            state: true,
+        }
+    } else if width >= 48 {
+        let state = width >= 63;
+        let avail = width - if state { 34 } else { 22 };
+        ConnCols {
+            kind: true,
+            // an IPv4 peer and its port are 21 at most
+            peer: (avail - (avail / 3).clamp(10, 16)).min(ENDPOINT_WIDTH),
+            local: 5,
+            local_port: true,
+            state,
+        }
+    } else {
+        // marker, pid and the two gaps
+        let avail = width.saturating_sub(10);
+        ConnCols {
+            kind: false,
+            peer: avail - (avail / 4).min(8),
+            local: 0,
+            local_port: true,
+            state: false,
+        }
+    }
+}
+
+/// `address:port` in exactly `width` columns. A cut takes from the address:
+/// the port says what the connection is for.
+fn endpoint_text(addr: &str, port: u16, width: usize) -> String {
+    let addr = sanitize(addr);
+    let v6 = addr.contains(':');
+    let (open, close) = if v6 { ("[", "]") } else { ("", "") };
+    let full = format!("{open}{addr}{close}:{port}");
+    if full.width() <= width {
+        return fit_width(&full, width);
+    }
+    let tail = format!("{close}:{port}");
+    match width.checked_sub(tail.width()) {
+        Some(room) if room > 1 => {
+            let head = fit_width(&format!("{open}{addr}"), room);
+            fit_width(&format!("{}{tail}", head.trim_end()), width)
+        }
+        _ => fit_width(&full, width),
+    }
+}
+
+/// One line of the connection columns: the cells are already as wide as
+/// their columns.
+fn conn_line(c: &ConnCols, cells: [&str; 6], width: usize) -> String {
+    let [kind, peer, local, state, pid, name] = cells;
+    let mut text = String::from(" ");
+    if c.kind {
+        text.push_str(&format!("{} ", fit_width(kind, 5)));
+    }
+    text.push_str(&format!("{peer} "));
+    if c.local > 0 {
+        text.push_str(&format!("{local} "));
+    }
+    if c.state {
+        text.push_str(&format!("{} ", fit_width(state, STATE_WIDTH)));
+    }
+    text.push_str(&format!("{pid:>7} {name}"));
+    fit_width(&text, width)
+}
+
+/// One connection as text, exactly `width` columns.
+pub fn conn_text(row: &PortRow, width: usize) -> String {
+    let c = conn_cols(width);
+    let (peer, port, state) = row
+        .peer
+        .as_ref()
+        .map_or(("", 0, ""), |p| (p.addr.as_str(), p.port, p.state.as_str()));
+    let local = if c.local_port {
+        format!("{:>5}", row.port)
+    } else {
+        endpoint_text(&row.addr, row.port, c.local)
+    };
+    let or_dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            sanitize(s)
+        }
+    };
+    conn_line(
+        &c,
+        [
+            row.proto.as_str(),
+            &endpoint_text(peer, port, c.peer),
+            &local,
+            &or_dash(state),
+            &row.pid.map_or("-".to_string(), |p| p.to_string()),
+            &or_dash(&row.name),
+        ],
+        width,
+    )
+}
+
+fn conn_header(width: usize) -> String {
+    let c = conn_cols(width);
+    conn_line(
+        &c,
+        [
+            t("종류", "proto"),
+            &fit_width(t("상대", "peer"), c.peer),
+            &fit_width(t("이쪽", "local"), c.local),
+            t("상태", "state"),
+            "PID",
+            t("프로세스", "process"),
+        ],
+        width,
+    )
+}
+
 fn header_text(width: usize) -> String {
     line_of(
         t("종류", "proto"),
@@ -615,10 +800,12 @@ pub fn summary(p: &PortsPane) -> String {
 }
 
 fn title_text(p: &PortsPane, width: usize) -> String {
-    fit_width(
-        &format!(" {}: {} ", t("열린 포트", "Listening ports"), summary(p)),
-        width,
-    )
+    let what = if p.conns {
+        t("연결", "Connections")
+    } else {
+        t("열린 포트", "Listening ports")
+    };
+    fit_width(&format!(" {what}: {} ", summary(p)), width)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut PortsPane, theme: &Theme, hint: &str) {
@@ -665,10 +852,12 @@ pub fn render_inner(
         pane.top = pane.cursor + 1 - body;
     }
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height.into());
-    lines.push(Line::styled(
-        header_text(w),
-        base.add_modifier(Modifier::BOLD),
-    ));
+    let header = if pane.conns {
+        conn_header(w)
+    } else {
+        header_text(w)
+    };
+    lines.push(Line::styled(header, base.add_modifier(Modifier::BOLD)));
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let r = &pane.rows[pane.order[pos]];
         let style = if pos == pane.cursor {
@@ -676,7 +865,12 @@ pub fn render_inner(
         } else {
             base
         };
-        lines.push(Line::styled(row_text(r, w), style));
+        let text = if pane.conns {
+            conn_text(r, w)
+        } else {
+            row_text(r, w)
+        };
+        lines.push(Line::styled(text, style));
     }
     if pane.order.is_empty() {
         let mut msgs: Vec<String> = pane.notes.clone();
@@ -684,6 +878,8 @@ pub fn render_inner(
             msgs.push(t("수집 중…", "Collecting…").into());
         } else if msgs.is_empty() && !pane.filter.is_empty() {
             msgs.push(t("일치하는 항목 없음", "Nothing matches").into());
+        } else if msgs.is_empty() && pane.conns {
+            msgs.push(t("연결된 것이 없음", "No connections").into());
         } else if msgs.is_empty() {
             msgs.push(t("열린 포트가 없음", "No listening ports").into());
         }
@@ -716,7 +912,7 @@ pub fn render_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ports::{Proto, RunError};
     use ratatui::Terminal;
@@ -740,6 +936,7 @@ mod tests {
             pid,
             name: name.into(),
             exe: None,
+            peer: None,
         }
     }
 
@@ -1292,5 +1489,215 @@ mod tests {
     fn real_world_control_characters_in_names_are_not_drawn() {
         let r = row(Proto::Tcp, "*", 1, Some(2), "a\x1b[31mb");
         assert!(!row_text(&r, 60).contains('\x1b'));
+    }
+
+    // -------------------------------------------------------- connections
+
+    fn conn(local: (&str, u16), peer: (&str, u16), state: &str, pid: u32, name: &str) -> PortRow {
+        PortRow {
+            peer: Some(crate::ports::Peer {
+                addr: peer.0.into(),
+                port: peer.1,
+                state: state.into(),
+            }),
+            ..row(Proto::Tcp, local.0, local.1, Some(pid), name)
+        }
+    }
+
+    pub(crate) fn conns_sample() -> Snapshot {
+        Snapshot {
+            rows: vec![
+                conn(
+                    ("192.0.2.23", 51000),
+                    ("198.51.100.4", 443),
+                    "ESTABLISHED",
+                    41,
+                    "browser",
+                ),
+                conn(
+                    ("192.0.2.23", 51001),
+                    ("198.51.100.4", 443),
+                    "CLOSE_WAIT",
+                    41,
+                    "browser",
+                ),
+                conn(
+                    ("2001:db8::23", 51002),
+                    ("2001:db8:aaaa:bbbb::2", 8443),
+                    "ESTABLISHED",
+                    42,
+                    "agent",
+                ),
+                conn(
+                    ("127.0.0.1", 51003),
+                    ("127.0.0.1", 5432),
+                    "SYN_SENT",
+                    43,
+                    "Node 서버",
+                ),
+            ],
+            notes: vec![],
+        }
+    }
+
+    fn conns_pane(snap: Snapshot) -> PortsPane {
+        let mut p = PortsPane::with_source(
+            Box::new(move || {
+                let (tx, rx) = mpsc::channel();
+                tx.send(snap.clone()).unwrap();
+                rx
+            }),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        )
+        .connections();
+        assert!(p.tick());
+        p
+    }
+
+    #[test]
+    fn two_connections_to_one_peer_are_two_rows_and_the_cursor_knows_them_apart() {
+        let mut snap = conns_sample();
+        let mut p = conns_pane(snap.clone());
+        // the same local end, another peer
+        snap.rows[1] = conn(
+            ("192.0.2.23", 51000),
+            ("198.51.100.9", 443),
+            "ESTABLISHED",
+            41,
+            "browser",
+        );
+        press(&mut p, KeyCode::Down);
+        assert_eq!(p.selected().unwrap().port, 51001);
+        p.set_rows(snap.clone());
+        press(&mut p, KeyCode::Home);
+        press(&mut p, KeyCode::Down);
+        let want = p.selected().unwrap().clone();
+        snap.rows.swap(0, 1);
+        p.set_rows(snap);
+        assert_eq!(p.selected(), Some(&want));
+    }
+
+    #[test]
+    fn the_connections_filter_reads_the_peer_both_ports_the_name_and_the_state() {
+        for (needle, want) in [
+            ("198.51.100", 2),
+            ("8443", 1),
+            ("51003", 1),
+            ("node", 1),
+            ("close_w", 1),
+            ("established", 2),
+            ("192.0.2.23", 0),
+        ] {
+            let mut p = conns_pane(conns_sample());
+            press(&mut p, KeyCode::Char('/'));
+            type_str(&mut p, needle);
+            assert_eq!(p.shown().len(), want, "{needle}");
+        }
+    }
+
+    #[test]
+    fn ending_from_a_connection_names_no_port() {
+        let mut p = conns_pane(conns_sample());
+        assert_eq!(
+            press(&mut p, KeyCode::F(8)),
+            Outcome::Kill {
+                pid: 41,
+                name: "browser".into(),
+                port: None
+            }
+        );
+        assert_eq!(press(&mut p, KeyCode::Enter), Outcome::Cwd(41));
+    }
+
+    #[test]
+    fn the_connection_columns_narrow_in_steps_and_keep_peer_pid_and_process() {
+        for (lang, head) in [
+            (
+                crate::i18n::Lang::Ko,
+                ["종류", "상대", "이쪽", "상태", "PID", "프로세스"],
+            ),
+            (
+                crate::i18n::Lang::En,
+                ["proto", "peer", "local", "state", "PID", "process"],
+            ),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let mut p = conns_pane(conns_sample());
+                let wide = draw(&mut p, 110, 10);
+                for h in head {
+                    assert!(wide.contains(h), "{h}\n{wide}");
+                }
+                assert!(wide.contains("192.0.2.23:51000"), "{wide}");
+                assert!(wide.contains("198.51.100.4:443"), "{wide}");
+                assert!(wide.contains("[2001:db8:aaaa:bbbb::2]:8443"), "{wide}");
+                assert!(wide.contains("[2001:db8::23]:51002"), "{wide}");
+                // narrower: the local side is its port
+                let mid = draw(&mut p, 80, 10);
+                assert!(
+                    !mid.contains("192.0.2.23") && mid.contains("51000"),
+                    "{mid}"
+                );
+                assert!(
+                    mid.contains("ESTABLISHED") && mid.contains(head[2]),
+                    "{mid}"
+                );
+                // narrower still: no state; a long address keeps its port
+                let small = draw(&mut p, 50, 10);
+                assert!(
+                    !small.contains("ESTAB") && !small.contains(head[3]),
+                    "{small}"
+                );
+                for s in [
+                    "198.51.100.4:443",
+                    "]:8443",
+                    "Node 서버",
+                    "browser",
+                    "41",
+                    head[4],
+                ] {
+                    assert!(small.contains(s), "{s}\n{small}");
+                }
+                let tiny = draw(&mut p, 36, 10);
+                assert!(
+                    tiny.contains("198.51.100.4:443") && tiny.contains("41"),
+                    "{tiny}"
+                );
+                assert!(tiny.contains("brow"), "{tiny}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_connection_row_is_exactly_as_wide_as_asked_and_holds_no_control_characters() {
+        let bad = conn(
+            ("192.0.2.23", 1),
+            ("198.51.100.4\u{1b}", 2),
+            "ODD\u{7}WORD 상태가 아주 길다",
+            3,
+            "a\nb",
+        );
+        for w in 0..140 {
+            for r in conns_sample().rows.iter().chain([&bad]) {
+                let t = conn_text(r, w);
+                assert_eq!(t.width(), w, "{w}: {t:?}");
+                assert!(!t.chars().any(char::is_control), "{t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_connections_title_and_empty_list() {
+        let empty = Snapshot::default();
+        for (lang, title, none) in [
+            (crate::i18n::Lang::Ko, "연결", "연결된 것이 없음"),
+            (crate::i18n::Lang::En, "Connections", "No connections"),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let mut p = conns_pane(empty.clone());
+                let s = draw(&mut p, 60, 8);
+                assert!(s.contains(title) && s.contains(none), "{s}");
+            });
+        }
     }
 }

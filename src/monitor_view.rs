@@ -1,6 +1,6 @@
-//! The monitor pane: tabs (overview, processes, listening ports, network)
-//! over the samples of [`crate::monitor`], the ports pane and the network
-//! pane.
+//! The monitor pane: tabs (overview, processes, listening ports,
+//! connections, network) over the samples of [`crate::monitor`], two ports
+//! panes (listening ports, connections) and the network pane.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,17 +32,25 @@ pub enum Tab {
     Overview,
     Processes,
     Ports,
+    Connections,
     Network,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Overview, Tab::Processes, Tab::Ports, Tab::Network];
+    pub const ALL: [Tab; 5] = [
+        Tab::Overview,
+        Tab::Processes,
+        Tab::Ports,
+        Tab::Connections,
+        Tab::Network,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => t("개요", "Overview"),
             Tab::Processes => t("프로세스", "Processes"),
             Tab::Ports => t("포트", "Ports"),
+            Tab::Connections => t("연결", "Connections"),
             Tab::Network => t("네트워크", "Network"),
         }
     }
@@ -61,6 +69,7 @@ impl Tab {
 pub struct MonitorPane {
     worker: Worker,
     ports: PortsPane,
+    conns: PortsPane,
     net: NetPane,
     tab: Tab,
     snap: Option<Snapshot>,
@@ -98,8 +107,15 @@ impl MonitorPane {
             Arc::new(SystemRunner::default()),
             Platform::current(),
         );
+        let conns = PortsPane::deferred(
+            Box::new(ports::spawn_collect_conns),
+            Arc::new(SystemRunner::default()),
+            Platform::current(),
+        );
         let net = NetPane::new(Box::new(netinfo::spawn_collect));
-        Self::with_parts(worker, ports, tab).with_net(net)
+        Self::with_parts(worker, ports, tab)
+            .with_conns(conns)
+            .with_net(net)
     }
 
     /// A server's monitor: its script is run every two seconds over the
@@ -117,7 +133,7 @@ impl MonitorPane {
     }
 
     /// As [`open_remote_every`](Self::open_remote_every), `readers` counting
-    /// the sampling, port-listing and network-listing workers still alive.
+    /// the sampling, port-, connection- and network-listing workers still alive.
     pub fn open_remote_counted(
         session: Arc<RemoteSession>,
         tab: Tab,
@@ -136,13 +152,21 @@ impl MonitorPane {
         .with_ops(Arc::new(crate::ports_remote::RemoteOps::new(Arc::clone(
             &session,
         ))));
+        // its ending and folders go through the ports pane's
+        let conns = PortsPane::deferred(
+            crate::ports_remote::conns_source_counted(Arc::clone(&session), guard.flag(), readers),
+            Arc::new(SystemRunner::default()),
+            Platform::Linux,
+        );
         let net = NetPane::new(netinfo::remote_source_counted(
             Arc::clone(&session),
             guard.flag(),
             readers,
         ));
         let name = session.name.clone();
-        let mut pane = Self::with_parts(worker, ports, tab).with_net(net);
+        let mut pane = Self::with_parts(worker, ports, tab)
+            .with_conns(conns)
+            .with_net(net);
         pane.host = Some(name);
         pane._guard = Some(guard);
         pane
@@ -153,6 +177,7 @@ impl MonitorPane {
         let mut pane = Self {
             worker,
             ports,
+            conns: PortsPane::empty().connections(),
             net: NetPane::empty(),
             tab,
             snap: None,
@@ -233,6 +258,19 @@ impl MonitorPane {
         &self.net
     }
 
+    pub fn conns(&self) -> &PortsPane {
+        &self.conns
+    }
+
+    /// Feed the connections tab from `conns`.
+    pub fn with_conns(mut self, conns: PortsPane) -> Self {
+        self.conns = conns.connections();
+        if self.tab == Tab::Connections {
+            self.conns.refresh();
+        }
+        self
+    }
+
     /// Feed the network tab from `net`.
     pub fn with_net(mut self, net: NetPane) -> Self {
         self.net = net;
@@ -257,6 +295,7 @@ impl MonitorPane {
             {
                 self.stale_error = s.error.take();
                 self.ports.tick();
+                self.conns.tick();
                 self.net.tick();
                 return true;
             }
@@ -271,7 +310,7 @@ impl MonitorPane {
             self.rebuild(keep);
             changed = true;
         }
-        changed | self.ports.tick() | self.net.tick()
+        changed | self.ports.tick() | self.conns.tick() | self.net.tick()
     }
 
     fn enter_tab(&mut self) {
@@ -280,6 +319,7 @@ impl MonitorPane {
         self.worker.want_procs(self.tab.wants_procs());
         match self.tab {
             Tab::Ports => self.ports.refresh(),
+            Tab::Connections => self.conns.refresh(),
             Tab::Network => self.net.refresh(),
             Tab::Overview | Tab::Processes => {}
         }
@@ -317,6 +357,7 @@ impl MonitorPane {
             Tab::Processes => self.typing,
             Tab::Ports => self.ports.typing(),
             Tab::Network => self.net.typing(),
+            Tab::Connections => self.conns.typing(),
         }
     }
 
@@ -350,6 +391,19 @@ impl MonitorPane {
                 let out = self.ports.key(key, km);
                 self.full = self.ports.full;
                 out
+            }
+            Tab::Connections => {
+                self.conns.full = self.full;
+                let out = self.conns.key(key, km);
+                self.full = self.conns.full;
+                // the ports pane ends processes and reads folders, so it is
+                // the one that knows whether a request is running
+                match out {
+                    Outcome::Kill { .. } | Outcome::Cwd(_) if self.ports.busy() => {
+                        Outcome::Notice(ports_view::busy().into())
+                    }
+                    out => out,
+                }
             }
             Tab::Network => {
                 self.net.full = self.full;
@@ -521,10 +575,12 @@ impl MonitorPane {
         self.ports.busy()
     }
 
-    /// The listing of ports is asked again (after an end request).
+    /// The list of the tab is asked again (after an end request).
     pub fn refresh(&mut self) {
-        if self.tab == Tab::Ports {
-            self.ports.refresh();
+        match self.tab {
+            Tab::Ports => self.ports.refresh(),
+            Tab::Connections => self.conns.refresh(),
+            Tab::Overview | Tab::Processes | Tab::Network => {}
         }
     }
 }
@@ -566,7 +622,7 @@ pub fn hint(width: usize, tab: Tab) -> String {
             ("Enter".into(), t("값", "values")),
             ("r".into(), t("새로고침", "refresh")),
         ],
-        Tab::Ports => vec![
+        Tab::Ports | Tab::Connections => vec![
             close,
             tabs,
             view,
@@ -867,16 +923,31 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
             }
         }
         Tab::Ports => format!(" · {}", ports_view::summary(&pane.ports)),
+        Tab::Connections => format!(" · {}", ports_view::summary(&pane.conns)),
         Tab::Network => format!(" · {}", netinfo_view::summary(&pane.net)),
     };
     let host = pane
         .host
         .as_deref()
         .map_or_else(String::new, |h| format!(" @{}", sanitize(h)));
-    fit_width(
-        &format!(" {}{host}: {tabs}{extra} ", t("모니터", "Monitor")),
-        width,
-    )
+    // a narrow window: first without the word, then with the shown tab only,
+    // so the tab and what it counts are not cut off
+    let at = Tab::ALL.iter().position(|&t| t == pane.tab).unwrap_or(0) + 1;
+    let word = t("모니터", "Monitor");
+    let choices = [
+        format!(" {word}{host}: {tabs}{extra} "),
+        format!("{host} {tabs}{extra} "),
+        format!(
+            "{host} [{}] {at}/{}{extra} ",
+            pane.tab.label(),
+            Tab::ALL.len()
+        ),
+    ];
+    let title = choices
+        .iter()
+        .find(|c| c.trim_end().width() <= width)
+        .unwrap_or(&choices[2]);
+    fit_width(title, width)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &Theme, hint: &str) {
@@ -907,6 +978,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         Tab::Ports => {
             pane.ports.full = pane.full;
             ports_view::render_inner(frame, inner, &mut pane.ports, theme, hint);
+            return;
+        }
+        Tab::Connections => {
+            pane.conns.full = pane.full;
+            ports_view::render_inner(frame, inner, &mut pane.conns, theme, hint);
             return;
         }
         Tab::Network => {
@@ -1144,6 +1220,7 @@ mod tests {
                     pid: Some(100),
                     name: "sshd".into(),
                     exe: None,
+                    peer: None,
                 },
                 PortRow {
                     proto: Proto::Tcp,
@@ -1152,6 +1229,7 @@ mod tests {
                     pid: Some(4242),
                     name: "Node 서버".into(),
                     exe: None,
+                    peer: None,
                 },
             ],
             notes: vec![],
@@ -1366,12 +1444,17 @@ mod tests {
         assert_eq!(r.pane.tab(), Tab::Ports);
         assert!(title(&mut r).contains(&tab_name(Tab::Ports)));
         r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Connections);
+        assert!(title(&mut r).contains(&tab_name(Tab::Connections)));
+        r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Network);
         assert!(title(&mut r).contains(&tab_name(Tab::Network)));
         r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Overview, "it goes round");
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Network);
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::Connections);
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Ports);
         r.key(KeyCode::Char('['));
@@ -2245,6 +2328,132 @@ mod tests {
                 }
                 assert!(!h.contains("!/F8"), "{h}");
                 assert!(hint(20, Tab::Network).width() <= 20);
+            });
+        }
+    }
+
+    // -------------------------------------------------------- connections
+
+    /// A monitor whose connections tab is fed by the sample of the ports
+    /// view, and the number of collections asked.
+    fn conn_rig(tab: Tab) -> (Rig, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&asked);
+        let mut r = rig(tab);
+        let conns = PortsPane::deferred(
+            Box::new(move || {
+                a.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                tx.send(crate::ports_view::tests::conns_sample()).unwrap();
+                rx
+            }),
+            Arc::clone(&r.spy) as Arc<dyn Runner>,
+            Platform::Linux,
+        );
+        r.pane = r.pane.with_conns(conns);
+        r.pane.tick();
+        (r, asked)
+    }
+
+    #[test]
+    fn the_connections_tab_is_between_the_ports_and_the_network() {
+        assert_eq!(
+            Tab::ALL,
+            [
+                Tab::Overview,
+                Tab::Processes,
+                Tab::Ports,
+                Tab::Connections,
+                Tab::Network
+            ]
+        );
+    }
+
+    #[test]
+    fn connections_are_collected_on_entering_their_tab_and_on_r_only() {
+        let (mut r, asked) = conn_rig(Tab::Ports);
+        let n = || asked.load(Ordering::SeqCst);
+        r.feed(snap(true));
+        assert_eq!(n(), 0);
+        let ports = r.collected();
+        r.key(KeyCode::Char(']'));
+        assert_eq!((r.pane.tab(), n()), (Tab::Connections, 1));
+        r.pane.tick();
+        r.feed(snap(true));
+        assert_eq!(n(), 1, "the samples do not ask");
+        r.key(KeyCode::Char('r'));
+        assert_eq!(n(), 2);
+        assert_eq!(r.collected(), ports, "`r` here is not the ports'");
+        r.pane.tick();
+        r.pane.refresh();
+        assert_eq!(n(), 3, "after an end request");
+        let (_r, asked) = conn_rig(Tab::Connections);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_connections_tab_takes_the_keys_of_the_ports_tab() {
+        let (mut r, _) = conn_rig(Tab::Connections);
+        assert_eq!(
+            r.key(KeyCode::F(8)),
+            Outcome::Kill {
+                pid: 41,
+                name: "browser".into(),
+                port: None
+            }
+        );
+        assert_eq!(r.key(KeyCode::Enter), Outcome::Cwd(41));
+        r.key(KeyCode::Char('/'));
+        assert!(r.pane.typing_now());
+        r.chars("]agent");
+        assert_eq!(
+            (r.pane.tab(), r.pane.conns().filter()),
+            (Tab::Connections, "]agent")
+        );
+        r.key(KeyCode::Esc);
+        r.key(KeyCode::Char('f'));
+        assert!(r.pane.full);
+        assert_eq!(r.key(KeyCode::Esc), Outcome::Close);
+    }
+
+    #[test]
+    fn a_busy_monitor_says_so_from_the_connections_too() {
+        let (mut r, _) = conn_rig(Tab::Connections);
+        // the fake runner answers nothing: the request only has to be pending
+        assert!(r.pane.start_cwd(41, 0));
+        for code in [KeyCode::F(8), KeyCode::Enter] {
+            assert_eq!(r.key(code), Outcome::Notice(ports_view::busy().into()));
+        }
+    }
+
+    #[test]
+    fn the_connections_draw_at_80_and_60_columns_with_the_tab_in_the_title() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                for tab in Tab::ALL {
+                    for (w, h) in [(80u16, 24u16), (60, 20), (40, 12)] {
+                        let (mut r, _) = conn_rig(tab);
+                        r.feed(snap(true));
+                        r.pane.tick();
+                        let s = draw(&mut r.pane, w, h);
+                        let top = s.lines().next().unwrap().to_string();
+                        assert!(top.contains(&format!("[{}]", tab.label())), "{w}: {top}");
+                    }
+                }
+                let (mut r, _) = conn_rig(Tab::Connections);
+                for (w, h) in [(80, 24), (60, 20)] {
+                    let s = draw(&mut r.pane, w, h);
+                    println!("{s}");
+                    let top = s.lines().next().unwrap();
+                    for tab in [Tab::Ports, Tab::Network] {
+                        if w == 80 {
+                            assert!(top.contains(tab.label()), "{top}");
+                        }
+                    }
+                    assert!(top.contains("· 4"), "{top}");
+                    assert!(s.contains("198.51.100.4:443"), "{s}");
+                    assert!(s.contains("Esc"), "{s}");
+                }
             });
         }
     }

@@ -228,7 +228,9 @@ impl App {
                 _ if m.typing_now() => false,
                 crate::monitor_view::Tab::Overview => true,
                 crate::monitor_view::Tab::Processes => cursor || size,
-                crate::monitor_view::Tab::Ports => refresh || cursor || size,
+                crate::monitor_view::Tab::Ports | crate::monitor_view::Tab::Connections => {
+                    refresh || cursor || size
+                }
                 // nothing is typed into the box of values
                 crate::monitor_view::Tab::Network => {
                     m.net().box_open() || refresh || cursor || size

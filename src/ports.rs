@@ -51,6 +51,17 @@ pub struct PortRow {
     /// Empty when unknown.
     pub name: String,
     pub exe: Option<String>,
+    /// The other end of a connection (none: a listening socket).
+    pub peer: Option<Peer>,
+}
+
+/// Who a connection is with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub addr: String,
+    pub port: u16,
+    /// The state, in one spelling ([`state_name`]); empty where there is none.
+    pub state: String,
 }
 
 /// What a collection found: the rows, and what could not be asked.
@@ -121,6 +132,16 @@ pub fn ps_comm_argv(pids: &[u32]) -> Vec<String> {
         "-p".into(),
         list,
     ]
+}
+
+/// `lsof` for the TCP sockets that are not listening, with their states.
+pub fn conns_tcp_argv() -> Vec<String> {
+    argv(&["lsof", "-nP", "+c0", "-iTCP", "-sTCP:^LISTEN", "-FpcnPtT"])
+}
+
+/// `ss` without `-l`: it leaves out listening and TIME-WAIT sockets itself.
+pub fn ss_conns_argv() -> Vec<String> {
+    argv(&["ss", "-H", "-tunp"])
 }
 
 /// `lsof` for the working folder of a process.
@@ -314,45 +335,37 @@ fn is_v6(host: &str) -> bool {
     host.contains(':')
 }
 
-/// The rows of `lsof -FpcnPt` (a process record, then one set of `t` `P` `n`
-/// fields per socket).
-pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
-    #[derive(Default)]
-    struct File {
-        t: Option<String>,
-        p: Option<String>,
-        n: Option<String>,
-    }
-    fn flush(file: &mut File, pid: Option<u32>, name: &str, rows: &mut Vec<PortRow>) {
-        let f = std::mem::take(file);
-        // a connected socket is not a listener (Linux `ss -l` leaves it out too)
-        if f.n.as_deref().is_some_and(|n| n.contains("->")) {
-            return;
-        }
-        let Some((addr, port)) = f.n.as_deref().and_then(parse_endpoint) else {
-            return;
-        };
-        let udp =
-            f.p.as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("UDP"));
-        let v6 = match f.t.as_deref() {
+/// One socket of `lsof -F`: its fields and its process.
+#[derive(Default)]
+struct LsofSocket {
+    t: Option<String>,
+    p: Option<String>,
+    n: Option<String>,
+    /// `TST=` (only with `-FT`).
+    state: Option<String>,
+}
+
+impl LsofSocket {
+    fn proto(&self, addr: &str) -> Proto {
+        let udp = self
+            .p
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("UDP"));
+        let v6 = match self.t.as_deref() {
             Some("IPv6") => true,
             Some("IPv4") => false,
-            _ => is_v6(&addr),
+            _ => is_v6(addr),
         };
-        rows.push(PortRow {
-            proto: Proto::new(udp, v6),
-            addr,
-            port,
-            pid,
-            name: name.to_string(),
-            exe: None,
-        });
+        Proto::new(udp, v6)
     }
-    let mut rows = Vec::new();
+}
+
+/// Give `each` the sockets of `lsof -F` output (a process record, then per
+/// socket its `f`, `t` `P` `n` and `T` fields).
+fn lsof_sockets(out: &str, mut each: impl FnMut(LsofSocket, Option<u32>, &str)) {
     let mut pid = None;
     let mut name = String::new();
-    let mut file = File::default();
+    let mut file = LsofSocket::default();
     for line in out.lines() {
         let Some(tag) = line.chars().next() else {
             continue;
@@ -360,20 +373,21 @@ pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
         let value = &line[tag.len_utf8()..];
         match tag {
             'p' => {
-                flush(&mut file, pid, &name, &mut rows);
+                each(std::mem::take(&mut file), pid, &name);
                 pid = value.trim().parse().ok();
                 name.clear();
             }
             'c' => name = value.to_string(),
+            'f' => each(std::mem::take(&mut file), pid, &name),
             't' | 'P' | 'n' => {
-                let slot = match tag {
-                    't' => &mut file.t,
-                    'P' => &mut file.p,
-                    _ => &mut file.n,
+                let taken = match tag {
+                    't' => file.t.is_some(),
+                    'P' => file.p.is_some(),
+                    _ => file.n.is_some(),
                 };
                 // a field seen twice: the next socket began
-                if slot.is_some() {
-                    flush(&mut file, pid, &name, &mut rows);
+                if taken {
+                    each(std::mem::take(&mut file), pid, &name);
                 }
                 let slot = match tag {
                     't' => &mut file.t,
@@ -382,11 +396,84 @@ pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
                 };
                 *slot = Some(value.to_string());
             }
+            'T' => {
+                if let Some(state) = value.strip_prefix("ST=") {
+                    file.state = Some(state.to_string());
+                }
+            }
             _ => {}
         }
     }
-    flush(&mut file, pid, &name, &mut rows);
+    each(file, pid, &name);
+}
+
+/// The listening rows of `lsof -FpcnPt`.
+pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    lsof_sockets(out, |f, pid, name| {
+        // a connected socket is not a listener (Linux `ss -l` leaves it out too)
+        let Some(n) = f.n.as_deref().filter(|n| !n.contains("->")) else {
+            return;
+        };
+        let Some((addr, port)) = parse_endpoint(n) else {
+            return;
+        };
+        rows.push(PortRow {
+            proto: f.proto(&addr),
+            addr,
+            port,
+            pid,
+            name: name.to_string(),
+            exe: None,
+            peer: None,
+        });
+    });
     rows
+}
+
+/// The connections of `lsof -F`: the sockets that name a peer (`a:1->b:2`).
+pub fn parse_lsof_conns(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    lsof_sockets(out, |f, pid, name| {
+        let Some((local, peer)) = f.n.as_deref().and_then(|n| n.split_once("->")) else {
+            return;
+        };
+        let (Some(local), Some(peer)) = (parse_endpoint(local), parse_endpoint(peer)) else {
+            return;
+        };
+        let state = f.state.as_deref().unwrap_or("");
+        rows.extend(conn_row(f.proto(&local.0), local, peer, state, pid, name));
+    });
+    rows
+}
+
+/// A connection, unless it is one that is not listed: listening, or waiting
+/// after its end (no process holds it).
+pub fn conn_row(
+    proto: Proto,
+    local: (String, u16),
+    peer: (String, u16),
+    state: &str,
+    pid: Option<u32>,
+    name: &str,
+) -> Option<PortRow> {
+    let state = state_name(state);
+    if state == "LISTEN" || state == "TIME_WAIT" {
+        return None;
+    }
+    Some(PortRow {
+        proto,
+        addr: local.0,
+        port: local.1,
+        pid,
+        name: name.to_string(),
+        exe: None,
+        peer: Some(Peer {
+            addr: peer.0,
+            port: peer.1,
+            state,
+        }),
+    })
 }
 
 /// The `users:(("name",pid=1,fd=3),("name",pid=2,fd=3))` of `ss -p`.
@@ -415,6 +502,25 @@ fn parse_ss_users(s: &str) -> Vec<(String, u32)> {
 /// The rows of `ss -H -tulpn`.
 pub fn parse_ss(out: &str) -> Vec<PortRow> {
     let mut rows = Vec::new();
+    ss_sockets(out, |_, row| rows.push(row));
+    rows
+}
+
+/// The connections of `ss -H -tunp`.
+pub fn parse_ss_conns(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    ss_sockets(out, |f, row| {
+        if let Some(peer) = f.get(5).and_then(|p| parse_endpoint(p)) {
+            let local = (row.addr, row.port);
+            rows.extend(conn_row(row.proto, local, peer, f[1], row.pid, &row.name));
+        }
+    });
+    rows
+}
+
+/// Give `each` the columns of a line of `ss` and its local side, once for
+/// each process that holds the socket.
+fn ss_sockets(out: &str, mut each: impl FnMut(&[&str], PortRow)) {
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 5 {
@@ -429,36 +535,38 @@ pub fn parse_ss(out: &str) -> Vec<PortRow> {
             continue;
         };
         let proto = Proto::new(udp, is_v6(&addr));
-        let users = line.find("users:").map(|i| parse_ss_users(&line[i..]));
-        match users {
-            Some(users) if !users.is_empty() => {
-                for (name, pid) in users {
-                    rows.push(PortRow {
-                        proto,
-                        addr: addr.clone(),
-                        port,
-                        pid: Some(pid),
-                        name,
-                        exe: None,
-                    });
-                }
-            }
-            _ => rows.push(PortRow {
+        let mut users: Vec<(String, Option<u32>)> = line
+            .find("users:")
+            .map(|i| parse_ss_users(&line[i..]))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, pid)| (name, Some(pid)))
+            .collect();
+        if users.is_empty() {
+            users.push((String::new(), None));
+        }
+        for (name, pid) in users {
+            let row = PortRow {
                 proto,
-                addr,
+                addr: addr.clone(),
                 port,
-                pid: None,
-                name: String::new(),
+                pid,
+                name,
                 exe: None,
-            }),
+                peer: None,
+            };
+            each(&f, row);
         }
     }
-    rows
+}
+
+/// Whether a peer column of `netstat -ano` says there is no peer.
+fn no_peer(s: &str) -> bool {
+    matches!(s, "0.0.0.0:0" | "[::]:0" | "*:*")
 }
 
 /// `(proto, address, port, pid)` of the listening rows of `netstat -ano`.
 pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
-    let wildcard = |s: &str| matches!(s, "0.0.0.0:0" | "[::]:0" | "*:*");
     let mut rows = Vec::new();
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -468,7 +576,7 @@ pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
         // the state is a word of the Windows language (and may have spaces):
         // a TCP socket with no peer is the listening one
         let udp = match proto.to_ascii_uppercase().as_str() {
-            "TCP" if f.len() >= 5 && wildcard(f[2]) => false,
+            "TCP" if f.len() >= 5 && no_peer(f[2]) => false,
             "UDP" if f.len() == 4 => true,
             _ => continue,
         };
@@ -476,6 +584,29 @@ pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
             continue;
         };
         rows.push((Proto::new(udp, is_v6(&addr)), addr, port, pid));
+    }
+    rows
+}
+
+/// The TCP connections of `netstat -ano`, without the names of the processes.
+fn parse_netstat_conns(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 || !f[0].eq_ignore_ascii_case("TCP") || no_peer(f[2]) {
+            continue;
+        }
+        // a waiting socket (TIME_WAIT) has PID 0, whatever the language
+        // calls its state
+        let Some(pid) = f[f.len() - 1].parse::<u32>().ok().filter(|&p| p != 0) else {
+            continue;
+        };
+        let (Some((addr, port)), Some(peer)) = (parse_endpoint(f[1]), parse_endpoint(f[2])) else {
+            continue;
+        };
+        let proto = Proto::new(false, is_v6(&addr));
+        let state = f[3..f.len() - 1].join(" ");
+        rows.extend(conn_row(proto, (addr, port), peer, &state, Some(pid), ""));
     }
     rows
 }
@@ -544,6 +675,116 @@ pub fn dedupe_sort(rows: Vec<PortRow>) -> Vec<PortRow> {
     rows
 }
 
+/// How many connections a list holds: a busy server has far more than
+/// anyone reads, and every one is sorted and filtered on the UI thread.
+pub const CONNS_CAP: usize = 20_000;
+
+/// The state of a connection in one spelling (`ss` says `ESTAB` and
+/// `FIN-WAIT-1`, `lsof` `FIN_WAIT_1`). A word that is not one of theirs
+/// (Windows in another language) stays as it is.
+pub fn state_name(s: &str) -> String {
+    let s = s.trim();
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return s.to_string();
+    }
+    let up = s.to_ascii_uppercase().replace('-', "_");
+    match up.as_str() {
+        "ESTAB" => "ESTABLISHED".into(),
+        "FIN_WAIT1" => "FIN_WAIT_1".into(),
+        "FIN_WAIT2" => "FIN_WAIT_2".into(),
+        _ => up,
+    }
+}
+
+/// Whether a peer is this computer itself.
+pub fn is_loopback_peer(addr: &str) -> bool {
+    use std::net::IpAddr;
+    let bare = addr.split('%').next().unwrap_or(addr);
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => a.is_loopback(),
+        Ok(IpAddr::V6(a)) => a.is_loopback() || a.to_ipv4_mapped().is_some_and(|m| m.is_loopback()),
+        Err(_) => false,
+    }
+}
+
+/// The list of connections out of what was parsed: each socket of a process
+/// once, the ones that leave this computer first, cut at [`CONNS_CAP`].
+pub fn finish_conns(rows: Vec<PortRow>, mut notes: Vec<String>) -> Snapshot {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<PortRow> = rows
+        .into_iter()
+        .filter(|r| {
+            let peer = r.peer.as_ref().map(|p| (p.addr.clone(), p.port));
+            seen.insert((r.proto, r.addr.clone(), r.port, peer, r.pid))
+        })
+        .collect();
+    rows.sort_by_cached_key(|r| {
+        let (addr, port) = r
+            .peer
+            .as_ref()
+            .map_or((String::new(), 0), |p| (p.addr.clone(), p.port));
+        (
+            is_loopback_peer(&addr),
+            r.name.is_empty(),
+            r.name.to_lowercase(),
+            addr,
+            port,
+            r.port,
+            r.proto,
+            r.addr.clone(),
+            r.pid,
+        )
+    });
+    if rows.len() > CONNS_CAP {
+        rows.truncate(CONNS_CAP);
+        notes.push(crate::tr!(
+            "연결이 많아 {CONNS_CAP}개까지만 보임",
+            "Too many connections: only the first {CONNS_CAP} are listed"
+        ));
+    }
+    Snapshot { rows, notes }
+}
+
+fn lsof_conn_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Option<Vec<PortRow>> {
+    let mut rows = Vec::new();
+    for argv in [conns_tcp_argv(), lsof_udp_argv()] {
+        match runner.run(&argv) {
+            Ok(out) => rows.extend(parse_lsof_conns(&out)),
+            Err(RunError::Missing) => return None,
+            Err(RunError::Failed(why)) => notes.push(why),
+        }
+    }
+    Some(rows)
+}
+
+/// Ask the system who it is connected with. No executables: that column is
+/// not shown.
+pub fn collect_conns_with(platform: Platform, runner: &dyn Runner) -> Snapshot {
+    let mut notes = Vec::new();
+    let rows = match platform {
+        Platform::Mac => lsof_conn_rows(runner, &mut notes).unwrap_or_else(|| {
+            notes.push(t("lsof를 찾을 수 없음", "lsof was not found").into());
+            Vec::new()
+        }),
+        Platform::Linux => match runner.run(&ss_conns_argv()) {
+            Ok(out) => parse_ss_conns(&out),
+            Err(RunError::Failed(why)) => {
+                notes.push(why);
+                Vec::new()
+            }
+            Err(RunError::Missing) => lsof_conn_rows(runner, &mut notes).unwrap_or_else(|| {
+                notes.push(t("ss와 lsof를 찾을 수 없음", "neither ss nor lsof was found").into());
+                Vec::new()
+            }),
+        },
+        Platform::Windows => windows_conn_rows(runner, &mut notes),
+    };
+    finish_conns(rows, notes)
+}
+
 fn lsof_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Option<Vec<PortRow>> {
     let mut rows = Vec::new();
     for argv in [lsof_tcp_argv(), lsof_udp_argv()] {
@@ -591,29 +832,34 @@ pub fn collect_with(
     }
 }
 
-fn windows_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Vec<PortRow> {
-    let listed = match runner.run(&netstat_argv()) {
-        Ok(out) => parse_netstat(&out),
+fn netstat_output(runner: &dyn Runner, notes: &mut Vec<String>) -> Option<String> {
+    match runner.run(&netstat_argv()) {
+        Ok(out) => return Some(out),
         Err(RunError::Missing) => {
             notes.push(t("netstat를 찾을 수 없음", "netstat was not found").into());
-            return Vec::new();
         }
-        Err(RunError::Failed(why)) => {
-            notes.push(why);
-            return Vec::new();
-        }
-    };
-    let names = match runner.run(&tasklist_argv()) {
-        Ok(out) => parse_tasklist(&out),
+        Err(RunError::Failed(why)) => notes.push(why),
+    }
+    None
+}
+
+fn task_names(runner: &dyn Runner, notes: &mut Vec<String>) -> HashMap<u32, String> {
+    match runner.run(&tasklist_argv()) {
+        Ok(out) => return parse_tasklist(&out),
         Err(RunError::Missing) => {
             notes.push(t("tasklist를 찾을 수 없음", "tasklist was not found").into());
-            HashMap::new()
         }
-        Err(RunError::Failed(why)) => {
-            notes.push(why);
-            HashMap::new()
-        }
+        Err(RunError::Failed(why)) => notes.push(why),
+    }
+    HashMap::new()
+}
+
+fn windows_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Vec<PortRow> {
+    let Some(out) = netstat_output(runner, notes) else {
+        return Vec::new();
     };
+    let listed = parse_netstat(&out);
+    let names = task_names(runner, notes);
     listed
         .into_iter()
         .map(|(proto, addr, port, pid)| PortRow {
@@ -623,8 +869,23 @@ fn windows_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Vec<PortRow> {
             pid: Some(pid),
             name: names.get(&pid).cloned().unwrap_or_default(),
             exe: None,
+            peer: None,
         })
         .collect()
+}
+
+fn windows_conn_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Vec<PortRow> {
+    let Some(out) = netstat_output(runner, notes) else {
+        return Vec::new();
+    };
+    let mut rows = parse_netstat_conns(&out);
+    let names = task_names(runner, notes);
+    for row in &mut rows {
+        if let Some(name) = row.pid.and_then(|pid| names.get(&pid)) {
+            row.name = name.clone();
+        }
+    }
+    rows
 }
 
 /// The executable paths: `/proc` where there is one, else one `ps` call for
@@ -668,10 +929,19 @@ pub fn proc_exe(pid: u32) -> Option<String> {
 
 /// Collect on a worker thread; the snapshot arrives on the channel.
 pub fn spawn_collect() -> Receiver<Snapshot> {
+    spawn(|platform, runner| collect_with(platform, runner, &proc_exe))
+}
+
+/// [`collect_conns_with`] on a worker thread.
+pub fn spawn_collect_conns() -> Receiver<Snapshot> {
+    spawn(collect_conns_with)
+}
+
+fn spawn(collect: fn(Platform, &dyn Runner) -> Snapshot) -> Receiver<Snapshot> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let platform = Platform::current();
-        let mut snap = collect_with(platform, &SystemRunner::default(), &proc_exe);
+        let mut snap = collect(platform, &SystemRunner::default());
         snap.notes
             .extend(privilege_note(platform, euid()).map(String::from));
         let _ = tx.send(snap);
@@ -907,6 +1177,7 @@ tcp   LISTEN 0      5          0.0.0.0:9000          0.0.0.0:*    users:((\"Web 
             pid,
             name: name.into(),
             exe: None,
+            peer: None,
         }
     }
 
@@ -1460,5 +1731,260 @@ Active Connections
         assert_eq!(found.pid, Some(me));
         assert_eq!(found.addr, "127.0.0.1");
         drop(l);
+    }
+
+    // -------------------------------------------------------- connections
+
+    const LSOF_CONNS: &str = "\
+p41\ncbrowser\nf5\ntIPv4\nPTCP\nn192.0.2.23:51000->198.51.100.4:443\nTST=ESTABLISHED\nTQR=0\nTQS=0\n\
+f6\ntIPv4\nPTCP\nn192.0.2.23:51000->198.51.100.4:443\nTST=ESTABLISHED\nTQR=0\nTQS=0\n\
+f7\ntIPv4\nPTCP\nn192.0.2.23:51001->198.51.100.4:443\nTST=CLOSE_WAIT\nTQR=0\nTQS=0\n\
+p42\ncagent\nf3\ntIPv6\nPTCP\nn[2001:db8::1]:1024->[2001:db8::2]:443\nTST=ESTABLISHED\nTQR=0\nTQS=0\n\
+f4\ntIPv4\nPTCP\nn127.0.0.1:1025->127.0.0.1:5432\nTST=ESTABLISHED\nTQR=0\nTQS=0\n";
+
+    const LSOF_UDP_CONNS: &str = "p77\ncresolver\nf1\ntIPv4\nPUDP\nn*:5353\n\
+f2\ntIPv4\nPUDP\nn192.0.2.23:5000->198.51.100.53:53\n";
+
+    const SS_CONNS: &str = "\
+tcp ESTAB 0      0         192.0.2.23:51252    198.51.100.4:443     users:((\"curl\",pid=7,fd=5),(\"curl\",pid=7,fd=6))
+tcp FIN-WAIT-1 0  0        192.0.2.23:51253    198.51.100.4:443
+tcp ESTAB 0      0         [::ffff:127.0.0.1]:80 [::ffff:127.0.0.1]:41000 users:((\"web\",pid=8,fd=5))
+udp ESTAB 0      0         192.0.2.23%eth0:68  198.51.100.53:67     users:((\"dhcp\",pid=9,fd=5))
+tcp LISTEN 0     128       0.0.0.0:22          0.0.0.0:*
+tcp TIME-WAIT 0  0         192.0.2.23:51254    198.51.100.4:443
+";
+
+    const NETSTAT_CONNS: &str = "
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900
+  TCP    192.0.2.23:50001       198.51.100.4:443       ESTABLISHED     1234
+  TCP    [2001:db8::23%5]:50002 [2001:db8::2]:443      CLOSE_WAIT      1234
+  TCP    192.0.2.23:50003       198.51.100.4:80        TIME_WAIT       0
+  TCP    192.0.2.23:50004       198.51.100.5:80        WORD WITH SPACE 55
+  UDP    0.0.0.0:5353           *:*                                    1234
+";
+
+    fn peer(r: &PortRow) -> (u16, String, u16, String) {
+        let p = r.peer.as_ref().expect("a peer");
+        (r.port, p.addr.clone(), p.port, p.state.clone())
+    }
+
+    #[test]
+    fn the_connection_commands() {
+        assert_eq!(
+            conns_tcp_argv(),
+            ["lsof", "-nP", "+c0", "-iTCP", "-sTCP:^LISTEN", "-FpcnPtT"]
+        );
+        assert_eq!(ss_conns_argv(), ["ss", "-H", "-tunp"]);
+    }
+
+    #[test]
+    fn state_names_have_one_spelling() {
+        for (from, to) in [
+            ("ESTAB", "ESTABLISHED"),
+            ("established", "ESTABLISHED"),
+            ("FIN-WAIT-1", "FIN_WAIT_1"),
+            ("FIN_WAIT1", "FIN_WAIT_1"),
+            ("FIN_WAIT2", "FIN_WAIT_2"),
+            ("close-wait", "CLOSE_WAIT"),
+            ("TIME-WAIT", "TIME_WAIT"),
+            ("연결 됨", "연결 됨"),
+            ("Some word", "Some word"),
+        ] {
+            assert_eq!(state_name(from), to, "{from}");
+        }
+    }
+
+    #[test]
+    fn a_loopback_peer_is_told_by_the_address_not_by_its_text() {
+        for a in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::1%lo0",
+        ] {
+            assert!(is_loopback_peer(a), "{a}");
+        }
+        for a in [
+            "192.0.2.1",
+            "2001:db8::1",
+            "::ffff:192.0.2.1",
+            "127.example",
+            "",
+        ] {
+            assert!(!is_loopback_peer(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn mac_reads_connections_with_their_states_and_no_ps() {
+        let fake = Fake::new(vec![
+            (conns_tcp_argv(), Ok(LSOF_CONNS.into())),
+            (lsof_udp_argv(), Ok(LSOF_UDP_CONNS.into())),
+        ]);
+        let snap = collect_conns_with(Platform::Mac, &fake);
+        assert!(snap.notes.is_empty(), "{:?}", snap.notes);
+        let got: Vec<_> = snap
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), peer(r)))
+            .collect();
+        let e = |s: &str| s.to_string();
+        assert_eq!(
+            got,
+            [
+                // outside first: by name, peer address, peer port
+                ("agent", (1024, e("2001:db8::2"), 443, e("ESTABLISHED"))),
+                ("browser", (51000, e("198.51.100.4"), 443, e("ESTABLISHED"))),
+                ("browser", (51001, e("198.51.100.4"), 443, e("CLOSE_WAIT"))),
+                ("resolver", (5000, e("198.51.100.53"), 53, e(""))),
+                // this computer's own last
+                ("agent", (1025, e("127.0.0.1"), 5432, e("ESTABLISHED"))),
+            ]
+        );
+        assert_eq!(snap.rows[0].proto, Proto::Tcp6);
+        assert_eq!(snap.rows[3].proto, Proto::Udp);
+        assert!(snap.rows.iter().all(|r| r.exe.is_none()));
+        assert_eq!(fake.asked.lock().unwrap().len(), 2, "no ps");
+    }
+
+    #[test]
+    fn linux_reads_connections_from_ss_and_leaves_out_listen_and_time_wait() {
+        let fake = Fake::new(vec![(ss_conns_argv(), Ok(SS_CONNS.into()))]);
+        let snap = collect_conns_with(Platform::Linux, &fake);
+        assert!(snap.notes.is_empty(), "{:?}", snap.notes);
+        let got: Vec<_> = snap
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.pid, r.port))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("curl", Some(7), 51252),
+                ("dhcp", Some(9), 68),
+                ("", None, 51253),
+                ("web", Some(8), 80),
+            ]
+        );
+        assert_eq!(snap.rows[1].addr, "192.0.2.23%eth0");
+        assert_eq!(snap.rows[2].peer.as_ref().unwrap().state, "FIN_WAIT_1");
+        assert_eq!(snap.rows[3].peer.as_ref().unwrap().addr, "::ffff:127.0.0.1");
+    }
+
+    #[test]
+    fn linux_without_ss_reads_connections_with_lsof_or_says_so() {
+        let fake = Fake::new(vec![
+            (conns_tcp_argv(), Ok(LSOF_CONNS.into())),
+            (lsof_udp_argv(), Ok(String::new())),
+        ]);
+        assert_eq!(collect_conns_with(Platform::Linux, &fake).rows.len(), 4);
+        let none = Fake::new(vec![]);
+        for p in [Platform::Linux, Platform::Mac, Platform::Windows] {
+            let snap = collect_conns_with(p, &none);
+            assert!(snap.rows.is_empty());
+            assert_eq!(snap.notes.len(), 1, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn windows_keeps_tcp_with_a_peer_and_leaves_out_pid_0() {
+        let fake = Fake::new(vec![
+            (netstat_argv(), Ok(NETSTAT_CONNS.into())),
+            (
+                tasklist_argv(),
+                Ok("\"app.exe\",\"1234\",\"x\",\"1\",\"1 K\"\n".into()),
+            ),
+        ]);
+        let snap = collect_conns_with(Platform::Windows, &fake);
+        assert!(snap.notes.is_empty(), "{:?}", snap.notes);
+        let got: Vec<_> = snap
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), peer(r)))
+            .collect();
+        let e = |s: &str| s.to_string();
+        assert_eq!(
+            got,
+            [
+                ("app.exe", (50001, e("198.51.100.4"), 443, e("ESTABLISHED"))),
+                ("app.exe", (50002, e("2001:db8::2"), 443, e("CLOSE_WAIT"))),
+                ("", (50004, e("198.51.100.5"), 80, e("WORD WITH SPACE"))),
+            ]
+        );
+        assert_eq!(snap.rows[1].addr, "2001:db8::23%5");
+    }
+
+    /// Without root most connections of a server have no process: those that
+    /// say something come first.
+    #[test]
+    fn connections_without_a_process_come_after_those_with_one() {
+        let one = |name: &str, peer: &str| {
+            let pid = (!name.is_empty()).then_some(7);
+            let (local, peer) = (("192.0.2.23".into(), 50000), (peer.into(), 443));
+            conn_row(Proto::Tcp, local, peer, "ESTAB", pid, name).unwrap()
+        };
+        let s = finish_conns(
+            vec![
+                one("", "198.51.100.1"),
+                one("a", "127.0.0.1"),
+                one("z", "198.51.100.9"),
+            ],
+            vec![],
+        );
+        let names: Vec<&str> = s.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["z", "", "a"]);
+    }
+
+    #[test]
+    fn more_connections_than_the_cap_are_cut_with_a_note() {
+        let rows: Vec<PortRow> = (0..CONNS_CAP + 5)
+            .map(|i| PortRow {
+                pid: Some(i as u32),
+                peer: Some(Peer {
+                    addr: "198.51.100.4".into(),
+                    port: 443,
+                    state: "ESTABLISHED".into(),
+                }),
+                ..row(Proto::Tcp, "192.0.2.23", 1, None, "x")
+            })
+            .collect();
+        let snap = finish_conns(rows.clone(), Vec::new());
+        assert_eq!(snap.rows.len(), CONNS_CAP);
+        assert_eq!(snap.notes.len(), 1);
+        let snap = finish_conns(rows[..CONNS_CAP].to_vec(), Vec::new());
+        assert!(snap.notes.is_empty());
+    }
+
+    #[test]
+    fn the_real_command_finds_a_connection_of_this_process() {
+        let tool = if cfg!(target_os = "macos") {
+            "lsof"
+        } else {
+            "ss"
+        };
+        if SystemRunner::default().run(&[tool.into(), "-v".into()]) == Err(RunError::Missing) {
+            eprintln!("skipped: {tool} is not installed");
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _accepted = l.accept().unwrap();
+        let (port, to) = (
+            c.local_addr().unwrap().port(),
+            l.local_addr().unwrap().port(),
+        );
+        let snap = collect_conns_with(Platform::current(), &SystemRunner::default());
+        let found = snap
+            .rows
+            .iter()
+            .find(|r| r.port == port && r.peer.as_ref().is_some_and(|p| p.port == to))
+            .unwrap_or_else(|| panic!("{port}->{to} not found {:?}", snap.notes));
+        assert_eq!(found.pid, Some(std::process::id()));
+        assert_eq!(found.peer.as_ref().unwrap().state, "ESTABLISHED");
+        assert!(!found.name.is_empty());
     }
 }

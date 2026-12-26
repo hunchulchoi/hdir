@@ -48,6 +48,7 @@ fn row(port: u16, pid: Option<u32>, name: &str) -> PortRow {
         pid,
         name: name.into(),
         exe: None,
+        peer: None,
     }
 }
 
@@ -821,6 +822,37 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
     }
 
     #[test]
+    fn the_connections_tab_asks_the_server_once_on_entering() {
+        let cmd = FakeCmd::new(|argv| {
+            let c = crate::testutil::remote_cmd(argv).unwrap_or_default();
+            if c.contains("ss -H -tunp") {
+                ok(
+                    "@@hdir:ss\ntcp ESTAB 0 0 192.0.2.23:22 198.51.100.4:5000 users:((\"sshd\",pid=7,fd=3))\n@@hdir:uid\n0\n",
+                )
+            } else {
+                ok(SAMPLE)
+            }
+        });
+        let (_t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "no sample", has_data);
+        press(&mut app, KeyCode::Char('['));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Connections);
+        wait_status(&mut app, "no connections", |a| {
+            a.monitor.as_ref().unwrap().conns().shown().len() == 1
+        });
+        let row = app.monitor.as_ref().unwrap().conns().shown()[0].clone();
+        assert_eq!(row.peer.unwrap().addr, "198.51.100.4");
+        let asked = cmd
+            .remote_cmds()
+            .iter()
+            .filter(|c| c.contains("ss -H -tunp"))
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
     fn a_failing_server_keeps_the_last_data_and_shows_the_error() {
         let n = Arc::new(AtomicUsize::new(0));
         let n2 = Arc::clone(&n);
@@ -902,6 +934,9 @@ fn net_env() -> (TempDir, App) {
         rx
     }));
     app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac).with_net(net));
+    // past the connections
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Connections);
     press(&mut app, KeyCode::Char(']'));
     app.tick();
     assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Network);
@@ -1055,4 +1090,21 @@ fn quitting_waits_until_the_ssh_of_a_servers_network_list_is_stopped() {
         assert_eq!(stall.ended(), 1, "closed first: {close_first}");
         assert!(took < UNHURRIED, "{took:?}");
     }
+}
+
+#[test]
+fn hangul_on_the_connections_tabs_command_keys_is_told_and_in_the_filter_is_text() {
+    let (_t, mut app, spy) = env_with(snap());
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Connections);
+    app.palette_paste_gap = Duration::ZERO;
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_some());
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_none());
+    assert_eq!(app.monitor.as_ref().unwrap().conns().filter(), "ㄱ");
 }

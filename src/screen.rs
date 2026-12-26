@@ -611,8 +611,8 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Disk usage (find what is big)",
         ),
         Action::Monitor => (
-            "시스템 모니터 (개요·프로세스·열린 포트·네트워크)",
-            "System monitor (overview, processes, listening ports, network)",
+            "시스템 모니터 (개요·프로세스·열린 포트·연결·네트워크)",
+            "System monitor (overview, processes, listening ports, connections, network)",
         ),
         Action::SystemMonitor => ("시스템 모니터 (btop)", "System monitor (btop)"),
         Action::CleanDownloads => (

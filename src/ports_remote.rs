@@ -10,12 +10,30 @@
 use crate::ports::{PortRow, Proto, Snapshot};
 use crate::remote::RemoteOs;
 
-fn lsof_script() -> String {
-    format!(
-        "{} 2>/dev/null; {} 2>/dev/null; ",
-        crate::ports::lsof_tcp_argv().join(" "),
-        crate::ports::lsof_udp_argv().join(" ")
-    )
+/// The `lsof` calls of a script.
+fn lsof_script(tcp: &[String], udp: &[String]) -> String {
+    let line = |argv: &[String]| {
+        let words: Vec<String> = argv
+            .iter()
+            // `^` is a pipe to an old sh
+            .map(|a| {
+                if a.contains('^') {
+                    format!("\"{a}\"")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        words.join(" ")
+    };
+    format!("{} 2>/dev/null; {} 2>/dev/null; ", line(tcp), line(udp))
+}
+
+/// What a script runs of each tool.
+struct Tools {
+    ss: &'static str,
+    netstat: &'static str,
+    lsof: String,
 }
 
 /// The remote command that lists the listening sockets.
@@ -24,21 +42,52 @@ fn lsof_script() -> String {
 /// suits the server's OS and prints the section of the one that was there
 /// (`@@hdir:ss`, `netstat`, `lsof`, `bsdnetstat` or `none`), then `uid`.
 pub fn ports_cmd(os: &RemoteOs) -> Vec<u8> {
-    let have = |tool: &str| format!("command -v {tool} >/dev/null 2>&1");
-    let ss = format!(
-        "if {} ; then echo '@@hdir:ss'; ss -Hltnup 2>/dev/null; ",
-        have("ss")
+    let lsof = lsof_script(
+        &crate::ports::lsof_tcp_argv(),
+        &crate::ports::lsof_udp_argv(),
     );
+    script_cmd(
+        os,
+        Tools {
+            ss: "ss -Hltnup 2>/dev/null",
+            netstat: "netstat -ltnup 2>/dev/null",
+            lsof,
+        },
+    )
+}
+
+/// As [`ports_cmd`], for the connections.
+pub fn conns_cmd(os: &RemoteOs) -> Vec<u8> {
+    let lsof = lsof_script(
+        &crate::ports::conns_tcp_argv(),
+        &crate::ports::lsof_udp_argv(),
+    );
+    script_cmd(
+        os,
+        Tools {
+            ss: "ss -H -tunp 2>/dev/null",
+            // `-W`: long IPv6 addresses are cut without it; not every
+            // netstat knows it
+            netstat: "netstat -W -tunp 2>/dev/null || netstat -tunp 2>/dev/null",
+            lsof,
+        },
+    )
+}
+
+fn script_cmd(os: &RemoteOs, tools: Tools) -> Vec<u8> {
+    let have = |tool: &str| format!("command -v {tool} >/dev/null 2>&1");
+    let ss = format!("if {} ; then echo '@@hdir:ss'; {}; ", have("ss"), tools.ss);
     let netstat = format!(
-        "elif {} ; then echo '@@hdir:netstat'; netstat -ltnup 2>/dev/null; ",
-        have("netstat")
+        "elif {} ; then echo '@@hdir:netstat'; {}; ",
+        have("netstat"),
+        tools.netstat
     );
     let lsof = |first: bool| {
         format!(
             "{} {} ; then echo '@@hdir:lsof'; {}",
             if first { "if" } else { "elif" },
             have("lsof"),
-            lsof_script()
+            tools.lsof
         )
     };
     let bsd_netstat = format!(
@@ -60,8 +109,46 @@ pub fn ports_cmd(os: &RemoteOs) -> Vec<u8> {
     cmd
 }
 
+/// The parsers of the tools a script may have run.
+struct Parsers {
+    ss: fn(&str) -> Vec<PortRow>,
+    netstat: fn(&str) -> Vec<PortRow>,
+    lsof: fn(&str) -> Vec<PortRow>,
+    bsd_netstat: fn(&str) -> Vec<PortRow>,
+}
+
 /// The rows of the output of [`ports_cmd`], and what it could not say.
 pub fn parse_ports(out: &[u8]) -> Snapshot {
+    let (rows, notes) = read_sections(
+        out,
+        Parsers {
+            ss: crate::ports::parse_ss,
+            netstat: parse_netstat_linux,
+            lsof: crate::ports::parse_lsof_fields,
+            bsd_netstat: parse_netstat_bsd,
+        },
+    );
+    Snapshot {
+        rows: crate::ports::dedupe_sort(rows),
+        notes,
+    }
+}
+
+/// The connections in the output of [`conns_cmd`].
+pub fn parse_conns(out: &[u8]) -> Snapshot {
+    let (rows, notes) = read_sections(
+        out,
+        Parsers {
+            ss: crate::ports::parse_ss_conns,
+            netstat: parse_netstat_linux_conns,
+            lsof: crate::ports::parse_lsof_conns,
+            bsd_netstat: parse_netstat_bsd_conns,
+        },
+    );
+    crate::ports::finish_conns(rows, notes)
+}
+
+fn read_sections(out: &[u8], parse: Parsers) -> (Vec<PortRow>, Vec<String>) {
     use crate::i18n::t;
     let text = String::from_utf8_lossy(out);
     let mut sec: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
@@ -77,12 +164,12 @@ pub fn parse_ports(out: &[u8]) -> Snapshot {
         }
     }
     let mut notes = Vec::new();
-    let mut rows = if let Some(o) = sec.get("ss") {
-        crate::ports::parse_ss(o)
+    let rows = if let Some(o) = sec.get("ss") {
+        (parse.ss)(o)
     } else if let Some(o) = sec.get("netstat") {
-        parse_netstat_linux(o)
+        (parse.netstat)(o)
     } else if let Some(o) = sec.get("lsof") {
-        crate::ports::parse_lsof_fields(o)
+        (parse.lsof)(o)
     } else if let Some(o) = sec.get("bsdnetstat") {
         notes.push(
             t(
@@ -91,7 +178,7 @@ pub fn parse_ports(out: &[u8]) -> Snapshot {
             )
             .into(),
         );
-        parse_netstat_bsd(o)
+        (parse.bsd_netstat)(o)
     } else if sec.contains_key("none") {
         notes.push(
             t(
@@ -123,8 +210,7 @@ pub fn parse_ports(out: &[u8]) -> Snapshot {
     if out.len() >= crate::monitor_remote::OUTPUT_CAP {
         notes.push(crate::monitor_remote::cut_note());
     }
-    rows = crate::ports::dedupe_sort(rows);
-    Snapshot { rows, notes }
+    (rows, notes)
 }
 
 fn row(proto: Proto, addr: String, port: u16, pid: Option<u32>, name: String) -> PortRow {
@@ -135,7 +221,84 @@ fn row(proto: Proto, addr: String, port: u16, pid: Option<u32>, name: String) ->
         pid,
         name,
         exe: None,
+        peer: None,
     }
+}
+
+/// Linux `netstat -tunp`.
+fn parse_netstat_linux_conns(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let (udp, v6) = match f[0] {
+            "tcp" => (false, false),
+            "tcp6" => (false, true),
+            "udp" => (true, false),
+            "udp6" => (true, true),
+            _ => continue,
+        };
+        let (Some(local), Some(peer)) = (
+            crate::ports::parse_endpoint(f[3]),
+            crate::ports::parse_endpoint(f[4]),
+        ) else {
+            continue;
+        };
+        // a UDP socket may have no state: the program is then the next word
+        let state = f
+            .get(5)
+            .filter(|s| !s.contains('/') && **s != "-")
+            .copied()
+            .unwrap_or("");
+        let at = if state.is_empty() { 5 } else { 6 };
+        let prog = f[at.min(f.len())..].join(" ");
+        let (pid, name) = match prog.split_once('/') {
+            // `812/sshd: user [pr`: the title of the process, whose name
+            // is what comes before the colon
+            Some((p, n)) => match p.parse::<u32>() {
+                Ok(p) => (Some(p), n.split(": ").next().unwrap_or(n)),
+                Err(_) => (None, ""),
+            },
+            None => (None, ""),
+        };
+        let name = name.trim().trim_end_matches(':');
+        let proto = match (udp, v6) {
+            (false, false) => Proto::Tcp,
+            (false, true) => Proto::Tcp6,
+            (true, false) => Proto::Udp,
+            (true, true) => Proto::Udp6,
+        };
+        rows.extend(crate::ports::conn_row(proto, local, peer, state, pid, name));
+    }
+    rows
+}
+
+/// macOS / BSD `netstat -an -p tcp`, the connections (no process).
+fn parse_netstat_bsd_conns(out: &str) -> Vec<PortRow> {
+    // the port comes after the last dot; `*.*` is no end
+    let end = |s: &str| {
+        let (host, port) = s.rsplit_once('.')?;
+        Some((host.to_string(), port.parse::<u16>().ok()?))
+    };
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 6 || !f[0].starts_with("tcp") {
+            continue;
+        }
+        let (Some(local), Some(peer)) = (end(f[3]), end(f[4])) else {
+            continue;
+        };
+        let proto = if f[0].ends_with('6') {
+            Proto::Tcp6
+        } else {
+            Proto::Tcp
+        };
+        rows.extend(crate::ports::conn_row(proto, local, peer, f[5], None, ""));
+    }
+    rows
 }
 
 /// Linux `netstat -ltnup`.
@@ -342,6 +505,25 @@ pub fn ports_source_counted(
     closed: Arc<AtomicBool>,
     readers: &Arc<()>,
 ) -> Box<dyn Fn() -> Receiver<Snapshot> + Send> {
+    source(session, closed, readers, ports_cmd, parse_ports)
+}
+
+/// The collection of the connections tab, as [`ports_source_counted`].
+pub fn conns_source_counted(
+    session: Arc<RemoteSession>,
+    closed: Arc<AtomicBool>,
+    readers: &Arc<()>,
+) -> Box<dyn Fn() -> Receiver<Snapshot> + Send> {
+    source(session, closed, readers, conns_cmd, parse_conns)
+}
+
+fn source(
+    session: Arc<RemoteSession>,
+    closed: Arc<AtomicBool>,
+    readers: &Arc<()>,
+    command: fn(&RemoteOs) -> Vec<u8>,
+    parse: fn(&[u8]) -> Snapshot,
+) -> Box<dyn Fn() -> Receiver<Snapshot> + Send> {
     let readers = Arc::clone(readers);
     Box::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -350,14 +532,14 @@ pub fn ports_source_counted(
         let alive = Arc::clone(&readers);
         std::thread::spawn(move || {
             let _alive = alive;
-            let cmd = ports_cmd(&session.os);
+            let cmd = command(&session.os);
             let snap = match crate::monitor_remote::run_bounded(
                 &session,
                 &cmd,
                 &closed,
                 crate::monitor_remote::SAMPLE_TIMEOUT,
             ) {
-                Ok(out) if out.code == Some(0) => parse_ports(&out.stdout),
+                Ok(out) if out.code == Some(0) => parse(&out.stdout),
                 Ok(out) => Snapshot {
                     rows: Vec::new(),
                     notes: vec![crate::monitor_remote::failure_text(&out)],
@@ -782,5 +964,182 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
         let s = collect(FakeCmd::new(|_| fail(255, "ssh: Connection refused\n")));
         assert!(s.rows.is_empty());
         assert!(!s.notes.is_empty(), "{:?}", s.notes);
+    }
+
+    // -------------------------------------------------------- connections
+
+    fn conns_text(os: &RemoteOs) -> String {
+        String::from_utf8(conns_cmd(os)).unwrap()
+    }
+
+    #[test]
+    fn the_connections_command_tries_the_tools_in_the_order_of_the_ports_one() {
+        let c = conns_text(&RemoteOs::Linux);
+        assert!(c.starts_with("sh -c '"), "{c}");
+        let ss = c.find("ss -H -tunp").expect("ss");
+        let ns = c.find("netstat -W -tunp").expect("netstat");
+        let ls = c.find("lsof -nP").expect("lsof");
+        assert!(ss < ns && ns < ls, "{c}");
+        // `^` is a pipe to an old sh
+        assert!(c.contains("\"-sTCP:^LISTEN\""), "{c}");
+        assert!(c.contains("@@hdir:none") && c.contains("id -u"), "{c}");
+        assert!(c.contains("head -c 4194304"), "{c}");
+        let c = conns_text(&RemoteOs::Bsd);
+        assert!(
+            c.find("lsof -nP").unwrap() < c.find("netstat -an -p tcp").unwrap(),
+            "{c}"
+        );
+        let c = conns_text(&RemoteOs::Other("SunOS".into()));
+        assert!(
+            c.find("ss -H").unwrap() < c.find("lsof -nP").unwrap(),
+            "{c}"
+        );
+    }
+
+    /// Local port, pid, name, peer address, peer port, state.
+    type Conn<'a> = (u16, Option<u32>, &'a str, &'a str, u16, &'a str);
+
+    fn states(s: &Snapshot) -> Vec<Conn<'_>> {
+        s.rows
+            .iter()
+            .map(|r| {
+                let p = r.peer.as_ref().expect("a peer");
+                (
+                    r.port,
+                    r.pid,
+                    r.name.as_str(),
+                    p.addr.as_str(),
+                    p.port,
+                    p.state.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linux_netstat_connections_skip_headers_and_time_wait() {
+        let out = "@@hdir:netstat
+Active Internet connections (w/o servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name
+tcp        0      0 192.0.2.23:22           198.51.100.1:5000       ESTABLISHED 812/sshd: user [pr
+tcp        0      0 192.0.2.23:51000        198.51.100.4:443        TIME_WAIT   -
+tcp6       0      0 2001:db8:1111:2222:3333:4444:5555:6666:51001 2001:db8::2:443 FIN_WAIT2 -
+udp        0      0 192.0.2.23:68           198.51.100.53:67        ESTABLISHED 9/dhcp
+@@hdir:uid
+1000
+";
+        let s = parse_conns(out.as_bytes());
+        assert_eq!(
+            states(&s),
+            [
+                (68, Some(9), "dhcp", "198.51.100.53", 67, "ESTABLISHED"),
+                (22, Some(812), "sshd", "198.51.100.1", 5000, "ESTABLISHED"),
+                (51001, None, "", "2001:db8::2", 443, "FIN_WAIT_2"),
+            ]
+        );
+        assert_eq!(s.rows[2].addr, "2001:db8:1111:2222:3333:4444:5555:6666");
+        assert_eq!(s.notes.len(), 1, "not root: {:?}", s.notes);
+    }
+
+    #[test]
+    fn bsd_netstat_connections_have_the_port_after_the_last_dot() {
+        let out = "@@hdir:bsdnetstat
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  192.0.2.1.22           198.51.100.1.5000      ESTABLISHED
+tcp6       0      0  2001:db8::1.22         2001:db8::2.5001       CLOSE_WAIT
+tcp4       0      0  *.22                   *.*                    LISTEN
+tcp4       0      0  192.0.2.1.22           198.51.100.1.5002      TIME_WAIT
+@@hdir:uid
+0
+";
+        let s = parse_conns(out.as_bytes());
+        assert_eq!(
+            states(&s),
+            [
+                (22, None, "", "198.51.100.1", 5000, "ESTABLISHED"),
+                (22, None, "", "2001:db8::2", 5001, "CLOSE_WAIT"),
+            ]
+        );
+        assert_eq!(s.notes.len(), 1, "no processes: {:?}", s.notes);
+    }
+
+    #[test]
+    fn ss_and_lsof_sections_and_the_notes_of_the_ports_tab() {
+        let ss = "@@hdir:ss
+tcp ESTAB 0 0 192.0.2.23:51252 198.51.100.4:443 users:((\"curl\",pid=7,fd=5))
+@@hdir:uid
+0
+";
+        let s = parse_conns(ss.as_bytes());
+        assert_eq!(
+            states(&s),
+            [(51252, Some(7), "curl", "198.51.100.4", 443, "ESTABLISHED")]
+        );
+        assert!(s.notes.is_empty());
+        let lsof = "@@hdir:lsof
+p5
+cagent
+f3
+tIPv4
+PTCP
+n192.0.2.23:1024->198.51.100.4:443
+TST=ESTABLISHED
+f4
+tIPv4
+PUDP
+n*:68
+@@hdir:uid
+0
+";
+        let s = parse_conns(lsof.as_bytes());
+        assert_eq!(
+            states(&s),
+            [(1024, Some(5), "agent", "198.51.100.4", 443, "ESTABLISHED")]
+        );
+        assert_eq!(parse_conns(b"@@hdir:none\n@@hdir:uid\n0\n").notes.len(), 1);
+        assert_eq!(parse_conns(b"").notes.len(), 1);
+        let mut long = b"@@hdir:ss\n".to_vec();
+        long.resize(crate::monitor_remote::OUTPUT_CAP, b'x');
+        assert_eq!(
+            parse_conns(&long).notes,
+            [crate::monitor_remote::cut_note()]
+        );
+    }
+
+    /// The script as a server's shell runs it, quoting and all, here.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_shell_runs_the_connections_script() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _accepted = l.accept().unwrap();
+        let (port, to) = (
+            c.local_addr().unwrap().port(),
+            l.local_addr().unwrap().port(),
+        );
+        let os = if cfg!(target_os = "linux") {
+            RemoteOs::Linux
+        } else {
+            RemoteOs::Bsd
+        };
+        let out = run_kill_script("/bin/sh", &conns_cmd(&os), None);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        // without any of the tools there is nothing to look for
+        if !["@@hdir:ss\n", "@@hdir:netstat\n", "@@hdir:lsof\n"]
+            .iter()
+            .any(|s| text.contains(s))
+        {
+            return;
+        }
+        let snap = parse_conns(&out.stdout);
+        assert!(
+            snap.rows
+                .iter()
+                .any(|r| r.port == port && r.peer.as_ref().is_some_and(|p| p.port == to)),
+            "{port}->{to} not found {:?}",
+            snap.notes
+        );
     }
 }
