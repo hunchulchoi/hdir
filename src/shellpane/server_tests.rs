@@ -349,7 +349,7 @@ fn the_scripts_tell_of_a_real_shell() {
         ("PS1".into(), "ready> ".into()),
     ];
     let remove = ["ENV".into(), "BASH_ENV".into()];
-    let inner = super::super::pty::spawn(&argv, home.path(), &set, &remove, 10, 80).unwrap();
+    let inner = super::super::pty::spawn(&argv, home.path(), &set, &remove, 10, 80, 100).unwrap();
     let ask = |pid, _: &AtomicBool| {
         let script = String::from_utf8(question(pid)).unwrap();
         let out = Command::new("/bin/sh").arg("-c").arg(script).output();

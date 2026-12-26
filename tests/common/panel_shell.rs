@@ -40,7 +40,7 @@ pub fn tells_what_runs_and_leaves_nothing(
 
     let argv = hdir::remote::remote_panel_shell_argv(&target, dir.as_bytes(), true);
     let (set, remove) = pty::shell_env(std::env::vars_os().map(|(name, _)| name), true);
-    let ssh = pty::spawn(&argv, "/".as_ref(), &set, &remove, 24, 80).unwrap();
+    let ssh = pty::spawn(&argv, "/".as_ref(), &set, &remove, 24, 80, 100).unwrap();
     let session = Arc::clone(&est.session);
     let ask = move |pid, stop: &AtomicBool| {
         let out = session.exec_cancellable_quiet(&question(pid), stop);

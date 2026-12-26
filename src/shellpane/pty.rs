@@ -300,7 +300,7 @@ fn runs(file: &Path) -> bool {
 }
 
 /// Starts `argv` in `cwd` on a terminal of `rows` by `cols`, with hdir's
-/// environment less `remove` plus `set`.
+/// environment less `remove` plus `set`. `lines` of earlier output are kept.
 pub fn spawn(
     argv: &[OsString],
     cwd: &Path,
@@ -308,6 +308,7 @@ pub fn spawn(
     remove: &[OsString],
     rows: u16,
     cols: u16,
+    lines: usize,
 ) -> anyhow::Result<LocalPty> {
     let failed = || crate::i18n::t("셸을 시작하지 못했습니다", "could not start the shell");
     anyhow::ensure!(!argv.is_empty(), "{}", failed());
@@ -354,7 +355,7 @@ pub fn spawn(
         pid: child.process_id(),
         shell: Arc::new(Mutex::new(Shell { child, code: None })),
         master: Some(pair.master),
-        screen: Arc::new(Mutex::new(Screen::new(rows.get(), cols.get()))),
+        screen: Arc::new(Mutex::new(Screen::keeping(lines, rows.get(), cols.get()))),
         changed: Arc::new(AtomicBool::new(false)),
         queue: Arc::new(Queue::default()),
         ending: None,
@@ -813,7 +814,7 @@ mod tests {
             // portable-pty would quietly start in the home folder instead
             (&argv("/bin/sh")[..], gone.as_path()),
         ] {
-            assert!(spawn(argv, cwd, &[], &[], 10, 40).is_err(), "{argv:?}");
+            assert!(spawn(argv, cwd, &[], &[], 10, 40, 100).is_err(), "{argv:?}");
         }
     }
 
@@ -886,7 +887,7 @@ mod tests {
         fn open(argv: &[&str], cwd: &Path) -> LocalPty {
             let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
             // nobody's history gets what is typed here
-            spawn(&argv, cwd, &[], &[], 24, 80).unwrap()
+            spawn(&argv, cwd, &[], &[], 24, 80, 100).unwrap()
         }
 
         fn cmd(cwd: &Path) -> LocalPty {
@@ -1132,7 +1133,7 @@ mod tests {
                 .chain(remove)
                 .map(OsString::from)
                 .collect();
-            let pty = spawn(&argv, home.path(), &set, &remove, rows, cols).unwrap();
+            let pty = spawn(&argv, home.path(), &set, &remove, rows, cols, 100).unwrap();
             (pty, home)
         }
 
@@ -1262,7 +1263,7 @@ mod tests {
                 (&["HOME", "BASH_ENV"][..], "h=none s=set."),
             ] {
                 let remove: Vec<OsString> = remove.iter().map(OsString::from).collect();
-                let pty = spawn(&argv, dir.path(), &set, &remove, 10, 200).unwrap();
+                let pty = spawn(&argv, dir.path(), &set, &remove, 10, 200, 100).unwrap();
                 see(&pty, wanted);
             }
         }

@@ -444,6 +444,41 @@ fn a_shell_that_fails_at_once_keeps_its_last_words() {
     });
 }
 
+/// HDIR-409: another shell than the usual one, for the panel alone.
+#[test]
+fn the_shell_of_the_panel_can_be_another_one() {
+    let (_tmp, mut app, seen, starts) = app_of(120, 30);
+    app.settings.panel_shell = Some("/opt/tools/bin/nu".into());
+    app.settings.panel_shell_lines = 300;
+    open(&mut app);
+    {
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts[0].argv[0], "/opt/tools/bin/nu");
+        assert_eq!(starts[0].lines, 300);
+    }
+    assert!(draw_text(&mut app, 120, 30).contains("nu"));
+    // names are written for the shell that runs, also once the setting is
+    // another one: how nu quotes is not known, so a name with a space is not
+    app.settings.panel_shell = None;
+    fs::write(app.panels[0].cwd.join("b c.txt"), "B").unwrap();
+    app.panels[0].reload();
+    app.panels[0].selected = [OsString::from("b c.txt")].into();
+    keys(&mut app, "\\n");
+    assert_eq!(seen.take_sent(), "");
+    assert_eq!(app.shell_path, "/bin/zsh", "the command line keeps its own");
+}
+
+#[test]
+fn a_panel_shell_that_is_not_there_is_named() {
+    let (_tmp, mut app, _, _) = app_of(120, 30);
+    app.settings.panel_shell = Some("no-such-shell".into());
+    app.shell_start = Arc::new(|_| Err("not found".into()));
+    keys(&mut app, "\\;");
+    until(&mut app, |a| !a.shell_is_open());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("no-such-shell"), "{status}");
+}
+
 #[test]
 fn a_shell_that_cannot_be_started_is_told_and_leaves_the_files() {
     let (_tmp, mut app, _, _) = app_of(120, 30);
@@ -993,13 +1028,13 @@ fn going_to_the_folder_it_is_in_leaves_the_panel_alone() {
 
 #[test]
 fn a_shell_whose_quotes_are_not_known_gets_plain_names_only() {
-    let (_tmp, mut app, seen, _) = app_of(120, 30);
-    let left = app.panels[0].cwd.clone();
-    fs::write(left.join("a!b"), "").unwrap();
-    app.panels[0].reload();
-    open(&mut app);
     for shell in ["/bin/tcsh", "/usr/bin/nu", "/usr/bin/elvish"] {
+        let (_tmp, mut app, seen, _) = app_of(120, 30);
+        let left = app.panels[0].cwd.clone();
+        fs::write(left.join("a!b"), "").unwrap();
+        app.panels[0].reload();
         app.shell_path = shell.into();
+        open(&mut app);
         app.panels[0].selected = [OsString::from("a!b")].into();
         keys(&mut app, "\\n");
         assert_eq!(seen.take_sent(), "", "{shell}");
@@ -1055,23 +1090,22 @@ fn words(line: &str) -> Vec<String> {
 #[cfg(unix)]
 #[test]
 fn a_name_with_a_line_break_never_ends_the_line() {
-    let (tmp, mut app, seen, _) = app_of(120, 30);
-    let name = "a\nrm -r x";
-    fs::write(tmp.path().join("left").join(name), "").unwrap();
-    app.panels[0].reload();
-    app.panels[0].selected = [name].iter().map(|&n| n.into()).collect();
-    open(&mut app);
-    keys(&mut app, "\\n");
-    let sent = seen.take_sent();
-    assert!(
-        !sent.contains(['\n', '\r']) && sent.contains("$'\\x0a'"),
-        "{sent}"
-    );
-    // a plain sh has no way to write it
-    app.shell_path = "/bin/sh".into();
-    keys(&mut app, "\\n");
-    assert_eq!(seen.take_sent(), "");
-    assert!(app.status.is_some());
+    // (a plain sh has no way to write it)
+    for (shell, writes) in [("/bin/zsh", true), ("/bin/sh", false)] {
+        let (tmp, mut app, seen, _) = app_of(120, 30);
+        app.shell_path = shell.into();
+        let name = "a\nrm -r x";
+        fs::write(tmp.path().join("left").join(name), "").unwrap();
+        app.panels[0].reload();
+        app.panels[0].selected = [name].iter().map(|&n| n.into()).collect();
+        open(&mut app);
+        keys(&mut app, "\\n");
+        let sent = seen.take_sent();
+        assert!(!sent.contains(['\n', '\r']), "{sent}");
+        assert_eq!(sent.contains("$'\\x0a'"), writes, "{sent}");
+        assert_eq!(sent.is_empty(), !writes, "{sent}");
+        assert_eq!(app.status.is_some(), !writes, "{:?}", app.status);
+    }
 }
 
 #[test]

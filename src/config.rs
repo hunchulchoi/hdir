@@ -95,6 +95,10 @@ pub struct Config {
     /// `true` or `false` (default): the panel beside the shell in the other
     /// one's place goes where a `cd` in it goes. Read like `confirm_quit`.
     pub panel_follows_shell: Option<toml::Value>,
+    /// The program of the shell in the panel (default: the user's shell).
+    pub panel_shell: Option<toml::Value>,
+    /// How many lines of earlier output that shell keeps.
+    pub panel_shell_lines: Option<toml::Value>,
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
@@ -793,6 +797,10 @@ pub struct Settings {
     pub job_window: bool,
     /// The `panel_follows_shell` setting (default off).
     pub panel_follows_shell: bool,
+    /// The `panel_shell` setting (default: the shell hdir finds itself).
+    pub panel_shell: Option<OsString>,
+    /// The `panel_shell_lines` setting.
+    pub panel_shell_lines: usize,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
     /// The `splash` setting: show the start screen at startup (default on).
@@ -846,6 +854,45 @@ fn resolve_panel_follows_shell(value: Option<&toml::Value>) -> Result<bool, Stri
             "config: panel_follows_shell must be true or false, using the default (false)"
         )),
     }
+}
+
+/// The `panel_shell` value: the name of a program or its whole path (`~/` is
+/// the home folder). A relative path is not taken: it would be a file in the
+/// folder the shell starts in, which is any folder the user looks at.
+fn resolve_panel_shell(value: Option<&toml::Value>) -> Result<Option<OsString>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let program = value.as_str().filter(|s| !s.trim().is_empty());
+    let program = program.map(crate::places::expand_tilde);
+    let taken = program.filter(|p| p.is_absolute() || p.components().count() == 1 && named(p));
+    match taken {
+        Some(p) => Ok(Some(p.into_os_string())),
+        None => Err(crate::tr!(
+            "config: panel_shell은 셸의 이름이나 전체 경로여야 함, 평소의 셸 사용",
+            "config: panel_shell must be the name of a shell or its whole path, using your usual shell"
+        )),
+    }
+}
+
+/// A name, not `.`, `..`, `C:` or one that ends in a separator.
+fn named(path: &Path) -> bool {
+    path.file_name() == Some(path.as_os_str())
+}
+
+/// The `panel_shell_lines` value.
+fn resolve_panel_shell_lines(value: Option<&toml::Value>) -> Result<usize, String> {
+    use crate::shellpane::screen::{MAX_SCROLLBACK, SCROLLBACK};
+    let Some(value) = value else {
+        return Ok(SCROLLBACK);
+    };
+    let lines = value.as_integer().and_then(|n| usize::try_from(n).ok());
+    lines.filter(|n| *n <= MAX_SCROLLBACK).ok_or_else(|| {
+        crate::tr!(
+            "config: panel_shell_lines는 0~{MAX_SCROLLBACK} 정수여야 함, 기본값({SCROLLBACK}) 사용",
+            "config: panel_shell_lines must be an integer from 0 to {MAX_SCROLLBACK}, using the default ({SCROLLBACK})"
+        )
+    })
 }
 
 /// The `job_window` value, read like `confirm_quit`.
@@ -1016,6 +1063,15 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             false
         }
     };
+    let panel_shell = resolve_panel_shell(config.panel_shell.as_ref()).unwrap_or_else(|w| {
+        warnings.push(w);
+        None
+    });
+    let lines = resolve_panel_shell_lines(config.panel_shell_lines.as_ref());
+    let panel_shell_lines = lines.unwrap_or_else(|w| {
+        warnings.push(w);
+        crate::shellpane::screen::SCROLLBACK
+    });
     let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1111,6 +1167,8 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         confirm_quit,
         job_window,
         panel_follows_shell,
+        panel_shell,
+        panel_shell_lines,
         failure_log,
         splash,
         hangul_notice,
@@ -1883,6 +1941,62 @@ cmd = "x {}"
         let s = load_settings(Some(tmp.path()));
         assert!(!s.panel_follows_shell);
         assert!(s.warnings.iter().any(|w| w.contains("panel_follows_shell")));
+    }
+
+    #[test]
+    fn the_shell_of_the_panel_is_a_name_or_a_whole_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(None).panel_shell, None);
+        let whole = if cfg!(windows) {
+            "C:\\Tools\\fish.exe"
+        } else {
+            "/opt/tools/bin/fish"
+        };
+        for good in ["fish", "pwsh.exe", whole] {
+            write_cfg(tmp.path(), &format!("panel_shell = '{good}'\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.panel_shell, Some(good.into()));
+            assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        }
+        for bad in [
+            "''",
+            "' '",
+            "'.'",
+            "'..'",
+            "'./fish'",
+            "'bin/fish'",
+            "'fish/'",
+            "1",
+        ] {
+            write_cfg(tmp.path(), &format!("panel_shell = {bad}\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.panel_shell, None, "{bad}");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("panel_shell")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lines_the_panel_shell_keeps_are_read_and_a_bad_number_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(None).panel_shell_lines, 2000);
+        for (good, lines) in [("0", 0), ("500", 500), ("10000", 10_000)] {
+            write_cfg(tmp.path(), &format!("panel_shell_lines = {good}\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.panel_shell_lines, lines);
+            assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        }
+        for bad in ["10001", "-1", "'500'", "5.5"] {
+            write_cfg(tmp.path(), &format!("panel_shell_lines = {bad}\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.panel_shell_lines, 2000, "{bad}");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("panel_shell_lines")),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

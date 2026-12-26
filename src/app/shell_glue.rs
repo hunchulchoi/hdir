@@ -43,6 +43,8 @@ pub(super) struct Start {
     pub remove: Vec<OsString>,
     pub rows: u16,
     pub cols: u16,
+    /// Lines of earlier output to keep.
+    pub lines: usize,
 }
 
 type Started = Result<Box<dyn Pty>, String>;
@@ -54,7 +56,7 @@ pub(super) fn starter() -> Arc<Starter> {
         return Arc::new(|_| Err("no shell in tests".into()));
     }
     Arc::new(|s| {
-        let pty = pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols);
+        let pty = pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols, s.lines);
         let pty = Box::new(pty.map_err(|e| format!("{e:#}"))?);
         let Some(session) = s.server else {
             return Ok(pty);
@@ -118,6 +120,8 @@ pub(super) struct ShellPane {
     server: Option<Arc<RemoteSession>>,
     /// The program's name, for the title; that of the server for one there.
     name: String,
+    /// What was started here (for a server's: `ssh`).
+    started: OsString,
     shown: bool,
     /// The keys go to it (as long as it is shown).
     focused: bool,
@@ -432,6 +436,11 @@ impl App {
         }
         self.close_monitor_beside();
         self.shell_goes_behind();
+        let started = match (&server, &self.settings.panel_shell) {
+            (Some(_), _) => "ssh".into(),
+            (None, Some(own)) => own.clone(),
+            (None, None) => self.shell_path.clone(),
+        };
         let (name, argv, cwd) = match &server {
             Some(s) => {
                 let folder = crate::platform::remote_bytes(folder.as_os_str());
@@ -443,10 +452,10 @@ impl App {
                 )
             }
             None => {
-                let name = Path::new(&self.shell_path).file_name();
+                let name = Path::new(&started).file_name();
                 (
                     name.map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    crate::subshell::panel_argv(&self.shell_path, launcher::TargetOs::current()),
+                    crate::subshell::panel_argv(&started, launcher::TargetOs::current()),
                     folder,
                 )
             }
@@ -458,6 +467,7 @@ impl App {
             stage: Stage::Starting(rx, Vec::new()),
             server: server.clone(),
             name: crate::compare_view::sanitize(&name),
+            started,
             shown: true,
             focused: true,
             full: false,
@@ -492,6 +502,7 @@ impl App {
             remove,
             rows,
             cols,
+            lines: self.settings.panel_shell_lines,
         };
         let spawned = std::thread::Builder::new()
             .name("shell-start".into())
@@ -504,10 +515,8 @@ impl App {
 
     fn shell_failed(&mut self, why: &str) {
         let shell = self.shell_pane.take();
-        let program = match &shell {
-            Some(p) if p.server.is_some() => "ssh".to_string(),
-            _ => self.shell_path.to_string_lossy().into_owned(),
-        };
+        let program = shell.as_ref().map_or(OsStr::new(""), |p| &p.started);
+        let program = program.to_string_lossy().into_owned();
         self.status = Some(crate::tr!(
             "오류: {program}: {why}",
             "Error: {program}: {why}"
@@ -993,7 +1002,8 @@ impl App {
                 Stage::Live(pty) => pty.program().unwrap_or_default(),
                 _ => OsStr::new(""),
             },
-            _ => &self.shell_path,
+            Some(p) => &p.started,
+            None => OsStr::new(""),
         }
     }
 
