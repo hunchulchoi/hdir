@@ -196,22 +196,25 @@ pub fn run_argv(argv: &[OsString]) -> EditResult {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| crate::i18n::t("편집기 명령이 비어 있음", "Editor command is empty"))?;
-    let status = std::process::Command::new(prog)
-        .args(args)
-        .status()
-        .map_err(|e| not_started_msg(&prog.to_string_lossy(), &e.to_string()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        match status.code() {
-            Some(c) => Err(crate::tr!(
-                "편집기가 오류로 종료됨 (종료 코드 {c})",
-                "Editor exited with an error (exit code {c})"
-            )),
-            None => Err(
-                crate::i18n::t("편집기가 신호로 종료됨", "Editor was killed by a signal")
-                    .to_string(),
-            ),
+    let status = std::process::Command::new(prog).args(args).status();
+    told(argv, status.map(|s| s.code()).map_err(|e| e.to_string()))
+}
+
+/// What to say of the editor `argv` that ended with a code (`None`: by a
+/// signal), or did not start (`Err`).
+pub(crate) fn told(argv: &[OsString], ended: Result<Option<i32>, String>) -> EditResult {
+    match ended {
+        Ok(Some(0)) => Ok(()),
+        Ok(Some(c)) => Err(crate::tr!(
+            "편집기가 오류로 종료됨 (종료 코드 {c})",
+            "Editor exited with an error (exit code {c})"
+        )),
+        Ok(None) => Err(
+            crate::i18n::t("편집기가 신호로 종료됨", "Editor was killed by a signal").to_string(),
+        ),
+        Err(e) => {
+            let program = argv.first().map(|p| p.to_string_lossy());
+            Err(not_started_msg(&program.unwrap_or_default(), &e))
         }
     }
 }

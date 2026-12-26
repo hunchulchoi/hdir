@@ -2607,6 +2607,10 @@ pub struct App {
     clip_read: Option<(Instant, Receiver<Result<String, String>>)>,
     /// Shells told to end: hdir waits for that before it leaves.
     shells_ending: Vec<(Instant, Box<dyn crate::shellpane::pty::Pty>)>,
+    /// Work of a front end without a terminal.
+    work_box: Option<box_glue::WorkBox>,
+    /// It has just closed: a key may still be held.
+    box_left: bool,
     cleanup_rescan: bool,
     /// Per panel: the load that goes up from a folder a job of hdir's took
     /// away, and what vanished there (see [`App::follow_removed`]).
@@ -3202,6 +3206,8 @@ impl App {
             clip_reader: shell_glue::clip_reader(),
             clip_read: None,
             shells_ending: Vec::new(),
+            work_box: None,
+            box_left: false,
             cleanup_rescan: false,
             leaving: [None, None],
             tree_gen: 0,
@@ -6981,20 +6987,14 @@ impl App {
         self.batch_login = true;
     }
 
-    /// Drop a queued edit, shell, run or master connect without running it,
-    /// for a front end that cannot suspend into a terminal. Returns whether
-    /// anything was queued; the status line then says `why`.
+    /// Drop what is queued for a terminal and cannot be done in a box yet
+    /// ([`App::work_in_a_box`]) without running it. Returns whether there was
+    /// any; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
-        let mut any = self.pending_edit.take().is_some();
-        self.git_write.editing = None;
-        any |= self.git_write.sign.take().is_some();
-        any |= self.waiting_edit.take().is_some();
-        any |= self.waiting_run.take().is_some();
+        let mut any = self.git_write.sign.take().is_some();
         any |= !self.osc_out.is_empty(); // meant for a terminal
         self.osc_out.clear();
-        any |= self.pending_shell.take().is_some();
-        any |= self.pending_monitor.take().is_some();
-        any |= self.pending_run.take().is_some();
+        any |= (self.pending_shell.take_if(|job| job.cmd.is_none())).is_some();
         any |= self.pending_update.take().is_some();
         any |= self.pending_packages.take().is_some();
         for job in std::mem::take(&mut self.pending_master) {
@@ -7059,6 +7059,9 @@ impl App {
 
     /// Handle a terminal event; returns true when the screen needs a redraw.
     pub fn handle_event(&mut self, event: Event) -> bool {
+        if let Some(changed) = self.box_event(&event) {
+            return changed;
+        }
         match event {
             // a modifier let go is a release the key list needs to see
             Event::Key(key)
@@ -7445,7 +7448,7 @@ impl App {
     /// would run it in the pass that ends it).
     /// None of that work is something the window waits for.
     fn terminal_free(&self) -> bool {
-        self.staying() && !self.tool_busy()
+        self.staying() && !self.tool_busy() && !self.box_is_open()
     }
 
     /// Running, and no question about leaving is up.
@@ -7820,6 +7823,12 @@ impl App {
     /// What quitting now would cut short, one line each; empty when nothing.
     fn cut_short_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some(title) = self.boxed_program() {
+            lines.push(crate::tr!(
+                "실행 중인 프로그램을 끝냄: {title}",
+                "ending the program that runs: {title}"
+            ));
+        }
         if self.git_write.writes() {
             lines.push(
                 crate::i18n::t(
@@ -8663,6 +8672,9 @@ impl App {
     /// (answering "no" brings it back), so the window can always be closed and
     /// no job is cut off unasked.
     pub fn request_quit(&mut self) {
+        if self.box_is_open() {
+            return self.box_close_asked();
+        }
         self.splash = None;
         self.close_hangul_notice();
         match &self.dialog {
@@ -9755,7 +9767,8 @@ impl App {
             ),
             None => (cmdline::shell_argv(&self.shell_path, &cmd), job.cwd.clone()),
         };
-        Some(Work::new(
+        let title = cmd.clone();
+        let work = Work::new(
             cmd,
             move |_, hands| {
                 let r = hands.launcher.run_shell(&argv, &run_cwd);
@@ -9765,7 +9778,8 @@ impl App {
                 r
             },
             |app, cmd, came, left| app.command_ran(&cmd, or_not_run(came), left),
-        ))
+        );
+        Some(work.titled(title))
     }
 
     fn command_ran(
@@ -10084,8 +10098,10 @@ impl App {
         if let Some((order, top)) = self.git_write.sign.take() {
             return self.signed_work(order, top);
         }
-        Some(Work::new(
-            self.pending_monitor.take()?,
+        let job = self.pending_monitor.take()?;
+        let title = job.label.clone();
+        let work = Work::new(
+            job,
             |job, hands| {
                 let launcher = &hands.launcher;
                 let r = launcher.run_shell_env(&job.argv, &job.cwd, &job.env);
@@ -10099,7 +10115,8 @@ impl App {
                 r
             },
             |app, job, came, left| app.monitor_ended(&job, or_not_run(came), left),
-        ))
+        );
+        Some(work.titled(title))
     }
 
     fn monitor_ended(
@@ -12822,7 +12839,9 @@ impl App {
             self.server_ui.reread = true;
         }
         let from = self.panels[job.panel].cwd.clone();
-        Some(Work::new(
+        let name = job.name.to_string_lossy();
+        let title = crate::tr!("편집: {name}", "Edit: {name}");
+        let work = Work::new(
             (job, remote),
             |(job, remote), hands| {
                 if remote.is_some() {
@@ -12833,7 +12852,8 @@ impl App {
             move |app, (job, remote), came, left| {
                 app.edited(job, remote, &from, left.map(|()| or_not_run(came)));
             },
-        ))
+        );
+        Some(work.titled(title))
     }
 
     /// The editor is done; `from` is the folder the panel showed then.
@@ -13781,7 +13801,8 @@ impl App {
         } else {
             return self.update_work();
         };
-        Some(Work::new(
+        let title = format!("{}: {}", job.label, job.name.to_string_lossy());
+        let work = Work::new(
             job,
             move |job, hands| {
                 if fetched {
@@ -13814,7 +13835,8 @@ impl App {
                 let outcome = left.map(|()| or_not_run(result));
                 app.program_ran(&job, not_started.flatten(), outcome);
             },
-        ))
+        );
+        Some(work.titled(title))
     }
 
     /// The program is done; `not_started`: why it did not even begin.
@@ -15120,6 +15142,7 @@ impl App {
             | self.tick_update()
             | self.tick_hints()
             | self.tick_shell()
+            | self.tick_box()
             | self.tick_complete()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -18227,6 +18250,9 @@ impl App {
         self.settle_splash();
         self.term_width = frame.area().width;
         self.term_height = frame.area().height;
+        if self.box_is_open() {
+            return self.draw_box(frame);
+        }
         let now_secs = crate::clock::unix_secs((self.clock)());
         self.drawn_minute = Some(now_secs.div_euclid(60));
         let rows = panel_rows(self.mode, frame.area().height);
@@ -19083,6 +19109,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
+mod box_glue;
 mod cleanup_glue;
 mod complete_glue;
 mod docker_glue;
@@ -20233,71 +20260,16 @@ mod tests {
     }
 
     #[test]
-    fn cancel_pending_actions_drops_every_queued_suspend_action() {
+    fn what_has_no_box_yet_is_refused_and_the_rest_waits_for_one() {
         let (_t, mut app) = fixture();
         queue_every_pending_action(&mut app);
         assert!(app.cancel_pending_actions("GUI cannot do this yet"));
-        assert!(!app.has_pending_edit());
-        assert!(!app.has_pending_shell());
-        assert!(!app.has_pending_run());
+        assert!(app.has_pending_edit());
+        assert!(app.has_pending_shell());
+        assert!(app.has_pending_run());
         assert!(!app.has_pending_master());
         assert_eq!(app.connecting[1], None, "the panel is not left connecting");
         assert_eq!(app.status.as_deref(), Some("GUI cannot do this yet"));
-    }
-
-    #[test]
-    fn cancel_pending_actions_removes_the_downloaded_temp_copies() {
-        let (_t, mut app) = fixture();
-        let edit_dir = tempfile::tempdir().unwrap();
-        let edit_local = edit_dir.path().join("a b.txt");
-        fs::write(&edit_local, "x").unwrap();
-        let edit_path = edit_dir.path().to_path_buf();
-        app.pending_edit = Some(EditJob {
-            argv: vec!["vim".into()],
-            panel: 0,
-            name: "a b.txt".into(),
-            listed: true,
-        });
-        app.waiting_edit = Some(WaitingEdit {
-            ticket: 0,
-            from_viewer: false,
-            job: EditJob {
-                argv: vec!["vim".into()],
-                panel: 0,
-                name: "a b.txt".into(),
-                listed: true,
-            },
-            ctx: RemoteEditCtx {
-                session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
-                    crate::testutil::fail(1, "")
-                })),
-                remote: PathBuf::from("/srv/a b.txt"),
-                copy: crate::remote_ops::EditCopy {
-                    dir: edit_dir,
-                    local: edit_local,
-                    stamp: None,
-                    remote: Vec::new(),
-                },
-            },
-        });
-        let run_dir = tempfile::tempdir().unwrap();
-        let run_path = run_dir.path().to_path_buf();
-        fs::write(run_path.join("한글.txt"), "x").unwrap();
-        app.pending_run = Some(RunJob {
-            plan: assoc::Plan::from(vec![OsString::from("open")]),
-            cwd: app.panels[0].cwd.clone(),
-            mode: assoc::RunMode::Wait,
-            panel: 0,
-            name: "한글.txt".into(),
-            key: "한글.txt".into(),
-            label: "open".into(),
-            temp: Some(run_dir),
-        });
-        assert!(edit_path.exists() && run_path.exists());
-        assert!(app.cancel_pending_actions("no"));
-        assert!(!edit_path.exists(), "the edit copy is gone");
-        assert!(!run_path.exists(), "the run copy is gone");
-        assert!(app.waiting_edit.is_none());
     }
 
     #[test]
@@ -31290,11 +31262,20 @@ mod tests {
         }
 
         #[test]
-        fn a_front_end_that_cannot_suspend_drops_it() {
+        fn a_front_end_that_cannot_suspend_has_a_box_for_it() {
             let (_t, mut app, _f) = setup(&["btop"], false, "");
+            let shown = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&shown);
+            app.shell_start = Arc::new(move |start| {
+                kept.lock().unwrap().push(start.argv);
+                Err("no".into())
+            });
             app.panel_action(Action::SystemMonitor);
-            assert!(app.cancel_pending_actions("no terminal"));
+            assert!(!app.cancel_pending_actions("no terminal"));
+            assert!(app.work_in_a_box());
+            super::shell_tests::until(&mut app, |a| !a.box_is_open());
             assert!(!app.has_pending_monitor());
+            assert_eq!(*shown.lock().unwrap(), [["btop"]]);
         }
     }
 
@@ -45300,7 +45281,9 @@ mod tests {
 
         fn fake_mono() -> Instant {
             static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+            // (ahead of the start of every later test's app)
+            let base = BASE.get_or_init(|| Instant::now() + Duration::from_secs(36_000));
+            *base + Duration::from_millis(NOW_MS.with(Cell::get))
         }
 
         /// Wait until a job's question is waiting, then open it the way a
@@ -53439,6 +53422,8 @@ mod tests {
     #[path = "git_write_tests.rs"]
     mod git_pane_writes;
 
+    #[path = "box_tests.rs"]
+    mod box_tests;
     #[path = "goto_tests.rs"]
     mod goto_path;
     #[path = "hangul_tests.rs"]

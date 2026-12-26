@@ -137,6 +137,7 @@ pub trait Pty: Send {
     /// The folder the shell itself is in now, where the system tells.
     fn folder(&self) -> Option<PathBuf>;
     /// The exit code, once the shell has ended. Does not wait.
+    /// `u32::MAX`: a signal ended it.
     fn ended(&mut self) -> Option<u32>;
     /// Hangs up, and kills after a moment what is still there. Returns at
     /// once.
@@ -237,7 +238,11 @@ impl Shell {
         if self.code.is_none()
             && let Ok(Some(status)) = self.child.try_wait()
         {
-            self.code = Some(status.exit_code());
+            // (portable-pty gives a program that a signal ended the code 1)
+            self.code = Some(match status.signal() {
+                Some(_) => u32::MAX,
+                None => status.exit_code(),
+            });
         }
         self.code
     }

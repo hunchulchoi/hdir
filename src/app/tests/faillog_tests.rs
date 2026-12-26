@@ -251,7 +251,7 @@ fn faillog_c_clears_all_only_after_a_red_question_that_cancels_by_default() {
         failure_log::append(e.cfg.path(), &entry(4, "새 실패", "x")).unwrap();
         press(&mut e.app, KeyCode::Enter);
         settle(&mut e.app);
-        assert_eq!(left(&e), ["새 실패"]);
+        assert_eq!(left(&e), ["새 실패"], "{:?}", e.app.status);
         assert!(screen(&mut e).contains("새 실패"));
     });
 }
@@ -269,7 +269,12 @@ fn faillog_f8_removes_the_entry_under_the_cursor() {
             advance(1000);
             press(&mut e.app, KeyCode::Enter);
             settle(&mut e.app);
-            assert_eq!(left(&e), ["서버 연결 실패", "복사 실패"], "{key:?}");
+            let said = &e.app.status;
+            assert_eq!(
+                left(&e),
+                ["서버 연결 실패", "복사 실패"],
+                "{key:?} {said:?}"
+            );
             assert!(!screen(&mut e).contains("삭제 실패"), "{key:?}");
         }
     });

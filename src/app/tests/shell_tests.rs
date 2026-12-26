@@ -57,13 +57,21 @@ impl Seen {
         String::from_utf8(std::mem::take(&mut *self.sent.lock().unwrap())).unwrap()
     }
 
+    pub(super) fn resize(&self, rows: u16, cols: u16) {
+        self.screen.lock().unwrap().resize(rows, cols);
+    }
+
+    pub(super) fn size(&self) -> (u16, u16) {
+        self.screen.lock().unwrap().size()
+    }
+
     pub(super) fn exits(&self, code: u32) {
         self.code.store(code + 1, Ordering::SeqCst);
     }
 }
 
 /// On screen wherever the file panel is.
-const FILES: &str = "[ UpDir ]";
+pub(super) const FILES: &str = "[ UpDir ]";
 
 pub(super) struct Fake(pub(super) Arc<Seen>);
 

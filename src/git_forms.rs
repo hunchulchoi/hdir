@@ -220,8 +220,8 @@ pub struct CommitForm {
     pub signs: bool,
     /// The key for it that the repository, not the user, chose.
     pub key: Option<String>,
-    /// There is a terminal for the user's editor, and for signing.
-    pub editor: bool,
+    /// There is a terminal where who signs can ask for a passphrase.
+    pub terminal: bool,
     /// Why it is not committed yet; stays until the text changes.
     pub error: Option<String>,
     /// When the last key came.
@@ -242,7 +242,7 @@ impl CommitForm {
             author: None,
             signs: false,
             key: None,
-            editor: false,
+            terminal: false,
             error: None,
             last_ms: now,
         }
@@ -261,11 +261,7 @@ impl CommitForm {
 
     fn step(&mut self, by: usize) {
         let at = FIELDS.iter().position(|f| *f == self.field);
-        let mut at = (at.unwrap_or(0) + by) % FIELDS.len();
-        if FIELDS[at] == Field::Editor && !self.editor {
-            at = (at + by) % FIELDS.len();
-        }
-        self.field = FIELDS[at];
+        self.field = FIELDS[(at.unwrap_or(0) + by) % FIELDS.len()];
     }
 
     /// The next button, or the one before; around at the ends.
@@ -388,7 +384,7 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         crate::tr!("훅: {}", "Hooks: {}", form.hooks.join(", "))
     };
     // (first: the names of the hooks can be long)
-    let info = match (form.signs, form.editor) {
+    let info = match (form.signs, form.terminal) {
         (false, _) => info,
         (true, true) => crate::tr!(
             "서명: 터미널에서 · {info}",
@@ -407,7 +403,7 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     // each has its own rows: none of them pushes another out
     let room = inside.saturating_sub(2);
     let mut notes: Vec<String> = Vec::new();
-    let alone = match form.signs && !form.editor {
+    let alone = match form.signs && !form.terminal {
         true => t(
             "암호를 물을 터미널이 없음: agent나 암호 창을 쓰거나 터미널에서 커밋하세요",
             "No terminal to ask for a passphrase: use an agent or a pin window, or commit in a terminal",
@@ -528,12 +524,14 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         Span::styled(format!("[ {text} ]"), style)
     };
     let gap = || Span::raw(if inside < 40 { " " } else { "  " });
-    let mut buttons = vec![gap(), button(Field::Commit, t("커밋", "Commit"))];
-    if form.editor {
-        buttons.extend([gap(), button(Field::Editor, t("편집기로", "Editor"))]);
-    }
-    buttons.extend([gap(), button(Field::Cancel, t("취소", "Cancel"))]);
-    lines.push(Line::from(buttons));
+    lines.push(Line::from(vec![
+        gap(),
+        button(Field::Commit, t("커밋", "Commit")),
+        gap(),
+        button(Field::Editor, t("편집기로", "Editor")),
+        gap(),
+        button(Field::Cancel, t("취소", "Cancel")),
+    ]));
     // a screen too low for all keeps what the keys go to
     let shown = usize::from(area.height).saturating_sub(2).max(1);
     let on = match form.field {
@@ -655,15 +653,9 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_has_a_button_where_there_is_a_terminal() {
+    fn the_editor_has_a_button() {
         let mut f = form();
-        assert!(!drawn(&mut f, 80, 24).contains("편집기로"));
         f.field = Field::Commit;
-        for want in [Field::Cancel, Field::Commit] {
-            press(&mut f, KeyCode::Right);
-            assert_eq!(f.field(), want);
-        }
-        f.editor = true;
         for want in [Field::Editor, Field::Cancel, Field::Commit] {
             press(&mut f, KeyCode::Right);
             assert_eq!(f.field(), want);
@@ -846,7 +838,7 @@ mod tests {
         let mut f = form();
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
         f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
-        f.editor = true;
+        f.terminal = true;
         f.signs = true;
         typed(&mut f, "제목\n본문의 글");
         f.error = Some("까닭".repeat(60));
@@ -886,10 +878,16 @@ mod tests {
         f.error = None;
         assert!(!drawn(&mut f, 80, 24).contains("agent"));
         // the window: who signs there cannot be asked
-        f.editor = false;
+        f.terminal = false;
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
             let shown = drawn(&mut f, w, h);
-            for want in ["agent", "커밋하세요", "서명: 켬", "본문의 글", "[ 취소 ]"] {
+            for want in [
+                "agent",
+                "커밋하세요",
+                "서명: 켬",
+                "본문의 글",
+                "[ 편집기로 ]",
+            ] {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
             let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
@@ -897,7 +895,7 @@ mod tests {
                 assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
             }
         }
-        f.editor = true;
+        f.terminal = true;
         assert!(!drawn(&mut f, 80, 24).contains("열쇠"));
         f.key = Some(format!("~/{}/work_key", "folder".repeat(20)));
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {

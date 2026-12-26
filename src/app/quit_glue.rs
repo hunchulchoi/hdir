@@ -26,6 +26,8 @@ pub(super) enum BlockId {
     Cron,
     /// A program in the panel shell.
     Shell,
+    /// Work in the window's box (see `box_glue`).
+    Box,
 }
 
 /// One piece of work that quitting would cut short.
@@ -237,6 +239,10 @@ impl App {
         for u in &self.uploads {
             let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
             out.push(row(BlockId::Upload(u.local.clone()), name));
+        }
+        if let Some(title) = self.boxed_program() {
+            let name = t("실행 중인 프로그램", "A running program");
+            out.push(row(BlockId::Box, format!("{name} ({title})")));
         }
         let shells = self.busy_shells();
         if !shells.is_empty() {

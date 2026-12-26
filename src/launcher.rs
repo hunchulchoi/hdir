@@ -342,6 +342,16 @@ pub fn exit_code_of(msg: &str) -> Option<i32> {
         .and_then(|c| c.parse().ok())
 }
 
+/// What [`Launcher::run`] gives for a program that ended with `code` (-1: by
+/// a signal).
+pub(crate) fn told(code: i32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        -1 if cfg!(unix) => Err(killed_msg().to_string()),
+        code => Err(exit_code_msg(code)),
+    }
+}
+
 fn killed_msg() -> &'static str {
     crate::i18n::t("신호로 종료됨", "Killed by a signal")
 }
@@ -554,14 +564,7 @@ impl Launcher for SystemLauncher {
 
     fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
         let status = command(argv, cwd)?.status().map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(match status.code() {
-                Some(c) => exit_code_msg(c),
-                None => killed_msg().to_string(),
-            })
-        }
+        told(status.code().unwrap_or(-1))
     }
 
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {

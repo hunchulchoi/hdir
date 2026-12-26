@@ -84,6 +84,8 @@ where
 /// One piece of it.
 pub(super) struct Work {
     halves: Box<dyn Halves>,
+    /// What it is, for whoever waits for it.
+    title: String,
     /// A Ctrl+C meanwhile is the program's (see
     /// [`crate::term::ChildInterrupts`]).
     holds: bool,
@@ -110,6 +112,7 @@ impl Work {
         };
         Work {
             halves: Box::new(piece),
+            title: String::new(),
             holds: false,
         }
     }
@@ -117,6 +120,23 @@ impl Work {
     pub(super) fn holding_interrupts(mut self) -> Self {
         self.holds = true;
         self
+    }
+
+    pub(super) fn titled(mut self, title: String) -> Self {
+        self.title = title;
+        self
+    }
+
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(super) fn run(&mut self, hands: &Hands) {
+        self.halves.run(hands);
+    }
+
+    pub(super) fn after(self, app: &mut App, left: std::io::Result<()>) {
+        self.halves.after(app, left);
     }
 }
 
@@ -152,10 +172,10 @@ impl App {
         let hands = self.hands();
         let held = work.holds.then(crate::term::ChildInterrupts::hold);
         let left = suspend(&mut || {
-            work.halves.run(&hands);
+            work.run(&hands);
             Ok(())
         });
         drop(held);
-        work.halves.after(self, left.map(drop));
+        work.after(self, left.map(drop));
     }
 }

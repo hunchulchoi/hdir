@@ -132,6 +132,9 @@ impl App {
     /// then may an input method compose it: where a letter is a command, it
     /// would hold the first one back, and nothing on screen would tell.
     pub fn takes_text(&self) -> bool {
+        if self.box_is_open() {
+            return self.box_takes_text();
+        }
         let over_the_boxes = self.leader.is_some()
             || self.cmdline.is_some()
             || self.filter_input.is_some()
