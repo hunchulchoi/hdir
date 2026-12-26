@@ -499,7 +499,10 @@ impl App {
             Kind::Docker => {
                 if let Some(p) = self.docker.as_mut() {
                     match p.log.as_mut() {
-                        Some(log) => follow_view::render(frame, area, log, theme, &hint),
+                        Some(log) => {
+                            log.colours = self.settings.log_colors;
+                            follow_view::render(frame, area, log, theme, &hint);
+                        }
                         None => crate::docker_view::render(frame, area, p, theme, &hint),
                     }
                 }
@@ -507,7 +510,10 @@ impl App {
             Kind::Services => {
                 if let Some(p) = self.services.as_mut() {
                     match p.log.as_mut() {
-                        Some(log) => follow_view::render(frame, area, log, theme, &hint),
+                        Some(log) => {
+                            log.colours = self.settings.log_colors;
+                            follow_view::render(frame, area, log, theme, &hint);
+                        }
                         None => crate::services_view::render(frame, area, p, theme, &hint),
                     }
                 }

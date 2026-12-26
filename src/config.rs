@@ -102,6 +102,9 @@ pub struct Config {
     pub splash: Option<toml::Value>,
     /// `true` (default) or `false`: the box for a key that arrives as Hangul.
     pub hangul_notice: Option<toml::Value>,
+    /// `true` (default) or `false`: colours for the parts of a log line; see
+    /// [`crate::logcolor`]. Read like `confirm_quit`.
+    pub log_colors: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
@@ -797,6 +800,9 @@ pub struct Settings {
     /// The `hangul_notice` setting: say that the Korean input source is on
     /// when a command key arrives as Hangul (default on).
     pub hangul_notice: bool,
+    /// The `log_colors` setting: levels, times, addresses … of a log line in
+    /// their own colours (default on).
+    pub log_colors: bool,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -912,6 +918,18 @@ fn resolve_hangul_notice(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `log_colors` value, read the same way.
+fn resolve_log_colors(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: log_colors는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: log_colors must be true or false, using the default (true)"
+        )),
+    }
+}
+
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     settings_from(dir, read_config(dir))
 }
@@ -1019,6 +1037,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let log_colors = match resolve_log_colors(config.log_colors.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
         Ok(m) => m,
         Err(w) => {
@@ -1089,6 +1114,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         failure_log,
         splash,
         hangul_notice,
+        log_colors,
         restore,
         columns,
         dir_jump,
@@ -1982,6 +2008,20 @@ cmd = "x {}"
             assert!(s.warnings.iter().any(|w| w.contains("restore")), "{bad}");
             assert_eq!(s.icons, IconMode::Nerd, "{bad}: the rest is read");
         }
+    }
+
+    #[test]
+    fn log_colors_default_to_on_are_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(None).log_colors);
+        write_cfg(tmp.path(), "log_colors = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.log_colors && s.warnings.is_empty(), "{:?}", s.warnings);
+        write_cfg(tmp.path(), "log_colors = \"no\"\nicons = \"nerd\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.log_colors);
+        assert_eq!(s.icons, IconMode::Nerd, "the rest is read");
+        assert!(s.warnings.iter().any(|w| w.contains("log_colors")));
     }
 
     #[test]

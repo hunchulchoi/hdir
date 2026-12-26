@@ -98,6 +98,7 @@ pub mod leader;
 pub mod leader_table;
 pub mod loader;
 pub mod locations;
+pub mod logcolor;
 pub mod mark;
 pub mod markdown;
 pub mod menu;

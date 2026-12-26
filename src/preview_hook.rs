@@ -1223,7 +1223,12 @@ cmd = "cat"
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            assert!(live_snapshot().contains(&pid));
+            // (the child may be faster than the thread that notes its pid)
+            let since = Instant::now();
+            while !live_snapshot().contains(&pid) {
+                assert!(since.elapsed() < Duration::from_secs(10), "not registered");
+                std::thread::sleep(Duration::from_millis(2));
+            }
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(worker.join().unwrap(), Err(RunError::Cancelled));
             assert!(!live_snapshot().contains(&pid));

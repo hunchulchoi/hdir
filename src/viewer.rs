@@ -276,6 +276,9 @@ pub struct Viewer {
     /// Lines of the file before the first one shown (a window read around a
     /// far line).
     skipped: usize,
+    /// The parts of a log's lines in their own colours (the `log_colors`
+    /// setting); only a file that is a log by its name has them.
+    pub log_colours: bool,
 }
 
 /// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
@@ -374,6 +377,7 @@ impl Viewer {
             goto: None,
             expect: None,
             skipped: 0,
+            log_colours: true,
         }
     }
 
@@ -941,54 +945,23 @@ fn md_window(
     out
 }
 
-fn window_styled_spans(
-    line: &Line<'static>,
+/// The part of a log's line that shows, its pieces in their colours; `None`
+/// for a line without any (a very long one, too).
+fn log_line(
+    text: &str,
+    colours: &crate::logcolor::Colours,
     start: usize,
     width: usize,
-    pad: Style,
-) -> Vec<ratatui::text::Span<'static>> {
-    use ratatui::text::Span;
-    let mut out: Vec<(String, Style)> = Vec::new();
-    let mut col = 0;
-    let mut used = 0;
-    let mut push = |text: &str, style: Style| {
-        if let Some(last) = out.last_mut().filter(|(_, s)| *s == style) {
-            last.0.push_str(text);
-        } else {
-            out.push((text.to_string(), style));
-        }
-    };
-    for span in &line.spans {
-        let style = span.style;
-        for g in span.content.graphemes(true) {
-            let w = g.width();
-            let end = col + w;
-            if end <= start {
-                col = end;
-                continue;
-            }
-            if col < start {
-                let n = (end - start).min(width - used);
-                push(&" ".repeat(n), style);
-                used += n;
-                col = end;
-                continue;
-            }
-            if used + w > width {
-                break;
-            }
-            push(g, style);
-            used += w;
-            col = end;
-        }
-        if used >= width {
-            break;
-        }
+    base: Style,
+) -> Option<Line<'static>> {
+    let painted = crate::logcolor::Painted::new(text, colours);
+    if painted.is_empty() {
+        return None;
     }
-    if used < width {
-        push(&" ".repeat(width - used), pad);
-    }
-    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
+    let line = painted.line(text, base);
+    Some(Line::from(crate::ui::window_spans(
+        &line, start, width, base,
+    )))
 }
 
 pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str) {
@@ -1016,6 +989,8 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         )
     };
     let mut lines: Vec<Line> = vec![Line::styled(fit_width(&header, w), bar)];
+    let log = v.log_colours && crate::logcolor::is_log_path(&v.path);
+    let colours = log.then(|| crate::logcolor::Colours::new(theme, theme.bg));
 
     match &v.content {
         Content::Text { .. } if v.ndjson.is_some() => {
@@ -1026,11 +1001,18 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
                 match row {
                     JsonRow::Summary(j) if !is_match => {
                         let styled = crate::ndjson::summary_spans(j, base);
-                        let spans = window_styled_spans(&styled, v.hscroll, w, base);
+                        let spans = crate::ui::window_spans(&styled, v.hscroll, w, base);
                         lines.push(Line::from(spans));
                     }
                     JsonRow::Summary(_) | JsonRow::Plain(_) => {
                         let text = &nj.plain[i];
+                        if let Some(line) = (colours.as_ref())
+                            .filter(|_| !is_match)
+                            .and_then(|c| log_line(text, c, v.hscroll, w, base))
+                        {
+                            lines.push(line);
+                            continue;
+                        }
                         let style = if is_match { hl } else { base };
                         lines.push(Line::styled(window(text, v.hscroll, w), style));
                     }
@@ -1072,6 +1054,13 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
             let visible = v.scroll..(v.scroll + v.rows).min(text.len());
             v.line_index.retain(|i, _| visible.contains(i));
             for (i, l) in text.iter().enumerate().skip(v.scroll).take(v.rows) {
+                if let Some(line) = (colours.as_ref())
+                    .filter(|_| v.match_line != Some(i))
+                    .and_then(|c| log_line(l, c, v.hscroll, w, base))
+                {
+                    lines.push(line);
+                    continue;
+                }
                 let style = if v.match_line == Some(i) {
                     Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
                 } else {
@@ -1182,6 +1171,80 @@ mod tests {
 
     fn enter(v: &mut Viewer) {
         v.input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    fn log_file(name: &str, lines: &[&str]) -> Viewer {
+        let mut v = Viewer::loading(PathBuf::from("/tmp").join(name));
+        v.set_preview(Preview::Text {
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            truncated: false,
+        });
+        v
+    }
+
+    /// The colours `piece` has where it first stands under the title.
+    fn colour_of(
+        v: &mut Viewer,
+        piece: &str,
+    ) -> Vec<(ratatui::style::Color, ratatui::style::Color)> {
+        let mut t = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        t.draw(|f| render(f, v, &th(), "q: 닫기")).unwrap();
+        let buf = t.backend().buffer().clone();
+        let rows = draw(v, 60, 6);
+        let y = (1..5).find(|&y| rows[y].contains(piece)).unwrap();
+        let x = rows[y][..rows[y].find(piece).unwrap()].width();
+        let mut all: Vec<_> = (x..x + piece.width())
+            .map(|x| &buf[(x as u16, y as u16)])
+            .map(|c| (c.fg, c.bg))
+            .collect();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn a_log_has_its_parts_coloured_and_other_text_has_not() {
+        use crate::logcolor::{Colours, Part};
+        let lines = ["16:05:09 ERROR no answer", "16:05:10 INFO ok"];
+        let own = Colours::new(&th(), th().bg);
+        let error = [(own.style(Part::Error).fg.unwrap(), th().bg)];
+        let plain = [(th().fg, th().bg)];
+        let mut v = log_file("app.log", &lines);
+        assert_eq!(colour_of(&mut v, "ERROR"), error);
+        assert_eq!(colour_of(&mut v, "no answer"), plain);
+        v.hscroll = 4;
+        assert_eq!(colour_of(&mut v, "ERROR"), error, "moved sideways");
+        assert_eq!(draw(&mut v, 60, 6), {
+            v.log_colours = false;
+            draw(&mut v, 60, 6)
+        });
+        assert_eq!(colour_of(&mut v, "ERROR"), plain, "switched off");
+        let mut v = log_file("app.txt", &lines);
+        assert_eq!(colour_of(&mut v, "ERROR"), plain);
+    }
+
+    #[test]
+    fn the_line_a_search_found_in_a_log_is_marked_whole() {
+        let mut v = log_file("app.log", &["16:05:09 ERROR no answer", "16:05:10 INFO ok"]);
+        typed(&mut v, "/no");
+        v.match_line = Some(0);
+        assert_eq!(
+            colour_of(&mut v, "16:05:09 ERROR no"),
+            [(th().cursor_fg, th().cursor_bg)]
+        );
+    }
+
+    #[test]
+    fn a_log_shows_the_same_text_with_and_without_colours() {
+        let long = format!("ERROR {}끝", "한 12 ".repeat(3000));
+        let odd = "e\u{301} 한글 WARN 👩\u{200d}💻 192.0.2.7 끝 ERROR\u{301} ".repeat(3);
+        let mut v = log_file("app.log", &[&odd, &long, "", "  \"x\"=1 "]);
+        for from in 0..30 {
+            v.hscroll = from;
+            v.log_colours = true;
+            let with = draw(&mut v, 41, 6);
+            v.log_colours = false;
+            assert_eq!(with, draw(&mut v, 41, 6), "{from}");
+        }
     }
 
     #[test]

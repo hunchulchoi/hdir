@@ -15,8 +15,10 @@ pub(super) fn open(dir: &Path) -> App {
 fn open_with(dir: &Path, reader: crate::git_run::Reader) -> App {
     let mut app = app_at(dir);
     app.git_reader = Some(Arc::new(reader));
-    // no test waits for what comes after this time
-    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(3600))));
+    // no test waits for what comes after this time. (Not much longer: on a Mac
+    // the signal to stop can come in the middle of a `fork` of a hook, and what
+    // is born then does not get it and runs on until then.)
+    app.git_writer = Some(Arc::new(Writer::alone(Duration::from_secs(20))));
     screen(&mut app, 120, 24);
     app.panel_action(Action::Git);
     loaded(&mut app);

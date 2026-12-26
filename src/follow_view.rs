@@ -60,6 +60,8 @@ pub struct FollowPane {
     max_hscroll: usize,
     /// The log of a tool window's row, shown inside that window.
     pub inside: bool,
+    /// The parts of a line in their own colours (the `log_colors` setting).
+    pub colours: bool,
 }
 
 impl FollowPane {
@@ -168,6 +170,7 @@ impl FollowPane {
             focused: false,
             max_hscroll: 0,
             inside: false,
+            colours: true,
         }
     }
 
@@ -696,55 +699,6 @@ fn overlay_hits(
     Line::from(out)
 }
 
-fn window_styled_line(
-    line: &Line<'static>,
-    from: usize,
-    width: usize,
-    pad: Style,
-) -> Vec<Span<'static>> {
-    let mut out: Vec<(String, Style)> = Vec::new();
-    let mut col = 0;
-    let mut used = 0;
-    let mut push = |text: &str, style: Style| {
-        if let Some(last) = out.last_mut().filter(|(_, s)| *s == style) {
-            last.0.push_str(text);
-        } else {
-            out.push((text.to_string(), style));
-        }
-    };
-    for span in &line.spans {
-        let style = span.style;
-        for g in span.content.graphemes(true) {
-            let w = g.width();
-            let end = col + w;
-            if end <= from {
-                col = end;
-                continue;
-            }
-            if col < from {
-                let n = (end - from).min(width - used);
-                push(&" ".repeat(n), style);
-                used += n;
-                col = end;
-                continue;
-            }
-            if used + w > width {
-                break;
-            }
-            push(g, style);
-            used += w;
-            col = end;
-        }
-        if used >= width {
-            break;
-        }
-    }
-    if used < width {
-        push(&" ".repeat(width - used), pad);
-    }
-    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
-}
-
 /// Draw the pane in `area` (half the screen or all of it).
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Theme, hint: &str) {
     let area = area.intersection(frame.area());
@@ -797,6 +751,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
     let search_style = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
     let marker_style = base.fg(theme.dir).add_modifier(Modifier::BOLD);
     let current = pane.core.current_match().map(|i| i.wrapping_sub(top));
+    let colours = (pane.colours).then(|| crate::logcolor::Colours::new(theme, theme.preview_bg));
     let mut rows: Vec<Line> = Vec::with_capacity(inner.height.into());
     for (row, line) in visible.iter().enumerate() {
         // parsed once per line (`prime_json`); a line still being written is not
@@ -844,7 +799,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
                     filter_style,
                     search_style,
                 );
-                rows.push(Line::from(window_styled_line(&drawn, from, w, base)));
+                rows.push(Line::from(crate::ui::window_spans(&drawn, from, w, base)));
                 continue;
             }
         }
@@ -862,6 +817,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
             base
         };
         let is_current = current == Some(row);
+        let painted = (colours.as_ref())
+            .filter(|_| line.kind == LineKind::Text)
+            .map(|colours| crate::logcolor::Painted::new(&line.text, colours));
         let style_at = |b: usize| {
             if covers(&search, b) {
                 let s = search_style;
@@ -873,7 +831,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
             } else if covers(&filter, b) {
                 filter_style
             } else {
-                line_style
+                (painted.as_ref())
+                    .and_then(|p| p.at(b))
+                    .unwrap_or(line_style)
             }
         };
         rows.push(Line::from(window(
@@ -897,6 +857,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
+    use ratatui::style::Color;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
@@ -1540,6 +1501,101 @@ mod tests {
         let joined = rows.join("\n");
         assert!(!joined.contains("[JSON]"), "{joined}");
         assert!(joined.contains("\"level\":\"error\""), "{joined}");
+    }
+
+    /// The colours of `piece` where it stands on the screen.
+    fn colour_of(p: &mut FollowPane, w: u16, h: u16, piece: &str) -> Vec<(Color, Color)> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, Rect::new(0, 0, w, h), p, &th(), "hint"))
+            .unwrap();
+        let buf = t.backend().buffer();
+        let (y, row) = rows(buf, w, h)
+            .into_iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, r)| r.contains(piece))
+            .unwrap_or_else(|| panic!("{piece} is not on the screen"));
+        let x = row[..row.find(piece).unwrap()].width();
+        let (mut at, mut all) = (x, Vec::new());
+        while at < x + piece.width() {
+            let c = &buf[(at as u16, y as u16)];
+            all.push((c.fg, c.bg));
+            // (the second half of a wide character has no colour of its own)
+            at += c.symbol().width().max(1);
+        }
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn follow_view_the_parts_of_a_line_have_their_colours() {
+        use crate::logcolor::{Colours, Part};
+        let mut p = pane();
+        feed(
+            &mut p,
+            "16:05:09 ERROR 접속 실패 192.0.2.7 그래서\nplain words\n",
+        );
+        let th = th();
+        let own = Colours::new(&th, th.preview_bg);
+        let of = |part| vec![(own.style(part).fg.unwrap(), th.preview_bg)];
+        let plain = vec![(th.fg, th.preview_bg)];
+        for (piece, want) in [
+            ("16:05:09", of(Part::Time)),
+            ("ERROR", of(Part::Error)),
+            ("접속", plain.clone()),
+            ("실패", of(Part::Error)),
+            ("192.0.2.7", of(Part::Address)),
+            ("그래서", plain.clone()),
+            ("plain words", plain.clone()),
+        ] {
+            assert_eq!(colour_of(&mut p, 60, 8, piece), want, "{piece}");
+        }
+        let coloured = draw(&mut p, 60, 8);
+        p.colours = false;
+        assert_eq!(draw(&mut p, 60, 8), coloured, "the text is the same");
+        for piece in ["16:05:09", "ERROR", "192.0.2.7"] {
+            assert_eq!(
+                colour_of(&mut p, 60, 8, piece),
+                plain,
+                "{piece}: switched off"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_view_a_hit_lies_over_the_colours() {
+        let mut p = pane();
+        feed(&mut p, "16:05:09 ERROR one\n16:05:10 ERROR two\n");
+        assert!(p.core.search("ERR"));
+        let th = th();
+        assert_eq!(
+            colour_of(&mut p, 60, 8, "ERR"),
+            [(th.cursor_fg, th.cursor_bg)]
+        );
+        let own = crate::logcolor::Colours::new(&th, th.preview_bg);
+        let error = own.style(crate::logcolor::Part::Error).fg.unwrap();
+        assert_eq!(colour_of(&mut p, 60, 8, "OR one"), {
+            [(error, th.preview_bg), (th.fg, th.preview_bg)]
+        });
+    }
+
+    #[test]
+    fn follow_view_the_colours_move_with_the_text() {
+        let mut p = pane();
+        feed(
+            &mut p,
+            &format!("한글 {} WARN {}\n", "x".repeat(20), "y".repeat(60)),
+        );
+        let own = crate::logcolor::Colours::new(&th(), th().preview_bg);
+        let warn = own.style(crate::logcolor::Part::Warn).fg.unwrap();
+        for from in [0, 1, 3, 8, 20] {
+            p.core.hscroll = from;
+            assert_eq!(
+                colour_of(&mut p, 50, 6, "WARN"),
+                [(warn, th().preview_bg)],
+                "{from}"
+            );
+        }
     }
 
     fn cell_bgs(p: &mut FollowPane, w: u16, h: u16) -> (Vec<String>, Vec<bool>) {

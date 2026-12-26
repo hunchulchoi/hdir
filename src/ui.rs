@@ -249,6 +249,50 @@ pub fn fit_width(s: &str, width: usize) -> String {
     out
 }
 
+/// `line` from display column `from`, `width` columns wide exactly, its spans
+/// in their own styles. A wide character cut by either edge becomes spaces, so
+/// nothing leaves the box and nothing behind it moves up.
+pub fn window_spans(
+    line: &Line<'static>,
+    from: usize,
+    width: usize,
+    pad: Style,
+) -> Vec<Span<'static>> {
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut push = |text: &str, style: Style| match out.last_mut() {
+        Some((last, own)) if *own == style => last.push_str(text),
+        _ => out.push((text.to_string(), style)),
+    };
+    let (mut col, mut used) = (0, 0);
+    'line: for span in &line.spans {
+        for g in span.content.graphemes(true) {
+            let w = g.width();
+            let end = col + w;
+            if end <= from {
+                col = end;
+                continue;
+            }
+            if col < from {
+                let n = (end - from).min(width - used);
+                push(&" ".repeat(n), span.style);
+                used += n;
+                col = end;
+                continue;
+            }
+            if used + w > width {
+                break 'line;
+            }
+            push(g, span.style);
+            used += w;
+            col = end;
+        }
+    }
+    if used < width {
+        push(&" ".repeat(width - used), pad);
+    }
+    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
+}
+
 /// Keep the tail of `s` within `width` columns, prefixed with `…` when cut.
 /// Never splits a grapheme cluster.
 pub(crate) fn tail_width(s: &str, width: usize) -> String {
@@ -1906,6 +1950,28 @@ mod tests {
 
     fn th() -> Theme {
         crate::theme::builtin("mdir").unwrap()
+    }
+
+    #[test]
+    fn a_wide_letter_cut_by_an_edge_lets_nothing_move_up() {
+        use ratatui::style::Color;
+        let red = Style::default().fg(Color::Red);
+        let line = Line::from(vec![
+            Span::raw("한글"),
+            Span::styled("ab", red),
+            Span::raw("c"),
+        ]);
+        let shown = |from, width| -> String {
+            let spans = window_spans(&line, from, width, Style::default());
+            spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        assert_eq!(shown(0, 9), "한글abc  ");
+        assert_eq!(shown(0, 5), "한글a");
+        assert_eq!(shown(0, 3), "한 ", "`a` does not take the place");
+        assert_eq!(shown(1, 5), " 글ab");
+        assert_eq!(shown(3, 3), " ab");
+        assert_eq!(shown(9, 2), "  ");
+        assert_eq!(shown(0, 0), "");
     }
 
     #[test]

@@ -43,6 +43,7 @@ ab_glyph = { version = "0.2", optional = true }
 # the version ab_glyph uses: the face names of a font collection (see gui/fontset.rs)
 ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network", "user"] }
+tailspin = { version = "7", default-features = false }
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]
