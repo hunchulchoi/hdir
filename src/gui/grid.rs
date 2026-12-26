@@ -58,10 +58,10 @@ pub fn can_draw(px_w: u32, px_h: u32, cell: CellSize) -> bool {
 
 /// `cols` x `rows`, or as many cells as `screen` has room for, with the title
 /// bar and what the system keeps for itself; never less than a usable window.
+/// Wayland does not tell the screen before the window is there: then what an
+/// ordinary large one has, for a file may ask for anything.
 pub fn fitting(cols: u16, rows: u16, cell: CellSize, screen: Option<(u32, u32)>) -> (u16, u16) {
-    let Some((w, h)) = screen else {
-        return (cols, rows);
-    };
+    let (w, h) = screen.unwrap_or((3840, 2160));
     let (most_cols, most_rows) = grid_size(w, h - h / 10, cell);
     (
         cols.min(most_cols).max(MIN_COLS),
@@ -82,11 +82,13 @@ pub enum Zoom {
     Reset,
 }
 
-/// The height after `font`; the same at either end.
-pub fn zoomed(font: u32, zoom: Zoom) -> u32 {
+/// The height after `font` that looks different at this display scale; the
+/// same at either end.
+pub fn zoomed(font: u32, zoom: Zoom, scale_factor: f64) -> u32 {
+    let px = |font| font_px(font, scale_factor);
     let next = match zoom {
-        Zoom::In => FONTS.into_iter().find(|&f| f > font),
-        Zoom::Out => FONTS.into_iter().rev().find(|&f| f < font),
+        Zoom::In => FONTS.into_iter().find(|&f| px(f) > px(font)),
+        Zoom::Out => FONTS.into_iter().rev().find(|&f| px(f) < px(font)),
         Zoom::Reset => Some(FONT),
     };
     next.unwrap_or(font)
@@ -130,17 +132,23 @@ mod tests {
     fn each_step_of_the_letters_is_seen_and_the_ends_stay() {
         let mut font = FONTS[0];
         for next in &FONTS[1..] {
-            assert_eq!(zoomed(font, Zoom::In), *next);
-            assert_eq!(zoomed(*next, Zoom::Out), font);
-            assert!(font_px(*next, 1.0) > font_px(font, 1.0));
-            assert!(font_px(*next, 2.0) > font_px(font, 2.0));
+            for scale in [1.0, 2.0] {
+                assert_eq!(zoomed(font, Zoom::In, scale), *next);
+                assert_eq!(zoomed(*next, Zoom::Out, scale), font);
+            }
             font = *next;
         }
-        assert_eq!(zoomed(font, Zoom::In), font);
-        assert_eq!(zoomed(FONTS[0], Zoom::Out), FONTS[0]);
-        assert_eq!(zoomed(48, Zoom::Reset), FONT);
+        assert_eq!(zoomed(font, Zoom::In, 1.0), font);
+        assert_eq!(zoomed(FONTS[0], Zoom::Out, 1.0), FONTS[0]);
+        assert_eq!(zoomed(48, Zoom::Reset, 1.0), FONT);
         // one from a file that is no step
-        assert_eq!((zoomed(21, Zoom::In), zoomed(21, Zoom::Out)), (22, 20));
+        assert_eq!(
+            (zoomed(21, Zoom::In, 1.0), zoomed(21, Zoom::Out, 1.0)),
+            (22, 20)
+        );
+        // no step that nobody would see: letters have a largest size
+        assert_eq!(zoomed(32, Zoom::In, 3.0), 32);
+        assert_eq!(zoomed(48, Zoom::Out, 3.0), 28);
         // a file may hold each of them
         let may = crate::restore::Window::FONT;
         assert_eq!((*may.start(), *may.end()), (FONTS[0], font));
@@ -149,6 +157,7 @@ mod tests {
     #[test]
     fn a_saved_window_fits_the_screen_there_is() {
         assert_eq!(fitting(130, 40, CELL, None), (130, 40));
+        assert_eq!(fitting(1000, 1000, CELL, None), (384, 97));
         assert_eq!(fitting(130, 40, CELL, Some((2000, 1000))), (130, 40));
         // from a larger display: with room for the title bar
         assert_eq!(fitting(300, 90, CELL, Some((2000, 1000))), (200, 45));

@@ -882,6 +882,12 @@ impl Keymap {
             .map(|(_, a)| *a)
     }
 
+    /// Whether the key does something anywhere.
+    pub fn binds(&self, ev: &KeyEvent) -> bool {
+        let mut all = self.maps.values().flatten();
+        all.any(|(spec, _)| spec.matches(ev))
+    }
+
     /// All keys bound to `action` in `ctx`, in binding order.
     pub fn keys_for(&self, ctx: Context, action: Action) -> Vec<KeySpec> {
         self.maps

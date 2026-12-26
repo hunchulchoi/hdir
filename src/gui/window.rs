@@ -192,6 +192,14 @@ fn zoomed(
     event
 }
 
+/// Whether the user has given a key of the window's own something else to do.
+/// (Never one with Cmd: hdir is not told of that.)
+fn bound(key: &input::GuiKey, mods: input::GuiMods, app: &crate::app::App) -> bool {
+    let events = input::key_events(key, mods, input::KeyState::Pressed);
+    let mut keys = events.iter().filter_map(Event::as_key_press_event);
+    mods.ctrl && keys.any(|k| app.settings.keymap.binds(&k))
+}
+
 /// Tells when the window has had its size for a moment: it has many while it
 /// is dragged, or while it grows to the whole screen.
 #[derive(Default)]
@@ -415,11 +423,11 @@ impl Gui<'_> {
         let (Some(window), Some(terminal)) = (self.window.as_ref(), self.terminal.as_mut()) else {
             return;
         };
-        let (from, to) = (self.font, grid::zoomed(self.font, zoom));
+        let scale = window.scale_factor();
+        let (from, to) = (self.font, grid::zoomed(self.font, zoom, scale));
         let mut said = crate::tr!("글자 크기 {to}", "Letter size {to}");
         if from != to {
             let size = window.inner_size();
-            let scale = window.scale_factor();
             match zoomed(terminal, (from, to), scale, (size.width, size.height)) {
                 Some(event) => {
                     self.font = to;
@@ -599,6 +607,9 @@ impl Gui<'_> {
                         mods,
                         cfg!(target_os = "macos"),
                     )
+                    && !(self.session.app()).is_some_and(|app| {
+                        bound(&winit_keys::gui_key(&event.logical_key), mods, app)
+                    })
                 {
                     self.zoom(zoom);
                     return;
@@ -1153,6 +1164,35 @@ mod tests {
         assert_eq!(t.backend().cell_size(), CellSize { w: 20, h: 40 });
         // but smaller ones always may be had
         assert!(zoomed(&mut t, (40, 36), 1.0, (100, 60)).is_some());
+    }
+
+    #[test]
+    fn a_key_the_user_has_bound_is_not_the_windows() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = crate::app::App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        let ctrl = input::GuiMods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let key = |s: &str| input::GuiKey::Text(s.into());
+        for preset in ["mdir", "vim"] {
+            app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
+            for text in ["+", "=", "-", "0"] {
+                assert!(!bound(&key(text), ctrl, &app), "{preset} {text}");
+            }
+        }
+        let own = "[keys.bind]\nhelp = \"Ctrl+-\"\n";
+        std::fs::write(t.path().join("config.toml"), own).unwrap();
+        app.settings = crate::config::load_settings(Some(t.path()));
+        assert!(
+            app.settings.warnings.is_empty(),
+            "{:?}",
+            app.settings.warnings
+        );
+        assert!(bound(&key("-"), ctrl, &app));
+        assert!(!bound(&key("="), ctrl, &app));
+        // hdir's own `-`, which Cmd is held with on a Mac
+        assert!(!bound(&key("-"), input::GuiMods::default(), &app));
     }
 
     #[test]
