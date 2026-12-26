@@ -2489,6 +2489,7 @@ cmd = "x {}"
             let place = crate::restore::Saved {
                 panels: [None, None],
                 active: 0,
+                window: None,
             };
             crate::places::save_favorites(dir, &Default::default()).unwrap_err();
             crate::frecency::save(dir, &Default::default()).unwrap_err();

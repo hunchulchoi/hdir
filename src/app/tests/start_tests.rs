@@ -80,6 +80,7 @@ fn saved_place(root: &Path) -> Saved {
     Saved {
         panels: [Some(at.clone()), Some(at)],
         active: 1,
+        window: None,
     }
 }
 

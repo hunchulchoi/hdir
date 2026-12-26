@@ -56,19 +56,56 @@ pub fn can_draw(px_w: u32, px_h: u32, cell: CellSize) -> bool {
     matches!(grid_size(px_w, px_h, cell), (1.., 1..))
 }
 
-const BASE_FONT_PX: f64 = 20.0;
+/// `cols` x `rows`, or as many cells as `screen` has room for, with the title
+/// bar and what the system keeps for itself; never less than a usable window.
+/// Wayland does not tell the screen before the window is there: then what an
+/// ordinary large one has, for a file may ask for anything.
+pub fn fitting(cols: u16, rows: u16, cell: CellSize, screen: Option<(u32, u32)>) -> (u16, u16) {
+    let (w, h) = screen.unwrap_or((3840, 2160));
+    let (most_cols, most_rows) = grid_size(w, h - h / 10, cell);
+    (
+        cols.min(most_cols).max(MIN_COLS),
+        rows.min(most_rows).max(MIN_ROWS),
+    )
+}
+
+/// The height of the letters until another is chosen, at a display scale of 1.
+pub const FONT: u32 = 20;
+/// Those to choose from.
+const FONTS: [u32; 13] = [10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48];
+
+/// The keys for larger and smaller letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// The height after `font` that looks different at this display scale; the
+/// same at either end.
+pub fn zoomed(font: u32, zoom: Zoom, scale_factor: f64) -> u32 {
+    let px = |font| font_px(font, scale_factor);
+    let next = match zoom {
+        Zoom::In => FONTS.into_iter().find(|&f| px(f) > px(font)),
+        Zoom::Out => FONTS.into_iter().rev().find(|&f| px(f) < px(font)),
+        Zoom::Reset => Some(FONT),
+    };
+    next.unwrap_or(font)
+}
+
 /// The smallest and the largest font height, whatever the display scale.
 pub const MIN_FONT_PX: u32 = 10;
 const MAX_FONT_PX: u32 = 96;
 
-/// Font height in pixels for a display scale factor (1.0 = 96 dpi).
-pub fn font_px(scale_factor: f64) -> u32 {
+/// Height in pixels of a `font` for a display scale factor (1.0 = 96 dpi).
+pub fn font_px(font: u32, scale_factor: f64) -> u32 {
     let scale = if scale_factor.is_finite() {
         scale_factor
     } else {
         1.0
     };
-    ((BASE_FONT_PX * scale).round() as u32).clamp(MIN_FONT_PX, MAX_FONT_PX)
+    ((f64::from(font) * scale).round() as u32).clamp(MIN_FONT_PX, MAX_FONT_PX)
 }
 
 #[cfg(test)]
@@ -89,6 +126,44 @@ mod tests {
     fn grid_saturates_instead_of_wrapping() {
         let tiny = CellSize { w: 1, h: 1 };
         assert_eq!(grid_size(1_000_000, 70_000, tiny), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn each_step_of_the_letters_is_seen_and_the_ends_stay() {
+        let mut font = FONTS[0];
+        for next in &FONTS[1..] {
+            for scale in [1.0, 2.0] {
+                assert_eq!(zoomed(font, Zoom::In, scale), *next);
+                assert_eq!(zoomed(*next, Zoom::Out, scale), font);
+            }
+            font = *next;
+        }
+        assert_eq!(zoomed(font, Zoom::In, 1.0), font);
+        assert_eq!(zoomed(FONTS[0], Zoom::Out, 1.0), FONTS[0]);
+        assert_eq!(zoomed(48, Zoom::Reset, 1.0), FONT);
+        // one from a file that is no step
+        assert_eq!(
+            (zoomed(21, Zoom::In, 1.0), zoomed(21, Zoom::Out, 1.0)),
+            (22, 20)
+        );
+        // no step that nobody would see: letters have a largest size
+        assert_eq!(zoomed(32, Zoom::In, 3.0), 32);
+        assert_eq!(zoomed(48, Zoom::Out, 3.0), 28);
+        // a file may hold each of them
+        let may = crate::restore::Window::FONT;
+        assert_eq!((*may.start(), *may.end()), (FONTS[0], font));
+    }
+
+    #[test]
+    fn a_saved_window_fits_the_screen_there_is() {
+        assert_eq!(fitting(130, 40, CELL, None), (130, 40));
+        assert_eq!(fitting(1000, 1000, CELL, None), (384, 97));
+        assert_eq!(fitting(130, 40, CELL, Some((2000, 1000))), (130, 40));
+        // from a larger display: with room for the title bar
+        assert_eq!(fitting(300, 90, CELL, Some((2000, 1000))), (200, 45));
+        // no usable window fits
+        assert_eq!(fitting(130, 40, CELL, Some((100, 100))), (40, 10));
+        assert_eq!(fitting(130, 40, CELL, Some((0, 0))), (40, 10));
     }
 
     #[test]
@@ -145,11 +220,12 @@ mod tests {
 
     #[test]
     fn font_px_scales_with_the_display() {
-        assert_eq!(font_px(1.0), 20);
-        assert_eq!(font_px(1.5), 30);
-        assert_eq!(font_px(2.0), 40);
-        assert_eq!(font_px(0.0), 10);
-        assert_eq!(font_px(f64::NAN), 20);
-        assert_eq!(font_px(100.0), 96);
+        assert_eq!(font_px(FONT, 1.0), 20);
+        assert_eq!(font_px(FONT, 1.5), 30);
+        assert_eq!(font_px(FONT, 2.0), 40);
+        assert_eq!(font_px(FONT, 0.0), 10);
+        assert_eq!(font_px(FONT, f64::NAN), 20);
+        assert_eq!(font_px(FONT, 100.0), 96);
+        assert_eq!(font_px(28, 1.5), 42);
     }
 }

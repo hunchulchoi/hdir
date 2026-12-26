@@ -801,7 +801,10 @@ mod tests {
             let font = load_font(tiny_font_advancing(100), how).expect("one pixel");
             let mut s = FontSet::from_fonts(vec![font], vec![], 20).unwrap();
             for scale in [0.1, 1.0, 100.0] {
-                assert!(s.rescale(crate::gui::grid::font_px(scale)).is_some());
+                assert!(
+                    s.rescale(crate::gui::grid::font_px(crate::gui::grid::FONT, scale))
+                        .is_some()
+                );
             }
         }
     }

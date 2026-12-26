@@ -1515,6 +1515,7 @@ fn saves_keep_links_and_copies_keep_permissions() {
     let place = crate::restore::Saved {
         panels: [None, None],
         active: 0,
+        window: None,
     };
     crate::restore::save(&dir, &place).unwrap();
     for name in names {
