@@ -117,6 +117,9 @@ impl App {
         if self.git_takes_keys() {
             return (!self.git_typing()).then_some(Context::Git);
         }
+        if self.shell_takes_keys() {
+            return Some(Context::Shell);
+        }
         self.hint_context()
     }
 
@@ -159,6 +162,23 @@ impl App {
         };
         if self.leader_view() != Some(ctx) {
             return false;
+        }
+        // between the files and the shell, and the leader key itself typed into
+        // the shell: none of the menu's letters can be these
+        match (ctx, key.code) {
+            (Context::Shell, KeyCode::Tab) => {
+                self.leave_shell();
+                return true;
+            }
+            (Context::Shell, KeyCode::Char(c)) if self.shell_prefix(c) => {
+                self.shell_type_prefix(c);
+                return true;
+            }
+            (Context::Panel | Context::Trash, KeyCode::Tab) if self.shell_shown() => {
+                self.toggle_shell();
+                return true;
+            }
+            _ => {}
         }
         let nk = match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => NavKey::Esc,
@@ -252,6 +272,8 @@ impl App {
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.git_command(c)
             }
+            (Context::Shell, Cmd::Letter(c)) => self.shell_command(c),
+            (Context::Shell, Cmd::Action(a)) => self.panel_action(a),
             (Context::Favorites, Cmd::Action(a)) => self.menu_action(a),
             (Context::Aliases, Cmd::Action(a)) => self.alias_action(a),
             (Context::Locations, Cmd::Action(Action::Cancel)) => self.menu = None,

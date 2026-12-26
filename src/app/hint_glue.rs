@@ -40,6 +40,10 @@ impl App {
         if let Some(v) = &self.viewer {
             return v.input.is_none().then_some(Context::Viewer);
         }
+        // no list of keys over the shell: they are all its own
+        if self.shell_takes_keys() {
+            return None;
+        }
         if self.trash_views[self.active].is_some() {
             return Some(Context::Trash);
         }
@@ -94,7 +98,7 @@ impl App {
             return Some(Context::Follow);
         }
         // a tool window has its own keys: no table of the panels'
-        if self.tool_window().is_some() {
+        if self.tool_window().is_some() || self.shell_takes_keys() {
             return None;
         }
         if self.trash_views[self.active].is_some() {
@@ -157,6 +161,7 @@ impl App {
                     .as_ref()
                     .is_some_and(PackagesPane::search_line))
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
+            || self.shell_reads_text()
     }
 
     /// The terminal lost focus or was handed to a program: no modifier is

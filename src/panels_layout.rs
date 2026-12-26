@@ -57,6 +57,7 @@ pub enum PanelMode {
 pub enum OtherView {
     QuickView,
     Follow,
+    Shell,
 }
 
 /// Where the [`OtherView`] is drawn.

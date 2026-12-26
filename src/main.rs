@@ -110,6 +110,9 @@ fn run(
         while let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
+        // likewise: a paste is one piece only while the panel shell is typed
+        // into
+        let _ = term::set_paste(app.wants_paste());
         // keys that were already waiting before this frame was drawn were
         // not answers to it (a paste, a key held down)
         let queued_before_draw = dirty && poll()?;
@@ -124,8 +127,7 @@ fn run(
             dirty = false;
         }
         // a key found by the poll above waits in the filter: no wait for it
-        let waiting =
-            poll()? || (ttyguard::poll(|| event::poll(Duration::from_millis(50)))? && poll()?);
+        let waiting = poll()? || (ttyguard::poll(|| event::poll(app.next_look()))? && poll()?);
         // what was set aside goes to the app first: it keeps the order
         for ev in filter.borrow_mut().take_noise() {
             dirty |= app.handle_event(ev);

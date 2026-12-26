@@ -249,7 +249,7 @@ impl App {
         if self.packages_takes_keys() {
             return !self.packages.as_ref().is_some_and(PackagesPane::typing);
         }
-        !self.git_typing()
+        !self.git_typing() && !self.shell_takes_keys()
     }
 
     /// The box, over everything; at the top while a question is open.

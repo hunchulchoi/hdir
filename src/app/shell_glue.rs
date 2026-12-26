@@ -1,0 +1,703 @@
+//! The shell in a panel's place (HDIR-401, `docs/shell.md`): opening it, going
+//! to it and hiding it, which keys are its own, where it is drawn, and its
+//! end. The program and what it shows are `shellpane`.
+
+use super::*;
+use crate::shellpane::keys;
+use crate::shellpane::pty::{self, Pty};
+use crate::shellpane::screen::Screen;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use std::sync::Mutex;
+
+/// A shell that fails sooner than this keeps its screen: it says why.
+const BRIEF: Duration = Duration::from_secs(1);
+/// How long after a key or output the shell is looked at more often.
+const LIVELY: Duration = Duration::from_millis(300);
+/// How often then, so that what is typed shows at once.
+const SOON: Duration = Duration::from_millis(10);
+/// How often hdir looks around otherwise.
+const LOOK: Duration = Duration::from_millis(50);
+/// Output is drawn at most this often: a flood of it is not read slower.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// What a shell is started with.
+pub(super) struct Start {
+    pub argv: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub set: Vec<(OsString, OsString)>,
+    pub remove: Vec<OsString>,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+type Started = Result<Box<dyn Pty>, String>;
+pub(super) type Starter = dyn Fn(Start) -> Started + Send + Sync;
+
+/// The real start. No test of the app may run the user's own shell.
+pub(super) fn starter() -> Arc<Starter> {
+    if cfg!(test) {
+        return Arc::new(|_| Err("no shell in tests".into()));
+    }
+    Arc::new(
+        |s| match pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols) {
+            Ok(pty) => Ok(Box::new(pty) as Box<dyn Pty>),
+            Err(e) => Err(format!("{e:#}")),
+        },
+    )
+}
+
+enum Stage {
+    /// On a worker: the folder's disk may not answer. What is typed
+    /// meanwhile goes to the shell once it is there.
+    Starting(Receiver<Started>, Vec<u8>),
+    Live(Box<dyn Pty>),
+    /// It failed at once: its last screen.
+    Over(Arc<Mutex<Screen>>),
+}
+
+pub(super) struct ShellPane {
+    stage: Stage,
+    /// The program's name, for the title.
+    name: String,
+    shown: bool,
+    /// The keys go to it (as long as it is shown).
+    focused: bool,
+    full: bool,
+    /// Earlier output is being looked at.
+    back: bool,
+    began: Instant,
+    /// (rows, columns) the program was told.
+    size: (u16, u16),
+    /// Something was typed since the files last had the keys: the lists may
+    /// have changed.
+    typed: bool,
+    /// When a key or output last came.
+    lively: Option<Instant>,
+    /// There is output that is not drawn yet, and when it last was.
+    fresh: bool,
+    drawn: Option<Instant>,
+}
+
+impl ShellPane {
+    fn screen(&self) -> Option<Arc<Mutex<Screen>>> {
+        match &self.stage {
+            Stage::Starting(..) => None,
+            Stage::Live(pty) => Some(pty.screen()),
+            Stage::Over(screen) => Some(Arc::clone(screen)),
+        }
+    }
+
+    /// Do `f` with the screen, if there is one.
+    fn on_screen<R>(&self, f: impl FnOnce(&mut Screen) -> R) -> Option<R> {
+        let screen = self.screen()?;
+        let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
+        Some(f(&mut screen))
+    }
+}
+
+/// Where the shell stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Beside the panel, in a box.
+    Side(Rect),
+    /// The whole screen but its bottom row.
+    Full(Rect),
+}
+
+impl Place {
+    /// What the program draws in.
+    fn inner(self) -> Rect {
+        match self {
+            Place::Side(r) => Block::default().borders(Borders::ALL).inner(r),
+            Place::Full(r) => r,
+        }
+    }
+}
+
+/// `text`, shortened when there is no room for it.
+fn cut(text: &str, room: usize) -> String {
+    if unicode_width::UnicodeWidthStr::width(text) <= room {
+        text.to_string()
+    } else {
+        ui::fit_width(text, room)
+    }
+}
+
+fn is_plain(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
+impl App {
+    /// Is there a shell, shown or hidden?
+    #[cfg(test)]
+    pub(super) fn shell_is_open(&self) -> bool {
+        self.shell_pane.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shell_pane_is_live(&self) -> bool {
+        (self.shell_pane.as_ref()).is_some_and(|p| matches!(p.stage, Stage::Live(_)))
+    }
+
+    /// The other panel's place is the shell's now (where there is one).
+    pub(super) fn shell_shown(&self) -> bool {
+        // (a followed log stands in the same place while it is open)
+        self.follow.is_none() && self.shell_pane.as_ref().is_some_and(|p| p.shown)
+    }
+
+    /// The focus is on the shell. A tool window that stands over it has the
+    /// keys until it closes.
+    pub(super) fn shell_takes_keys(&self) -> bool {
+        self.tool_window().is_none()
+            && self.shell_shown()
+            && self.shell_pane.as_ref().is_some_and(|p| p.focused)
+    }
+
+    /// The next key goes to the shell: nothing is over it.
+    fn shell_is_typed_into(&self) -> bool {
+        self.leader.is_none()
+            && self.leader_view() == Some(Context::Shell)
+            && !self.quit_block.is_open()
+            && !self.fail_box_visible()
+    }
+
+    /// The shell is typed into, as far as the form of a key goes.
+    pub(super) fn shell_reads_text(&self) -> bool {
+        self.leader_view() == Some(Context::Shell)
+    }
+
+    /// It covers the panels: asked for, or no room beside one.
+    pub(super) fn shell_full(&self) -> bool {
+        (self.shell_pane.as_ref())
+            .is_some_and(|p| p.shown && p.focused && (p.full || self.no_side()))
+    }
+
+    fn shell_place(&self, area: Rect) -> Option<Place> {
+        if !self.shell_shown() {
+            None
+        } else if self.shell_full() {
+            Some(Place::Full(Rect {
+                height: area.height.saturating_sub(1),
+                ..area
+            }))
+        } else if self.no_side() {
+            // the files have the one place there is
+            None
+        } else {
+            Some(Place::Side(ui::follow_area(self.mode, area, self.active)))
+        }
+    }
+
+    /// `\ ;`: open the shell, go to it, or (from it) hide it. Hidden it goes
+    /// on, and comes back as it was.
+    pub(super) fn toggle_shell(&mut self) {
+        let from_it = self.shell_takes_keys();
+        match self.shell_pane.as_mut() {
+            Some(p) if from_it => {
+                p.shown = false;
+                self.leave_shell();
+            }
+            Some(_) => self.focus_shell(),
+            None => self.open_shell_pane(),
+        }
+    }
+
+    /// Show the shell, with the keys.
+    pub(super) fn focus_shell(&mut self) {
+        if let Some(p) = self.shell_pane.as_mut() {
+            p.shown = true;
+            p.focused = true;
+            // one thing stands in that place
+            self.follow = None;
+        }
+    }
+
+    /// The keys go to the files; the shell stays beside them.
+    pub(super) fn leave_shell(&mut self) {
+        let Some(p) = self.shell_pane.as_mut() else {
+            return;
+        };
+        p.focused = false;
+        p.full = false;
+        if std::mem::take(&mut p.typed) {
+            self.read_after_shell();
+        }
+    }
+
+    /// The lists and the Git marks, as after a shell on the whole terminal.
+    fn read_after_shell(&mut self) {
+        self.reload_git();
+        self.reload_both();
+    }
+
+    /// Tab on the file panel, with the shell beside it.
+    pub(super) fn shell_focus_key(&mut self, key: &KeyEvent) -> bool {
+        let beside = self.shell_shown() && !self.no_side() && !self.shell_takes_keys();
+        let ctx = if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        };
+        let goes = beside && self.settings.keymap.lookup(ctx, key) == Some(Action::SwitchPanel);
+        if goes {
+            self.focus_shell();
+        }
+        goes
+    }
+
+    fn open_shell_pane(&mut self) {
+        let t = crate::i18n::t;
+        let panel = self.active_panel();
+        let refused = if self.trash_views[self.active].is_some() {
+            Some(t(
+                "휴지통에서는 셸을 열 수 없음",
+                "Cannot open a shell in the trash",
+            ))
+        } else if self.batch_login {
+            Some(t(
+                "창 버전의 패널 셸은 아직 없음 (HDIR-407)",
+                "No panel shell in the window version yet (HDIR-407)",
+            ))
+        } else if cfg!(windows) && !cfg!(test) {
+            Some(t(
+                "Windows의 패널 셸은 아직 없음 (HDIR-408): \\ !로 여세요",
+                "No panel shell on Windows yet (HDIR-408): use \\ !",
+            ))
+        } else if panel.location.session().is_some() {
+            Some(t(
+                "서버의 패널 셸은 아직 없음 (HDIR-406): \\ !로 여세요",
+                "No panel shell on a server yet (HDIR-406): use \\ !",
+            ))
+        } else if panel.location.is_archive() || panel.location.is_list() {
+            Some(t(
+                "여기에서는 셸을 열 수 없음: 폴더에서 여세요",
+                "Cannot open a shell here: open it in a folder",
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            self.status = Some(why.into());
+            return;
+        }
+        let cwd = panel.cwd.clone();
+        if let Err(why) = crate::platform::plain_only(&cwd) {
+            self.status = Some(why);
+            return;
+        }
+        let argv = crate::subshell::local_argv(&self.shell_path, launcher::TargetOs::current());
+        let names = std::env::vars_os().map(|(name, _)| name);
+        let (set, remove) = pty::shell_env(names, self.truecolor);
+        let name = Path::new(&self.shell_path).file_name();
+        let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let (tx, rx) = mpsc::channel();
+        self.shell_pane = Some(ShellPane {
+            stage: Stage::Starting(rx, Vec::new()),
+            name: crate::compare_view::sanitize(&name),
+            shown: true,
+            focused: true,
+            full: false,
+            back: false,
+            typed: false,
+            began: (self.mono)(),
+            size: (0, 0),
+            lively: None,
+            fresh: false,
+            drawn: None,
+        });
+        self.follow = None;
+        // the size it will be drawn in: a prompt drawn for another one would
+        // be drawn twice
+        let area = Rect::new(0, 0, self.term_width, self.term_height);
+        let inner = self.shell_place(area).map_or(area, Place::inner);
+        let (rows, cols) = (inner.height, inner.width);
+        if let Some(p) = self.shell_pane.as_mut() {
+            p.size = (rows, cols);
+        }
+        let start = Arc::clone(&self.shell_start);
+        let what = Start {
+            argv,
+            cwd,
+            set,
+            remove,
+            rows,
+            cols,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("shell-start".into())
+            // (nobody waits any more: the shell is dropped, which ends it)
+            .spawn(move || drop(tx.send(start(what))));
+        if let Err(e) = spawned {
+            self.shell_failed(&e.to_string());
+        }
+    }
+
+    fn shell_failed(&mut self, why: &str) {
+        self.shell_pane = None;
+        let program = self.shell_path.to_string_lossy().into_owned();
+        self.status = Some(crate::tr!(
+            "오류: {program}: {why}",
+            "Error: {program}: {why}"
+        ));
+        self.tell_not_started(&program, why);
+    }
+
+    /// Follow the shell; true when the screen changed.
+    pub(super) fn tick_shell(&mut self) -> bool {
+        let now = (self.mono)();
+        let Some(p) = self.shell_pane.as_mut() else {
+            return false;
+        };
+        match &mut p.stage {
+            Stage::Starting(rx, early) => {
+                let started = match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(mpsc::TryRecvError::Disconnected) => Err(crate::i18n::t(
+                        "셸을 시작하는 작업이 끝나지 못함",
+                        "starting the shell broke off",
+                    )
+                    .to_string()),
+                    Ok(started) => started,
+                };
+                match started {
+                    Ok(mut pty) => {
+                        pty.send(early);
+                        p.stage = Stage::Live(pty);
+                        p.began = now;
+                        p.lively = Some(now);
+                    }
+                    Err(why) => self.shell_failed(&why),
+                }
+                true
+            }
+            Stage::Live(pty) => {
+                if pty.take_changed() {
+                    p.fresh = true;
+                    p.lively = Some(now);
+                }
+                let Some(code) = pty.ended() else {
+                    let due = p.fresh
+                        && p.shown
+                        && (p.drawn).is_none_or(|at| now.saturating_duration_since(at) >= FRAME);
+                    if due {
+                        p.fresh = false;
+                        p.drawn = Some(now);
+                    }
+                    return due;
+                };
+                if code != 0 && now.saturating_duration_since(p.began) < BRIEF {
+                    p.stage = Stage::Over(pty.screen());
+                    p.shown = true;
+                    p.focused = true;
+                    self.status = Some(crate::tr!(
+                        "셸이 바로 끝남 (종료 코드 {code}) · 아무 키나 누르면 닫힘",
+                        "The shell ended at once (exit code {code}) · any key closes it"
+                    ));
+                } else {
+                    self.shell_pane = None;
+                    self.read_after_shell();
+                }
+                true
+            }
+            Stage::Over(_) => false,
+        }
+    }
+
+    /// How long the main loop may wait for a key: the shell's answer to one
+    /// is to show at once, and nothing is spent while it is quiet.
+    pub fn next_look(&self) -> Duration {
+        let now = (self.mono)();
+        let lively = self.shell_pane.as_ref().is_some_and(|p| {
+            p.shown
+                && (p.fresh
+                    || (p.lively).is_some_and(|at| now.saturating_duration_since(at) < LIVELY))
+        });
+        if lively { SOON } else { LOOK }
+    }
+
+    /// The terminal is to hand a paste over in one piece: only while the
+    /// shell is typed into. Elsewhere hdir reads it as keys, as ever.
+    pub fn wants_paste(&self) -> bool {
+        self.shell_is_typed_into()
+    }
+
+    pub(super) fn shell_paste(&mut self, text: &str) -> bool {
+        if !self.shell_is_typed_into() {
+            return false;
+        }
+        let bracketed = (self.shell_pane.as_ref())
+            .and_then(|p| p.on_screen(|s| s.bracketed_paste()))
+            .unwrap_or(false);
+        self.shell_send(&keys::paste(text, bracketed));
+        true
+    }
+
+    /// Is `c` the key hdir keeps? With the menu turned off it is still `\`,
+    /// or there would be no way back.
+    pub(super) fn shell_prefix(&self, c: char) -> bool {
+        let keys = &self.settings.leader.keys;
+        if keys.is_empty() {
+            crate::leader::DEFAULT_KEYS.contains(&c)
+        } else {
+            keys.contains(&c)
+        }
+    }
+
+    /// A key while the shell has them.
+    pub(super) fn handle_shell_key(&mut self, key: KeyEvent) {
+        let Some(p) = self.shell_pane.as_mut() else {
+            return;
+        };
+        self.status = None;
+        if matches!(p.stage, Stage::Over(_)) {
+            self.shell_pane = None;
+            return;
+        }
+        // one that came along with others is pasted text, not a command
+        if let KeyCode::Char(c) = key.code
+            && is_plain(&key)
+            && !self.burst
+            && self.shell_prefix(c)
+        {
+            self.leader = Some((Context::Shell, crate::leader::Nav::default()));
+            return;
+        }
+        if self.shell_looks_back(&key) {
+            return;
+        }
+        let arrows = (self.shell_pane.as_ref())
+            .and_then(|p| p.on_screen(|s| s.application_cursor()))
+            .unwrap_or(false);
+        if let Some(bytes) = keys::encode(&key, arrows) {
+            self.shell_send(&bytes);
+        }
+    }
+
+    /// The keys that move in earlier output. Any other ends it and is typed.
+    fn shell_looks_back(&mut self, key: &KeyEvent) -> bool {
+        let Some(p) = self.shell_pane.as_mut().filter(|p| p.back) else {
+            return false;
+        };
+        let page = usize::from(p.size.0.saturating_sub(1).max(1));
+        let ends = matches!(key.code, KeyCode::Esc | KeyCode::Char('q'));
+        let moved = p.on_screen(|s| {
+            match key.code {
+                KeyCode::Up => s.scroll_up(1),
+                KeyCode::Down => s.scroll_down(1),
+                KeyCode::PageUp => s.scroll_up(page),
+                KeyCode::PageDown => s.scroll_down(page),
+                KeyCode::Home => s.scroll_up(usize::MAX),
+                KeyCode::End => s.scroll_to_end(),
+                _ => {
+                    s.scroll_to_end();
+                    return false;
+                }
+            }
+            true
+        });
+        let moved = moved.unwrap_or(false);
+        p.back = moved;
+        moved || ends
+    }
+
+    /// The leader key pressed twice: once for the shell. `₩` is the
+    /// backslash key of a Korean keyboard.
+    pub(super) fn shell_type_prefix(&mut self, c: char) {
+        let c = if c == '₩' { '\\' } else { c };
+        self.shell_send(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    fn shell_send(&mut self, bytes: &[u8]) {
+        let now = (self.mono)();
+        let Some(p) = self.shell_pane.as_mut() else {
+            return;
+        };
+        p.lively = Some(now);
+        p.typed = true;
+        p.back = false;
+        p.on_screen(Screen::scroll_to_end);
+        let taken = match &mut p.stage {
+            Stage::Starting(_, early) => {
+                let room = early.len() + bytes.len() <= pty::MAX_QUEUED;
+                if room {
+                    early.extend_from_slice(bytes);
+                }
+                room
+            }
+            Stage::Live(pty) => pty.send(bytes),
+            Stage::Over(_) => true,
+        };
+        if !taken {
+            self.status = Some(
+                crate::i18n::t(
+                    "셸이 입력을 받지 않아 보내지 못함",
+                    "Not sent: the shell takes no input",
+                )
+                .into(),
+            );
+        }
+    }
+
+    /// A letter of the shell's menu.
+    pub(super) fn shell_command(&mut self, letter: char) {
+        match letter {
+            ';' => self.toggle_shell(),
+            'z' => {
+                if let Some(p) = self.shell_pane.as_mut() {
+                    p.full = !p.full;
+                }
+            }
+            '[' => {
+                if let Some(p) = self.shell_pane.as_mut() {
+                    p.back = true;
+                }
+            }
+            'q' if self.shell_busy() => {
+                self.dialog = Some((
+                    Dialog::danger_choice(
+                        crate::i18n::t("셸 끝내기", "End the shell"),
+                        vec![
+                            crate::i18n::t(
+                                "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
+                                "A program is running in the shell. End it too?",
+                            )
+                            .to_string(),
+                        ],
+                        crate::i18n::t("끝내기", "End"),
+                        crate::i18n::t("취소", "Cancel"),
+                    ),
+                    PendingAction::EndShell,
+                ));
+            }
+            'q' => self.end_shell(),
+            _ => {}
+        }
+    }
+
+    /// Something runs in the shell that ending it would cut short.
+    pub(super) fn shell_busy(&self) -> bool {
+        match self.shell_pane.as_ref().map(|p| &p.stage) {
+            Some(Stage::Live(pty)) => pty.busy(),
+            _ => false,
+        }
+    }
+
+    /// End the shell and what runs in it, and give its place back.
+    pub(super) fn end_shell(&mut self) {
+        if let Some(p) = self.shell_pane.take()
+            && let Stage::Live(mut pty) = p.stage
+        {
+            pty.end();
+            // hdir may be about to leave: see `finish_shells`
+            self.shells_ending.push(pty);
+        }
+    }
+
+    /// Before hdir leaves: what ignores the hangup is killed by a thread a
+    /// moment later, which has to get there.
+    pub(super) fn finish_shells(&mut self) {
+        self.end_shell();
+        for mut pty in self.shells_ending.drain(..) {
+            pty.finish();
+        }
+    }
+
+    /// Draw the shell where it stands; `area` is the whole screen. A size it
+    /// was not told yet is told first.
+    pub(super) fn draw_shell(&mut self, frame: &mut Frame, area: Rect, said: Option<&str>) {
+        let typed = self.shell_is_typed_into();
+        let Some(place) = self.shell_place(area) else {
+            return;
+        };
+        let lead = self.settings.leader.keys.first().copied().unwrap_or('\\');
+        let theme = self.theme.clone();
+        let Some(p) = self.shell_pane.as_mut() else {
+            return;
+        };
+        let inner = place.inner();
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let size = (inner.height, inner.width);
+        if size != p.size {
+            p.size = size;
+            if let Stage::Live(pty) = &mut p.stage {
+                pty.resize(size.0, size.1);
+            }
+        }
+        let keys = if p.back {
+            crate::i18n::t("↑↓ PgUp PgDn · Esc 끝", "↑↓ PgUp PgDn · Esc ends").to_string()
+        } else {
+            match (place, p.focused) {
+                (Place::Full(_), _) if p.full => crate::tr!(
+                    "{lead} z 되돌리기 · {lead} Tab 파일 · {lead}{lead} = {lead}",
+                    "{lead} z back · {lead} Tab files · {lead}{lead} = {lead}"
+                ),
+                (Place::Full(_), _) => crate::tr!(
+                    "{lead} Tab 파일 · {lead} ; 숨기기 · {lead}{lead} = {lead}",
+                    "{lead} Tab files · {lead} ; hide · {lead}{lead} = {lead}"
+                ),
+                (Place::Side(_), true) => crate::tr!(
+                    "{lead} Tab 파일 · {lead} z 전체 화면",
+                    "{lead} Tab files · {lead} z full screen"
+                ),
+                (Place::Side(_), false) => {
+                    crate::i18n::t("Tab 셸로", "Tab to the shell").to_string()
+                }
+            }
+        };
+        match place {
+            Place::Side(rect) => {
+                let mut border = Style::default().bg(theme.preview_bg);
+                border = if p.focused {
+                    border.fg(theme.border_active).add_modifier(Modifier::BOLD)
+                } else {
+                    border.fg(theme.border)
+                };
+                let room = usize::from(rect.width).saturating_sub(2);
+                let title = format!(" {}: {} ", crate::i18n::t("셸", "Shell"), p.name);
+                let foot = format!(" {keys} ");
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border)
+                    .title(cut(&title, room))
+                    .title_bottom(cut(&foot, room));
+                frame.render_widget(block, rect);
+            }
+            Place::Full(rect) => {
+                let row = Rect {
+                    y: rect.y + rect.height,
+                    height: 1,
+                    ..rect
+                };
+                let text = match said {
+                    Some(said) => format!(" {said} · {keys}"),
+                    None => format!(" {}: {} · {keys}", crate::i18n::t("셸", "Shell"), p.name),
+                };
+                let style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+                let text = ui::fit_width(&text, usize::from(row.width));
+                frame.render_widget(Paragraph::new(text).style(style), row);
+            }
+        }
+        let cursor = p.on_screen(|s| {
+            s.draw(frame.buffer_mut(), inner);
+            s.cursor(inner)
+        });
+        match cursor {
+            Some(Some(at)) if typed => frame.set_cursor_position(at),
+            Some(_) => {}
+            None => {
+                let text = crate::i18n::t(" 셸을 여는 중…", " Starting the shell…");
+                frame.render_widget(Paragraph::new(text), inner);
+            }
+        }
+    }
+
+    /// The name for the path row of the half it covers.
+    pub(super) fn shell_name(&self) -> String {
+        (self.shell_pane.as_ref()).map_or_else(String::new, |p| p.name.clone())
+    }
+}

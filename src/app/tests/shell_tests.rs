@@ -1,0 +1,668 @@
+//! HDIR-401..405: the shell in a panel's place. The program here is a
+//! stand-in that only notes what it is given: no shell is started.
+
+use super::job_window::{advance, fake_mono};
+use super::*;
+use crate::i18n::{Lang, with_lang};
+use crate::shellpane::pty::Pty;
+use crate::shellpane::screen::Screen;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+/// What the stand-in was given and what it says; shared with the test.
+struct Seen {
+    sent: Mutex<Vec<u8>>,
+    sizes: Mutex<Vec<(u16, u16)>>,
+    screen: Arc<Mutex<Screen>>,
+    changed: AtomicBool,
+    busy: AtomicBool,
+    /// The exit code plus one; 0 = it runs.
+    code: AtomicU32,
+    ended: AtomicUsize,
+    finished: AtomicUsize,
+    full: AtomicBool,
+}
+
+impl Seen {
+    fn new() -> Arc<Seen> {
+        Arc::new(Seen {
+            sent: Mutex::default(),
+            sizes: Mutex::default(),
+            screen: Arc::new(Mutex::new(Screen::new(10, 40))),
+            changed: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            code: AtomicU32::new(0),
+            ended: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+        })
+    }
+
+    /// The program writes this.
+    fn says(&self, text: &str) {
+        self.screen.lock().unwrap().process(text.as_bytes());
+        self.changed.store(true, Ordering::SeqCst);
+    }
+
+    fn take_sent(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.sent.lock().unwrap())).unwrap()
+    }
+
+    fn exits(&self, code: u32) {
+        self.code.store(code + 1, Ordering::SeqCst);
+    }
+}
+
+/// On screen wherever the file panel is.
+const FILES: &str = "[ UpDir ]";
+
+struct Fake(Arc<Seen>);
+
+impl Pty for Fake {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        if self.0.full.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.0.sent.lock().unwrap().extend_from_slice(bytes);
+        true
+    }
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.0.sizes.lock().unwrap().push((rows, cols));
+        self.0.screen.lock().unwrap().resize(rows, cols);
+    }
+    fn screen(&self) -> Arc<Mutex<Screen>> {
+        Arc::clone(&self.0.screen)
+    }
+    fn take_changed(&self) -> bool {
+        self.0.changed.swap(false, Ordering::SeqCst)
+    }
+    fn busy(&self) -> bool {
+        self.0.busy.load(Ordering::SeqCst)
+    }
+    fn ended(&mut self) -> Option<u32> {
+        self.0.code.load(Ordering::SeqCst).checked_sub(1)
+    }
+    fn end(&mut self) {
+        self.0.ended.fetch_add(1, Ordering::SeqCst);
+        self.0.exits(129);
+    }
+    fn finish(&mut self) {
+        self.0.finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// An app of `w` by `h` whose shell is `Seen`; the starts are kept.
+#[allow(clippy::type_complexity)]
+fn app_of(w: u16, h: u16) -> (TempDir, App, Arc<Seen>, Arc<Mutex<Vec<shell_glue::Start>>>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (left, right) = (tmp.path().join("left"), tmp.path().join("right"));
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    fs::write(left.join("a.txt"), "A").unwrap();
+    let mut app = App::with_trash(left, right, Arc::new(FakeTrash::new()));
+    app.mono = fake_mono;
+    app.ask_guard = Duration::ZERO;
+    app.shell_path = "/bin/zsh".into();
+    let seen = Seen::new();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let (s, k) = (Arc::clone(&seen), Arc::clone(&starts));
+    app.shell_start = Arc::new(move |start| {
+        let screen = &mut s.screen.lock().unwrap();
+        screen.resize(start.rows, start.cols);
+        k.lock().unwrap().push(start);
+        Ok(Box::new(Fake(Arc::clone(&s))) as Box<dyn Pty>)
+    });
+    draw_text(&mut app, w, h);
+    (tmp, app, seen, starts)
+}
+
+fn open(app: &mut App) {
+    keys(app, "\\;");
+    until(app, |a| a.shell_pane_is_live());
+}
+
+fn until(app: &mut App, ok: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        assert!(start.elapsed().as_secs() < 30, "it did not come to that");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn ctrl(app: &mut App, c: char) {
+    app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn it_opens_in_the_other_panels_place_with_the_panels_folder() {
+    let (tmp, mut app, seen, starts) = app_of(120, 30);
+    open(&mut app);
+    let starts = starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    let left = tmp.path().join("left").canonicalize().unwrap();
+    assert_eq!(starts[0].cwd.canonicalize().unwrap(), left);
+    assert_eq!(starts[0].argv[0], "/bin/zsh");
+    assert!(starts[0].set.iter().any(|(k, _)| k == "TERM"));
+    seen.says("$ hello");
+    app.tick();
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains("$ hello") && shot.contains(FILES), "{shot}");
+    assert!(shot.contains("zsh"), "{shot}");
+    // the half beside the active panel, inside its box
+    let line = shot.lines().find(|l| l.contains("$ hello")).unwrap();
+    assert!(line.contains("│$ hello"), "{line}");
+    // the program is told the size it is drawn in
+    let size = seen.sizes.lock().unwrap().last().copied();
+    let given = size.unwrap_or((starts[0].rows, starts[0].cols));
+    assert_eq!(given.1, 58);
+}
+
+#[test]
+fn every_key_but_the_leader_is_the_shells() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "q:d ");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::F(10));
+    press(&mut app, KeyCode::F(8));
+    ctrl(&mut app, 'c');
+    press(&mut app, KeyCode::Up);
+    assert_eq!(
+        seen.take_sent(),
+        "q:d \r\x1b\t\x1b[21~\x1b[19~\x03\x1b[A",
+        "in this order, and nothing else"
+    );
+    assert!(app.running && app.dialog.is_none() && app.cmdline.is_none());
+    // the arrows as the program wants them
+    seen.says("\x1b[?1h");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(seen.take_sent(), "\x1bOA");
+}
+
+#[test]
+fn the_leader_twice_types_a_backslash_and_with_tab_goes_to_the_files() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\\\");
+    assert_eq!(seen.take_sent(), "\\");
+    keys(&mut app, "₩₩");
+    assert_eq!(seen.take_sent(), "\\");
+    assert!(app.leader.is_none());
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(seen.take_sent(), "");
+    // the files have the keys, the shell still stands beside them
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), "");
+    seen.says("still here");
+    app.tick();
+    assert!(draw_text(&mut app, 120, 30).contains("still here"));
+    // and back, by the leader or by Tab alone
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "x");
+    assert_eq!(seen.take_sent(), "x");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "y");
+    assert_eq!(seen.take_sent(), "y");
+}
+
+#[test]
+fn hidden_it_lives_on_and_comes_back_as_it_was() {
+    let (_tmp, mut app, seen, starts) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\;");
+    assert!(!draw_text(&mut app, 120, 30).contains("zsh"));
+    seen.says("while hidden");
+    app.tick();
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), "");
+    keys(&mut app, "\\;");
+    assert!(draw_text(&mut app, 120, 30).contains("while hidden"));
+    keys(&mut app, "z");
+    assert_eq!(seen.take_sent(), "z");
+    assert_eq!(starts.lock().unwrap().len(), 1, "the same shell");
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn full_screen_and_back() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\z");
+    seen.says("wide");
+    app.tick();
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains("wide") && !shot.contains(FILES), "{shot}");
+    // all but the bottom row, which says how to get back
+    assert_eq!(seen.sizes.lock().unwrap().last(), Some(&(29, 120)));
+    assert!(shot.lines().last().unwrap().contains("\\ z"), "{shot}");
+    keys(&mut app, "\\z");
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains(FILES), "{shot}");
+    assert_eq!(seen.sizes.lock().unwrap().last().unwrap().1, 58);
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn a_narrow_window_shows_the_shell_or_the_files() {
+    let (_tmp, mut app, seen, _) = app_of(60, 20);
+    open(&mut app);
+    seen.says("narrow");
+    app.tick();
+    let shot = draw_text(&mut app, 60, 20);
+    assert!(shot.contains("narrow") && !shot.contains(FILES), "{shot}");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    let shot = draw_text(&mut app, 60, 20);
+    assert!(!shot.contains("narrow") && shot.contains(FILES), "{shot}");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    assert!(draw_text(&mut app, 60, 20).contains("narrow"));
+}
+
+#[test]
+fn hangul_goes_to_the_shell_without_a_warning() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    app.settings.hangul_notice = true;
+    open(&mut app);
+    keys(&mut app, "ㅁ한글");
+    assert_eq!(seen.take_sent(), "ㅁ한글");
+    assert!(app.hangul_notice.is_none());
+}
+
+#[test]
+fn typed_ahead_of_the_start_is_not_lost() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    let (go, wait) = mpsc::channel::<()>();
+    let (s, wait) = (Arc::clone(&seen), Mutex::new(wait));
+    app.shell_start = Arc::new(move |_| {
+        wait.lock().unwrap().recv().unwrap();
+        Ok(Box::new(Fake(Arc::clone(&s))) as Box<dyn Pty>)
+    });
+    keys(&mut app, "\\;ls");
+    press(&mut app, KeyCode::Enter);
+    go.send(()).unwrap();
+    until(&mut app, |a| a.shell_pane_is_live());
+    assert_eq!(seen.take_sent(), "ls\r");
+}
+
+#[test]
+fn a_paste_is_one_piece_and_asked_for_only_while_the_shell_is_typed_into() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    assert!(!app.wants_paste());
+    // (a paste that comes all the same is nobody's)
+    app.handle_event(Event::Paste("rm x\n".into()));
+    open(&mut app);
+    assert!(app.wants_paste());
+    app.handle_event(Event::Paste("a\\*.rs\nb".into()));
+    assert_eq!(seen.take_sent(), "a\\*.rs\rb");
+    seen.says("\x1b[?2004h");
+    app.handle_event(Event::Paste("a\x1b[201~\nb".into()));
+    assert_eq!(seen.take_sent(), "\x1b[200~a[201~\nb\x1b[201~");
+    // not while the menu, or anything else, has the keys
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(!app.wants_paste());
+    app.handle_event(Event::Paste("x".into()));
+    press(&mut app, KeyCode::Tab);
+    assert!(!app.wants_paste());
+    app.handle_event(Event::Paste("x".into()));
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn a_backslash_that_came_with_many_keys_is_text() {
+    // a terminal that knows no bracketed paste types it all at once
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    app.burst = true;
+    keys(&mut app, "find . -name \\*.rs");
+    app.burst = false;
+    assert_eq!(seen.take_sent(), "find . -name \\*.rs");
+    assert!(app.leader.is_none());
+}
+
+#[test]
+fn when_the_shell_ends_the_files_are_back() {
+    let (_tmp, mut app, seen, starts) = app_of(120, 30);
+    open(&mut app);
+    advance(5000);
+    seen.exits(3);
+    app.tick();
+    assert!(!draw_text(&mut app, 120, 30).contains("zsh"));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), "");
+    // opened again it is a new one
+    seen.code.store(0, Ordering::SeqCst);
+    open(&mut app);
+    assert_eq!(starts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_shell_that_fails_at_once_keeps_its_last_words() {
+    with_lang(Lang::Ko, || {
+        let (_tmp, mut app, seen, _) = app_of(120, 30);
+        open(&mut app);
+        seen.says("zsh: bad option");
+        seen.exits(1);
+        app.tick();
+        let shot = draw_text(&mut app, 120, 30);
+        assert!(shot.contains("bad option"), "{shot}");
+        assert!(app.status.as_deref().unwrap().contains("종료 코드 1"));
+        press(&mut app, KeyCode::Enter);
+        assert!(!draw_text(&mut app, 120, 30).contains("bad option"));
+        assert_eq!(seen.take_sent(), "");
+    });
+}
+
+#[test]
+fn a_shell_that_cannot_be_started_is_told_and_leaves_the_files() {
+    let (_tmp, mut app, _, _) = app_of(120, 30);
+    app.shell_start = Arc::new(|_| Err("no such shell".into()));
+    keys(&mut app, "\\;");
+    until(&mut app, |a| !a.shell_is_open());
+    assert!(!app.fail_box.is_empty());
+}
+
+#[test]
+fn quitting_asks_only_while_something_runs_in_it() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    seen.busy.store(true, Ordering::SeqCst);
+    app.panel_action(Action::Quit);
+    assert!(app.running, "a program runs in the shell");
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains("셸"), "{shot}");
+    app.cancel_all_and_quit(true, Context::Panel);
+    until(&mut app, |a| !a.running);
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    app.panel_action(Action::Quit);
+    if app.dialog.is_some() {
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(!app.running, "an idle shell holds nothing up");
+    app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    assert!(seen.ended.load(Ordering::SeqCst) > 0);
+    // the kill comes from a thread: hdir waits for it
+    assert_eq!(seen.finished.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_end_of_the_shell_is_in_its_menu() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\q");
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+    assert!(!app.shell_is_open());
+    // with something running it is asked first
+    seen.code.store(0, Ordering::SeqCst);
+    open(&mut app);
+    seen.busy.store(true, Ordering::SeqCst);
+    keys(&mut app, "\\q");
+    assert!(app.shell_is_open() && app.dialog.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.shell_is_open() && app.dialog.is_none());
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn earlier_output_is_looked_at_with_the_arrows() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    draw_text(&mut app, 120, 30);
+    let lines: String = (0..200).map(|i| format!("line{i}\r\n")).collect();
+    seen.says(&lines);
+    app.tick();
+    assert!(!draw_text(&mut app, 120, 30).contains("line100"));
+    keys(&mut app, "\\[");
+    for _ in 0..4 {
+        press(&mut app, KeyCode::PageUp);
+    }
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(
+        shot.contains("line100") && !shot.contains("line199"),
+        "{shot}"
+    );
+    assert_eq!(seen.take_sent(), "");
+    press(&mut app, KeyCode::Esc);
+    assert!(draw_text(&mut app, 120, 30).contains("line199"));
+    // any other key ends it and is typed
+    keys(&mut app, "\\[");
+    press(&mut app, KeyCode::Up);
+    keys(&mut app, "l");
+    assert_eq!(seen.take_sent(), "l");
+    assert!(draw_text(&mut app, 120, 30).contains("line199"));
+}
+
+#[test]
+fn a_question_waits_until_the_files_have_the_keys() {
+    let (_tmp, mut app, _seen, _) = app_of(120, 30);
+    open(&mut app);
+    assert!(!app.calm(), "typing goes to the shell");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    assert!(app.calm());
+}
+
+#[test]
+fn a_tool_window_stands_over_it_and_gives_the_keys_back() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\xh");
+    assert!(app.faillog.is_some());
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), "");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.faillog.is_none());
+    keys(&mut app, "k");
+    assert_eq!(seen.take_sent(), "k");
+}
+
+#[test]
+fn it_is_looked_at_often_only_while_something_happens() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    let slow = app.next_look();
+    open(&mut app);
+    keys(&mut app, "a");
+    assert!(app.next_look() < slow);
+    advance(1000);
+    app.tick();
+    assert_eq!(app.next_look(), slow);
+    seen.says("b");
+    app.tick();
+    assert!(app.next_look() < slow);
+    keys(&mut app, "\\;");
+    assert_eq!(app.next_look(), slow, "hidden");
+}
+
+#[test]
+fn a_shell_that_takes_no_more_input_is_said() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    seen.full.store(true, Ordering::SeqCst);
+    keys(&mut app, "a");
+    assert!(app.status.is_some());
+}
+
+#[test]
+fn places_without_a_folder_of_this_computer_are_refused() {
+    let (_tmp, mut app, _, starts) = app_of(120, 30);
+    app.batch_login = true;
+    keys(&mut app, "\\;");
+    assert!(!app.shell_is_open() && app.status.is_some());
+    app.batch_login = false;
+    app.panel_action(Action::TrashView);
+    until(&mut app, |a| a.trash_views[0].is_some());
+    app.trash_action(Action::PanelShell, false);
+    assert!(!app.shell_is_open());
+    assert!(starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn another_leader_key_is_the_one_that_is_kept() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    app.settings.leader.keys = vec![','];
+    keys(&mut app, ",;");
+    until(&mut app, |a| a.shell_pane_is_live());
+    keys(&mut app, "\\,,");
+    assert_eq!(seen.take_sent(), "\\,");
+    // with no menu at all there is still a way back
+    app.settings.leader.keys.clear();
+    keys(&mut app, ",");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), ",");
+}
+
+#[test]
+fn the_refused_quit_leads_to_the_shell() {
+    with_lang(Lang::Ko, || {
+        let (_tmp, mut app, seen, _) = app_of(120, 30);
+        open(&mut app);
+        keys(&mut app, "\\;");
+        seen.busy.store(true, Ordering::SeqCst);
+        app.panel_action(Action::Quit);
+        let shot = draw_text(&mut app, 120, 30);
+        assert!(shot.contains("; 셸로 가기"), "{shot}");
+        assert!(!shot.contains("하나씩 취소할 수 없는"), "{shot}");
+        keys(&mut app, ";");
+        assert!(!app.quit_block.is_open());
+        keys(&mut app, "q");
+        assert_eq!(seen.take_sent(), "q", "shown again, with the keys");
+    });
+}
+
+#[test]
+fn what_runs_in_the_shell_holds_only_a_quit_up() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    seen.busy.store(true, Ordering::SeqCst);
+    assert!(app.quit_cuts_short());
+    // an update or a package change does not end it
+    assert!(!app.jobs_run());
+}
+
+#[test]
+fn titles_end_with_a_space_before_the_border() {
+    let (_tmp, mut app, _, _) = app_of(120, 30);
+    open(&mut app);
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains(": zsh ─"), "{shot}");
+}
+
+#[test]
+fn the_lists_are_read_again_after_something_was_typed() {
+    let (tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    let new = tmp.path().join("left").join("made.txt");
+    let has = |app: &App| {
+        let panel = &app.panels[0];
+        panel.entries.iter().any(|e| e.name == "made.txt")
+    };
+    // nothing typed: nothing can have changed
+    fs::write(&new, "").unwrap();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    assert!(app.panels[0].loading.is_none() && !has(&app));
+    // typed, and left by each of the ways
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "x\\;");
+    until(&mut app, |a| a.panels[0].loading.is_none());
+    assert!(has(&app), "hidden");
+    fs::remove_file(&new).unwrap();
+    keys(&mut app, "\\;x");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    until(&mut app, |a| a.panels[0].loading.is_none());
+    assert!(!has(&app), "left");
+    fs::write(&new, "").unwrap();
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "x");
+    advance(5000);
+    seen.exits(0);
+    app.tick();
+    until(&mut app, |a| a.panels[0].loading.is_none());
+    assert!(has(&app), "ended");
+}
+
+#[test]
+fn a_followed_log_has_the_place_until_it_closes() {
+    let (tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    seen.says("in the shell");
+    app.tick();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    let (_tx, rx) = mpsc::channel();
+    let log = tmp.path().join("app.log");
+    app.follow = Some(FollowPane::with_follower(
+        log,
+        crate::follow_src::Follower::detached(rx),
+    ));
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(
+        shot.contains("app.log") && !shot.contains("in the shell"),
+        "{shot}"
+    );
+    app.follow = None;
+    assert!(draw_text(&mut app, 120, 30).contains("in the shell"));
+}
+
+#[test]
+fn what_the_status_line_said_goes_with_the_next_key() {
+    let (_tmp, mut app, _, _) = app_of(120, 30);
+    open(&mut app);
+    app.status = Some("copied".into());
+    keys(&mut app, "a");
+    assert_eq!(app.status, None);
+}
+
+#[test]
+fn every_layout_gives_the_program_the_size_it_is_drawn_in() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        for (w, h) in [
+            (80, 24),
+            (120, 30),
+            (200, 50),
+            (79, 24),
+            (20, 6),
+            (3, 2),
+            (1, 1),
+        ] {
+            for full in [false, true] {
+                let (_tmp, mut app, seen, _) = app_of(w, h);
+                app.mode = mode;
+                app.third_override = Some(true);
+                open(&mut app);
+                if full {
+                    keys(&mut app, "\\z");
+                }
+                draw_text(&mut app, w, h);
+                seen.says("\x1b[2J\x1b[H\x1b[999;999H\x1b[1D##");
+                app.tick();
+                let shot = draw_text(&mut app, w, h);
+                if w >= 20 {
+                    assert!(shot.contains("##"), "{mode:?} {w}x{h} full {full}\n{shot}");
+                }
+            }
+        }
+    }
+}

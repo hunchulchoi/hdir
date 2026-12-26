@@ -304,6 +304,8 @@ pub enum PendingAction {
     },
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// The panel shell and what runs in it are ended.
+    EndShell,
     /// The cleanup view: these go to the trash, each checked again first.
     CleanupTrash {
         items: Vec<crate::cleanup::Candidate>,
@@ -1073,6 +1075,10 @@ const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
 /// Enter is an answer, so no question and no job window opens over it, and what
 /// comes by itself (a login, a late editor) waits: the Enter is not for it.
 const TRUST_BIT: u32 = 1 << 29;
+
+/// The bit of `windows_in_the_way` for the panel shell with the keys: what is
+/// typed there answers nothing.
+const SHELL_BIT: u32 = 1 << 28;
 
 /// An upload of an edited remote file running on a worker.
 struct Upload {
@@ -1887,7 +1893,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
             | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | Subshell
-            | CopyPathMenu => Some(ArchiveBlock::Unsupported),
+            | PanelShell | CopyPathMenu => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -2567,6 +2573,12 @@ pub struct App {
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
     /// The move to the trash that runs, as far as the Finder is waited for.
     finder: Option<finder_glue::FinderRun>,
+    /// The shell in the other panel's place, shown or hidden (HDIR-401).
+    shell_pane: Option<shell_glue::ShellPane>,
+    /// How it is started; tests put a stand-in here.
+    shell_start: Arc<shell_glue::Starter>,
+    /// Shells told to end: hdir waits for that before it leaves.
+    shells_ending: Vec<Box<dyn crate::shellpane::pty::Pty>>,
     cleanup_rescan: bool,
     /// Per panel: the load that goes up from a folder a job of hdir's took
     /// away, and what vanished there (see [`App::follow_removed`]).
@@ -3155,6 +3167,9 @@ impl App {
             cleanup_folder: None,
             cleanup_delete: None,
             finder: None,
+            shell_pane: None,
+            shell_start: shell_glue::starter(),
+            shells_ending: Vec::new(),
             cleanup_rescan: false,
             leaving: [None, None],
             tree_gen: 0,
@@ -7016,9 +7031,10 @@ impl App {
                 true
             }
             // (nothing else is done with these, but they are the user's)
-            Event::Paste(_) => {
+            Event::Paste(text) => {
                 self.last_input = Some((self.mono)());
-                self.cancel_cd_on_click()
+                // (asked for only while the shell is typed into)
+                self.cancel_cd_on_click() | self.shell_paste(&text)
             }
             Event::Mouse(m)
                 if matches!(
@@ -7325,6 +7341,13 @@ impl App {
             self.handle_tool_key(kind, key);
             return;
         }
+        if self.shell_takes_keys() {
+            self.handle_shell_key(key);
+            return;
+        }
+        if self.shell_focus_key(&key) {
+            return;
+        }
         if self.trash_views[self.active].is_some() {
             self.handle_trash_key(key);
             return;
@@ -7360,6 +7383,7 @@ impl App {
         self.running = false;
         self.quit_block.close();
         self.close_tool_log();
+        self.end_shell();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -7421,6 +7445,7 @@ impl App {
         let end = Instant::now() + timeout;
         // before the waits: what ends during them is said by its own line
         self.say_waiting_failures(err);
+        self.finish_shells();
         self.stop_list_readers(end);
         // (it tidies up while the others are waited for)
         self.stop_git_write();
@@ -7676,6 +7701,12 @@ impl App {
         } else {
             self.quit(cd);
         }
+    }
+
+    /// Is there a job that has to end before the program is replaced or the
+    /// terminal is given away? The panel shell goes on through both.
+    fn jobs_run(&self) -> bool {
+        self.blockers().iter().any(|b| !b.is_shell())
     }
 
     /// Is there work that quitting would cut short ([`App::blockers`])?
@@ -9336,6 +9367,11 @@ impl App {
                 "{view} 화면을 닫으면 계속",
                 "close the {view} view to go on"
             ),
+            None if windows == SHELL_BIT => crate::i18n::t(
+                "셸에서 파일로 나가면 계속: \\ Tab",
+                "goes on when you leave the shell: \\ Tab",
+            )
+            .to_string(),
             None if windows & !TYPING_BITS == 0 => crate::i18n::t(
                 "검색·필터 입력을 끝내면 계속: Enter·Esc",
                 "goes on when the search or filter input ends: Enter or Esc",
@@ -10288,6 +10324,7 @@ impl App {
             Action::OpenIde => self.open_in_ide(),
             Action::OpenTerminal => self.open_in_terminal(),
             Action::Subshell => self.open_subshell(),
+            Action::PanelShell => self.toggle_shell(),
             Action::CopyPathMenu => self.open_copy_path_menu(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
@@ -10529,6 +10566,8 @@ impl App {
     fn other_view(&self) -> Option<OtherView> {
         if self.follow.is_some() {
             Some(OtherView::Follow)
+        } else if self.shell_shown() && (self.shell_full() || !self.no_side()) {
+            Some(OtherView::Shell)
         } else {
             self.quick_live().then_some(OtherView::QuickView)
         }
@@ -10573,6 +10612,7 @@ impl App {
             && self.mode == Mode::Classic
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
+            && !self.shell_shown()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -14898,6 +14938,7 @@ impl App {
             | self.tick_cleanup()
             | self.tick_update()
             | self.tick_hints()
+            | self.tick_shell()
             | self.tick_complete()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -16093,6 +16134,11 @@ impl App {
             } else {
                 0
             }
+            | if self.shell_takes_keys() {
+                SHELL_BIT
+            } else {
+                0
+            }
             | if self.jobwin.is_open() || self.quit_block.is_open() {
                 jobwin_glue::WINDOW_BIT
             } else {
@@ -16555,6 +16601,7 @@ impl App {
             // Already in the trash view.
             Action::TrashView => {}
             Action::Subshell => self.say_no_shell_in_trash(),
+            Action::PanelShell => self.toggle_shell(),
             Action::JobList => self.open_job_list(),
             // its commands are the panel's; here Copy restores and Delete
             // purges, so the palette's labels would mislead
@@ -17795,8 +17842,10 @@ impl App {
                 self.cancel_all_and_quit(cd, ctx);
             }
             (PendingAction::CancelAllQuit { .. }, _) => self.pump_queue(),
+            (PendingAction::EndShell, DialogResult::Chosen(0)) => self.end_shell(),
+            (PendingAction::EndShell, _) => {}
             (PendingAction::Update(job), DialogResult::Confirmed) => {
-                if self.quit_cuts_short() {
+                if self.jobs_run() {
                     self.refuse_update();
                 } else {
                     self.pending_update = Some(job);
@@ -18289,6 +18338,12 @@ impl App {
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
         } else if let Some(kind) = window.filter(|_| window_full) {
             self.draw_tool_window(frame, kind, &notice);
+        } else if self.shell_full() {
+            let said = notice.clone().or_else(|| self.status.clone());
+            self.draw_shell(frame, frame.area(), said.as_deref());
+            if let Some(kind) = window {
+                self.draw_tool_window(frame, kind, &notice);
+            }
         } else {
             let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
             ui::draw_hosted(frame, &view, host, &self.owners);
@@ -18298,6 +18353,12 @@ impl App {
                     crate::compare_view::sanitize(&n.to_string_lossy())
                 });
                 ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
+            }
+            if self.shell_shown() && !self.no_side() {
+                self.draw_shell(frame, frame.area(), None);
+                let label = crate::i18n::t("셸", "Shell");
+                let name = self.shell_name();
+                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
             }
             // over both panels
             if let Some(kind) = window.filter(|_| !window_full) {
@@ -18853,6 +18914,7 @@ mod monitor_glue;
 mod packages_glue;
 mod server_glue;
 mod services_glue;
+mod shell_glue;
 mod start_glue;
 mod sudoedit_glue;
 mod toolwin_glue;
@@ -53025,6 +53087,9 @@ mod tests {
 
     #[path = "jobwin_tests.rs"]
     mod job_window;
+
+    #[path = "shell_tests.rs"]
+    mod shell_tests;
 
     #[path = "quit_tests.rs"]
     mod quit_blocked;

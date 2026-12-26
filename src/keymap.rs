@@ -199,6 +199,9 @@ pub enum Action {
     /// The user's own shell in the active panel's folder, in this terminal;
     /// `exit` comes back.
     Subshell,
+    /// The user's own shell in the other panel's place: open it, go to it,
+    /// or hide it (HDIR-401).
+    PanelShell,
     /// Open a menu to copy paths in another format (absolute, relative, name, remote host:/path) and separator.
     CopyPathMenu,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
@@ -335,6 +338,8 @@ pub enum Context {
     Cron,
     /// The Git pane.
     Git,
+    /// The shell in a panel's place: every key but the leader is its own.
+    Shell,
     Favorites,
     Aliases,
     /// The drives and servers list: only its leader menu (its keys are the
@@ -955,6 +960,7 @@ pub struct KeysConfig {
     pub leader_packages: Option<toml::Value>,
     pub leader_cron: Option<toml::Value>,
     pub leader_git: Option<toml::Value>,
+    pub leader_shell: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,
     pub leader_aliases: Option<toml::Value>,
     pub leader_locations: Option<toml::Value>,

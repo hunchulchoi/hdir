@@ -14,7 +14,8 @@ use crate::config::KeyboardMode;
 
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -419,6 +420,23 @@ trait TermOps {
     fn handed_over(&self) -> bool;
 }
 
+/// The terminal hands pastes over in one piece now.
+static PASTE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal to hand a paste over in one piece, or take that back;
+/// nothing is written when it is so already. Not on Windows: the console
+/// gives crossterm the brackets as keys.
+pub fn set_paste(on: bool) -> io::Result<()> {
+    if cfg!(windows) || PASTE_ON.swap(on, Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    if on {
+        execute!(io::stdout(), EnableBracketedPaste)
+    } else {
+        execute!(io::stdout(), DisableBracketedPaste)
+    }
+}
+
 /// The real terminal on stdout.
 struct CrosstermOps;
 
@@ -439,6 +457,8 @@ impl TermOps for CrosstermOps {
     }
     fn leave_screen(&mut self) -> io::Result<()> {
         SCREEN_HELD.store(false, Ordering::SeqCst);
+        // what runs next, or the shell hdir came from, asks for itself
+        let _ = set_paste(false);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
     }
     fn clear_all(&mut self) -> io::Result<()> {

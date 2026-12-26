@@ -51,7 +51,9 @@ pub fn offer(action: Action) -> Offer {
         | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3
         | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties
         | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell
-        | CopyPathMenu | DeletePermanent | CleanDownloads | CleanFolder | Update => Offer::Yes,
+        | PanelShell | CopyPathMenu | DeletePermanent | CleanDownloads | CleanFolder | Update => {
+            Offer::Yes
+        }
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -95,6 +97,7 @@ pub const ORDER: &[Action] = &{
         OpenIde,
         OpenTerminal,
         Subshell,
+        PanelShell,
         CopyPathMenu,
         MultiRename,
         // selecting
@@ -598,6 +601,7 @@ mod tests {
             OpenIde,
             OpenTerminal,
             Subshell,
+            PanelShell,
             CopyPathMenu,
             DirToRight,
             DirToLeft,

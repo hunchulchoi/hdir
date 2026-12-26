@@ -684,6 +684,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "현재 폴더에서 내 셸 열기 (exit로 돌아옴)",
             "Open a shell here (exit comes back)",
         ),
+        Action::PanelShell => (
+            "패널에서 셸 열기·숨기기",
+            "Open or hide a shell in the panel",
+        ),
         Action::CopyPathMenu => (
             "경로 복사 메뉴 (절대·상대·이름·원격)",
             "Copy path menu (absolute, relative, name, remote)",
@@ -772,6 +776,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Git => "Git",
+        Context::Shell => t("패널 셸", "Panel shell"),
         Context::Favorites => t("즐겨찾기", "Favorites"),
         Context::Aliases => t("별칭", "Aliases"),
         Context::Locations => t("드라이브·서버", "Drives & servers"),

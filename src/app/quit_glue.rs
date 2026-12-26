@@ -24,6 +24,8 @@ pub(super) enum BlockId {
     Git,
     Upload(PathBuf),
     Cron,
+    /// A program in the panel shell.
+    Shell,
 }
 
 /// One piece of work that quitting would cut short.
@@ -121,7 +123,23 @@ fn task_name(kind: &BgKind) -> &'static str {
     }
 }
 
+impl Blocker {
+    pub(super) fn is_shell(&self) -> bool {
+        self.id == BlockId::Shell
+    }
+}
+
 impl App {
+    /// What holds `refused` up: an update or a change of packages leaves the
+    /// panel shell alone.
+    fn holding(&self, refused: Refused) -> Vec<Blocker> {
+        let mut left = self.blockers();
+        if !matches!(refused, Refused::Quit { .. }) {
+            left.retain(|b| !b.is_shell());
+        }
+        left
+    }
+
     /// Work that quitting would cut short: queued or running jobs, a
     /// background task that changes something, a running delete, an archive
     /// being made, a permission or owner change, an upload, a write of the
@@ -219,6 +237,12 @@ impl App {
         for u in &self.uploads {
             let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
             out.push(row(BlockId::Upload(u.local.clone()), name));
+        }
+        if self.shell_busy() {
+            let name = t("패널 셸에서 도는 프로그램", "A program in the panel shell");
+            let mut b = row(BlockId::Shell, name.into());
+            b.cancellable = true;
+            out.push(b);
         }
         if self.cron_writing() {
             let name = t("crontab 쓰기", "Writing the crontab");
@@ -391,6 +415,9 @@ impl App {
         }
         self.stop_finder();
         self.stop_git_write();
+        if self.shell_busy() {
+            self.end_shell();
+        }
         let left = self.blockers();
         if left.is_empty() {
             return self.quit(cd);
@@ -452,6 +479,10 @@ impl App {
             self.refuse_quit_again(cd, ctx);
             return true;
         }
+        let left = match self.quit_block.refused {
+            Some(refused) => self.holding(refused),
+            None => left,
+        };
         let rows: Vec<String> = left.iter().map(blocker_line).collect();
         let changed = std::mem::replace(&mut self.quit_block.rows, rows) != self.quit_block.rows;
         let Some(refused) = self.quit_block.refused else {
@@ -546,6 +577,10 @@ impl App {
                 self.close_quit_block();
                 self.guard_esc();
             }
+            KeyCode::Char(';') if plain && self.holding(refused).iter().any(Blocker::is_shell) => {
+                self.close_quit_block();
+                self.focus_shell();
+            }
             KeyCode::Char('w') if plain && self.any_listed() => {
                 self.close_quit_block();
                 self.open_job_list();
@@ -602,8 +637,17 @@ impl App {
                 Vec::new(),
             ),
         };
+        let left = self.holding(refused);
+        if left.iter().any(Blocker::is_shell) {
+            keys.push(t("; 셸로 가기", "; go to the shell"));
+        }
         keys.push(t("Esc 닫기", "Esc close"));
-        if self.any_listed() {
+        if left.iter().all(Blocker::is_shell) {
+            head.push(t(
+                "셸에 가서 끝내거나 X를 누르세요",
+                "End it in the shell, or press X",
+            ));
+        } else if self.any_listed() {
             keys.push(t("w 작업 목록", "w jobs"));
         } else {
             // (a hung one may never end by itself)
@@ -619,7 +663,7 @@ impl App {
             });
         }
         head.push("");
-        let rows: Vec<String> = self.blockers().iter().map(blocker_line).collect();
+        let rows: Vec<String> = left.iter().map(blocker_line).collect();
         // for a screen with no room for the window
         let short = match refused {
             Refused::Quit { .. } => t("작업 중 · Esc · X", "Busy · Esc · X"),
