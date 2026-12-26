@@ -307,6 +307,9 @@ impl Writer {
         envs.push(("no_proxy".into(), "*".into()));
         // (whatever who runs the tests has set)
         envs.push(("GIT_TERMINAL_PROMPT".into(), "1".into()));
+        // git of Apple asks the user's keychain for a login, and tells it of
+        // one, whatever GIT_CONFIG_SYSTEM says
+        envs.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         Writer {
             envs,
             grace,
@@ -517,7 +520,10 @@ impl Writer {
                 let new = new.map_err(|e| RunError::NotStarted(e.to_string()))?;
                 let new = file.insert(new.into_temp_path());
                 into_file(argv, new, &mut set).ok_or_else(|| {
-                    let why = t("명령에 따옴표가 있음", "there is a quote in the command");
+                    let why = t(
+                        "명령에 cmd.exe로 넘길 수 없는 글자가 있음",
+                        "a character in the command cannot be given to cmd.exe",
+                    );
                     RunError::NotStarted(why.into())
                 })?
             }
@@ -749,7 +755,7 @@ fn into_file(
     for (i, word) in argv.into_iter().enumerate() {
         // (one at the end would take the quote after it along)
         let text = word.to_str()?;
-        if text.contains('"') || text.ends_with('\\') {
+        if text.contains(['"', '\n', '\r', '\0']) || text.ends_with('\\') || text.is_empty() {
             return None;
         }
         let out = if i == last { ">" } else { "" };
@@ -757,7 +763,11 @@ fn into_file(
         set.push((format!("HDIR_{i}").into(), word));
     }
     set.push(("HDIR_Q".into(), "\"".into()));
-    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    // (by its whole path: no folder is searched for one)
+    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        Path::new(&root).join("System32\\cmd.exe").into()
+    });
     let cmd = [cmd, "/D".into(), "/V:OFF".into(), "/S".into(), "/C".into()];
     Some(cmd.into_iter().chain([line.trim_end().into()]).collect())
 }
@@ -1751,6 +1761,53 @@ mod tests {
             &|_| true,
             &Progress::default(),
         )
+    }
+
+    /// Whatever is in a word, it comes to the program as one, and to the file
+    /// what the program says; a word that would not is refused.
+    #[test]
+    fn odd_words_go_through_the_way_to_a_file() {
+        let words = [
+            "a b",
+            "%PATH%",
+            "%HDIR_Q%",
+            "%",
+            "^c^",
+            "a&b",
+            "&",
+            "c's",
+            "!x!",
+            "(x)|<y>",
+            "a\\b",
+            "*",
+            "$HOME",
+            "`x`",
+            "한글 이름",
+            "-n",
+            ">z",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("in %OS% & ^here");
+        let mut argv: Vec<OsString> = ["git", "rev-parse", "--sq-quote"].map(Into::into).into();
+        argv.extend(words.map(OsString::from));
+        let mut set = gitstat::testgit::alone();
+        let given = into_file(argv, &file, &mut set).unwrap();
+        let mut cmd = std::process::Command::new(&given[0]);
+        let out = cmd.args(&given[1..]).envs(set).current_dir(dir.path());
+        let out = out.output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let quoted = |word: &str| {
+            let word = word.replace('\'', "'\\''").replace('!', "'\\!'");
+            format!(" '{word}'")
+        };
+        let expected: String = words.iter().map(|w| quoted(w)).collect();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), expected);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1, "one file");
+
+        for word in ["a\"b", "a\\", "a\nb", "a\rb", ""] {
+            let given = into_file(vec!["git".into(), word.into()], &file, &mut Vec::new());
+            assert_eq!(given.is_none(), cfg!(windows), "{word:?}");
+        }
     }
 
     #[test]

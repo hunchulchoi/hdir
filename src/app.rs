@@ -9837,7 +9837,7 @@ impl App {
             Some(_) => cmdline::ShellKind::Posix,
             None => cmdline::shell_kind(&self.shell_path),
         };
-        // (behind the window's box the queue goes on too)
+        // (what is queued does not wait for the window's box, as this would say)
         let jobs = !self.batch_login && !self.blockers().is_empty();
         let banner = crate::subshell::banner(kind, jobs);
         let title = match &session {
