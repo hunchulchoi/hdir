@@ -681,7 +681,7 @@ pub fn render_box_with_head(
         .title_bottom(hint)
         .style(base);
     let inner = block.inner(rect);
-    crate::dialog::clear(frame, rect);
+    crate::dialog::clear_place(frame, rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
         return;

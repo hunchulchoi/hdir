@@ -5,6 +5,7 @@
 //! Everything here is pure state; `app.rs` opens it, feeds it keys and runs
 //! the [`Event::Run`] action through the very path of the action's own key.
 
+use crate::spots;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fuzzy::{Query, Scorer};
@@ -459,6 +460,8 @@ pub fn render(
         return;
     }
     palette.scroll = crate::ui::visible_offset(palette.cursor, palette.scroll, palette.rows);
+    let (first, cursor) = (palette.scroll, palette.cursor);
+    spots::note_lines(list, first, cursor, palette.shown.len());
     let lines: Vec<Line> = palette
         .shown
         .iter()

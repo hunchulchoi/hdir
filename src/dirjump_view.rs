@@ -9,6 +9,7 @@
 //! and the cursor stays on the folder it was on (wherever that went), so a
 //! row chosen a moment before is the row Enter acts on.
 
+use crate::spots;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -361,6 +362,7 @@ pub fn render(
     }
     let rows = list.height as usize;
     view.scroll = crate::ui::visible_offset(view.cursor, view.scroll, rows);
+    spots::note_lines(list, view.scroll, view.cursor, view.rows().len());
     let lines: Vec<Line> = view
         .rows()
         .into_iter()

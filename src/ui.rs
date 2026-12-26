@@ -1052,10 +1052,10 @@ pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
 /// Something is drawn in the other panel's place next: a press there is not
 /// for that panel.
 pub fn cover_side(mode: Mode, area: Rect, active: usize) {
-    spots::note(follow_area(mode, area, active), Spot::Wall);
+    spots::note(follow_area(mode, area, active), Spot::Beside);
     if mode == Mode::Classic {
         let path = halves(classic_areas(area).path)[1 - active.min(1)];
-        spots::note(path.intersection(area), Spot::Wall);
+        spots::note(path.intersection(area), Spot::Beside);
     }
 }
 

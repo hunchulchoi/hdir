@@ -2,6 +2,7 @@
 //! collected, the filter, the cursor and its drawing. The connections tab of
 //! the system monitor is the same pane ([`PortsPane::connections`]).
 
+use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -864,6 +865,8 @@ pub fn render_inner(
         header_text(w)
     };
     lines.push(Line::styled(header, base.add_modifier(Modifier::BOLD)));
+    let list = spots::rows(inner, 1, body);
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let r = &pane.rows[pane.order[pos]];
         let style = if pos == pane.cursor {

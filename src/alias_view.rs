@@ -6,6 +6,7 @@
 //! two fields (name and command); a wrong entry stays in the form with what
 //! was typed.
 
+use crate::spots;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
@@ -455,6 +456,8 @@ pub fn render(
             ..inner
         };
         frame.render_stateful_widget(table, table_area, &mut view.table);
+        let list = spots::rows(table_area, 1, table_area.height.into());
+        spots::note_lines(list, view.table.offset(), view.cursor, entries.len());
         if overflow {
             let mut bar = ScrollbarState::new(entries.len()).position(view.cursor);
             frame.render_stateful_widget(

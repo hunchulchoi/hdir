@@ -3,6 +3,7 @@
 //! worker; `app/faillog_glue.rs` puts it in the app, `failure_log` has the
 //! file.
 
+use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -602,6 +603,7 @@ pub fn render(
                 }
             })
             .collect();
+        spots::note(inner, spots::Spot::Turns);
         let scroll = pane.scroll.min(wrapped.len().saturating_sub(body));
         lines.extend(
             wrapped
@@ -617,6 +619,8 @@ pub fn render(
         } else if body > 0 && pane.cursor >= pane.top + body {
             pane.top = pane.cursor + 1 - body;
         }
+        let list = spots::rows(inner, lines.len(), body);
+        spots::note_lines(list, pane.top, pane.cursor, shown);
         for (at, &i) in pane.shown.iter().enumerate().skip(pane.top).take(body) {
             let e = &pane.report.entries[i];
             let style = if at == pane.cursor {
