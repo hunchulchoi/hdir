@@ -11,7 +11,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -37,8 +36,6 @@ pub struct Failure {
     pub items: Vec<String>,
     /// Their folder (and where to), for the record.
     pub place: Option<String>,
-    /// `t` opens a terminal in this folder, where it can go on.
-    pub terminal: Option<PathBuf>,
     /// `c` looks where the connection to this server is stuck.
     pub check: Option<SshTarget>,
 }
@@ -55,7 +52,6 @@ impl Failure {
             command: None,
             items: Vec::new(),
             place: None,
-            terminal: None,
             check: None,
         }
     }
@@ -151,8 +147,6 @@ pub struct FailBox {
     wrapped: Option<(usize, Vec<String>)>,
     /// The widest line of the front box.
     longest: Option<usize>,
-    /// Where the box that was closed last wants a terminal.
-    terminal: Option<PathBuf>,
     /// The last drawing showed the end: new lines of a check are followed.
     at_end: bool,
     /// The check of the front box, once `c` asked for it.
@@ -259,7 +253,6 @@ impl FailBox {
             .since
             .is_none_or(|at| now.saturating_duration_since(at) >= settle);
         self.since = Some(now);
-        let opens = self.seen && opens(key) && self.queue[0].terminal.is_some();
         if self.seen
             && settled
             && checks(key)
@@ -274,12 +267,11 @@ impl FailBox {
             self.show_end();
             return false;
         }
-        if !((self.seen || self.tiny) && settled && (closes(key) || opens)) {
+        if !((self.seen || self.tiny) && settled && closes(key)) {
             return false;
         }
         self.rev += 1;
-        let front = self.queue.pop_front();
-        self.terminal = front.and_then(|f| f.terminal).filter(|_| opens);
+        self.queue.pop_front();
         if self.queue.is_empty() {
             self.extra = 0;
         }
@@ -290,9 +282,7 @@ impl FailBox {
     /// Is `key` the front box's own, whatever it is bound to?
     pub fn owns(&self, key: &KeyEvent) -> bool {
         let front = self.queue.front();
-        closes(key)
-            || opens(key) && front.is_some_and(|f| f.terminal.is_some())
-            || checks(key) && front.is_some_and(|f| f.check.is_some())
+        closes(key) || checks(key) && front.is_some_and(|f| f.check.is_some())
     }
 
     /// The front box shows a check, running or done.
@@ -327,11 +317,6 @@ impl FailBox {
             // (the drawing keeps it within what there is)
             self.scroll = usize::MAX;
         }
-    }
-
-    /// The folder, after [`key`](Self::key) closed a box with `t`.
-    pub fn wants_terminal(&mut self) -> Option<PathBuf> {
-        self.terminal.take()
     }
 
     pub fn render(&mut self, frame: &mut Frame, theme: &Theme, now: Instant) {
@@ -396,14 +381,8 @@ impl FailBox {
         self.at_end = !below;
 
         // (it has to fit between the corners, with the marks)
-        let mut tight = f.terminal.is_some() && usize::from(width) < 54;
+        let mut tight = false;
         let mut hint = String::from(" ");
-        if f.terminal.is_some() {
-            hint += match tight {
-                true => crate::i18n::t("t: 터미널 · ", "t: terminal · "),
-                false => crate::i18n::t("t: 터미널 열기 · ", "t: open terminal · "),
-            };
-        }
         let close = crate::i18n::t("Enter/Esc: 닫기", "Enter/Esc: close");
         let arrows = usize::from(above) + usize::from(below);
         if f.check.is_some() {
@@ -414,7 +393,7 @@ impl FailBox {
             let marks = |sep: usize| if arrows > 0 { sep + arrows } else { 0 };
             if long.width() + marks(1) <= room {
                 hint += long;
-                tight |= long.width() + marks(" · ↑↓/PgDn ".width()) > room;
+                tight = long.width() + marks(" · ↑↓/PgDn ".width()) > room;
             } else {
                 let short = crate::i18n::t("c: 막힌 곳 확인 · ", "c: where stuck · ");
                 // (`c` works without it; how to close the box must be read)
@@ -473,13 +452,6 @@ impl FailBox {
             self.since = Some(now);
         }
     }
-}
-
-/// `ㅅ` is `t` with the Korean input source on.
-fn opens(key: &KeyEvent) -> bool {
-    !key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-        && matches!(key.code, KeyCode::Char('t' | 'T' | 'ㅅ'))
 }
 
 /// `ㅊ` is `c` with the Korean input source on.
@@ -630,59 +602,6 @@ mod tests {
             let all = screen(&mut b, 40, 12).join("\n");
             assert!(all.contains("Enter/Esc: close"), "{all}");
         });
-    }
-
-    fn with_terminal() -> Failure {
-        let mut f = delete_failure();
-        f.terminal = Some("there".into());
-        f
-    }
-
-    #[test]
-    fn t_closes_only_the_front_box_and_wants_its_terminal() {
-        let t = press(KeyCode::Char('t'));
-        let mut b = one(with_terminal());
-        b.push(delete_failure(), Instant::now());
-        let mut now = Instant::now() + SETTLE * 9;
-        // not drawn yet; no room to draw it
-        assert!(!b.key(&t, now, SETTLE));
-        screen(&mut b, 7, 2);
-        now += SETTLE * 9;
-        assert!(!b.key(&t, now, SETTLE));
-        screen(&mut b, 60, 20);
-        // (it was drawn at the time of the clock)
-        now = b.since.unwrap() + SETTLE / 2;
-        assert!(!b.key(&t, now, SETTLE), "too early");
-        now += SETTLE * 9;
-        let mut held = t;
-        held.kind = KeyEventKind::Repeat;
-        assert!(!b.key(&held, now, SETTLE));
-        assert_eq!(b.wants_terminal(), None);
-        now += SETTLE * 9;
-        assert!(b.owns(&t) && b.key(&t, now, SETTLE));
-        assert_eq!(b.wants_terminal(), Some("there".into()));
-        assert_eq!(b.wants_terminal(), None);
-        // the next has none
-        screen(&mut b, 60, 20);
-        now += SETTLE * 9;
-        assert!(!b.owns(&t) && !b.key(&t, now, SETTLE));
-        assert!(b.key(&press(KeyCode::Enter), now + SETTLE * 9, SETTLE));
-        assert_eq!(b.wants_terminal(), None);
-    }
-
-    #[test]
-    fn a_narrow_box_with_a_terminal_keeps_the_scroll_marks() {
-        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
-            crate::i18n::with_lang(lang, || {
-                let mut b = one(with_terminal());
-                screen(&mut b, 40, 12);
-                b.key(&press(KeyCode::Down), Instant::now(), SETTLE);
-                let all = screen(&mut b, 40, 12).join("\n");
-                for text in ["t: ", "Enter/Esc: ", "▲▼"] {
-                    assert!(all.contains(text), "no {text:?} in\n{all}");
-                }
-            });
-        }
     }
 
     #[test]

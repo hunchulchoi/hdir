@@ -25,7 +25,9 @@ pub(super) fn later(app: &mut App) {
 pub(super) fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
     let start = Instant::now();
     while !ok(app) {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        if start.elapsed() >= Duration::from_secs(60) {
+            panic!("no {what}:\n{}", screen(app, 80, 24));
+        }
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }

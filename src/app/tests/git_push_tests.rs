@@ -108,7 +108,7 @@ fn the_programs_of_the_push_are_named_before_it() {
     assert_eq!(there(&bare[0]), "");
 }
 
-/// The window version has no terminal: a worker does all of it.
+/// The window version: a worker does what asks nothing, and no box opens.
 #[test]
 fn the_window_version_pushes_and_pulls_without_a_terminal() {
     let Some((tmp, bare)) = with_remotes(1) else {
@@ -137,20 +137,6 @@ fn the_window_version_pushes_and_pulls_without_a_terminal() {
     assert!(tmp.path().join("b").exists());
 }
 
-#[derive(Default)]
-struct Opens(std::sync::Mutex<Vec<PathBuf>>);
-
-impl crate::launcher::Launcher for Opens {
-    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn spawn_detached(&self, _: &[OsString], cwd: &Path) -> Result<(), String> {
-        self.0.lock().unwrap().push(cwd.into());
-        Ok(())
-    }
-    fn wait_key(&self) {}
-}
-
 /// A server on this computer that wants a login.
 fn wants_a_login() -> String {
     use std::io::{Read as _, Write as _};
@@ -175,35 +161,104 @@ fn wants_a_login() -> String {
     at
 }
 
-/// It ends instead of waiting, and a terminal is offered.
+/// git ends where nobody can answer it; then it asks in the box. The login is
+/// no good here, which is told as in a terminal.
 #[test]
-fn a_login_that_cannot_be_asked_for_offers_a_terminal() {
+fn a_login_is_asked_for_in_the_box_of_the_window() {
+    use super::box_tests::{box_shows, hit, starts_git, types};
     let Some((tmp, _bare)) = with_remotes(1) else {
         return;
     };
     git(tmp.path(), &["config", "remote.r0.url", &wants_a_login()]);
     let mut app = open(tmp.path());
-    app.batch_login = true;
-    app.settings.terminal = Some("kitty".into());
-    let opened = Arc::new(Opens::default());
-    app.launcher = opened.clone();
-    for (key, count) in [
-        (KeyCode::Enter, 0),
-        (KeyCode::Char('ㅅ'), 1),
-        (KeyCode::Char('t'), 2),
-    ] {
-        talk(&mut app, 'f');
-        done(&mut app);
-        let shown = screen(&mut app, 60, 24);
-        for text in ["could not read Username", "비밀번호나", "t: 터미널 열기"] {
-            assert!(shown.contains(text), "no {text:?} in\n{shown}");
+    app.log_in_without_a_terminal();
+    starts_git(&mut app);
+    for (letter, title) in [('f', "git: 받기"), ('p', "git: push")] {
+        talk(&mut app, letter);
+        if letter == 'p' {
+            answer(&mut app, KeyCode::Char('y'));
+            answer(&mut app, KeyCode::Enter);
         }
-        answer(&mut app, key);
-        assert!(app.fail_box.is_empty());
-        assert_eq!(opened.0.lock().unwrap().len(), count);
+        wait_for(&mut app, "the box's turn", |a| a.has_pending_monitor());
+        assert!(app.fail_box.is_empty(), "nothing has failed yet");
+        assert!(app.work_in_a_box());
+        box_shows(&mut app, "Username for");
+        box_shows(&mut app, title);
+        types(&mut app, "me");
+        hit(&mut app, KeyCode::Enter);
+        box_shows(&mut app, "Password for");
+        types(&mut app, "geheim");
+        hit(&mut app, KeyCode::Enter);
+        super::shell_tests::until(&mut app, |a| a.box_waits_for_a_key());
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("Authentication failed"), "{shown}");
+        assert!(!shown.contains("geheim"), "{shown}");
+        hit(&mut app, KeyCode::Enter);
+        super::shell_tests::until(&mut app, |a| !a.box_is_open());
+        // (it is not asked again and again)
+        assert!(!app.has_pending_monitor() && !app.git_write.running());
+        let (boxes, _) = app.fail_box.take();
+        assert_eq!(boxes.len(), 1);
+        assert!(!format!("{boxes:?}").contains("geheim"), "{boxes:?}");
+        done(&mut app);
     }
-    let at = opened.0.lock().unwrap()[0].canonicalize().unwrap();
-    assert_eq!(at, tmp.path().canonicalize().unwrap());
+}
+
+/// Closing the box at its question ends git, and hdir's end ends all: the
+/// second half of a pull does not begin then.
+#[test]
+fn a_fetch_in_the_box_is_given_up_with_it() {
+    use super::box_tests::{box_shows, starts_git};
+    for (shown, quits) in [(false, false), (true, false), (true, true)] {
+        let Some((tmp, _bare)) = with_remotes(1) else {
+            return;
+        };
+        git(tmp.path(), &["config", "remote.r0.url", &wants_a_login()]);
+        let mut app = open(tmp.path());
+        app.log_in_without_a_terminal();
+        match shown {
+            true => starts_git(&mut app),
+            false => app.shell_start = Arc::new(|_| Err("a program starts".into())),
+        }
+        talk(&mut app, 'f');
+        wait_for(&mut app, "the box's turn", |a| a.has_pending_monitor());
+        assert!(app.work_in_a_box());
+        if !shown {
+            // closed while hdir looks at all again: git does not start
+            app.request_quit();
+            super::shell_tests::until(&mut app, |a| !a.box_is_open());
+            assert_eq!(says(&app), "멈춤: 받지 않음");
+            continue;
+        }
+        box_shows(&mut app, "Username for");
+        if quits {
+            app.terminate();
+            app.finish_box();
+        } else {
+            app.request_quit();
+            app.request_quit();
+            super::shell_tests::until(&mut app, |a| !a.box_is_open());
+        }
+        assert!(!app.box_is_open() && !app.git_write.running());
+        assert_eq!(app.running, !quits);
+        assert!(says(&app).contains("멈춤"), "{}", says(&app));
+    }
+}
+
+/// hdir ends as the first half of a pull does: the files stay.
+#[test]
+fn a_pull_goes_no_further_once_hdir_ends() {
+    let Some((tmp, _bare)) = with_news() else {
+        return;
+    };
+    let mut app = open(tmp.path());
+    talk(&mut app, 'l');
+    wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
+    app.quitting = true;
+    app.run_monitor(|f| Ok(f()));
+    assert!(!app.git_write.running() && app.git_write.job.is_none());
+    assert!(says(&app).contains("합치지 않음"), "{}", says(&app));
+    assert!(!tmp.path().join("b").exists());
 }
 
 /// With Hangul on, `m` comes as a jamo: the box says so, and pushes nothing.

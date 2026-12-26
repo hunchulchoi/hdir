@@ -838,21 +838,50 @@ fn packages_winget_without_the_terminal_runs_nothing_and_says_so() {
     });
 }
 
+/// One command for each, below each other in the one box of the window; one
+/// that fails does not keep the next from running, closing the box does.
 #[test]
-fn packages_winget_in_a_window_shows_every_command_to_copy() {
-    let (shell, _t, mut app) = winget();
-    app.batch_login = true;
-    press(&mut app, KeyCode::Char('U'));
-    wait_for(&mut app, "the commands", |a| a.dialog.is_some());
-    let Some((_, PendingAction::PackagesCopy(text))) = &app.dialog else {
-        panic!("a box to copy from");
-    };
-    let one = |id| format!("winget upgrade --id {id} --exact --source winget");
-    assert_eq!(
-        *text,
-        ["Made.One", "Made.Zed", "Made.Two"].map(one).join("\n")
-    );
-    assert!(shell.log().is_empty());
+fn packages_winget_in_a_window_runs_in_its_box() {
+    with_lang(Lang::Ko, || {
+        for closes in [false, true] {
+            let (shell, _t, mut app) = winget();
+            app.log_in_without_a_terminal();
+            let starts = super::box_tests::fake_starts(&mut app);
+            ask(&mut app, 'U');
+            yes(&mut app);
+            assert!(app.work_in_a_box());
+            for i in 0..3 {
+                super::shell_tests::until(&mut app, |_| starts.lock().unwrap().len() > i);
+                super::shell_tests::until(&mut app, |a| a.box_takes_text());
+                assert!(app.box_is_alone());
+                let shown = draw_text(&mut app, 120, 30);
+                assert!(shown.contains("$ winget upgrade --id"), "{shown}");
+                if closes && i == 1 {
+                    app.request_quit();
+                    let shown = draw_text(&mut app, 120, 30);
+                    assert!(shown.contains("반쯤 된 채"), "{shown}");
+                    app.request_quit();
+                    break;
+                }
+                starts.lock().unwrap()[i].1.exits(u32::from(i == 0));
+            }
+            if !closes {
+                super::shell_tests::until(&mut app, |a| a.box_waits_for_a_key());
+                draw_text(&mut app, 120, 30);
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                app.handle_event(Event::Key(enter));
+            }
+            super::shell_tests::until(&mut app, |a| !a.box_is_open());
+            assert!(app.running && shell.log().is_empty());
+            let ran = starts.lock().unwrap().len();
+            assert_eq!(ran, if closes { 2 } else { 3 });
+            read(&mut app);
+            let (boxes, _) = app.fail_box.take();
+            let told = format!("{boxes:?}");
+            assert!(told.contains("Made.One"), "{told}");
+            assert_eq!(told.contains("중단하여 시작하지 않음 1"), closes, "{told}");
+        }
+    });
 }
 
 #[test]
@@ -1076,32 +1105,6 @@ fn two_kinds() -> Arc<FakeBrew> {
 }
 
 #[test]
-fn packages_the_box_without_a_terminal_copies_the_whole_commands_with_y() {
-    with_lang(Lang::Ko, || {
-        let (_f, shell, _t, mut app) = changing_with(two_kinds());
-        app.clip_env = crate::clipboard::ClipEnv {
-            ssh: true,
-            tmux: false,
-            os: None,
-        };
-        app.log_in_without_a_terminal();
-        press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char('u'));
-        wait_for(&mut app, "the box", |a| a.dialog.is_some());
-        let text = draw_text(&mut app, 40, 12);
-        assert!(text.contains("(y)"), "{text}");
-        later();
-        press(&mut app, KeyCode::Char('y'));
-        assert!(app.dialog.is_none() && !app.has_pending_run());
-        let want = "brew upgrade --formula -- jq\nbrew upgrade --cask -- zed";
-        let want = crate::clipboard::emit(want.as_bytes(), crate::clipboard::Wrap::Plain).unwrap();
-        assert_eq!(app.osc_out.back(), Some(&want));
-        assert!(shell.log().is_empty());
-    });
-}
-
-#[test]
 fn packages_a_hangul_key_does_not_answer_the_question() {
     let (_f, _s, _t, mut app) = changing();
     ask(&mut app, 'u');
@@ -1233,23 +1236,6 @@ fn packages_on_a_server_the_command_goes_over_ssh_on_the_terminal() {
     assert_eq!(fake.asked(), 0);
 }
 
-#[test]
-fn packages_the_window_without_a_terminal_only_shows_the_command() {
-    with_lang(Lang::Ko, || {
-        let (_f, shell, _t, mut app) = changing();
-        app.log_in_without_a_terminal();
-        press(&mut app, KeyCode::Char('u'));
-        wait_for(&mut app, "the notice", |a| a.dialog.is_some());
-        let text = draw_text(&mut app, 80, 24);
-        assert!(text.contains("$ brew upgrade --formula -- zsh"), "{text}");
-        assert!(text.contains("터미널에서 실행하세요"), "{text}");
-        later();
-        press(&mut app, KeyCode::Enter);
-        assert!(!app.has_pending_run());
-        assert!(shell.log().is_empty());
-    });
-}
-
 fn busy(app: &mut App) -> std::sync::mpsc::Sender<BgResult> {
     let (tx, rx) = std::sync::mpsc::channel();
     app.task = Some(BgTask {
@@ -1280,16 +1266,6 @@ fn packages_a_running_job_refuses_at_the_question_the_answer_and_the_run() {
         assert!(app.quit_block.is_open() && !app.has_pending_run());
         drop(tx);
     }
-    assert!(shell.log().is_empty());
-}
-
-#[test]
-fn packages_a_front_end_without_a_terminal_drops_the_queued_change() {
-    let (_f, shell, _t, mut app) = changing();
-    ask(&mut app, 'u');
-    yes(&mut app);
-    assert!(app.cancel_pending_actions("no terminal"));
-    run(&mut app);
     assert!(shell.log().is_empty());
 }
 

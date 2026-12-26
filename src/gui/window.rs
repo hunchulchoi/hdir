@@ -448,8 +448,8 @@ impl Gui<'_> {
         self.redraws.changed();
     }
 
-    /// What the app asked for while handling events or ticking: actions this
-    /// window cannot do, and to quit. False once there is nothing left to do.
+    /// What the app asked for while handling events or ticking: programs that
+    /// need a terminal, and to quit. False once there is nothing left to do.
     fn settle(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if term::termination_requested() || self.error.is_some() {
             return false;
@@ -461,9 +461,9 @@ impl Gui<'_> {
         if app.work_in_a_box() {
             self.redraws.changed();
         }
-        if app.cancel_pending_actions(&crate::tr!(
-            "GUI에서는 아직 지원하지 않음 (HDIR-159)",
-            "Not supported in the GUI yet (HDIR-159)"
+        if app.drop_osc52(crate::i18n::t(
+            "복사하지 못함: 창에서는 OSC 52를 쓸 수 없음 (설정의 clipboard)",
+            "Not copied: a window has no OSC 52 (see the clipboard setting)",
         )) {
             self.redraws.changed();
         }

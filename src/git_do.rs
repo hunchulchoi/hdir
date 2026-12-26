@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::git::{self, Item, Section, Status};
-use crate::git_commit;
+use crate::git_commit::{self, Place};
 use crate::git_discard;
 use crate::git_fetch;
 use crate::git_push;
@@ -116,7 +116,7 @@ pub struct Order {
 
 impl Order {
     /// Where git runs, for an order that may need a terminal.
-    pub(crate) fn set_place(&mut self, place: crate::git_commit::Place) {
+    pub(crate) fn set_place(&mut self, place: Place) {
         if let Some(commit) = self.commit.as_mut() {
             commit.place = place;
         }
@@ -126,6 +126,13 @@ impl Order {
         if let Some(fetch) = self.fetch.as_mut() {
             fetch.place = place;
         }
+    }
+
+    /// git ran where nobody could answer it.
+    pub(crate) fn was_alone(&self) -> bool {
+        let push = self.push.as_ref().map(|p| p.place);
+        let place = push.or(self.fetch.as_ref().map(|f| f.place));
+        place == Some(Place::NoTerminal)
     }
 
     pub fn commit(commit: Option<git_commit::Commit>) -> Order {
@@ -210,6 +217,12 @@ pub enum End {
     },
 }
 
+/// Runs a program on a terminal other than hdir's own, and waits for it: with
+/// these in its environment, and without those. `None`: it was broken off.
+pub type OnTerminal = dyn Fn(Vec<OsString>, &[(OsString, OsString)], &[&str]) -> Result<Option<i32>, String>
+    + Send
+    + Sync;
+
 /// What the screen and the worker tell each other.
 #[derive(Default)]
 pub struct Progress {
@@ -218,6 +231,8 @@ pub struct Progress {
     pub kill: AtomicBool,
     /// Asked right before git gets the terminal; false: not any more.
     pub ready: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// The terminal that git gets, where hdir has none to leave.
+    pub terminal: Option<Arc<OnTerminal>>,
     /// The last line that git or a hook wrote.
     line: Mutex<String>,
     /// What waits for the Finder (a discard's files go to the trash). A stop
@@ -290,6 +305,8 @@ impl Writer {
         // (empty: git does not go on to an `SSH_ASKPASS`, which opens a window)
         envs.push(("GIT_ASKPASS".into(), "".into()));
         envs.push(("no_proxy".into(), "*".into()));
+        // (whatever who runs the tests has set)
+        envs.push(("GIT_TERMINAL_PROMPT".into(), "1".into()));
         Writer {
             envs,
             grace,
@@ -406,8 +423,8 @@ impl Writer {
         })
     }
 
-    /// Run git with the terminal, which hdir has left, and wait for it. What
-    /// it writes is seen there and not kept.
+    /// Run git with the terminal, which hdir has left (or `progress` has one
+    /// for it), and wait for it. What it writes is seen there and not kept.
     pub(crate) fn run_in_terminal(
         &self,
         args: &[OsString],
@@ -425,11 +442,6 @@ impl Writer {
         keep: bool,
     ) -> Result<Ran, RunError> {
         let git = (self.program.and_then(|find| find())).ok_or(RunError::Missing)?;
-        let mut cmd = std::process::Command::new(git);
-        cmd.args(args).envs(self.envs.iter().map(|(k, v)| (k, v)));
-        for name in gitstat::LEAD_ELSEWHERE {
-            cmd.env_remove(name);
-        }
         if progress.ready.as_ref().is_some_and(|ready| !ready()) {
             return Ok(Ran {
                 code: None,
@@ -437,6 +449,15 @@ impl Writer {
                 stopped: true,
                 started: false,
             });
+        }
+        if let Some(terminal) = &progress.terminal {
+            let argv = std::iter::once(git.into_os_string()).chain(args.iter().cloned());
+            return self.on_terminal(argv.collect(), &**terminal, keep);
+        }
+        let mut cmd = std::process::Command::new(git);
+        cmd.args(args).envs(self.envs.iter().map(|(k, v)| (k, v)));
+        for name in gitstat::LEAD_ELSEWHERE {
+            cmd.env_remove(name);
         }
         if keep {
             cmd.stdout(std::process::Stdio::piped());
@@ -475,8 +496,45 @@ impl Writer {
         Ok(Ran {
             code: ended.code(),
             said,
-            // (Ctrl-C there; the last is what Windows says)
-            stopped: matches!(ended.code(), None | Some(130 | -1_073_741_510)),
+            stopped: broken_off(ended.code()),
+            started: true,
+        })
+    }
+
+    /// [`Writer::in_terminal`] on `terminal`, whose output is one: what is to
+    /// be kept goes by way of a file.
+    fn on_terminal(
+        &self,
+        argv: Vec<OsString>,
+        terminal: &OnTerminal,
+        keep: bool,
+    ) -> Result<Ran, RunError> {
+        let mut set = self.envs.clone();
+        let mut file = None;
+        let argv = match keep {
+            true => {
+                let new = tempfile::NamedTempFile::new();
+                let new = new.map_err(|e| RunError::NotStarted(e.to_string()))?;
+                let new = file.insert(new.into_temp_path());
+                into_file(argv, new, &mut set).ok_or_else(|| {
+                    let why = t("명령에 따옴표가 있음", "there is a quote in the command");
+                    RunError::NotStarted(why.into())
+                })?
+            }
+            false => argv,
+        };
+        let code = terminal(argv, &set, &gitstat::LEAD_ELSEWHERE).map_err(RunError::NotStarted)?;
+        let mut said = Vec::new();
+        if let Some(mut file) = file.and_then(|file| std::fs::File::open(&file).ok()) {
+            let mut part = [0; 8192];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut file, &mut part) {
+                self::keep(&mut said, &part[..n]);
+            }
+        }
+        Ok(Ran {
+            code,
+            said,
+            stopped: broken_off(code),
             started: true,
         })
     }
@@ -655,6 +713,53 @@ pub(crate) fn failed(ran: Ran, commands: &git_write::Commands) -> End {
             record: code,
         },
     }
+}
+
+/// By a Ctrl-C there (the last is what Windows says), or a signal.
+fn broken_off(code: Option<i32>) -> bool {
+    matches!(code, None | Some(130 | -1_073_741_510))
+}
+
+/// `argv` with its standard output in `file`; the rest of it stays on the
+/// terminal. `None`: it cannot be said.
+#[cfg(not(windows))]
+fn into_file(
+    argv: Vec<OsString>,
+    file: &Path,
+    _: &mut Vec<(OsString, OsString)>,
+) -> Option<Vec<OsString>> {
+    let line = "file=$1; shift; exec \"$@\" >\"$file\"";
+    let mut whole = ["/bin/sh", "-c", line, "sh"].map(OsString::from).to_vec();
+    whole.push(file.into());
+    whole.extend(argv);
+    Some(whole)
+}
+
+/// cmd.exe has no way to quote a `%`: it takes every word, and the quotes
+/// around it, from a variable, and does not look for more in what it put in.
+#[cfg(windows)]
+fn into_file(
+    mut argv: Vec<OsString>,
+    file: &Path,
+    set: &mut Vec<(OsString, OsString)>,
+) -> Option<Vec<OsString>> {
+    argv.push(file.into());
+    let last = argv.len() - 1;
+    let mut line = String::new();
+    for (i, word) in argv.into_iter().enumerate() {
+        // (one at the end would take the quote after it along)
+        let text = word.to_str()?;
+        if text.contains('"') || text.ends_with('\\') {
+            return None;
+        }
+        let out = if i == last { ">" } else { "" };
+        line += &format!("{out}%HDIR_Q%%HDIR_{i}%%HDIR_Q% ");
+        set.push((format!("HDIR_{i}").into(), word));
+    }
+    set.push(("HDIR_Q".into(), "\"".into()));
+    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let cmd = [cmd, "/D".into(), "/V:OFF".into(), "/S".into(), "/C".into()];
+    Some(cmd.into_iter().chain([line.trim_end().into()]).collect())
 }
 
 pub(crate) struct Ran {

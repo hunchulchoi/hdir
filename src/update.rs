@@ -297,17 +297,6 @@ pub enum Plan {
     Recopy,
 }
 
-impl Plan {
-    /// Without a terminal (the `hdir-gui` window) nothing is run: the commands
-    /// would have nowhere to show their output or ask for a password.
-    pub fn in_front(self, terminal: bool) -> Plan {
-        match self {
-            Plan::Run(commands) if !terminal => Plan::AfterQuit(commands),
-            plan => plan,
-        }
-    }
-}
-
 /// How to renew an `hdir.app` that is not Homebrew's own.
 pub fn recopy_lines() -> Vec<String> {
     let text = [
@@ -551,8 +540,6 @@ pub struct Env {
     pub windows: bool,
     pub linux: bool,
     pub root: bool,
-    /// The front end can suspend into a terminal (the window cannot).
-    pub terminal: bool,
     /// `HDIR_NO_UPDATE_CHECK`: nothing by itself.
     pub off: bool,
     /// Where the update commands run.
@@ -566,7 +553,7 @@ pub fn env_off(value: Option<&std::ffi::OsStr>) -> bool {
 
 impl Env {
     /// The running program on this computer.
-    pub fn real(terminal: bool) -> Env {
+    pub fn real() -> Env {
         let home = dirs::home_dir();
         let cargo = std::env::var_os("CARGO_HOME")
             .filter(|v| !v.is_empty())
@@ -592,7 +579,6 @@ impl Env {
             windows: cfg!(windows),
             linux: cfg!(target_os = "linux"),
             root,
-            terminal,
             off: env_off(std::env::var_os("HDIR_NO_UPDATE_CHECK").as_deref()),
             home: home.unwrap_or_else(std::env::temp_dir),
         }

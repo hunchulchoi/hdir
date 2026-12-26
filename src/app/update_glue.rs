@@ -49,20 +49,12 @@ fn check_failed_msg() -> String {
 }
 
 impl App {
-    /// Turn the check on for the real program in a terminal; `new` leaves it
+    /// Turn the check on for the real program; `new` leaves it
     /// off, so tests never ask a server.
     pub fn enable_update_check(&mut self) {
         // not before the settings say that it is wanted
         if !self.starts_blind() {
-            self.enable_updates(Env::real(true));
-        }
-    }
-
-    /// The same for the window, which shows the commands and runs none.
-    pub fn enable_update_window(&mut self) {
-        // not before the settings say that it is wanted
-        if !self.starts_blind() {
-            self.enable_updates(Env::real(false));
+            self.enable_updates(Env::real());
         }
     }
 
@@ -283,15 +275,14 @@ impl App {
         let Some(u) = &self.update else {
             return;
         };
-        let (current, windows, root, terminal) =
-            (u.env.current, u.env.windows, u.env.root, u.env.terminal);
+        let (current, windows, root) = (u.env.current, u.env.windows, u.env.root);
         let program = u.program.clone();
         let mut lines = vec![crate::tr!(
             "새 버전 {version} (지금 {current})",
             "New version {version} (now {current})"
         )];
         let title = crate::i18n::t("업데이트", "Update hdir");
-        let commands = match crate::update::plan(how, version, windows, root).in_front(terminal) {
+        let commands = match crate::update::plan(how, version, windows, root) {
             Plan::Run(commands) => commands,
             Plan::AfterQuit(commands) => {
                 // Windows does not replace a program that runs, and these
@@ -381,7 +372,7 @@ impl App {
         // there must not choose what runs
         let home = u.env.home.clone();
         let system = Arc::clone(&u.env.system);
-        Some(Work::new(
+        let work = Work::new(
             job,
             move |job, hands| {
                 let launcher = &hands.launcher;
@@ -408,7 +399,9 @@ impl App {
                 Ok(installed)
             },
             |app, job, came, left| app.updated(&job, left.map(|()| or_not_run(came))),
-        ))
+        );
+        let title = crate::i18n::t("hdir 업데이트", "Update of hdir");
+        Some(work.titled(title.into()).alone())
     }
 
     /// The commands of the update are done; it gives the version there now.

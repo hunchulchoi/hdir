@@ -393,6 +393,11 @@ pub fn spawn_on(
     for (name, value) in set {
         command.env(name, value);
     }
+    // hdir's own names another terminal: who signs would ask there
+    #[cfg(unix)]
+    if let Some(name) = pair.master.tty_name() {
+        command.env("GPG_TTY", name);
+    }
     command.cwd(cwd);
 
     // everything that can fail goes before the program starts

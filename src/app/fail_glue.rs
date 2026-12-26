@@ -168,9 +168,6 @@ impl App {
         if closed {
             // its repeats are not for what is behind
             self.held_no = Some(key.code);
-            if let Some(folder) = self.fail_box.wants_terminal() {
-                self.open_terminal_at(folder);
-            }
             self.tick_netcheck();
         }
         true

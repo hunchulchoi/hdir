@@ -9,7 +9,7 @@ use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::t;
 use crate::packages::Manager;
-use crate::packages_ask::{Ask, Verb, id_of, lines, whole_lines, words_of};
+use crate::packages_ask::{Ask, Verb, id_of, lines, words_of};
 use crate::packages_change::shown_lines;
 use crate::packages_run::{LocalRunner, RemoteRunner, Runner, Unavailable, winget_error};
 use crate::packages_view::Outcome;
@@ -267,29 +267,6 @@ impl App {
 
     fn ask_packages(&mut self, ask: Ask) {
         let (title, yes) = words_of(ask.verb);
-        // a window has no terminal: the commands are only shown
-        if self.batch_login {
-            let heading = t("터미널에서 실행하세요:", "Run it in a terminal:");
-            let mut text = vec![heading.to_string()];
-            text.extend(whole_lines(&ask));
-            // to paste: the commands alone
-            let commands: Vec<String> = ask
-                .steps
-                .commands
-                .iter()
-                .flat_map(|c| shown_lines(std::slice::from_ref(c), None))
-                .map(|l| l.strip_prefix("$ ").unwrap_or(&l).to_string())
-                .collect();
-            let buttons = vec![
-                t("명령 복사(y)", "Copy (y)").to_string(),
-                t("닫기", "Close").to_string(),
-            ];
-            // (a low screen cuts the text, never the buttons)
-            let dialog = Dialog::choice_with_default(title, text, buttons, 1).cut_lines(vec![0]);
-            self.status = None;
-            self.dialog = Some((dialog, PendingAction::PackagesCopy(commands.join("\n"))));
-            return;
-        }
         // the terminal is taken from what runs
         if self.jobs_run() {
             return self.refuse_packages();
@@ -320,12 +297,6 @@ impl App {
             fits,
         };
         self.dialog = Some((dialog, PendingAction::Packages(Box::new(job))));
-    }
-
-    /// The commands of the box of a front end without a terminal.
-    pub(super) fn copy_packages(&mut self, commands: &str) {
-        let done = t("명령을 복사함", "Commands copied").to_string();
-        self.copy_raw_text(commands, done);
     }
 
     /// The question goes with its window, and is made again for a screen of
@@ -378,12 +349,13 @@ impl App {
             return None;
         }
         let job = self.pending_packages.take()?;
+        let title = crate::tr!("패키지: {}", "Packages: {}", words_of(job.ask.verb).0);
         if job.ask.manager == Manager::Winget {
-            return Some(self.each_work(job));
+            return Some(self.each_work(job).titled(title).alone());
         }
         // not the panel's folder: its files must not choose what runs
         let home = self.packages_folder();
-        Some(Work::new(
+        let work = Work::new(
             job,
             move |job, hands| run_all(&job.ask, &home, hands),
             |app, job, came, left| {
@@ -403,7 +375,8 @@ impl App {
                 }
                 app.packages_ran(job.serial, said, done);
             },
-        ))
+        );
+        Some(work.titled(title).alone())
     }
 
     /// Where the commands run.

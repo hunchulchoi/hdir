@@ -217,19 +217,6 @@ fn the_window_front_end_opens_a_new_terminal_instead() {
     drop(t);
 }
 
-#[cfg(unix)]
-#[test]
-fn the_window_front_end_cannot_on_a_server_yet() {
-    let (_t, mut app, _ssh) = ssh_env();
-    connect_prod(&mut app);
-    let fake = faked(&mut app);
-    app.log_in_without_a_terminal();
-    open(&mut app);
-    assert!(!app.has_pending_shell());
-    assert!(fake.spawned.lock().unwrap().is_empty());
-    assert!(app.status.as_deref().unwrap().contains("GUI"));
-}
-
 #[test]
 fn hdir_started_in_such_a_shell_says_so() {
     let (_t, mut app) = fixture();

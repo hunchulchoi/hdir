@@ -44,9 +44,10 @@ pub enum Place {
     /// On a worker; with a signature [`End::Sign`] comes instead.
     #[default]
     Worker,
-    /// On a worker in any case: there is no terminal.
+    /// On a worker, where it ends if it has something to ask: the window's
+    /// box does not open for a push that asks nothing.
     NoTerminal,
-    /// hdir's screen is down, and git has the terminal.
+    /// git has a terminal: hdir's own, whose screen is down, or the box.
     Terminal,
 }
 
