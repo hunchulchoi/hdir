@@ -1,7 +1,8 @@
 //! Trash support built only on the operating system's own trash.
 //!
 //! hdir keeps no trash store of its own: F8 hands paths to the `trash` crate
-//! (macOS: the Finder, so "Put Back" works, but only on the home's disk: on one
+//! (macOS: the Finder, so "Put Back" works, but for no link, and only on the
+//! home's disk: on one
 //! that can have no trash it deletes for good), and on Linux the freedesktop trash is
 //! listed / restored / purged through `trash::os_limited`. Everything sits
 //! behind [`TrashBackend`] so the app logic can be tested with a fake.
@@ -583,8 +584,15 @@ fn volume(path: &Path) -> Option<Volume> {
 /// `trash`'s? It gives "Put Back", but on a disk that can have no trash it
 /// deletes for good without a word.
 #[cfg(target_os = "macos")]
-fn by_finder(folder: Option<&Volume>, trash: Option<&Volume>, mounted_there: bool) -> bool {
-    !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
+fn by_finder(
+    folder: Option<&Volume>,
+    trash: Option<&Volume>,
+    mounted_there: bool,
+    link: bool,
+) -> bool {
+    // for a link the Finder (macOS 27) asks for a password, and once it has
+    // it neither moves the link nor answers: two minutes, then an error
+    !link && !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
 }
 
 /// The volume of the trash in `home`: a real folder there. A link would vouch
@@ -610,9 +618,15 @@ fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     if path.to_str().is_none() {
         return Err(std::io::ErrorKind::InvalidFilename.into());
     }
-    let mounted_there = path.symlink_metadata()?.dev() != folder.metadata()?.dev();
+    let item = path.symlink_metadata()?;
+    let mounted_there = item.dev() != folder.metadata()?.dev();
     let trash = dirs::home_dir().and_then(|h| home_trash(&h));
-    let finder = by_finder(volume(&folder).as_ref(), trash.as_ref(), mounted_there);
+    let finder = by_finder(
+        volume(&folder).as_ref(),
+        trash.as_ref(),
+        mounted_there,
+        item.is_symlink(),
+    );
     Ok((path, finder))
 }
 
@@ -1392,7 +1406,8 @@ mod tests {
         let volume = |at: &str, own| super::Volume { at: at.into(), own };
         let (home, net) = (volume("/data", true), volume("/data", false));
         let other = volume("/Volumes/x", true);
-        assert!(super::by_finder(Some(&home), Some(&home), false));
+        assert!(super::by_finder(Some(&home), Some(&home), false, false));
+        assert!(!super::by_finder(Some(&home), Some(&home), false, true));
         for (folder, trash, mounted_there) in [
             (Some(&other), Some(&home), false),
             // a disk mounted at the item itself
@@ -1404,7 +1419,7 @@ mod tests {
             (Some(&home), None, false),
             (None, None, false),
         ] {
-            let finder = super::by_finder(folder, trash, mounted_there);
+            let finder = super::by_finder(folder, trash, mounted_there, false);
             assert!(!finder, "{folder:?} {trash:?} {mounted_there}");
         }
     }
@@ -1443,6 +1458,57 @@ mod tests {
         assert!(super::way_for(&link.join("..")).is_err());
         let (own, here) = (super::volume(&disk.at()), super::volume(disk.tmp.path()));
         assert!(own.is_some() && own != here, "{own:?} {here:?}");
+    }
+
+    /// The Finder asks for a password for a link, and then neither moves it
+    /// nor answers (macOS 27).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_is_not_left_to_the_finder() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        std::fs::write(at("file"), "1").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        for (link, to) in [("a", "file"), ("b", "folder"), ("c", "nowhere")] {
+            symlink(to, at(link)).unwrap();
+            let (path, finder) = super::way_for(&at(link)).unwrap();
+            assert!(!finder, "{link}");
+            assert_eq!(path.file_name().unwrap(), link, "the link, not its target");
+        }
+        // what is reached through one is no link
+        std::fs::write(at("folder/x"), "1").unwrap();
+        let plain = super::way_for(&at("file")).unwrap().1;
+        assert_eq!(super::way_for(&at("b/x")).unwrap().1, plain);
+        let home = dirs::home_dir().and_then(|h| super::home_trash(&h));
+        assert_eq!(plain, home.is_some() && super::volume(tmp.path()) == home);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_goes_to_the_trash_and_its_target_stays() {
+        use super::TrashBackend;
+        use std::os::unix::fs::symlink;
+        let disk = Disk::new();
+        let at = |name: &str| disk.at().join(name);
+        std::fs::write(at("file"), "1").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        std::fs::write(at("folder/x"), "2").unwrap();
+        let links = [("a", "file"), ("b", "folder"), ("c", "nowhere")];
+        let paths = links.map(|(link, to)| {
+            symlink(to, at(link)).unwrap();
+            at(link)
+        });
+        let done = super::SystemTrash.delete(&paths);
+        assert!(done.iter().all(|(_, r)| r.is_ok()), "{done:?}");
+        let uid = unsafe { libc::getuid() };
+        for (link, to) in links {
+            assert!(at(link).symlink_metadata().is_err(), "{link}");
+            let kept = at(&format!(".Trashes/{uid}/{link}"));
+            assert_eq!(std::fs::read_link(kept).unwrap(), Path::new(to));
+        }
+        assert_eq!(std::fs::read_to_string(at("file")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(at("folder/x")).unwrap(), "2");
     }
 
     /// A disk of its own (an image), detached with the test's end.
@@ -1503,10 +1569,15 @@ mod tests {
         let disk = Disk::new();
         // (a file where the folder of the trash would be)
         std::fs::write(disk.at().join(".Trashes"), "x").unwrap();
-        let (a, b) = (disk.at().join("a"), disk.at().join("b"));
+        let [a, b, link] = ["a", "b", "link"].map(|name| disk.at().join(name));
         std::fs::write(&a, "1").unwrap();
         std::fs::write(&b, "2").unwrap();
-        for paths in [vec![a.clone()], vec![a.clone(), b.clone()]] {
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        for paths in [
+            vec![a.clone()],
+            vec![link.clone()],
+            vec![a.clone(), b, link],
+        ] {
             let done = super::SystemTrash.delete(&paths);
             assert_eq!(done.len(), paths.len());
             for (path, end) in done {
@@ -1515,7 +1586,7 @@ mod tests {
                     why.contains("휴지통이 없") || why.contains("no trash"),
                     "{why}"
                 );
-                assert!(path.exists(), "{path:?}");
+                assert!(path.symlink_metadata().is_ok(), "{path:?}");
             }
         }
     }
