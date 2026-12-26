@@ -21,6 +21,9 @@ pub(super) struct Hands {
     pub(super) discard: Arc<dyn Fn() + Send + Sync>,
     /// Writes where the programs do.
     pub(super) write: Arc<Writes>,
+    /// For what starts its program itself: the terminal to run it on, where
+    /// that is not hdir's own.
+    pub(super) terminal: Option<Arc<crate::git_do::OnTerminal>>,
 }
 
 impl Hands {
@@ -89,6 +92,8 @@ pub(super) struct Work {
     /// A Ctrl+C meanwhile is the program's (see
     /// [`crate::term::ChildInterrupts`]).
     holds: bool,
+    /// No queued job starts meanwhile.
+    alone: bool,
 }
 
 impl Work {
@@ -114,6 +119,7 @@ impl Work {
             halves: Box::new(piece),
             title: String::new(),
             holds: false,
+            alone: false,
         }
     }
 
@@ -125,6 +131,17 @@ impl Work {
     pub(super) fn titled(mut self, title: String) -> Self {
         self.title = title;
         self
+    }
+
+    /// It replaces programs, hdir's own perhaps: no queued job starts beside
+    /// it (in a terminal nothing does anyway).
+    pub(super) fn alone(mut self) -> Self {
+        self.alone = true;
+        self
+    }
+
+    pub(super) fn is_alone(&self) -> bool {
+        self.alone
     }
 
     pub(super) fn title(&self) -> &str {
@@ -156,6 +173,7 @@ impl App {
             write: Arc::new(|bytes| {
                 let _ = std::io::stderr().write_all(bytes);
             }),
+            terminal: None,
         }
     }
 

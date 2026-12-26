@@ -175,7 +175,6 @@ fn a_front_end_without_a_terminal_keeps_what_waits_for_its_box() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::Char(':'));
     let copy = plant_waiting_edit(&mut app);
-    assert!(!app.cancel_pending_actions("no terminal"));
     assert!(!app.work_in_a_box(), "not over the line being typed");
     press(&mut app, KeyCode::Esc);
     assert!(app.has_pending_edit() && copy.exists());

@@ -22,6 +22,13 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Starts) {
     app.mono = fake_mono;
     app.shell_path = "/bin/zsh".into();
     app.log_in_without_a_terminal();
+    let starts = fake_starts(&mut app);
+    draw_text(&mut app, w, h);
+    (tmp, app, starts)
+}
+
+/// The programs of the box, which are fakes from now on.
+pub(super) fn fake_starts(app: &mut App) -> Starts {
     let starts: Starts = Arc::default();
     let kept = Arc::clone(&starts);
     app.shell_start = Arc::new(move |start| {
@@ -29,19 +36,46 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Starts) {
         kept.lock().unwrap().push((start, Arc::clone(&seen)));
         Ok(Box::new(Fake(seen)) as Box<dyn Pty>)
     });
-    draw_text(&mut app, w, h);
-    (tmp, app, starts)
+    starts
+}
+
+/// The real start of git, and of the shell that writes for it to a file.
+pub(super) fn starts_git(app: &mut App) {
+    app.shell_start = Arc::new(|s| {
+        let name = Path::new(&s.argv[0]).file_stem().unwrap().to_os_string();
+        let known = ["git", "sh", "cmd"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n));
+        assert!(known, "{name:?}");
+        let pty = shell_glue::start_pty(&s).map_err(|e| e.to_string())?;
+        Ok(Box::new(pty) as Box<dyn Pty>)
+    });
+}
+
+/// Until the box has `text` on its screen.
+pub(super) fn box_shows(app: &mut App, text: &str) {
+    let start = Instant::now();
+    loop {
+        let shot = draw_text(app, 80, 24);
+        if shot.contains(text) {
+            return;
+        }
+        let late = start.elapsed().as_secs() >= 30;
+        assert!(!late, "never seen: {text}\n{shot}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn hit_as(app: &mut App, code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) {
     app.handle_event(Event::Key(KeyEvent::new_with_kind(code, mods, kind)));
 }
 
-fn hit(app: &mut App, code: KeyCode) {
+pub(super) fn hit(app: &mut App, code: KeyCode) {
     hit_as(app, code, KeyModifiers::NONE, KeyEventKind::Press);
 }
 
-fn types(app: &mut App, text: &str) {
+pub(super) fn types(app: &mut App, text: &str) {
     text.chars().for_each(|c| hit(app, KeyCode::Char(c)));
 }
 
@@ -179,15 +213,8 @@ fn there_is_one_box_and_what_is_queued_waits_for_it() {
         listed: true,
     });
     assert!(!app.has_pending_edit() && !app.work_in_a_box());
-    assert!(
-        !app.cancel_pending_actions("no"),
-        "it is not refused either"
-    );
     // a question that comes meanwhile is seen, and answered, afterwards
-    app.dialog = Some((
-        Dialog::confirm("Q?", vec![]),
-        PendingAction::PackagesCopy(String::new()),
-    ));
+    app.dialog = Some((Dialog::confirm("Q?", vec![]), PendingAction::Notice));
     types(&mut app, "y");
     assert_eq!(seen.take_sent(), "y");
     assert!(!draw_text(&mut app, 80, 24).contains("Q?"));
@@ -296,6 +323,7 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
             let _ = hands.launcher.run_shell(&["one".into()], Path::new("/"));
             hands.say("and now two");
             let _ = hands.launcher.run_shell(&["two".into()], Path::new("/"));
+            hands.say("done");
             hands.launcher.wait_key_after(0);
         },
         |_, (), _, _| {},
@@ -319,13 +347,25 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
     }
     until(&mut app, |a| a.box_waits_for_a_key());
     let shot = draw_text(&mut app, 80, 24);
-    let lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
-    assert_eq!(
-        lines[..6],
-        ["looking", "found?[6n", "first", "", "and now two", "second"],
-        "{shot}"
-    );
-    assert!(!shot.contains("full"), "{shot}");
+    let mut lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
+    let whole = app.box_text();
+    let mut said = vec![
+        "looking",
+        "found?[6n",
+        "first",
+        "",
+        "and now two",
+        "second",
+        "done",
+    ];
+    if cfg!(windows) {
+        // each program begins on an empty screen
+        assert_eq!(lines[0], "second", "{shot}");
+        lines = whole.lines().filter(|l| !l.is_empty()).collect();
+        said.remove(3);
+    }
+    assert_eq!(lines[..said.len()], said, "{shot}");
+    assert!(!whole.contains("full"), "{whole}");
 }
 
 /// What it wrote last may come after its end.
@@ -465,6 +505,59 @@ fn the_program_is_told_the_size_the_window_has_now() {
     draw_text(&mut app, 1, 1);
 }
 
+/// The whole window is a shell on the server.
+#[test]
+fn a_shell_on_a_server_runs_in_the_box() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    let server = crate::testutil::FakeStreamCmd::new();
+    app.panels[0].location = Location::Remote(server.session());
+    app.panel_action(Action::Subshell);
+    assert!(app.work_in_a_box());
+    until(&mut app, |a| a.box_takes_text());
+    let (start, seen) = &starts.lock().unwrap()[0];
+    assert_eq!(start.argv[0], "ssh");
+    assert!(start.argv.iter().any(|a| a == "-t"), "{:?}", start.argv);
+    // (as it is told in a terminal that is given to the shell)
+    assert!(
+        start
+            .set
+            .iter()
+            .any(|(name, _)| name == crate::subshell::ENV)
+    );
+    let shown = draw_text(&mut app, 80, 24);
+    assert!(shown.contains("셸: "), "{shown}");
+    types(&mut app, "\\ls");
+    assert_eq!(seen.take_sent(), "\\ls");
+    seen.exits(1);
+    until(&mut app, |a| !a.box_is_open());
+}
+
+/// What waits when programs are being replaced waits on, and goes on then.
+#[test]
+fn no_queued_job_starts_beside_an_update() {
+    use crate::app::work::Work;
+    for alone in [false, true] {
+        let (tmp, mut app, _starts) = app_of(80, 24);
+        let (go, held) = mpsc::channel::<()>();
+        let work = Work::new((), move |_, _| held.recv().is_ok(), |_, _, _, _| {});
+        let work = if alone { work.alone() } else { work };
+        app.open_box(work);
+        press(&mut app, KeyCode::Down);
+        let copy = tmp.path().join("right").join("a.txt");
+        press(&mut app, KeyCode::F(5));
+        press(&mut app, KeyCode::Enter);
+        for _ in 0..50 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.box_is_open());
+        assert_eq!(app.job.is_some() || copy.exists(), !alone);
+        drop(go);
+        until(&mut app, |a| !a.box_is_open() && a.job.is_none());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "A");
+    }
+}
+
 mod real {
     use super::*;
 
@@ -491,17 +584,7 @@ mod real {
 
     /// (The line itself is on the screen too, below.)
     fn shows(app: &mut App, text: &str) {
-        let start = Instant::now();
-        loop {
-            let shot = draw_text(app, 80, 24);
-            if shot.contains(text) {
-                return;
-            }
-            let late = start.elapsed().as_secs() >= 30;
-            assert!(!late, "never seen: {text}\n{shot}");
-            app.tick();
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        box_shows(app, text);
     }
 
     /// cmd reads its line itself, and wants its quotes as they are.

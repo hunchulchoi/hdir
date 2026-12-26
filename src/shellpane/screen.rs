@@ -262,9 +262,36 @@ impl Screen {
         }
     }
 
+    /// What is shown goes to the earlier output, and the screen is empty.
+    pub fn put_away(&mut self) {
+        let last = self.size().0;
+        let used = usize::from(self.parser.screen().cursor_position().0) + 1;
+        if used == 1 && self.text().trim().is_empty() {
+            return;
+        }
+        // (it scrolls off the top only from the bottom row)
+        let mut bytes = format!("\x1b[{last};1H").into_bytes();
+        bytes.extend(b"\r\n".repeat(used));
+        bytes.extend(b"\x1b[H");
+        self.process(&bytes);
+    }
+
     /// The text of what is shown, without colours.
     pub fn text(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    /// The earlier output and what is shown, without colours.
+    #[cfg(test)]
+    pub(crate) fn whole_text(&mut self) -> String {
+        self.scroll_up(1_000_000);
+        let mut whole = String::new();
+        while self.scrolled() > 0 {
+            whole += self.text().lines().next().unwrap_or_default();
+            whole.push('\n');
+            self.scroll_down(1);
+        }
+        whole + &self.text()
     }
 
     /// Whether the arrows are sent in their application form.
@@ -414,6 +441,20 @@ mod tests {
         (buf.area.left()..buf.area.right())
             .map(|x| buf[(x, y)].symbol())
             .collect()
+    }
+
+    #[test]
+    fn what_is_put_away_is_in_the_earlier_output() {
+        let mut s = Screen::keeping(100, 4, 20);
+        s.put_away();
+        s.process(b"one\r\n\x1b[31mtwo\r\n");
+        s.put_away();
+        assert_eq!(s.text(), "");
+        // (as a terminal of Windows begins)
+        s.process(b"\x1b[2J\x1b[Hthree");
+        assert_eq!(s.text(), "three");
+        s.scroll_up(usize::MAX);
+        assert_eq!(s.text(), "one\ntwo\n\nthree");
     }
 
     #[test]

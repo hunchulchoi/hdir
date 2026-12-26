@@ -1385,7 +1385,7 @@ fn a_signed_commit_is_made_in_the_terminal_after_the_question() {
         return;
     };
     form(&mut app);
-    assert!(screen(&mut app, 80, 24).contains("서명: 터미널에서"));
+    assert!(screen(&mut app, 80, 24).contains("서명: 켬"));
     commit_now_after(&mut app);
     done(&mut app);
     assert!(!app.has_pending_monitor(), "asked first");
@@ -1540,8 +1540,7 @@ fn said_at_the_end(app: &mut App) -> String {
     String::from_utf8(err).unwrap()
 }
 
-/// What cannot have the terminal, or does not start, is dropped; the text is
-/// not.
+/// What does not start is dropped; the text is not.
 #[test]
 fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
     let Some((_tmp, _conf, mut app)) = to_sign(SIGNS) else {
@@ -1551,8 +1550,14 @@ fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
     done(&mut app);
     yes(&mut app);
     wait_for(&mut app, "the terminal", |a| a.has_pending_monitor());
-    assert!(app.cancel_pending_actions("no terminal"));
+    app.shell_start = Arc::new(|_| Err("no such program".into()));
+    assert!(app.work_in_a_box());
+    super::shell_tests::until(&mut app, |a| !a.box_is_open());
     assert!(!app.has_pending_monitor() && !app.git_write.running());
+    let (boxes, _) = app.fail_box.take();
+    let told = format!("{} {boxes:?}", says(&app));
+    assert!(told.contains("no such program"), "{told}");
+    done(&mut app);
     form(&mut app);
     assert_eq!(text_of(&app).0, "mine");
     super::git_pane::later(&mut app);
@@ -1562,29 +1567,53 @@ fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
     super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     let folder = app.git_write.editing.as_ref().unwrap().path().to_path_buf();
-    assert!(!app.cancel_pending_actions("no terminal"));
-    app.shell_start = Arc::new(|_| Err("no such program".into()));
     assert!(app.work_in_a_box());
     super::shell_tests::until(&mut app, |a| !a.box_is_open());
     assert!(!app.has_pending_edit() && !folder.exists());
     assert_eq!(text_of(&app).0, "mine");
 }
 
-/// The window: a signer that asks nothing works, and none gets a terminal.
+/// The window: who signs asks in the box, on the terminal it is told of.
+#[cfg(unix)]
 #[test]
-fn without_a_terminal_it_is_signed_by_the_worker() {
-    let script = format!("[ -z \"$GPG_TTY\" ] || exit 9; {SIGNS}");
-    let Some((tmp, _conf, mut app)) = to_sign(&script) else {
-        return;
-    };
-    app.log_in_without_a_terminal();
-    commit_now(&mut app);
-    done(&mut app);
-    yes(&mut app);
-    done(&mut app);
-    assert!(!app.has_pending_monitor());
-    assert_eq!(subjects(tmp.path()), "mine\none\n", "{}", says(&app));
-    assert!(is_signed(tmp.path()));
+fn a_signer_asks_in_the_box_of_the_window() {
+    use super::box_tests::{box_shows, hit, starts_git, types};
+    let script = format!(
+        "[ -c \"$GPG_TTY\" ] || exit 9; printf 'Pass''phrase: ' > \"$GPG_TTY\"; \
+         read x < \"$GPG_TTY\"; [ \"$x\" = open ] || exit 8; {SIGNS}"
+    );
+    for (word, subjects_then) in [("open", "mine\none\n"), ("wrong", "one\n")] {
+        let Some((tmp, _conf, mut app)) = to_sign(&script) else {
+            return;
+        };
+        app.log_in_without_a_terminal();
+        starts_git(&mut app);
+        commit_now(&mut app);
+        done(&mut app);
+        yes(&mut app);
+        wait_for(&mut app, "the box's turn", |a| a.has_pending_monitor());
+        assert!(app.work_in_a_box());
+        box_shows(&mut app, "Passphrase:");
+        box_shows(&mut app, "git: 커밋");
+        types(&mut app, word);
+        hit(&mut app, KeyCode::Enter);
+        if word == "wrong" {
+            super::shell_tests::until(&mut app, |a| a.box_waits_for_a_key());
+            screen(&mut app, 80, 24);
+            hit(&mut app, KeyCode::Enter);
+        }
+        super::shell_tests::until(&mut app, |a| !a.box_is_open());
+        assert_eq!(subjects(tmp.path()), subjects_then, "{}", says(&app));
+        if word == "open" {
+            assert!(says(&app).contains("커밋함: "), "{}", says(&app));
+            assert!(is_signed(tmp.path()));
+        } else {
+            assert_eq!(app.fail_box.take().0.len(), 1);
+            done(&mut app);
+            form(&mut app);
+            assert_eq!(text_of(&app).0, "mine", "the text is kept");
+        }
+    }
 }
 
 fn is_signed(dir: &Path) -> bool {

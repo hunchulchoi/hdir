@@ -81,6 +81,8 @@ enum Stage {
 
 pub(super) struct WorkBox {
     title: String,
+    /// No queued job starts beside it.
+    pub(super) alone: bool,
     words: Receiver<Word>,
     done: Receiver<Work>,
     shared: Arc<Shared>,
@@ -154,6 +156,7 @@ impl Line {
         argv: Vec<OsString>,
         cwd: &Path,
         env: &[(OsString, OsString)],
+        without: &[&str],
     ) -> Result<i32, String> {
         if self.shared.stopped.load(Ordering::SeqCst) {
             return Ok(KILLED);
@@ -165,13 +168,21 @@ impl Line {
         };
         let mut set = self.set.clone();
         set.extend_from_slice(env);
-        let (rows, cols) = self.shared.on_screen(|s| s.size());
+        let mut remove = self.remove.clone();
+        remove.extend(without.iter().map(OsString::from));
+        let (rows, cols) = self.shared.on_screen(|s| {
+            // a new terminal of Windows begins with an empty screen
+            if cfg!(windows) {
+                s.put_away();
+            }
+            s.size()
+        });
         let pty = (self.start)(shell_glue::Start {
             argv: found_from(argv, &cwd),
             cwd,
             server: None,
             set,
-            remove: self.remove.clone(),
+            remove,
             rows,
             cols,
             lines: self.lines,
@@ -199,8 +210,10 @@ impl Line {
     }
 }
 
-/// The main screen, plain arrows, plain paste, a cursor, no colours.
-const AS_IT_WAS: &[u8] = b"\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[m";
+/// The main screen, plain arrows, plain paste, a cursor, no colours. (Not
+/// `?1049l`: that puts the cursor where it was saved last, which is the top
+/// after a program that never left the main screen.)
+const AS_IT_WAS: &[u8] = b"\x1b[?47l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[m";
 
 /// The commands of work that is done in the box: a login is typed there.
 struct BoxCmd {
@@ -210,7 +223,7 @@ struct BoxCmd {
 
 impl Cmd for BoxCmd {
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
-        match self.line.run(argv.to_vec(), Path::new("."), &[]) {
+        match self.line.run(argv.to_vec(), Path::new("."), &[], &[]) {
             // (no code and no words: broken off)
             Ok(KILLED) => CmdOutput::default(),
             Ok(code) => CmdOutput {
@@ -304,13 +317,13 @@ struct BoxLauncher {
 
 impl launcher::Launcher for BoxLauncher {
     fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
-        launcher::told(self.line.run(argv.to_vec(), cwd, &[])?)
+        launcher::told(self.line.run(argv.to_vec(), cwd, &[], &[])?)
     }
 
     fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
         match for_cmd(argv) {
-            Some((argv, quote)) => self.line.run(argv, cwd, &[quote]),
-            None => self.line.run(argv.to_vec(), cwd, &[]),
+            Some((argv, quote)) => self.line.run(argv, cwd, &[quote], &[]),
+            None => self.line.run(argv.to_vec(), cwd, &[], &[]),
         }
     }
 
@@ -320,7 +333,7 @@ impl launcher::Launcher for BoxLauncher {
         cwd: &Path,
         env: &[(OsString, OsString)],
     ) -> Result<i32, String> {
-        self.line.run(argv.to_vec(), cwd, env)
+        self.line.run(argv.to_vec(), cwd, env, &[])
     }
 
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
@@ -364,16 +377,11 @@ impl App {
             self.master_work()
         } else if self.has_pending_edit() {
             self.edit_work()
-        } else if self.has_pending_shell() && !self.has_pending_subshell() {
+        } else if self.has_pending_shell() {
             self.shell_work()
-        } else if self.pending_monitor.is_some()
-            && self.git_write.sign.is_none()
-            && self.has_pending_monitor()
-        {
+        } else if self.has_pending_monitor() {
             self.monitor_work()
-        } else if (self.pending_run.is_some() || self.waiting_run.is_some())
-            && self.has_pending_run()
-        {
+        } else if self.has_pending_run() {
             self.run_work()
         } else {
             return false;
@@ -387,6 +395,7 @@ impl App {
     pub(super) fn open_box(&mut self, work: Work) {
         let now = (self.mono)();
         let title = crate::compare_view::sanitize(work.title());
+        let alone = work.is_alone();
         let (words, heard) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let area = Rect::new(0, 0, self.term_width, self.term_height);
@@ -422,6 +431,7 @@ impl App {
         self.leader = None;
         self.work_box = Some(WorkBox {
             title,
+            alone,
             words: heard,
             done,
             shared,
@@ -450,6 +460,7 @@ impl App {
         });
         let editors = Arc::clone(&line);
         let written = Arc::clone(&line);
+        let given = Arc::clone(&line);
         Hands {
             cmd: Arc::new(BoxCmd {
                 under: Arc::clone(&self.cmd),
@@ -460,13 +471,17 @@ impl App {
                 line,
             }),
             editor: Arc::new(move |argv| {
-                let code = editors.run(argv.to_vec(), Path::new("."), &[]);
+                let code = editors.run(argv.to_vec(), Path::new("."), &[], &[]);
                 crate::editor::told(argv, code.map(|c| (c != KILLED).then_some(c)))
             }),
             // what is typed goes to hdir until the program is there, and is
             // dropped by the box: nothing waits on a terminal
             discard: Arc::new(|| {}),
             write: Arc::new(move |text| written.shared.write(text)),
+            terminal: Some(Arc::new(move |argv, set, without| {
+                let code = given.run(argv, Path::new("."), set, without)?;
+                Ok((code != KILLED).then_some(code))
+            })),
         }
     }
 
@@ -602,16 +617,19 @@ impl App {
             return;
         }
         let t = crate::i18n::t;
+        let lost = match b.alone {
+            true => t(
+                "설치가 반쯤 된 채 남을 수 있습니다. hdir는 끝나지 않습니다.",
+                "It may leave something half installed. hdir goes on.",
+            ),
+            false => t(
+                "저장하지 않은 것은 사라집니다. hdir는 끝나지 않습니다.",
+                "What it has not saved is lost. hdir goes on.",
+            ),
+        };
         let dialog = Dialog::choice_with_default(
             t("실행 중인 프로그램을 끝낼까요?", "End the program?"),
-            vec![
-                b.title.clone(),
-                t(
-                    "저장하지 않은 것은 사라집니다. hdir는 끝나지 않습니다.",
-                    "What it has not saved is lost. hdir goes on.",
-                )
-                .to_string(),
-            ],
+            vec![b.title.clone(), lost.to_string()],
             vec![
                 t("프로그램 끝내기", "End it").to_string(),
                 t("취소", "Cancel").to_string(),
@@ -710,6 +728,20 @@ impl App {
         self.box_left = true;
         self.terminal_returned();
         work.after(self, Ok(()));
+    }
+
+    /// All that was written in the box so far: on Windows what was there
+    /// before a program is not on its screen.
+    #[cfg(test)]
+    pub(super) fn box_text(&self) -> String {
+        let b = self.work_box.as_ref().expect("a box");
+        b.shared
+            .on_screen(crate::shellpane::screen::Screen::whole_text)
+    }
+
+    /// Programs are being replaced: no queued job starts.
+    pub(super) fn box_is_alone(&self) -> bool {
+        self.work_box.as_ref().is_some_and(|b| b.alone)
     }
 
     /// hdir leaves: the box's program ends now, and what follows from the

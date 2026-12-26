@@ -315,8 +315,6 @@ pub enum PendingAction {
     Update(update_glue::UpdateJob),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
-    /// The commands a front end without a terminal shows: `y` copies them.
-    PackagesCopy(String),
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -6995,16 +6993,12 @@ impl App {
         self.batch_login = true;
     }
 
-    /// Drop what is queued for a terminal and cannot be done in a box yet
-    /// ([`App::work_in_a_box`]) without running it. Returns whether there was
-    /// any; the status line then says `why`.
-    pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
-        let mut any = self.git_write.sign.take().is_some();
-        any |= !self.osc_out.is_empty(); // meant for a terminal
+    /// Drop what was to be copied by way of a terminal, for a front end that
+    /// has none. Returns whether there was any; the status line then says
+    /// `why`.
+    pub fn drop_osc52(&mut self, why: &str) -> bool {
+        let any = !self.osc_out.is_empty();
         self.osc_out.clear();
-        any |= (self.pending_shell.take_if(|job| job.cmd.is_none())).is_some();
-        any |= self.pending_update.take().is_some();
-        any |= self.pending_packages.take().is_some();
         if any {
             self.status = Some(why.to_string());
         }
@@ -9843,10 +9837,16 @@ impl App {
             Some(_) => cmdline::ShellKind::Posix,
             None => cmdline::shell_kind(&self.shell_path),
         };
-        let banner = crate::subshell::banner(kind, !self.blockers().is_empty());
+        // (what is queued does not wait for the window's box, as this would say)
+        let jobs = !self.batch_login && !self.blockers().is_empty();
+        let banner = crate::subshell::banner(kind, jobs);
+        let title = match &session {
+            Some(s) => crate::tr!("셸: {}", "Shell: {}", s.target.host),
+            None => String::new(),
+        };
         let local = session.is_none();
         let program = argv[0].to_string_lossy().into_owned();
-        Work::new(
+        let work = Work::new(
             (cwd, session),
             move |_, hands| {
                 let launcher = &hands.launcher;
@@ -9875,7 +9875,8 @@ impl App {
                 let ran = (or_not_run(result), gone.unwrap_or(false));
                 app.subshell_ended(&program, &cwd, session, ran, left);
             },
-        )
+        );
+        work.titled(title)
     }
 
     /// The shell is done; `gone`: its folder is no longer there.
@@ -9935,18 +9936,8 @@ impl App {
         }
         let panel = self.active_panel();
         let remote = panel.location.session().cloned();
-        if self.batch_login {
-            if remote.is_some() {
-                self.status = Some(
-                    crate::i18n::t(
-                        "GUI에서는 서버 셸을 아직 열 수 없음",
-                        "The GUI cannot open a shell on a server yet",
-                    )
-                    .into(),
-                );
-            } else {
-                self.open_in_terminal();
-            }
+        if self.batch_login && remote.is_none() {
+            self.open_in_terminal();
             return;
         }
         if panel.location.is_list() {
@@ -14652,7 +14643,12 @@ impl App {
     /// may have become free: a job ended, a task ended, a job was added.
     fn pump_queue(&mut self) {
         self.fail_dead_waiting();
-        while !self.quitting && !self.leaving() && self.job.is_none() && self.task.is_none() {
+        while !self.quitting
+            && !self.leaving()
+            && !self.box_is_alone()
+            && self.job.is_none()
+            && self.task.is_none()
+        {
             let Some(start) = self.queue.next_start() else {
                 break;
             };
@@ -18062,10 +18058,6 @@ impl App {
             }
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
-            (PendingAction::PackagesCopy(commands), DialogResult::Chosen(0)) => {
-                self.copy_packages(&commands)
-            }
-            (PendingAction::PackagesCopy(_), _) => {}
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
@@ -20267,25 +20259,25 @@ mod tests {
     }
 
     #[test]
-    fn what_has_no_box_yet_is_refused_and_the_rest_waits_for_one() {
+    fn only_a_copy_by_the_terminal_is_dropped_and_the_rest_waits_for_a_box() {
         let (_t, mut app) = fixture();
         queue_every_pending_action(&mut app);
-        assert!(!app.cancel_pending_actions("GUI cannot do this yet"));
+        assert!(!app.drop_osc52("no terminal"));
         assert_eq!(app.status, None);
         app.osc_out.push_back(b"\x1b]52;c;QQ==\x07".to_vec());
-        assert!(app.cancel_pending_actions("GUI cannot do this yet"));
+        assert!(app.drop_osc52("no terminal"));
         assert!(app.osc_out.is_empty() && app.has_pending_edit());
         assert!(app.has_pending_shell());
         assert!(app.has_pending_run());
         assert!(app.has_pending_master());
-        assert_eq!(app.status.as_deref(), Some("GUI cannot do this yet"));
+        assert_eq!(app.status.as_deref(), Some("no terminal"));
     }
 
     #[test]
-    fn cancel_pending_actions_with_nothing_queued_leaves_the_status() {
+    fn dropping_no_copy_leaves_the_status() {
         let (_t, mut app) = fixture();
         app.status = Some("keep".into());
-        assert!(!app.cancel_pending_actions("x"));
+        assert!(!app.drop_osc52("x"));
         assert_eq!(app.status.as_deref(), Some("keep"));
     }
 
@@ -21208,7 +21200,7 @@ mod tests {
         fn what_only_a_terminal_can_do_is_dropped_with_the_reason() {
             let (_t, mut app) = fixture();
             app.osc_out.push_back(b"x".to_vec());
-            assert!(app.cancel_pending_actions("no terminal"));
+            assert!(app.drop_osc52("no terminal"));
             assert!(app.take_osc52().is_none());
             assert_eq!(app.status.as_deref(), Some("no terminal"));
         }
@@ -31280,7 +31272,6 @@ mod tests {
                 Err("no".into())
             });
             app.panel_action(Action::SystemMonitor);
-            assert!(!app.cancel_pending_actions("no terminal"));
             assert!(app.work_in_a_box());
             super::shell_tests::until(&mut app, |a| !a.box_is_open());
             assert!(!app.has_pending_monitor());

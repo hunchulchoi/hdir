@@ -80,7 +80,6 @@ pub fn env(dir: &Path, fake: Arc<Fake>, exe: &str) -> Env {
         windows: false,
         linux: true,
         root: false,
-        terminal: true,
         off: false,
         home: dir.to_path_buf(),
     }
@@ -574,7 +573,7 @@ fn a_build_in_target_is_only_checked_when_asked() {
 fn this_test_program_counts_as_a_build() {
     // the real `Env` of any `cargo test` or `cargo run` checks nothing by
     // itself; only the paths are read here
-    let real = Env::real(true);
+    let real = Env::real();
     let exe = resolved(real.exe.as_deref().unwrap());
     if std::env::var_os("CARGO_TARGET_DIR").is_none() {
         assert_eq!(installed_by_path(&exe, None), Some(Installed::Dev));
@@ -693,19 +692,6 @@ fn a_cargo_installed_hdir_gui_is_told_apart() {
     std::fs::write(&exe, "").unwrap();
     let how = installed_by_path(&exe, Some(t.path())).unwrap();
     assert_eq!(how, Installed::CargoGui);
-}
-
-#[test]
-fn without_a_terminal_the_commands_are_only_shown() {
-    let cmds = vec![vec![OsString::from("brew"), OsString::from("update")]];
-    let run = Plan::Run(cmds.clone());
-    let later = Plan::AfterQuit(cmds);
-    assert_eq!(run.clone().in_front(true), run);
-    assert_eq!(run.in_front(false), later);
-    for terminal in [true, false] {
-        assert_eq!(later.clone().in_front(terminal), later);
-        assert_eq!(Plan::Page.in_front(terminal), Plan::Page);
-    }
 }
 
 #[test]

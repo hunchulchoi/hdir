@@ -339,20 +339,6 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
     })
 }
 
-/// Every line, nothing shortened: where the commands are to be copied.
-pub fn whole_lines(ask: &Ask) -> Vec<String> {
-    let mut out = shown_lines(&ask.steps.commands, ask.host.as_deref());
-    out.extend(also_part(ask).map(|p| {
-        let mut words = vec![p.head];
-        words.extend(p.names);
-        words.join(" ")
-    }));
-    out.extend(current_part(ask).map(|p| format!("{} {}", p.head, p.names.join(" "))));
-    let way = ask.update_way.as_deref();
-    out.extend(left_out(&ask.steps, ask.host.is_some(), way));
-    out
-}
-
 /// The title of the question and its yes button.
 pub fn words_of(verb: Verb) -> (&'static str, &'static str) {
     match verb {
@@ -405,7 +391,7 @@ mod tests {
             q.steps.hdir = true;
             for (way, want) in [(Some(", W"), "(, W)"), (None, "(palette)")] {
                 q.update_way = way.map(String::from);
-                let text = whole_lines(&q).join("\n");
+                let text = lines(&q, 200, 18).unwrap().join("\n");
                 assert!(text.contains(want), "{text}");
             }
         });
@@ -478,10 +464,6 @@ mod tests {
                 "{all}"
             );
             assert!(!all.contains("창의 목록"), "{all}");
-            a.verb = Verb::UpgradeAll;
-            // to copy: every one of them
-            let whole = whole_lines(&a).join("\n");
-            assert_eq!(whole.matches("$ winget upgrade --id Made-Up").count(), 21);
             // one alone is shown as it is
             a.steps.commands.truncate(1);
             a.verb = Verb::Remove;

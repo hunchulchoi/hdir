@@ -616,15 +616,23 @@ impl App {
             return None;
         };
         let interrupted = self.interrupted;
+        let title = match order.verb {
+            Verb::Fetch => t("git: 받기", "git: fetch"),
+            Verb::Push => t("git: push", "git: push"),
+            _ => t("git: 커밋", "git: commit"),
+        };
         let work = Work::new(
             order,
             move |order, hands| {
                 let mut progress = crate::git_do::Progress::default();
+                progress.terminal.clone_from(&hands.terminal);
                 // what was typed while all was looked at again is no password
                 let discard = Arc::clone(&hands.discard);
+                // (the box can be closed meanwhile)
+                let boxed = hands.terminal.as_ref().map(|_| Arc::clone(&hands.launcher));
                 progress.ready = Some(Box::new(move || {
                     discard();
-                    !interrupted()
+                    !interrupted() && !boxed.as_ref().is_some_and(|b| b.interrupted())
                 }));
                 let came = work(order, &progress);
                 // what was said there goes with the screen: let it be read
@@ -641,7 +649,7 @@ impl App {
             },
             |app, order, end, left| app.signed(order, top, end, left),
         );
-        Some(work.holding_interrupts())
+        Some(work.titled(title.into()).holding_interrupts())
     }
 
     /// Git is done with the terminal.
@@ -652,10 +660,11 @@ impl App {
         end: Option<End>,
         outcome: std::io::Result<()>,
     ) {
-        let interrupted = self.interrupted;
+        // hdir ends: nothing goes on from here
+        let ending = (self.interrupted)() || self.quitting;
         match (outcome, end) {
             (_, Some(mut end)) => {
-                if interrupted()
+                if ending
                     && let End::Fetched(done) = &mut end
                     && done.next.take().is_some()
                 {
@@ -672,7 +681,7 @@ impl App {
                     || matches!(&end, End::Fetched(_));
                 let never = not_made(&order);
                 let told = self.git_write_ended(order, top, end);
-                if interrupted() {
+                if ending {
                     // (a question that nobody answers now: not made)
                     let told = told.unwrap_or_else(|| Some(never.into()));
                     self.git_write.last = Some((told, well));
@@ -694,6 +703,13 @@ impl App {
         top: PathBuf,
         mut end: End,
     ) -> Option<Option<String>> {
+        // nobody could answer it there: git is asked again in the box
+        if order.was_alone()
+            && let End::Failed { said, .. } = &end
+            && git_push::wants_an_answer(&said.join("\n"))
+        {
+            end = End::Sign;
+        }
         if matches!(
             end,
             End::AskRun(_)
@@ -919,19 +935,8 @@ impl App {
             ),
         };
         let boxed = said.is_some();
-        let alone = matches!(order.verb, Verb::Fetch | Verb::Push) && self.batch_login;
         if let Some(said) = said {
-            let unanswered = alone && git_push::wants_an_answer(&said.join("\n"));
-            let mut failure = crate::fail_box::Failure::new(title, &status, said);
-            if unanswered {
-                // (a long one would leave no room for what git said)
-                let at = crate::dialog::middle(&top.display().to_string(), 60);
-                failure.note = Some(crate::tr!(
-                    "비밀번호나 처음 보는 서버의 확인이 필요한 것 같습니다. 여기서는 답할 수 없으니 이 폴더의 터미널에서 git으로 하세요: {at}",
-                    "It seems to need a password, or a yes to a new server. That cannot be answered here: use git in a terminal in {at}"
-                ));
-                failure.terminal = Some(top.clone());
-            }
+            let failure = crate::fail_box::Failure::new(title, &status, said);
             match kept {
                 Some(kept) => {
                     self.tell_failure_as(failure, &to_keep(title, kept));
@@ -966,7 +971,6 @@ impl App {
             self.mono_ms(),
         );
         form.author = seen.author.clone();
-        form.terminal = !self.batch_login;
         form.signs = signs;
         form.key = seen.key.as_ref().map(crate::git_write::Key::shown);
         self.status = None;
@@ -1115,10 +1119,7 @@ impl App {
             self.git_write.drafts.insert(top.clone(), draft.clone());
         }
         if event == FormEvent::Commit {
-            let place = match self.batch_login {
-                true => Place::NoTerminal,
-                false => Place::Worker,
-            };
+            let place = Place::Worker;
             self.start_git_write(Order::commit(Some(Commit { seen, draft, place })));
         } else if self.git_write.drafts.contains_key(&top) {
             let kept = t(

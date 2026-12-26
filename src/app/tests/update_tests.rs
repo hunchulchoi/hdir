@@ -517,17 +517,19 @@ fn update_is_refused_just_before_it_would_run() {
 #[test]
 fn an_update_that_only_shows_commands_is_not_refused() {
     with_lang(Lang::Ko, || {
-        let brew = formula("0.1.3");
-        for (exe, body, terminal) in [(BREW, brew.as_str(), false), (PLAIN, "0.1.3", true)] {
+        for (exe, body, windows) in [
+            ("/home/me/.cargo/bin/hdir", "0.1.3", true),
+            (PLAIN, "0.1.3", false),
+        ] {
             let mut t = setup_with(exe, Fake::answering(body), "", |e| {
-                e.terminal = terminal;
+                e.windows = windows;
             });
             settle(&mut t.app);
             let _hold = busy(&mut t.app);
             ask(&mut t.app);
             assert!(
                 matches!(t.app.dialog, Some((_, PendingAction::Notice))),
-                "{exe} {terminal}: {}",
+                "{exe}: {}",
                 screen(&mut t.app, 100, 30)
             );
             assert!(!screen(&mut t.app, 100, 30).contains(AFTER_JOBS));
@@ -562,19 +564,14 @@ fn the_mark_for_a_new_version_stays_while_a_job_runs() {
 fn a_command_that_cannot_run_here_is_only_shown() {
     with_lang(Lang::En, || {
         let cargo = "/home/me/.cargo/bin/hdir";
-        for (windows, terminal) in [(true, true), (false, false)] {
-            let mut t = setup_with(cargo, Fake::answering("0.1.3"), "", |e| {
-                e.windows = windows;
-                e.terminal = terminal;
-            });
-            settle(&mut t.app);
-            ask(&mut t.app);
-            assert!(matches!(t.app.dialog, Some((_, PendingAction::Notice))));
-            let text = dialog_text(&t.app);
-            assert!(text.contains("--tag v0.1.3"), "{text}");
-            press(&mut t.app, 'y');
-            assert!(!t.app.has_pending_run());
-        }
+        let mut t = setup_with(cargo, Fake::answering("0.1.3"), "", |e| e.windows = true);
+        settle(&mut t.app);
+        ask(&mut t.app);
+        assert!(matches!(t.app.dialog, Some((_, PendingAction::Notice))));
+        let text = dialog_text(&t.app);
+        assert!(text.contains("--tag v0.1.3"), "{text}");
+        press(&mut t.app, 'y');
+        assert!(!t.app.has_pending_run());
     });
 }
 
@@ -613,27 +610,46 @@ fn the_palette_and_the_leader_menu_offer_it_without_a_key_of_its_own() {
     });
 }
 
+/// Its own formula, in the box of the window; and no copy starts meanwhile,
+/// however it came to wait.
 #[test]
-fn the_window_from_homebrew_shows_its_own_formula_and_runs_nothing() {
+fn the_window_from_homebrew_updates_itself_in_its_box() {
     with_lang(Lang::Ko, || {
         let exe = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";
-        let mut t = setup_with(exe, Fake::answering(&formula("0.1.3")), "", |e| {
-            e.terminal = false;
-        });
-        settle(&mut t.app);
-        ask(&mut t.app);
-        let text = dialog_text(&t.app);
-        for want in [
-            "hdir를 끝낸 뒤 실행하세요:",
-            "brew update",
-            "brew upgrade hunchulchoi/tap/hdir-gui",
-        ] {
-            assert!(text.contains(want), "{want}: {text}");
+        let mut t = setup_with(exe, Fake::answering(&formula("0.1.3")), "", |_| {});
+        let app = &mut t.app;
+        app.log_in_without_a_terminal();
+        let starts = super::box_tests::fake_starts(app);
+        settle(app);
+        ask(app);
+        let text = dialog_text(app);
+        assert!(text.contains("업데이트할까요?"), "{text}");
+        press(app, 'y');
+        assert!(app.work_in_a_box());
+        for (i, want) in ["brew update", "brew upgrade hunchulchoi/tap/hdir-gui"]
+            .into_iter()
+            .enumerate()
+        {
+            super::shell_tests::until(app, |_| starts.lock().unwrap().len() > i);
+            super::shell_tests::until(app, |a| a.box_takes_text());
+            assert!(app.box_is_alone());
+            let (start, seen) = &starts.lock().unwrap()[i];
+            let argv: Vec<_> = start.argv.iter().map(|a| a.to_string_lossy()).collect();
+            assert!(argv.join(" ").ends_with(want), "{argv:?}");
+            let shown = screen(app, 100, 30);
+            assert!(app.box_text().contains(want), "{}", app.box_text());
+            assert!(shown.contains("hdir 업데이트"), "{shown}");
+            seen.exits(0);
         }
-        press(&mut t.app, 'y');
-        assert!(t.app.dialog.is_none(), "the notice is closed");
-        assert!(t.app.pending_update.is_none() && !t.app.has_pending_run());
-        assert!(t.shell.log.lock().unwrap().is_empty());
+        super::shell_tests::until(app, |a| a.box_waits_for_a_key());
+        screen(app, 100, 30);
+        app.handle_event(Event::Key(key(KeyCode::Enter, KeyEventKind::Press)));
+        super::shell_tests::until(app, |a| !a.box_is_open());
+        assert!(!app.box_is_alone());
+        assert!(
+            t.shell.log.lock().unwrap().is_empty(),
+            "not by the launcher"
+        );
     });
 }
 

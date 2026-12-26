@@ -1369,6 +1369,53 @@ mod tests {
         assert!(!why.contains("token99") && !why.contains("geheim"), "{why}");
     }
 
+    /// A terminal of its own shows all that git says as one: what came of the
+    /// push is read from a file, whatever the names on the way.
+    #[test]
+    fn a_push_on_another_terminal_tells_what_came_of_it() {
+        let Some((tmp, _)) = with_remotes(0) else {
+            return;
+        };
+        let d = tmp.path();
+        let odd = tmp.path().join("a %PATH% & b^c's!");
+        std::fs::create_dir(&odd).unwrap();
+        git(&odd, &["init", "-q", "--bare"]);
+        git(d, &["remote", "add", "r0", odd.to_str().unwrap()]);
+        let push = Push {
+            plan: Some(planned(d)),
+            place: Place::Terminal,
+            ..Default::default()
+        };
+        let r = reader();
+        let mut progress = Progress::default();
+        progress.terminal = Some(std::sync::Arc::new(|argv, set, without| {
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            for name in without {
+                cmd.env_remove(name);
+            }
+            cmd.envs(set.iter().map(|(name, value)| (name, value)));
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "",
+                "it is in the file"
+            );
+            Ok(out.status.code())
+        }));
+        let end = Writer::alone(Duration::from_secs(60)).carry_out(
+            &r,
+            &|stop| r.open(d, &|_| true, stop),
+            &Order::push(push),
+            &|_| true,
+            &progress,
+        );
+        let End::Pushed(done) = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!((done.done, done.of, done.ill), (1, 1, None));
+    }
+
     #[test]
     fn a_push_that_is_stopped_before_git_runs_sent_nothing() {
         let Some((tmp, bare)) = with_remotes(1) else {

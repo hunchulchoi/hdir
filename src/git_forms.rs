@@ -220,8 +220,6 @@ pub struct CommitForm {
     pub signs: bool,
     /// The key for it that the repository, not the user, chose.
     pub key: Option<String>,
-    /// There is a terminal where who signs can ask for a passphrase.
-    pub terminal: bool,
     /// Why it is not committed yet; stays until the text changes.
     pub error: Option<String>,
     /// When the last key came.
@@ -242,7 +240,6 @@ impl CommitForm {
             author: None,
             signs: false,
             key: None,
-            terminal: false,
             error: None,
             last_ms: now,
         }
@@ -384,13 +381,12 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         crate::tr!("훅: {}", "Hooks: {}", form.hooks.join(", "))
     };
     // (first: the names of the hooks can be long)
-    let info = match (form.signs, form.terminal) {
-        (false, _) => info,
-        (true, true) => crate::tr!(
-            "서명: 터미널에서 · {info}",
-            "Signed in the terminal · {info}"
+    let info = match form.signs {
+        false => info,
+        true => crate::tr!(
+            "서명: 켬(암호를 물을 수 있음) · {info}",
+            "Signed (may ask for a passphrase) · {info}"
         ),
-        (true, false) => crate::tr!("서명: 켬 · {info}", "Signed · {info}"),
     };
     let author = match &form.author {
         Some(author) => crate::tr!("작성자: {author}", "Author: {author}"),
@@ -403,13 +399,6 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     // each has its own rows: none of them pushes another out
     let room = inside.saturating_sub(2);
     let mut notes: Vec<String> = Vec::new();
-    let alone = match form.signs && !form.terminal {
-        true => t(
-            "암호를 물을 터미널이 없음: agent나 암호 창을 쓰거나 터미널에서 커밋하세요",
-            "No terminal to ask for a passphrase: use an agent or a pin window, or commit in a terminal",
-        ),
-        false => "",
-    };
     // (who chose it is not cut away)
     let key = form.key.as_ref().map(|key| {
         let (label, whose) = (t("열쇠: ", "Key: "), t(" (저장소 설정)", " (repository)"));
@@ -418,7 +407,6 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     });
     for (text, most) in [
         (form.error.as_deref().unwrap_or_default(), 3),
-        (alone, 3),
         (&author, 1),
         (key.as_deref().unwrap_or_default(), 1),
         (&info, 2),
@@ -838,7 +826,6 @@ mod tests {
         let mut f = form();
         f.hooks = vec!["pre-commit".into(), "commit-msg".into()];
         f.author = Some(format!("홍길동 <{}@t>", "long".repeat(20)));
-        f.terminal = true;
         f.signs = true;
         typed(&mut f, "제목\n본문의 글");
         f.error = Some("까닭".repeat(60));
@@ -851,7 +838,7 @@ mod tests {
                 "본문의 글",
                 "작성자: 홍길동",
                 "까닭",
-                "서명: 터미널에서",
+                "서명: 켬",
                 "pre-commit",
                 "[ 커밋 ]",
                 "[ 편집기로 ]",
@@ -866,7 +853,7 @@ mod tests {
                 "본문의 글",
                 "Author: 홍길동",
                 "까닭",
-                "Signed in the terminal",
+                "Signed (may ask",
                 "pre-commit",
                 "[ Commit ]",
                 "[ Editor ]",
@@ -876,26 +863,6 @@ mod tests {
             }
         }
         f.error = None;
-        assert!(!drawn(&mut f, 80, 24).contains("agent"));
-        // the window: who signs there cannot be asked
-        f.terminal = false;
-        for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
-            let shown = drawn(&mut f, w, h);
-            for want in [
-                "agent",
-                "커밋하세요",
-                "서명: 켬",
-                "본문의 글",
-                "[ 편집기로 ]",
-            ] {
-                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
-            }
-            let shown = drawn_in(crate::i18n::Lang::En, &mut f, w, h);
-            for want in ["passphrase", "agent", "Signed", "[ Cancel ]"] {
-                assert!(shown.contains(want), "{w}x{h} {want}\n{shown}");
-            }
-        }
-        f.terminal = true;
         assert!(!drawn(&mut f, 80, 24).contains("열쇠"));
         f.key = Some(format!("~/{}/work_key", "folder".repeat(20)));
         for (w, h) in [(120, 30), (80, 24), (60, 18), (40, 14)] {
