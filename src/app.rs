@@ -1492,6 +1492,22 @@ struct HeldAnswer {
     repeating: bool,
 }
 
+impl HeldAnswer {
+    /// The same key came again: `None` when it was let go in between.
+    fn again(self, now: Instant) -> Option<Self> {
+        let gap = if self.repeating {
+            REPEAT_GAP
+        } else {
+            REPEAT_DELAY
+        };
+        (now.saturating_duration_since(self.last) < gap).then_some(HeldAnswer {
+            code: self.code,
+            last: now,
+            repeating: true,
+        })
+    }
+}
+
 /// What a key means to the job question on screen.
 enum QuestionKey {
     /// Esc: the question waits, the job goes on waiting.
@@ -2097,6 +2113,9 @@ pub struct App {
     under_quit: Option<UnderQuit>,
     /// The key that brought it back: its repeats do nothing while it is held.
     held_no: Option<KeyCode>,
+    /// The key that closed the log from the files: held, it must not go on
+    /// to quit hdir (terminals that send a repeat as one more press).
+    log_closer: Option<HeldAnswer>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
     /// The window of the failure log (`app/faillog_glue.rs`).
@@ -2899,6 +2918,7 @@ impl App {
             close_again_quits: None,
             under_quit: None,
             held_no: None,
+            log_closer: None,
             hangul_notice: None,
             fail_box: Default::default(),
             faillog: None,
@@ -7183,20 +7203,15 @@ impl App {
         let Some(held) = self.ask_held.take().filter(|h| h.code == code) else {
             return;
         };
-        let now = (self.mono)();
-        let gap = if held.repeating {
-            REPEAT_GAP
-        } else {
-            REPEAT_DELAY
-        };
-        if now.saturating_duration_since(held.last) < gap {
-            self.ask_repeat = !self.ask_guard.is_zero();
-            self.ask_held = Some(HeldAnswer {
-                code,
-                last: now,
-                repeating: true,
-            });
-        }
+        self.ask_held = held.again((self.mono)());
+        self.ask_repeat = self.ask_held.is_some() && !self.ask_guard.is_zero();
+    }
+
+    /// Still the key that closed the log, not let go since?
+    fn log_closer_held(&mut self, code: KeyCode) -> bool {
+        let held = self.log_closer.take().filter(|h| h.code == code);
+        self.log_closer = held.and_then(|h| h.again((self.mono)()));
+        self.log_closer.is_some()
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) {
@@ -7208,6 +7223,9 @@ impl App {
             return;
         }
         self.held_no = None;
+        if self.log_closer_held(key.code) {
+            return;
+        }
         if self.tool_jobs_key(&key) {
             // a key all the same: the job just confirmed waits for a pause too
             self.ask_fresh = None;
@@ -12501,7 +12519,7 @@ impl App {
     /// While the focus is on the file panel and the pane is beside it: Tab,
     /// and the arrow towards the pane, move the focus to the pane.
     fn follow_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if self.follow.as_ref().is_none_or(|f| f.focused) {
+        if self.follow.as_ref().is_none_or(|f| f.focused) || self.tool_window().is_some() {
             return false;
         }
         let ctx = if self.trash_views[self.active].is_some() {
@@ -12509,6 +12527,20 @@ impl App {
         } else {
             Context::Panel
         };
+        // the pane names it as its close key: it is not hdir's while a log is
+        // beside the files
+        if follow_view::closes_from_files(&self.settings.keymap, ctx, key) {
+            self.close_follow();
+            self.held_no = Some(key.code);
+            if !self.ask_guard.is_zero() {
+                self.log_closer = Some(HeldAnswer {
+                    code: key.code,
+                    last: (self.mono)(),
+                    repeating: false,
+                });
+            }
+            return true;
+        }
         let towards = match self.settings.keymap.lookup(ctx, key) {
             Some(Action::SwitchPanel) => true,
             Some(Action::FocusRight) => self.active == 0,
@@ -18176,7 +18208,17 @@ impl App {
                 .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
+        let follow_hint = if self.follow_takes_keys() {
+            follow_view::hint(&self.settings.keymap, follow_width.into(), false)
+        } else {
+            match self.leader_view() {
+                Some(ctx @ (Context::Panel | Context::Trash)) if self.leader.is_none() => {
+                    follow_view::hint_from_files(&self.settings.keymap, ctx, follow_width.into())
+                }
+                // an input line or a question has the keys: `q` is its own
+                _ => String::new(),
+            }
+        };
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
             (Some(n), true) => format!("{n} · {follow_hint}"),
@@ -42000,6 +42042,123 @@ mod tests {
             }
         }
 
+        /// HDIR-411: the pane said `q` closes it while `q` went to the files
+        /// and asked whether to quit hdir.
+        #[test]
+        fn q_on_the_files_closes_the_log_beside_them_first() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_none() && app.dialog.is_none() && app.running);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dialog.is_some(), "with no log it is the quit key");
+            // F10 is hdir's own from the files
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::F(10));
+            assert!(app.follow.is_some() && app.dialog.is_some());
+        }
+
+        #[test]
+        fn the_q_that_closed_the_log_does_not_go_on_to_quit() {
+            use std::cell::Cell;
+            thread_local! {
+                static NOW_MS: Cell<u64> = const { Cell::new(0) };
+            }
+            fn advance(ms: u64) {
+                NOW_MS.with(|n| n.set(n.get() + ms));
+            }
+            fn fake_mono() -> Instant {
+                static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+            }
+            let (_t, mut app) = env();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(500);
+            attach(&mut app, "a.log");
+            // held, on a terminal that sends a repeat as one more press
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_none());
+            for gap in [600, 40, 40, 40] {
+                advance(gap);
+                press(&mut app, KeyCode::Char('q'));
+                assert!(app.dialog.is_none() && app.running, "{gap}");
+            }
+            // on one that says so
+            let mut repeat = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+            repeat.kind = KeyEventKind::Repeat;
+            app.handle_key(repeat);
+            assert!(app.dialog.is_none());
+            // let go, and pressed again
+            advance(1000);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dialog.is_some());
+            // another key in between: it was let go
+            let (_t, mut app) = env();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(500);
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dialog.is_some());
+        }
+
+        #[test]
+        fn the_pane_names_no_key_while_something_else_has_them() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            app.panel_action(Action::Filter);
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(!shot.contains("q 닫기"), "the filter's: {shot}");
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::F(10));
+            assert!(app.dialog.is_some());
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(!shot.contains("q 닫기"), "the question's: {shot}");
+        }
+
+        #[test]
+        fn a_letter_typed_into_a_filter_closes_no_log() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            app.panel_action(Action::Filter);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_some() && app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_q_bound_to_something_else_on_the_files_stays_that() {
+            let (_t, mut app) = env();
+            let toml = "[keys.bind]\nquit = [\"F10\"]\nhelp = [\"q\"]\n";
+            let cfg: crate::config::Config = toml::from_str(toml).unwrap();
+            app.settings.keymap = crate::keymap::build(&cfg.keys).0;
+            attach(&mut app, "a.log");
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            // (Shift+F3 closes it only with the cursor on the same file)
+            assert!(
+                !shot.contains("닫기") && shot.contains("Tab 로그로"),
+                "{shot}"
+            );
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_some());
+        }
+
+        #[test]
+        fn the_hint_names_the_keys_that_work_where_the_focus_is() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(
+                shot.contains("Tab 로그로") && shot.contains("q 닫기"),
+                "{shot}"
+            );
+            assert!(!shot.contains("멈춤"), "Space is the files' now: {shot}");
+            press(&mut app, KeyCode::Tab);
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(shot.contains("멈춤") && !shot.contains("로그로"), "{shot}");
+        }
+
         #[test]
         fn a_focused_pane_looks_focused_and_an_unfocused_one_does_not() {
             let (_t, mut app) = env();
@@ -42163,7 +42322,7 @@ mod tests {
                 Follower::detached(rx),
             ));
             app.tick();
-            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::F(10));
             assert!(app.dialog.is_none());
             assert!(!app.running, "quit at once");
             // and with the pane full screen, the close request does the same
