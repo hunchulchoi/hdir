@@ -13,7 +13,7 @@ use anyhow::{Context, anyhow};
 use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::Key;
@@ -96,6 +96,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         terminal: None,
         surface_size: None,
         cell: CellSize { w: 0, h: 0 },
+        ime_at: None,
         redraws: Redraws::new(),
         mods: Modifiers::default(),
         ime: winit_keys::ImeGate::default(),
@@ -145,6 +146,12 @@ impl Ticker {
         }
         self.next = now + TICK;
         true
+    }
+
+    /// The next one at `then`, if that is sooner: a shell in a panel answers
+    /// a key at once.
+    fn no_later(&mut self, then: Instant) {
+        self.next = self.next.min(then);
     }
 }
 
@@ -205,6 +212,8 @@ struct Gui<'a> {
     /// The size the surface was last told, to resize it only when it changes.
     surface_size: Option<(u32, u32)>,
     cell: CellSize,
+    /// The cell the input method was last told that text is typed in.
+    ime_at: Option<(u16, u16, CellSize)>,
     /// Every decision about when and how to draw; this file carries them out.
     redraws: Redraws,
     mods: Modifiers,
@@ -308,9 +317,11 @@ impl Gui<'_> {
         if !cfg!(target_os = "macos") {
             return;
         }
+        let text = self.session.app().is_none_or(|app| app.takes_text());
+        let alt = self.held().alt;
         // asked only with a window, so what the gate remembers was applied
         if let Some(w) = &self.window
-            && let Some(allowed) = self.ime.switch(self.held().alt)
+            && let Some(allowed) = self.ime.switch(alt, text)
         {
             w.set_ime_allowed(allowed);
         }
@@ -382,6 +393,24 @@ impl Gui<'_> {
                 {
                     return;
                 }
+                let state = winit_keys::key_state(event.state, event.repeat);
+                if state != input::KeyState::Released
+                    && winit_keys::is_paste(
+                        &event.logical_key,
+                        event.physical_key,
+                        self.mods.state().super_key(),
+                        mods,
+                        cfg!(target_os = "macos"),
+                    )
+                    && let Some(app) = self.session.app()
+                    && app.wants_paste()
+                {
+                    // (a held key pastes once)
+                    if state == input::KeyState::Pressed {
+                        app.paste_from_clipboard();
+                    }
+                    return;
+                }
                 let key = winit_keys::typed_key(
                     &event.logical_key,
                     &key_without_modifiers(&event),
@@ -390,15 +419,36 @@ impl Gui<'_> {
                     mods,
                     cfg!(target_os = "macos"),
                 );
-                let state = winit_keys::key_state(event.state, event.repeat);
                 self.feed(input::key_events(&key, mods, state));
+                // for the next key, which may be waiting already
+                self.gate_ime();
             }
             // these come from inside winit's key handling. Switching there is
             // safe: winit checks for marked text before it queues a commit,
             // so turning the input method off does not lose it
             WindowEvent::Ime(ime) => {
                 self.ime.heard(&ime);
+                // (elsewhere it is never switched off, and commits them later)
+                let text = !cfg!(target_os = "macos")
+                    || self.session.app().is_none_or(|app| app.takes_text());
+                if let Some(letters) = self.ime.held_back(&ime, text) {
+                    if self.redraws.accepts_input() {
+                        self.feed(input::ime_commit_events(letters));
+                    }
+                    // not switched off before winit is done with this key: it
+                    // would come once more, as a key (see `about_to_wait`)
+                    return;
+                }
                 self.gate_ime();
+                let made = match &ime {
+                    Ime::Preedit(text, _) => text.as_str(),
+                    _ => "",
+                };
+                if let Some(t) = self.terminal.as_mut()
+                    && t.backend_mut().set_preedit(made)
+                {
+                    self.redraws.changed();
+                }
                 if let Ime::Commit(text) = ime
                     && self.redraws.accepts_input()
                 {
@@ -494,6 +544,16 @@ impl Gui<'_> {
             return;
         };
         draw_frame(terminal, |f| app.draw(f));
+        // the list of an input method opens beside the text
+        if let Some((x, y)) = terminal.backend().cursor()
+            && self.ime_at.replace((x, y, self.cell)) != Some((x, y, self.cell))
+        {
+            let CellSize { w, h } = self.cell;
+            window.set_ime_cursor_area(
+                PhysicalPosition::new(u32::from(x) * w, u32::from(y) * h),
+                PhysicalSize::new(w, h),
+            );
+        }
         match present(surface, terminal.backend_mut(), &mut self.surface_size) {
             Ok(()) => {
                 self.redraws.shown();
@@ -730,10 +790,10 @@ impl ApplicationHandler for Gui<'_> {
         if self.error.is_some() {
             return;
         }
-        // in case a change was missed
-        self.gate_ime();
         let now = Instant::now();
         self.tick(now);
+        // after every key and tick: what takes the next key may have changed
+        self.gate_ime();
         if !self.settle(event_loop) {
             return;
         }
@@ -741,6 +801,9 @@ impl ApplicationHandler for Gui<'_> {
             && let Some(w) = &self.window
         {
             w.request_redraw();
+        }
+        if let Some(app) = self.session.app() {
+            self.ticker.no_later(now + app.next_look());
         }
         let wake = self.redraws.wake(now, self.ticker.next);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
@@ -892,6 +955,8 @@ mod tests {
             assert!(!ticker.due(start + Duration::from_millis(ms)), "{ms} ms");
         }
         assert_eq!(ticker.next, start + TICK, "asking early does not move it");
+        ticker.no_later(start + TICK * 2);
+        assert_eq!(ticker.next, start + TICK, "never later");
         assert!(ticker.due(start + TICK));
         // a long stall gives one tick, not a burst
         let late = start + Duration::from_secs(5);
