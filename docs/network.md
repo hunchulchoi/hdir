@@ -83,7 +83,7 @@ macOS와 Linux는 이 컴퓨터와 서버가 같은 스크립트와 같은 해�
 
 ### 단계
 
-1. **설정**: `ssh -G`(연결하지 않음)가 준 `hostname`, `port`, `proxyjump`, `proxycommand`, `addressfamily`. 시간 제한은 `QUICK_CHECK`. 중간 서버를 거치면(`ProxyJump`, `ProxyCommand`가 있고 `none`이 아님) 직접 확인할 수 없다고 적고 끝낸다. `ProxyCommand`의 내용에는 비밀이 들어갈 수 있으므로 보이지 않는다.
+1. **설정**: `ssh -G`(연결하지 않음)가 준 `hostname`, `port`, `proxyjump`, `proxycommand`, `addressfamily`. 시간 제한은 `QUICK_CHECK`. 중간 서버를 거치면(`ProxyJump`, `ProxyCommand`가 있고 `none`이 아님) 직접 확인할 수 없다고 적고 끝낸다. `ProxyCommand`의 내용에는 비밀이 들어갈 수 있으므로 보이지 않는다. ssh가 설정을 주지 않으면 ssh가 한 말의 첫 줄을 붙인다(비밀번호·토큰 꼴은 가림).
 2. **이름 찾기**: 시스템의 이름 찾기. 취소할 수 없는 호출이므로 따로 스레드에서 돌리고 5초만 기다린다. 찾은 주소를 4개까지 보이고 나머지는 개수만 적는다. 주소를 바로 적은 서버면 건너뛴다. `AddressFamily` 설정에 맞는 주소가 없으면 그렇게 적고 끝낸다(ssh도 연결하지 않는다).
 3. **포트 열림**: 주소를 차례로(최대 4개, 하나에 5초) 연결해 본다. 하나라도 되면 다음 단계로.
    - 하나라도 열리면 앞서 안 된 주소는 말하지 않는다. 모두 안 되면 주소마다 한 줄씩 적는다.
