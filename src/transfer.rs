@@ -298,6 +298,8 @@ pub fn tar_out_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8], meta: TarM
         b" ] || exit 51; ",
         &if meta.no_mac {
             MAC_PLAIN_TAR.to_vec()
+        } else if meta.in_headers {
+            MAC_HEADER_TAR.to_vec()
         } else {
             tar_word(meta)
         },
@@ -311,31 +313,168 @@ pub fn tar_out_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8], meta: TarM
 /// the path would refuse these options.
 const MAC_PLAIN_TAR: &[u8] = b"COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs";
 
-/// macOS `tar` that unpacks `._` files as they are. By itself it takes one for
-/// the attributes of the entry after it: the file is gone, and one with other
-/// content fails the whole archive (HDIR-392).
+/// macOS `tar` with all attributes and ACLs in the archive's headers and none
+/// in `._` entries: every `._` entry is then a file of the user's. Between
+/// Macs, for a source that holds some ([`mac_dot_names_cmd`], HDIR-393).
+const MAC_HEADER_TAR: &[u8] = b"COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --acls";
+
+/// macOS `tar` that does not take a `._` entry for the attributes of the one
+/// after it: the file would be gone, and one with other content fails the
+/// whole archive (HDIR-392). One that comes after its file is taken all the
+/// same, so each is unpacked under a [`stand_in`] name too.
 const MAC_TAR_IN: [&str; 3] = ["/usr/bin/tar", "--options", "!mac-ext"];
 
-/// The words of a shell that unpack `from` with `tar` (and its options), or
-/// as [`MAC_TAR_IN`] on a server that is a `mac`: an old one (libarchive
-/// before 3.2) does not know the option, and goes on as it always did.
-fn unpack_words(mac: bool, tar: &[u8], from: &[u8]) -> Vec<u8> {
+/// The start of the name a `._name` entry is unpacked under in `stage`, in
+/// place of `._`, until it is renamed back ([`take_back`]). The stage's own
+/// random name is in it, so no name that is sent can be taken for one.
+fn stand_in(stage: &[u8]) -> String {
+    let base = stage.rsplit(|&c| c == b'/').find(|p| !p.is_empty());
+    let base = base.unwrap_or_default();
+    let base = base.strip_prefix(STAGE_PREFIX.as_bytes()).unwrap_or(base);
+    let token: String = base
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|&c| char::from(c))
+        .collect();
+    format!(".{token}_")
+}
+
+/// The `-s` rule of macOS `tar` for [`stand_in`]: the last part of a path or
+/// of a hard link's target, never a symlink's (`S`).
+fn stand_in_rule(prefix: &str) -> String {
+    format!(r",/\._\([^/]*\)$,/{prefix}\1,S")
+}
+
+/// The words of a shell that unpack `from` in `stage` with `tar` (and its
+/// options), or as [`MAC_TAR_IN`] on a server that is a `mac`: an old one
+/// (libarchive before 3.2) does not know the option, and goes on as it always
+/// did.
+fn unpack_words(mac: bool, stage: &[u8], tar: &[u8], from: &[u8]) -> Vec<u8> {
     const AS_FILES: &[u8] = b"/usr/bin/tar --options '!mac-ext'";
     if !mac {
         return cat(&[tar, b" -xpof ", from]);
     }
+    let prefix = stand_in(stage);
     cat(&[
         b"if ",
         AS_FILES,
         b" -tf /dev/null >/dev/null 2>&1; then ",
         AS_FILES,
+        b" -s ",
+        &sh_quote(stand_in_rule(&prefix).as_bytes()),
         b" -xpof ",
         from,
+        b" && ",
+        &take_back_words(&prefix),
         b"; else ",
         tar,
         b" -xpof ",
         from,
         b"; fi",
+    ])
+}
+
+/// [`take_back`] for a Mac server, in the stage, with BSD tools: depth first,
+/// a folder keeps its mode and time, and only a companion gives way.
+fn take_back_words(prefix: &str) -> Vec<u8> {
+    // `$1` is the prefix; the rest are what was found. No single quotes.
+    const EACH: &str = r#"p=$1; shift; for q do d=${q%/*}; n=${q##*/}; to=$d/._${n#"$p"};
+if [ -e "$to" ] || [ -L "$to" ]; then
+m=; if [ -f "$to" ] && [ ! -L "$to" ]; then m=$(head -c 4 "$to" | od -An -tx1 | tr -d " \t"); fi;
+[ "$m" = 00051607 ] || { echo "$to: File exists" >&2; exit 1; }; fi;
+w=; case $(/bin/ls -ld "$d") in ??w*) ;; *) chmod u+w "$d" || exit 1; w=1;; esac;
+touch -r "$d" "./${p%_}.time" && mv -f "$q" "$to" && touch -m -r "./${p%_}.time" "$d" || exit 1;
+if [ -n "$w" ]; then chmod u-w "$d" || exit 1; fi; done"#;
+    let time = format!("./{}.time", prefix.trim_end_matches('_'));
+    format!(
+        "LC_ALL=C find . -depth -name '{prefix}*' -exec sh -c '{EACH}' sh '{prefix}' {{}} + \
+         && rm -f '{time}'"
+    )
+    .into_bytes()
+}
+
+/// Gives every `._` file below `stage` its name back ([`stand_in`]). Renaming
+/// needs a folder one may write to and changes its time: both are put back.
+///
+/// Nothing that was sent has such a name yet. On a disk that keeps attributes
+/// in `._` files (exFAT) macOS has made some in the meantime, though: there the
+/// received one takes the place, as the attributes of the file it is beside.
+#[cfg(unix)]
+fn take_back(stage: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let prefix = stand_in(&b(stage));
+    // a folder is found before what is in it: backwards is depth first
+    let (mut found, mut todo) = (Vec::new(), vec![stage.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                todo.push(e.path());
+            }
+            if let Some(rest) = e.file_name().as_bytes().strip_prefix(prefix.as_bytes()) {
+                let name = OsString::from_vec([&b"._"[..], rest].concat());
+                found.push((dir.clone(), e.file_name(), name));
+            }
+        }
+    }
+    for (dir, from, to) in found.into_iter().rev() {
+        rename_keeping(&dir, &from, &to)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn take_back(_stage: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Renames `from` to `to` in `dir`, leaving the folder's mode and modification
+/// time as they were. Only a companion that macOS made is replaced.
+#[cfg(unix)]
+fn rename_keeping(dir: &Path, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let to = dir.join(to);
+    if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_file() || !starts_as_companion(&to)) {
+        return Err(std::io::Error::other(format!(
+            "{}: File exists",
+            to.display()
+        )));
+    }
+    let was = std::fs::metadata(dir)?;
+    let mode = was.permissions().mode();
+    let shut = mode & 0o200 == 0;
+    if shut {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o200))?;
+    }
+    let done = std::fs::rename(dir.join(from), to)
+        .and_then(|()| std::fs::File::open(dir)?.set_modified(was.modified()?));
+    if shut {
+        std::fs::set_permissions(dir, was.permissions())?;
+    }
+    done
+}
+
+/// Whether the file `p` begins as macOS's attribute files do.
+#[cfg(unix)]
+fn starts_as_companion(p: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0; 4];
+    std::fs::File::open(p).is_ok_and(|mut f| f.read_exact(&mut start).is_ok())
+        && start == crate::apple_double::MAGIC
+}
+
+/// Prints `yes` when `dir/name` on a Mac holds `._` names on a disk that keeps
+/// attributes by itself (APFS, HFS+): those are the user's. On any other they
+/// are where macOS keeps the attributes of its neighbours. With some on each,
+/// all are sent as files: that loses none.
+fn mac_dot_names_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"cd -- ",
+        &sh_quote(dir),
+        b" || exit 1; set -f; d=$(/usr/bin/find ./",
+        &sh_quote(name),
+        // (`%Sd`: the device's name, as `mount` lists it)
+        br#" -name '._*' -exec /usr/bin/stat -f %Sd {} +) || exit 1; [ -n "$d" ] || exit 0; m=$(/sbin/mount) || exit 1; for x in $(printf '%s\n' "$d" | LC_ALL=C sort -u); do printf '%s\n' "$m" | LC_ALL=C grep -Eq "^/dev/$x on .* \((apfs|hfs)(, [^()]*)?\)\$" && echo yes && exit 0; done; exit 0"#,
     ])
 }
 
@@ -349,10 +488,13 @@ pub struct TarMeta {
     /// A Mac sending to something else: leave its metadata out
     /// ([`MAC_PLAIN_TAR`]). Only [`tar_out_cmd`] looks at this.
     pub no_mac: bool,
-    /// A Mac receiving what holds no Mac's metadata: a `._` file in it is a
-    /// file like any other ([`MAC_TAR_IN`]). Only the unpacking side looks at
-    /// this.
+    /// A Mac receiving what holds no Mac's metadata in `._` entries: a `._`
+    /// entry is a file like any other ([`MAC_TAR_IN`]). Only the unpacking
+    /// side looks at this.
     pub dot_files: bool,
+    /// A Mac sending to a Mac with the metadata in the headers
+    /// ([`MAC_HEADER_TAR`]). Only [`tar_out_cmd`] looks at this.
+    pub in_headers: bool,
 }
 
 impl TarMeta {
@@ -361,6 +503,7 @@ impl TarMeta {
         xattrs: false,
         no_mac: false,
         dot_files: false,
+        in_headers: false,
     };
     pub const ACLS: Self = Self {
         acls: true,
@@ -741,7 +884,7 @@ pub fn tar_in_cmd(stage: &[u8], meta: TarMeta) -> Vec<u8> {
         b"cd -- ",
         &sh_quote(stage),
         b" || exit 1; ",
-        &unpack_words(meta.dot_files, &tar_word(meta), b"-"),
+        &unpack_words(meta.dot_files, stage, &tar_word(meta), b"-"),
         b" || exit 1; ",
         &if meta.acls {
             tidy_received_acls()
@@ -1148,7 +1291,7 @@ pub fn unpack_cmd(stage: &[u8], pkg: &[u8], mac: bool) -> Vec<u8> {
         b"cd -- ",
         &sh_quote(stage),
         b" || exit 1; ",
-        &unpack_words(mac, b"tar", &p),
+        &unpack_words(mac, stage, b"tar", &p),
         b" || exit 1; rm -f -- ",
         &p,
         b" || exit 1; ",
@@ -1409,7 +1552,10 @@ pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
         return vec![crate::untar::UNTAR.into(), stage.as_os_str().to_os_string()];
     }
     let mut v: Vec<OsString> = if meta.dot_files {
-        MAC_TAR_IN.map(OsString::from).to_vec()
+        let mut v = MAC_TAR_IN.map(OsString::from).to_vec();
+        let rule = stand_in_rule(&stand_in(&os_bytes(stage.as_os_str())));
+        v.extend(["-s".into(), rule.into()]);
+        v
     } else {
         vec!["tar".into()]
     };
@@ -2816,6 +2962,24 @@ fn mac_xattrs(
     })
 }
 
+/// The answer of [`mac_dot_names_cmd`]. None is an error: the usual way would
+/// leave the user's `._` files out.
+fn mac_holds_dot_names(
+    s: &RemoteSession,
+    dir: &Path,
+    name: &OsString,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let cmd = mac_dot_names_cmd(&b(dir), &os_bytes(name));
+    let out = ran(s.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?).map_err(|e| {
+        crate::tr!(
+            "원본에 `._` 파일이 있는지 확인하지 못함: {e}",
+            "Cannot tell whether the source holds `._` files: {e}"
+        )
+    })?;
+    Ok(out.stdout.trim_ascii() == b"yes")
+}
+
 /// [`XattrPlan`] for sending `src_dir/name` over `route` (tar routes only).
 fn xattrs_for(route: &Route, src_dir: &Path, name: &OsString, cancel: &AtomicBool) -> XattrPlan {
     let (from, to) = match route {
@@ -3021,7 +3185,17 @@ fn send(
             AclPlan::None
         }
     });
+    let in_headers = match route {
+        Route::Down(s) => {
+            is_mac(Some(s)) && is_mac(None) && mac_holds_dot_names(s, src_dir, name, cancel)?
+        }
+        Route::Between(s, d) => {
+            is_mac(Some(s)) && is_mac(Some(d)) && mac_holds_dot_names(s, src_dir, name, cancel)?
+        }
+        Route::Up(_) | Route::SameHost(_) => false,
+    };
     let meta = TarMeta {
+        in_headers,
         acls: plan == AclPlan::Keep,
         xattrs,
         no_mac: match route {
@@ -3029,12 +3203,13 @@ fn send(
             Route::Between(s, d) => is_mac(Some(s)) && !is_mac(Some(d)),
             Route::Up(_) | Route::SameHost(_) => false,
         },
-        dot_files: match route {
-            Route::Up(d) => is_mac(Some(d)),
-            Route::Down(s) => is_mac(None) && !is_mac(Some(s)),
-            Route::Between(s, d) => is_mac(Some(d)) && !is_mac(Some(s)),
-            Route::SameHost(_) => false,
-        },
+        dot_files: in_headers
+            || match route {
+                Route::Up(d) => is_mac(Some(d)),
+                Route::Down(s) => is_mac(None) && !is_mac(Some(s)),
+                Route::Between(s, d) => is_mac(Some(d)) && !is_mac(Some(s)),
+                Route::SameHost(_) => false,
+            },
     };
     let remote_in = |d: &RemoteSession| match stage {
         Stage::Remote(_, _, p) => Ok(exec_argv(&d.target, &tar_in_cmd(p, meta))),
@@ -3136,6 +3311,14 @@ fn send(
                 *left_out = crate::untar::skipped_in(&ob.stdout);
             }
             if let Stage::Local(t, _) = stage {
+                if meta.dot_files {
+                    take_back(t.path()).map_err(|e| {
+                        crate::tr!(
+                            "받은 `._` 파일의 이름을 되돌리지 못함: {e}",
+                            "Cannot give received `._` files their names back: {e}"
+                        )
+                    })?;
+                }
                 tidy_received(t.path(), meta.acls).map_err(|e| {
                     crate::tr!(
                         "받은 파일 권한 정리 실패: {e}",
@@ -9617,6 +9800,8 @@ mod tests {
                 &AtomicBool::new(false),
             );
             assert_eq!((oa.code, ob.code), (Some(0), Some(0)), "{oa:?} {ob:?}");
+            // (a server's command has done it already)
+            take_back(dest).unwrap();
             assert_eq!(inside(&dest.join("d")), own);
             for n in own {
                 let text = fs::read_to_string(dest.join("d").join(n)).unwrap();
@@ -9642,8 +9827,8 @@ mod tests {
     /// that way.
     #[test]
     fn only_a_mac_is_told_to_leave_dot_underscore_files_alone() {
-        const TOLD: &str = "/usr/bin/tar --options !mac-ext -xpof -";
-        const TOLD_THERE: &str = "/usr/bin/tar --options '!mac-ext' -xpof -; else tar -xpof -; fi";
+        const TOLD: &str = "/usr/bin/tar --options !mac-ext -s ,/";
+        const TOLD_THERE: &str = "/usr/bin/tar --options '!mac-ext' -s ',/\\._\\([^/]*\\)$,/.";
         let here = cfg!(target_os = "macos");
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("f"), "x").unwrap();
@@ -9681,10 +9866,14 @@ mod tests {
         };
         let there = String::from_utf8(tar_in_cmd(b"/s", meta)).unwrap();
         assert!(there.contains(TOLD_THERE), "{there}");
+        assert!(
+            there.contains("; else tar -xpof -; fi || exit 1"),
+            "{there}"
+        );
         let package = String::from_utf8(unpack_cmd(b"/s", b"it's", true)).unwrap();
         assert!(
-            package
-                .contains("'!mac-ext' -xpof 'it'\\''s'; else tar -xpof 'it'\\''s'; fi || exit 1"),
+            package.contains("\\1,S' -xpof 'it'\\''s' && LC_ALL=C find . -depth -name '.s_*' ")
+                && package.contains("; else tar -xpof 'it'\\''s'; fi || exit 1"),
             "{package}"
         );
         if !cfg!(windows) {
@@ -9693,6 +9882,8 @@ mod tests {
                 "/usr/bin/tar",
                 "--options",
                 "!mac-ext",
+                "-s",
+                r",/\._\([^/]*\)$,/.s_\1,S",
                 "-xpof",
                 "-",
                 "-C",
@@ -9702,24 +9893,433 @@ mod tests {
         }
     }
 
-    /// Between Macs a `._` file by itself is not carried (HDIR-393): that is an
-    /// error, not a copy that is done.
+    /// HDIR-393: between Macs a `._` file by itself is a file like any other.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_lone_dot_underscore_file_between_macs_is_not_said_to_be_there() {
+    fn a_lone_dot_underscore_file_between_macs_arrives() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let t = tempfile::tempdir().unwrap();
+            let src = private_dir(t.path(), "src");
+            fs::write(src.join("._x"), "my own text").unwrap();
+            let dest = private_dir(t.path(), "dest");
+            let server = Side::Remote(crate::testutil::local_session(t.path()));
+            let mut s = spec(kind, server, &src, &["._x"], Side::Local, &dest);
+            s.trash = Arc::new(FakeTrash::beside(&src));
+            let r = run(&s, &mut Ctl::new());
+            assert_eq!(
+                (r.outcome, r.copied, r.partial, r.warnings),
+                (OpOutcome::Done, 1, 0, vec![]),
+                "{kind:?}"
+            );
+            assert_eq!(inside(&dest), ["._x"]);
+            assert_eq!(fs::read_to_string(dest.join("._x")).unwrap(), "my own text");
+            assert_eq!(src.join("._x").exists(), kind == JobKind::Copy);
+        }
+    }
+
+    // ---- receiving on a Mac under a stand-in name (HDIR-393) ----
+
+    /// Each entry below `d`: name, mode, modification time and what it holds.
+    #[cfg(target_os = "macos")]
+    fn tree(d: &Path) -> Vec<(String, u32, i64, Vec<u8>)> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let mut out = Vec::new();
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(q) = todo.pop() {
+            for e in fs::read_dir(&q).unwrap() {
+                let p = e.unwrap().path();
+                let m = fs::symlink_metadata(&p).unwrap();
+                let holds = if m.is_dir() {
+                    todo.push(p.clone());
+                    Vec::new()
+                } else if m.is_symlink() {
+                    fs::read_link(&p).unwrap().as_os_str().as_bytes().to_vec()
+                } else {
+                    fs::read(&p).unwrap()
+                };
+                // (a link's own time is not what is compared here)
+                // (whole seconds: tar's default format keeps no more for a
+                // plain name)
+                let time = if m.is_symlink() { 0 } else { m.mtime() };
+                use unicode_normalization::UnicodeNormalization;
+                let rel = p.strip_prefix(d).unwrap().to_str().unwrap();
+                out.push((rel.nfc().collect(), m.mode(), time, holds));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_ok(cmd: &str, dir: &Path) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cmd}: {out:?}");
+    }
+
+    /// The bytes of a real AppleDouble file, as macOS's tar writes one.
+    #[cfg(target_os = "macos")]
+    fn apple_double_bytes(t: &Path) -> Vec<u8> {
+        let d = private_dir(t, "made");
+        run_ok(
+            "echo f > f && /usr/bin/xattr -w user.hdir value f && /usr/bin/tar -cf a.tar ./f \
+             && mkdir out && /usr/bin/tar --options '!mac-ext' -xf a.tar -C out",
+            &d,
+        );
+        let bytes = fs::read(d.join("out/._f")).unwrap();
+        assert!(bytes.starts_with(&crate::apple_double::MAGIC));
+        bytes
+    }
+
+    /// Whatever a `._` file holds and wherever it stands in the archive, each
+    /// of the three ways of receiving on a Mac gives it as a file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dot_underscore_files_after_their_files_arrive_by_every_way_of_receiving() {
+        use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let src = private_dir(t.path(), "src");
-        fs::write(src.join("._x"), "my own text").unwrap();
-        for kind in [JobKind::Copy, JobKind::Move] {
-            let dest = tempfile::tempdir().unwrap();
-            let server = Side::Remote(crate::testutil::local_session(t.path()));
-            let s = spec(kind, server, &src, &["._x"], Side::Local, dest.path());
-            let r = run(&s, &mut Ctl::new());
-            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{kind:?}: {r:?}");
-            assert_eq!((r.copied, r.done_sources.len()), (0, 0));
-            assert_eq!(inside(dest.path()), [""; 0]);
-            assert_eq!(fs::read_to_string(src.join("._x")).unwrap(), "my own text");
+        let genuine = apple_double_bytes(t.path());
+        let broken = [&crate::apple_double::MAGIC[..], b"broken"].concat();
+        fs::create_dir_all(src.join("d/._dir/sub")).unwrap();
+        fs::create_dir(src.join("d/ro")).unwrap();
+        let files: [(&str, &[u8]); 14] = [
+            ("d/x", b"x"),
+            ("d/._x", &genuine),
+            ("d/y", b"y"),
+            ("d/._y", &broken),
+            ("d/z", b"z"),
+            ("d/._z", b"text"),
+            ("d/._", b"bare"),
+            ("d/._new\nline", b"nl"),
+            ("d/._-C '한글' \"q\" *", b"odd"),
+            ("d/._dir/sub/f", b"deep"),
+            ("d/._dir/._in", &genuine),
+            ("d/ro/f", b"f"),
+            ("d/ro/._f", &genuine),
+            ("d/._hard", b"twice"),
+        ];
+        for (n, holds) in files {
+            fs::write(src.join(n), holds).unwrap();
         }
+        fs::hard_link(src.join("d/._hard"), src.join("d/hard")).unwrap();
+        std::os::unix::fs::symlink("._x", src.join("d/to")).unwrap();
+        std::os::unix::fs::symlink("._z", src.join("d/._link")).unwrap();
+        run_ok("touch -t 200102030405.06 d/ro d/._dir d", &src);
+        fs::set_permissions(src.join("d/ro"), fs::Permissions::from_mode(0o500)).unwrap();
+
+        // in this order: each `._` file after what it is beside
+        let mut order = vec!["./d", "./d/._dir", "./d/._dir/sub", "./d/ro"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        order.extend(files.iter().map(|(n, _)| format!("./{n}")));
+        order.extend(["./d/hard", "./d/to", "./d/._link"].map(String::from));
+        let list = t.path().join("list");
+        fs::write(&list, order.join("\0")).unwrap();
+        let archive = t.path().join("a.tar");
+        let made = std::process::Command::new("/usr/bin/tar")
+            .env("COPYFILE_DISABLE", "1")
+            .args(["--no-mac-metadata", "--no-xattrs", "-n", "--null", "-cf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg("-T")
+            .arg(&list)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let meta = TarMeta {
+            dot_files: true,
+            ..TarMeta::NONE
+        };
+        let stage = |n: &str| private_dir(t.path(), n);
+        let pipe = |to: &[OsString]| {
+            let from = ["cat".into(), archive.clone().into_os_string()];
+            let (oa, ob) = crate::session::run_pipe_cancellable(
+                &from,
+                to,
+                std::time::Duration::from_secs(30),
+                &AtomicBool::new(false),
+            );
+            assert_eq!((oa.code, ob.code), (Some(0), Some(0)), "{oa:?} {ob:?}");
+        };
+
+        let here = stage(".hdir-xfer.Ab12Cd");
+        pipe(&local_tar_in(&here, meta));
+        take_back(&here).unwrap();
+
+        let there = stage("there");
+        let cmd = crate::platform::os_from_bytes(tar_in_cmd(&b(&there), meta));
+        pipe(&["sh".into(), "-c".into(), cmd]);
+
+        let packed = stage("packed");
+        fs::copy(&archive, packed.join("o.tar")).unwrap();
+        let out = sh(&unpack_cmd(&b(&packed), b"o.tar", true));
+        assert!(out.status.success(), "{out:?}");
+
+        let sent = tree(&src);
+        let got: Vec<_> = [&here, &there, &packed].map(|d| tree(d)).into();
+        // (so the temporary folders can be removed)
+        for d in [&src, &here, &there, &packed] {
+            let _ = fs::set_permissions(d.join("d/ro"), fs::Permissions::from_mode(0o700));
+        }
+        for (got, way) in got.into_iter().zip(["here", "a server", "a package"]) {
+            let off: Vec<_> = sent.iter().filter(|e| !got.contains(e)).collect();
+            assert_eq!((off, got.len()), (vec![], sent.len()), "{way}");
+        }
+        use std::os::unix::fs::MetadataExt;
+        for d in [&here, &there, &packed] {
+            let ino = |n: &str| fs::metadata(d.join(n)).unwrap().ino();
+            assert_eq!(ino("d/hard"), ino("d/._hard"));
+        }
+    }
+
+    /// The extended attributes and ACLs below `d`, as `ls` tells them.
+    #[cfg(target_os = "macos")]
+    fn marks(d: &Path) -> String {
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "find . | LC_ALL=C sort | while IFS= read -r p; do echo \"== $p\"; \
+                 /bin/ls -lde@ -- \"$p\" | sed 1d | grep -v com.apple.provenance; \
+                 for a in $(/usr/bin/xattr -s \"$p\"); do [ $a = com.apple.provenance ] || \
+                 /usr/bin/xattr -s -px $a \"$p\"; done; done",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Between Macs, a tree with `._` files of the user's keeps attributes and
+    /// ACLs; a move takes the source when all of it arrived.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_to_mac_tree_with_dot_underscore_files_keeps_its_attributes() {
+        for (kind, acl, between) in [
+            (JobKind::Copy, true, false),
+            (JobKind::Move, false, false),
+            (JobKind::Move, true, false),
+            (JobKind::Copy, true, true),
+            (JobKind::Move, false, true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let src = private_dir(t.path(), "src");
+            let genuine = apple_double_bytes(t.path());
+            fs::create_dir_all(src.join("d/sub")).unwrap();
+            fs::write(src.join("d/x"), "x").unwrap();
+            fs::write(src.join("d/._x"), &genuine).unwrap();
+            fs::write(src.join("d/sub/._lone"), "my own text").unwrap();
+            run_ok(
+                "/usr/bin/xattr -w user.hdir value d/x && \
+                 /usr/bin/xattr -w com.apple.ResourceFork fork d/x && \
+                 /usr/bin/xattr -wx com.apple.FinderInfo \
+                 0000000000000000000400000000000000000000000000000000000000000000 d/x && \
+                 /usr/bin/xattr -w user.own theirs d/sub/._lone",
+                &src,
+            );
+            if acl {
+                run_ok("chmod +a 'everyone deny chown' d/x d/sub/._lone", &src);
+            }
+            let before = (marks(&src.join("d")), inside(&src.join("d")));
+            let dest = private_dir(t.path(), "dest");
+            // (two sessions are two servers)
+            let server = || Side::Remote(crate::testutil::local_session(t.path()));
+            let to = if between { server() } else { Side::Local };
+            let mut s = spec(kind, server(), &src, &["d"], to, &dest);
+            let trash = Arc::new(FakeTrash::beside(&src));
+            s.trash = Arc::clone(&trash) as Arc<dyn TrashBackend>;
+            let r = run(&s, &mut Ctl::new());
+            assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+            assert_eq!((marks(&dest.join("d")), inside(&dest.join("d"))), before);
+            assert_eq!(fs::read(dest.join("d/._x")).unwrap(), genuine);
+            // an ACL keeps a moved source, as before
+            let kept = kind == JobKind::Move && acl;
+            assert_eq!(r.partial, usize::from(kept), "{:?}", r.warnings);
+            let gone = kind == JobKind::Move && !acl;
+            assert_eq!(src.join("d").exists(), !gone, "{kind:?} {acl} {between}");
+        }
+    }
+
+    /// The look at a Mac server's source, run for real.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_check_for_dot_underscore_names_answers_on_this_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let name = "-d 'q' \"\n한";
+        fs::create_dir_all(t.path().join(name).join("sub")).unwrap();
+        let ask = || {
+            let out = sh(&mac_dot_names_cmd(&b(t.path()), name.as_bytes()));
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        assert_eq!(ask(), (true, String::new()));
+        fs::write(t.path().join(name).join("sub/._x y\n"), "x").unwrap();
+        assert_eq!(ask(), (true, "yes\n".to_string()));
+        // a folder that cannot be read is no answer
+        let shut = private_dir(&t.path().join(name), "shut");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = ask();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(got, (false, String::new()));
+    }
+
+    /// On a disk that keeps attributes in `._` files (exFAT), macOS has put one
+    /// beside `x` before the user's `._x` gets its name back: that one gives
+    /// way, and nothing else does.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_companion_gives_way_to_a_received_dot_underscore_file() {
+        let t = tempfile::tempdir().unwrap();
+        let companion = [&crate::apple_double::MAGIC[..], b"attributes"].concat();
+        for (what, holds, gives_way) in [
+            ("companion", &companion[..], true),
+            ("text", b"somebody's text", false),
+            ("short", &companion[..3], false),
+        ] {
+            for there in [false, true] {
+                let stage = private_dir(t.path(), &format!("{what}{there}"));
+                let prefix = stand_in(&b(&stage));
+                fs::create_dir(stage.join("d")).unwrap();
+                let waits = stage.join(format!("d/{prefix}x"));
+                fs::write(&waits, "mine").unwrap();
+                fs::write(stage.join("d/._x"), holds).unwrap();
+                let done = if there {
+                    let cmd = cat(&[
+                        b"cd -- ",
+                        &sh_quote(&b(&stage)),
+                        b" && ",
+                        &take_back_words(&prefix),
+                    ]);
+                    sh(&cmd).status.success()
+                } else {
+                    take_back(&stage).is_ok()
+                };
+                assert_eq!(done, gives_way, "{what} {there}");
+                let now = fs::read(stage.join("d/._x")).unwrap();
+                assert_eq!(
+                    now,
+                    if gives_way { b"mine" } else { holds },
+                    "{what} {there}"
+                );
+                assert_eq!(waits.exists(), !gives_way, "{what} {there}");
+            }
+        }
+        // a folder by that name takes nothing in
+        let stage = private_dir(t.path(), "folder");
+        let prefix = stand_in(&b(&stage));
+        fs::write(stage.join(format!("{prefix}x")), "mine").unwrap();
+        fs::create_dir(stage.join("._x")).unwrap();
+        assert!(take_back(&stage).is_err());
+        let cmd = cat(&[
+            b"cd -- ",
+            &sh_quote(&b(&stage)),
+            b" && ",
+            &take_back_words(&prefix),
+        ]);
+        assert!(!sh(&cmd).status.success());
+        assert_eq!(inside(&stage.join("._x")), [""; 0]);
+    }
+
+    /// The stand-in is longer than `._`: a name at the limit of the disk fails
+    /// out loud and stays where it was.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dot_underscore_name_too_long_for_a_stand_in_fails_and_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let name = format!("._{}", "a".repeat(250));
+        let server = || Side::Remote(crate::testutil::local_session(t.path()));
+        for up in [true, false] {
+            let src = private_dir(t.path(), if up { "src-up" } else { "src-down" });
+            let dest = private_dir(t.path(), if up { "up" } else { "down" });
+            fs::write(src.join(&name), "long").unwrap();
+            let (from, to) = match up {
+                true => (Side::Local, server()),
+                false => (server(), Side::Local),
+            };
+            let mut s = spec(JobKind::Move, from, &src, &[&name], to, &dest);
+            s.trash = Arc::new(FakeTrash::beside(&src));
+            let r = run(&s, &mut Ctl::new());
+            let OpOutcome::Failed(m) = &r.outcome else {
+                panic!("up {up}: {r:?}");
+            };
+            assert!(m.contains("File name too long"), "{m}");
+            assert_eq!(fs::read_to_string(src.join(&name)).unwrap(), "long");
+            assert_eq!(inside(&dest), [""; 0]);
+        }
+    }
+
+    /// A Mac server's source is sent with its attributes in the headers only
+    /// when it says it holds `._` names on a disk that keeps attributes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_source_is_sent_another_way_only_for_dot_underscore_names() {
+        let t = tempfile::tempdir().unwrap();
+        for (answer_, other) in [("yes\n", true), ("", false), ("no\n", false)] {
+            let plain = mac_host("0 0\n", "0 0\n");
+            let f = identifying(move |a| {
+                let c = remote_cmd(a).unwrap_or_default();
+                if c.contains("-name '._*'") {
+                    return ok(answer_);
+                }
+                crate::session::Cmd::run(&*plain, &a.iter().map(OsString::from).collect::<Vec<_>>())
+            });
+            let dest = tempfile::tempdir_in(t.path()).unwrap();
+            let s = spec(
+                JobKind::Copy,
+                mac_side(&f),
+                &p("/srv"),
+                &["a"],
+                Side::Local,
+                dest.path(),
+            );
+            run(&s, &mut Ctl::new());
+            let piped = f.pipe_calls()[0].join(" ");
+            let headers = "COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --acls -cf - ./'a'";
+            assert_eq!(piped.contains(headers), other, "{piped}");
+            assert_eq!(piped.contains("; tar -cf - ./'a'"), !other, "{piped}");
+            assert_eq!(
+                piped.contains("| tar -xpof - -C "),
+                !other,
+                "unchanged: {piped}"
+            );
+        }
+    }
+
+    /// Without an answer whether there are `._` files, nothing is sent: the
+    /// usual way would leave them out without a word.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_source_that_cannot_be_looked_through_is_not_sent() {
+        let plain = mac_host("0 0\n", "0 0\n");
+        let f = identifying(move |a| {
+            if remote_cmd(a).unwrap_or_default().contains("-name '._*'") {
+                return fail(1, "find: ./a/b: Permission denied\n");
+            }
+            crate::session::Cmd::run(&*plain, &a.iter().map(OsString::from).collect::<Vec<_>>())
+        });
+        let dest = tempfile::tempdir().unwrap();
+        let s = spec(
+            JobKind::Copy,
+            mac_side(&f),
+            &p("/srv"),
+            &["a"],
+            Side::Local,
+            dest.path(),
+        );
+        let r = run(&s, &mut Ctl::new());
+        let OpOutcome::Failed(m) = &r.outcome else {
+            panic!("{r:?}");
+        };
+        assert!(m.contains("Permission denied"), "{m}");
+        assert_eq!(f.pipe_calls().len(), 0);
     }
 
     /// A Mac whose tar does not know the option unpacks as before.
@@ -9732,7 +10332,7 @@ mod tests {
             "#!/bin/sh\ncase \"$*\" in *--options*) echo 'Undefined option' >&2; exit 1;; esac\necho \"old $*\"\n",
         );
         let old = String::from_utf8(sh_quote(&b(&old))).unwrap();
-        let cmd = String::from_utf8(unpack_words(true, b"tar", b"-")).unwrap();
+        let cmd = String::from_utf8(unpack_words(true, b"/s", b"tar", b"-")).unwrap();
         let cmd = cmd
             .replace("/usr/bin/tar", &old)
             .replace("else tar", &format!("else {old}"));
@@ -9862,6 +10462,11 @@ mod tests {
                 inside(&d)
             );
         };
+        // what is beside its files here is no file of the user's: such a
+        // source is sent the usual way
+        make("asked");
+        let out = sh(&mac_dot_names_cmd(&b(&src), b"asked"));
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
         let whole = ["-C", "sub [x]", "sub [x]/g", "한 'd'"];
         let own = [
             "-C",
@@ -9947,6 +10552,56 @@ mod tests {
         );
         assert!(inside(&back.join("plain")).contains(&"sub [x]/._g".to_string()));
 
+        // from a server's folder with `._` files of its own: here a genuine
+        // one can only be the attributes of the file it is beside, any other
+        // is a file
+        let theirs = private_dir(t.path(), "theirs");
+        fs::create_dir_all(theirs.join("genuine")).unwrap();
+        fs::create_dir_all(theirs.join("text")).unwrap();
+        let genuine = apple_double_bytes(t.path());
+        fs::write(theirs.join("genuine/x"), "x").unwrap();
+        fs::write(theirs.join("genuine/._x"), &genuine).unwrap();
+        for (n, holds) in [("x", "x"), ("._x", "my own text"), ("._alone", "alone")] {
+            fs::write(theirs.join("text").join(n), holds).unwrap();
+        }
+        let got = src.join("got text");
+        go(JobKind::Copy, server(), &theirs, "text", Side::Local, &got);
+        for (n, holds) in [("x", "x"), ("._x", "my own text"), ("._alone", "alone")] {
+            assert_eq!(fs::read_to_string(got.join("text").join(n)).unwrap(), holds);
+        }
+        let got = src.join("got genuine");
+        fs::create_dir(&got).unwrap();
+        let s = spec(
+            JobKind::Move,
+            server(),
+            &theirs,
+            &["genuine"],
+            Side::Local,
+            &got,
+        );
+        let r = run(&s, &mut Ctl::new());
+        assert_eq!(
+            (r.outcome, r.partial),
+            (OpOutcome::Done, 1),
+            "{:?}",
+            r.warnings
+        );
+        assert!(theirs.join("genuine/._x").exists(), "the source stays");
+        run_ok(
+            "[ \"$(/usr/bin/xattr -p user.hdir genuine/x)\" = value ]",
+            &got,
+        );
+
+        // some of them on a disk that keeps attributes: those must not be lost
+        let root = src.parent().unwrap();
+        fs::write(root.join("._mine"), "mine").unwrap();
+        let out = sh(&mac_dot_names_cmd(
+            &b(root.parent().unwrap()),
+            &os_bytes(root.file_name().unwrap()),
+        ));
+        assert_eq!(out.stdout, b"yes\n", "{out:?}");
+
+        // the rsync that every Mac has
         // the rsync that every Mac has
         let no = AtomicBool::new(false);
         let list = rsync_leaves_out(&src, &["own".into()], &no)
