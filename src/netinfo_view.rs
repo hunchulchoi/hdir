@@ -6,6 +6,7 @@
 //! before drawing. The values that can be copied are written by hdir from
 //! parsed addresses.
 
+use crate::spots;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ratatui::Frame;
@@ -584,6 +585,8 @@ pub fn render_inner(
             bold,
         ),
     ];
+    let list = spots::rows(inner, lines.len(), body);
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let iface = &pane.info.ifaces[pane.order[pos]];
         let style = if pos == pane.cursor {
@@ -647,6 +650,7 @@ pub fn render_inner(
         ..inner
     };
     if let Some(values) = pane.values.as_mut() {
+        spots::note(inner, spots::Spot::Wall);
         pane.page = draw_box(frame, over, values, theme);
     }
 }
@@ -701,6 +705,7 @@ fn draw_box(frame: &mut Frame, area: Rect, values: &mut Values, theme: &Theme) -
     } else if values.cursor >= values.top + rows {
         values.top = values.cursor + 1 - rows;
     }
+    spots::note_lines(inner, values.top, values.cursor, texts.len());
     let lines: Vec<Line> = texts
         .iter()
         .enumerate()

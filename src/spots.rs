@@ -27,6 +27,13 @@ pub(crate) enum Spot {
     Button { index: usize, of: u64 },
     /// A row of a menu.
     Item { index: usize, of: u64 },
+    /// A row of a list, `steps` presses of the arrow down from its cursor
+    /// (up, when negative).
+    Line { steps: i32 },
+    /// What the arrows move in; the wheel turns it.
+    Turns,
+    /// What stands beside the files (the log, the monitor or the shell).
+    Beside,
     /// Nothing to press, and nothing below it either.
     Wall,
 }
@@ -54,6 +61,57 @@ pub(crate) fn note(area: Rect, spot: Spot) {
     }
 }
 
+/// What is drawn next has the keys: nothing else on the screen is pressed.
+pub(crate) fn note_modal() {
+    note(Rect::new(0, 0, u16::MAX, u16::MAX), Spot::Wall);
+}
+
+/// `count` rows of `area`, below its first `above`.
+pub(crate) fn rows(area: Rect, above: usize, count: usize) -> Rect {
+    let above = above.min(area.height.into()) as u16;
+    Rect {
+        y: area.y + above,
+        height: count.min(usize::from(area.height - above)) as u16,
+        ..area
+    }
+}
+
+/// The rows of a list, one below the other from the top of `area`: entry
+/// `first` and what follows it, of `len` with the cursor on `cursor`.
+pub(crate) fn note_lines(area: Rect, first: usize, cursor: usize, len: usize) {
+    note_stops(area, first, cursor, len, |_| true);
+}
+
+/// As [`note_lines`], where the cursor passes over what does not `stop` it.
+pub(crate) fn note_stops(
+    area: Rect,
+    first: usize,
+    cursor: usize,
+    len: usize,
+    stop: impl Fn(usize) -> bool,
+) {
+    note(area, Spot::Turns);
+    let stops = |rows: std::ops::Range<usize>| rows.filter(|i| stop(*i)).count() as i32;
+    let start = match first <= cursor {
+        true => -stops(first..cursor),
+        false => stops(cursor + 1..first) + 1,
+    };
+    let shown = (area.y..area.bottom()).zip(first..len);
+    for (steps, (y, _)) in (start..).zip(shown.filter(|(_, i)| stop(*i))) {
+        note_line(area, y, steps);
+    }
+}
+
+/// Row `y` of the list in `area`.
+pub(crate) fn note_line(area: Rect, y: u16, steps: i32) {
+    let row = Rect {
+        y,
+        height: 1,
+        ..area
+    };
+    note(row.intersection(area), Spot::Line { steps });
+}
+
 /// What was noted since the last time.
 pub(crate) fn take() -> Spots {
     let noted = NOTED.with(RefCell::take);
@@ -64,8 +122,13 @@ impl Spots {
     /// These come after `before`, `now`: what was there already is as old as
     /// it was.
     pub(crate) fn following(mut self, before: &Spots, now: Instant) -> Spots {
+        // (the row of a list is the same one wherever the cursor is)
+        let same = |a: &Spot, b: &Spot| match (a, b) {
+            (Spot::Line { .. }, Spot::Line { .. }) => true,
+            _ => a == b,
+        };
         for (area, spot, since) in &mut self.0 {
-            let old = before.0.iter().find(|(a, s, _)| (a, s) == (area, spot));
+            let old = (before.0.iter()).find(|(a, s, _)| a == area && same(s, spot));
             *since = Some(old.and_then(|o| o.2).unwrap_or(now));
         }
         self
@@ -77,11 +140,28 @@ impl Spots {
         Some((spot, usize::from(row - area.y)))
     }
 
+    /// Is this cell in what stands beside the files, with nothing over it?
+    pub(crate) fn beside(&self, col: u16, row: u16) -> bool {
+        let at = Position::new(col, row);
+        let mut here = self.0.iter().rev().filter(|(area, ..)| area.contains(at));
+        let found = here.find(|(_, spot, _)| matches!(spot, Spot::Beside | Spot::Wall));
+        found.is_some_and(|(_, spot, _)| *spot == Spot::Beside)
+    }
+
     /// Has the topmost there been on the screen for a while?
     pub(crate) fn settled(&self, col: u16, row: u16, now: Instant) -> bool {
         self.top(col, row)
             .and_then(|top| top.2)
             .is_some_and(|since| now.saturating_duration_since(since) >= FRESH)
+    }
+
+    /// The rows of lists that can be pressed.
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> Vec<Rect> {
+        let line = |s: &Spot| matches!(s, Spot::Line { .. });
+        let shown = |r: &Rect| self.at(r.x, r.y).is_some_and(|(s, _)| line(s));
+        let all = self.0.iter().filter(|(_, s, _)| line(s));
+        all.map(|(r, ..)| *r).filter(shown).collect()
     }
 
     fn top(&self, col: u16, row: u16) -> Option<&(Rect, Spot, Option<Instant>)> {
@@ -108,5 +188,31 @@ mod tests {
         assert_eq!(spots.at(6, 7), Some((&Spot::Side(0), 7)));
         assert_eq!(spots.at(10, 0), None);
         assert_eq!(take().at(0, 0), None, "taken");
+    }
+
+    #[test]
+    fn the_rows_of_a_list_know_how_far_the_cursor_is() {
+        let steps = |first, cursor, stop: fn(usize) -> bool| {
+            take();
+            note_stops(Rect::new(0, 2, 10, 4), first, cursor, 9, stop);
+            let spots = take();
+            let step = |y| match spots.at(0, y) {
+                Some((Spot::Line { steps }, _)) => Some(*steps),
+                _ => None,
+            };
+            [step(2), step(3), step(4), step(5)]
+        };
+        let all = |_| true;
+        assert_eq!(steps(0, 0, all), [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(steps(3, 5, all), [Some(-2), Some(-1), Some(0), Some(1)]);
+        // the list ends before its place does
+        assert_eq!(steps(7, 8, all), [Some(-1), Some(0), None, None]);
+        // looked at without the cursor
+        assert_eq!(steps(3, 1, all), [Some(2), Some(3), Some(4), Some(5)]);
+        assert_eq!(steps(0, 6, all), [Some(-6), Some(-5), Some(-4), Some(-3)]);
+        // a heading is passed over
+        let odd = |i| i % 2 == 1;
+        assert_eq!(steps(2, 5, odd), [None, Some(-1), None, Some(0)]);
+        assert_eq!(steps(4, 1, odd), [None, Some(2), None, Some(3)]);
     }
 }

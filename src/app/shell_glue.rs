@@ -784,6 +784,22 @@ impl App {
         }
     }
 
+    /// The wheel moves in earlier output; the next key typed ends that.
+    pub(super) fn shell_turns(&mut self, down: bool) -> bool {
+        let Some(p) = self.shell_pane.as_ref() else {
+            return false;
+        };
+        let live = matches!(p.stage, Stage::Live(_));
+        let turned = p.on_screen(|s| (s.turn(down), s.application_cursor()));
+        let Some((arrow, form)) = turned else {
+            return false;
+        };
+        if let Some(bytes) = arrow.filter(|_| live).and_then(|k| keys::encode(&k, form)) {
+            self.shell_send(&bytes);
+        }
+        true
+    }
+
     /// The keys that move in earlier output. Any other ends it and is typed.
     fn shell_looks_back(&mut self, key: &KeyEvent) -> bool {
         let Some(p) = self.shell_pane.as_mut().filter(|p| p.back) else {
@@ -1320,6 +1336,9 @@ impl App {
         let inner = place.inner();
         if inner.width == 0 || inner.height == 0 {
             return;
+        }
+        if let Place::Full(all) = place {
+            crate::spots::note(all, crate::spots::Spot::Beside);
         }
         let size = (inner.height, inner.width);
         if size != p.size {

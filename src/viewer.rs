@@ -2,6 +2,7 @@
 //! Loading happens elsewhere (a background task); a big Markdown document is
 //! laid out on a worker thread ([`Viewer::tick_md`] picks the result up).
 
+use crate::spots::{self, Spot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -977,6 +978,7 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
     v.layout_md(w);
     v.scroll = v.scroll.min(v.max_scroll());
     v.hscroll = v.hscroll.min(v.max_hscroll());
+    spots::note(area, Spot::Turns);
 
     let counter = v.counter();
     let header = if counter.is_empty() {

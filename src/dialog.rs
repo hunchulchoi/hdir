@@ -559,7 +559,16 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
 /// `ratatui::widgets::Clear` alone: a wide character that `rect` cuts in two
 /// is blanked as well. ratatui sends nothing for the cell behind a wide
 /// character, so the left border of the popup would not be drawn there.
+///
+/// What is on the screen besides cannot be pressed any more: the popup has
+/// the keys. [`clear_place`] for one that has not.
 pub fn clear(frame: &mut Frame, rect: Rect) {
+    spots::note_modal();
+    clear_place(frame, rect);
+}
+
+/// [`clear`] for what leaves the keys to the rest of the screen.
+pub fn clear_place(frame: &mut Frame, rect: Rect) {
     let buf = frame.buffer_mut();
     let rect = rect.intersection(buf.area);
     if rect.is_empty() {

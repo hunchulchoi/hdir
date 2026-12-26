@@ -1417,3 +1417,61 @@ mod beside {
         }
     }
 }
+
+#[test]
+fn the_mouse_goes_to_a_row_of_the_monitor_and_brings_the_keys() {
+    let procs = || (0..5).map(|n| proc(500 + n, "p")).collect();
+    // over the panels
+    let (_t, mut app, _spy, _tx) = procs_env(procs());
+    app.monitor.as_mut().unwrap().full = true;
+    super::mouse::rows_take_the_cursor(&mut app, 5);
+    // beside the files, which have the keys
+    let (_t, mut app, _spy, _tx) = procs_env(procs());
+    app.mono = super::job_window::fake_mono;
+    draw_app(&mut app, 100, 24);
+    app.leave_monitor();
+    assert!(!app.monitor_takes_keys());
+    let was = (app.active, app.panels[0].cursor);
+    super::mouse::rows_take_the_cursor(&mut app, 5);
+    assert!(app.monitor_takes_keys());
+    assert_eq!((app.active, app.panels[0].cursor), was);
+    // the wheel alone does not bring them
+    app.leave_monitor();
+    let line = *app.mouse.spots.lines().last().unwrap();
+    super::mouse::wheel(&mut app, line.x + 1, line.y, false);
+    assert!(!app.monitor_takes_keys());
+    draw_app(&mut app, 100, 24);
+    let at = app.mouse.spots.at(line.x, line.y);
+    assert_eq!(at, Some((&crate::spots::Spot::Line { steps: 1 }, 0)));
+    // the ports and the network tab, and the box of its values
+    let (_t, mut app, _spy) = env_with(snap());
+    app.monitor.as_mut().unwrap().full = true;
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+    let (_t, mut app) = net_env();
+    app.monitor.as_mut().unwrap().full = true;
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+    press(&mut app, KeyCode::Home);
+    let behind = app.mouse.spots.lines();
+    press(&mut app, KeyCode::Enter);
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+    // the rows beside the box are not pressed: its cursor stays
+    let at = |app: &App| {
+        let lines = app.mouse.spots.lines();
+        let here = |r: &&ratatui::layout::Rect| {
+            let steps = crate::spots::Spot::Line { steps: 0 };
+            app.mouse
+                .spots
+                .at(r.x, r.y)
+                .is_some_and(|(s, _)| *s == steps)
+        };
+        lines.iter().find(here).map(|r| r.y)
+    };
+    let was = at(&app);
+    assert!(was.is_some());
+    for row in behind {
+        super::mouse::click_unseen(&mut app, (row.x + 1, row.y));
+        draw_app(&mut app, 100, 24);
+        assert_eq!(at(&app), was, "{row:?}");
+        super::job_window::advance(1000);
+    }
+}

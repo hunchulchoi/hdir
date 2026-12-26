@@ -1403,3 +1403,21 @@ fn cancel_all_stops_a_cleanup_delete() {
     }
     assert_eq!(fake.count(), 1);
 }
+
+/// A row may be of two lines: either is that row.
+#[test]
+fn the_mouse_goes_to_a_row_of_the_cleanup_and_deletes_nothing() {
+    let (_t, _d, mut app, _fake) = opened();
+    app.mono = super::job_window::fake_mono;
+    draw_app(&mut app, 100, 24);
+    super::job_window::advance(1000);
+    let lines = app.mouse.spots.lines();
+    assert!(lines.len() > 3, "{lines:?}");
+    for line in lines.iter().rev() {
+        super::mouse::double_click(&mut app, *line);
+        assert!(app.dialog.is_none() && app.cleanup.is_some());
+        super::job_window::advance(1000);
+    }
+    let at = app.mouse.spots.at(lines[0].x, lines[0].y);
+    assert_eq!(at, Some((&crate::spots::Spot::Line { steps: 0 }, 0)));
+}

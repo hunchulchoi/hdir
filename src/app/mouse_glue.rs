@@ -12,16 +12,31 @@ const TWICE: Duration = Duration::from_millis(400);
 pub(super) struct Mouse {
     /// Of the last picture.
     pub(super) spots: Spots,
+    /// A cursor has moved since that picture.
+    pub(super) moved: bool,
     /// The last press, unless it was the second of two.
     pressed: Option<Pressed>,
 }
 
-/// Which entry of which panel was pressed, and when.
-#[derive(PartialEq)]
+/// What was pressed, and when.
 struct Pressed {
     at: Instant,
-    side: usize,
-    entry: OsString,
+    on: On,
+}
+
+#[derive(PartialEq)]
+enum On {
+    /// An entry of a panel.
+    Entry(usize, OsString),
+    /// A row of the list of another window, by its place on the screen.
+    Row(u16),
+}
+
+impl Pressed {
+    /// Is a press on `on`, `now`, the second of two?
+    fn twice(&self, on: &On, now: Instant) -> bool {
+        self.on == *on && now.saturating_duration_since(self.at) <= TWICE
+    }
 }
 
 impl App {
@@ -33,16 +48,27 @@ impl App {
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         let now = (self.mono)();
+        if self.mouse.spots.beside(event.column, event.row) {
+            return self.mouse_beside(&event, before);
+        }
+        let turns = turn_of(event.kind);
         let settled = || self.mouse.spots.settled(event.column, event.row, now);
         let (side, index) = match self.mouse.spots.at(event.column, event.row) {
             Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
             Some((Spot::Side(side), _)) => (*side, None),
+            Some((&Spot::Line { steps }, _)) if left => {
+                return self.press_line(steps, &event, before);
+            }
+            Some((Spot::Line { .. } | Spot::Turns | Spot::Item { .. }, _)) if turns.is_some() => {
+                return turns.is_some_and(|down| self.turn(down));
+            }
             Some((Spot::Bar(text), _)) if left && self.files_take_presses() => {
                 // (after a tapped Ctrl or Alt the bar shows what goes with it)
                 let held = event.modifiers | self.hints.bar_mods();
                 let Some(key) = crate::key_hints::bar_key(text, held) else {
                     return false;
                 };
+                self.back_to_files();
                 self.press_key(key);
                 return true;
             }
@@ -74,6 +100,10 @@ impl App {
                 }
                 return true;
             }
+            Some((&Spot::Item { index, .. }, _)) if left && self.job_list.is_some() => {
+                let steps = index as i32 - self.list_row() as i32;
+                return self.press_line(steps, &event, before);
+            }
             Some((&Spot::Item { index, of }, _)) if left && settled() => {
                 let open = self.menu.as_mut().map(|m| &mut m.menu);
                 let Some(menu) = open.filter(|m| crate::spots::name_of(&m.title) == of) else {
@@ -97,6 +127,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => true,
             _ => return false,
         };
+        self.back_to_files();
         self.focus_panel(side);
         let entry = index.and_then(|index| Some((index, self.entry_id(side, index)?)));
         if let Some((index, entry)) = entry {
@@ -105,16 +136,12 @@ impl App {
             if selects {
                 self.select_pressed(side, entry);
             } else {
-                let at = now;
-                let twice = before.is_some_and(|b| {
-                    (b.side, &b.entry) == (side, &entry)
-                        && at.saturating_duration_since(b.at) <= TWICE
-                });
-                if twice {
+                let on = On::Entry(side, entry);
+                if before.is_some_and(|b| b.twice(&on, now)) {
                     self.handle_key(KeyEvent::from(KeyCode::Enter));
                     return true;
                 }
-                self.mouse.pressed = Some(Pressed { at, side, entry });
+                self.mouse.pressed = Some(Pressed { at: now, on });
             }
         }
         // as after a key
@@ -149,10 +176,163 @@ impl App {
         }
     }
 
-    /// Do the panels have the keys? Then a press is for them too.
+    /// The row of a list, `steps` arrows down from its cursor: the cursor goes
+    /// there, and the second of two presses is Enter.
+    fn press_line(&mut self, steps: i32, event: &MouseEvent, before: Option<Pressed>) -> bool {
+        let now = (self.mono)();
+        if !self.mouse.spots.settled(event.column, event.row, now) {
+            return false;
+        }
+        let on = On::Row(event.row);
+        let twice = before.is_some_and(|b| b.twice(&on, now));
+        // (not drawn since the cursor moved: it is on this row, or nobody
+        // knows how far away)
+        let steps = match (self.mouse.moved, twice) {
+            (false, _) => steps,
+            (true, true) => 0,
+            (true, false) => return false,
+        };
+        let Some(key) = self.arrow_key(steps > 0) else {
+            return false;
+        };
+        if steps == 0 && twice {
+            // (there Enter does not open the row: it copies or deletes)
+            let other = self.dircmp.is_some() || self.cleanup.is_some();
+            if !other && self.job_list.is_none() {
+                self.press_key(KeyEvent::from(KeyCode::Enter));
+            }
+            return true;
+        }
+        for _ in 0..steps.unsigned_abs() {
+            self.handle_key(key);
+        }
+        self.mouse.moved = true;
+        self.mouse.pressed = Some(Pressed { at: now, on });
+        true
+    }
+
+    /// One row of the wheel, where the arrows turn what has the keys.
+    fn turn(&mut self, down: bool) -> bool {
+        let Some(key) = self.arrow_key(down) else {
+            return false;
+        };
+        self.handle_key(key);
+        self.mouse.moved = true;
+        true
+    }
+
+    /// The key that moves up or down in the window that has the keys. `None`:
+    /// there is no such key, or something is being typed there.
+    fn arrow_key(&self, down: bool) -> Option<KeyEvent> {
+        let plain = match down {
+            true => KeyEvent::from(KeyCode::Down),
+            false => KeyEvent::from(KeyCode::Up),
+        };
+        if self.fail_box_visible() {
+            return Some(plain);
+        }
+        let typed = self.leader.is_some()
+            || self.dialog.is_some()
+            || self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.pane_typing()
+            || self.viewer.as_ref().is_some_and(|v| v.input.is_some())
+            || (self.follow_takes_keys() && self.follow.as_ref().is_some_and(|f| f.typing()));
+        if typed {
+            return None;
+        }
+        let ctx = match self.dispatch_context() {
+            Some(ctx) => ctx,
+            None if self.tool_log().is_some() => Context::Follow,
+            // (the tool windows read the panel's table, the others none)
+            None if !self.over_the_files() && self.tool_window().is_some() => Context::Panel,
+            None => return Some(plain),
+        };
+        self.key_of(ctx, down)
+    }
+
+    /// The arrow, or the key that does its work in `ctx`.
+    fn key_of(&self, ctx: Context, down: bool) -> Option<KeyEvent> {
+        let (action, arrow) = match down {
+            true => (Action::CursorDown, KeyCode::Down),
+            false => (Action::CursorUp, KeyCode::Up),
+        };
+        let keys = self.settings.keymap.keys_for(ctx, action);
+        let arrow = keys.iter().find(|k| k.code == arrow && k.mods.is_empty());
+        let key = arrow.or(keys.first())?;
+        Some(KeyEvent::new(key.code, key.mods))
+    }
+
+    /// On the log, the monitor or the shell beside the files. A press brings
+    /// the keys there; the wheel turns it wherever they are.
+    fn mouse_beside(&mut self, event: &MouseEvent, before: Option<Pressed>) -> bool {
+        if !self.files_take_presses() {
+            return false;
+        }
+        let turns = turn_of(event.kind);
+        let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if turns.is_none() && !left {
+            return false;
+        }
+        if self.monitor_beside() {
+            let spot = self.mouse.spots.at(event.column, event.row);
+            let line = match spot {
+                Some((&Spot::Line { steps }, _)) => Some(steps),
+                _ => None,
+            };
+            if let Some(down) = turns {
+                let typing = self.monitor.as_ref().is_some_and(|p| p.typing_now());
+                let key = self.key_of(Context::Panel, down);
+                let Some(key) = key.filter(|_| line.is_some() && !typing) else {
+                    return false;
+                };
+                self.handle_monitor_key(key);
+                self.mouse.moved = true;
+                return true;
+            }
+            if let Some(p) = self.monitor.as_mut() {
+                p.focused = true;
+            }
+            if let Some(steps) = line {
+                self.press_line(steps, event, before);
+            }
+        } else if let Some(log) = self.follow.as_mut() {
+            let Some(down) = turns else {
+                log.focused = true;
+                return true;
+            };
+            let typing = log.typing();
+            let Some(key) = self.key_of(Context::Follow, down).filter(|_| !typing) else {
+                return false;
+            };
+            self.handle_follow_key(key);
+        } else if let Some(down) = turns {
+            return self.shell_turns(down);
+        } else {
+            self.focus_shell();
+        }
+        true
+    }
+
+    /// The keys go to the files, from what is beside them.
+    fn back_to_files(&mut self) {
+        if let Some(log) = self.follow.as_mut() {
+            log.focused = false;
+        }
+        if self.monitor_takes_keys() {
+            self.leave_monitor();
+        }
+        if self.shell_takes_keys() {
+            self.leave_shell();
+        }
+    }
+
+    /// Is nothing over the files and what is beside them?
     fn files_take_presses(&self) -> bool {
-        self.hint_context()
-            .is_some_and(|c| matches!(c, Context::Panel | Context::Trash))
+        let side = |kind| kind == crate::toolwin::Kind::Monitor && self.monitor_beside();
+        !self.over_the_files()
+            && self.viewer.is_none()
+            && self.tool_window().is_none_or(side)
             && self.leader.is_none()
             && !self.jobwin.is_open()
             && !self.quit_block.is_open()
@@ -205,5 +385,14 @@ impl App {
         if !selected.remove(&entry) {
             selected.insert(entry);
         }
+    }
+}
+
+/// Does the wheel turn down, or up?
+pub(super) fn turn_of(kind: MouseEventKind) -> Option<bool> {
+    match kind {
+        MouseEventKind::ScrollUp => Some(false),
+        MouseEventKind::ScrollDown => Some(true),
+        _ => None,
     }
 }

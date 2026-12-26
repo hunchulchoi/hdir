@@ -2140,3 +2140,9 @@ fn packages_the_search_line_takes_altgr_text_and_the_old_ctrl_chords() {
         assert_eq!(searches(&fake).len(), 2);
     });
 }
+
+#[test]
+fn packages_the_mouse_goes_to_a_row() {
+    let (_fake, _t, mut app) = open();
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+}
