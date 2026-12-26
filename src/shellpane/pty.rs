@@ -24,7 +24,7 @@ pub const MAX_QUEUED: usize = 1 << 20;
 /// the keys: neither takes the other's room.
 const MAX_ANSWERS: usize = 64 * 1024;
 const READ_SIZE: usize = 64 * 1024;
-/// How long after SIGHUP what is left is killed.
+/// How long after it was told to end what is left is killed.
 const GRACE: Duration = Duration::from_millis(500);
 
 /// Variables of the terminal hdir runs in, which the shell is not in: its
@@ -136,8 +136,8 @@ pub trait Pty: Send {
     }
     /// The folder the shell itself is in now, where the system tells.
     fn folder(&self) -> Option<PathBuf>;
-    /// Nothing more will be written on the screen: the terminal is closed on
-    /// the other side. That can be long after the end, or (Windows) never.
+    /// After the end: what the shell wrote last is on the screen. What goes on
+    /// behind it, and may write more, is not waited for.
     fn drained(&self) -> bool {
         true
     }
@@ -262,8 +262,14 @@ pub struct LocalPty {
     changed: Arc<AtomicBool>,
     queue: Arc<Queue>,
     ending: Option<JoinHandle<()>>,
-    /// Until nothing has the terminal open any more.
+    /// Until nothing has the terminal open any more. That can be long after
+    /// the end, or (Windows) never.
     reader: Option<JoinHandle<()>>,
+    /// Since when the end is known.
+    over: Option<Instant>,
+    /// It was started with hangups ignored.
+    #[cfg(unix)]
+    goes_on: bool,
     /// It says itself where it is (see [`crate::subshell::panel_argv`]).
     #[cfg(windows)]
     tells: bool,
@@ -271,6 +277,9 @@ pub struct LocalPty {
     #[cfg(windows)]
     asked: Mutex<Option<(Instant, bool)>>,
 }
+
+/// How long the last output is waited for after the end.
+const LAST_WORDS: Duration = Duration::from_millis(200);
 
 /// How long an answer about the shell's programs is good for: hdir asks many
 /// times a second, and all processes have to be gone through.
@@ -356,14 +365,14 @@ pub fn spawn_on(
         let t = crate::i18n::t("프로그램이 없습니다", "no such program");
         format!("{t}: {}", argv[0].to_string_lossy())
     })?;
+    #[cfg(not(unix))]
+    let _ = goes_on;
     #[cfg(unix)]
     if goes_on {
         // (the program is known by its whole path here: sh looks up nothing)
         let sh = ["/bin/sh", "-c", GOES_ON, "sh"].map(OsString::from);
         argv.splice(..0, sh);
     }
-    #[cfg(not(unix))]
-    let _ = goes_on;
     #[cfg(windows)]
     super::win::let_ctrl_c_work();
     let (rows, cols) = lock(&screen).size();
@@ -401,6 +410,9 @@ pub fn spawn_on(
         queue: Arc::new(Queue::default()),
         ending: None,
         reader: None,
+        over: None,
+        #[cfg(unix)]
+        goes_on,
         #[cfg(windows)]
         tells,
         #[cfg(windows)]
@@ -596,6 +608,7 @@ impl Pty for LocalPty {
 
     fn drained(&self) -> bool {
         self.reader.as_ref().is_none_or(JoinHandle::is_finished)
+            || self.over.is_some_and(|at| at.elapsed() >= LAST_WORDS)
     }
 
     fn front(&self) -> Front {
@@ -628,7 +641,11 @@ impl Pty for LocalPty {
     }
 
     fn ended(&mut self) -> Option<u32> {
-        lock(&self.shell).poll()
+        let code = lock(&self.shell).poll();
+        if code.is_some() {
+            self.over.get_or_insert_with(Instant::now);
+        }
+        code
     }
 
     fn end(&mut self) {
@@ -648,7 +665,12 @@ impl Pty for LocalPty {
                 .is_none()
                 .then(|| master.process_group_leader())
                 .flatten();
-            signal(&shell, pid, foreground, libc::SIGHUP);
+            // (a hangup is ignored where programs go on: see `GOES_ON`)
+            let told = match self.goes_on {
+                true => libc::SIGTERM,
+                false => libc::SIGHUP,
+            };
+            signal(&shell, pid, foreground, told);
             (pid, foreground)
         };
 

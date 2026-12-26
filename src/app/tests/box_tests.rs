@@ -289,7 +289,7 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
         (),
         |(), hands| {
             use std::io::Write;
-            write!(hands.out(), "looking\nfound\r\n").unwrap();
+            write!(hands.out(), "looking\nfound\x1b[6n\r\n").unwrap();
             let _ = hands.launcher.run_shell(&["one".into()], Path::new("/"));
             hands.say("and now two");
             let _ = hands.launcher.run_shell(&["two".into()], Path::new("/"));
@@ -319,7 +319,7 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
     let lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
     assert_eq!(
         lines[..6],
-        ["looking", "found", "first", "", "and now two", "second"],
+        ["looking", "found?[6n", "first", "", "and now two", "second"],
         "{shot}"
     );
     assert!(!shot.contains("full"), "{shot}");
@@ -329,29 +329,20 @@ fn what_the_work_and_its_programs_say_is_on_one_screen() {
 #[test]
 fn the_last_words_of_a_program_are_waited_for_a_moment() {
     let (_tmp, mut app, starts) = app_of(80, 24);
-    for held in [false, true] {
-        let seen = command(&mut app, &starts, "make");
-        seen.open.store(true, Ordering::SeqCst);
-        seen.exits(0);
-        // (the work's thread would have its time to go on)
-        for _ in 0..20 {
-            app.tick();
-            assert!(!app.box_waits_for_a_key());
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        seen.says("last words");
+    let seen = command(&mut app, &starts, "make");
+    seen.open.store(true, Ordering::SeqCst);
+    seen.exits(0);
+    // (the work's thread would have its time to go on)
+    for _ in 0..20 {
         app.tick();
-        assert!(draw_text(&mut app, 80, 24).contains("last words"));
-        match held {
-            false => seen.open.store(false, Ordering::SeqCst),
-            // (what runs on behind it)
-            true => super::job_window::advance(1000),
-        }
-        until(&mut app, |a| a.box_waits_for_a_key());
-        draw_text(&mut app, 80, 24);
-        hit(&mut app, KeyCode::Enter);
-        until(&mut app, |a| !a.box_is_open());
+        assert!(!app.box_waits_for_a_key());
+        std::thread::sleep(Duration::from_millis(2));
     }
+    seen.says("last words");
+    app.tick();
+    assert!(draw_text(&mut app, 80, 24).contains("last words"));
+    seen.open.store(false, Ordering::SeqCst);
+    until(&mut app, |a| a.box_waits_for_a_key());
 }
 
 /// The copy of a server's file may hold what the user saved.
@@ -546,10 +537,10 @@ mod real {
 
     #[cfg(unix)]
     #[test]
-    fn a_program_that_ignores_the_hangup_is_ended_all_the_same() {
+    fn a_program_that_does_not_listen_is_ended_all_the_same() {
         let (_tmp, mut app, _) = app_of(80, 24);
         real(&mut app);
-        runs(&mut app, "trap '' HUP; echo p''id:$$; read x; read x");
+        runs(&mut app, "trap '' HUP TERM; echo p''id:$$; read x; read x");
         shows(&mut app, "pid:");
         let shot = draw_text(&mut app, 80, 24);
         let pid = shot.lines().next().unwrap().trim();
@@ -564,6 +555,25 @@ mod real {
         assert!(app.running && !there());
     }
 
+    /// An editor may have something to put by.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_told_before_it_is_ended() {
+        let (tmp, mut app, _) = app_of(80, 24);
+        real(&mut app);
+        let kept = tmp.path().join("kept");
+        let line = format!(
+            "trap ': > \"{}\"; exit' TERM; echo re''ady; read x; read x",
+            kept.display()
+        );
+        runs(&mut app, &line);
+        shows(&mut app, "ready");
+        app.request_quit();
+        app.request_quit();
+        until(&mut app, |a| !a.box_is_open());
+        assert!(kept.exists());
+    }
+
     /// `x &`, or an `ssh -f` that others share: it neither holds the box nor
     /// is it hung up as the terminal's first program ends.
     #[cfg(unix)]
@@ -571,7 +581,6 @@ mod real {
     fn what_goes_on_in_the_background_outlives_the_box() {
         let (tmp, mut app, _) = app_of(80, 24);
         real(&mut app);
-        app.mono = Instant::now;
         let (go, there) = (tmp.path().join("go"), tmp.path().join("there"));
         // (for a minute at most, whatever becomes of the test)
         let line = format!(

@@ -19,9 +19,6 @@ const LIVELY: Duration = Duration::from_millis(300);
 /// How long a program that was told to end is waited for: it is killed by
 /// then (see `shellpane::pty`).
 const ENDING: Duration = Duration::from_secs(3);
-/// How long the last output of a program that has ended is waited for: one
-/// that goes on behind it holds the terminal open.
-const LAST_WORDS: Duration = Duration::from_millis(200);
 /// How long hdir, on its way out, waits for the work to come back.
 const LEAVING: Duration = Duration::from_secs(2);
 /// What a program that was ended by a signal gives, as for the launcher.
@@ -54,9 +51,11 @@ impl Shared {
         f(&mut self.screen.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Text of hdir, or of ssh's log.
+    /// Text of hdir, or of ssh's log. What else is in it is shown: the answer
+    /// to a question to the terminal would be typed into the next program.
     fn write(&self, text: &[u8]) {
         let text = String::from_utf8_lossy(text).replace("\r\n", "\n");
+        let text = text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "?");
         let text = text.replace('\n', "\r\n");
         self.on_screen(|s| s.process(text.as_bytes()));
         self.said.store(true, Ordering::SeqCst);
@@ -76,8 +75,6 @@ enum Stage {
         end: mpsc::Sender<i32>,
         /// Since when it has been told to end.
         ending: Option<Instant>,
-        /// Since when it has ended.
-        over: Option<Instant>,
     },
     Key(Option<i32>, mpsc::Sender<()>),
 }
@@ -636,13 +633,7 @@ impl App {
                 b.lively = now;
                 changed = true;
             }
-            if let Stage::Runs {
-                pty,
-                end,
-                ending,
-                over,
-            } = &mut b.stage
-            {
+            if let Stage::Runs { pty, end, ending } = &mut b.stage {
                 if pty.take_changed() {
                     b.lively = now;
                     changed = true;
@@ -656,10 +647,7 @@ impl App {
                 }
                 if !late && !pty.drained() {
                     b.lively = now;
-                    let since = *over.get_or_insert(now);
-                    if now.saturating_duration_since(since) < LAST_WORDS {
-                        return changed;
-                    }
+                    return changed;
                 }
                 let _ = end.send(match ending {
                     Some(_) => KILLED,
@@ -684,7 +672,6 @@ impl App {
                             pty,
                             end,
                             ending: None,
-                            over: None,
                         },
                         now,
                     );
@@ -747,13 +734,19 @@ impl App {
                     pty,
                     end,
                     ending: None,
-                    over: None,
                 });
             }
             match b.done.recv_timeout(Duration::from_millis(10)) {
                 Ok(work) => return work.after(self, Ok(())),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        // (one that came as the time was up)
+        while let Ok(word) = b.words.try_recv() {
+            if let Word::Runs(mut pty, _) = word {
+                pty.end();
+                pty.finish();
             }
         }
     }
