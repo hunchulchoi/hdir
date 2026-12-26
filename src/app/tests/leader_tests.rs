@@ -783,6 +783,8 @@ fn menu_digits_do_what_the_f_keys_do() {
 #[test]
 fn a_repeat_of_the_menu_key_does_not_type_into_the_box_it_opened() {
     let (_t, mut app) = fixture();
+    // the screens compared below show the time: no minute may pass
+    app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     leader(&mut app);
     keys(&mut app, "7");
     let before = draw_text(&mut app, 80, 24);

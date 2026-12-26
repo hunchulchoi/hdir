@@ -372,12 +372,17 @@ impl Raster {
         let (head, end) = self.glyph_at(x, y);
         let mut under = self.cells[row + usize::from(head)].clone();
         if made.is_empty() {
-            under.modifier.toggle(Modifier::REVERSED);
+            // a field that draws a block of its own there keeps it, with a
+            // line, so that the two do not undo each other
+            under.modifier.insert(match under.modifier {
+                m if m.contains(Modifier::REVERSED) => Modifier::UNDERLINED,
+                _ => Modifier::REVERSED,
+            });
             self.paint_cell(&under, head, y, u32::from(end - head));
             self.laid = Some((y, head, end));
             return;
         }
-        let wide: u16 = made.iter().map(CellWidth::cell_width).sum();
+        let wide = (made.iter()).fold(0, |n: u16, c| n.saturating_add(c.cell_width()));
         // at the right edge it moves to the left, to be seen whole
         let mut at = x.min(self.cols.saturating_sub(wide));
         let (from, _) = self.glyph_at(at, y);
@@ -729,6 +734,21 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_on_a_block_that_a_field_drew_is_seen() {
+        let block = Style::new().fg(FG).bg(BG).add_modifier(Modifier::REVERSED);
+        for (cw, ch) in SIZES {
+            let frame: Frame = vec![plain(0, 0, "ab "), (2, 0, " ".into(), block)];
+            let mut t = term(cw, ch, 3, 1);
+            draw_at(&mut t, &frame, Some((2, 0)));
+            let r = t.backend();
+            assert_eq!(px(r, 2 * cw, 0), WHITE, "still a block");
+            assert!(inked(r, 2 * cw, 0, 3 * cw, ch, WHITE) > 0, "with a line");
+            draw_at(&mut t, &frame, None);
+            assert_eq!(t.backend().pixels(), fresh(cw, ch, 3, 1, &frame));
+        }
+    }
+
+    #[test]
     fn a_syllable_that_is_being_made_stands_at_the_cursor() {
         for (cw, ch) in SIZES {
             let frame: Frame = vec![plain(0, 0, "ab한글c ")];
@@ -764,8 +784,12 @@ mod tests {
             t.backend_mut().set_preedit(made);
             for at in [(0, 0), (2, 0), (3, 0), (0, 1), (u16::MAX, u16::MAX)] {
                 draw_at(&mut t, &frame, Some(at));
+                draw_at(&mut t, &frame, None);
+                assert_eq!(t.backend().pixels(), fresh(8, 16, 3, 1, &frame), "{made:?}");
             }
         }
+        t.backend_mut().set_preedit(&"한".repeat(40_000));
+        draw_at(&mut t, &frame, Some((1, 0)));
         t.backend_mut().resize(8, 16);
         draw_at(&mut t, &vec![plain(0, 0, "a")], Some((0, 0)));
         t.backend_mut().resize(0, 0);

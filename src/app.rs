@@ -2601,7 +2601,7 @@ pub struct App {
     /// The window's paste: how the clipboard is read (tests put a stand-in
     /// here), and the text that is on its way.
     clip_reader: Arc<shell_glue::ClipReader>,
-    clip_read: Option<Receiver<Result<String, String>>>,
+    clip_read: Option<(Instant, Receiver<Result<String, String>>)>,
     /// Shells told to end: hdir waits for that before it leaves.
     shells_ending: Vec<(Instant, Box<dyn crate::shellpane::pty::Pty>)>,
     cleanup_rescan: bool,

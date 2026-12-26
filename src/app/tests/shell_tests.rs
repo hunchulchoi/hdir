@@ -390,6 +390,12 @@ fn the_window_pastes_from_the_clipboard_into_the_shell_only() {
     until(&mut app, |a| a.clip_read.is_none());
     assert_eq!(seen.take_sent(), "");
     assert_eq!(reads.load(Ordering::SeqCst), 4);
+    // another shell has them by then
+    press(&mut app, KeyCode::Tab);
+    assert!(app.paste_from_clipboard());
+    app.clip_read.as_mut().unwrap().0 -= Duration::from_secs(1);
+    until(&mut app, |a| a.clip_read.is_none());
+    assert_eq!(seen.take_sent(), "");
 }
 
 #[test]

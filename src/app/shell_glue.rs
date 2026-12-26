@@ -653,25 +653,32 @@ impl App {
     /// The window's paste key: the clipboard's text for the shell, read on a
     /// worker. True when it was asked for.
     pub fn paste_from_clipboard(&mut self) -> bool {
-        if !self.wants_paste() || self.clip_read.is_some() {
+        let Some(shell) = (self.shell_pane.as_ref()).filter(|_| self.wants_paste()) else {
+            return false;
+        };
+        if self.clip_read.is_some() {
             return false;
         }
+        let began = shell.began;
         let (tx, rx) = mpsc::channel();
         let read = Arc::clone(&self.clip_reader);
         let started = std::thread::Builder::new()
             .name("clipboard-read".into())
             .spawn(move || drop(tx.send(read())));
-        if started.is_ok() {
-            self.clip_read = Some(rx);
+        match started {
+            Ok(_) => self.clip_read = Some((began, rx)),
+            Err(e) => self.status = Some(e.to_string()),
         }
         true
     }
 
-    /// The clipboard's text came: it is typed if the shell still has the keys.
+    /// The clipboard's text came: it is typed if the shell it was asked for
+    /// still has the keys, and into no other.
     fn take_clipboard(&mut self) -> bool {
-        let Some(rx) = &self.clip_read else {
+        let Some((began, rx)) = &self.clip_read else {
             return false;
         };
+        let same = self.shell_pane.as_ref().is_some_and(|p| p.began == *began);
         let read = match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Ok(String::new()),
@@ -679,7 +686,7 @@ impl App {
         };
         self.clip_read = None;
         match read {
-            Ok(text) if text.is_empty() => false,
+            Ok(text) if text.is_empty() || !same => false,
             Ok(text) => self.shell_paste(&text),
             Err(why) => {
                 self.status = Some(why);

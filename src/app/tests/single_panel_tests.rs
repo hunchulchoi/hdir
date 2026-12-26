@@ -84,6 +84,8 @@ fn tab_at_60_columns_switches_the_panel_and_the_info_line_follows() {
 #[test]
 fn widening_brings_both_panels_back_as_they_were() {
     let (_t, mut app) = two_folders();
+    // the screens compared below show the time: no minute may pass
+    app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     app.panels[0]
         .selected
         .insert(std::ffi::OsString::from("adir"));

@@ -382,6 +382,9 @@ impl Gui<'_> {
                 ..
             } => {
                 let mods = self.held();
+                if winit_keys::is_real_key(is_synthetic) {
+                    self.ime.key_seen();
+                }
                 if !winit_keys::is_real_key(is_synthetic)
                     || !self.redraws.accepts_input()
                     || winit_keys::is_alt_code_digit(
@@ -405,8 +408,10 @@ impl Gui<'_> {
                     && let Some(app) = self.session.app()
                     && app.wants_paste()
                 {
-                    // (one at a time: a held key does not pile them up)
-                    app.paste_from_clipboard();
+                    // (a held key pastes once)
+                    if state == input::KeyState::Pressed {
+                        app.paste_from_clipboard();
+                    }
                     return;
                 }
                 let key = winit_keys::typed_key(
@@ -424,6 +429,15 @@ impl Gui<'_> {
             // so turning the input method off does not lose it
             WindowEvent::Ime(ime) => {
                 self.ime.heard(&ime);
+                let text = self.session.app().is_none_or(|app| app.takes_text());
+                if let Some(letters) = winit_keys::held_back(&ime, text) {
+                    if self.redraws.accepts_input() {
+                        self.feed(input::ime_commit_events(letters));
+                    }
+                    // not switched off before winit is done with this key: it
+                    // would come once more, as a key (see `about_to_wait`)
+                    return;
+                }
                 self.gate_ime();
                 let made = match &ime {
                     Ime::Preedit(text, _) => text.as_str(),
