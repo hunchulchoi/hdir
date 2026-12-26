@@ -44,6 +44,9 @@ struct Values {
 pub struct NetPane {
     source: Source,
     info: Info,
+    /// What the filter looks through, one for each interface: made once, as a
+    /// server may have thousands of addresses and each key asks again.
+    texts: Vec<String>,
     /// Indexes into `info.ifaces` that pass the filter.
     order: Vec<usize>,
     cursor: usize,
@@ -67,6 +70,7 @@ impl NetPane {
         Self {
             source,
             info: Info::default(),
+            texts: Vec::new(),
             order: Vec::new(),
             cursor: 0,
             top: 0,
@@ -112,6 +116,7 @@ impl NetPane {
             Ok(info) => {
                 let keep = self.selected().map(|i| i.name.clone());
                 self.info = info;
+                self.texts = self.info.ifaces.iter().map(search_text).collect();
                 self.error = None;
                 self.apply_filter(keep);
             }
@@ -153,7 +158,7 @@ impl NetPane {
     fn apply_filter(&mut self, keep: Option<String>) {
         let needle = self.filter.to_lowercase();
         self.order = (0..self.info.ifaces.len())
-            .filter(|&i| matches(&self.info.ifaces[i], &needle))
+            .filter(|&i| self.texts[i].contains(&needle))
             .collect();
         self.cursor = keep
             .and_then(|k| {
@@ -311,13 +316,15 @@ fn kind_text(kind: Kind) -> &'static str {
     }
 }
 
-/// Whether the interface shows for the filter (`needle` is lowercase): its
-/// name, its type or one of its addresses contains it.
-fn matches(iface: &Iface, needle: &str) -> bool {
-    needle.is_empty()
-        || iface.name.to_lowercase().contains(needle)
-        || kind_text(iface.kind).to_lowercase().contains(needle)
-        || iface.addrs().any(|a| a.cidr().contains(needle))
+/// What an interface is found by: its name, its type and its addresses, in
+/// lowercase and a line each, so that nothing is found across two of them.
+fn search_text(iface: &Iface) -> String {
+    let mut s = format!("{}\n{}", iface.name, kind_text(iface.kind)).to_lowercase();
+    for a in iface.addrs() {
+        s.push('\n');
+        s += &a.cidr();
+    }
+    s
 }
 
 /// The count, the filter and the state, for a title.

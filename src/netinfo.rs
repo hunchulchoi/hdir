@@ -131,6 +131,9 @@ impl Iface {
     }
 }
 
+/// `route get` only looks into this machine's own table: it says the way to an
+/// address outside (one of documentation), so a VPN that covers the default
+/// route with two halves is seen. Nothing is sent there.
 const SCRIPT_BODY: &str = "\
 echo '@@hdir:os'; uname -s 2>/dev/null; \
 if [ -d /sys/class/net ]; then echo '@@hdir:sys'; \
@@ -153,8 +156,8 @@ echo '@@hdir:resolved'; cat /run/systemd/resolve/resolv.conf 2>/dev/null; \
 echo '@@hdir:netdev'; cat /proc/net/dev 2>/dev/null; \
 else echo '@@hdir:ifconfig'; ifconfig -a 2>/dev/null; \
 if command -v networksetup >/dev/null 2>&1; then echo '@@hdir:ports'; networksetup -listallhardwareports 2>/dev/null; fi; \
-echo '@@hdir:gw4'; route -n get default 2>/dev/null; \
-echo '@@hdir:gw6'; route -n get -inet6 default 2>/dev/null; \
+echo '@@hdir:gw4'; route -n get 203.0.113.1 2>/dev/null; \
+echo '@@hdir:gw6'; route -n get -inet6 2001:db8::1 2>/dev/null; \
 if command -v scutil >/dev/null 2>&1; then echo '@@hdir:scutil'; scutil --dns 2>/dev/null; fi; \
 echo '@@hdir:resolv'; cat /etc/resolv.conf 2>/dev/null; \
 echo '@@hdir:netstat'; netstat -ibn 2>/dev/null; fi; ";
@@ -164,6 +167,8 @@ echo '@@hdir:netstat'; netstat -ibn 2>/dev/null; fi; ";
 const MOST_IFACES: usize = 1024;
 const MOST_ADDRS: usize = 256;
 const MOST_DNS: usize = 64;
+/// Longer than an interface's name can be (16 bytes on Linux and BSD).
+const MOST_NAME: usize = 64;
 
 /// The script that prints every section. It holds no value of the caller.
 pub fn script() -> String {
@@ -252,11 +257,11 @@ fn mask_len(s: &str) -> Option<u8> {
 }
 
 /// The interface called `name`, made when there is none yet; `None` when
-/// there are too many already.
+/// there are too many already or the name is none.
 fn entry<'a>(list: &'a mut Vec<Iface>, name: &str) -> Option<&'a mut Iface> {
     let at = match list.iter().position(|i| i.name == name) {
         Some(at) => at,
-        None if list.len() >= MOST_IFACES => return None,
+        None if list.len() >= MOST_IFACES || name.len() > MOST_NAME => return None,
         None => {
             list.push(Iface {
                 name: name.to_string(),
@@ -278,6 +283,9 @@ fn parse_sys(lines: &[&str]) -> Vec<Iface> {
             let [name, ty, flags, state, mtu, mac, wl, br, tun, dev] = f[..] else {
                 return None;
             };
+            if name.len() > MOST_NAME {
+                return None;
+            }
             let ty: u32 = ty.parse().unwrap_or(0);
             let flags = flags
                 .strip_prefix("0x")
@@ -289,7 +297,7 @@ fn parse_sys(lines: &[&str]) -> Vec<Iface> {
                 Kind::Wifi
             } else if br == "1" {
                 Kind::Bridge
-            } else if tun == "1" || matches!(ty, 768 | 776 | 778 | 823 | 65534) {
+            } else if tun == "1" || matches!(ty, 768 | 769 | 776 | 778 | 823 | 65534) {
                 Kind::Tunnel
             } else if ty == 1 && dev == "1" {
                 Kind::Ethernet
@@ -464,7 +472,18 @@ fn bsd_kind(name: &str, loopback: bool, port: Option<&str>, mac: bool) -> Kind {
         Kind::Tunnel
     } else if matches!(
         stem,
-        "awdl" | "llw" | "anpi" | "ap" | "p2p" | "vmnet" | "veth" | "vlan" | "feth" | "vboxnet"
+        "awdl"
+            | "llw"
+            | "anpi"
+            | "ap"
+            | "p2p"
+            | "nan"
+            | "vmnet"
+            | "vmenet"
+            | "veth"
+            | "vlan"
+            | "feth"
+            | "vboxnet"
     ) {
         Kind::Virtual
     } else if port.is_some() || mac {
@@ -499,16 +518,22 @@ fn v6_of_hex(hex: &str) -> Option<Ipv6Addr> {
     u128::from_str_radix(hex, 16).ok().map(Ipv6Addr::from)
 }
 
-/// The default route of `/proc/net/route`: up, of the lowest metric. The
+/// The default route of `/proc/net/route`: up, of the lowest metric; the
+/// halves a VPN lays over it (`0.0.0.0/1` with `128.0.0.0/1`) go before. The
 /// addresses are the bytes of the network read as a little-endian number.
 fn route4(lines: &[&str]) -> Option<Gateway> {
     lines
         .iter()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" {
+            if f.len() < 8 || f[1] != "00000000" {
                 return None;
             }
+            let whole = match f[7] {
+                "00000000" => true,
+                "00000080" => false,
+                _ => return None,
+            };
             if u32::from_str_radix(f[3], 16).ok()? & 1 == 0 {
                 return None;
             }
@@ -516,19 +541,20 @@ fn route4(lines: &[&str]) -> Option<Gateway> {
             let via = Ipv4Addr::from(u32::from_str_radix(f[2], 16).ok()?.to_le_bytes());
             let addr = (!via.is_unspecified()).then(|| Addr::new(via.into()));
             Some((
-                metric,
+                (whole, metric),
                 Gateway {
                     addr,
                     iface: f[0].to_string(),
                 },
             ))
         })
-        .min_by_key(|(m, _)| *m)
+        .min_by_key(|(k, _)| *k)
         .map(|(_, g)| g)
 }
 
 /// The default route of `/proc/net/ipv6_route`, without the reject route
-/// that `lo` has.
+/// that `lo` has. As in [`route4`] a VPN's go before: `::/1` (with `8000::/1`)
+/// or `2000::/3`, all global addresses.
 fn route6(lines: &[&str]) -> Option<Gateway> {
     lines
         .iter()
@@ -537,7 +563,12 @@ fn route6(lines: &[&str]) -> Option<Gateway> {
             let [dest, plen, _, _, via, metric, _, _, flags, iface] = f[..] else {
                 return None;
             };
-            if !v6_of_hex(dest)?.is_unspecified() || plen != "00" || iface == "lo" {
+            let whole = match (v6_of_hex(dest)?.segments(), plen) {
+                ([0, 0, 0, 0, 0, 0, 0, 0], "00") => true,
+                ([0, 0, 0, 0, 0, 0, 0, 0], "01") | ([0x2000, 0, 0, 0, 0, 0, 0, 0], "03") => false,
+                _ => return None,
+            };
+            if iface == "lo" {
                 return None;
             }
             let flags = u32::from_str_radix(flags, 16).ok()?;
@@ -554,14 +585,14 @@ fn route6(lines: &[&str]) -> Option<Gateway> {
                 a
             });
             Some((
-                metric,
+                (whole, metric),
                 Gateway {
                     addr,
                     iface: iface.to_string(),
                 },
             ))
         })
-        .min_by_key(|(m, _)| *m)
+        .min_by_key(|(k, _)| *k)
         .map(|(_, g)| g)
 }
 
@@ -804,38 +835,31 @@ pub fn fill_v4(info: &mut Info, known: &[(String, IpAddr, u8)]) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Adapter {
     pub iface: Iface,
-    pub metric4: u32,
-    pub metric6: u32,
-    pub gateways: Vec<Addr>,
+    /// The index the routes name it by, for each family.
+    pub index4: u32,
+    pub index6: u32,
     pub dns: Vec<Addr>,
 }
 
-/// The adapters as one [`Info`]: the default gateway of each family is that
-/// of the adapter that is up and has one with the lowest metric; the DNS
-/// servers are those of the adapters that are up, the default one's first.
-pub fn assemble(adapters: Vec<Adapter>) -> Info {
-    let default = |v4: bool| {
-        adapters
-            .iter()
-            .filter(|a| a.iface.up)
-            .filter_map(|a| {
-                let gw = a
-                    .gateways
-                    .iter()
-                    .find(|g| g.ip.is_ipv4() == v4 && !g.ip.is_unspecified())?;
-                let metric = if v4 { a.metric4 } else { a.metric6 };
-                Some((
-                    metric,
-                    Gateway {
-                        addr: Some(gw.clone()),
-                        iface: a.iface.name.clone(),
-                    },
-                ))
-            })
-            .min_by_key(|(m, _)| *m)
-            .map(|(_, g)| g)
+/// The index of the adapter a route goes by, and its router.
+pub type WayOut = (u32, Option<Addr>);
+
+/// The adapters as one [`Info`]: `way4` and `way6` are the ways to a place
+/// outside; the DNS servers are those of the adapters that are up (Windows
+/// asks them all), the first way's first.
+pub fn assemble(adapters: Vec<Adapter>, way4: Option<WayOut>, way6: Option<WayOut>) -> Info {
+    let by = |way: Option<WayOut>, index: fn(&Adapter) -> u32| {
+        let (at, addr) = way?;
+        let a = adapters.iter().find(|a| index(a) == at)?;
+        Some(Gateway {
+            addr,
+            iface: a.iface.name.clone(),
+        })
     };
-    let gateways: Vec<Gateway> = default(true).into_iter().chain(default(false)).collect();
+    let gateways: Vec<Gateway> = by(way4, |a| a.index4)
+        .into_iter()
+        .chain(by(way6, |a| a.index6))
+        .collect();
     let first = gateways.first().map(|g| g.iface.clone());
     let mut up: Vec<&Adapter> = adapters.iter().filter(|a| a.iface.up).collect();
     up.sort_by_key(|a| Some(&a.iface.name) != first.as_ref());
@@ -1049,6 +1073,7 @@ DNS configuration
 
 resolver #1
   search domain[0] : example.test
+  flags    : Supplemental, Request A records
   nameserver[0] : 192.0.2.1
   nameserver[1] : 198.51.100.53
   if_index : 15 (en0)
@@ -1368,55 +1393,122 @@ eth0 1 0x1003 up 1500 02:00:00:00:00:01 0 0 0 1
         assert!(i.notes.contains(&crate::monitor_remote::cut_note()));
     }
 
+    /// Windows says which adapter the way out is by; its DNS servers go first.
     #[test]
-    fn adapters_give_the_gateway_of_the_lowest_metric_that_is_up_and_their_dns() {
-        let a = |ip_text: &str| Addr {
-            ip: ip(ip_text),
-            prefix: None,
-            zone: None,
-        };
-        let adapter = |name: &str, up: bool, metric: u32, gw: &[&str], dns: &[&str]| Adapter {
+    fn adapters_give_the_way_out_that_windows_takes_and_their_dns() {
+        let a = |s: &str| Addr::new(ip(s));
+        let adapter = |name: &str, up: bool, index: u32, dns: &[&str]| Adapter {
             iface: Iface {
                 name: name.into(),
                 up,
                 ..Iface::default()
             },
-            metric4: metric,
-            metric6: metric,
-            gateways: gw.iter().map(|g| a(g)).collect(),
+            index4: index,
+            index6: index + 100,
             dns: dns.iter().map(|d| a(d)).collect(),
         };
-        let i = assemble(vec![
-            adapter("off", false, 1, &["192.0.2.9"], &["192.0.2.99"]),
-            adapter(
-                "이더넷 2",
-                true,
-                25,
-                &["192.0.2.1", "0.0.0.0"],
-                &["192.0.2.53", "fec0:0:0:ffff::1"],
-            ),
-            adapter(
-                "Wi-Fi",
-                true,
-                50,
-                &["198.51.100.1", "2001:db8::1"],
-                &["192.0.2.53", "198.51.100.53"],
-            ),
-        ]);
-        let got: Vec<(IpAddr, &str)> = i
+        let adapters = || {
+            vec![
+                adapter("off", false, 1, &["192.0.2.99"]),
+                adapter("이더넷 2", true, 2, &["192.0.2.53", "fec0:0:0:ffff::1"]),
+                adapter("VPN", true, 3, &["198.51.100.53", "192.0.2.53"]),
+            ]
+        };
+        // the VPN takes IPv4 without a router of its own
+        let i = assemble(adapters(), Some((3, None)), Some((102, Some(a("fe80::1")))));
+        let got: Vec<_> = i
             .gateways
             .iter()
-            .map(|g| (g.addr.as_ref().unwrap().ip, g.iface.as_str()))
+            .map(|g| (g.iface.as_str(), g.addr.clone()))
             .collect();
-        assert_eq!(
-            got,
-            [(ip("192.0.2.1"), "이더넷 2"), (ip("2001:db8::1"), "Wi-Fi")]
-        );
-        // the default adapter's first, none twice, none of an adapter that
+        assert_eq!(got, [("VPN", None), ("이더넷 2", Some(a("fe80::1")))]);
+        // the first way's servers first, none twice, none of an adapter that
         // is off, not the placeholders Windows puts on an unconfigured one
         let dns: Vec<IpAddr> = i.dns.iter().map(|d| d.ip).collect();
-        assert_eq!(dns, [ip("192.0.2.53"), ip("198.51.100.53")]);
-        assert_eq!(names(&i), ["Wi-Fi", "이더넷 2", "off"]);
+        assert_eq!(dns, [ip("198.51.100.53"), ip("192.0.2.53")]);
+        assert_eq!(names(&i), ["VPN", "이더넷 2", "off"]);
+        // no way out, or one by an adapter that is not listed
+        assert_eq!(assemble(adapters(), None, Some((7, None))).gateways, []);
+    }
+
+    /// A VPN that takes the default route over leaves the old one and adds two
+    /// halves (OpenVPN's `def1`), or all global IPv6 addresses.
+    #[test]
+    fn two_halves_of_a_vpn_go_before_the_default_route() {
+        let zero = "0".repeat(32);
+        let out = format!(
+            "@@hdir:os\nLinux\n@@hdir:route\n\
+             eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+             tun9\t00000000\t016433C6\t0003\t0\t0\t50\t00000080\t0\t0\t0\n\
+             tun9\t00000080\t016433C6\t0003\t0\t0\t50\t00000080\t0\t0\t0\n\
+             @@hdir:route6\n\
+             {zero} 00 {zero} 00 fe800000000000000000000000000001 00000001 00000001 00000000 00000003 eth0\n\
+             2{} 03 {zero} 00 {zero} 00000400 00000001 00000000 00000001 tun9\n",
+            "0".repeat(31)
+        );
+        let i = parse(out.as_bytes()).unwrap();
+        let got: Vec<_> = i
+            .gateways
+            .iter()
+            .map(|g| (g.iface.as_str(), g.addr.as_ref().map(|a| a.ip)))
+            .collect();
+        assert_eq!(got, [("tun9", Some(ip("198.51.100.1"))), ("tun9", None)]);
+        // half of it alone is no way to everywhere: it has to be the first one
+        let out = "@@hdir:os\nLinux\n@@hdir:route\n\
+                   tun9\t00000080\t016433C6\t0003\t0\t0\t50\t00000080\t0\t0\t0\n";
+        assert_eq!(parse(out.as_bytes()).unwrap().gateways, []);
+        // a Mac is asked for the way to an address, which tells the same
+        assert!(script().contains("route -n get 203.0.113.1 "));
+        assert!(script().contains("route -n get -inet6 2001:db8::1 "));
+    }
+
+    #[test]
+    fn aliases_and_vlans_belong_to_their_interface_and_ipv6_may_be_alone() {
+        let zero = "0".repeat(32);
+        let out = format!(
+            "@@hdir:os\nLinux\n@@hdir:sys\n\
+             eth0 1 0x1003 up 1500 02:00:00:00:00:01 0 0 0 1\n\
+             eth0.10 1 0x1003 up 1500 02:00:00:00:00:01 0 0 0 0\n\
+             ip6_vti0 769 0x80 down 1428 - 0 0 0 0\n\
+             @@hdir:ipo\n\
+             2: eth0    inet6 2001:db8::23/64 scope global eth0\n\
+             3: eth0.10@eth0    inet 192.0.2.9/24 scope global eth0.10\n\
+             @@hdir:route6\n\
+             {zero} 00 {zero} 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n"
+        );
+        let i = parse(out.as_bytes()).unwrap();
+        assert_eq!(names(&i), ["eth0", "eth0.10", "ip6_vti0"]);
+        assert_eq!(i.ifaces[0].main_addr().unwrap().cidr(), "2001:db8::23/64");
+        assert_eq!(i.ifaces[1].main_addr().unwrap().cidr(), "192.0.2.9/24");
+        assert_eq!(i.ifaces[2].kind, Kind::Tunnel);
+        assert_eq!(i.gateways.len(), 1);
+        assert_eq!(i.gateways[0].addr.as_ref().unwrap().zoned(), "fe80::1%eth0");
+
+        let out = "@@hdir:os\nLinux\n@@hdir:ifconfig\n\
+                   eth0      Link encap:Ethernet  HWaddr 02:00:00:00:00:01\n\
+                   \x20         inet addr:192.0.2.23  Bcast:192.0.2.255  Mask:255.255.255.0\n\
+                   \n\
+                   eth0:1    Link encap:Ethernet  HWaddr 02:00:00:00:00:01\n\
+                   \x20         inet addr:192.0.2.24  Bcast:192.0.2.255  Mask:255.255.255.0\n";
+        let i = parse(out.as_bytes()).unwrap();
+        assert_eq!(names(&i), ["eth0"]);
+        let all: Vec<String> = i.ifaces[0].addrs().map(Addr::cidr).collect();
+        assert_eq!(all, ["192.0.2.23/24", "192.0.2.24/24"]);
+
+        for (name, kind) in [("vmenet0", Kind::Virtual), ("nan0", Kind::Virtual)] {
+            assert_eq!(bsd_kind(name, false, None, true), kind, "{name}");
+        }
+    }
+
+    /// No system has such names; drawing one would take time at every frame.
+    #[test]
+    fn an_endless_name_is_no_interface() {
+        let long = "x".repeat(65);
+        let out = format!(
+            "@@hdir:os\nLinux\n@@hdir:sys\n{long} 1 0x1003 up 1500 - 0 0 0 0\n\
+             eth0 1 0x1003 up 1500 - 0 0 0 0\n@@hdir:ipo\n1: {long} inet 192.0.2.1/32\n"
+        );
+        assert_eq!(names(&parse(out.as_bytes()).unwrap()), ["eth0"]);
     }
 
     #[test]

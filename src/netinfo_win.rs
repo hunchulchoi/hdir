@@ -6,18 +6,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
+    FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    GetBestRoute2, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
     IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IF_ROW2, MIB_IF_TABLE2,
+    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ADDRESS,
 };
 
 use crate::monitor::Counters;
-use crate::netinfo::{Adapter, Addr, Iface, Info, Kind, assemble, mac_text};
+use crate::netinfo::{Adapter, Addr, Iface, Info, Kind, WayOut, assemble, mac_text};
 
 /// How often the buffer is made bigger when the adapters grew meanwhile.
 const TRIES: usize = 5;
@@ -26,8 +26,56 @@ const MOST: usize = 4096;
 /// The longest name read from a pointer.
 const NAME_MOST: usize = 512;
 
+/// Addresses of documentation: the way to them is the way outside. Windows
+/// only looks into its own routes, nothing is sent there.
+const OUTSIDE4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+const OUTSIDE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+
+/// The adapter and the router Windows takes to `to`; `None` when there is no
+/// way. Asking for it counts the metrics and what a VPN lays over the default
+/// route, which the adapters do not tell.
+fn way_out(to: IpAddr) -> Option<WayOut> {
+    let mut dest = SOCKADDR_INET::default();
+    match to {
+        IpAddr::V4(a) => {
+            dest.Ipv4.sin_family = AF_INET;
+            dest.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(a.octets());
+        }
+        IpAddr::V6(a) => {
+            dest.Ipv6.sin6_family = AF_INET6;
+            dest.Ipv6.sin6_addr.u.Byte = a.octets();
+        }
+    }
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: `dest` is a whole address of its family, `route` and `source`
+    // are valid places for the answers, and the call allows null for the
+    // interface and the source address.
+    let code = unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &dest,
+            0,
+            &mut route,
+            &mut source,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return None;
+    }
+    let hop = SOCKET_ADDRESS {
+        lpSockaddr: (&raw mut route.NextHop).cast(),
+        iSockaddrLength: size_of::<SOCKADDR_INET>() as i32,
+    };
+    // SAFETY: `hop` points at `route.NextHop`, which is as long as it says.
+    let addr = unsafe { sockaddr(&hop) }.filter(|a| !a.ip.is_unspecified());
+    Some((route.InterfaceIndex, addr))
+}
+
 pub fn collect() -> Result<Info, String> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size: u32 = 16 * 1024;
     for _ in 0..TRIES {
         // u64 for the alignment the structures need
@@ -50,7 +98,8 @@ pub fn collect() -> Result<Info, String> {
                 // SAFETY: the call succeeded, so `head` is the first entry
                 // of a list whose pointers lead into `buf`, which lives
                 // until after the walk.
-                let mut info = assemble(unsafe { adapters(head) });
+                let all = unsafe { adapters(head) };
+                let mut info = assemble(all, way_out(OUTSIDE4.into()), way_out(OUTSIDE6.into()));
                 totals(&mut info);
                 return Ok(info);
             }
@@ -113,15 +162,6 @@ unsafe fn adapters(mut p: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
             u = e.Next;
             n += 1;
         }
-        let mut gateways = Vec::new();
-        let mut g = a.FirstGatewayAddress;
-        while !g.is_null() && gateways.len() < MOST {
-            // SAFETY: not null, an entry of this adapter's list in the buffer.
-            let e = unsafe { &*g };
-            // SAFETY: the socket address points into the same buffer.
-            gateways.extend(unsafe { sockaddr(&e.Address) });
-            g = e.Next;
-        }
         let mut dns = Vec::new();
         let mut d = a.FirstDnsServerAddress;
         while !d.is_null() && dns.len() < MOST {
@@ -133,9 +173,9 @@ unsafe fn adapters(mut p: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
         }
         out.push(Adapter {
             iface,
-            metric4: a.Ipv4Metric,
-            metric6: a.Ipv6Metric,
-            gateways,
+            // SAFETY: both members of the union are plain numbers.
+            index4: unsafe { a.Anonymous1.Anonymous.IfIndex },
+            index6: a.Ipv6IfIndex,
             dns,
         });
         p = a.Next;
@@ -254,8 +294,11 @@ mod tests {
             "{lo:?}"
         );
         assert!(info.ifaces.iter().all(|i| !i.name.is_empty()), "{info:?}");
+        // (the computers of the tests are online)
+        assert!(!info.gateways.is_empty(), "{info:?}");
         for g in &info.gateways {
-            assert!(info.ifaces.iter().any(|i| i.name == g.iface), "{info:?}");
+            let by = info.ifaces.iter().find(|i| i.name == g.iface);
+            assert!(by.is_some_and(|i| i.up), "{info:?}");
         }
         let sample = crate::monitor::SysinfoSampler::new().unwrap().sample(false);
         let sampled: Vec<_> = sample.nets.iter().chain(&sample.nets_apart).collect();
