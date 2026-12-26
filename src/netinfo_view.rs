@@ -623,11 +623,11 @@ pub fn render_inner(
     let foot = if pane.values.is_some() {
         format!(" Enter {} · Esc {}", t("복사", "copy"), t("닫기", "close"))
     } else if pane.typing {
-        format!(
-            " /{}_ · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else if let (Some(why), false) = (&pane.error, pane.order.is_empty()) {
         format!(" ! {} · {hint}", sanitize(why))

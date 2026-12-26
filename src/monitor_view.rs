@@ -1030,11 +1030,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         lines.push(Line::styled(" ".repeat(w), base));
     }
     let foot = if pane.tab == Tab::Processes && pane.typing {
-        format!(
-            " /{}_ · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else if let Some(e) = &pane.stale_error {
         format!(" ! {}", sanitize(e))

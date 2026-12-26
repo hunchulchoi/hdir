@@ -7,15 +7,15 @@ use super::*;
 use crate::drives::{Drive, Source};
 use crate::ssh_store::{Ran, Runner};
 
-struct Home {
+pub(super) struct Home {
     t: TempDir,
-    app: App,
+    pub(super) app: App,
     ssh: PathBuf,
     /// What the fake `ssh -G` was asked.
     asked: Arc<Mutex<Vec<String>>>,
 }
 
-fn home(config: &str) -> Home {
+pub(super) fn home(config: &str) -> Home {
     let (t, mut app) = fixture();
     let ssh = t.path().join(".ssh/config");
     fs::create_dir(t.path().join(".ssh")).unwrap();
@@ -67,7 +67,7 @@ fn keys(app: &mut App, s: &str) {
 
 /// Open the list and put the cursor on the row that starts with `row`.
 #[track_caller]
-fn on(app: &mut App, row: &str) {
+pub(super) fn on(app: &mut App, row: &str) {
     keys(app, "\\gd");
     until(app, |a| items(a).iter().any(|i| i.starts_with(row)));
     let at = items(app).iter().position(|i| i.starts_with(row)).unwrap();
@@ -90,7 +90,7 @@ fn actions(app: &mut App) -> Vec<String> {
 }
 
 #[track_caller]
-fn choose(app: &mut App, what: &str) {
+pub(super) fn choose(app: &mut App, what: &str) {
     let at = actions(app)
         .iter()
         .position(|i| i.contains(what))
@@ -102,7 +102,7 @@ fn choose(app: &mut App, what: &str) {
 }
 
 #[track_caller]
-fn form(app: &mut App) {
+pub(super) fn form(app: &mut App) {
     until(app, |a| a.server_ui.form.is_some());
 }
 
@@ -312,16 +312,24 @@ fn f4_on_a_servers_entry_reads_config_toml_again_for_the_line() {
     assert_eq!(argv, ["vi", "+3", toml.to_str().unwrap()]);
 }
 
+/// The title ends with what was typed, and the cursor after it.
+#[track_caller]
+fn narrowed(h: &Home, typed: &str) {
+    let title = &h.app.menu.as_ref().unwrap().menu.title;
+    let end = format!("{typed}{}", ui::CARET);
+    assert!(title.ends_with(&end), "{title}");
+}
+
 #[test]
 fn letters_narrow_and_the_leader_of_an_unnarrowed_list_has_the_actions() {
     let mut h = home(TWO);
     on(&mut h.app, "web");
     keys(&mut h.app, "e");
     assert!(h.app.server_ui.form.is_none());
-    assert!(h.app.menu.as_ref().unwrap().menu.title.ends_with("/e"));
+    narrowed(&h, "/e");
     // typed once narrowing: a path of Windows has a backslash
     keys(&mut h.app, "\\");
-    assert!(h.app.menu.as_ref().unwrap().menu.title.ends_with("/e\\"));
+    narrowed(&h, "/e\\");
     press(&mut h.app, KeyCode::Backspace);
     press(&mut h.app, KeyCode::Backspace);
     keys(&mut h.app, "\\a");
@@ -382,7 +390,7 @@ fn a_letter_bound_to_delete_or_edit_still_narrows() {
     h.app.configure(Some(cfg), None);
     on(&mut h.app, "web");
     keys(&mut h.app, "de");
-    assert!(h.app.menu.as_ref().unwrap().menu.title.ends_with("/de"));
+    narrowed(&h, "/de");
     assert!(h.app.status.is_none() && h.app.dialog.is_none());
 }
 

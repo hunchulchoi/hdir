@@ -225,6 +225,44 @@ fn cluster_width(g: &str) -> usize {
     g.width()
 }
 
+/// Stands for the cursor behind what is typed at the end of a line of text (a
+/// filter in a footer); on screen it is `_`. Text from elsewhere that has this
+/// character shows a `?` for it, as for the others that are not safe.
+pub(crate) const CARET: char = '\u{10FFFD}';
+
+/// A footer of `width` while something is typed in it: the end of `typed`
+/// with the caret behind it, then `keys` as far as there is room.
+pub(crate) fn typing_foot(head: &str, typed: &str, keys: &str, width: usize) -> String {
+    let typed = tail_width(typed, width.saturating_sub(head.width() + 1));
+    let foot = format!("{head}{typed}{CARET}");
+    let left = width.saturating_sub(foot.width());
+    foot + &fit_width(keys, left.min(keys.width()))
+}
+
+/// Takes the marks of the carets off what is drawn so far ([`CARET`] and
+/// [`crate::dialog::CARET`]) and, where text is typed, puts the cursor on the
+/// first: an input method shows there what is being composed. Called after
+/// each layer that may have a field: the last one drawn has the cursor.
+pub(crate) fn show_caret(frame: &mut Frame, typed: bool) {
+    let buf = frame.buffer_mut();
+    let mut at = None;
+    for (i, cell) in buf.content.iter_mut().enumerate() {
+        let typed_behind = cell.symbol().starts_with(CARET);
+        if !typed_behind && !cell.modifier.contains(Modifier::RAPID_BLINK) {
+            continue;
+        }
+        if typed_behind {
+            cell.set_symbol("_");
+        }
+        cell.modifier.remove(Modifier::RAPID_BLINK);
+        at.get_or_insert(i);
+    }
+    let at = at.map(|i| buf.pos_of(i));
+    if let Some(at) = at.filter(|_| typed) {
+        frame.set_cursor_position(at);
+    }
+}
+
 /// Truncate (with `…`) or right-pad `s` to exactly `width` display columns.
 /// Never splits a grapheme cluster.
 pub fn fit_width(s: &str, width: usize) -> String {

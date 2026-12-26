@@ -1379,7 +1379,7 @@ pub fn render_form(frame: &mut Frame, form: &CronForm, pane: &CronPane, theme: &
             let (before, under, after) = crate::server_form::window(&value, form.cursors[i], room);
             spans.extend([
                 Span::raw(before),
-                Span::styled(under, base.add_modifier(Modifier::REVERSED)),
+                Span::styled(under, base.add_modifier(crate::dialog::CARET)),
                 Span::raw(after),
             ]);
         } else {

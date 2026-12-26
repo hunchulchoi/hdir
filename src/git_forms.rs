@@ -370,7 +370,7 @@ const ROWS: usize = 12;
 fn with_cursor(before: String, under: String, after: String, base: Style) -> Vec<Span<'static>> {
     vec![
         Span::raw(before),
-        Span::styled(under, base.add_modifier(Modifier::REVERSED)),
+        Span::styled(under, base.add_modifier(crate::dialog::CARET)),
         Span::raw(after),
     ]
 }

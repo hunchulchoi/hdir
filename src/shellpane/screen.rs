@@ -315,7 +315,7 @@ fn draw_cell(buf: &mut Buffer, cell: &vt100::Cell, x: u16, y: u16, right: u16) -
     let text: String = cell
         .contents()
         .chars()
-        .filter(|&c| !c.is_control() && !turns_text(c))
+        .filter(|&c| !c.is_control() && !turns_text(c) && c != crate::ui::CARET)
         .collect();
     // a wide character cut by the edge, or one ratatui counts wider than the
     // parser did, would push the row out of place
