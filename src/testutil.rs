@@ -365,6 +365,16 @@ impl Cmd for LocalSh {
                 Err(e) => fail(1, &format!("scp: {e}\n")),
             };
         }
+        // a command of this side (a look at what arrived)
+        if a[0] == "sh" {
+            return done(
+                std::process::Command::new("sh")
+                    .args(&argv[1..])
+                    .current_dir(self.stands_in())
+                    .output()
+                    .unwrap(),
+            );
+        }
         match remote_cmd(&a) {
             Some(c) => done(
                 std::process::Command::new("sh")
