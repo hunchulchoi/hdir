@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -117,6 +117,8 @@ pub trait Pty: Send {
     /// Whether something runs in front of the shell. Always `false` on
     /// Windows for now.
     fn busy(&self) -> bool;
+    /// The folder the shell itself is in now, where the system tells.
+    fn folder(&self) -> Option<PathBuf>;
     /// The exit code, once the shell has ended. Does not wait.
     fn ended(&mut self) -> Option<u32>;
     /// Hangs up, and kills after a moment what is still there. Returns at
@@ -379,6 +381,47 @@ fn signal(shell: &Mutex<Shell>, pid: Option<i32>, foreground: Option<i32>, signa
     left
 }
 
+/// Where that process is now. One question about one process: `sysinfo` goes
+/// through all of them.
+#[cfg(target_os = "macos")]
+fn process_folder(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: plain numbers and bytes, for which zero is a value
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(size_of_val(&info)).ok()?;
+    // SAFETY: the kernel writes at most `size` bytes, which `info` has
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    let path: Vec<u8> = (info.pvi_cdir.vip_path.iter().flatten())
+        .map(|&c| c.cast_unsigned())
+        .take_while(|&b| b != 0)
+        .collect();
+    path.starts_with(b"/")
+        .then(|| PathBuf::from(OsStr::from_bytes(&path)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_folder(pid: u32) -> Option<PathBuf> {
+    let folder = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    folder.is_absolute().then_some(folder)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+fn process_folder(_: u32) -> Option<PathBuf> {
+    None
+}
+
 impl Pty for LocalPty {
     fn send(&mut self, bytes: &[u8]) -> bool {
         self.queue.push(bytes)
@@ -413,6 +456,14 @@ impl Pty for LocalPty {
         {
             false
         }
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        // the number of a shell that is gone may be somebody else's
+        if lock(&self.shell).poll().is_some() {
+            return None;
+        }
+        process_folder(self.pid?)
     }
 
     fn ended(&mut self) -> Option<u32> {
@@ -778,6 +829,26 @@ mod tests {
             let sh = start_with(&["-c", script], &[], (12, 70));
             see(&sh.pty, "12 70");
             see(&sh.pty, "here");
+        }
+
+        #[test]
+        fn the_folder_is_the_one_the_shell_is_in_now() {
+            let mut sh = start(&["-i"]);
+            sh.rescue
+                .0
+                .push((sh.pty.pid().unwrap() as i32, "/bin/sh -i".into()));
+            let home = std::fs::canonicalize(sh._home.path()).unwrap();
+            see(&sh.pty, "$ ");
+            assert_eq!(sh.pty.folder(), Some(home.clone()));
+            let sub = home.join("한 글");
+            std::fs::create_dir(&sub).unwrap();
+            type_in(&mut sh.pty, "cd *글\r");
+            until("the shell in the folder", || {
+                sh.pty.folder().as_ref() == Some(&sub)
+            });
+            sh.pty.end();
+            until("the shell to be gone", || sh.pty.ended().is_some());
+            assert_eq!(sh.pty.folder(), None, "its number may be another's now");
         }
 
         #[test]

@@ -20,6 +20,8 @@ struct Seen {
     ended: AtomicUsize,
     finished: AtomicUsize,
     full: AtomicBool,
+    /// The folder the shell is in.
+    folder: Mutex<Option<PathBuf>>,
 }
 
 impl Seen {
@@ -34,6 +36,7 @@ impl Seen {
             ended: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             full: AtomicBool::new(false),
+            folder: Mutex::default(),
         })
     }
 
@@ -78,6 +81,9 @@ impl Pty for Fake {
     fn busy(&self) -> bool {
         self.0.busy.load(Ordering::SeqCst)
     }
+    fn folder(&self) -> Option<PathBuf> {
+        self.0.folder.lock().unwrap().clone()
+    }
     fn ended(&mut self) -> Option<u32> {
         self.0.code.load(Ordering::SeqCst).checked_sub(1)
     }
@@ -108,6 +114,7 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Arc<Seen>, Arc<Mutex<Vec<shell_glue:
     app.shell_start = Arc::new(move |start| {
         let screen = &mut s.screen.lock().unwrap();
         screen.resize(start.rows, start.cols);
+        *s.folder.lock().unwrap() = Some(start.cwd.clone());
         k.lock().unwrap().push(start);
         Ok(Box::new(Fake(Arc::clone(&s))) as Box<dyn Pty>)
     });
@@ -780,4 +787,211 @@ fn the_info_column_makes_way_for_it_as_for_a_log() {
     press(&mut app, KeyCode::Char('\\'));
     press(&mut app, KeyCode::Tab);
     assert!(draw_text(&mut app, 200, 16).contains("┌ 명령"));
+}
+
+#[test]
+fn the_cd_to_the_panels_folder_is_typed_and_the_user_runs_it() {
+    let (tmp, mut app, seen, _) = app_of(120, 30);
+    let odd = tmp.path().join("left").join("it's a $(dir)");
+    fs::create_dir(&odd).unwrap();
+    open(&mut app);
+    app.panels[0].cwd = odd.clone();
+    keys(&mut app, "\\c");
+    let quoted = odd.to_str().unwrap().replace('\'', "'\\''");
+    // no Enter: typed while a program ran, or the end of a command of several
+    // lines, there may be something before it that hdir does not know of
+    assert_eq!(seen.take_sent(), format!(" cd '{quoted}'"));
+    assert!(app.status.is_some(), "it says what is left to do");
+    // it is a line now; not into the middle of one
+    keys(&mut app, "\\c");
+    assert_eq!(seen.take_sent(), "");
+    ctrl(&mut app, 'c');
+    seen.take_sent();
+    keys(&mut app, "\\c");
+    assert!(seen.take_sent().starts_with(" cd "));
+    // a program runs: it would get the letters
+    press(&mut app, KeyCode::Enter);
+    seen.take_sent();
+    seen.busy.store(true, Ordering::SeqCst);
+    keys(&mut app, "\\c\\n");
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn a_found_list_is_not_left_for_the_shells_folder() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    app.settings.panel_follows_shell = true;
+    let right = app.panels[1].cwd.clone();
+    let base = app.panels[0].cwd.clone();
+    let list = crate::feed::ListSession::new(base, "a".into(), false, None);
+    app.panels[0].location = Location::List(Arc::new(list));
+    *seen.folder.lock().unwrap() = Some(right);
+    keys(&mut app, "\\g\\c");
+    assert!(app.place_wanted.is_none() && app.status.is_some());
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn going_to_the_folder_it_is_in_leaves_the_panel_alone() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    app.panels[0].selected = [OsString::from("a.txt")].into();
+    *seen.folder.lock().unwrap() = Some(app.panels[0].cwd.clone());
+    keys(&mut app, "\\g");
+    assert!(app.place_wanted.is_none() && app.panels[0].loading.is_none());
+    assert_eq!(app.panels[0].selected.len(), 1);
+}
+
+#[test]
+fn a_shell_whose_quotes_are_not_known_gets_plain_names_only() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    let left = app.panels[0].cwd.clone();
+    fs::write(left.join("a!b"), "").unwrap();
+    app.panels[0].reload();
+    open(&mut app);
+    for shell in ["/bin/tcsh", "/usr/bin/nu", "/usr/bin/elvish"] {
+        app.shell_path = shell.into();
+        app.panels[0].selected = [OsString::from("a!b")].into();
+        keys(&mut app, "\\n");
+        assert_eq!(seen.take_sent(), "", "{shell}");
+        app.panels[0].selected = [OsString::from("a.txt")].into();
+        keys(&mut app, "\\n");
+        assert!(seen.take_sent().ends_with("a.txt "), "{shell}");
+    }
+}
+
+#[test]
+fn names_go_into_the_line_and_nothing_runs() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    // (as hdir names it: on a Mac the temp folder is behind a link)
+    let left = app.panels[0].cwd.clone();
+    let names = ["-rf", "a b.txt", "a.txt", "it's"];
+    for name in names {
+        fs::write(left.join(name), "").unwrap();
+    }
+    app.panels[0].reload();
+    app.panels[0].selected = names.iter().map(|&n| n.into()).collect();
+    open(&mut app);
+    keys(&mut app, "ls \\n");
+    let sent = seen.take_sent();
+    let want = "ls ./-rf 'a b.txt' a.txt 'it'\\''s' ";
+    assert_eq!(words(&sent), words(want), "{sent}");
+    assert!(!sent.contains('\r'));
+    // the shell is somewhere else: whole paths
+    *seen.folder.lock().unwrap() = Some(app.panels[1].cwd.clone());
+    app.panels[0].selected = ["a.txt"].iter().map(|&n| n.into()).collect();
+    keys(&mut app, "\\n");
+    // (the shell of these tests is an sh: it reads a `\` of Windows as its own)
+    let path = left.join("a.txt").to_str().unwrap().to_string();
+    let whole = if cfg!(windows) {
+        format!("'{path}' ")
+    } else {
+        format!("{path} ")
+    };
+    assert_eq!(seen.take_sent(), whole);
+    // one piece for a shell that knows such
+    seen.says("\x1b[?2004h");
+    keys(&mut app, "\\n");
+    assert_eq!(seen.take_sent(), format!("\x1b[200~{whole}\x1b[201~"));
+}
+
+/// The words of the line in one order (the selection has none of its own).
+fn words(line: &str) -> Vec<String> {
+    let marked = line.replace("a b.txt", "a_b.txt");
+    let mut words: Vec<String> = marked.split(' ').map(String::from).collect();
+    words.sort_unstable();
+    words
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_line_break_never_ends_the_line() {
+    let (tmp, mut app, seen, _) = app_of(120, 30);
+    let name = "a\nrm -r x";
+    fs::write(tmp.path().join("left").join(name), "").unwrap();
+    app.panels[0].reload();
+    app.panels[0].selected = [name].iter().map(|&n| n.into()).collect();
+    open(&mut app);
+    keys(&mut app, "\\n");
+    let sent = seen.take_sent();
+    assert!(
+        !sent.contains(['\n', '\r']) && sent.contains("$'\\x0a'"),
+        "{sent}"
+    );
+    // a plain sh has no way to write it
+    app.shell_path = "/bin/sh".into();
+    keys(&mut app, "\\n");
+    assert_eq!(seen.take_sent(), "");
+    assert!(app.status.is_some());
+}
+
+#[test]
+fn the_panel_goes_to_the_shells_folder() {
+    let (tmp, mut app, seen, _) = app_of(120, 30);
+    let right = tmp.path().join("right");
+    open(&mut app);
+    *seen.folder.lock().unwrap() = Some(right.clone());
+    keys(&mut app, "\\g");
+    until(&mut app, |a| {
+        crate::platform::same_dir(&a.panels[0].cwd, &right)
+    });
+    // the keys stay where they were
+    keys(&mut app, "x");
+    assert_eq!(seen.take_sent(), "x");
+    *seen.folder.lock().unwrap() = None;
+    keys(&mut app, "\\g");
+    assert!(app.status.is_some());
+}
+
+#[test]
+fn the_panel_follows_a_cd_only_when_set_to() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    let (left, right) = (app.panels[0].cwd.clone(), app.panels[1].cwd.clone());
+    let sub = left.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let at = |a: &App, dir: &Path| crate::platform::same_dir(&a.panels[0].cwd, dir);
+    let prompt = |app: &mut App| {
+        seen.says("$ ");
+        app.tick();
+        advance(1000);
+        app.tick();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(50) || app.panels[0].loading.is_some() {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    open(&mut app);
+    prompt(&mut app);
+    *seen.folder.lock().unwrap() = Some(right.clone());
+    prompt(&mut app);
+    assert!(at(&app, &left), "off as it comes");
+    app.settings.panel_follows_shell = true;
+    prompt(&mut app);
+    assert!(
+        at(&app, &left),
+        "where it is when first looked at is no move"
+    );
+    *seen.folder.lock().unwrap() = Some(sub.clone());
+    seen.busy.store(true, Ordering::SeqCst);
+    prompt(&mut app);
+    assert!(at(&app, &left), "a program runs");
+    seen.busy.store(false, Ordering::SeqCst);
+    prompt(&mut app);
+    until(&mut app, |a| at(a, &sub));
+    // not under the hands of somebody in the files
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    *seen.folder.lock().unwrap() = Some(right.clone());
+    prompt(&mut app);
+    assert!(at(&app, &sub));
+    press(&mut app, KeyCode::Tab);
+    prompt(&mut app);
+    assert!(at(&app, &sub), "nor later for it");
+    // hdir's own cd moves the shell, not the panel
+    keys(&mut app, "\\c");
+    *seen.folder.lock().unwrap() = Some(sub.clone());
+    prompt(&mut app);
+    assert!(at(&app, &sub));
 }

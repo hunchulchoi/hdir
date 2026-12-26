@@ -21,6 +21,9 @@ const SOON: Duration = Duration::from_millis(10);
 const LOOK: Duration = Duration::from_millis(50);
 /// How long a shell that was told to end is kept: its kill is over by then.
 const ENDING: Duration = Duration::from_secs(3);
+/// How long the shell is left alone after output before its folder is asked
+/// for: a prompt is there by then.
+const SETTLED: Duration = Duration::from_millis(150);
 /// Output is drawn at most this often: a flood of it is not read slower.
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -77,6 +80,11 @@ pub(super) struct ShellPane {
     typed: bool,
     /// There may be text on the prompt that no Enter has ended yet.
     line: bool,
+    /// The folder it was last seen in, to tell a `cd` by; `None` until it
+    /// was looked at.
+    at: Option<PathBuf>,
+    /// When to look next.
+    look: Option<Instant>,
     /// When a key or output last came.
     lively: Option<Instant>,
     /// There is output that is not drawn yet, and when it last was.
@@ -307,6 +315,8 @@ impl App {
             back: false,
             typed: false,
             line: false,
+            at: None,
+            look: None,
             began: (self.mono)(),
             size: (0, 0),
             lively: None,
@@ -384,6 +394,7 @@ impl App {
                 if pty.take_changed() {
                     p.fresh = true;
                     p.lively = Some(now);
+                    p.look = Some(now + SETTLED);
                 }
                 let Some(code) = pty.ended() else {
                     let due = p.fresh
@@ -393,7 +404,7 @@ impl App {
                         p.fresh = false;
                         p.drawn = Some(now);
                     }
-                    return due;
+                    return self.follow_shell_folder(now) | due;
                 };
                 let brief = code != 0 && now.saturating_duration_since(p.began) < BRIEF;
                 if brief && !(p.shown && p.focused) {
@@ -600,6 +611,9 @@ impl App {
                     p.back = true;
                 }
             }
+            'n' => self.shell_names(),
+            'c' => self.shell_to_panel(),
+            'g' => self.panel_to_shell(),
             // (a typed line: `\q` may have been meant as text of it)
             'q' if self.shell_busy() || self.shell_line() => {
                 let ask = if self.shell_busy() {
@@ -631,6 +645,207 @@ impl App {
     /// A command is being typed at the shell's prompt, as far as is known.
     fn shell_line(&self) -> bool {
         self.shell_pane.as_ref().is_some_and(|p| p.line)
+    }
+
+    /// The active panel's folder, where that is one of this computer and
+    /// stands on screen; else why not.
+    fn folder_for_shell(&self) -> Result<PathBuf, &'static str> {
+        let t = crate::i18n::t;
+        let panel = self.active_panel();
+        if self.trash_views[self.active].is_some() {
+            Err(t("휴지통 보기에서는 안 됨", "Not from the trash view"))
+        } else if panel.location.is_remote() {
+            Err(t(
+                "서버의 폴더라 이 컴퓨터의 셸에서 쓸 수 없음",
+                "On a server: of no use to a shell on this computer",
+            ))
+        } else if panel.location.is_archive() {
+            Err(t("압축 파일 안에서는 안 됨", "Not from inside an archive"))
+        } else {
+            Ok(panel.cwd.clone())
+        }
+    }
+
+    /// [`App::folder_for_shell`], where the panel can leave it: a found list
+    /// would be lost.
+    fn folder_that_may_move(&self) -> Result<PathBuf, &'static str> {
+        if self.active_panel().is_list() {
+            return Err(crate::i18n::t(
+                "찾기 목록이라 옮기지 않음",
+                "A found list: the panel stays",
+            ));
+        }
+        self.folder_for_shell()
+    }
+
+    fn shell_word(&self, path: &Path) -> Option<String> {
+        crate::complete::word(path.to_str()?, &self.shell_path)
+    }
+
+    /// `\ n`: the selected files, or the one under the cursor, as words at
+    /// the shell's cursor. Nothing is run.
+    fn shell_names(&mut self) {
+        match self.names_for_shell() {
+            Ok(text) => self.shell_insert(&text),
+            Err(why) => self.status = Some(why.into()),
+        }
+    }
+
+    /// Text at the shell's cursor, as if it was pasted.
+    fn shell_insert(&mut self, text: &str) {
+        let bracketed = (self.shell_pane.as_ref())
+            .and_then(|p| p.on_screen(|s| s.bracketed_paste()))
+            .unwrap_or(false);
+        self.shell_send(&keys::paste(text, bracketed));
+    }
+
+    fn names_for_shell(&self) -> Result<String, &'static str> {
+        let t = crate::i18n::t;
+        let folder = self.folder_for_shell()?;
+        if self.shell_busy() {
+            return Err(t(
+                "셸에서 프로그램이 도는 중: 셸 프롬프트에서 다시 하세요",
+                "A program is running in the shell: try again at its prompt",
+            ));
+        }
+        let names = self.selected_or_current();
+        if names.is_empty() {
+            return Err(t("고른 파일이 없음", "No file is selected"));
+        }
+        let panel = self.active_panel();
+        // names alone where the shell is in the same folder
+        let near =
+            !panel.is_list() && (self.shell_folder()).is_some_and(|at| written_alike(&at, &folder));
+        let mut text = String::new();
+        for name in &names {
+            let path = if near {
+                // a name that starts with `-` is no option, one with `~` no home
+                let odd = name.to_str().is_some_and(|n| n.starts_with(['-', '~']));
+                if odd {
+                    // (with `/` everywhere: a `\` needs quotes in most shells)
+                    let mut here = OsString::from("./");
+                    here.push(name);
+                    PathBuf::from(here)
+                } else {
+                    PathBuf::from(name)
+                }
+            } else {
+                panel.path_of(name)
+            };
+            let word = self.shell_word(&path).ok_or_else(|| {
+                t(
+                    "셸에 안전하게 적을 수 없는 이름이 있음",
+                    "A name cannot be written safely for this shell",
+                )
+            })?;
+            text.push_str(&word);
+            text.push(' ');
+        }
+        Ok(text)
+    }
+
+    fn shell_folder(&self) -> Option<PathBuf> {
+        match &self.shell_pane.as_ref()?.stage {
+            Stage::Live(pty) => pty.folder(),
+            _ => None,
+        }
+    }
+
+    /// `\ c`: a `cd` to the panel's folder, typed for the user, whose Enter
+    /// runs it. What stands before it on the line cannot be known for sure: it
+    /// may have been typed while a program ran, or belong to a command of
+    /// several lines, and would be run with it.
+    fn shell_to_panel(&mut self) {
+        let t = crate::i18n::t;
+        let line = self.shell_line();
+        let word = self.folder_for_shell().and_then(|folder| {
+            if self.shell_busy() {
+                Err(t(
+                    "셸에서 프로그램이 도는 중: 셸 프롬프트에서 다시 하세요",
+                    "A program is running in the shell: try again at its prompt",
+                ))
+            } else if line {
+                Err(t(
+                    "셸에 치던 글자가 있음: Enter나 Ctrl+C 뒤에 다시 하세요",
+                    "Something is typed in the shell: try again after Enter or Ctrl+C",
+                ))
+            } else if self.active_panel().is_list() {
+                Err(t(
+                    "찾기 목록에서는 안 됨: 폴더에서 하세요",
+                    "Not from a found list: do it in a folder",
+                ))
+            } else {
+                self.shell_word(&folder).ok_or_else(|| {
+                    t(
+                        "셸에 안전하게 적을 수 없는 폴더 이름임",
+                        "The folder's name cannot be written safely for this shell",
+                    )
+                })
+            }
+        });
+        match word {
+            Ok(word) => {
+                // the blank keeps it out of the history of many shells
+                self.status = Some(t("Enter를 누르면 이동함", "Enter goes there").into());
+                self.shell_insert(&format!(" cd {word}"));
+            }
+            Err(why) => self.status = Some(why.into()),
+        }
+    }
+
+    /// `\ g`: the panel goes where the shell is.
+    fn panel_to_shell(&mut self) {
+        let t = crate::i18n::t;
+        let folder = self.folder_that_may_move().and_then(|_| {
+            self.shell_folder().ok_or_else(|| {
+                t(
+                    "셸이 있는 폴더를 알 수 없음",
+                    "The shell's folder is not known",
+                )
+            })
+        });
+        match folder {
+            Ok(folder) if written_alike(&folder, &self.active_panel().cwd) => {
+                let same = t("이미 셸과 같은 폴더", "Already in the shell's folder");
+                self.status = Some(same.into());
+            }
+            // (checked on a worker: the folder may be gone)
+            Ok(folder) => self.go_to_place_on(self.active, folder, true),
+            Err(why) => self.status = Some(why.into()),
+        }
+    }
+
+    /// With `panel_follows_shell` the panel goes where a `cd` in the shell
+    /// went, while the keys are the shell's.
+    fn follow_shell_folder(&mut self, now: Instant) -> bool {
+        if !self.settings.panel_follows_shell {
+            return false;
+        }
+        let takes = self.shell_takes_keys();
+        let Some(p) = self.shell_pane.as_mut() else {
+            return false;
+        };
+        let Stage::Live(pty) = &p.stage else {
+            return false;
+        };
+        if p.look.is_none_or(|at| now < at) || pty.busy() {
+            return false;
+        }
+        p.look = None;
+        let Some(folder) = pty.folder() else {
+            return false;
+        };
+        let before = p.at.replace(folder.clone());
+        let moved = before.is_some_and(|before| before != folder);
+        // (a move of its own under way there, or already there: left alone)
+        let still = self.connecting[self.active].is_none()
+            && self.active_panel().loading.is_none()
+            && (self.folder_that_may_move()).is_ok_and(|at| !written_alike(&at, &folder));
+        if !moved || !takes || !still {
+            return false;
+        }
+        self.go_to_place_on(self.active, folder, true);
+        true
     }
 
     /// Something runs in the shell that ending it would cut short.
@@ -795,6 +1010,17 @@ fn line_after(line: bool, sent: &[u8]) -> bool {
     }
 }
 
+/// The same folder by its text alone (asking the disk could hold up the
+/// screen): on a Mac `/tmp` and `/var` are links into `/private`. Another link
+/// in between only means that whole paths are written.
+fn written_alike(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| match p.strip_prefix("/private") {
+        Ok(rest) if cfg!(target_os = "macos") => Path::new("/").join(rest),
+        _ => p.to_path_buf(),
+    };
+    plain(a) == plain(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +1052,15 @@ mod tests {
         for sent in ["\r", "\x03", "\x15", "ls\r"] {
             assert!(!line_after(true, sent.as_bytes()), "{sent:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_behind_the_macs_own_links_is_the_same() {
+        let same = |a: &str, b: &str| written_alike(Path::new(a), Path::new(b));
+        assert!(same("/home/u/a", "/home/u/a") && !same("/home/u/a", "/home/u/b"));
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(same("/private/var/x", "/var/x"), mac);
+        assert_eq!(same("/tmp", "/private/tmp"), mac);
+        assert!(!same("/privateer/tmp", "/tmp"));
     }
 }
