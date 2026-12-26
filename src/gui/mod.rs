@@ -24,6 +24,7 @@ pub mod mask;
 pub mod palette;
 pub mod picture;
 pub mod raster;
+pub mod syllable;
 
 #[cfg(feature = "gui")]
 pub mod fontset;
