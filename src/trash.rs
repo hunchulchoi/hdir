@@ -1,8 +1,8 @@
 //! Trash support built only on the operating system's own trash.
 //!
 //! hdir keeps no trash store of its own: F8 hands paths to the `trash` crate
-//! (macOS: the Finder, so "Put Back" works, but only on the home's disk and not
-//! for links: on one
+//! (macOS: the Finder, so "Put Back" works, but for no link, and only on the
+//! home's disk: on one
 //! that can have no trash it deletes for good), and on Linux the freedesktop trash is
 //! listed / restored / purged through `trash::os_limited`. Everything sits
 //! behind [`TrashBackend`] so the app logic can be tested with a fake.
@@ -584,8 +584,15 @@ fn volume(path: &Path) -> Option<Volume> {
 /// `trash`'s? It gives "Put Back", but on a disk that can have no trash it
 /// deletes for good without a word.
 #[cfg(target_os = "macos")]
-fn by_finder(folder: Option<&Volume>, trash: Option<&Volume>, mounted_there: bool) -> bool {
-    !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
+fn by_finder(
+    folder: Option<&Volume>,
+    trash: Option<&Volume>,
+    mounted_there: bool,
+    link: bool,
+) -> bool {
+    // for a link the Finder (macOS 27) asks for a password, and once it has
+    // it neither moves the link nor answers: two minutes, then an error
+    !link && !mounted_there && trash.is_some_and(|t| t.own && folder == Some(t))
 }
 
 /// The volume of the trash in `home`: a real folder there. A link would vouch
@@ -614,10 +621,12 @@ fn way_for(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     let item = path.symlink_metadata()?;
     let mounted_there = item.dev() != folder.metadata()?.dev();
     let trash = dirs::home_dir().and_then(|h| home_trash(&h));
-    // for a link the Finder (macOS 27) asks for a password, and once it has
-    // it neither moves the link nor answers: two minutes, then an error
-    let finder =
-        !item.is_symlink() && by_finder(volume(&folder).as_ref(), trash.as_ref(), mounted_there);
+    let finder = by_finder(
+        volume(&folder).as_ref(),
+        trash.as_ref(),
+        mounted_there,
+        item.is_symlink(),
+    );
     Ok((path, finder))
 }
 
@@ -1397,7 +1406,8 @@ mod tests {
         let volume = |at: &str, own| super::Volume { at: at.into(), own };
         let (home, net) = (volume("/data", true), volume("/data", false));
         let other = volume("/Volumes/x", true);
-        assert!(super::by_finder(Some(&home), Some(&home), false));
+        assert!(super::by_finder(Some(&home), Some(&home), false, false));
+        assert!(!super::by_finder(Some(&home), Some(&home), false, true));
         for (folder, trash, mounted_there) in [
             (Some(&other), Some(&home), false),
             // a disk mounted at the item itself
@@ -1409,7 +1419,7 @@ mod tests {
             (Some(&home), None, false),
             (None, None, false),
         ] {
-            let finder = super::by_finder(folder, trash, mounted_there);
+            let finder = super::by_finder(folder, trash, mounted_there, false);
             assert!(!finder, "{folder:?} {trash:?} {mounted_there}");
         }
     }
@@ -1559,10 +1569,15 @@ mod tests {
         let disk = Disk::new();
         // (a file where the folder of the trash would be)
         std::fs::write(disk.at().join(".Trashes"), "x").unwrap();
-        let (a, b) = (disk.at().join("a"), disk.at().join("b"));
+        let [a, b, link] = ["a", "b", "link"].map(|name| disk.at().join(name));
         std::fs::write(&a, "1").unwrap();
         std::fs::write(&b, "2").unwrap();
-        for paths in [vec![a.clone()], vec![a.clone(), b.clone()]] {
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        for paths in [
+            vec![a.clone()],
+            vec![link.clone()],
+            vec![a.clone(), b, link],
+        ] {
             let done = super::SystemTrash.delete(&paths);
             assert_eq!(done.len(), paths.len());
             for (path, end) in done {
@@ -1571,7 +1586,7 @@ mod tests {
                     why.contains("휴지통이 없") || why.contains("no trash"),
                     "{why}"
                 );
-                assert!(path.exists(), "{path:?}");
+                assert!(path.symlink_metadata().is_ok(), "{path:?}");
             }
         }
     }
