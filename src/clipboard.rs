@@ -213,6 +213,72 @@ pub fn os_command(
     }
 }
 
+/// The command that writes what is on the clipboard to stdout, where `copy`
+/// (see [`os_command`]) puts it there. None on Windows yet.
+pub fn read_command(copy: &OsCommand) -> Option<OsCommand> {
+    let (program, args): (_, &'static [&'static str]) = match copy.program {
+        "pbcopy" => ("pbpaste", &[]),
+        "wl-copy" => ("wl-paste", &["--no-newline", "--type", "text"]),
+        "xclip" => ("xclip", &["-selection", "clipboard", "-o"]),
+        "xsel" => ("xsel", &["--clipboard", "--output"]),
+        _ => return None,
+    };
+    Some(OsCommand {
+        program,
+        args,
+        ..copy.clone()
+    })
+}
+
+/// The most text taken from the clipboard at once.
+pub const MAX_READ: usize = 1 << 20;
+
+/// What `cmd` (see [`read_command`]) writes. Blocks up to `timeout`: the
+/// clipboard may belong to a program that does not answer.
+pub fn read(cmd: &OsCommand, timeout: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", cmd.program);
+    let mut command = Command::new(cmd.program);
+    command.args(cmd.args).envs(cmd.env.iter().copied());
+    for name in cmd.unset {
+        command.env_remove(name);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| failed(&e))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let done = pipe.take(MAX_READ as u64 + 1).read_to_end(&mut text);
+            let _ = tx.send(done.map(|_| text));
+        });
+    }
+    let got = rx.recv_timeout(timeout);
+    // it is done, or too slow, or has more to say than is wanted
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = got
+        .map_err(|_| failed(&"timeout"))?
+        .map_err(|e| failed(&e))?;
+    if text.len() > MAX_READ {
+        return Err(
+            crate::i18n::t("클립보드의 글이 너무 큼", "Too much text on the clipboard").into(),
+        );
+    }
+    String::from_utf8(text).map_err(|_| {
+        crate::i18n::t(
+            "클립보드에 있는 것이 글이 아님",
+            "What is on the clipboard is not text",
+        )
+        .into()
+    })
+}
+
 /// The bytes to feed the command's stdin.
 pub fn encode_stdin(encoding: Encoding, text: &str) -> Vec<u8> {
     match encoding {
@@ -522,6 +588,56 @@ impl ClipRunner for RealRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_copied_is_read_back_with_the_partner_of_the_command() {
+        let of = |platform, wayland, x11, tool: &'static str| {
+            let copy = os_command(platform, wayland, x11, |p| p == tool).unwrap();
+            read_command(&copy).map(|c| (c.program, c.args.join(" "), c.env))
+        };
+        let utf8: &[_] = &[("LC_CTYPE", "UTF-8")];
+        let none: &[_] = &[];
+        assert_eq!(
+            of(Platform::Mac, false, false, "pbcopy"),
+            Some(("pbpaste", String::new(), utf8))
+        );
+        assert_eq!(
+            of(Platform::Linux, true, false, "wl-copy"),
+            Some(("wl-paste", "--no-newline --type text".into(), none))
+        );
+        assert_eq!(
+            of(Platform::Linux, false, true, "xclip"),
+            Some(("xclip", "-selection clipboard -o".into(), none))
+        );
+        assert_eq!(
+            of(Platform::Linux, false, true, "xsel"),
+            Some(("xsel", "--clipboard --output".into(), none))
+        );
+        assert_eq!(of(Platform::Windows, false, false, "clip.exe"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_gives_text_or_says_why_not() {
+        let sh = |script: &'static str, wait| {
+            let cmd = OsCommand {
+                program: "sh",
+                args: Box::leak(Box::new(["-c", script])),
+                encoding: Encoding::Utf8,
+                env: &[],
+                unset: &[],
+            };
+            read(&cmd, Duration::from_millis(wait))
+        };
+        assert_eq!(sh("printf '한글\\nb'", 20_000).unwrap(), "한글\nb");
+        assert_eq!(sh("exit 1", 20_000).unwrap(), "", "nothing is there");
+        assert!(sh("printf '\\377\\376'", 20_000).is_err(), "no text");
+        let start = Instant::now();
+        assert!(sh("exec sleep 30", 100).unwrap_err().contains("timeout"));
+        // without end: cut off where it is too much
+        assert!(sh("exec yes", 20_000).is_err());
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
 
     #[test]
     fn base64_matches_the_rfc_vectors_and_pads() {

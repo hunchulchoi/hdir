@@ -13,6 +13,7 @@ use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 use ratatui::style::Modifier;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::color::{DEFAULT_BG, blend, dim, resolve};
 use super::glyphs::{GlyphSource, Glyphs};
@@ -56,7 +57,16 @@ enum Part {
 /// cell that is "a space in this style" in both the old and the new buffer
 /// is unchanged to it, however black this renderer made it. The new buffer is
 /// the truth for those cells.
+///
+/// The cursor and the text the input method is making are drawn over the
+/// finished picture, and taken off it before the next.
 pub fn draw_frame(terminal: &mut Terminal<Raster>, render: impl FnOnce(&mut Frame)) {
+    terminal.backend_mut().lift_cursor();
+    draw_cells(terminal, render);
+    terminal.backend_mut().lay_cursor();
+}
+
+fn draw_cells(terminal: &mut Terminal<Raster>, render: impl FnOnce(&mut Frame)) {
     let orphans = Rc::clone(&terminal.backend().orphans);
     let Ok(frame) = terminal.draw(render);
     if orphans.borrow().is_empty() {
@@ -102,6 +112,12 @@ pub struct Raster {
     all_dirty: bool,
     /// Cells blanked because a wide glyph over them went away; see [`draw_frame`].
     orphans: Rc<RefCell<Vec<(u16, u16)>>>,
+    /// Where the next letter goes, while the app shows a cursor.
+    cursor: Option<(u16, u16)>,
+    /// What the input method is still making (a Hangul syllable).
+    preedit: String,
+    /// The row and the columns `[from, to)` these two are drawn over.
+    laid: Option<(u16, u16, u16)>,
 }
 
 impl Raster {
@@ -123,7 +139,25 @@ impl Raster {
             dirty: Vec::new(),
             all_dirty: true,
             orphans: Rc::default(),
+            cursor: None,
+            preedit: String::new(),
+            laid: None,
         }
+    }
+
+    /// The text being made, "" for none. True when it is another one: the
+    /// picture has to be drawn again.
+    pub fn set_preedit(&mut self, text: &str) -> bool {
+        let new = self.preedit != text;
+        if new {
+            self.preedit = text.to_string();
+        }
+        new
+    }
+
+    /// The cell the app's cursor is on.
+    pub fn cursor(&self) -> Option<(u16, u16)> {
+        self.cursor.filter(|&(x, y)| x < self.cols && y < self.rows)
     }
 
     /// Size the picture to a `px_w` x `px_h` window. Everything is black and
@@ -141,6 +175,7 @@ impl Raster {
         self.parts = vec![Part::Narrow; n];
         self.dirty = vec![None; usize::from(rows)];
         self.all_dirty = true;
+        self.laid = None;
     }
 
     /// The font is now `px` pixels high (the display scale changed). Gives
@@ -296,19 +331,97 @@ impl Raster {
         self.paint(x, y, 1);
     }
 
+    /// The columns `[from, to)` of the glyph that covers (`x`, `y`).
+    fn glyph_at(&self, x: u16, y: u16) -> (u16, u16) {
+        let row = usize::from(y) * usize::from(self.cols);
+        let tail = |x: u16| self.parts[row + usize::from(x)] == Part::Tail;
+        let from = (0..=x).rev().find(|&x| !tail(x)).unwrap_or(0);
+        let to = (from + 1..self.cols).find(|&x| !tail(x));
+        (from, to.unwrap_or(self.cols))
+    }
+
+    /// Take the cursor off the picture: the cells under it show again.
+    fn lift_cursor(&mut self) {
+        let Some((y, from, to)) = self.laid.take() else {
+            return;
+        };
+        let mut x = from;
+        while x < to {
+            let (_, end) = self.glyph_at(x, y);
+            self.paint(x, y, u32::from(end - x));
+            x = end;
+        }
+    }
+
+    /// Draw the cursor over the picture, a block in the colours of the cell
+    /// swapped; or in its place the text that is being made, underlined.
+    fn lay_cursor(&mut self) {
+        let Some((x, y)) = self.cursor() else {
+            return;
+        };
+        let row = usize::from(y) * usize::from(self.cols);
+        let made: Vec<Cell> = (self.preedit.graphemes(true))
+            .filter(|g| !g.contains(char::is_control))
+            .map(|g| {
+                let mut cell = Cell::default();
+                cell.set_symbol(g);
+                cell
+            })
+            .filter(|c| c.cell_width() > 0)
+            .collect();
+        let (head, end) = self.glyph_at(x, y);
+        let mut under = self.cells[row + usize::from(head)].clone();
+        if made.is_empty() {
+            // a field that draws a block of its own there keeps it, with a
+            // line, so that the two do not undo each other
+            under.modifier.insert(match under.modifier {
+                m if m.contains(Modifier::REVERSED) => Modifier::UNDERLINED,
+                _ => Modifier::REVERSED,
+            });
+            self.paint_cell(&under, head, y, u32::from(end - head));
+            self.laid = Some((y, head, end));
+            return;
+        }
+        let wide = (made.iter()).fold(0, |n: u16, c| n.saturating_add(c.cell_width()));
+        // at the right edge it moves to the left, to be seen whole
+        let mut at = x.min(self.cols.saturating_sub(wide));
+        let (from, _) = self.glyph_at(at, y);
+        let last = (at.saturating_add(wide) - 1).min(self.cols - 1);
+        let (_, to) = self.glyph_at(last, y);
+        under.set_symbol(" ");
+        for x in from..to {
+            self.paint_cell(&under, x, y, 1);
+        }
+        under.modifier.insert(Modifier::UNDERLINED);
+        for cell in &made {
+            let n = cell.cell_width();
+            if at + n > self.cols {
+                break;
+            }
+            under.set_symbol(cell.symbol());
+            self.paint_cell(&under, at, y, u32::from(n));
+            at += n;
+        }
+        self.laid = Some((y, from, to));
+    }
+
     /// Draw the cell at (`x`, `y`) into a box `cells` cells wide.
     fn paint(&mut self, x: u16, y: u16, cells: u32) {
+        let i = usize::from(y) * usize::from(self.cols) + usize::from(x);
+        let cell = self.cells[i].clone();
+        self.paint_cell(&cell, x, y, cells);
+    }
+
+    /// Draw `cell` there without noting that it is.
+    fn paint_cell(&mut self, cell: &Cell, x: u16, y: u16, cells: u32) {
         let Self {
             glyphs,
             cell: size,
-            cols,
             px_w,
             pixels,
-            cells: grid,
             dirty,
             ..
         } = self;
-        let cell = &grid[usize::from(y) * usize::from(*cols) + usize::from(x)];
         let (ox, oy) = (u32::from(x) * size.w, u32::from(y) * size.h);
         let (box_w, stride) = (cells * size.w, *px_w as usize);
         let mut fg = resolve(cell.fg, true);
@@ -413,6 +526,7 @@ impl Backend for Raster {
     }
 
     fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor = None;
         Ok(())
     }
 
@@ -424,7 +538,9 @@ impl Backend for Raster {
         Ok(Position::new(0, 0))
     }
 
-    fn set_cursor_position<P: Into<Position>>(&mut self, _position: P) -> Result<(), Self::Error> {
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        let at = position.into();
+        self.cursor = Some((at.x, at.y));
         Ok(())
     }
 
@@ -433,12 +549,13 @@ impl Backend for Raster {
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
-        // the terminal only ever clears all of it; the cursor does not exist here
+        // the terminal only ever clears all of it
         if clear_type == ClearType::All {
             self.cells.fill(Cell::default());
             self.parts.fill(Part::Narrow);
             self.pixels.fill(DEFAULT_BG);
             self.all_dirty = true;
+            self.laid = None;
         }
         Ok(())
     }
@@ -578,6 +695,105 @@ mod tests {
             assert_eq!(px(r, x0, y0), BLUE);
             assert!((y0..y0 + ch).any(|y| px(r, x0 + cw + 3, y) == WHITE));
         }
+    }
+
+    /// `frame` with the cursor at `at`.
+    fn draw_at(t: &mut Terminal<Raster>, frame: &Frame, at: Option<(u16, u16)>) {
+        draw_frame(t, |f| {
+            for (x, y, s, style) in frame {
+                f.buffer_mut().set_string(*x, *y, s, *style);
+            }
+            if let Some(at) = at {
+                f.set_cursor_position(at);
+            }
+        });
+    }
+
+    #[test]
+    fn the_cursor_is_a_block_that_leaves_no_trace() {
+        for (cw, ch) in SIZES {
+            // on a letter, on either half of a syllable, on a blank
+            let frame: Frame = vec![plain(0, 0, "a한 b"), plain(0, 1, "     ")];
+            let without = fresh(cw, ch, 5, 2, &frame);
+            let mut t = term(cw, ch, 5, 2);
+            for (x, from, to) in [(0, 0, 1), (1, 1, 3), (2, 1, 3), (3, 3, 4), (4, 4, 5)] {
+                draw_at(&mut t, &frame, Some((x, 0)));
+                let r = t.backend();
+                assert_eq!(r.cursor(), Some((x, 0)));
+                for px_x in 0..5 * cw {
+                    let on = (from * cw..to * cw).contains(&px_x);
+                    // (the first row of pixels has no ink in it)
+                    let want = if on { WHITE } else { BLUE };
+                    assert_eq!(px(r, px_x, 0), want, "{cw}x{ch}: cursor {x}, pixel {px_x}");
+                }
+            }
+            draw_at(&mut t, &frame, None);
+            assert_eq!(t.backend().cursor(), None);
+            assert_eq!(t.backend().pixels(), without, "{cw}x{ch}");
+        }
+    }
+
+    #[test]
+    fn the_cursor_on_a_block_that_a_field_drew_is_seen() {
+        let block = Style::new().fg(FG).bg(BG).add_modifier(Modifier::REVERSED);
+        for (cw, ch) in SIZES {
+            let frame: Frame = vec![plain(0, 0, "ab "), (2, 0, " ".into(), block)];
+            let mut t = term(cw, ch, 3, 1);
+            draw_at(&mut t, &frame, Some((2, 0)));
+            let r = t.backend();
+            assert_eq!(px(r, 2 * cw, 0), WHITE, "still a block");
+            assert!(inked(r, 2 * cw, 0, 3 * cw, ch, WHITE) > 0, "with a line");
+            draw_at(&mut t, &frame, None);
+            assert_eq!(t.backend().pixels(), fresh(cw, ch, 3, 1, &frame));
+        }
+    }
+
+    #[test]
+    fn a_syllable_that_is_being_made_stands_at_the_cursor() {
+        for (cw, ch) in SIZES {
+            let frame: Frame = vec![plain(0, 0, "ab한글c ")];
+            let without = fresh(cw, ch, 7, 1, &frame);
+            let mut t = term(cw, ch, 7, 1);
+            draw_at(&mut t, &frame, Some((1, 0)));
+            assert!(t.backend_mut().set_preedit("ㅎ"));
+            assert!(!t.backend_mut().set_preedit("ㅎ"), "nothing new to draw");
+            t.backend_mut().set_preedit("하");
+            // over `b` and the left half of a syllable: that one goes whole
+            draw_at(&mut t, &frame, Some((1, 0)));
+            let r = t.backend();
+            assert!(inked(r, cw, 0, 3 * cw, ch, BLUE) > 0);
+            assert_eq!(inked(r, 3 * cw, 0, 4 * cw, ch, BLUE), 0, "no half is left");
+            assert_eq!(px(r, 0, 0), BLUE);
+            // at the right edge it is seen whole
+            draw_at(&mut t, &frame, Some((6, 0)));
+            let r = t.backend();
+            assert!(inked(r, 5 * cw, 0, 6 * cw, ch, BLUE) > 0);
+            assert!(inked(r, 6 * cw, 0, 7 * cw, ch, BLUE) > 0);
+            // made: the cursor is back, and nothing of it is left behind
+            t.backend_mut().set_preedit("");
+            draw_at(&mut t, &frame, None);
+            assert_eq!(t.backend().pixels(), without, "{cw}x{ch}");
+        }
+    }
+
+    #[test]
+    fn odd_text_from_an_input_method_and_a_cursor_outside_do_no_harm() {
+        let frame: Frame = vec![plain(0, 0, "abc")];
+        let mut t = term(8, 16, 3, 1);
+        for made in ["\u{301}", "\n", "한글한글한글", "👩\u{200d}💻", "\u{200d}"] {
+            t.backend_mut().set_preedit(made);
+            for at in [(0, 0), (2, 0), (3, 0), (0, 1), (u16::MAX, u16::MAX)] {
+                draw_at(&mut t, &frame, Some(at));
+                draw_at(&mut t, &frame, None);
+                assert_eq!(t.backend().pixels(), fresh(8, 16, 3, 1, &frame), "{made:?}");
+            }
+        }
+        t.backend_mut().set_preedit(&"한".repeat(40_000));
+        draw_at(&mut t, &frame, Some((1, 0)));
+        t.backend_mut().resize(8, 16);
+        draw_at(&mut t, &vec![plain(0, 0, "a")], Some((0, 0)));
+        t.backend_mut().resize(0, 0);
+        draw_at(&mut t, &Vec::new(), Some((0, 0)));
     }
 
     #[test]

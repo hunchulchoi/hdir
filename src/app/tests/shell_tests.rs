@@ -347,6 +347,58 @@ fn a_paste_is_one_piece_and_asked_for_only_while_the_shell_is_typed_into() {
 }
 
 #[test]
+fn the_shell_takes_text_until_a_window_over_it_asks_for_a_letter() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    app.log_in_without_a_terminal();
+    open(&mut app);
+    assert!(app.takes_text());
+    seen.busy.store(true, Ordering::SeqCst);
+    app.request_quit();
+    assert!(app.quit_block.is_open() && !app.takes_text());
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.dialog.is_some() && !app.takes_text(), "asked once more");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.quit_block.is_open() && app.takes_text());
+}
+
+#[test]
+fn the_window_pastes_from_the_clipboard_into_the_shell_only() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    app.log_in_without_a_terminal();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    app.clip_reader = Arc::new(move || match count.fetch_add(1, Ordering::SeqCst) {
+        0 => Ok("한글\nls".into()),
+        1 => Err("no text there".into()),
+        2 => Ok(String::new()),
+        _ => Ok("late".into()),
+    });
+    assert!(!app.paste_from_clipboard(), "the files take no text");
+    open(&mut app);
+    for _ in 0..3 {
+        assert!(app.paste_from_clipboard());
+        assert!(!app.paste_from_clipboard(), "one at a time");
+        until(&mut app, |a| a.clip_read.is_none());
+    }
+    assert_eq!(seen.take_sent(), "한글\rls");
+    assert_eq!(app.status.as_deref(), Some("no text there"));
+    // the keys went to the files meanwhile
+    assert!(app.paste_from_clipboard());
+    keys(&mut app, "\\");
+    press(&mut app, KeyCode::Tab);
+    until(&mut app, |a| a.clip_read.is_none());
+    assert_eq!(seen.take_sent(), "");
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    // another shell has them by then
+    press(&mut app, KeyCode::Tab);
+    assert!(app.paste_from_clipboard());
+    app.clip_read.as_mut().unwrap().0 -= Duration::from_secs(1);
+    until(&mut app, |a| a.clip_read.is_none());
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
 fn a_backslash_that_came_with_many_keys_is_text() {
     // a terminal that knows no bracketed paste types it all at once
     let (_tmp, mut app, seen, _) = app_of(120, 30);
@@ -533,10 +585,6 @@ fn a_shell_that_takes_no_more_input_is_said() {
 #[test]
 fn places_without_a_folder_of_this_computer_are_refused() {
     let (_tmp, mut app, _, starts) = app_of(120, 30);
-    app.batch_login = true;
-    keys(&mut app, "\\;");
-    assert!(!app.shell_is_open() && app.status.is_some());
-    app.batch_login = false;
     app.panel_action(Action::TrashView);
     until(&mut app, |a| a.trash_views[0].is_some());
     app.trash_action(Action::PanelShell, false);

@@ -133,6 +133,34 @@ fn a_pane_shows_the_box_for_any_hangul_letter_and_filters_with_it_behind_the_sla
     assert_eq!(app.docker.as_ref().unwrap().filter(), "ㅂㄱ가");
 }
 
+/// (the window version composes Hangul there and nowhere else)
+#[test]
+fn text_is_taken_in_fields_and_filters_and_not_where_letters_are_keys() {
+    let (_t, mut app) = quit_asked();
+    assert!(!app.takes_text(), "a question");
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.takes_text(), "the files");
+    hit(&mut app, "\\");
+    assert!(app.leader.is_some() && !app.takes_text(), "the menu");
+    press(&mut app, KeyCode::Esc);
+    hit(&mut app, ":");
+    assert!(
+        app.cmdline.is_some() && app.takes_text(),
+        "the command line"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.takes_text());
+    press(&mut app, KeyCode::F(7));
+    assert!(app.dialog.is_some() && app.takes_text(), "a new name");
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::JobList);
+    assert!(!app.takes_text(), "the job list");
+    let (_t, mut app) = docker();
+    assert!(!app.takes_text(), "a pane");
+    hit(&mut app, "/");
+    assert!(app.takes_text(), "its filter");
+}
+
 #[test]
 fn a_configured_hangul_binding_wins() {
     let (_t, mut app) = configured("[keys.bind]\nhelp = [\"ㅂ\"]\n", None);

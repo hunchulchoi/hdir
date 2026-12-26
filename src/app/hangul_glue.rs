@@ -128,6 +128,22 @@ impl App {
             || matches!(self.dialog, Some((_, PendingAction::Quit { ctx, .. })) if bound(ctx))
     }
 
+    /// Is the next letter one of some text (a name, a filter, the shell)? Only
+    /// then may an input method compose it: where a letter is a command, it
+    /// would hold the first one back, and nothing on screen would tell.
+    pub fn takes_text(&self) -> bool {
+        let over_the_boxes = self.leader.is_some()
+            || self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.dialog.is_some();
+        if !over_the_boxes && (self.quit_block.is_open() || self.jobwin.is_open()) {
+            return false;
+        }
+        // (a syllable: nobody binds one)
+        let letter = KeyEvent::new(KeyCode::Char('뷁'), KeyModifiers::NONE);
+        !self.expects_command(&letter)
+    }
+
     /// Would the Hangul of `key` be looked up as a command by whatever takes
     /// the next key? In the order `handle_key_inner` gives the keys.
     fn expects_command(&self, key: &KeyEvent) -> bool {
@@ -152,17 +168,15 @@ impl App {
         {
             return false;
         }
-        if self.palette.is_some() {
+        if self.server_ui.form.is_some()
+            || self.cron_form.is_some()
+            || self.git_write.form.is_some()
+            || self.palette.is_some()
+        {
             return false;
         }
         if self.job_list.is_some() {
             return true;
-        }
-        if self.server_ui.form.is_some()
-            || self.cron_form.is_some()
-            || self.git_write.form.is_some()
-        {
-            return false;
         }
         if let Some(v) = &self.alias_view {
             return v.form.is_none();
