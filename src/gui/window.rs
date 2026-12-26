@@ -14,7 +14,7 @@ use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{Ime, Modifiers, WindowEvent};
+use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
@@ -28,6 +28,7 @@ use super::icon;
 use super::input;
 #[cfg(target_os = "macos")]
 use super::macos_menu::MenuQuit;
+use super::mouse::Mouse;
 use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::syllable::Loose;
@@ -105,6 +106,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         mods: Modifiers::default(),
         ime: winit_keys::ImeGate::default(),
         loose: Loose::default(),
+        mouse: Mouse::default(),
         dumped: false,
         #[cfg(target_os = "macos")]
         menu_quit: None,
@@ -321,6 +323,7 @@ struct Gui<'a> {
     ime: winit_keys::ImeGate,
     /// The letter the input method left out (macOS).
     loose: Loose,
+    mouse: Mouse,
     dumped: bool,
     /// Cmd+Q and the application menu's Quit.
     #[cfg(target_os = "macos")]
@@ -675,8 +678,48 @@ impl Gui<'_> {
                 }
                 self.show_made(made);
             }
+            WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
+            WindowEvent::CursorLeft { .. } => self.mouse.left(),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                let pressed = winit_keys::button_of(button).and_then(|button| {
+                    let mods = self.held_for_mouse();
+                    self.mouse.pressed(button, mods, self.inner_px(), self.cell)
+                });
+                // (what is being typed was typed before)
+                self.finish_syllable();
+                self.feed_mouse(pressed.into_iter().collect());
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let mods = self.held_for_mouse();
+                let window = self.inner_px();
+                let turn = winit_keys::turn_of(delta);
+                let turned = self.mouse.turned(turn, mods, window, self.cell);
+                self.feed_mouse(turned);
+            }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
+        }
+    }
+
+    /// Cmd is what Ctrl is elsewhere: it adds to what is selected.
+    fn held_for_mouse(&self) -> input::GuiMods {
+        let mut held = self.held();
+        held.ctrl |= cfg!(target_os = "macos") && self.mods.state().super_key();
+        held
+    }
+
+    fn inner_px(&self) -> (u32, u32) {
+        let size = self.window.as_ref().map(|w| w.inner_size());
+        size.map_or((0, 0), |s| (s.width, s.height))
+    }
+
+    fn feed_mouse(&mut self, events: Vec<Event>) {
+        if !events.is_empty() && self.redraws.accepts_input() {
+            self.feed(events);
         }
     }
 
@@ -865,7 +908,10 @@ fn window_attributes() -> WindowAttributes {
     #[cfg(target_os = "macos")]
     let attrs = {
         use winit::platform::macos::WindowAttributesExtMacOS;
-        attrs.with_option_as_alt(winit_keys::OPTION_AS_ALT)
+        attrs
+            .with_option_as_alt(winit_keys::OPTION_AS_ALT)
+            // the press that brings the window to the front is for that alone
+            .with_accepts_first_mouse(false)
     };
     attrs
 }

@@ -1,10 +1,12 @@
 //! winit key types to the window-independent ones in [`super::input`].
 
-use winit::event::{ElementState, Ime, Modifiers};
+use ratatui::crossterm::event::MouseButton;
+use winit::event::{ElementState, Ime, Modifiers, MouseButton as WinitButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey};
 
 use super::grid::Zoom;
 use super::input::{GuiKey, GuiMods, KeyState};
+use super::mouse::Turn;
 use super::syllable::Plain;
 use crate::hangul;
 
@@ -357,6 +359,22 @@ pub fn key_state(state: ElementState, repeat: bool) -> KeyState {
     }
 }
 
+/// The buttons hdir knows.
+pub fn button_of(button: WinitButton) -> Option<MouseButton> {
+    match button {
+        WinitButton::Left => Some(MouseButton::Left),
+        WinitButton::Right => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+pub fn turn_of(delta: MouseScrollDelta) -> Turn {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => Turn::Notches(y.into()),
+        MouseScrollDelta::PixelDelta(by) => Turn::Pixels(by.y),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::input::key_events;
@@ -365,6 +383,17 @@ mod tests {
         Event, KeyCode as CtCode, KeyEvent, KeyEventKind, KeyModifiers,
     };
     use winit::keyboard::KeyCode;
+
+    #[test]
+    fn a_wheel_turned_away_from_the_user_goes_up() {
+        let line = MouseScrollDelta::LineDelta(2.0, 1.5);
+        assert_eq!(turn_of(line), Turn::Notches(1.5));
+        let px = MouseScrollDelta::PixelDelta((3.0, -7.0).into());
+        assert_eq!(turn_of(px), Turn::Pixels(-7.0));
+        assert_eq!(button_of(WinitButton::Left), Some(MouseButton::Left));
+        assert_eq!(button_of(WinitButton::Right), Some(MouseButton::Right));
+        assert_eq!(button_of(WinitButton::Back), None);
+    }
 
     #[test]
     fn the_keys_for_the_letters_are_the_systems_own() {

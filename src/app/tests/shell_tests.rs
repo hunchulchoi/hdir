@@ -142,6 +142,14 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Arc<Seen>, Arc<Mutex<Vec<shell_glue:
     let mut app = App::with_trash(left, right, Arc::new(FakeTrash::new()));
     app.mono = fake_mono;
     app.ask_guard = Duration::ZERO;
+    let (seen, starts) = fake_shell(&mut app);
+    draw_text(&mut app, w, h);
+    (tmp, app, seen, starts)
+}
+
+/// The shell of the app is `Seen` from now on.
+#[allow(clippy::type_complexity)]
+pub(super) fn fake_shell(app: &mut App) -> (Arc<Seen>, Arc<Mutex<Vec<shell_glue::Start>>>) {
     app.shell_path = "/bin/zsh".into();
     let seen = Seen::new();
     let starts = Arc::new(Mutex::new(Vec::new()));
@@ -153,11 +161,10 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Arc<Seen>, Arc<Mutex<Vec<shell_glue:
         k.lock().unwrap().push(start);
         Ok(Box::new(Fake(Arc::clone(&s))) as Box<dyn Pty>)
     });
-    draw_text(&mut app, w, h);
-    (tmp, app, seen, starts)
+    (seen, starts)
 }
 
-fn open(app: &mut App) {
+pub(super) fn open(app: &mut App) {
     keys(app, "\\;");
     until(app, |a| a.shell_pane_is_live());
 }

@@ -1,5 +1,6 @@
 //! Modal dialogs: pure state machine (`Dialog::handle_key`) plus rendering. No IO.
 
+use crate::spots::{self, Spot};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
@@ -299,6 +300,52 @@ impl Dialog {
         self.handle_key_at(key, None)
     }
 
+    /// What tells this question from another one that may take its place.
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Dialog::Input { title, .. } => spots::name_of(title),
+            Dialog::Confirm { title, message, .. } => spots::name_of((title, message)),
+            Dialog::Choice {
+                title,
+                message,
+                options,
+                ..
+            } => spots::name_of((title, message, options)),
+        }
+    }
+
+    /// Button `index` of question `of` was pressed: it is chosen, and an Enter
+    /// is to follow. Gives the one chosen before; `None` when this is not that
+    /// question.
+    pub(crate) fn choose(&mut self, index: usize, of: u64) -> Option<usize> {
+        let same = self.id() == of;
+        match self {
+            Dialog::Choice { selected, .. } if same => Some(std::mem::replace(selected, index)),
+            _ => None,
+        }
+    }
+
+    /// The Enter for button 0 of question `of` was passed over: that button
+    /// does not stay chosen for the next one. Back to `before`, in a red
+    /// question to Cancel.
+    pub(crate) fn refused(&mut self, before: usize, of: u64) {
+        let same = self.id() == of && self.waits();
+        if let Dialog::Choice {
+            selected,
+            danger,
+            options,
+            ..
+        } = self
+            && same
+            && *selected == 0
+        {
+            *selected = match danger {
+                true => options.len().saturating_sub(1),
+                false => before,
+            };
+        }
+    }
+
     /// Count a key that was read together with others as one more key at
     /// `now` (ms) for the settle time: an Enter in a burst is not a decision.
     pub fn note_key(&mut self, now: u64) {
@@ -518,6 +565,8 @@ pub fn clear(frame: &mut Frame, rect: Rect) {
     if rect.is_empty() {
         return;
     }
+    // (what it covers cannot be pressed)
+    spots::note(rect, Spot::Wall);
     for y in rect.top()..rect.bottom() {
         if rect.left() > buf.area.left() {
             let before = &mut buf[(rect.left() - 1, y)];
@@ -1067,7 +1116,7 @@ fn plain_plan(
                 .map(|m| Line::styled(m, base))
                 .chain([
                     Line::styled("", base),
-                    Line::styled("Enter: Yes   N/Esc: No", base),
+                    Line::styled(format!("{YES}   {NO}"), base),
                 ])
                 .collect()
         }
@@ -1259,7 +1308,64 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
         inner.width.saturating_sub(2),
         inner.height,
     );
+    note_answers(dialog, &lines, padded);
     frame.render_widget(Paragraph::new(lines).style(base), padded);
+}
+
+/// The keys of a yes/no question, as its last line says them.
+const YES: &str = "Enter: Yes";
+const NO: &str = "N/Esc: No";
+
+/// Where in `area` the buttons of `dialog` are, drawn as `lines`: the last
+/// ones that read so, as the text above may read alike.
+fn note_answers(dialog: &Dialog, lines: &[Line], area: Rect) {
+    let row = |y: usize| Rect {
+        y: area.y.saturating_add(y as u16),
+        height: 1,
+        ..area
+    };
+    let cells = |y: usize, x: usize, width: usize| {
+        let at = Rect {
+            x: area.x.saturating_add(x as u16),
+            width: width as u16,
+            ..row(y)
+        };
+        at.intersection(area)
+    };
+    let of = dialog.id();
+    match dialog {
+        Dialog::Input { .. } => {}
+        Dialog::Confirm { .. } => {
+            let last = lines.len().saturating_sub(1);
+            let text = lines.last().map(Line::to_string).unwrap_or_default();
+            for (says, code) in [(YES, KeyCode::Enter), (NO, KeyCode::Esc)] {
+                if let Some(at) = text.find(says) {
+                    let at = cells(last, text[..at].width(), says.width());
+                    spots::note(at, Spot::Key { code, of });
+                }
+            }
+        }
+        Dialog::Choice { options, .. } => {
+            let mut left = options.len();
+            for (y, line) in lines.iter().enumerate().rev() {
+                let before = left;
+                let mut end = line.width();
+                for span in line.spans.iter().rev() {
+                    let x = end - span.width();
+                    let reads = |o: &String| format!("[ {o} ]") == span.content;
+                    if let Some(index) = options[..left].iter().rposition(reads) {
+                        spots::note(cells(y, x, span.width()), Spot::Button { index, of });
+                        left = index;
+                    }
+                    end = x;
+                }
+                // (the text above may read alike)
+                if left == before && left < options.len() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@ use super::job_window::fake_mono;
 use super::shell_tests::{FILES, Fake, Seen, until};
 use super::*;
 use crate::shellpane::pty::Pty;
+use ratatui::crossterm::event::MouseButton;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use unicode_width::UnicodeWidthStr;
 
 type Starts = Arc<Mutex<Vec<(shell_glue::Start, Arc<Seen>)>>>;
 
@@ -52,12 +54,14 @@ pub(super) fn starts_git(app: &mut App) {
     });
 }
 
-/// Until the box has `text` on its screen.
+/// Until the box has `text` on its screen, and takes the keys: a program may
+/// write before the box has it, and what is typed then is for nobody.
 pub(super) fn box_shows(app: &mut App, text: &str) {
     let start = Instant::now();
     loop {
+        let starts = app.box_is_open() && !app.box_takes_text() && !app.box_waits_for_a_key();
         let shot = draw_text(app, 80, 24);
-        if shot.contains(text) {
+        if shot.contains(text) && !starts {
             return;
         }
         let late = start.elapsed().as_secs() >= 30;
@@ -257,6 +261,45 @@ fn closing_the_window_asks_and_ends_the_program_alone() {
         assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
         until(&mut app, |a| !a.box_is_open());
         assert!(app.running && app.dialog.is_none());
+    }
+}
+
+#[test]
+fn the_question_is_answered_with_the_mouse_as_well() {
+    for (button, ended) in [("[ 프로그램 끝내기 ]", 1), ("[ 취소 ]", 0)] {
+        let (_tmp, mut app, starts) = app_of(80, 24);
+        let seen = command(&mut app, &starts, "vi x");
+        app.request_quit();
+        let press = |app: &mut App| {
+            let rows = draw_app(app, 80, 24);
+            let (y, x) = (rows.iter().enumerate())
+                .find_map(|(y, r)| Some((y, r[..r.find(button)?].width())))
+                .expect(button);
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x as u16 + 1,
+                row: y as u16,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        assert!(!press(&mut app), "it has just come");
+        super::job_window::advance(500);
+        // (the question's own wait is longer here: nothing is left chosen)
+        app.ask_guard = Duration::from_millis(700);
+        press(&mut app);
+        assert_eq!(seen.ended.load(Ordering::SeqCst), 0, "{button}");
+        let ask = app.box_ask().expect("still asked");
+        assert!(
+            matches!(ask, Dialog::Choice { selected: 1, .. }),
+            "{button}"
+        );
+        app.ask_guard = Duration::ZERO;
+        super::job_window::advance(500);
+        assert!(press(&mut app));
+        assert_eq!(seen.ended.load(Ordering::SeqCst), ended, "{button}");
+        let shown = draw_text(&mut app, 80, 24);
+        assert!(!shown.contains("프로그램 끝내기"), "{shown}");
+        assert_eq!(seen.take_sent(), "");
     }
 }
 
