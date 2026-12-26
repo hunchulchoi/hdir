@@ -741,6 +741,7 @@ fn danger_hints(yes: &str) -> [String; 3] {
 /// letters must still read.
 fn cell_unsafe(c: char) -> bool {
     c.is_control()
+        || c == crate::ui::CARET
         || matches!(
             c,
             '\u{00AD}'

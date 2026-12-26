@@ -481,14 +481,17 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let prompt = t("검색: ", "Search: ");
     let dim = base.add_modifier(Modifier::DIM);
     let room = w.saturating_sub(prompt.width());
-    let text = if screen.query.is_empty() {
-        Span::styled(fit_width(t("글자를 입력하세요", "type here"), room), dim)
+    let mut spans = vec![Span::styled(prompt, accent)];
+    if screen.query.is_empty() {
+        // the next letter goes to where this begins
+        let hint = fit_width(t("글자를 입력하세요", "type here"), room);
+        let (first, rest) = hint.split_at(hint.chars().next().map_or(0, char::len_utf8));
+        let at = dim.add_modifier(Modifier::RAPID_BLINK);
+        spans.push(Span::styled(first.to_string(), at));
+        spans.push(Span::styled(rest.to_string(), dim));
     } else {
         let tail = crate::ui::tail_width(&screen.query, room.saturating_sub(1));
-        Span::styled(tail, base)
-    };
-    let mut spans = vec![Span::styled(prompt, accent), text];
-    if !screen.query.is_empty() {
+        spans.push(Span::styled(tail, base));
         spans.push(Span::styled("▏", base.add_modifier(Modifier::RAPID_BLINK)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base), row);

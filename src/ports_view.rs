@@ -19,7 +19,7 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::ports::{self, Platform, PortRow, Runner, Snapshot, SystemRunner};
 use crate::theme::Theme;
-use crate::ui::{CARET, fit_width};
+use crate::ui::fit_width;
 
 /// What a key asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -901,11 +901,11 @@ pub fn render_inner(
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
-        format!(
-            " /{}{CARET} · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else if let (Some(note), false) = (pane.notes.first(), pane.rows.is_empty()) {
         format!(" {hint} · ! {}", sanitize(note))
@@ -1459,7 +1459,7 @@ pub(crate) mod tests {
         type_str(&mut p, "ssh");
         let s = draw(&mut p, 80, 8);
         assert!(s.lines().next().unwrap().contains("2/5"), "{s}");
-        assert!(s.contains(&format!("/ssh{CARET}")), "{s}");
+        assert!(s.contains(&format!("/ssh{}", crate::ui::CARET)), "{s}");
         assert!(!s.contains("8080"), "{s}");
         // nothing matches
         type_str(&mut p, "zzz");

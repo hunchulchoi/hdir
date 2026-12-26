@@ -72,10 +72,31 @@ fn the_filters_of_the_windows_have_the_cursor_behind_what_is_typed() {
     assert_eq!(caret(&mut app), None, "the list");
     hit(&mut app, "/");
     follows(&mut app, "docker", "_", false);
+    // longer than the row: the end of it is what counts
+    hit(&mut app, &"긴 이름 ".repeat(40));
+    follows(&mut app, "docker", "_", false);
+    // and what is given back with Backspace is the last letter
+    press(&mut app, KeyCode::Backspace);
+    assert!(caret(&mut app).unwrap().0.ends_with('한'));
     // a question over the field takes the cursor away
     app.panel_action(Action::Quit);
     assert!(app.dialog.is_some());
     assert_eq!(caret(&mut app), None, "a question over it");
+}
+
+/// The mark is a character a file name may have.
+#[test]
+fn a_name_with_the_mark_in_it_does_not_take_the_cursor() {
+    let (t, mut app) = fixture();
+    let name = format!("a{}b", ui::CARET);
+    if fs::write(t.path().join(&name), "x").is_err() {
+        return; // not every file system takes it
+    }
+    app.panels[0].reload();
+    assert!(app.panels[0].entries.iter().any(|e| e.name == *name));
+    assert_eq!(caret(&mut app), None, "the files");
+    app.panel_action(Action::Mkdir);
+    follows(&mut app, "mkdir", " ", true);
 }
 
 #[test]
@@ -83,6 +104,9 @@ fn the_search_of_the_help_has_the_cursor() {
     let (_t, mut app) = fixture();
     app.panel_action(Action::Help);
     assert!(app.screen.is_some());
+    // nothing is typed yet: on the words that ask for it
+    let (_, on) = caret(&mut app).expect("the cursor waits");
+    assert_eq!(on, crate::i18n::t("글", "t"));
     follows(&mut app, "help", "▏", false);
 }
 

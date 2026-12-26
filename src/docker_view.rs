@@ -24,7 +24,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::leader::Leader;
 use crate::ports_view::is_cursor_action;
 use crate::theme::Theme;
-use crate::ui::{CARET, fit_width};
+use crate::ui::fit_width;
 
 /// What the rows are ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -808,11 +808,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
-        format!(
-            " /{}{CARET} · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else if let (Some(e), false) = (&pane.error, pane.rows.is_empty()) {
         // the list on screen is the one before the failure
@@ -1698,7 +1698,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(&format!("/zz{CARET}")),
+            s.contains(&format!("/zz{}", crate::ui::CARET)),
             "the filter being typed: {s}"
         );
     }

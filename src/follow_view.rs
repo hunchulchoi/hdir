@@ -22,7 +22,7 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::session::RemoteSession;
 use crate::theme::Theme;
-use crate::ui::{CARET, fit_width, human_size, tail_width};
+use crate::ui::{fit_width, human_size};
 
 /// One `tick` takes about this much text from the worker, so a flooding log
 /// cannot hold the UI.
@@ -570,9 +570,8 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
             InputKind::Filter => crate::tr!(" 필터: ", " Filter: "),
             InputKind::Search => " /".to_string(),
         };
-        let room = width.saturating_sub(prefix.width() + 1);
         let text = crate::compare_view::sanitize(&input.text);
-        return format!("{prefix}{}{CARET}{keys}", tail_width(&text, room));
+        return crate::ui::typing_foot(&prefix, &text, &keys, width);
     }
     if let Some(n) = &p.core.notice {
         return format!(" {}{keys}", crate::compare_view::sanitize(n));
@@ -938,7 +937,10 @@ mod tests {
             assert!(title_text(&p).contains("연결 끊김"));
             assert!(footer_text(&p, "keys", 100).contains("같은 키"));
             p.core.open_input(crate::follow::InputKind::Search);
-            assert_eq!(footer_text(&p, "keys", 100), format!(" /{CARET}"));
+            assert_eq!(
+                footer_text(&p, "keys", 100),
+                format!(" /{}", crate::ui::CARET)
+            );
         });
     }
 
@@ -1095,7 +1097,7 @@ mod tests {
             p.key(key(KeyCode::Char(c)), &km);
         }
         let r = draw(&mut p, 40, 6);
-        assert!(r[4].contains(&format!("한x{CARET}")), "{r:?}");
+        assert!(r[4].contains(&format!("한x{}", crate::ui::CARET)), "{r:?}");
         assert!(!r[4].contains("hint text"));
         p.key(key(KeyCode::Char('(')), &km);
         p.key(key(KeyCode::Enter), &km);

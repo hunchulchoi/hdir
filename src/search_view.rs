@@ -929,6 +929,7 @@ impl SearchView {
 /// reorders text (zero-width, bidi marks and overrides, the BOM).
 pub(crate) fn is_unsafe(c: char) -> bool {
     c.is_control()
+        || c == crate::ui::CARET
         || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{061C}' | '\u{00AD}')
 }
 

@@ -21,7 +21,7 @@ use crate::failure_log::{self, Entry, Report, Snapshot};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
-use crate::ui::{CARET, fit_width};
+use crate::ui::fit_width;
 
 /// A read that takes this long is said to be slow, and `r` starts another.
 pub const SLOW_AFTER: Duration = Duration::from_secs(3);
@@ -647,11 +647,11 @@ pub fn render(
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
-        format!(
-            " /{}{CARET} · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else {
         format!(" {hint}")

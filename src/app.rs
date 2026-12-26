@@ -18536,6 +18536,7 @@ impl App {
         self.draw_hints(frame);
         self.draw_leader(frame);
         self.draw_hangul_notice(frame);
+        ui::show_caret(frame, false);
         if let Some(state) = self.splash.as_mut() {
             state.stamp((self.clock)());
             let palette = crate::splash::Palette::dos(self.truecolor);

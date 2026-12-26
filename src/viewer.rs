@@ -17,7 +17,7 @@ use crate::i18n::t;
 use crate::keymap::Action;
 use crate::preview::Preview;
 use crate::theme::Theme;
-use crate::ui::{CARET, fit_width, human_size};
+use crate::ui::{fit_width, human_size};
 
 /// Columns moved by one Left/Right press.
 const HSTEP: usize = 8;
@@ -1096,12 +1096,11 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         let footer = match (&v.input, &v.notice) {
             (Some(q), _) => {
                 let q = crate::compare_view::sanitize(q);
-                match v.input_kind {
-                    ViewerInputKind::Search => format!(" /{q}{CARET}"),
-                    ViewerInputKind::Filter => {
-                        crate::tr!(" 필터: {q}{CARET}", " Filter: {q}{CARET}")
-                    }
-                }
+                let head = match v.input_kind {
+                    ViewerInputKind::Search => " /",
+                    ViewerInputKind::Filter => t(" 필터: ", " Filter: "),
+                };
+                crate::ui::typing_foot(head, &q, "", w)
             }
             (None, Some(n)) => format!(" {n}"),
             (None, None) if v.ndjson.is_some() => {
@@ -1951,7 +1950,7 @@ mod en_tests {
             .join("\n");
         assert!(pretty_screen.contains("[JSON+]"), "{pretty_screen}");
         assert!(
-            pretty_screen.contains(&format!("level=error req_id{CARET}")),
+            pretty_screen.contains(&format!("level=error req_id{}", crate::ui::CARET)),
             "{pretty_screen}"
         );
         v.input = None;
