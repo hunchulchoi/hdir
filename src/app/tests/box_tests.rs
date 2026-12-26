@@ -25,8 +25,7 @@ fn app_of(w: u16, h: u16) -> (TempDir, App, Starts) {
     let starts: Starts = Arc::default();
     let kept = Arc::clone(&starts);
     app.shell_start = Arc::new(move |start| {
-        let seen = Seen::new();
-        seen.resize(start.rows, start.cols);
+        let seen = Seen::on(Arc::clone(start.screen.as_ref().unwrap()));
         kept.lock().unwrap().push((start, Arc::clone(&seen)));
         Ok(Box::new(Fake(seen)) as Box<dyn Pty>)
     });
@@ -70,10 +69,13 @@ fn a_command_has_the_whole_window_and_every_key() {
     {
         let starts = starts.lock().unwrap();
         let (start, _) = &starts[0];
-        assert_eq!(
-            start.argv,
-            cmdline::shell_argv("/bin/zsh".as_ref(), "ls -l")
+        // (on Windows a path without a drive is a relative one)
+        let shell = Path::new(&start.argv[0]);
+        assert!(
+            shell.is_absolute() && shell.ends_with("bin/zsh"),
+            "{shell:?}"
         );
+        assert_eq!(start.argv[1..], ["-c", "ls -l"]);
         let left = tmp.path().join("left").canonicalize().unwrap();
         assert_eq!(start.cwd.canonicalize().unwrap(), left);
         assert_eq!((start.rows, start.cols), (23, 80), "all but the last row");
@@ -242,8 +244,8 @@ fn what_was_being_typed_does_not_answer_the_question() {
     assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
 }
 
-/// An update or a change of packages must not start beside it, and a quit
-/// that cannot ask says what it cut short.
+/// What asks `jobs_run` (an update, a change of packages) does not start
+/// beside it, and a quit that cannot ask says what it cut short.
 #[test]
 fn it_counts_as_work_that_runs() {
     let (_tmp, mut app, starts) = app_of(80, 24);
@@ -276,6 +278,93 @@ fn what_follows_the_work_is_done_when_hdir_ends() {
     assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
     assert_eq!(seen.finished.load(Ordering::SeqCst), 1);
     assert_eq!(after.load(Ordering::SeqCst), 1);
+}
+
+/// One terminal for all: a later program writes below the first, also where
+/// that broke off as an editor does.
+#[test]
+fn what_the_work_and_its_programs_say_is_on_one_screen() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    app.open_box(Work::new(
+        (),
+        |(), hands| {
+            use std::io::Write;
+            write!(hands.out(), "looking\nfound\r\n").unwrap();
+            let _ = hands.launcher.run_shell(&["one".into()], Path::new("/"));
+            hands.say("and now two");
+            let _ = hands.launcher.run_shell(&["two".into()], Path::new("/"));
+            hands.launcher.wait_key_after(0);
+        },
+        |_, (), _, _| {},
+    ));
+    for (i, says) in ["first\r\n\x1b[?1h\x1b[?2004h\x1b[?1049hfull", "second"]
+        .iter()
+        .enumerate()
+    {
+        until(&mut app, |a| {
+            starts.lock().unwrap().len() > i && a.box_takes_text()
+        });
+        draw_text(&mut app, 80, 24);
+        let seen = Arc::clone(&starts.lock().unwrap()[i].1);
+        seen.says(says);
+        if i == 1 {
+            hit(&mut app, KeyCode::Up);
+            app.handle_event(Event::Paste("p".into()));
+            assert_eq!(seen.take_sent(), "\x1b[Ap", "as the first left it");
+        }
+        seen.exits(0);
+    }
+    until(&mut app, |a| a.box_waits_for_a_key());
+    let shot = draw_text(&mut app, 80, 24);
+    let lines: Vec<&str> = shot.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines[..6],
+        ["looking", "found", "first", "", "and now two", "second"],
+        "{shot}"
+    );
+    assert!(!shot.contains("full"), "{shot}");
+}
+
+/// What it wrote last may come after its end.
+#[test]
+fn the_last_words_of_a_program_are_waited_for_a_moment() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    for held in [false, true] {
+        let seen = command(&mut app, &starts, "make");
+        seen.open.store(true, Ordering::SeqCst);
+        seen.exits(0);
+        // (the work's thread would have its time to go on)
+        for _ in 0..20 {
+            app.tick();
+            assert!(!app.box_waits_for_a_key());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen.says("last words");
+        app.tick();
+        assert!(draw_text(&mut app, 80, 24).contains("last words"));
+        match held {
+            false => seen.open.store(false, Ordering::SeqCst),
+            // (what runs on behind it)
+            true => super::job_window::advance(1000),
+        }
+        until(&mut app, |a| a.box_waits_for_a_key());
+        draw_text(&mut app, 80, 24);
+        hit(&mut app, KeyCode::Enter);
+        until(&mut app, |a| !a.box_is_open());
+    }
+}
+
+/// The copy of a server's file may hold what the user saved.
+#[test]
+fn what_follows_the_work_is_done_though_it_broke() {
+    let (_tmp, mut app, _) = app_of(80, 24);
+    app.open_box(Work::new(
+        "copy",
+        |_, _| panic!("(a test's panic)"),
+        |app, job, came: Option<()>, _| app.status = Some(format!("{job} {came:?}")),
+    ));
+    until(&mut app, |a| !a.box_is_open());
+    assert_eq!(app.status.as_deref(), Some("copy None"));
 }
 
 #[test]
@@ -384,7 +473,6 @@ fn the_program_is_told_the_size_the_window_has_now() {
 
 mod real {
     use super::*;
-    use crate::shellpane::pty;
 
     const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
 
@@ -393,8 +481,8 @@ mod real {
         app.shell_path = SHELL.into();
         app.shell_start = Arc::new(|s| {
             assert_eq!(s.argv[0], SHELL);
-            let pty = pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols, s.lines);
-            Ok(Box::new(pty.map_err(|e| e.to_string())?) as Box<dyn Pty>)
+            let pty = shell_glue::start_pty(&s).map_err(|e| e.to_string())?;
+            Ok(Box::new(pty) as Box<dyn Pty>)
         });
     }
 
@@ -461,29 +549,49 @@ mod real {
     fn a_program_that_ignores_the_hangup_is_ended_all_the_same() {
         let (_tmp, mut app, _) = app_of(80, 24);
         real(&mut app);
-        runs(&mut app, "trap '' HUP; echo rea''dy; read x; read x");
-        shows(&mut app, "ready");
+        runs(&mut app, "trap '' HUP; echo p''id:$$; read x; read x");
+        shows(&mut app, "pid:");
+        let shot = draw_text(&mut app, 80, 24);
+        let pid = shot.lines().next().unwrap().trim();
+        let pid: i32 = pid.trim_start_matches("pid:").parse().unwrap();
+        // SAFETY: signal 0 only asks whether it is there
+        let there = || unsafe { libc::kill(pid, 0) } == 0;
+        assert!(pid > 1 && there());
         app.request_quit();
         app.request_quit();
         // (the test's clock stands still: this is not the limit's doing)
-        until(&mut app, |a| a.box_waits_for_a_key() || !a.box_is_open());
-        assert!(app.running);
+        until(&mut app, |a| !a.box_is_open());
+        assert!(app.running && !there());
     }
 
-    /// `ssh -fN` goes on behind the box with its terminal still open.
+    /// `x &`, or an `ssh -f` that others share: it neither holds the box nor
+    /// is it hung up as the terminal's first program ends.
     #[cfg(unix)]
     #[test]
-    fn what_goes_on_in_the_background_does_not_hold_the_box() {
+    fn what_goes_on_in_the_background_outlives_the_box() {
         let (tmp, mut app, _) = app_of(80, 24);
         real(&mut app);
-        let on = tmp.path().join("on");
+        app.mono = Instant::now;
+        let (go, there) = (tmp.path().join("go"), tmp.path().join("there"));
+        // (for a minute at most, whatever becomes of the test)
         let line = format!(
-            "(while [ -e '{}' ]; do sleep 0.1; done) & exit 0",
-            on.display()
+            "(i=0; while [ $i -lt 600 ] && ! [ -e '{}' ]; do sleep 0.1; i=$((i+1)); done; \
+             : > '{}') & echo la''st; exit 0",
+            go.display(),
+            there.display()
         );
-        fs::write(&on, "").unwrap();
         runs(&mut app, &line);
         until(&mut app, |a| a.box_waits_for_a_key());
-        fs::remove_file(&on).unwrap();
+        assert!(draw_text(&mut app, 80, 24).contains("last"));
+        // (a hangup, if there is one, comes with the end of the first)
+        std::thread::sleep(Duration::from_millis(300));
+        hit(&mut app, KeyCode::Enter);
+        until(&mut app, |a| !a.box_is_open());
+        fs::write(&go, "").unwrap();
+        let start = Instant::now();
+        while !there.exists() {
+            assert!(start.elapsed().as_secs() < 30, "it is gone");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

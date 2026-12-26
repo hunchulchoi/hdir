@@ -5,6 +5,7 @@
 use super::work::{Hands, Work};
 use super::*;
 use crate::dialog::DialogResult;
+use crate::session::{Cmd, CmdOutput, Stream, logged, spawn_failed};
 use crate::shellpane::keys;
 use crate::shellpane::pty::{self, Pty};
 use crate::shellpane::screen::Screen;
@@ -18,6 +19,9 @@ const LIVELY: Duration = Duration::from_millis(300);
 /// How long a program that was told to end is waited for: it is killed by
 /// then (see `shellpane::pty`).
 const ENDING: Duration = Duration::from_secs(3);
+/// How long the last output of a program that has ended is waited for: one
+/// that goes on behind it holds the terminal open.
+const LAST_WORDS: Duration = Duration::from_millis(200);
 /// How long hdir, on its way out, waits for the work to come back.
 const LEAVING: Duration = Duration::from_secs(2);
 /// What a program that was ended by a signal gives, as for the launcher.
@@ -33,10 +37,12 @@ enum Word {
 }
 
 /// What both sides look at.
-#[derive(Default)]
 struct Shared {
-    /// (rows, columns) for a program that starts.
-    size: Mutex<(u16, u16)>,
+    /// The box's terminal: all programs of the work, and the work itself,
+    /// write on it, one below the other.
+    screen: Arc<Mutex<Screen>>,
+    /// The work wrote on it.
+    said: AtomicBool,
     /// The box is given up: no program starts any more.
     stopped: AtomicBool,
     /// Ctrl+C was typed, or the box given up.
@@ -44,6 +50,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn on_screen<R>(&self, f: impl FnOnce(&mut Screen) -> R) -> R {
+        f(&mut self.screen.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Text of hdir, or of ssh's log.
+    fn write(&self, text: &[u8]) {
+        let text = String::from_utf8_lossy(text).replace("\r\n", "\n");
+        let text = text.replace('\n', "\r\n");
+        self.on_screen(|s| s.process(text.as_bytes()));
+        self.said.store(true, Ordering::SeqCst);
+    }
+
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.interrupted.store(true, Ordering::SeqCst);
@@ -58,6 +76,8 @@ enum Stage {
         end: mpsc::Sender<i32>,
         /// Since when it has been told to end.
         ending: Option<Instant>,
+        /// Since when it has ended.
+        over: Option<Instant>,
     },
     Key(Option<i32>, mpsc::Sender<()>),
 }
@@ -68,8 +88,6 @@ pub(super) struct WorkBox {
     done: Receiver<Work>,
     shared: Arc<Shared>,
     stage: Stage,
-    /// Of the program that runs, or of the last one.
-    screen: Option<Arc<Mutex<Screen>>>,
     /// The stage was drawn: what was typed before that is not for it.
     seen: bool,
     /// A key was pressed since: one that repeats was not held from before.
@@ -89,9 +107,8 @@ impl WorkBox {
         self.lively = now;
     }
 
-    fn on_screen<R>(&self, f: impl FnOnce(&mut Screen) -> R) -> Option<R> {
-        let screen = self.screen.as_ref()?;
-        Some(f(&mut screen.lock().unwrap_or_else(|e| e.into_inner())))
+    fn on_screen<R>(&self, f: impl FnOnce(&mut Screen) -> R) -> R {
+        self.shared.on_screen(f)
     }
 
     /// Give it up: the program is told to end, and none follows.
@@ -144,14 +161,14 @@ impl Line {
         if self.shared.stopped.load(Ordering::SeqCst) {
             return Ok(KILLED);
         }
+        self.started.store(false, Ordering::SeqCst);
         let cwd = match cwd.is_absolute() {
             true => cwd.to_path_buf(),
             false => std::env::current_dir().map_err(|e| e.to_string())?,
         };
         let mut set = self.set.clone();
         set.extend_from_slice(env);
-        let (rows, cols) = *self.shared.size.lock().unwrap_or_else(|e| e.into_inner());
-        self.started.store(false, Ordering::SeqCst);
+        let (rows, cols) = self.shared.on_screen(|s| s.size());
         let pty = (self.start)(shell_glue::Start {
             argv: found_from(argv, &cwd),
             cwd,
@@ -161,12 +178,16 @@ impl Line {
             rows,
             cols,
             lines: self.lines,
+            screen: Some(Arc::clone(&self.shared.screen)),
         })?;
         self.started.store(true, Ordering::SeqCst);
         let (end, ended) = mpsc::channel();
         // (nobody there any more: the program is dropped, which ends it)
         self.say(Word::Runs(pty, end));
-        Ok(ended.recv().unwrap_or(KILLED))
+        let code = ended.recv().unwrap_or(KILLED);
+        // (one that broke off left the terminal as it was using it)
+        self.shared.on_screen(|s| s.process(AS_IT_WAS));
+        Ok(code)
     }
 
     fn wait_key(&self, code: Option<i32>) {
@@ -178,6 +199,75 @@ impl Line {
         if !self.shared.stopped.load(Ordering::SeqCst) && self.say(Word::Key(code, key)) {
             let _ = pressed.recv();
         }
+    }
+}
+
+/// The main screen, plain arrows, plain paste, a cursor, no colours.
+const AS_IT_WAS: &[u8] = b"\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[m";
+
+/// The commands of work that is done in the box: a login is typed there.
+struct BoxCmd {
+    under: Arc<dyn Cmd>,
+    line: Arc<Line>,
+}
+
+impl Cmd for BoxCmd {
+    fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+        match self.line.run(argv.to_vec(), Path::new("."), &[]) {
+            // (no code and no words: broken off)
+            Ok(KILLED) => CmdOutput::default(),
+            Ok(code) => CmdOutput {
+                code: Some(code),
+                ..CmdOutput::default()
+            },
+            Err(e) => spawn_failed(&e),
+        }
+    }
+
+    fn run_logged(&self, argv: &[OsString]) -> CmdOutput {
+        let mut said = Vec::new();
+        let out = logged(argv, &|argv| self.run_interactive(argv), &mut said);
+        self.line.shared.write(&said);
+        out
+    }
+
+    fn run(&self, argv: &[OsString]) -> CmdOutput {
+        self.under.run(argv)
+    }
+    fn run_detaching(&self, argv: &[OsString]) -> CmdOutput {
+        self.under.run_detaching(argv)
+    }
+    fn run_within(&self, argv: &[OsString], limit: Duration) -> CmdOutput {
+        self.under.run_within(argv, limit)
+    }
+    fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
+        self.under.run_transfer(argv)
+    }
+    fn run_cancellable(&self, argv: &[OsString], cancel: &AtomicBool) -> CmdOutput {
+        self.under.run_cancellable(argv, cancel)
+    }
+    fn stop_grace(&self) -> Duration {
+        self.under.stop_grace()
+    }
+    fn run_with_stdin(
+        &self,
+        argv: &[OsString],
+        stdin: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<CmdOutput, String> {
+        self.under.run_with_stdin(argv, stdin, limit, cancel)
+    }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        self.under.spawn_stream(argv)
+    }
+    fn run_pipe(
+        &self,
+        from: &[OsString],
+        to: &[OsString],
+        cancel: &AtomicBool,
+    ) -> (CmdOutput, CmdOutput) {
+        self.under.run_pipe(from, to, cancel)
     }
 }
 
@@ -257,8 +347,9 @@ impl launcher::Launcher for BoxLauncher {
         self.line.wait_key(Some(code));
     }
 
-    /// (No work that writes between its programs is done here yet.)
-    fn say(&self, _: &str) {}
+    fn say(&self, line: &str) {
+        self.line.shared.write(format!("{line}\n").as_bytes());
+    }
 
     fn interrupted(&self) -> bool {
         self.line.shared.interrupted.load(Ordering::SeqCst)
@@ -269,7 +360,12 @@ impl App {
     /// Start what is queued and can be done in the box, for a front end that
     /// has no terminal to hand over. True when something was started.
     pub fn work_in_a_box(&mut self) -> bool {
-        let work = if self.has_pending_edit() {
+        if self.box_is_open() {
+            return false;
+        }
+        let work = if self.has_pending_master() {
+            self.master_work()
+        } else if self.has_pending_edit() {
             self.edit_work()
         } else if self.has_pending_shell() && !self.has_pending_subshell() {
             self.shell_work()
@@ -297,9 +393,15 @@ impl App {
         let (words, heard) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let area = Rect::new(0, 0, self.term_width, self.term_height);
-        let shared = Arc::new(Shared::default());
         let inner = program_area(area);
-        *shared.size.lock().unwrap_or_else(|e| e.into_inner()) = (inner.height, inner.width);
+        let lines = self.settings.panel_shell_lines;
+        let screen = Screen::keeping(lines, inner.height, inner.width);
+        let shared = Arc::new(Shared {
+            screen: Arc::new(Mutex::new(screen)),
+            said: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
+        });
         let hands = self.hands_in_a_box(words, Arc::clone(&shared));
         // (sent to it: a thread that does not start would take the work along)
         let (give, get) = mpsc::channel::<Work>();
@@ -307,7 +409,10 @@ impl App {
             .name("box-work".into())
             .spawn(move || {
                 if let Ok(mut work) = get.recv() {
-                    work.run(&hands);
+                    // what follows is done even if this breaks: an edited
+                    // copy may hold what the user saved
+                    let run = std::panic::AssertUnwindSafe(|| work.run(&hands));
+                    let _ = std::panic::catch_unwind(run);
                     drop(hands);
                     let _ = finished.send(work);
                 }
@@ -324,7 +429,6 @@ impl App {
             done,
             shared,
             stage: Stage::Between,
-            screen: None,
             seen: false,
             pressed: false,
             ask: None,
@@ -348,12 +452,16 @@ impl App {
             lines: self.settings.panel_shell_lines,
         });
         let editors = Arc::clone(&line);
+        let written = Arc::clone(&line);
         Hands {
+            cmd: Arc::new(BoxCmd {
+                under: Arc::clone(&self.cmd),
+                line: Arc::clone(&line),
+            }),
             launcher: Arc::new(BoxLauncher {
                 under: Arc::clone(&self.launcher),
                 line,
             }),
-            cmd: Arc::clone(&self.cmd),
             editor: Arc::new(move |argv| {
                 let code = editors.run(argv.to_vec(), Path::new("."), &[]);
                 crate::editor::told(argv, code.map(|c| (c != KILLED).then_some(c)))
@@ -361,7 +469,7 @@ impl App {
             // what is typed goes to hdir until the program is there, and is
             // dropped by the box: nothing waits on a terminal
             discard: Arc::new(|| {}),
-            write: Arc::new(|_| {}),
+            write: Arc::new(move |text| written.shared.write(text)),
         }
     }
 
@@ -440,8 +548,7 @@ impl App {
             return;
         }
         let page = b.on_screen(|s| usize::from(s.size().0.saturating_sub(1).max(1)));
-        let page = page.unwrap_or(1);
-        let arrows = b.on_screen(|s| s.application_cursor()).unwrap_or(false);
+        let arrows = b.on_screen(|s| s.application_cursor());
         match &mut b.stage {
             Stage::Between => {}
             Stage::Runs { pty, .. } => {
@@ -478,7 +585,7 @@ impl App {
         let Some(b) = self.work_box.as_mut() else {
             return false;
         };
-        let bracketed = b.on_screen(|s| s.bracketed_paste()).unwrap_or(false);
+        let bracketed = b.on_screen(|s| s.bracketed_paste());
         if let Stage::Runs { pty, .. } = &mut b.stage {
             pty.send(&keys::paste(text, bracketed));
         }
@@ -525,7 +632,17 @@ impl App {
             let Some(b) = self.work_box.as_mut() else {
                 return changed;
             };
-            if let Stage::Runs { pty, end, ending } = &mut b.stage {
+            if b.shared.said.swap(false, Ordering::SeqCst) {
+                b.lively = now;
+                changed = true;
+            }
+            if let Stage::Runs {
+                pty,
+                end,
+                ending,
+                over,
+            } = &mut b.stage
+            {
                 if pty.take_changed() {
                     b.lively = now;
                     changed = true;
@@ -536,6 +653,13 @@ impl App {
                 let late = ending.is_some_and(|at| now.saturating_duration_since(at) >= ENDING);
                 if code.is_none() && !late {
                     return changed;
+                }
+                if !late && !pty.drained() {
+                    b.lively = now;
+                    let since = *over.get_or_insert(now);
+                    if now.saturating_duration_since(since) < LAST_WORDS {
+                        return changed;
+                    }
                 }
                 let _ = end.send(match ending {
                     Some(_) => KILLED,
@@ -550,14 +674,17 @@ impl App {
                 changed = true;
             }
             match b.words.try_recv() {
-                Ok(Word::Runs(pty, end)) => {
-                    b.screen = Some(pty.screen());
+                Ok(Word::Runs(mut pty, end)) => {
+                    // (the window may have changed as it started)
+                    let (rows, cols) = b.on_screen(|s| s.size());
+                    pty.resize(rows, cols);
                     b.shared.interrupted.store(false, Ordering::SeqCst);
                     b.go(
                         Stage::Runs {
                             pty,
                             end,
                             ending: None,
+                            over: None,
                         },
                         now,
                     );
@@ -568,6 +695,8 @@ impl App {
                     changed = true;
                     continue;
                 }
+                // (nobody is to press one for work that was given up)
+                Ok(Word::Key(..)) if b.shared.stopped.load(Ordering::SeqCst) => continue,
                 Ok(Word::Key(code, pressed)) => {
                     b.go(Stage::Key(code, pressed), now);
                     changed = true;
@@ -618,6 +747,7 @@ impl App {
                     pty,
                     end,
                     ending: None,
+                    over: None,
                 });
             }
             match b.done.recv_timeout(Duration::from_millis(10)) {
@@ -641,11 +771,10 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        *b.shared.size.lock().unwrap_or_else(|e| e.into_inner()) = size;
-        if b.on_screen(|s| s.size()).is_some_and(|had| had != size) {
+        if b.on_screen(|s| s.size()) != size {
             match &mut b.stage {
                 Stage::Runs { pty, .. } => pty.resize(size.0, size.1),
-                _ => drop(b.on_screen(|s| s.resize(size.0, size.1))),
+                _ => b.on_screen(|s| s.resize(size.0, size.1)),
             }
         }
         b.seen = true;
@@ -683,7 +812,7 @@ impl App {
         });
         if matches!(b.stage, Stage::Runs { .. })
             && b.ask.is_none()
-            && let Some(Some(at)) = cursor
+            && let Some(at) = cursor
         {
             frame.set_cursor_position(at);
         }

@@ -235,7 +235,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
   - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
   - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
-- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-시제품)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다. 서버 패널은 묻지 않고 되는 로그인일 때 열립니다.
+- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-시제품)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다.
 - **Windows**에서는 `pwsh`(없으면 `powershell`)가 프로필까지 읽고 열립니다(Windows 10 1809부터). `\` `g`와 `panel_follows_shell`이 셸의 폴더를 알 수 있게, 프로필을 읽은 뒤 프롬프트 앞에 폴더를 알리는 보이지 않는 표시(OSC 9;9)를 붙입니다. 세션에서 프롬프트를 새로 정의하면 폴더를 모르게 되고, 그때 `\` `n`은 전체 경로를 넣습니다. "프로그램이 돌고 있음"은 셸이 띄운 콘솔 프로그램이 있는지로 봅니다(메모장 같은 창 프로그램은 세지 않음).
 - 안 되는 곳: 휴지통·압축 파일·찾기 목록.
 
@@ -270,7 +270,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - On a **server panel** `\` `;` opens your login shell on that server, in the panel's folder, over the connection there is. The shell of this computer and one for each server live side by side, and one of them is on screen: `\` `;` calls the shell of the place the active panel is in, `\` Tab goes to the one you see.
   - `\` `n` `c` `g` work while the active panel is on that server. What runs in the shell is asked of the server, so they may take a moment; where the server does not tell, nothing is done and you are told.
   - When the connection breaks, the last screen stays and hdir says so. What ran in the shell ends once the server notices, which may take a while; use tmux or `nohup` there to keep it.
-- The `hdir-gui` window has it too. Cmd+V pastes (on Linux and Windows Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. Cmd (on Linux and Windows Ctrl) with `+`, `-` or `0` does not go to the shell: it changes the size of the letters. On a server panel it opens where the login asks nothing.
+- The `hdir-gui` window has it too. Cmd+V pastes (on Linux and Windows Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. Cmd (on Linux and Windows Ctrl) with `+`, `-` or `0` does not go to the shell: it changes the size of the letters.
 - On **Windows** `pwsh` (or `powershell`) opens with your profile (Windows 10 1809 or later). So that `\` `g` and `panel_follows_shell` know its folder, hdir puts an invisible mark that tells it (OSC 9;9) in front of your prompt once the profile is read. If you define another prompt in the session the folder is no longer known, and `\` `n` types whole paths. A program is running when the shell started one that uses the console (one with windows, such as Notepad, does not count).
 - Not in the trash, an archive or a list of found files.
 
@@ -1471,10 +1471,10 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - macOS의 Cmd+Q와 앱 메뉴의 Quit은 창 닫기 버튼과 같습니다(묻는 것도 같고, 최소화한 창은 되살려서 묻습니다). Dock의 종료와 로그아웃은 묻지 않고 끝냅니다. 즐겨찾기·마지막 위치·cwd 파일은 똑같이 저장하며 cwd 파일까지 먼저 씁니다. 실행 중인 파일 작업은 취소되고 대기 중인 작업은 버려지며, 작업 정리와 업로드는 합쳐서 10초까지만 기다립니다.
 - macOS의 `hdir-gui` 창에서는 왼쪽 Option이 Alt이고(왼쪽 Option+J는 Alt+J), 오른쪽 Option은 자판의 기호와 악센트를 입력합니다(예: 독일어 자판의 `@ [ ] { } ~`, 데드 키). 오른쪽 Option과 화살표·F키는 그 키만 누른 것과 같습니다(예: 오른쪽 Option+F8은 F8이라 삭제 확인이 뜹니다). 데드 키는 다음 글자를 칠 때까지 화면에 보이지 않습니다. 두 Option을 함께 누르면 Alt입니다. Cmd 조합은 글자로 입력되지 않습니다.
 - 편집기(F4), 명령줄(`:`), 확장자 연결 프로그램(`background = true` 제외)은 [창 안에서](#창에서-프로그램-쓰기) 돕니다. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
-- 아직 안 되는 것: 마우스, SSH 비밀번호 입력, 터미널이 필요한 Git 서명, hdir 업데이트와 패키지 변경, 서버의 셸 열기(`\` `!`), OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다), 번들 글꼴.
+- 아직 안 되는 것: 마우스, 터미널이 필요한 Git 서명, hdir 업데이트와 패키지 변경, 서버의 셸 열기(`\` `!`), OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다), 번들 글꼴.
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
-- SSH 서버는 **키 인증만** 됩니다(ssh-agent나 암호 없는 키). 창에서는 비밀번호·키 암호를 입력할 수 없어 `BatchMode=yes`로 접속하고, 거절되면 ssh가 말한 이유와 함께 터미널의 hdir를 쓰라고 알립니다. 처음 접속하는 서버는 호스트 키 확인을 터미널에서 먼저 해야 합니다.
+- SSH 서버에는 먼저 묻지 않고(`BatchMode=yes`, ssh-agent나 암호 없는 키) 접속해 보고, ssh가 물어볼 것이 있으면 창 안의 작업 상자에서 다시 접속해 비밀번호 등을 받습니다. 연결을 함께 쓰지 못하는 곳(Windows의 ssh, 소켓을 만들 수 없는 경우)에서는 명령마다 다시 물어야 하므로 **키 인증만** 되고, 거절되면 ssh가 말한 이유를 보여 줍니다. 호스트 키가 바뀐 서버에는 접속하지 않습니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
@@ -1483,19 +1483,21 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 
 `hdir-gui`에는 터미널이 없으므로, 터미널이 필요한 프로그램은 창 전체를 쓰는 작업 상자에서 돕니다. 터미널의 `hdir`는 전처럼 화면을 프로그램에 내주었다가 되찾습니다.
 
-- **무엇이**: 편집기(F4, 서버 파일과 Git 커밋 글도), 명령줄(`:`)의 명령, 모니터·서비스 창이 실행하는 명령, 확장자 연결(`[[assoc]]`)로 실행하는 프로그램(`background = true`는 빼고)입니다.
+- **무엇이**: SSH 로그인(비밀번호, 키 암호, 처음 접속하는 서버의 호스트 키 확인), 편집기(F4, 서버 파일과 Git 커밋 글도), 명령줄(`:`)의 명령, 모니터·서비스 창이 실행하는 명령, 확장자 연결(`[[assoc]]`)로 실행하는 프로그램(`background = true`는 빼고)입니다.
 - **키**: 상자가 열려 있는 동안 모든 키가 프로그램으로 갑니다. `\`와 F10, Esc도 그렇습니다. 창이 쓰는 것은 붙여넣기(macOS Cmd+V, Linux와 Windows Ctrl+Shift+V나 Shift+Insert)와 글자 크기 키뿐입니다. 상자가 그려지기 전에 누른 키와 그때부터 누르고 있던 키는 버립니다.
 - **맨 아래 줄**은 실행 중인 것의 이름을 보여 줍니다. 편집기는 끝나면 바로 돌아오고, 명령은 종료 코드를 보여 주고 아무 키나 기다립니다. 기다리는 동안 `↑` `↓` `PgUp` `PgDn` `Home` `End`로 지나간 출력을 볼 수 있습니다.
 - **창 닫기 버튼**(macOS는 Cmd+Q도)은 프로그램만 끝낼지 묻습니다. "취소"가 골라져 있고, hdir는 끝나지 않습니다. 묻는 동안 한 번 더 닫으면 프로그램을 끝냅니다. 끝낸 프로그램에서 저장하지 않은 것은 사라집니다.
-- 상자가 열려 있는 동안에도 파일 작업은 계속되고, 그 질문은 상자가 닫힌 뒤에 보입니다. 프로그램도 한 번에 하나만 실행합니다. 업데이트와 패키지 변경은 상자가 닫힌 뒤에 할 수 있습니다.
+- 상자가 열려 있는 동안에도 파일 작업은 계속되고, 그 질문은 상자가 닫힌 뒤에 보입니다. 프로그램은 한 번에 하나만 실행합니다.
+- 명령이 뒤에 남긴 프로그램(`x &`)은 상자가 닫혀도 계속 돕니다. 단추로 끝낼 때는 함께 끝납니다.
 - 프로그램은 마우스를 쓸 수 없습니다.
 
-In `hdir-gui` a program that needs a terminal runs in a box over the whole window: the editor (F4, also for a file on a server and for the text of a Git commit), a command of the command line (`:`), a command of the monitor and service windows, and an association (`[[assoc]]`) without `background = true`. In a terminal `hdir` gives the screen away and takes it back, as before.
+In `hdir-gui` a program that needs a terminal runs in a box over the whole window: an SSH login that asks (for a password, a key's passphrase, or whether an unknown host is the right one), the editor (F4, also for a file on a server and for the text of a Git commit), a command of the command line (`:`), a command of the monitor and service windows, and an association (`[[assoc]]`) without `background = true`. In a terminal `hdir` gives the screen away and takes it back, as before.
 
 - Every key goes to the program, also `\`, F10 and Esc. The window keeps only its paste keys (Cmd+V; on Linux and Windows Ctrl+Shift+V or Shift+Insert) and the keys for the size of the letters. A key pressed before the box is drawn, or held since then, is dropped.
 - The last row names what runs. An editor comes back at once when it ends; a command shows its exit code and waits for a key, and `↑` `↓` `PgUp` `PgDn` `Home` `End` look back through its output meanwhile.
 - The window's close button (on macOS also Cmd+Q) asks whether to end the program; "Cancel" is chosen and hdir goes on. Closing once more while it asks ends the program. What it had not saved is lost.
-- File jobs go on behind the box, and their questions are shown once it has closed. One program runs at a time. Updating hdir and changing packages have to wait for it.
+- File jobs go on behind the box, and their questions are shown once it has closed. One program runs at a time.
+- What a command leaves in the background (`x &`) goes on after the box has closed; ending it with the button ends that too.
 - Programs cannot use the mouse.
 
 ## 개발

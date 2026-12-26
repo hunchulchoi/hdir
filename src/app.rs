@@ -561,6 +561,14 @@ struct ConnectJob {
 }
 
 impl ConnectJob {
+    /// The server, as the user calls it.
+    fn name(&self) -> &str {
+        match &self.kind {
+            ConnectKind::New { server, .. } => &server.name,
+            ConnectKind::Reconnect(s) => &s.name,
+        }
+    }
+
     /// Go on as the login left it. A session that is there keeps its socket,
     /// so only a new one can do without.
     fn take_sharing(&mut self, sharing: session::Sharing) -> Result<(), String> {
@@ -6981,8 +6989,8 @@ impl App {
         self.icons_auto = auto;
     }
 
-    /// For a front end that has no terminal to type a password in (the
-    /// window).
+    /// For a front end that has no terminal (the window): ssh is to log in
+    /// without asking first, and only where it cannot the box opens for it.
     pub fn log_in_without_a_terminal(&mut self) {
         self.batch_login = true;
     }
@@ -6997,10 +7005,6 @@ impl App {
         any |= (self.pending_shell.take_if(|job| job.cmd.is_none())).is_some();
         any |= self.pending_update.take().is_some();
         any |= self.pending_packages.take().is_some();
-        for job in std::mem::take(&mut self.pending_master) {
-            self.connecting[job.idx] = None;
-            any = true;
-        }
         if any {
             self.status = Some(why.to_string());
         }
@@ -9293,15 +9297,20 @@ impl App {
                             let _ = tx.send(ConnectMsg::NeedAuth(job));
                             return;
                         }
-                    } else if let Err(e) = session::start_master_without_a_terminal(
+                    } else if let Err(no) = session::start_master_without_a_terminal(
                         &*cmd,
                         &job.target,
                         job.socket.clone(),
                         &job.cancel,
                     )
-                    .and_then(|sharing| job.take_sharing(sharing))
+                    .and_then(|sharing| Ok(job.take_sharing(sharing)?))
                     {
-                        let result = Err(e);
+                        // it is answered in the box (`App::work_in_a_box`)
+                        if no.asks && !job.cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(ConnectMsg::NeedAuth(job));
+                            return;
+                        }
+                        let result = Err(no.why);
                         let _ = tx.send(ConnectMsg::Done {
                             idx,
                             attempt,
@@ -9369,11 +9378,7 @@ impl App {
         if let Some(job) = self.pending_master.front()
             && self.connecting[job.idx] == Some(job.attempt)
         {
-            let name = match &job.kind {
-                ConnectKind::New { server, .. } => &server.name,
-                ConnectKind::Reconnect(s) => &s.name,
-            };
-            let name = crate::search_view::clean(name);
+            let name = crate::search_view::clean(job.name());
             return Some((
                 Ticket::Login(job.attempt),
                 crate::tr!(
@@ -9466,7 +9471,8 @@ impl App {
                 break job;
             } // else superseded
         };
-        Some(Work::new(
+        let title = crate::tr!("연결: {}", "Connect: {}", job.name());
+        let work = Work::new(
             job,
             |job, hands| {
                 hands.discard();
@@ -9482,7 +9488,8 @@ impl App {
                 .and_then(|sharing| job.take_sharing(sharing))
             },
             |app, job, came, left| app.logged_in(job, left.map(|()| or_not_run(came))),
-        ))
+        );
+        Some(work.titled(title))
     }
 
     /// The login on the terminal is done.
@@ -20263,12 +20270,14 @@ mod tests {
     fn what_has_no_box_yet_is_refused_and_the_rest_waits_for_one() {
         let (_t, mut app) = fixture();
         queue_every_pending_action(&mut app);
+        assert!(!app.cancel_pending_actions("GUI cannot do this yet"));
+        assert_eq!(app.status, None);
+        app.osc_out.push_back(b"\x1b]52;c;QQ==\x07".to_vec());
         assert!(app.cancel_pending_actions("GUI cannot do this yet"));
-        assert!(app.has_pending_edit());
+        assert!(app.osc_out.is_empty() && app.has_pending_edit());
         assert!(app.has_pending_shell());
         assert!(app.has_pending_run());
-        assert!(!app.has_pending_master());
-        assert_eq!(app.connecting[1], None, "the panel is not left connecting");
+        assert!(app.has_pending_master());
         assert_eq!(app.status.as_deref(), Some("GUI cannot do this yet"));
     }
 
@@ -36563,20 +36572,92 @@ mod tests {
             );
         }
 
+        const WANTS_PASSWORD: &str =
+            "Warning: x\nchoi@prod-web: Permission denied (publickey,password).\n";
+
+        /// The window asks for the password in its box, and connects.
+        #[cfg(unix)]
         #[test]
-        fn a_login_that_needs_a_password_says_what_works() {
-            let (_t, app, f) = connect_without_a_terminal(
-                255,
-                "Warning: x\nchoi@prod-web: Permission denied (publickey,password).\n",
-            );
-            assert!(!app.panels[0].location.is_remote());
-            assert!(!app.is_connecting() && !app.has_pending_master());
-            assert!(f.interactive.lock().unwrap().is_empty());
+        fn a_login_that_needs_a_password_is_asked_in_the_box() {
+            use super::shell_tests::{Fake, Seen, until};
+            for (code, works) in [(0, true), (255, false)] {
+                let (_t, mut app, f) = connect_without_a_terminal(255, WANTS_PASSWORD);
+                assert!(app.has_pending_master() && app.is_connecting());
+                let started = Arc::new(Mutex::new(Vec::new()));
+                let kept = Arc::clone(&started);
+                app.shell_start = Arc::new(move |s| {
+                    let seen = Seen::on(s.screen.clone().unwrap());
+                    kept.lock()
+                        .unwrap()
+                        .push((strs(&s.argv), Arc::clone(&seen)));
+                    Ok(Box::new(Fake(seen)))
+                });
+                assert!(app.work_in_a_box());
+                until(&mut app, |a| a.box_takes_text());
+                let (argv, seen) = started.lock().unwrap().remove(0);
+                seen.says("choi@prod-web's password: ");
+                app.tick();
+                let shot = draw_text(&mut app, 100, 24);
+                assert!(shot.contains("연결을 확인"), "{shot}");
+                assert!(shot.contains("choi@prod-web's password:"), "{shot}");
+                assert!(shot.lines().last().unwrap().contains("prod"), "{shot}");
+                for c in "s3cret".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+                    app.handle_event(Event::Key(key(c, KeyEventKind::Press)));
+                }
+                assert_eq!(seen.take_sent(), "s3cret\r");
+                let ssh = argv.iter().position(|a| a == "ssh").unwrap();
+                assert!(argv[ssh..].contains(&"-fN".to_string()), "{argv:?}");
+                assert!(!argv.contains(&"BatchMode=yes".to_string()), "{argv:?}");
+                f.master_up.store(works, Ordering::SeqCst);
+                seen.exits(code);
+                until(&mut app, |a| !a.box_is_open());
+                wait_remote(&mut app);
+                assert_eq!(app.panels[0].location.is_remote(), works);
+                assert!(!app.is_connecting() && !app.has_pending_master());
+                assert!(f.interactive.lock().unwrap().is_empty());
+                let said = app.status.clone().unwrap_or_default();
+                assert_eq!(said.contains("연결 실패"), !works, "{said}");
+            }
+        }
+
+        /// The close button at the password prompt gives the login up.
+        #[cfg(unix)]
+        #[test]
+        fn a_login_ended_in_the_box_is_a_cancelled_one() {
+            use super::shell_tests::{Fake, Seen, until};
+            let (_t, mut app, _f) = connect_without_a_terminal(255, WANTS_PASSWORD);
+            app.shell_start =
+                Arc::new(move |s| Ok(Box::new(Fake(Seen::on(s.screen.clone().unwrap())))));
+            assert!(app.work_in_a_box());
+            until(&mut app, |a| a.box_takes_text());
+            app.request_quit();
+            app.request_quit();
+            until(&mut app, |a| !a.box_is_open());
+            assert!(app.running && !app.is_connecting());
             let said = app.status.clone().unwrap_or_default();
-            assert!(
-                said.contains("키 인증") || said.contains("key authentication"),
-                "{said}"
-            );
+            assert!(said.contains("취소"), "{said}");
+        }
+
+        /// A password is of no use without a connection to share it.
+        #[test]
+        fn a_password_that_every_command_would_ask_for_is_not_asked_for() {
+            let (_t, mut app, f) = env_with(false);
+            script(&f, move |a| {
+                a.iter().any(|x| x == "BatchMode=yes").then(|| CmdOutput {
+                    code: Some(255),
+                    stderr: WANTS_PASSWORD.into(),
+                    ..CmdOutput::default()
+                })
+            });
+            // as on Windows
+            app.control_path = PathBuf::new();
+            app.log_in_without_a_terminal();
+            app.connect_by_name(0, "prod", None);
+            wait_remote(&mut app);
+            assert!(!app.is_connecting() && !app.has_pending_master());
+            assert!(!app.panels[0].location.is_remote());
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains("키 인증"), "{said}");
         }
 
         fn alt(app: &mut App, f: u8) {

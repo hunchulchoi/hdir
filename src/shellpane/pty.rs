@@ -136,6 +136,11 @@ pub trait Pty: Send {
     }
     /// The folder the shell itself is in now, where the system tells.
     fn folder(&self) -> Option<PathBuf>;
+    /// Nothing more will be written on the screen: the terminal is closed on
+    /// the other side. That can be long after the end, or (Windows) never.
+    fn drained(&self) -> bool {
+        true
+    }
     /// The exit code, once the shell has ended. Does not wait.
     /// `u32::MAX`: a signal ended it.
     fn ended(&mut self) -> Option<u32>;
@@ -257,6 +262,8 @@ pub struct LocalPty {
     changed: Arc<AtomicBool>,
     queue: Arc<Queue>,
     ending: Option<JoinHandle<()>>,
+    /// Until nothing has the terminal open any more.
+    reader: Option<JoinHandle<()>>,
     /// It says itself where it is (see [`crate::subshell::panel_argv`]).
     #[cfg(windows)]
     tells: bool,
@@ -315,6 +322,26 @@ pub fn spawn(
     cols: u16,
     lines: usize,
 ) -> anyhow::Result<LocalPty> {
+    let screen = Screen::keeping(lines, rows, cols);
+    let screen = Arc::new(Mutex::new(screen));
+    spawn_on(argv, cwd, set, remove, screen, false)
+}
+
+/// Runs `"$@"` so that no hangup reaches it or what it leaves behind.
+#[cfg(unix)]
+const GOES_ON: &str = "trap '' HUP; exec \"$@\"";
+
+/// [`spawn`] on a terminal that is there already, with what it shows. With
+/// `goes_on`, a program that `argv` leaves running (`ssh -f`, `x &`) is not
+/// hung up when `argv` itself ends, as in a terminal that stays.
+pub fn spawn_on(
+    argv: &[OsString],
+    cwd: &Path,
+    set: &[(OsString, OsString)],
+    remove: &[OsString],
+    screen: Arc<Mutex<Screen>>,
+    goes_on: bool,
+) -> anyhow::Result<LocalPty> {
     let failed = || crate::i18n::t("셸을 시작하지 못했습니다", "could not start the shell");
     anyhow::ensure!(!argv.is_empty(), "{}", failed());
     // portable-pty would quietly start it in the home folder instead
@@ -329,8 +356,17 @@ pub fn spawn(
         let t = crate::i18n::t("프로그램이 없습니다", "no such program");
         format!("{t}: {}", argv[0].to_string_lossy())
     })?;
+    #[cfg(unix)]
+    if goes_on {
+        // (the program is known by its whole path here: sh looks up nothing)
+        let sh = ["/bin/sh", "-c", GOES_ON, "sh"].map(OsString::from);
+        argv.splice(..0, sh);
+    }
+    #[cfg(not(unix))]
+    let _ = goes_on;
     #[cfg(windows)]
     super::win::let_ctrl_c_work();
+    let (rows, cols) = lock(&screen).size();
     let (rows, cols) = clamp_size(rows, cols);
     let open = || native_pty_system().openpty(size(rows.get(), cols.get()));
     #[cfg(windows)]
@@ -356,14 +392,15 @@ pub fn spawn(
     let child = pair.slave.spawn_command(command).with_context(failed)?;
     drop(pair.slave);
 
-    let pty = LocalPty {
+    let mut pty = LocalPty {
         pid: child.process_id(),
         shell: Arc::new(Mutex::new(Shell { child, code: None })),
         master: Some(pair.master),
-        screen: Arc::new(Mutex::new(Screen::keeping(lines, rows.get(), cols.get()))),
+        screen,
         changed: Arc::new(AtomicBool::new(false)),
         queue: Arc::new(Queue::default()),
         ending: None,
+        reader: None,
         #[cfg(windows)]
         tells,
         #[cfg(windows)]
@@ -376,10 +413,11 @@ pub fn spawn(
         .spawn(move || queue.write_to(writer))
         .with_context(failed)?;
     let (screen, changed, queue) = (pty.screen.clone(), pty.changed.clone(), pty.queue.clone());
-    std::thread::Builder::new()
+    let reads = std::thread::Builder::new()
         .name("shell-read".into())
         .spawn(move || read(reader, &screen, &changed, &queue))
         .with_context(failed)?;
+    pty.reader = Some(reads);
     Ok(pty)
 }
 
@@ -554,6 +592,10 @@ impl Pty for LocalPty {
 
     fn take_changed(&mut self) -> bool {
         self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn drained(&self) -> bool {
+        self.reader.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     fn front(&self) -> Front {

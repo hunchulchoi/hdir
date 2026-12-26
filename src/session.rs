@@ -730,7 +730,7 @@ pub(crate) fn log_tail(log: &Path) -> Vec<u8> {
 /// ssh keeps the terminal, stderr too: it asks there, and tells to touch a
 /// security key only if stderr is one. The log goes to `echo` afterwards: a
 /// warning of a login that worked stays in the terminal, as without a file.
-fn logged(
+pub(crate) fn logged(
     argv: &[OsString],
     run: &dyn Fn(&[OsString]) -> CmdOutput,
     echo: &mut dyn std::io::Write,
@@ -783,7 +783,7 @@ pub fn in_one_line(reason: &str) -> &str {
     reason.lines().last().unwrap_or_default()
 }
 
-fn spawn_failed(msg: &str) -> CmdOutput {
+pub(crate) fn spawn_failed(msg: &str) -> CmdOutput {
     CmdOutput {
         code: None,
         stdout: Vec::new(),
@@ -1328,6 +1328,21 @@ fn without_sharing(
     Ok(Sharing::Without(why))
 }
 
+/// Why [`start_master_without_a_terminal`] did not log in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoLogin {
+    pub why: String,
+    /// ssh would have asked something, and with the answer there would be a
+    /// connection to share: worth trying where it can be typed.
+    pub asks: bool,
+}
+
+impl From<String> for NoLogin {
+    fn from(why: String) -> Self {
+        NoLogin { why, asks: false }
+    }
+}
+
 /// Start the master where nothing can be typed (the window): keys only. ssh
 /// fails at once instead of asking for a password or a host key. For a
 /// worker: another hdir that starts the same master is waited for, until
@@ -1337,7 +1352,7 @@ pub fn start_master_without_a_terminal(
     t: &SshTarget,
     socket: Option<Option<PathBuf>>,
     cancel: &AtomicBool,
-) -> Result<Sharing, String> {
+) -> Result<Sharing, NoLogin> {
     let mut argv = master_argv(t);
     // ssh takes the first value of an option: ahead of everything else
     argv.splice(1..1, ["-o", "BatchMode=yes"].map(OsString::from));
@@ -1354,9 +1369,10 @@ pub fn start_master_without_a_terminal(
         })? {
             crate::ssh_socket::Start::Ran(out) => out,
             crate::ssh_socket::Start::Unshared { why, logged_in } => {
-                return without_sharing(why, logged_in, || {
-                    start_master_without_a_terminal(cmd, &t.without_sharing(), None, cancel)
-                });
+                let alone = t.without_sharing();
+                return Ok(without_sharing(why, logged_in, || {
+                    start_master_without_a_terminal(cmd, &alone, None, cancel).map_err(|e| e.why)
+                })?);
             }
         }
     } else {
@@ -1369,8 +1385,21 @@ pub fn start_master_without_a_terminal(
     };
     match out.code {
         Some(0) => Ok(Sharing::Shared),
-        code => Err(batch_login_error(code, &out.stderr, &t.host)),
+        code => Err(NoLogin {
+            why: batch_login_error(code, &out.stderr, &t.host),
+            asks: crate::remote::uses_master(t) && would_ask(code, &out.stderr),
+        }),
     }
+}
+
+/// Whether ssh, which was not to ask, gave up where it would have: for a
+/// password, a key's passphrase, or whether an unknown host is the right one.
+/// (It never asks about a host whose key has changed.)
+fn would_ask(code: Option<i32>, stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let unknown = text.contains("Host key verification failed")
+        && !text.contains("IDENTIFICATION HAS CHANGED");
+    code == Some(255) && (text.contains("Permission denied (") || unknown)
 }
 
 /// Why a login failed, on the terminal and in the window alike: the exit code
@@ -1734,6 +1763,47 @@ mod tests {
         );
         assert!(told(Lang::En, Some(1), "").contains('1'));
         assert_eq!(told(Lang::En, None, "timed out"), "timed out");
+    }
+
+    /// Another try with someone to answer is worth it only where ssh would
+    /// have asked, and the connection is shared: else every later command
+    /// would ask again.
+    #[test]
+    fn a_login_that_would_ask_is_told_from_one_that_cannot_be() {
+        let asks = |code, stderr: &str, t: &SshTarget| {
+            let stderr = stderr.as_bytes().to_vec();
+            let f = Fake::new(move |_| CmdOutput {
+                code,
+                stderr: stderr.clone(),
+                ..CmdOutput::default()
+            });
+            let no = AtomicBool::new(false);
+            let e = start_master_without_a_terminal(&*f, t, None, &no).unwrap_err();
+            assert!(!e.why.is_empty());
+            e.asks
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let t = SshTarget {
+            control_path: dir.path().join("cm-%C"),
+            ..target()
+        };
+        let password = "u@h: Permission denied (publickey,password).\n";
+        let unknown = "Host key verification failed.\n";
+        assert!(asks(Some(255), password, &t) && asks(Some(255), unknown, &t));
+        let changed = format!("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n{unknown}");
+        for (code, said) in [
+            (Some(255), changed.as_str()),
+            (
+                Some(255),
+                "ssh: connect to host h port 22: Operation timed out\n",
+            ),
+            (Some(255), "h: Too many authentication failures\n"),
+            (Some(1), password),
+            (None, password),
+        ] {
+            assert!(!asks(code, said, &t), "{said}");
+        }
+        assert!(!asks(Some(255), password, &t.without_sharing()));
     }
 
     #[cfg(unix)]
@@ -2630,6 +2700,7 @@ mod tests {
                 let f = master_fake(sock, said);
                 let got = if batch {
                     start_master_without_a_terminal(&*f, t, None, &AtomicBool::new(false))
+                        .map_err(|e| e.why)
                 } else {
                     start_master(&*f, t)
                 };
@@ -2658,6 +2729,7 @@ mod tests {
             let f = master_fake(Some(sock.clone()), "");
             let got = if batch {
                 start_master_without_a_terminal(&*f, &t, None, &AtomicBool::new(false))
+                    .map_err(|e| e.why)
             } else {
                 start_master(&*f, &t)
             };
@@ -2696,6 +2768,8 @@ mod tests {
         });
         let e =
             start_master_without_a_terminal(&*f, &t, None, &AtomicBool::new(false)).unwrap_err();
+        assert!(!e.asks);
+        let e = e.why;
         let last = in_one_line(&e);
         assert!(last.contains("cm-0a"), "{e}");
         assert!(last.contains("지우") || last.contains("Remove"), "{e}");
