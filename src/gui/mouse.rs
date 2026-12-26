@@ -68,6 +68,9 @@ impl Mouse {
             Turn::Notches(n) => n * NOTCH,
             Turn::Pixels(px) => px / f64::from(cell.h),
         };
+        if !rows.is_finite() {
+            return Vec::new();
+        }
         // the other way: what was left over is not taken off
         if rows * self.rest < 0.0 {
             self.rest = 0.0;
@@ -154,5 +157,9 @@ mod tests {
         // half a row was left: the other way begins anew
         assert_eq!(turn(Turn::Pixels(20.0)), [(up, 1, 2)]);
         assert_eq!(turn(Turn::Pixels(-1e12)).len(), 255);
+        // (no number: nothing, and the next turn is as ever)
+        assert_eq!(turn(Turn::Pixels(f64::NAN)), []);
+        assert_eq!(turn(Turn::Pixels(f64::INFINITY)), []);
+        assert_eq!(turn(Turn::Notches(1.0)).len(), 3);
     }
 }

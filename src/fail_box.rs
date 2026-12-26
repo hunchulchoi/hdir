@@ -158,6 +158,12 @@ pub struct FailBox {
 }
 
 impl FailBox {
+    /// What tells the failure that is shown from the next one.
+    pub(crate) fn id(&self) -> Option<u64> {
+        let f = self.queue.front()?;
+        Some(spots::name_of((&f.title, &f.summary)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -453,6 +459,7 @@ impl FailBox {
         crate::dialog::clear(frame, rect);
         // what the last row says can be pressed
         let of = spots::name_of((&f.title, &f.summary));
+        debug_assert_eq!(Some(of), self.id());
         let last = |x: usize, width: usize, code| {
             let at = Rect {
                 x: rect.x.saturating_add(1 + x as u16),

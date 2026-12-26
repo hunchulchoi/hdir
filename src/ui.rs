@@ -572,7 +572,6 @@ fn row_text(e: &Entry, selected: bool, favorite: bool, width: usize, icons: bool
     format!("{} {:>8}", fit_width(&name, width - 9), right)
 }
 
-/// The Dev box of panel `i`; `side` numbers it when it is shown alone.
 /// A slot of the key bar, `x` cells into its row.
 fn note_slot(row: Rect, x: usize, width: usize, (key, label): &(String, String)) {
     if !key.is_empty() && !label.is_empty() {
@@ -591,6 +590,7 @@ fn note_panel(area: Rect, list: Rect, side: usize, first: usize) {
     spots::note(list, Spot::Rows { side, first });
 }
 
+/// The Dev box of panel `i`; `side` numbers it when it is shown alone.
 fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option<&str>) {
     let (panel, theme) = (view.panels[i], view.panel_themes[i]);
     let (active, assoc, icons) = (view.active == i, view.assoc, view.icons);

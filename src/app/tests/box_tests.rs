@@ -282,6 +282,17 @@ fn the_question_is_answered_with_the_mouse_as_well() {
         };
         assert!(!press(&mut app), "it has just come");
         super::job_window::advance(500);
+        // (the question's own wait is longer here: nothing is left chosen)
+        app.ask_guard = Duration::from_millis(700);
+        press(&mut app);
+        assert_eq!(seen.ended.load(Ordering::SeqCst), 0, "{button}");
+        let ask = app.box_ask().expect("still asked");
+        assert!(
+            matches!(ask, Dialog::Choice { selected: 1, .. }),
+            "{button}"
+        );
+        app.ask_guard = Duration::ZERO;
+        super::job_window::advance(500);
         assert!(press(&mut app));
         assert_eq!(seen.ended.load(Ordering::SeqCst), ended, "{button}");
         let shown = draw_text(&mut app, 80, 24);

@@ -543,13 +543,23 @@ impl App {
         let Some((index, of)) = self.button_pressed(event) else {
             return false;
         };
-        let ask = self.work_box.as_mut().and_then(|b| b.ask.as_mut());
-        let chosen = ask.is_some_and(|(dialog, _)| dialog.choose(index, of));
-        if chosen {
-            self.last_input = Some((self.mono)());
-            self.box_key(&KeyEvent::from(KeyCode::Enter));
+        let before = self.box_ask().and_then(|d| d.choose(index, of));
+        let Some(before) = before else {
+            return false;
+        };
+        self.last_input = Some((self.mono)());
+        self.box_key(&KeyEvent::from(KeyCode::Enter));
+        // (still there: it was too early, and the button does not stay chosen)
+        if let Some(dialog) = self.box_ask() {
+            dialog.choose(before, of);
         }
-        chosen
+        true
+    }
+
+    /// The box's own question.
+    pub(super) fn box_ask(&mut self) -> Option<&mut Dialog> {
+        let ask = self.work_box.as_mut()?.ask.as_mut()?;
+        Some(&mut ask.0)
     }
 
     fn box_key(&mut self, key: &KeyEvent) {

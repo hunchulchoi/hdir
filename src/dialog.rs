@@ -315,15 +315,34 @@ impl Dialog {
     }
 
     /// Button `index` of question `of` was pressed: it is chosen, and an Enter
-    /// is to follow. False when this is not that question.
-    pub(crate) fn choose(&mut self, index: usize, of: u64) -> bool {
+    /// is to follow. Gives the one chosen before; `None` when this is not that
+    /// question.
+    pub(crate) fn choose(&mut self, index: usize, of: u64) -> Option<usize> {
         let same = self.id() == of;
         match self {
-            Dialog::Choice { selected, .. } if same => {
-                *selected = index;
-                true
-            }
-            _ => false,
+            Dialog::Choice { selected, .. } if same => Some(std::mem::replace(selected, index)),
+            _ => None,
+        }
+    }
+
+    /// The Enter for button 0 of question `of` was passed over: that button
+    /// does not stay chosen for the next one. Back to `before`, in a red
+    /// question to Cancel.
+    pub(crate) fn refused(&mut self, before: usize, of: u64) {
+        let same = self.id() == of && self.waits();
+        if let Dialog::Choice {
+            selected,
+            danger,
+            options,
+            ..
+        } = self
+            && same
+            && *selected == 0
+        {
+            *selected = match danger {
+                true => options.len().saturating_sub(1),
+                false => before,
+            };
         }
     }
 
@@ -1329,6 +1348,7 @@ fn note_answers(dialog: &Dialog, lines: &[Line], area: Rect) {
         Dialog::Choice { options, .. } => {
             let mut left = options.len();
             for (y, line) in lines.iter().enumerate().rev() {
+                let before = left;
                 let mut end = line.width();
                 for span in line.spans.iter().rev() {
                     let x = end - span.width();
@@ -1338,6 +1358,10 @@ fn note_answers(dialog: &Dialog, lines: &[Line], area: Rect) {
                         left = index;
                     }
                     end = x;
+                }
+                // (the text above may read alike)
+                if left == before && left < options.len() {
+                    break;
                 }
             }
         }

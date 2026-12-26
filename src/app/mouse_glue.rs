@@ -38,30 +38,41 @@ impl App {
             Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
             Some((Spot::Side(side), _)) => (*side, None),
             Some((Spot::Bar(text), _)) if left && self.files_take_presses() => {
-                let Some(key) = crate::key_hints::bar_key(text, event.modifiers) else {
+                // (after a tapped Ctrl or Alt the bar shows what goes with it)
+                let held = event.modifiers | self.hints.bar_mods();
+                let Some(key) = crate::key_hints::bar_key(text, held) else {
                     return false;
                 };
-                self.handle_key(key);
+                self.press_key(key);
                 return true;
             }
             // (another window may have come since the picture was drawn)
             Some((&Spot::Key { code, of }, _)) if left && settled() => {
-                let other = self.dialog.as_ref().is_some_and(|(d, _)| d.id() != of);
-                if other && !self.fail_box_visible() {
-                    return false;
+                let there = if self.fail_box_visible() {
+                    self.fail_box.id() == Some(of)
+                } else if let Some((dialog, _)) = &self.dialog {
+                    dialog.id() == of
+                } else {
+                    self.leader.is_some()
+                };
+                if there {
+                    self.press_key(KeyEvent::from(code));
                 }
-                self.handle_key(KeyEvent::from(code));
-                return true;
+                return there;
             }
             Some((Spot::Button { .. }, _)) => {
                 let Some((index, of)) = self.button_pressed(&event) else {
                     return false;
                 };
-                let chosen = (self.dialog.as_mut()).is_some_and(|(d, _)| d.choose(index, of));
-                if chosen {
-                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                let before = (self.dialog.as_mut()).and_then(|(d, _)| d.choose(index, of));
+                let Some(before) = before else {
+                    return false;
+                };
+                self.press_key(KeyEvent::from(KeyCode::Enter));
+                if let Some((dialog, _)) = &mut self.dialog {
+                    dialog.refused(before, of);
                 }
-                return chosen;
+                return true;
             }
             Some((&Spot::Item { index, of }, _)) if left && settled() => {
                 let open = self.menu.as_mut().map(|m| &mut m.menu);
@@ -69,7 +80,7 @@ impl App {
                     return false;
                 };
                 menu.cursor = index;
-                self.handle_key(KeyEvent::from(KeyCode::Enter));
+                self.press_key(KeyEvent::from(KeyCode::Enter));
                 return true;
             }
             _ => return false,
@@ -110,6 +121,18 @@ impl App {
         self.sync_filter();
         self.sync_leader();
         true
+    }
+
+    /// What was pressed is `key`. The picture is of the time before it: what
+    /// comes now is new, also where it looks the same.
+    fn press_key(&mut self, key: KeyEvent) {
+        self.forget_places();
+        self.handle_key(key);
+    }
+
+    /// Nothing can be pressed until the next picture, and then all of it is new.
+    pub(super) fn forget_places(&mut self) {
+        self.mouse.spots = Spots::default();
     }
 
     /// The button of a question that was pressed, and which question's.

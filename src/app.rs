@@ -7068,6 +7068,14 @@ impl App {
                 if key.kind != KeyEventKind::Release
                     || matches!(key.code, KeyCode::Modifier(_)) =>
             {
+                // (the next question may look the same: it is another one)
+                let moves = matches!(
+                    key.code,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab
+                );
+                if self.dialog.is_some() && !moves {
+                    self.forget_places();
+                }
                 self.handle_key(key);
                 true
             }

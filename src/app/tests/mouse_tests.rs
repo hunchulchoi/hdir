@@ -161,7 +161,7 @@ fn the_wheel_moves_the_list_under_the_pointer_and_no_more_than_it_must_the_curso
 #[test]
 fn what_lies_under_another_window_is_not_pressed() {
     use KeyCode::{Char, F};
-    let opens: [&[KeyCode]; 12] = [
+    let opens: [&[KeyCode]; 15] = [
         &[Char('\\')],
         &[F(1)],
         &[F(3)],
@@ -174,12 +174,21 @@ fn what_lies_under_another_window_is_not_pressed() {
         &[Char('\\'), Char('x')],
         &[Char('\\'), Char('p')],
         &[Char('\\'), Char('i')],
+        // (not keys: these are opened below)
+        &[Char('실')],
+        &[Char('속')],
+        &[Char('질')],
     ];
     for keys in opens {
         let (_t, mut app) = two_folders();
         app.panels[0].cursor = 3;
         for key in keys {
-            press(&mut app, *key);
+            match key {
+                Char('실') => app.tell_failure(Failure::new("안 됨", "까닭", Vec::new())),
+                Char('속') => press_mods(&mut app, Char('i'), KeyModifiers::ALT),
+                Char('질') => ask(&mut app, "하나"),
+                key => press(&mut app, *key),
+            }
             draw_app(&mut app, W, H);
         }
         for col in [LEFT, RIGHT] {
@@ -383,33 +392,121 @@ fn the_key_bar_is_not_pressed_under_a_question() {
     assert!(app.dialog.is_some() && app.running);
 }
 
+/// `click` on the picture that is there: nothing is drawn before it.
+fn click_unseen(app: &mut App, (col, row): (u16, u16)) -> bool {
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+}
+
+fn ask(app: &mut App, text: &str) {
+    let buttons = vec!["예".to_string(), "아니오".to_string()];
+    let dialog = Dialog::choice("같음", vec![text.to_string()], buttons);
+    app.dialog = Some((dialog, PendingAction::Notice));
+}
+
 /// The question on the screen is gone and another one is there, not drawn yet.
 #[test]
 fn a_press_answers_only_the_question_that_is_drawn() {
     let (_t, mut app) = two_folders();
-    let ask = |app: &mut App, text: &str| {
-        let buttons = vec!["예".to_string(), "아니오".to_string()];
-        let dialog = Dialog::choice("같음", vec![text.to_string()], buttons);
-        app.dialog = Some((dialog, PendingAction::Notice));
-    };
     ask(&mut app, "하나");
-    let (col, row) = find(&mut app, "[ 예 ]");
+    let at = find(&mut app, "[ 예 ]");
     advance(1000);
     ask(&mut app, "둘째");
-    let left = MouseEventKind::Down(MouseButton::Left);
-    let press = |app: &mut App| {
-        app.handle_event(Event::Mouse(MouseEvent {
-            kind: left,
-            column: col,
-            row,
-            modifiers: KeyModifiers::NONE,
-        }))
-    };
-    press(&mut app);
+    assert!(!click_unseen(&mut app, at));
     assert!(app.dialog.is_some());
-    ask(&mut app, "하나");
-    press(&mut app);
-    assert!(app.dialog.is_none());
+    // with none open the press is not an Enter for the files
+    app.dialog = Some((
+        Dialog::confirm("t", vec!["m".into()]),
+        PendingAction::Notice,
+    ));
+    let at = find(&mut app, "Enter: Yes");
+    advance(1000);
+    app.dialog = None;
+    app.panels[0].cursor = 1;
+    let cwd = app.panels[0].cwd.clone();
+    assert!(!click_unseen(&mut app, at));
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, cwd);
+    // nor a letter of a menu that has closed
+    press(&mut app, KeyCode::Char('\\'));
+    let at = find(&mut app, "도구");
+    advance(1000);
+    app.leader = None;
+    assert!(!click_unseen(&mut app, at));
+}
+
+/// The same question again is a new one, whether it was answered with a key
+/// or with the mouse.
+#[test]
+fn a_question_that_comes_again_waits_as_well() {
+    let (_t, mut app) = two_folders();
+    for by_key in [true, false] {
+        ask(&mut app, "하나");
+        let at = find(&mut app, "[ 예 ]");
+        advance(1000);
+        if by_key {
+            app.handle_event(Event::Key(KeyEvent::from(KeyCode::Enter)));
+        } else {
+            click_unseen(&mut app, at);
+        }
+        assert!(app.dialog.is_none());
+        ask(&mut app, "하나");
+        assert!(!click_unseen(&mut app, at), "not drawn yet");
+        assert!(!click(&mut app, at.0, at.1), "it has just come");
+        assert!(app.dialog.is_some());
+        advance(500);
+        click(&mut app, at.0, at.1);
+        assert!(app.dialog.is_none());
+    }
+}
+
+/// A button that could not be taken yet does not stay chosen: the next Enter
+/// would take it.
+#[test]
+fn a_button_that_is_refused_is_not_left_chosen() {
+    let (t, mut app) = two_folders();
+    app.panels[0].cursor = 3;
+    press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+    assert!(
+        !app.perm_ready(),
+        "what is to be deleted is looked at first"
+    );
+    click_on(&mut app, "[ 삭제 ]");
+    let Some((Dialog::Choice { selected, .. }, _)) = &app.dialog else {
+        panic!("{:?}", app.status);
+    };
+    assert_eq!(*selected, 1);
+    assert!(t.path().join("f.txt").exists());
+}
+
+/// A line of the text that reads like a button is none.
+#[test]
+fn a_text_like_a_button_is_not_one() {
+    let (_t, mut app) = two_folders();
+    ask(&mut app, "[ 예 ]");
+    let (col, row) = find(&mut app, "[ 예 ]");
+    advance(1000);
+    assert!(!click(&mut app, col + 1, row));
+    assert!(app.dialog.is_some());
+}
+
+/// The key bar shows what goes with a modifier that was tapped: that is what
+/// its slots do.
+#[test]
+fn a_slot_does_what_is_written_on_it_after_a_tapped_modifier() {
+    let (_t, mut app) = two_folders();
+    app.hints.show_sticky(crate::key_hints::Mod::Alt);
+    let (col, row) = find(&mut app, "7");
+    assert_eq!(row, 0);
+    click(&mut app, col, row);
+    let (_t, mut other) = two_folders();
+    press_mods(&mut other, KeyCode::F(7), KeyModifiers::ALT);
+    assert!(app.dialog.is_some());
+    assert_eq!(dialog_title(&app), dialog_title(&other));
 }
 
 /// What stands in the other panel's place covers that panel.
