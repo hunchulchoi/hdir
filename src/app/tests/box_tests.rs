@@ -763,3 +763,35 @@ fn the_wheel_looks_back_and_a_key_ends_that() {
     super::mouse::wheel(&mut app, 40, 10, false);
     assert_eq!(seen.take_sent(), "");
 }
+
+#[test]
+fn text_in_the_box_is_chosen_and_copied() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    app.clip_env.ssh = true;
+    let seen = command(&mut app, &starts, "make");
+    seen.says("one two\r\nthree\r\n");
+    draw_text(&mut app, 80, 24);
+    let mut mouse = |kind, column, row| {
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        draw_text(&mut app, 80, 24);
+    };
+    mouse(MouseEventKind::Down(MouseButton::Left), 4, 0);
+    // (the line below the program's screen is not of it)
+    mouse(MouseEventKind::Drag(MouseButton::Left), 1, 1);
+    mouse(MouseEventKind::Up(MouseButton::Left), 1, 1);
+    assert_eq!(app.chosen_text(), Some("two\nth"));
+    assert!(app.copy_chosen());
+    let plain = crate::clipboard::Wrap::Plain;
+    let want = crate::clipboard::emit(b"two\nth", plain).unwrap();
+    assert_eq!(app.osc_out.back(), Some(&want));
+    assert_eq!(seen.take_sent(), "", "the program gets nothing of it");
+    // a key is for the program, and ends it
+    types(&mut app, "y");
+    assert_eq!(seen.take_sent(), "y");
+    assert!(!app.copy_chosen());
+}

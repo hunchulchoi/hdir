@@ -7059,6 +7059,15 @@ impl App {
 
     /// Handle a terminal event; returns true when the screen needs a redraw.
     pub fn handle_event(&mut self, event: Event) -> bool {
+        let ended = self.ends_choice(&event);
+        let changed = match self.drags(&event) {
+            Some(changed) => changed,
+            None => self.take_event(event),
+        };
+        ended | changed
+    }
+
+    fn take_event(&mut self, event: Event) -> bool {
         if let Some(changed) = self.box_event(&event) {
             return changed;
         }
@@ -18259,6 +18268,7 @@ impl App {
         // (what another picture on this thread noted is not of this one)
         crate::spots::take();
         self.draw_all(frame);
+        self.draw_chosen(frame);
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.mouse.moved = false;
@@ -53563,6 +53573,8 @@ mod tests {
     mod mouse;
     #[path = "subshell_tests.rs"]
     mod open_shell_here;
+    #[path = "select_tests.rs"]
+    mod select;
     #[path = "server_tests.rs"]
     mod server_list;
     #[path = "single_panel_tests.rs"]

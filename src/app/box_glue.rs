@@ -824,6 +824,13 @@ impl App {
     }
 
     /// The box has the whole screen.
+    /// As `shell_wraps`, for the box.
+    pub(super) fn box_wraps(&self, all: Rect, area: Rect) -> Option<Vec<bool>> {
+        let b = self.work_box.as_ref()?;
+        let rows = Some(program_area(all)).filter(|r| *r == area)?.height;
+        Some(b.on_screen(|s| (0..rows).map(|row| s.wraps(row)).collect()))
+    }
+
     pub(super) fn draw_box(&mut self, frame: &mut Frame) {
         let theme = self.theme.clone();
         let Some(b) = self.work_box.as_mut() else {
@@ -843,6 +850,7 @@ impl App {
             }
         }
         b.seen = true;
+        crate::spots::note(inner, crate::spots::Spot::Turns);
         let t = crate::i18n::t;
         let said = match &b.stage {
             Stage::Between => t("시작하는 중…", "Starting…").to_string(),

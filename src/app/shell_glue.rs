@@ -784,6 +784,15 @@ impl App {
         }
     }
 
+    /// The rows of the shell's screen whose line goes on in the next one, if
+    /// it is drawn in `area` of a screen `all`.
+    pub(super) fn shell_wraps(&self, all: Rect, area: Rect) -> Option<Vec<bool>> {
+        let place = self.shell_place(all).filter(|p| p.inner() == area)?;
+        let rows = 0..place.inner().height;
+        let p = self.shell_pane.as_ref()?;
+        p.on_screen(|s| rows.map(|row| s.wraps(row)).collect())
+    }
+
     /// The wheel moves in earlier output; the next key typed ends that.
     pub(super) fn shell_turns(&mut self, down: bool) -> bool {
         let Some(p) = self.shell_pane.as_ref() else {
@@ -1340,6 +1349,8 @@ impl App {
         if let Place::Full(all) = place {
             crate::spots::note(all, crate::spots::Spot::Beside);
         }
+        // (its text, without the frame)
+        crate::spots::note(inner, crate::spots::Spot::Beside);
         let size = (inner.height, inner.width);
         if size != p.size {
             p.size = size;

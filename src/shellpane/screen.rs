@@ -300,6 +300,11 @@ impl Screen {
         self.parser.screen().application_cursor()
     }
 
+    /// Whether the line in this row goes on in the next one.
+    pub fn wraps(&self, row: u16) -> bool {
+        self.parser.screen().row_wrapped(row)
+    }
+
     /// Whether a paste is sent in brackets.
     pub fn bracketed_paste(&self) -> bool {
         self.parser.screen().bracketed_paste()

@@ -155,6 +155,7 @@ pub mod rsync;
 pub mod screen;
 pub mod search;
 pub mod search_view;
+mod select;
 pub mod server_form;
 pub mod servers;
 pub mod services;
