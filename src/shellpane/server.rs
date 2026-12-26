@@ -1,0 +1,236 @@
+//! The shell on a server (HDIR-406): `ssh` runs on the local terminal, and
+//! what only the server knows, whether a program stands in front of the shell
+//! and which folder it is in, is asked over the same connection beside it.
+//!
+//! The shell's process number comes with its first output ([`report_script`]).
+//! It is asked about once things are quiet after something that may have
+//! started or ended a program, never while plain text is typed.
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::pty::{Front, Pty};
+use super::screen::{Report, Screen};
+
+/// Output has to be over for this long: a command that is quick is done.
+const QUIET: Duration = Duration::from_millis(250);
+/// The least time between two questions while a program runs and writes, at
+/// first and at most (it doubles).
+const AGAIN: Duration = Duration::from_secs(1);
+const AGAIN_AT_MOST: Duration = Duration::from_secs(16);
+
+/// For the shell that becomes the user's: tells hdir its process number and
+/// which shell it will be. Before anything else is written, so that no other
+/// program can say it first.
+pub fn report_script() -> &'static [u8] {
+    b"printf '\\033]7337;hdir;%s;%s\\007' \"$$\" \"${SHELL:-/bin/sh}\"; "
+}
+
+/// The question about the shell `pid`: a line with its process group and the
+/// one in front on its terminal, then its folder.
+pub fn question(pid: u32) -> Vec<u8> {
+    // (the name in `stat` may hold spaces and brackets: behind the last one)
+    format!(
+        "p={pid}; if [ -r /proc/$p/stat ]; then s=$(cat /proc/$p/stat); set -- ${{s##*)}}; \
+         echo \"$3 $6\"; readlink /proc/$p/cwd; \
+         else ps -o pgid= -o tpgid= -p $p; \
+         lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi"
+    )
+    .into_bytes()
+}
+
+/// What the server says of the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// A program is in front of it.
+    pub program: bool,
+    pub folder: Option<PathBuf>,
+}
+
+/// Reads the answer to [`question`].
+pub fn parse_answer(out: &[u8]) -> Option<Answer> {
+    let end = out.iter().position(|&b| b == b'\n')?;
+    let mut numbers = std::str::from_utf8(&out[..end]).ok()?.split_whitespace();
+    let mut number = || numbers.next()?.parse::<i64>().ok().filter(|n| *n > 0);
+    let (own, front) = (number()?, number()?);
+    // (a folder's name may hold a newline: only the last one is not its own)
+    let folder = &out[end + 1..];
+    let folder = folder.strip_suffix(b"\n").unwrap_or(folder);
+    let known = folder.starts_with(b"/") && !folder.ends_with(b" (deleted)");
+    Some(Answer {
+        program: own != front,
+        folder: known.then(|| PathBuf::from(crate::platform::os_from_bytes(folder.to_vec()))),
+    })
+}
+
+/// Can `bytes`, typed at a prompt, start no program? Text, Backspace, Tab and
+/// the arrows that move in the line.
+fn starts_nothing(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b, b'[' | b'O', b'A'..=b'D' | b'F' | b'H'] => true,
+        _ => bytes.iter().all(|&b| b >= b' ' || b == b'\t'),
+    }
+}
+
+/// Asks the server; runs on a thread of its own.
+pub type Ask = dyn Fn(u32) -> Option<Answer> + Send + Sync;
+
+pub struct ServerPty {
+    inner: Box<dyn Pty>,
+    ask: Arc<Ask>,
+    clock: fn() -> Instant,
+    report: Option<Report>,
+    answer: Option<Answer>,
+    /// Something happened that the answer does not know of.
+    stale: bool,
+    /// When the last of it did.
+    since: Instant,
+    /// The question that is out, and whether something happened after it.
+    asked: Option<(Receiver<Option<Answer>>, bool)>,
+    /// Not before.
+    next: Instant,
+    again: Duration,
+}
+
+impl ServerPty {
+    pub fn new(inner: Box<dyn Pty>, ask: Arc<Ask>, clock: fn() -> Instant) -> ServerPty {
+        let now = clock();
+        ServerPty {
+            inner,
+            ask,
+            clock,
+            report: None,
+            answer: None,
+            stale: true,
+            since: now,
+            asked: None,
+            next: now,
+            again: AGAIN,
+        }
+    }
+
+    fn happened(&mut self) {
+        self.stale = true;
+        self.since = (self.clock)();
+        if let Some((_, after)) = &mut self.asked {
+            *after = true;
+        }
+    }
+
+    /// Take an answer that came, and ask when it is time to.
+    fn poll(&mut self) {
+        let now = (self.clock)();
+        if self.report.is_none() {
+            let screen = self.inner.screen();
+            let screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+            self.report = screen.report().cloned();
+        }
+        if let Some((rx, after)) = &self.asked {
+            let answer = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+                Ok(answer) => answer,
+            };
+            self.stale = *after || answer.is_none();
+            self.asked = None;
+            let waits = answer.as_ref().is_none_or(|a| a.program);
+            self.answer = answer;
+            self.next = now + self.again;
+            self.again = if waits {
+                (self.again * 2).min(AGAIN_AT_MOST)
+            } else {
+                AGAIN
+            };
+        }
+        let quiet = now.saturating_duration_since(self.since) >= QUIET;
+        if self.stale && quiet && now >= self.next {
+            self.put_question();
+        }
+    }
+
+    fn put_question(&mut self) {
+        let Some(pid) = self.report.as_ref().map(|r| r.pid) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let ask = Arc::clone(&self.ask);
+        let started = std::thread::Builder::new()
+            .name("shell-ask".into())
+            .spawn(move || drop(tx.send(ask(pid))));
+        if started.is_ok() {
+            self.asked = Some((rx, false));
+        }
+    }
+}
+
+impl Pty for ServerPty {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        let taken = self.inner.send(bytes);
+        let at_prompt = !self.stale && self.answer.as_ref().is_some_and(|a| !a.program);
+        if taken && !(at_prompt && starts_nothing(bytes)) {
+            self.happened();
+            self.again = AGAIN;
+        }
+        taken
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.inner.resize(rows, cols);
+    }
+
+    fn screen(&self) -> Arc<Mutex<Screen>> {
+        self.inner.screen()
+    }
+
+    fn take_changed(&mut self) -> bool {
+        let changed = self.inner.take_changed();
+        // (at the prompt it is the echo of what is typed)
+        let at_prompt = !self.stale && self.answer.as_ref().is_some_and(|a| !a.program);
+        if changed && !at_prompt {
+            self.happened();
+        }
+        self.poll();
+        changed
+    }
+
+    fn front(&self) -> Front {
+        match &self.answer {
+            Some(a) if !self.stale && a.program => Front::Program,
+            Some(_) if !self.stale => Front::Shell,
+            _ => Front::Unknown,
+        }
+    }
+
+    fn look(&mut self) {
+        if self.stale {
+            self.next = (self.clock)();
+        }
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        self.answer.as_ref().filter(|_| !self.stale)?.folder.clone()
+    }
+
+    fn program(&self) -> Option<&OsStr> {
+        self.report.as_ref().map(|r| r.shell.as_os_str())
+    }
+
+    fn ended(&mut self) -> Option<u32> {
+        self.inner.ended()
+    }
+
+    fn end(&mut self) {
+        self.inner.end();
+    }
+
+    fn finish(&mut self) {
+        self.inner.finish();
+    }
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

@@ -105,6 +105,16 @@ pub fn signal_targets(
     targets
 }
 
+/// What stands in front on the shell's terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Front {
+    /// The shell itself, at its prompt.
+    Shell,
+    Program,
+    /// It was not asked yet, or cannot be.
+    Unknown,
+}
+
 /// What the app needs of the shell; tests of the app give it a fake.
 pub trait Pty: Send {
     /// Queues bytes for the program, without waiting. `false`: the queue is
@@ -113,10 +123,16 @@ pub trait Pty: Send {
     fn resize(&mut self, rows: u16, cols: u16);
     fn screen(&self) -> Arc<Mutex<Screen>>;
     /// Whether output arrived since the last call.
-    fn take_changed(&self) -> bool;
-    /// Whether something runs in front of the shell. Always `false` on
-    /// Windows for now.
-    fn busy(&self) -> bool;
+    fn take_changed(&mut self) -> bool;
+    /// What stands in front. Always the shell on Windows for now.
+    fn front(&self) -> Front;
+    /// The user wants something that depends on [`Pty::front`] or
+    /// [`Pty::folder`]: where that is unknown it is asked now.
+    fn look(&mut self) {}
+    /// Which shell it is, where only the shell itself could tell.
+    fn program(&self) -> Option<&OsStr> {
+        None
+    }
     /// The folder the shell itself is in now, where the system tells.
     fn folder(&self) -> Option<PathBuf>;
     /// The exit code, once the shell has ended. Does not wait.
@@ -443,21 +459,22 @@ impl Pty for LocalPty {
         self.screen.clone()
     }
 
-    fn take_changed(&self) -> bool {
+    fn take_changed(&mut self) -> bool {
         self.changed.swap(false, Ordering::AcqRel)
     }
 
-    fn busy(&self) -> bool {
+    fn front(&self) -> Front {
         #[cfg(unix)]
-        {
-            lock(&self.shell).poll().is_none()
-                && self
-                    .foreground()
-                    .is_some_and(|group| Some(group) != self.pid.map(|p| p as i32))
-        }
+        let program = lock(&self.shell).poll().is_none()
+            && self
+                .foreground()
+                .is_some_and(|group| Some(group) != self.pid.map(|p| p as i32));
         #[cfg(not(unix))]
-        {
-            false
+        let program = false;
+        if program {
+            Front::Program
+        } else {
+            Front::Shell
         }
     }
 
@@ -847,7 +864,7 @@ mod tests {
             });
             let pid = pid.unwrap();
             rescue.0.push((pid, marker.into()));
-            until("the job in front", || pty.busy());
+            until("the job in front", || pty.front() == Front::Program);
             (shell, pid)
         }
 
@@ -858,7 +875,7 @@ mod tests {
 
         #[test]
         fn output_arrives_and_is_marked_as_changed() {
-            let sh = start(&["-c", "echo one$((1+1)); exec sleep 30"]);
+            let mut sh = start(&["-c", "echo one$((1+1)); exec sleep 30"]);
             see(&sh.pty, "one2");
             // (marked a moment after it is on the screen)
             until("the mark", || sh.pty.take_changed());
@@ -993,11 +1010,11 @@ mod tests {
         fn busy_while_a_program_runs_in_front_and_not_after() {
             let mut sh = start(&["-i"]);
             see(&sh.pty, "$ ");
-            assert!(!sh.pty.busy());
+            assert!(sh.pty.front() == Front::Shell);
             type_in(&mut sh.pty, "sleep 30\r");
-            until("busy", || sh.pty.busy());
+            until("busy", || sh.pty.front() == Front::Program);
             type_in(&mut sh.pty, "\x03");
-            until("not busy", || !sh.pty.busy());
+            until("not busy", || sh.pty.front() == Front::Shell);
         }
 
         #[test]
@@ -1007,7 +1024,7 @@ mod tests {
             sh.pty.end();
             gone(shell, job);
             until("the exit code", || sh.pty.ended().is_some());
-            assert!(!sh.pty.busy());
+            assert!(sh.pty.front() == Front::Shell);
             assert!(!sh.pty.send(b"x"), "nothing is taken after the end");
         }
 
@@ -1063,7 +1080,7 @@ mod tests {
             type_in(&mut sh.pty, "exit 7\r");
             until("the end", || sh.pty.ended().is_some());
             assert_eq!(sh.pty.ended(), Some(7));
-            assert!(!sh.pty.busy());
+            assert!(sh.pty.front() == Front::Shell);
         }
     }
 }

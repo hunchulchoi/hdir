@@ -4,34 +4,41 @@
 use super::job_window::{advance, fake_mono};
 use super::*;
 use crate::i18n::{Lang, with_lang};
-use crate::shellpane::pty::Pty;
+use crate::shellpane::pty::{Front, Pty};
 use crate::shellpane::screen::Screen;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// What the stand-in was given and what it says; shared with the test.
-struct Seen {
+pub(super) struct Seen {
     sent: Mutex<Vec<u8>>,
     sizes: Mutex<Vec<(u16, u16)>>,
     screen: Arc<Mutex<Screen>>,
     changed: AtomicBool,
-    busy: AtomicBool,
+    pub(super) busy: AtomicBool,
+    /// A server's shell nothing is known of, and how often it was asked.
+    pub(super) unknown: AtomicBool,
+    pub(super) looked: AtomicUsize,
+    pub(super) program: std::sync::OnceLock<OsString>,
     /// The exit code plus one; 0 = it runs.
     code: AtomicU32,
-    ended: AtomicUsize,
-    finished: AtomicUsize,
+    pub(super) ended: AtomicUsize,
+    pub(super) finished: AtomicUsize,
     full: AtomicBool,
     /// The folder the shell is in.
-    folder: Mutex<Option<PathBuf>>,
+    pub(super) folder: Mutex<Option<PathBuf>>,
 }
 
 impl Seen {
-    fn new() -> Arc<Seen> {
+    pub(super) fn new() -> Arc<Seen> {
         Arc::new(Seen {
             sent: Mutex::default(),
             sizes: Mutex::default(),
             screen: Arc::new(Mutex::new(Screen::new(10, 40))),
             changed: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            unknown: AtomicBool::new(false),
+            looked: AtomicUsize::new(0),
+            program: std::sync::OnceLock::new(),
             code: AtomicU32::new(0),
             ended: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
@@ -41,16 +48,16 @@ impl Seen {
     }
 
     /// The program writes this.
-    fn says(&self, text: &str) {
+    pub(super) fn says(&self, text: &str) {
         self.screen.lock().unwrap().process(text.as_bytes());
         self.changed.store(true, Ordering::SeqCst);
     }
 
-    fn take_sent(&self) -> String {
+    pub(super) fn take_sent(&self) -> String {
         String::from_utf8(std::mem::take(&mut *self.sent.lock().unwrap())).unwrap()
     }
 
-    fn exits(&self, code: u32) {
+    pub(super) fn exits(&self, code: u32) {
         self.code.store(code + 1, Ordering::SeqCst);
     }
 }
@@ -58,7 +65,7 @@ impl Seen {
 /// On screen wherever the file panel is.
 const FILES: &str = "[ UpDir ]";
 
-struct Fake(Arc<Seen>);
+pub(super) struct Fake(pub(super) Arc<Seen>);
 
 impl Pty for Fake {
     fn send(&mut self, bytes: &[u8]) -> bool {
@@ -75,11 +82,23 @@ impl Pty for Fake {
     fn screen(&self) -> Arc<Mutex<Screen>> {
         Arc::clone(&self.0.screen)
     }
-    fn take_changed(&self) -> bool {
+    fn take_changed(&mut self) -> bool {
         self.0.changed.swap(false, Ordering::SeqCst)
     }
-    fn busy(&self) -> bool {
-        self.0.busy.load(Ordering::SeqCst)
+    fn look(&mut self) {
+        self.0.looked.fetch_add(1, Ordering::SeqCst);
+    }
+    fn program(&self) -> Option<&OsStr> {
+        self.0.program.get().map(OsString::as_os_str)
+    }
+    fn front(&self) -> Front {
+        if self.0.unknown.load(Ordering::SeqCst) {
+            Front::Unknown
+        } else if self.0.busy.load(Ordering::SeqCst) {
+            Front::Program
+        } else {
+            Front::Shell
+        }
     }
     fn folder(&self) -> Option<PathBuf> {
         self.0.folder.lock().unwrap().clone()
@@ -127,7 +146,7 @@ fn open(app: &mut App) {
     until(app, |a| a.shell_pane_is_live());
 }
 
-fn until(app: &mut App, ok: impl Fn(&App) -> bool) {
+pub(super) fn until(app: &mut App, ok: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !ok(app) {
         assert!(start.elapsed().as_secs() < 30, "it did not come to that");
@@ -136,7 +155,7 @@ fn until(app: &mut App, ok: impl Fn(&App) -> bool) {
     }
 }
 
-fn keys(app: &mut App, text: &str) {
+pub(super) fn keys(app: &mut App, text: &str) {
     for c in text.chars() {
         press(app, KeyCode::Char(c));
     }

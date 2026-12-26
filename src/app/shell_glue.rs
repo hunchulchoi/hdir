@@ -1,11 +1,15 @@
 //! The shell in a panel's place (HDIR-401, `docs/shell.md`): opening it, going
 //! to it and hiding it, which keys are its own, where it is drawn, and its
 //! end. The program and what it shows are `shellpane`.
+//!
+//! There is one for this computer and one for each server (HDIR-406). One of
+//! them has the place, the others go on behind it.
 
 use super::*;
 use crate::shellpane::keys;
-use crate::shellpane::pty::{self, Pty};
+use crate::shellpane::pty::{self, Front, Pty};
 use crate::shellpane::screen::Screen;
+use crate::shellpane::server::{self, ServerPty};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -24,6 +28,8 @@ const ENDING: Duration = Duration::from_secs(3);
 /// How long the shell is left alone after output before its folder is asked
 /// for: a prompt is there by then.
 const SETTLED: Duration = Duration::from_millis(150);
+/// How long a command waits for the server to say what its shell does.
+const WISH: Duration = Duration::from_secs(6);
 /// Output is drawn at most this often: a flood of it is not read slower.
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -31,6 +37,8 @@ const FRAME: Duration = Duration::from_millis(16);
 pub(super) struct Start {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
+    /// Where `argv` opens a shell, if not on this computer.
+    pub server: Option<Arc<RemoteSession>>,
     pub set: Vec<(OsString, OsString)>,
     pub remove: Vec<OsString>,
     pub rows: u16,
@@ -45,12 +53,23 @@ pub(super) fn starter() -> Arc<Starter> {
     if cfg!(test) {
         return Arc::new(|_| Err("no shell in tests".into()));
     }
-    Arc::new(
-        |s| match pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols) {
-            Ok(pty) => Ok(Box::new(pty) as Box<dyn Pty>),
-            Err(e) => Err(format!("{e:#}")),
-        },
-    )
+    Arc::new(|s| {
+        let pty = pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols);
+        let pty = Box::new(pty.map_err(|e| format!("{e:#}"))?);
+        let Some(session) = s.server else {
+            return Ok(pty);
+        };
+        let ask = move |pid| {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let out = session.exec_cancellable_quiet(&server::question(pid), &never);
+            server::parse_answer(&out.ok()?.stdout)
+        };
+        Ok(Box::new(ServerPty::new(pty, Arc::new(ask), Instant::now)))
+    })
+}
+
+fn same_server(a: &RemoteSession, b: &RemoteSession) -> bool {
+    a.target.host == b.target.host && a.target.port == b.target.port
 }
 
 enum Stage {
@@ -64,7 +83,9 @@ enum Stage {
 
 pub(super) struct ShellPane {
     stage: Stage,
-    /// The program's name, for the title.
+    /// The server it is on.
+    server: Option<Arc<RemoteSession>>,
+    /// The program's name, for the title; that of the server for one there.
     name: String,
     shown: bool,
     /// The keys go to it (as long as it is shown).
@@ -78,6 +99,11 @@ pub(super) struct ShellPane {
     /// Something was typed since the files last had the keys: the lists may
     /// have changed.
     typed: bool,
+    /// Something was typed since it began.
+    used: bool,
+    /// A letter of the menu that waits for the server's word on the shell,
+    /// and since when.
+    wish: Option<(char, Instant)>,
     /// There may be text on the prompt that no Enter has ended yet.
     line: bool,
     /// The folder it was last seen in, to tell a `cd` by; `None` until it
@@ -93,6 +119,45 @@ pub(super) struct ShellPane {
 }
 
 impl ShellPane {
+    fn is_on(&self, server: Option<&Arc<RemoteSession>>) -> bool {
+        match (&self.server, server) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_server(a, b),
+            _ => false,
+        }
+    }
+
+    fn front(&self) -> Front {
+        match &self.stage {
+            Stage::Live(pty) => pty.front(),
+            _ => Front::Shell,
+        }
+    }
+
+    /// Something runs in it that ending it would cut short, or may.
+    fn is_busy(&self) -> bool {
+        match self.front() {
+            Front::Shell => false,
+            Front::Program => true,
+            Front::Unknown => self.used,
+        }
+    }
+
+    /// For the title: `zsh`, or `web · zsh` for a server's.
+    fn title(&self) -> String {
+        let program = match &self.stage {
+            Stage::Live(pty) => pty.program().and_then(|p| Path::new(p).file_name()),
+            _ => None,
+        };
+        match program {
+            Some(program) if self.server.is_some() => {
+                let program = crate::compare_view::sanitize(&program.to_string_lossy());
+                format!("{} · {program}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+
     fn screen(&self) -> Option<Arc<Mutex<Screen>>> {
         match &self.stage {
             Stage::Starting(..) => None,
@@ -206,18 +271,54 @@ impl App {
         }
     }
 
-    /// `\ ;`: open the shell, go to it, or (from it) hide it. Hidden it goes
-    /// on, and comes back as it was.
+    /// `\ ;`: open the shell of the active panel's place, go to it, or (from
+    /// it) hide it. Hidden it goes on, and comes back as it was.
     pub(super) fn toggle_shell(&mut self) {
-        let from_it = self.shell_takes_keys();
-        match self.shell_pane.as_mut() {
-            Some(p) if from_it => {
+        if self.shell_takes_keys() {
+            if let Some(p) = self.shell_pane.as_mut() {
                 p.shown = false;
-                self.leave_shell();
             }
-            Some(_) => self.focus_shell(),
-            None => self.open_shell_pane(),
+            return self.leave_shell();
         }
+        match self.place_for_shell() {
+            Ok(server) => {
+                if self.bring_shell(|p| p.is_on(server.as_ref())) {
+                    self.focus_shell();
+                } else {
+                    self.open_shell_pane(server);
+                }
+            }
+            // no place for a new one: the one there is
+            Err(_) if self.shell_pane.is_some() => self.focus_shell(),
+            Err(why) => self.status = Some(why.into()),
+        }
+    }
+
+    /// Give the place to the shell `which` means, if there is one.
+    fn bring_shell(&mut self, which: impl Fn(&ShellPane) -> bool) -> bool {
+        if self.shell_pane.as_ref().is_some_and(&which) {
+            return true;
+        }
+        let Some(i) = self.shells_behind.iter().position(which) else {
+            return false;
+        };
+        let wanted = self.shells_behind.swap_remove(i);
+        self.shell_goes_behind();
+        self.shell_pane = Some(wanted);
+        true
+    }
+
+    /// The shell that has the place gives it up, and goes on.
+    fn shell_goes_behind(&mut self) {
+        let Some(mut p) = self.shell_pane.take() else {
+            return;
+        };
+        if matches!(p.stage, Stage::Over(_)) {
+            return;
+        }
+        (p.shown, p.focused, p.full) = (false, false, false);
+        p.wish = None;
+        self.shells_behind.push(p);
     }
 
     /// One thing stands beside the files.
@@ -245,6 +346,7 @@ impl App {
         };
         p.focused = false;
         p.full = false;
+        p.wish = None;
         if std::mem::take(&mut p.typed) {
             self.read_after_shell();
         }
@@ -266,61 +368,82 @@ impl App {
         goes
     }
 
-    fn open_shell_pane(&mut self) {
+    /// The server the active panel's shell runs on (`None`: this computer),
+    /// or why there is none.
+    fn place_for_shell(&self) -> Result<Option<Arc<RemoteSession>>, &'static str> {
         let t = crate::i18n::t;
         let panel = self.active_panel();
-        let refused = if self.trash_views[self.active].is_some() {
-            Some(t(
+        if self.trash_views[self.active].is_some() {
+            Err(t(
                 "휴지통에서는 셸을 열 수 없음",
                 "Cannot open a shell in the trash",
             ))
         } else if self.batch_login {
-            Some(t(
+            Err(t(
                 "창 버전의 패널 셸은 아직 없음",
                 "No panel shell in the window version yet",
             ))
         } else if cfg!(windows) && !cfg!(test) {
-            Some(t(
+            Err(t(
                 "Windows의 패널 셸은 아직 없음: \\ !로 여세요",
                 "No panel shell on Windows yet: use \\ !",
             ))
-        } else if panel.location.session().is_some() {
-            Some(t(
-                "서버의 패널 셸은 아직 없음: \\ !로 여세요",
-                "No panel shell on a server yet: use \\ !",
-            ))
         } else if panel.location.is_archive() || panel.location.is_list() {
-            Some(t(
+            Err(t(
                 "여기에서는 셸을 열 수 없음: 폴더에서 여세요",
                 "Cannot open a shell here: open it in a folder",
             ))
         } else {
-            None
-        };
-        if let Some(why) = refused {
-            self.status = Some(why.into());
-            return;
+            Ok(panel.location.session().cloned())
         }
-        let cwd = panel.cwd.clone();
-        if let Err(why) = crate::platform::plain_only(&cwd) {
+    }
+
+    fn open_shell_pane(&mut self, server: Option<Arc<RemoteSession>>) {
+        let folder = self.active_panel().cwd.clone();
+        let refused = match &server {
+            Some(s) if !s.is_alive() => Err(crate::session::disconnected_msg().into()),
+            Some(_) => Ok(()),
+            None => crate::platform::plain_only(&folder),
+        };
+        if let Err(why) = refused {
             self.status = Some(why);
             return;
         }
         self.close_monitor_beside();
-        let argv = crate::subshell::local_argv(&self.shell_path, launcher::TargetOs::current());
+        self.shell_goes_behind();
+        let (name, argv, cwd) = match &server {
+            Some(s) => {
+                let folder = crate::platform::remote_bytes(folder.as_os_str());
+                (
+                    s.name.clone(),
+                    remote::remote_panel_shell_argv(&s.target, &folder, self.truecolor),
+                    // (`ssh` itself needs no folder, but one that is there)
+                    PathBuf::from("/"),
+                )
+            }
+            None => {
+                let name = Path::new(&self.shell_path).file_name();
+                (
+                    name.map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    crate::subshell::local_argv(&self.shell_path, launcher::TargetOs::current()),
+                    folder,
+                )
+            }
+        };
         let names = std::env::vars_os().map(|(name, _)| name);
         let (set, remove) = pty::shell_env(names, self.truecolor);
-        let name = Path::new(&self.shell_path).file_name();
-        let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let (tx, rx) = mpsc::channel();
         self.shell_pane = Some(ShellPane {
             stage: Stage::Starting(rx, Vec::new()),
+            server: server.clone(),
             name: crate::compare_view::sanitize(&name),
             shown: true,
             focused: true,
             full: false,
             back: false,
             typed: false,
+            used: false,
+            wish: None,
             line: false,
             at: None,
             look: None,
@@ -343,6 +466,7 @@ impl App {
         let what = Start {
             argv,
             cwd,
+            server,
             set,
             remove,
             rows,
@@ -358,8 +482,10 @@ impl App {
     }
 
     fn shell_failed(&mut self, why: &str) {
-        self.shell_pane = None;
-        let program = self.shell_path.to_string_lossy().into_owned();
+        let program = match self.shell_pane.take() {
+            Some(p) if p.server.is_some() => "ssh".to_string(),
+            _ => self.shell_path.to_string_lossy().into_owned(),
+        };
         self.status = Some(crate::tr!(
             "오류: {program}: {why}",
             "Error: {program}: {why}"
@@ -367,11 +493,25 @@ impl App {
         self.tell_not_started(&program, why);
     }
 
-    /// Follow the shell; true when the screen changed.
+    /// Follow the shells; true when the screen changed.
     pub(super) fn tick_shell(&mut self) -> bool {
         let now = (self.mono)();
         self.shells_ending
             .retain(|(since, _)| now.saturating_duration_since(*since) < ENDING);
+        let mut changed = self.tick_shell_in_place(now);
+        // the others, each as if it had the place: they are hidden
+        for i in (0..self.shells_behind.len()).rev() {
+            let one = self.shells_behind.remove(i);
+            let in_place = self.shell_pane.replace(one);
+            changed |= self.tick_shell_in_place(now);
+            if let Some(one) = std::mem::replace(&mut self.shell_pane, in_place) {
+                self.shells_behind.insert(i, one);
+            }
+        }
+        changed
+    }
+
+    fn tick_shell_in_place(&mut self, now: Instant) -> bool {
         let Some(p) = self.shell_pane.as_mut() else {
             return false;
         };
@@ -403,7 +543,17 @@ impl App {
                     p.lively = Some(now);
                     p.look = Some(now + SETTLED);
                 }
+                if p.server.is_some() && pty.front() == Front::Program {
+                    // what is typed goes to the program
+                    p.line = false;
+                }
                 let Some(code) = pty.ended() else {
+                    if self.shell_wish(now) {
+                        return true;
+                    }
+                    let Some(p) = self.shell_pane.as_mut() else {
+                        return true;
+                    };
                     let due = p.fresh
                         && p.shown
                         && (p.drawn).is_none_or(|at| now.saturating_duration_since(at) >= FRAME);
@@ -414,18 +564,31 @@ impl App {
                     return self.follow_shell_folder(now) | due;
                 };
                 let brief = code != 0 && now.saturating_duration_since(p.began) < BRIEF;
-                if brief && !(p.shown && p.focused) {
-                    self.shell_pane = None;
-                    self.status = Some(crate::tr!(
-                        "셸이 바로 끝남 (종료 코드 {code})",
-                        "The shell ended at once (exit code {code})"
-                    ));
-                } else if brief {
-                    p.stage = Stage::Over(pty.screen());
-                    self.status = Some(crate::tr!(
-                        "셸이 바로 끝남 (종료 코드 {code}) · 아무 키나 누르면 닫힘",
-                        "The shell ended at once (exit code {code}) · any key closes it"
-                    ));
+                // (what `ssh` ends with when it is cut off)
+                let lost = code == 255 && p.server.is_some();
+                if brief || lost {
+                    let name = &p.name;
+                    let said = if lost {
+                        crate::tr!(
+                            "서버와 끊겨 셸이 끝남: {name}",
+                            "The connection broke and ended the shell: {name}"
+                        )
+                    } else {
+                        crate::tr!(
+                            "셸이 바로 끝남 (종료 코드 {code})",
+                            "The shell ended at once (exit code {code})"
+                        )
+                    };
+                    self.status = Some(if p.shown && p.focused {
+                        p.stage = Stage::Over(pty.screen());
+                        crate::tr!(
+                            "{said} · 아무 키나 누르면 닫힘",
+                            "{said} · any key closes it"
+                        )
+                    } else {
+                        self.shell_pane = None;
+                        said
+                    });
                 } else {
                     self.shell_pane = None;
                     self.read_after_shell();
@@ -576,8 +739,10 @@ impl App {
         };
         p.lively = Some(now);
         p.typed = true;
+        p.used = true;
+        p.wish = None;
         // what a program is given never gets to the prompt
-        if !matches!(&p.stage, Stage::Live(pty) if pty.busy()) {
+        if p.front() != Front::Program {
             p.line = line_after(p.line, bytes);
         }
         p.back = false;
@@ -618,15 +783,32 @@ impl App {
                     p.back = true;
                 }
             }
-            'n' => self.shell_names(),
-            'c' => self.shell_to_panel(),
-            'g' => self.panel_to_shell(),
+            'n' | 'c' | 'g' => {
+                let now = (self.mono)();
+                if let Some(p) = self.shell_pane.as_mut()
+                    && let Stage::Live(pty) = &mut p.stage
+                    && pty.front() == Front::Unknown
+                {
+                    pty.look();
+                    p.wish = Some((letter, now));
+                    let asks = crate::i18n::t("서버의 셸에 묻는 중…", "Asking the server…");
+                    self.status = Some(asks.into());
+                } else {
+                    self.shell_exchange(letter);
+                }
+            }
             // (a typed line: `\q` may have been meant as text of it)
             'q' if self.shell_busy() || self.shell_line() => {
-                let ask = if self.shell_busy() {
+                let front = self.shell_pane.as_ref().map(ShellPane::front);
+                let ask = if front == Some(Front::Program) {
                     crate::i18n::t(
                         "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
                         "A program is running in the shell. End it too?",
+                    )
+                } else if front == Some(Front::Unknown) {
+                    crate::i18n::t(
+                        "서버의 셸에서 프로그램이 돌고 있을 수 있습니다. 셸을 끝낼까요?",
+                        "A program may be running in the server's shell. End the shell?",
                     )
                 } else {
                     crate::i18n::t(
@@ -649,18 +831,68 @@ impl App {
         }
     }
 
+    /// The commands that need to know what the shell does and where it is.
+    fn shell_exchange(&mut self, letter: char) {
+        match letter {
+            'n' => self.shell_names(),
+            'c' => self.shell_to_panel(),
+            'g' => self.panel_to_shell(),
+            _ => {}
+        }
+    }
+
+    /// Do what waited for the server's word; true when something was done.
+    fn shell_wish(&mut self, now: Instant) -> bool {
+        let Some(p) = self.shell_pane.as_mut() else {
+            return false;
+        };
+        let Some((letter, since)) = p.wish else {
+            return false;
+        };
+        if p.front() != Front::Unknown {
+            p.wish = None;
+            self.status = None;
+            self.shell_exchange(letter);
+            return true;
+        }
+        let over = now.saturating_duration_since(since) >= WISH;
+        if over {
+            p.wish = None;
+            let why = crate::i18n::t(
+                "서버의 셸이 무엇을 하는지 알 수 없어 하지 않음",
+                "Not done: the server did not say what its shell is doing",
+            );
+            self.status = Some(why.into());
+        }
+        over
+    }
+
     /// A command is being typed at the shell's prompt, as far as is known.
     fn shell_line(&self) -> bool {
         self.shell_pane.as_ref().is_some_and(|p| p.line)
     }
 
-    /// The active panel's folder, where that is one of this computer and
+    fn shell_server(&self) -> Option<&Arc<RemoteSession>> {
+        self.shell_pane.as_ref()?.server.as_ref()
+    }
+
+    /// The active panel's folder, where that is on the shell's computer and
     /// stands on screen; else why not.
     fn folder_for_shell(&self) -> Result<PathBuf, &'static str> {
         let t = crate::i18n::t;
         let panel = self.active_panel();
         if self.trash_views[self.active].is_some() {
             Err(t("휴지통 보기에서는 안 됨", "Not from the trash view"))
+        } else if let Some(server) = self.shell_server() {
+            let at = panel.location.session();
+            if at.is_some_and(|at| same_server(at, server)) {
+                Ok(panel.cwd.clone())
+            } else {
+                Err(t(
+                    "이 패널은 셸의 서버에 있지 않음",
+                    "This panel is not on the shell's server",
+                ))
+            }
         } else if panel.location.is_remote() {
             Err(t(
                 "서버의 폴더라 이 컴퓨터의 셸에서 쓸 수 없음",
@@ -686,7 +918,14 @@ impl App {
     }
 
     fn shell_word(&self, path: &Path) -> Option<String> {
-        crate::complete::word(path.to_str()?, &self.shell_path)
+        let shell = match self.shell_pane.as_ref() {
+            Some(p) if p.server.is_some() => match &p.stage {
+                Stage::Live(pty) => pty.program().unwrap_or_default(),
+                _ => OsStr::new(""),
+            },
+            _ => &self.shell_path,
+        };
+        crate::complete::word(path.to_str()?, shell)
     }
 
     /// `\ n`: the selected files, or the one under the cursor, as words at
@@ -816,9 +1055,18 @@ impl App {
                 let same = t("이미 셸과 같은 폴더", "Already in the shell's folder");
                 self.status = Some(same.into());
             }
-            // (checked on a worker: the folder may be gone)
-            Ok(folder) => self.go_to_place_on(self.active, folder, true),
+            Ok(folder) => self.panel_goes_to(folder),
             Err(why) => self.status = Some(why.into()),
+        }
+    }
+
+    /// The active panel, on the shell's computer, goes to the folder of it.
+    fn panel_goes_to(&mut self, folder: PathBuf) {
+        if self.shell_server().is_some() {
+            self.cd_enter(self.active, folder);
+        } else {
+            // (checked on a worker: the folder may be gone)
+            self.go_to_place_on(self.active, folder, true);
         }
     }
 
@@ -840,10 +1088,10 @@ impl App {
         let Stage::Live(pty) = &p.stage else {
             return false;
         };
-        if p.look.is_none_or(|at| now < at) || pty.busy() {
+        if p.look.is_none_or(|at| now < at) || pty.front() == Front::Program {
             return false;
         }
-        if on_its_way {
+        if on_its_way || pty.front() == Front::Unknown {
             p.look = Some(now + SETTLED);
             return false;
         }
@@ -858,16 +1106,42 @@ impl App {
         if !moved || !takes || !to_go {
             return false;
         }
-        self.go_to_place_on(self.active, folder, true);
+        self.panel_goes_to(folder);
         true
     }
 
-    /// Something runs in the shell that ending it would cut short.
-    pub(super) fn shell_busy(&self) -> bool {
-        match self.shell_pane.as_ref().map(|p| &p.stage) {
-            Some(Stage::Live(pty)) => pty.busy(),
-            _ => false,
+    /// Something runs in the shell that ending it would cut short, or may.
+    fn shell_busy(&self) -> bool {
+        self.shell_pane.as_ref().is_some_and(ShellPane::is_busy)
+    }
+
+    /// [`App::shell_busy`] of any shell: the names of the servers they are
+    /// on, "" for this computer.
+    pub(super) fn busy_shells(&self) -> Vec<String> {
+        let all = self.shell_pane.iter().chain(&self.shells_behind);
+        let busy = all.filter(|p| p.is_busy());
+        busy.map(|p| match p.server {
+            Some(_) => p.name.clone(),
+            None => String::new(),
+        })
+        .collect()
+    }
+
+    /// Go to a shell something runs in.
+    pub(super) fn focus_busy_shell(&mut self) {
+        self.bring_shell(ShellPane::is_busy);
+        self.focus_shell();
+    }
+
+    pub(super) fn end_busy_shells(&mut self) {
+        if self.shell_busy() {
+            self.end_shell();
         }
+        let (busy, idle) = std::mem::take(&mut self.shells_behind)
+            .into_iter()
+            .partition(ShellPane::is_busy);
+        self.shells_behind = idle;
+        self.hang_up(busy);
     }
 
     /// End the shell and what runs in it, and give its place back.
@@ -879,21 +1153,32 @@ impl App {
         }
     }
 
-    /// [`App::end_shell`] of an hdir that leaves: no list is read again.
-    pub(super) fn drop_shell(&mut self) {
-        if let Some(p) = self.shell_pane.take()
-            && let Stage::Live(mut pty) = p.stage
-        {
-            pty.end();
-            // hdir may be about to leave: see `finish_shells`
-            self.shells_ending.push(((self.mono)(), pty));
+    fn drop_shell(&mut self) {
+        let shell = self.shell_pane.take();
+        self.hang_up(shell.into_iter().collect());
+    }
+
+    /// All of them, for an hdir that leaves: no list is read again.
+    pub(super) fn drop_shells(&mut self) {
+        self.drop_shell();
+        let behind = std::mem::take(&mut self.shells_behind);
+        self.hang_up(behind);
+    }
+
+    fn hang_up(&mut self, shells: Vec<ShellPane>) {
+        for p in shells {
+            if let Stage::Live(mut pty) = p.stage {
+                pty.end();
+                // hdir may be about to leave: see `finish_shells`
+                self.shells_ending.push(((self.mono)(), pty));
+            }
         }
     }
 
     /// Before hdir leaves: what ignores the hangup is killed by a thread a
     /// moment later, which has to get there.
     pub(super) fn finish_shells(&mut self) {
-        self.drop_shell();
+        self.drop_shells();
         for (_, mut pty) in self.shells_ending.drain(..) {
             pty.finish();
         }
@@ -956,7 +1241,7 @@ impl App {
                     border.fg(theme.border)
                 };
                 let room = usize::from(rect.width).saturating_sub(2);
-                let title = format!(" {}: {} ", crate::i18n::t("셸", "Shell"), p.name);
+                let title = format!(" {}: {} ", crate::i18n::t("셸", "Shell"), p.title());
                 let foot = format!(" {keys} ");
                 let block = Block::default()
                     .borders(Borders::ALL)
@@ -973,7 +1258,10 @@ impl App {
                 };
                 let text = match said {
                     Some(said) => format!(" {said} · {keys}"),
-                    None => format!(" {}: {} · {keys}", crate::i18n::t("셸", "Shell"), p.name),
+                    None => {
+                        let shell = crate::i18n::t("셸", "Shell");
+                        format!(" {shell}: {} · {keys}", p.title())
+                    }
                 };
                 let style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
                 let text = ui::fit_width(&text, usize::from(row.width));
@@ -1004,7 +1292,7 @@ impl App {
 
     /// The name for the path row of the half it covers.
     pub(super) fn shell_name(&self) -> String {
-        (self.shell_pane.as_ref()).map_or_else(String::new, |p| p.name.clone())
+        (self.shell_pane.as_ref()).map_or_else(String::new, ShellPane::title)
     }
 }
 

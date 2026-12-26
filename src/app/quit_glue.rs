@@ -238,9 +238,16 @@ impl App {
             let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
             out.push(row(BlockId::Upload(u.local.clone()), name));
         }
-        if self.shell_busy() {
+        let shells = self.busy_shells();
+        if !shells.is_empty() {
             let name = t("패널 셸에서 도는 프로그램", "A program in the panel shell");
-            let mut b = row(BlockId::Shell, name.into());
+            let mut name = name.to_string();
+            if shells.iter().any(|s| !s.is_empty()) {
+                let here = t("이 컴퓨터", "this computer");
+                let at = shells.iter().map(|s| if s.is_empty() { here } else { s });
+                name = format!("{name} ({})", at.collect::<Vec<_>>().join(", "));
+            }
+            let mut b = row(BlockId::Shell, name);
             b.cancellable = true;
             out.push(b);
         }
@@ -415,9 +422,7 @@ impl App {
         }
         self.stop_finder();
         self.stop_git_write();
-        if self.shell_busy() {
-            self.end_shell();
-        }
+        self.end_busy_shells();
         let left = self.blockers();
         if left.is_empty() {
             return self.quit(cd);
@@ -579,7 +584,7 @@ impl App {
             }
             KeyCode::Char(';') if plain && self.holding(refused).iter().any(Blocker::is_shell) => {
                 self.close_quit_block();
-                self.focus_shell();
+                self.focus_busy_shell();
             }
             KeyCode::Char('w') if plain && self.any_listed() => {
                 self.close_quit_block();
