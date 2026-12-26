@@ -124,7 +124,8 @@ pub trait Pty: Send {
     fn screen(&self) -> Arc<Mutex<Screen>>;
     /// Whether output arrived since the last call.
     fn take_changed(&mut self) -> bool;
-    /// What stands in front. Always the shell on Windows for now.
+    /// What stands in front. On Windows: whether something the shell started
+    /// runs in its terminal.
     fn front(&self) -> Front;
     /// The user wants something that depends on [`Pty::front`] or
     /// [`Pty::folder`]: where that is unknown it is asked now.
@@ -251,6 +252,51 @@ pub struct LocalPty {
     changed: Arc<AtomicBool>,
     queue: Arc<Queue>,
     ending: Option<JoinHandle<()>>,
+    /// It says itself where it is (see [`crate::subshell::panel_argv`]).
+    #[cfg(windows)]
+    tells: bool,
+    /// Whether something ran in it, and when that was asked.
+    #[cfg(windows)]
+    asked: Mutex<Option<(Instant, bool)>>,
+}
+
+/// How long an answer about the shell's programs is good for: hdir asks many
+/// times a second, and all processes have to be gone through.
+#[cfg(windows)]
+const ASKED: Duration = Duration::from_millis(200);
+
+/// The program to start: a whole path as it is, a bare name by the absolute
+/// folders of `path`. Windows would look in the current folder too, and
+/// portable-pty takes a relative folder of the `PATH` for one below the
+/// folder the shell starts in: that is any folder the user looks at.
+fn program(name: &OsStr, path: Option<&OsStr>) -> Option<OsString> {
+    let file = Path::new(name);
+    if file.is_absolute() {
+        return Some(name.to_os_string());
+    }
+    if file.file_name() != Some(name) {
+        return None;
+    }
+    #[cfg(windows)]
+    let found = crate::gitstat::find_in_path(name.to_str()?, path?, &[".exe", ""]);
+    #[cfg(not(windows))]
+    let found = std::env::split_paths(path?)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .find(|file| runs(file));
+    found.map(Into::into)
+}
+
+#[cfg(unix)]
+fn runs(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let about = file.metadata();
+    about.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn runs(file: &Path) -> bool {
+    file.is_file()
 }
 
 /// Starts `argv` in `cwd` on a terminal of `rows` by `cols`, with hdir's
@@ -272,11 +318,21 @@ pub fn spawn(
         crate::i18n::t("폴더가 없습니다", "no such folder"),
         cwd.display()
     );
+    let mut argv = argv.to_vec();
+    argv[0] = program(&argv[0], std::env::var_os("PATH").as_deref()).with_context(|| {
+        let t = crate::i18n::t("프로그램이 없습니다", "no such program");
+        format!("{t}: {}", argv[0].to_string_lossy())
+    })?;
+    #[cfg(windows)]
+    super::win::let_ctrl_c_work();
     let (rows, cols) = clamp_size(rows, cols);
-    let pair = native_pty_system()
-        .openpty(size(rows.get(), cols.get()))
-        .with_context(failed)?;
-    let mut command = CommandBuilder::from_argv(argv.to_vec());
+    let open = || native_pty_system().openpty(size(rows.get(), cols.get()));
+    #[cfg(windows)]
+    let open = || super::win::with_trusted_libraries(open);
+    let pair = open().with_context(failed)?;
+    #[cfg(windows)]
+    let tells = crate::cmdline::shell_kind(&argv[0]) == crate::cmdline::ShellKind::PowerShell;
+    let mut command = CommandBuilder::from_argv(argv);
     for name in remove {
         command.env_remove(name);
     }
@@ -302,6 +358,10 @@ pub fn spawn(
         changed: Arc::new(AtomicBool::new(false)),
         queue: Arc::new(Queue::default()),
         ending: None,
+        #[cfg(windows)]
+        tells,
+        #[cfg(windows)]
+        asked: Mutex::new(None),
     };
     // on failure `pty` is dropped, which ends the program
     let queue = pty.queue.clone();
@@ -374,6 +434,19 @@ impl LocalPty {
         self.pid
     }
 
+    #[cfg(windows)]
+    fn runs_program(&self) -> bool {
+        let mut asked = lock(&self.asked);
+        if let Some((at, runs)) = *asked
+            && at.elapsed() < ASKED
+        {
+            return runs;
+        }
+        let runs = self.pid.is_some_and(super::win::runs_program);
+        *asked = Some((Instant::now(), runs));
+        runs
+    }
+
     /// The process group in front on the terminal.
     #[cfg(unix)]
     fn foreground(&self) -> Option<i32> {
@@ -436,13 +509,27 @@ fn process_folder(pid: u32) -> Option<PathBuf> {
     (folder.is_absolute() && !gone).then_some(folder)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(windows)]
+use super::win::folder as process_folder;
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 fn process_folder(_: u32) -> Option<PathBuf> {
     None
 }
 
 impl Pty for LocalPty {
     fn send(&mut self, bytes: &[u8]) -> bool {
+        #[cfg(windows)]
+        if bytes.contains(&b'\r') {
+            // the command may go elsewhere
+            lock(&self.screen).forget_told_folder();
+            *lock(&self.asked) = None;
+        }
         self.queue.push(bytes)
     }
 
@@ -469,7 +556,9 @@ impl Pty for LocalPty {
             && self
                 .foreground()
                 .is_some_and(|group| Some(group) != self.pid.map(|p| p as i32));
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let program = lock(&self.shell).poll().is_none() && self.runs_program();
+        #[cfg(not(any(unix, windows)))]
         let program = false;
         if program {
             Front::Program
@@ -482,6 +571,10 @@ impl Pty for LocalPty {
         // the number of a shell that is gone may be somebody else's
         if lock(&self.shell).poll().is_some() {
             return None;
+        }
+        #[cfg(windows)]
+        if self.tells {
+            return lock(&self.screen).told_folder().map(PathBuf::from);
         }
         process_folder(self.pid?)
     }
@@ -721,6 +814,242 @@ mod tests {
             (&argv("/bin/sh")[..], gone.as_path()),
         ] {
             assert!(spawn(argv, cwd, &[], &[], 10, 40).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_alone_is_looked_up_in_the_absolute_folders_of_the_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "hdir-sh.exe"
+        } else {
+            "hdir-sh"
+        };
+        let put = |folder: &str, runs: bool| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join(name), "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(if runs { 0o755 } else { 0o644 });
+                std::fs::set_permissions(folder.join(name), mode).unwrap();
+            }
+            let _ = runs;
+            folder
+        };
+        let (plain, right) = (put("plain", false), put("right", true));
+        let look = |name: &str, folders: &[&Path]| {
+            let path = std::env::join_paths(folders).unwrap();
+            program(OsStr::new(name), Some(&path)).map(PathBuf::from)
+        };
+        // the tests run in the project's folder, which has these
+        assert!(Path::new("scripts/plane.sh").exists() && Path::new("Cargo.toml").exists());
+        let relative: [&Path; 3] = ["".as_ref(), ".".as_ref(), "scripts".as_ref()];
+        assert_eq!(look("Cargo.toml", &relative), None);
+        assert_eq!(look("plane.sh", &relative), None);
+        let mut folders = relative.to_vec();
+        if cfg!(unix) {
+            folders.push(&plain);
+        }
+        folders.push(&right);
+        assert_eq!(look("hdir-sh", &folders), Some(right.join(name)));
+        assert_eq!(look("hdir-no-such-program", &folders), None);
+        assert_eq!(look("right/hdir-sh", &[dir.path()]), None);
+        let whole = right.join(name);
+        assert_eq!(look(whole.to_str().unwrap(), &[]), Some(whole));
+        assert_eq!(program(OsStr::new("hdir-sh"), None), None);
+    }
+
+    /// Real programs on Windows: `cmd` without its start-up command and
+    /// PowerShell without anybody's settings, in a folder of their own.
+    #[cfg(windows)]
+    mod real_windows {
+        use super::*;
+        use crate::launcher::TargetOs;
+
+        const LIMIT: Duration = Duration::from_secs(60);
+
+        fn until(what: &str, pty: &LocalPty, mut done: impl FnMut() -> bool) {
+            let end = Instant::now() + LIMIT;
+            while !done() {
+                let shown = text(pty);
+                assert!(Instant::now() < end, "gave up waiting for {what}:\n{shown}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn text(pty: &LocalPty) -> String {
+            lock(&pty.screen).text()
+        }
+
+        fn open(argv: &[&str], cwd: &Path) -> LocalPty {
+            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            // nobody's history gets what is typed here
+            spawn(&argv, cwd, &[], &[], 24, 80).unwrap()
+        }
+
+        fn cmd(cwd: &Path) -> LocalPty {
+            let mut pty = open(&["cmd.exe", "/d", "/q"], cwd);
+            assert!(pty.send(b"prompt ready$g\r"));
+            until("cmd", &pty, || text(&pty).contains("ready>"));
+            pty
+        }
+
+        /// As a panel starts it, but without settings; `first` runs before
+        /// the panel's own.
+        fn powershell(cwd: &Path, first: &str) -> LocalPty {
+            let argv = crate::subshell::panel_argv(OsStr::new("powershell"), TargetOs::Windows);
+            let mut argv: Vec<String> = (argv.iter())
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let script = argv.pop().unwrap();
+            argv.insert(1, "-NoProfile".into());
+            argv.push(format!(
+                "Remove-Module PSReadLine -ErrorAction SilentlyContinue; {first}; {script}"
+            ));
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            open(&argv, cwd)
+        }
+
+        /// A folder as the system writes it, not in its short form.
+        fn folder() -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().join("작업 폴더");
+            std::fs::create_dir(&at).unwrap();
+            (dir, at)
+        }
+
+        fn same(a: Option<PathBuf>, b: &Path) -> bool {
+            a.is_some_and(|a| crate::platform::same_dir(&a, b))
+        }
+
+        #[test]
+        fn cmd_runs_in_the_folder_and_takes_hangul() {
+            let (_dir, at) = folder();
+            let mut pty = cmd(&at);
+            assert!(same(pty.folder(), &at), "{:?}", pty.folder());
+            assert_eq!(pty.front(), Front::Shell);
+            assert!(pty.send("echo [한글 ok]\r".as_bytes()));
+            until("the echo", &pty, || text(&pty).contains("\n[한글 ok]"));
+            std::fs::create_dir(at.join("sub")).unwrap();
+            assert!(pty.send(b"cd sub\r"));
+            until("the cd", &pty, || same(pty.folder(), &at.join("sub")));
+            assert!(pty.send(b"exit 7\r"));
+            until("the end", &pty, || lock(&pty.shell).poll().is_some());
+            assert_eq!(pty.ended(), Some(7));
+            assert_eq!(pty.folder(), None);
+            assert_eq!(pty.front(), Front::Shell);
+        }
+
+        #[test]
+        fn a_program_in_it_is_seen_and_ctrl_c_ends_it() {
+            let (_dir, at) = folder();
+            let mut pty = cmd(&at);
+            assert!(pty.send(b"ping -n 60 127.0.0.1 >nul\r"));
+            until("ping", &pty, || pty.front() == Front::Program);
+            assert!(pty.send(b"\x03"));
+            // (it would end by itself after a minute)
+            let sent = Instant::now();
+            until("the prompt", &pty, || pty.front() == Front::Shell);
+            assert!(sent.elapsed() < Duration::from_secs(20), "not by the key");
+        }
+
+        #[test]
+        fn ending_it_leaves_nothing_it_ran() {
+            let (_dir, at) = folder();
+            let mut pty = cmd(&at);
+            assert!(pty.send(b"ping -n 60 127.0.0.1 >nul\r"));
+            let shell = pty.pid().unwrap();
+            until("ping", &pty, || pty.front() == Front::Program);
+            let ran = crate::shellpane::win::children(shell);
+            assert!(!ran.is_empty());
+            let began = Instant::now();
+            pty.end();
+            pty.finish();
+            assert!(
+                began.elapsed() < Duration::from_secs(8),
+                "{:?}",
+                began.elapsed()
+            );
+            let end = Instant::now() + Duration::from_secs(10);
+            while (ran.iter().chain([&shell])).any(|&p| crate::shellpane::win::is_there(p)) {
+                assert!(Instant::now() < end, "something is left");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn powershell_tells_its_folder_and_keeps_the_prompt_it_had() {
+            let (_dir, at) = folder();
+            std::fs::create_dir(at.join("a [1];b")).unwrap();
+            let own = "function prompt { $ok = $?; 'own ' + $ok + '> ' }";
+            let mut pty = powershell(&at, own);
+            until("the prompt", &pty, || text(&pty).contains("own True>"));
+            assert!(same(pty.folder(), &at), "{:?}", pty.folder());
+            assert_eq!(pty.front(), Front::Shell);
+            let to = crate::subshell::cd_line(OsStr::new("powershell"), "'a [1];b'");
+            assert!(pty.send(format!("{to}\r").as_bytes()));
+            until("the cd", &pty, || same(pty.folder(), &at.join("a [1];b")));
+            // how the last command ended is still for the person's prompt
+            assert!(pty.send(b"Get-Item no-such-thing\r"));
+            until("the error", &pty, || text(&pty).contains("own False>"));
+            // no folder of the file system: none is told
+            assert!(pty.send(b"cd env:\r"));
+            until("the drive", &pty, || {
+                let shown = text(&pty);
+                shown.trim_end().ends_with("own True>") && shown.contains("cd env:")
+            });
+            assert_eq!(pty.folder(), None);
+        }
+
+        #[test]
+        fn a_prompt_that_only_writes_still_has_its_folder_told() {
+            let (_dir, at) = folder();
+            let own = "function prompt { Write-Host 'mine' -NoNewline }";
+            let mut pty = powershell(&at, own);
+            // (what PowerShell puts there itself)
+            until("the prompt", &pty, || text(&pty).contains("minePS>"));
+            assert!(same(pty.folder(), &at), "{:?}", pty.folder());
+            assert!(pty.send(b"$env:PATH.Length -gt 0\r"));
+            until("the answer", &pty, || text(&pty).contains("True"));
+        }
+
+        /// How long the user's keys wait for an answer.
+        #[test]
+        fn looking_for_programs_is_quick() {
+            let (_dir, at) = folder();
+            let pty = cmd(&at);
+            let shell = pty.pid().unwrap();
+            for (what, look) in [
+                (
+                    "programs",
+                    (|p| {
+                        crate::shellpane::win::runs_program(p);
+                    }) as fn(u32),
+                ),
+                ("folder", |p| drop(crate::shellpane::win::folder(p))),
+            ] {
+                let start = Instant::now();
+                (0..20).for_each(|_| look(shell));
+                let each = start.elapsed() / 20;
+                eprintln!("HDIR-408 {what}: {each:?}");
+                assert!(each < Duration::from_millis(300), "{what}: {each:?}");
+            }
+        }
+
+        #[test]
+        fn a_program_file_is_read_once_and_not_waited_for() {
+            use crate::shellpane::win::file_opens_windows as opens;
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let (window, terminal) = (system.join("notepad.exe"), system.join("cmd.exe"));
+            assert!(!opens(&terminal));
+            let end = Instant::now() + LIMIT;
+            while !opens(&window) {
+                assert!(Instant::now() < end, "never read");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!opens(&terminal));
         }
     }
 

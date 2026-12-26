@@ -71,10 +71,18 @@ pub(super) fn starter() -> Arc<Starter> {
 pub(super) type ClipReader = dyn Fn() -> Result<String, String> + Send + Sync;
 
 pub(super) fn clip_reader() -> Arc<ClipReader> {
-    use crate::clipboard as clip;
     if cfg!(test) {
         return Arc::new(|| Err("no clipboard in tests".into()));
     }
+    #[cfg(windows)]
+    return Arc::new(|| crate::clipboard::read_system(crate::clipboard::OS_TIMEOUT));
+    #[cfg(not(windows))]
+    from_command()
+}
+
+#[cfg(not(windows))]
+fn from_command() -> Arc<ClipReader> {
+    use crate::clipboard as clip;
     let command = || {
         clip::ClipEnv::detect()
             .os
@@ -401,11 +409,6 @@ impl App {
                 "휴지통에서는 셸을 열 수 없음",
                 "Cannot open a shell in the trash",
             ))
-        } else if cfg!(windows) && !cfg!(test) {
-            Err(t(
-                "Windows의 패널 셸은 아직 없음: \\ !로 여세요",
-                "No panel shell on Windows yet: use \\ !",
-            ))
         } else if panel.location.is_archive() || panel.location.is_list() {
             Err(t(
                 "여기에서는 셸을 열 수 없음: 폴더에서 여세요",
@@ -443,7 +446,7 @@ impl App {
                 let name = Path::new(&self.shell_path).file_name();
                 (
                     name.map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    crate::subshell::local_argv(&self.shell_path, launcher::TargetOs::current()),
+                    crate::subshell::panel_argv(&self.shell_path, launcher::TargetOs::current()),
                     folder,
                 )
             }
@@ -984,15 +987,18 @@ impl App {
         self.folder_for_shell()
     }
 
-    fn shell_word(&self, path: &Path) -> Option<String> {
-        let shell = match self.shell_pane.as_ref() {
+    fn shell_program(&self) -> &OsStr {
+        match self.shell_pane.as_ref() {
             Some(p) if p.server.is_some() => match &p.stage {
                 Stage::Live(pty) => pty.program().unwrap_or_default(),
                 _ => OsStr::new(""),
             },
             _ => &self.shell_path,
-        };
-        crate::complete::word(path.to_str()?, shell)
+        }
+    }
+
+    fn shell_word(&self, path: &Path) -> Option<String> {
+        crate::complete::word(path.to_str()?, self.shell_program())
     }
 
     /// `\ n`: the selected files, or the one under the cursor, as words at
@@ -1100,7 +1106,8 @@ impl App {
             Ok(word) => {
                 // the blank keeps it out of the history of many shells
                 self.status = Some(t("Enter를 누르면 이동함", "Enter goes there").into());
-                self.shell_insert(&format!(" cd {word}"));
+                let line = crate::subshell::cd_line(self.shell_program(), &word);
+                self.shell_insert(&format!(" {line}"));
             }
             Err(why) => self.status = Some(why.into()),
         }

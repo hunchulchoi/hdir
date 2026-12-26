@@ -617,3 +617,26 @@ fn follows_a_remote_file_without_a_master_and_leaves_no_tail_behind() {
     let est = session::establish(&cmd, "it", target, Some("/tmp")).expect("establish");
     follow_a_file(cmd, Arc::clone(&est.session));
 }
+
+#[path = "common/panel_shell.rs"]
+mod panel_shell;
+
+/// On Windows: `ssh.exe` on a ConPTY.
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn the_panel_shell_works_with_a_login_of_its_own() {
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    let target = SshTarget {
+        host,
+        port: None,
+        control_path: PathBuf::new(),
+    };
+    let cmd: Arc<dyn Cmd> = Arc::new(SystemCmd);
+    let est = session::establish(&cmd, "it", target, Some("/tmp")).expect("establish");
+    panel_shell::tells_what_runs_and_leaves_nothing(&cmd, &est, |cmd, target, secs| {
+        let script = format!("ps -ax -o args= | grep -c \"^[s]leep {secs}$\"; true");
+        let out = cmd.run(&exec_argv(target, script.as_bytes()));
+        let count = String::from_utf8_lossy(&out.stdout).trim().parse();
+        count.unwrap_or_else(|_| panic!("ps/grep gave {:?} {:?}", out.stdout, out.stderr))
+    });
+}
