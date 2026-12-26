@@ -127,8 +127,8 @@ pub enum Action {
     /// Show what takes the disk space (ncdu style) in a tool window: open
     /// or close (Alt+B).
     DiskUsage,
-    /// The system monitor (overview, processes, listening ports) in a tool
-    /// window: open or close (Alt+M). `ports` was its name when
+    /// The system monitor (overview, processes, listening ports, network) in
+    /// a tool window: open or close (Alt+M). `ports` was its name when
     /// it showed only the listening ports.
     #[serde(alias = "ports")]
     Monitor,

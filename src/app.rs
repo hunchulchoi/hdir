@@ -12011,6 +12011,30 @@ impl App {
     }
 
     fn send_to_clipboard(&mut self, text: &str, n: usize) {
+        self.put_on_clipboard(
+            text,
+            crate::tr!(
+                "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                "Sent {n} path(s) to the terminal (OSC 52)"
+            ),
+            crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"),
+        );
+    }
+
+    /// Copy one value that is no path (an address).
+    fn copy_value(&mut self, value: &str) {
+        self.put_on_clipboard(
+            value,
+            crate::tr!(
+                "{value}: 터미널로 보냄 (OSC 52)",
+                "{value}: sent to the terminal (OSC 52)"
+            ),
+            crate::tr!("복사: {value}", "Copied {value}"),
+        );
+    }
+
+    /// Put `text` on the clipboard; `sent` and `copied` say what was done.
+    fn put_on_clipboard(&mut self, text: &str, sent: String, copied: String) {
         use crate::clipboard::{self as clip, Method};
         match clip::decide(self.settings.clipboard, &self.clip_env) {
             Method::Unavailable => {
@@ -12025,10 +12049,7 @@ impl App {
             Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
                 Ok(bytes) => {
                     self.osc_out.push_back(bytes);
-                    self.status = Some(crate::tr!(
-                        "{n}개 경로를 터미널로 보냄 (OSC 52)",
-                        "Sent {n} path(s) to the terminal (OSC 52)"
-                    ));
+                    self.status = Some(sent);
                 }
                 Err(clip::TooLarge) => {
                     self.status = Some(
@@ -12075,7 +12096,7 @@ impl App {
                     });
                 // a thread that could not start dropped `busy` with its closure
                 self.status = Some(match started {
-                    Ok(_) => crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"),
+                    Ok(_) => copied,
                     Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
                 });
             }

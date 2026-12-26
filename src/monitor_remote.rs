@@ -111,7 +111,7 @@ pub fn sample_cmd(os: &RemoteOs, procs: bool) -> Vec<u8> {
 }
 
 /// The lines of each section, by name.
-fn sections(out: &str) -> std::collections::HashMap<&str, Vec<&str>> {
+pub(crate) fn sections(out: &str) -> std::collections::HashMap<&str, Vec<&str>> {
     let mut map: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
     let mut cur: Option<&str> = None;
     for line in out.lines() {
@@ -181,7 +181,7 @@ fn parse_load(lines: &[&str]) -> Option<(f64, f64, f64)> {
     Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
 }
 
-fn parse_proc_net(lines: &[&str]) -> Vec<NetCount> {
+pub(crate) fn parse_proc_net(lines: &[&str]) -> Vec<NetCount> {
     lines
         .iter()
         .filter_map(|l| {
@@ -198,7 +198,7 @@ fn parse_proc_net(lines: &[&str]) -> Vec<NetCount> {
 
 /// BSD `netstat -ibn`: the `<Link#>` row of each interface; the columns are
 /// counted from the right (a row may lack the address).
-fn parse_bsd_net(lines: &[&str]) -> Vec<NetCount> {
+pub(crate) fn parse_bsd_net(lines: &[&str]) -> Vec<NetCount> {
     let Some(head) = lines
         .first()
         .map(|l| l.split_whitespace().collect::<Vec<_>>())
@@ -497,6 +497,7 @@ pub fn to_snapshot(cur: &Raw, prev: Option<(&Raw, f64)>, procs: bool) -> Snapsho
             })
             .collect();
     Snapshot {
+        nets_apart: Vec::new(),
         measured: prev.is_some(),
         cpu_total,
         cpu_cores,

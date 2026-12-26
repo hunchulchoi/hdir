@@ -611,8 +611,8 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Disk usage (find what is big)",
         ),
         Action::Monitor => (
-            "시스템 모니터 (개요·프로세스·열린 포트)",
-            "System monitor (overview, processes, listening ports)",
+            "시스템 모니터 (개요·프로세스·열린 포트·네트워크)",
+            "System monitor (overview, processes, listening ports, network)",
         ),
         Action::SystemMonitor => ("시스템 모니터 (btop)", "System monitor (btop)"),
         Action::CleanDownloads => (
@@ -984,8 +984,15 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 7] = [
+    let rows: [(&str, &str); 8] = [
         ("Enter", log.as_str()),
+        (
+            "Enter",
+            t(
+                "모니터 네트워크: 주소 목록, 복사",
+                "monitor, network: copy an address",
+            ),
+        ),
         (
             "!",
             t(

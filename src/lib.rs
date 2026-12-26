@@ -108,6 +108,10 @@ pub mod ndjson;
 #[cfg(all(test, unix))]
 mod needs_root;
 pub mod nerdfont;
+pub mod netinfo;
+pub mod netinfo_view;
+#[cfg(windows)]
+pub mod netinfo_win;
 #[cfg(unix)]
 mod orphan;
 pub mod owner;

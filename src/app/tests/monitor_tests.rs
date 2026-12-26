@@ -891,6 +891,59 @@ fn a_monitor_closed_by_hand_forgets_the_jump() {
     assert!(app.window_jump.is_none());
 }
 
+// ---- the network tab (HDIR-394)
+
+/// The monitor on the network tab, fed with documentation addresses.
+fn net_env() -> (TempDir, App) {
+    let (t, mut app, spy) = env_with(snap());
+    let net = crate::netinfo_view::NetPane::new(Box::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(crate::netinfo_view::tests::sample())).unwrap();
+        rx
+    }));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac).with_net(net));
+    press(&mut app, KeyCode::Char(']'));
+    app.tick();
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Network);
+    (t, app)
+}
+
+#[test]
+fn enter_twice_on_the_network_tab_copies_the_address() {
+    let (_t, mut app) = net_env();
+    // no command of this computer: the terminal gets the text
+    app.clip_env.ssh = true;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.osc_out.is_empty());
+    press(&mut app, KeyCode::Enter);
+    let want = crate::clipboard::emit(b"192.0.2.23", crate::clipboard::Wrap::Plain).unwrap();
+    assert_eq!(app.osc_out.back(), Some(&want));
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("192.0.2.23"), "{status}");
+    assert!(app.monitor.is_some());
+}
+
+#[test]
+fn hangul_on_the_network_tabs_command_keys_is_told_and_in_the_filter_is_text() {
+    let (_t, mut app) = net_env();
+    // a key right after the box is not taken for the rest of a paste
+    app.palette_paste_gap = Duration::ZERO;
+    // `ㄱ` sits on `r`
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_some());
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_none());
+    assert_eq!(app.monitor.as_ref().unwrap().net().filter(), "ㄱ");
+    press(&mut app, KeyCode::Esc);
+    // nothing is typed into the box of values
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('ㅁ'));
+    assert!(app.hangul_notice.is_some());
+}
+
 // ---- quitting stops a server's monitor (HDIR-371)
 
 use super::docker_pane::{Stall, UNHURRIED, server_of};
@@ -965,6 +1018,30 @@ fn quitting_waits_until_the_ssh_of_a_servers_ports_list_is_stopped() {
         app.panels[0].location =
             Location::Remote(server_of(Arc::new(PortsStall(Arc::clone(&stall)))));
         app.monitor_tab = Tab::Ports;
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "the list runs", |_| stall.started() == 1);
+        if close_first {
+            press_mods(&mut app, KeyCode::Char('m'), ALT);
+            assert!(app.monitor.is_none());
+        }
+        app.terminate();
+        let start = Instant::now();
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
+        let took = start.elapsed();
+        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert!(took < UNHURRIED, "{took:?}");
+    }
+}
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_network_list_is_stopped() {
+    for close_first in [false, true] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
+        app.panels[0].location =
+            Location::Remote(server_of(Arc::new(PortsStall(Arc::clone(&stall)))));
+        app.monitor_tab = Tab::Network;
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "the list runs", |_| stall.started() == 1);
         if close_first {

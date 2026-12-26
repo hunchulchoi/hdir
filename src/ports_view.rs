@@ -27,6 +27,8 @@ pub enum Outcome {
     Close,
     /// A message for the status line.
     Notice(String),
+    /// Put this value on the clipboard.
+    Copy(String),
     /// Move the file panel to the working folder of this process (the app
     /// says which panel with `start_cwd`).
     Cwd(u32),
@@ -347,23 +349,8 @@ impl PortsPane {
 
     /// Keys while the filter is being typed; `None`: not a key of the input.
     fn typing_key(&mut self, key: &KeyEvent, plain: bool) -> Option<Outcome> {
-        match key.code {
-            KeyCode::Esc => {
-                self.typing = false;
-                self.set_filter(String::new());
-            }
-            KeyCode::Enter => self.typing = false,
-            KeyCode::Backspace => {
-                let mut f = self.filter.clone();
-                if f.pop().is_none() {
-                    self.typing = false;
-                }
-                self.set_filter(f);
-            }
-            KeyCode::Char(c) if plain && !c.is_control() => self.push_filter(c),
-            code => {
-                return crate::toolwin::end_typing(&mut self.typing, code).then_some(Outcome::None);
-            }
+        if let Some(f) = filter_input(&mut self.typing, &self.filter, key, plain)? {
+            self.set_filter(f);
         }
         Some(Outcome::None)
     }
@@ -440,6 +427,36 @@ impl PortsPane {
                 port,
             },
         }
+    }
+}
+
+/// A key while a filter is being typed: the new text when it changed, `None`
+/// inside for a key the input took without changing it, `None` when the key
+/// is not the input's.
+pub(crate) fn filter_input(
+    typing: &mut bool,
+    filter: &str,
+    key: &KeyEvent,
+    plain: bool,
+) -> Option<Option<String>> {
+    match key.code {
+        KeyCode::Esc => {
+            *typing = false;
+            Some(Some(String::new()))
+        }
+        KeyCode::Enter => {
+            *typing = false;
+            Some(None)
+        }
+        KeyCode::Backspace => {
+            let mut f = filter.to_string();
+            if f.pop().is_none() {
+                *typing = false;
+            }
+            Some(Some(f))
+        }
+        KeyCode::Char(c) if plain && !c.is_control() => Some(Some(format!("{filter}{c}"))),
+        code => crate::toolwin::end_typing(typing, code).then_some(None),
     }
 }
 

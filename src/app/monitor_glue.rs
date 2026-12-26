@@ -1,7 +1,8 @@
 //! The system monitor pane (Alt+M) in the app: opening it, the keys it
 //! takes, the question before a process is ended and what the workers
-//! answer. The pane is `monitor_view` (its ports tab is `ports_view`); the
-//! samples are `monitor`, the commands `ports`.
+//! answer. The pane is `monitor_view` (its ports tab is `ports_view`, its
+//! network tab `netinfo_view`); the samples are `monitor`, the commands
+//! `ports` and `netinfo`.
 
 use super::*;
 use crate::ports_view::{self, Outcome, Reply};
@@ -49,6 +50,7 @@ impl App {
                 self.window_jump = None;
             }
             Outcome::Notice(msg) => self.status = Some(msg),
+            Outcome::Copy(value) => self.copy_value(&value),
             Outcome::Kill { pid, name, port } => {
                 self.ask_kill(pid, &name, port);
                 if key.code == KeyCode::Char('!') {
