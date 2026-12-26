@@ -6,7 +6,7 @@ use super::*;
 use crate::i18n::{Lang, with_lang};
 use crate::shellpane::pty::{Front, Pty};
 use crate::shellpane::screen::Screen;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// What the stand-in was given and what it says; shared with the test.
 pub(super) struct Seen {
@@ -15,12 +15,14 @@ pub(super) struct Seen {
     screen: Arc<Mutex<Screen>>,
     changed: AtomicBool,
     pub(super) busy: AtomicBool,
+    /// Something still has the terminal open.
+    pub(super) open: AtomicBool,
     /// A server's shell nothing is known of, and how often it was asked.
     pub(super) unknown: AtomicBool,
     pub(super) looked: AtomicUsize,
     pub(super) program: std::sync::OnceLock<OsString>,
     /// The exit code plus one; 0 = it runs.
-    code: AtomicU32,
+    code: AtomicU64,
     pub(super) ended: AtomicUsize,
     pub(super) finished: AtomicUsize,
     full: AtomicBool,
@@ -30,16 +32,22 @@ pub(super) struct Seen {
 
 impl Seen {
     pub(super) fn new() -> Arc<Seen> {
+        Self::on(Arc::new(Mutex::new(Screen::new(10, 40))))
+    }
+
+    /// One whose program writes on that terminal.
+    pub(super) fn on(screen: Arc<Mutex<Screen>>) -> Arc<Seen> {
         Arc::new(Seen {
             sent: Mutex::default(),
             sizes: Mutex::default(),
-            screen: Arc::new(Mutex::new(Screen::new(10, 40))),
+            screen,
             changed: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            open: AtomicBool::new(false),
             unknown: AtomicBool::new(false),
             looked: AtomicUsize::new(0),
             program: std::sync::OnceLock::new(),
-            code: AtomicU32::new(0),
+            code: AtomicU64::new(0),
             ended: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             full: AtomicBool::new(false),
@@ -57,17 +65,24 @@ impl Seen {
         String::from_utf8(std::mem::take(&mut *self.sent.lock().unwrap())).unwrap()
     }
 
+    pub(super) fn size(&self) -> (u16, u16) {
+        self.screen.lock().unwrap().size()
+    }
+
     pub(super) fn exits(&self, code: u32) {
-        self.code.store(code + 1, Ordering::SeqCst);
+        self.code.store(u64::from(code) + 1, Ordering::SeqCst);
     }
 }
 
 /// On screen wherever the file panel is.
-const FILES: &str = "[ UpDir ]";
+pub(super) const FILES: &str = "[ UpDir ]";
 
 pub(super) struct Fake(pub(super) Arc<Seen>);
 
 impl Pty for Fake {
+    fn drained(&self) -> bool {
+        !self.0.open.load(Ordering::SeqCst)
+    }
     fn send(&mut self, bytes: &[u8]) -> bool {
         if self.0.full.load(Ordering::SeqCst) {
             return false;
@@ -104,7 +119,8 @@ impl Pty for Fake {
         self.0.folder.lock().unwrap().clone()
     }
     fn ended(&mut self) -> Option<u32> {
-        self.0.code.load(Ordering::SeqCst).checked_sub(1)
+        let code = self.0.code.load(Ordering::SeqCst).checked_sub(1)?;
+        u32::try_from(code).ok()
     }
     fn end(&mut self) {
         self.0.ended.fetch_add(1, Ordering::SeqCst);
@@ -867,6 +883,18 @@ fn a_quick_failure_out_of_sight_takes_no_keys() {
     assert!(!app.shell_is_open() && app.status.is_some());
     press(&mut app, KeyCode::Down);
     assert_eq!(seen.take_sent(), "");
+}
+
+/// No exit code is made up for one that a signal ended.
+#[cfg(unix)]
+#[test]
+fn a_shell_ended_by_a_signal_says_so() {
+    let (_tmp, mut app, seen, _) = app_of(80, 16);
+    open(&mut app);
+    seen.exits(u32::MAX);
+    app.tick();
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("신호") && !said.contains('1'), "{said}");
 }
 
 #[test]

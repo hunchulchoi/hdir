@@ -896,7 +896,8 @@ mod tests {
         }
     }
 
-    /// `ssh` that fails to log in, with settings of a documentation address.
+    /// `ssh` that fails to log in, with nothing it would have asked, and
+    /// settings of a documentation address.
     fn refusing() -> Arc<crate::testutil::FakeCmd> {
         crate::testutil::FakeCmd::new(|a| {
             let settings = a.iter().any(|s| s == "-G");
@@ -907,7 +908,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
-                stderr: b"me@box.example: Permission denied (publickey).".to_vec(),
+                stderr: b"box.example: Too many authentication failures".to_vec(),
             }
         })
     }

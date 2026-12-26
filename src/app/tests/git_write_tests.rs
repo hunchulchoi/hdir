@@ -1308,15 +1308,39 @@ fn kept_folder(app: &mut App) -> Option<PathBuf> {
     Some(PathBuf::from(&kept.details[0]))
 }
 
-/// The window has no terminal to give.
+/// The window has no terminal to give; its box is one.
 #[test]
-fn without_a_terminal_there_is_no_button_for_the_editor() {
+fn the_editor_of_the_text_has_the_windows_box() {
     let Some((_tmp, mut app)) = to_commit() else {
         return;
     };
     app.log_in_without_a_terminal();
     form(&mut app);
-    assert!(!screen(&mut app, 80, 24).contains("편집기로"));
+    typed(&mut app, "제목");
+    app.editor_vars = (None, Some("ed --wait".into()));
+    let seen = super::shell_tests::Seen::new();
+    let (given, file) = (Arc::clone(&seen), Arc::new(std::sync::Mutex::new(None)));
+    let kept = Arc::clone(&file);
+    app.shell_start = Arc::new(move |start| {
+        *kept.lock().unwrap() = start.argv.last().map(PathBuf::from);
+        let pty = super::shell_tests::Fake(Arc::clone(&given));
+        Ok(Box::new(pty) as Box<dyn crate::shellpane::pty::Pty>)
+    });
+    super::git_pane::later(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Tab);
+    }
+    super::git_pane::later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.work_in_a_box());
+    super::shell_tests::until(&mut app, |a| a.box_takes_text());
+    let file = file.lock().unwrap().clone().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "제목");
+    std::fs::write(&file, "other\n\ntext\n").unwrap();
+    seen.exits(0);
+    super::shell_tests::until(&mut app, |a| !a.box_is_open());
+    assert_eq!(text_of(&app), ("other".into(), "text".into()));
+    assert!(!file.exists());
 }
 
 /// Sign with a script in the place of gpg, which the settings of the
@@ -1516,7 +1540,8 @@ fn said_at_the_end(app: &mut App) -> String {
     String::from_utf8(err).unwrap()
 }
 
-/// What cannot have the terminal is dropped; the text is not.
+/// What cannot have the terminal, or does not start, is dropped; the text is
+/// not.
 #[test]
 fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
     let Some((_tmp, _conf, mut app)) = to_sign(SIGNS) else {
@@ -1537,7 +1562,10 @@ fn a_signed_commit_and_an_editor_that_are_dropped_keep_the_text() {
     super::git_pane::later(&mut app);
     press(&mut app, KeyCode::Enter);
     let folder = app.git_write.editing.as_ref().unwrap().path().to_path_buf();
-    assert!(app.cancel_pending_actions("no terminal"));
+    assert!(!app.cancel_pending_actions("no terminal"));
+    app.shell_start = Arc::new(|_| Err("no such program".into()));
+    assert!(app.work_in_a_box());
+    super::shell_tests::until(&mut app, |a| !a.box_is_open());
     assert!(!app.has_pending_edit() && !folder.exists());
     assert_eq!(text_of(&app).0, "mine");
 }

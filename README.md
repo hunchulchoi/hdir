@@ -235,7 +235,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
   - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
   - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
-- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-시제품)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다. 서버 패널은 묻지 않고 되는 로그인일 때 열립니다.
+- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-시제품)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다.
 - **Windows**에서는 `pwsh`(없으면 `powershell`)가 프로필까지 읽고 열립니다(Windows 10 1809부터). `\` `g`와 `panel_follows_shell`이 셸의 폴더를 알 수 있게, 프로필을 읽은 뒤 프롬프트 앞에 폴더를 알리는 보이지 않는 표시(OSC 9;9)를 붙입니다. 세션에서 프롬프트를 새로 정의하면 폴더를 모르게 되고, 그때 `\` `n`은 전체 경로를 넣습니다. "프로그램이 돌고 있음"은 셸이 띄운 콘솔 프로그램이 있는지로 봅니다(메모장 같은 창 프로그램은 세지 않음).
 - 안 되는 곳: 휴지통·압축 파일·찾기 목록.
 
@@ -270,7 +270,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - On a **server panel** `\` `;` opens your login shell on that server, in the panel's folder, over the connection there is. The shell of this computer and one for each server live side by side, and one of them is on screen: `\` `;` calls the shell of the place the active panel is in, `\` Tab goes to the one you see.
   - `\` `n` `c` `g` work while the active panel is on that server. What runs in the shell is asked of the server, so they may take a moment; where the server does not tell, nothing is done and you are told.
   - When the connection breaks, the last screen stays and hdir says so. What ran in the shell ends once the server notices, which may take a while; use tmux or `nohup` there to keep it.
-- The `hdir-gui` window has it too. Cmd+V pastes (on Linux and Windows Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. Cmd (on Linux and Windows Ctrl) with `+`, `-` or `0` does not go to the shell: it changes the size of the letters. On a server panel it opens where the login asks nothing.
+- The `hdir-gui` window has it too. Cmd+V pastes (on Linux and Windows Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. Cmd (on Linux and Windows Ctrl) with `+`, `-` or `0` does not go to the shell: it changes the size of the letters.
 - On **Windows** `pwsh` (or `powershell`) opens with your profile (Windows 10 1809 or later). So that `\` `g` and `panel_follows_shell` know its folder, hdir puts an invisible mark that tells it (OSC 9;9) in front of your prompt once the profile is read. If you define another prompt in the session the folder is no longer known, and `\` `n` types whole paths. A program is running when the shell started one that uses the console (one with windows, such as Notepad, does not count).
 - Not in the trash, an archive or a list of found files.
 
@@ -935,7 +935,7 @@ Git 창(리더 키 `\ x g`, 명령 팔레트 `Git`, `[keys.bind]`의 `git`으로
 - stage는 터미널의 git과 같게 훅과 필터를 실행합니다. 그래서 저장소에 훅이나 모르는 설정이 있으면 처음에 무엇이 실행되는지 보이고 묻습니다(기본은 취소, 설정의 값은 숨김). 허용은 보기의 허용과 따로 `git-write.toml`에 남고, 훅의 내용이나 설정이 바뀌면 다시 묻습니다. 훅이 부르는 다른 파일이 바뀐 것은 알 수 없습니다.
 - 목록을 읽은 뒤 파일이 바뀌었으면 stage하지 않고 다시 읽습니다. 거르기를 했으면 보이는 파일만 넣습니다. 추적 안 하는 폴더는 안의 파일을 보이고 묻습니다.
 - 커밋(`c`)은 브랜치, 파일 수, 작성자, 실행될 훅을 보이고 제목과 여러 줄 본문을 받습니다. Tab으로 `커밋` 버튼에 가서 Enter를 누릅니다. Esc로 닫거나 훅이 거절해도 쓴 글은 hdir를 끝낼 때까지 남고, `c`로 다시 엽니다. 폼을 연 뒤 stage한 것이나 브랜치가 바뀌었으면 커밋하지 않고 알립니다. 병합·rebase·cherry-pick·revert 중에는 터미널에서 하라고 알립니다. 폼에 없던 파일이 커밋에 들어갔으면(훅이 더했거나 다른 터미널에서 stage함) 이름을 알립니다.
-- `편집기로`를 누르면 `$VISUAL`이나 `$EDITOR`로 글을 씁니다. 첫 줄이 제목입니다. 바로 돌아오는 편집기에는 기다리는 옵션을 주세요(`code --wait`). 커밋에 서명하는 저장소(`commit.gpgsign`)에서는 hdir 화면을 잠시 내리고 터미널에서 커밋하므로 암호를 물어도 됩니다. `hdir-gui`에는 편집기 버튼이 없고, 서명은 터미널 없이 되는 경우(암호 창이 따로 뜨는 pinentry, ssh-agent)에만 됩니다.
+- `편집기로`를 누르면 `$VISUAL`이나 `$EDITOR`로 글을 씁니다. 첫 줄이 제목입니다. 바로 돌아오는 편집기에는 기다리는 옵션을 주세요(`code --wait`). 커밋에 서명하는 저장소(`commit.gpgsign`)에서는 hdir 화면을 잠시 내리고 터미널에서 커밋하므로 암호를 물어도 됩니다. `hdir-gui`에서는 편집기가 [창 안에서](#창에서-프로그램-쓰기) 열리고, 서명은 터미널 없이 되는 경우(암호 창이 따로 뜨는 pinentry, ssh-agent)에만 됩니다.
 - 브랜치 전환(`u`)은 묻지 않고 바로 합니다. 커밋하지 않은 변경은 그대로 따라가고, 덮어쓰게 되면 git이 거절하며 걸린 파일을 보입니다(강제하지 않음). 원격 브랜치에서 누르면 같은 이름의 로컬 브랜치를 만들어 따라가게 합니다. 새 브랜치(`a`)는 지금 커밋에서 시작합니다. git이 무시하는 파일도 덮어쓰지 않습니다. 저장소가 훅 폴더를 정했거나(`core.hooksPath`, husky 등) 훅이 작업 폴더 안의 파일이면 옮겨 갈 커밋의 훅이 실행될 수 있어 전환할 때마다 묻습니다. 어느 브랜치에도 없는 커밋을 떠나면 그 해시를 알립니다. 병합·rebase 등의 중간에는 전환하지 않습니다.
 - 변경 버리기(`d`)는 지금 내용을 휴지통으로 옮긴 뒤 파일을 stage된(없으면 커밋된) 내용으로 되돌립니다. 추적 안 하는 파일과 폴더는 휴지통으로 가고, 폴더 안의 git이 무시하는 파일도 함께 가므로 따로 이름을 보여 줍니다. 휴지통에 넣지 못한 파일은 되돌리지 않습니다. stage한 변경, 충돌, 하위 저장소, Windows 네트워크 드라이브의 파일은 버리지 않습니다. 저장소의 훅은 실행하지 않습니다.
 - stash에 넣을 때(`a`) 메시지를 묻고, 추적 안 하는 파일이 있으면 그것도 넣을지 묻습니다. 꺼내기(`u`)는 잘 되면 목록에서 지우고, 충돌하거나 문제가 있으면 남겨 둡니다. 바뀐 파일의 stage 구분은 돌아오지 않고("바뀜"으로 나옴, 새 파일은 stage된 채 나옴), 따로 stage해 둔 내용이 파일의 내용과 다르면 stash를 목록에 남겨 둡니다. git이 말없이 지우거나 덮어쓰는 경우(커밋된 파일의 자리에 추적 안 하는 것이 있을 때, 꺼낼 파일의 자리에 git이 무시하는 파일이 있을 때, assume-unchanged 표시)에는 넣거나 꺼내지 않고 걸린 파일을 알립니다. 버린 stash의 해시는 상태 줄에 나오고 한동안 `git stash apply <해시>`로 되살릴 수 있습니다. 안에 있는 다른 저장소는 넣지 않고 몇 개인지 알립니다. 하위 저장소를 꺼내 둔 저장소에서는 넣지 않고 터미널에서 하라고 알립니다. 훅을 묻는 규칙은 전환과 같습니다.
@@ -965,7 +965,7 @@ Keys: `g` `h` `b` `s` the changes, history, branches and stashes (the same lette
 - `u` switches at once, without a question. Changes that are not committed come along; where they would be overwritten git refuses, and the files are shown (it is never forced). On a branch of a remote it makes a local one of the same name that follows it. A new branch (`a`) starts at the commit checked out. Ignored files are not overwritten either. When the repository says where the hooks are (`core.hooksPath`, husky and the like), or they are files of the work tree, it asks before every switch, as those of the other commit may run. When you leave a commit that no branch has, its hash is told. No switch in the middle of a merge, rebase or the like.
 - Discarding (`d`) moves what is there to the trash and puts the file back as it is staged (or committed). Untracked files and folders go to the trash, with the files that git ignores in a folder, which are named apart. What cannot go to the trash is not put back. Staged changes, conflicts, submodules and files on a Windows network drive are not discarded. No hook of the repository runs.
 - A new stash (`a`) asks for a message, and whether untracked files go too when there are any. `u` takes a stash out and drops it when all went well; with a conflict or a problem it stays. Changes that were staged come back as changed only (new files come back staged); where a staged version differs from the file, the stash stays in the list. Where git would delete or overwrite something without a word (something untracked in the place of a committed file, an ignored file in the place of a stashed one, files marked assume-unchanged) nothing is done, and the file is named. The hash of a dropped stash is in the status line: `git stash apply <hash>` brings it back for a while. Other repositories inside are left out and counted. With a submodule checked out nothing is stashed from here. Hooks are asked about as for a switch.
-- `Editor` opens the text in `$VISUAL` or `$EDITOR`; the first line is the title. Give an editor that comes back at once its option to wait (`code --wait`). Where commits are signed (`commit.gpgsign`) hdir leaves the screen for a moment and git commits in the terminal, so it can ask for a passphrase. `hdir-gui` has no editor button, and signs only where no terminal is needed (a pinentry with its own window, ssh-agent).
+- `Editor` opens the text in `$VISUAL` or `$EDITOR`; the first line is the title. Give an editor that comes back at once its option to wait (`code --wait`). Where commits are signed (`commit.gpgsign`) hdir leaves the screen for a moment and git commits in the terminal, so it can ask for a passphrase. In `hdir-gui` the editor opens [inside the window](#창에서-프로그램-쓰기); it signs only where no terminal is needed (a pinentry with its own window, ssh-agent).
 - A file in conflict and a submodule are not staged, and it says why. When another git is at work (`index.lock`) it only says so and never deletes the lock.
 - When it takes long, the time and the last line of output (a fetch or a push: only the time) are shown and Esc asks whether to stop. It goes on when the pane is closed, and is stopped when hdir quits. Stopping on Windows can leave an `index.lock`; hdir then shows where.
 - Looking never runs a program the repository chose (filters, hooks, signatures, external diffs). When its settings have keys hdir does not know, it names them (never their values) and asks whether to open it, Cancel by default. A yes is kept in `git-trust.toml` in the settings folder and asked again when those settings change.
@@ -1470,13 +1470,35 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - 창 닫기 버튼(Alt+F4)도 F10처럼 종료 여부를 묻고(`confirm_quit = false`면 바로 닫힘), 묻는 동안 한 번 더 닫으면 종료합니다. 작업 중이면 몇 번을 닫아도 닫히지 않고 "작업 중 종료" 창이 열립니다. 입력 중이던 대화상자나 명령줄은 그 창을 닫으면 그대로 돌아옵니다. 작업이 없을 때 다른 대화상자나 명령줄이 열려 있으면 그것을 지우지 않고 상태줄로 알리며, 키를 누르지 않고 닫기를 한 번 더 하면 종료합니다. 화면을 그릴 수 없는 상태(창에 그림을 못 보내는 오류)에서는 묻지 않고 바로 닫습니다. 이때 끊기는 작업이 있으면 그 내용을 콘솔(표준 오류)에 출력하고, 대기 중인 작업은 실행하지 않고 버립니다.
 - macOS의 Cmd+Q와 앱 메뉴의 Quit은 창 닫기 버튼과 같습니다(묻는 것도 같고, 최소화한 창은 되살려서 묻습니다). Dock의 종료와 로그아웃은 묻지 않고 끝냅니다. 즐겨찾기·마지막 위치·cwd 파일은 똑같이 저장하며 cwd 파일까지 먼저 씁니다. 실행 중인 파일 작업은 취소되고 대기 중인 작업은 버려지며, 작업 정리와 업로드는 합쳐서 10초까지만 기다립니다.
 - macOS의 `hdir-gui` 창에서는 왼쪽 Option이 Alt이고(왼쪽 Option+J는 Alt+J), 오른쪽 Option은 자판의 기호와 악센트를 입력합니다(예: 독일어 자판의 `@ [ ] { } ~`, 데드 키). 오른쪽 Option과 화살표·F키는 그 키만 누른 것과 같습니다(예: 오른쪽 Option+F8은 F8이라 삭제 확인이 뜹니다). 데드 키는 다음 글자를 칠 때까지 화면에 보이지 않습니다. 두 Option을 함께 누르면 Alt입니다. Cmd 조합은 글자로 입력되지 않습니다.
-- 아직 안 되는 것: 마우스, 편집기(F4)·셸 명령·확장자 연결 실행·SSH 비밀번호 입력, OSC 52 클립보드 복사처럼 터미널이 필요한 동작(상태줄에 안내하고 취소합니다), 번들 글꼴. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
+- 편집기(F4), 명령줄(`:`), 확장자 연결 프로그램(`background = true` 제외)은 [창 안에서](#창에서-프로그램-쓰기) 돕니다. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
+- 아직 안 되는 것: 마우스, 터미널이 필요한 Git 서명, hdir 업데이트와 패키지 변경, 서버의 셸 열기(`\` `!`), OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다), 번들 글꼴.
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
-- SSH 서버는 **키 인증만** 됩니다(ssh-agent나 암호 없는 키). 창에서는 비밀번호·키 암호를 입력할 수 없어 `BatchMode=yes`로 접속하고, 거절되면 ssh가 말한 이유와 함께 터미널의 hdir를 쓰라고 알립니다. 처음 접속하는 서버는 호스트 키 확인을 터미널에서 먼저 해야 합니다.
+- SSH 서버에는 먼저 묻지 않고(`BatchMode=yes`, ssh-agent나 암호 없는 키) 접속해 보고, ssh가 물어볼 것이 있으면 창 안의 작업 상자에서 다시 접속해 비밀번호 등을 받습니다. 연결을 함께 쓰지 못하는 곳(Windows의 ssh, 소켓을 만들 수 없는 경우)에서는 명령마다 다시 물어야 하므로 **키 인증만** 되고, 거절되면 ssh가 말한 이유를 보여 줍니다. 호스트 키가 바뀐 서버에는 접속하지 않습니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
+
+### 창에서 프로그램 쓰기
+
+`hdir-gui`에는 터미널이 없으므로, 터미널이 필요한 프로그램은 창 전체를 쓰는 작업 상자에서 돕니다. 터미널의 `hdir`는 전처럼 화면을 프로그램에 내주었다가 되찾습니다.
+
+- **무엇이**: SSH 로그인(비밀번호, 키 암호, 처음 접속하는 서버의 호스트 키 확인), 편집기(F4, 서버 파일과 Git 커밋 글도), 명령줄(`:`)의 명령, 모니터·서비스 창이 실행하는 명령, 확장자 연결(`[[assoc]]`)로 실행하는 프로그램(`background = true`는 빼고)입니다.
+- **키**: 상자가 열려 있는 동안 모든 키가 프로그램으로 갑니다. `\`와 F10, Esc도 그렇습니다. 창이 쓰는 것은 붙여넣기(macOS Cmd+V, Linux와 Windows Ctrl+Shift+V나 Shift+Insert)와 글자 크기 키뿐입니다. 상자가 그려지기 전에 누른 키와 그때부터 누르고 있던 키는 버립니다.
+- **맨 아래 줄**은 실행 중인 것의 이름을 보여 줍니다. 편집기는 끝나면 바로 돌아오고, 명령은 종료 코드를 보여 주고 아무 키나 기다립니다. 기다리는 동안 `↑` `↓` `PgUp` `PgDn` `Home` `End`로 지나간 출력을 볼 수 있습니다.
+- **창 닫기 버튼**(macOS는 Cmd+Q도)은 프로그램만 끝낼지 묻습니다. "취소"가 골라져 있고, hdir는 끝나지 않습니다. 묻는 동안 한 번 더 닫으면 프로그램을 끝냅니다. 끝낸 프로그램에서 저장하지 않은 것은 사라집니다.
+- 상자가 열려 있는 동안에도 파일 작업은 계속되고, 그 질문은 상자가 닫힌 뒤에 보입니다. 프로그램은 한 번에 하나만 실행합니다.
+- 명령이 뒤에 남긴 프로그램(`x &`)은 상자가 닫혀도 계속 돕니다. 단추로 끝낼 때는 함께 끝납니다.
+- 프로그램은 마우스를 쓸 수 없습니다.
+
+In `hdir-gui` a program that needs a terminal runs in a box over the whole window: an SSH login that asks (for a password, a key's passphrase, or whether an unknown host is the right one), the editor (F4, also for a file on a server and for the text of a Git commit), a command of the command line (`:`), a command of the monitor and service windows, and an association (`[[assoc]]`) without `background = true`. In a terminal `hdir` gives the screen away and takes it back, as before.
+
+- Every key goes to the program, also `\`, F10 and Esc. The window keeps only its paste keys (Cmd+V; on Linux and Windows Ctrl+Shift+V or Shift+Insert) and the keys for the size of the letters. A key pressed before the box is drawn, or held since then, is dropped.
+- The last row names what runs. An editor comes back at once when it ends; a command shows its exit code and waits for a key, and `↑` `↓` `PgUp` `PgDn` `Home` `End` look back through its output meanwhile.
+- The window's close button (on macOS also Cmd+Q) asks whether to end the program; "Cancel" is chosen and hdir goes on. Closing once more while it asks ends the program. What it had not saved is lost.
+- File jobs go on behind the box, and their questions are shown once it has closed. One program runs at a time.
+- What a command leaves in the background (`x &`) goes on after the box has closed; ending it with the button ends that too.
+- Programs cannot use the mouse.
 
 ## 개발
 

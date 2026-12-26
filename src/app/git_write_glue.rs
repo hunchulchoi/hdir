@@ -966,8 +966,7 @@ impl App {
             self.mono_ms(),
         );
         form.author = seen.author.clone();
-        // (the window has no terminal to give)
-        form.editor = !self.batch_login;
+        form.terminal = !self.batch_login;
         form.signs = signs;
         form.key = seen.key.as_ref().map(crate::git_write::Key::shown);
         self.status = None;

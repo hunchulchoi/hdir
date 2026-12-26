@@ -457,7 +457,10 @@ impl Gui<'_> {
         let Some(app) = self.session.app() else {
             return false;
         };
-        // edit / shell / master / run need a terminal to suspend into
+        // what needs a terminal is done in a box of its own
+        if app.work_in_a_box() {
+            self.redraws.changed();
+        }
         if app.cancel_pending_actions(&crate::tr!(
             "GUI에서는 아직 지원하지 않음 (HDIR-159)",
             "Not supported in the GUI yet (HDIR-159)"

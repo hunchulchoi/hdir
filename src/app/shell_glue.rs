@@ -45,10 +45,23 @@ pub(super) struct Start {
     pub cols: u16,
     /// Lines of earlier output to keep.
     pub lines: usize,
+    /// The terminal, if there is one that stays: then this has its size and
+    /// lines, and what goes on behind the program is not hung up.
+    pub screen: Option<Arc<Mutex<Screen>>>,
 }
 
 type Started = Result<Box<dyn Pty>, String>;
 pub(super) type Starter = dyn Fn(Start) -> Started + Send + Sync;
+
+pub(super) fn start_pty(s: &Start) -> anyhow::Result<pty::LocalPty> {
+    match &s.screen {
+        Some(screen) => {
+            let screen = Arc::clone(screen);
+            pty::spawn_on(&s.argv, &s.cwd, &s.set, &s.remove, screen, true)
+        }
+        None => pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols, s.lines),
+    }
+}
 
 /// The real start. No test of the app may run the user's own shell.
 pub(super) fn starter() -> Arc<Starter> {
@@ -56,7 +69,7 @@ pub(super) fn starter() -> Arc<Starter> {
         return Arc::new(|_| Err("no shell in tests".into()));
     }
     Arc::new(|s| {
-        let pty = pty::spawn(&s.argv, &s.cwd, &s.set, &s.remove, s.rows, s.cols, s.lines);
+        let pty = start_pty(&s);
         let pty = Box::new(pty.map_err(|e| format!("{e:#}"))?);
         let Some(session) = s.server else {
             return Ok(pty);
@@ -503,6 +516,7 @@ impl App {
             rows,
             cols,
             lines: self.settings.panel_shell_lines,
+            screen: None,
         };
         let spawned = std::thread::Builder::new()
             .name("shell-start".into())
@@ -607,10 +621,17 @@ impl App {
                             "셸이 끝남, 서버와 끊긴 것으로 보임: {name}",
                             "The shell ended, the connection seems to have broken: {name}"
                         )
+                    } else if cfg!(unix) && code == u32::MAX {
+                        crate::i18n::t(
+                            "셸이 신호를 받고 바로 끝남",
+                            "The shell was ended at once by a signal",
+                        )
+                        .into()
                     } else {
                         crate::tr!(
-                            "셸이 바로 끝남 (종료 코드 {code})",
-                            "The shell ended at once (exit code {code})"
+                            "셸이 바로 끝남 (종료 코드 {})",
+                            "The shell ended at once (exit code {})",
+                            code.cast_signed()
                         )
                     };
                     self.status = Some(if p.shown && p.focused {
@@ -642,13 +663,28 @@ impl App {
                 && (p.fresh
                     || (p.lively).is_some_and(|at| now.saturating_duration_since(at) < LIVELY))
         });
-        if lively { SOON } else { LOOK }
+        if lively || self.box_is_lively(now) {
+            SOON
+        } else {
+            LOOK
+        }
     }
 
     /// The terminal is to hand a paste over in one piece: only while the
     /// shell is typed into. Elsewhere hdir reads it as keys, as ever.
     pub fn wants_paste(&self) -> bool {
-        self.shell_is_typed_into()
+        match self.box_is_open() {
+            true => self.box_takes_text(),
+            false => self.shell_is_typed_into(),
+        }
+    }
+
+    /// When what is typed into now began, to know it again by.
+    fn typed_into_since(&self) -> Option<Instant> {
+        match &self.work_box {
+            Some(b) => Some(b.began),
+            None => self.shell_pane.as_ref().map(|p| p.began),
+        }
     }
 
     pub(super) fn shell_paste(&mut self, text: &str) -> bool {
@@ -665,13 +701,12 @@ impl App {
     /// The window's paste key: the clipboard's text for the shell, read on a
     /// worker. True when it was asked for.
     pub fn paste_from_clipboard(&mut self) -> bool {
-        let Some(shell) = (self.shell_pane.as_ref()).filter(|_| self.wants_paste()) else {
+        let Some(began) = self.typed_into_since().filter(|_| self.wants_paste()) else {
             return false;
         };
         if self.clip_read.is_some() {
             return false;
         }
-        let began = shell.began;
         let (tx, rx) = mpsc::channel();
         let read = Arc::clone(&self.clip_reader);
         let started = std::thread::Builder::new()
@@ -690,7 +725,7 @@ impl App {
         let Some((began, rx)) = &self.clip_read else {
             return false;
         };
-        let same = self.shell_pane.as_ref().is_some_and(|p| p.began == *began);
+        let same = self.typed_into_since() == Some(*began);
         let read = match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Ok(String::new()),
@@ -699,6 +734,7 @@ impl App {
         self.clip_read = None;
         match read {
             Ok(text) if text.is_empty() || !same => false,
+            Ok(text) if self.box_is_open() => self.box_paste(&text),
             Ok(text) => self.shell_paste(&text),
             Err(why) => {
                 self.status = Some(why);
@@ -1262,6 +1298,7 @@ impl App {
     /// Before hdir leaves: what ignores the hangup is killed by a thread a
     /// moment later, which has to get there.
     pub(super) fn finish_shells(&mut self) {
+        self.finish_box();
         self.drop_shells();
         for (_, mut pty) in self.shells_ending.drain(..) {
             pty.finish();

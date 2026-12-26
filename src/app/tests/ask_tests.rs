@@ -19,7 +19,10 @@ fn advance(ms: u64) {
 
 fn fake_mono() -> Instant {
     static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+    // (one base for all threads, so it may be older than the app of a later
+    // test, whose own clock begins as it is made: hours ahead of that)
+    let base = BASE.get_or_init(|| Instant::now() + Duration::from_secs(36_000));
+    *base + Duration::from_millis(NOW_MS.with(Cell::get))
 }
 
 fn tick_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
