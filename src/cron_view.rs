@@ -1,6 +1,7 @@
 //! The scheduled jobs pane and its add/edit form (HDIR-326). The pane never
 //! runs `crontab` on the UI thread: a worker loads, another writes.
 
+use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -975,6 +976,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CronPane, theme: &Theme,
         let text = t("읽는 중…", "Loading…");
         lines.push(Line::styled(fit_width(&format!(" {text}"), w), base));
     }
+    let list = spots::rows(inner, lines.len(), body);
+    spots::note_stops(list, pane.top, pane.cursor, pane.rows.len(), |i| {
+        pane.rows[i].selectable()
+    });
     for i in pane.top..(pane.top + body).min(pane.rows.len()) {
         let row = &pane.rows[i];
         let chosen = i == pane.cursor && row.selectable();

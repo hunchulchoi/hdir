@@ -5,6 +5,7 @@
 //! passed on to the outer terminal but characters and colours, and nothing
 //! it says is acted on here.
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use std::ffi::OsString;
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -308,6 +309,21 @@ impl Screen {
     pub fn scroll_up(&mut self, lines: usize) {
         let to = self.scrolled().saturating_add(lines);
         self.parser.screen_mut().set_scrollback(to);
+    }
+
+    /// One row of the wheel: earlier output or, where a program has the whole
+    /// screen (there is none of it then), the arrow to send to it, as other
+    /// terminals do.
+    pub fn turn(&mut self, down: bool) -> Option<KeyEvent> {
+        if self.parser.screen().alternate_screen() {
+            let arrow = if down { KeyCode::Down } else { KeyCode::Up };
+            return Some(KeyEvent::from(arrow));
+        }
+        match down {
+            true => self.scroll_down(1),
+            false => self.scroll_up(1),
+        }
+        None
     }
 
     pub fn scroll_down(&mut self, lines: usize) {

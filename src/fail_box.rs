@@ -457,6 +457,7 @@ impl FailBox {
             .style(base);
         let rect = crate::dialog::centered(area, width, height);
         crate::dialog::clear(frame, rect);
+        spots::note(rect, Spot::Turns);
         // what the last row says can be pressed
         let of = spots::name_of((&f.title, &f.summary));
         debug_assert_eq!(Some(of), self.id());

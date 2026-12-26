@@ -941,3 +941,30 @@ fn quitting_waits_until_the_ssh_of_a_servers_docker_reader_is_stopped() {
     quit(&mut app);
     assert_eq!(stall.ended(), 1);
 }
+
+#[test]
+fn docker_the_mouse_goes_to_a_row_and_two_presses_show_its_log() {
+    let (_fake, _t, mut app) = env();
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+    let line = app.mouse.spots.lines()[0];
+    super::mouse::double_click(&mut app, line);
+    assert!(app.docker.as_ref().unwrap().log.is_some());
+}
+
+/// The rows beside a window over the list are not pressed: that window has
+/// the arrows.
+#[test]
+fn docker_rows_are_not_pressed_beside_a_failure() {
+    let (_fake, _t, mut app) = env();
+    app.mono = super::job_window::fake_mono;
+    draw_app(&mut app, 100, 24);
+    let lines = app.mouse.spots.lines();
+    let items = (0..80).map(|i| format!("item {i:02}")).collect();
+    app.tell_failure(crate::fail_box::Failure::new("안 됨", "까닭", items));
+    let shot = draw_app(&mut app, 100, 24);
+    super::job_window::advance(1000);
+    for line in lines.iter().rev() {
+        assert!(!super::mouse::click_unseen(&mut app, (line.x, line.y)));
+    }
+    assert_eq!(draw_app(&mut app, 100, 24), shot);
+}

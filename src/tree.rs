@@ -5,6 +5,7 @@
 //! worker by the app), so nothing here touches the filesystem.
 
 use crate::pwalk::{allowed_devices, may_enter};
+use crate::spots;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2752,6 +2753,9 @@ pub fn render(
     let h = inner.height as usize;
     let cur = tree.cursor_index(&rows);
     tree.scroll = crate::ui::visible_offset(cur, tree.scroll, h);
+    spots::note_stops(inner, tree.scroll, cur, rows.len(), |i| {
+        matches!(rows[i].kind, RowKind::Folder { .. } | RowKind::Place)
+    });
     let w = inner.width as usize;
     let lines: Vec<Line> = rows
         .iter()

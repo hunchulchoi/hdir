@@ -538,8 +538,21 @@ impl App {
         }
     }
 
-    /// The mouse answers the box's own question, and does nothing else yet.
+    /// The mouse answers the box's own question, and the wheel looks back
+    /// through the output. The program gets nothing of it.
     fn box_pressed(&mut self, event: &MouseEvent) -> bool {
+        if let Some(down) = mouse_glue::turn_of(event.kind) {
+            let Some(b) = self.work_box.as_mut().filter(|b| b.ask.is_none()) else {
+                return false;
+            };
+            let (arrow, form) = b.on_screen(|s| (s.turn(down), s.application_cursor()));
+            if let (Some(key), Stage::Runs { pty, .. }) = (arrow, &mut b.stage)
+                && let Some(bytes) = keys::encode(&key, form)
+            {
+                pty.send(&bytes);
+            }
+            return true;
+        }
         let Some((index, of)) = self.button_pressed(event) else {
             return false;
         };
@@ -594,6 +607,8 @@ impl App {
                         b.shared.interrupted.store(true, Ordering::SeqCst);
                     }
                     pty.send(&bytes);
+                    // (the wheel may have gone back)
+                    b.shared.on_screen(Screen::scroll_to_end);
                 }
             }
             Stage::Key(_, pressed) => {

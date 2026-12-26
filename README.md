@@ -1490,7 +1490,11 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - **확인창과 실패 창**: 단추나 맨 아래 줄의 `Enter: Yes`, `N/Esc: No`, `Enter/Esc: 닫기`를 누릅니다. 영구 삭제 같은 빨간 확인창도 단추로 답하지만, 키로 답할 때 기다리는 시간과 대상 확인은 똑같이 거칩니다.
 - 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다.
 - macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
-- 아직 안 되는 것: 도구 창과 뷰어의 목록, 셸과 작업 상자의 휠, 끌어서 글자 고르기, 파일 끌어 옮기기.
+- **도구 창**(Docker, 서비스, 패키지, 모니터, Git 등)과 이동·검색 창: 줄을 누르면 커서가 가고, 두 번 누르면 Enter입니다. 폴더 비교와 정리 화면에서는 두 번 눌러도 커서만 갑니다(거기서 Enter는 복사와 삭제입니다). 글자를 입력하는 동안에는 줄이 눌리지 않습니다.
+- **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다.
+- **옆 패널의 로그·모니터·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
+- **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
+- 아직 안 되는 것: 끌어서 글자 고르기, 파일 끌어 옮기기.
 
 The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
 
@@ -1500,7 +1504,11 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - **Questions and the failure box**: click a button, or `Enter: Yes`, `N/Esc: No`, `Enter/Esc: close` on the last line. A red question, such as for a permanent delete, can be answered this way too, after the same wait and the same check of what is deleted as with the keys.
 - A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it.
 - On macOS the click that brings the window to the front does nothing else.
-- Not yet: the lists of tool windows and the viewer, the wheel in the shell and in the box for programs, selecting text by dragging, dragging files.
+- **Tool windows** (Docker, services, packages, the monitor, Git and so on) and the jump and search windows: a click puts the cursor on the row, a double click is Enter. In the folder compare and the cleanup view a double click only moves the cursor (Enter copies or deletes there). While something is being typed the rows cannot be clicked.
+- **Viewer, help, compare, properties**: the wheel turns the text.
+- **A log, the monitor or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
+- **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
+- Not yet: selecting text by dragging, dragging files.
 
 ### 창에서 프로그램 쓰기
 

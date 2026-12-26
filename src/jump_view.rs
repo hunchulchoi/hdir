@@ -9,6 +9,7 @@
 //! on the results of the query that is on screen: while the results of the
 //! last keystroke are still being worked out they do nothing.
 
+use crate::spots;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -675,6 +676,7 @@ pub fn render(
         return;
     }
     view.scroll = crate::ui::visible_offset(view.cursor, view.scroll, rows);
+    spots::note_lines(list, view.scroll, view.cursor, view.hits.len());
     let lines: Vec<Line> = view
         .hits
         .iter()

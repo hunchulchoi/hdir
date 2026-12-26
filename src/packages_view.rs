@@ -7,6 +7,7 @@
 //! A search (`i`) is a worker's too; its results take the place of the list,
 //! which is put aside until Esc.
 
+use crate::spots;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1592,6 +1593,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         pane.top = pane.cursor + 1 - body;
     }
     let end = lines.len() + body;
+    let list = spots::rows(inner, lines.len(), body);
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let p = &pane.rows[pane.order[pos]];
         let selected = pane.selected.contains(&id_of(p));

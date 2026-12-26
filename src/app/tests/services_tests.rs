@@ -896,3 +896,9 @@ fn quitting_waits_until_the_ssh_of_a_servers_services_reader_is_stopped() {
     quit(&mut app);
     assert_eq!(stall.ended(), 1);
 }
+
+#[test]
+fn services_the_mouse_goes_to_a_row() {
+    let (_fake, _t, mut app) = env();
+    super::mouse::rows_take_the_cursor(&mut app, 2);
+}

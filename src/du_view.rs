@@ -1,6 +1,7 @@
 //! The disk usage pane on the screen: the rows the worker of `du` reports
 //! (biggest first, with a bar and a share), the cursor, and its drawing.
 
+use crate::spots;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
@@ -834,6 +835,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
     } else if body > 0 && pane.cursor >= pane.top + body {
         pane.top = pane.cursor + 1 - body;
     }
+    let list = spots::rows(inner, 0, body);
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     let total = pane.total();
     let max = pane.rows.iter().map(|r| r.size).max().unwrap_or(0);
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height.into());

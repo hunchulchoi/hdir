@@ -3,6 +3,7 @@
 //! State and key handling are pure; keys arrive as keymap [`Action`]s from the
 //! viewer context.
 
+use crate::spots::{self, Spot};
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -352,6 +353,7 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     frame.render_widget(block, area);
     let w = inner.width as usize;
     screen.resize(w, inner.height as usize);
+    spots::note(inner, Spot::Turns);
     let lines: Vec<Line> = if screen.sections.is_empty() {
         screen
             .lines
@@ -447,6 +449,7 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let w = inner.width as usize;
     let body_rows = inner.height.saturating_sub(1);
     screen.resize(w, body_rows as usize);
+    spots::note(inner, Spot::Turns);
     let body = Rect {
         height: body_rows,
         ..inner

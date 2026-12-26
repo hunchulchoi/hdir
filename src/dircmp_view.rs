@@ -3,6 +3,7 @@
 //! live here. The comparison is [`crate::dircmp`], the walk
 //! [`crate::dircmp_fs`].
 
+use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -461,6 +462,8 @@ pub fn render_with(
     let visible = view.visible();
     view.cursor = view.cursor.min(visible.len().saturating_sub(1));
     view.scroll = crate::ui::visible_offset(view.cursor, view.scroll, h);
+    let list = spots::rows(inner, HEAD, h);
+    spots::note_lines(list, view.scroll, view.cursor, visible.len());
     let show_size = half >= 24;
     let show_time = half >= 44;
     let side = |e: Option<&dircmp::Entry>| -> (String, Style) {

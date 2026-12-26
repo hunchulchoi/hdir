@@ -4,6 +4,7 @@
 //! runs systemctl on the UI thread: the list comes from a worker, and an
 //! action runs on one (one at a time).
 
+use crate::spots;
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -777,6 +778,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut ServicesPane, theme: &Th
         header_text(w),
         base.add_modifier(Modifier::BOLD),
     ));
+    let list = spots::rows(inner, 1, body);
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     for pos in pane.top..(pane.top + body).min(pane.order.len()) {
         let u = &pane.rows[pane.order[pos]];
         let style = if pos == pane.cursor {

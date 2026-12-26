@@ -3,6 +3,7 @@
 //! asks for comes back as an [`Outcome`] and `app/cleanup_glue.rs` does it.
 //! Nothing is ever selected by itself.
 
+use crate::spots;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -789,6 +790,8 @@ pub fn render(
             view.top -= 1;
         }
     }
+    let list = spots::rows(area, lines.len(), body);
+    spots::note(list, spots::Spot::Turns);
     let mut left = body;
     let mut shown = 0;
     for i in view.top..view.rows.len() {
@@ -806,6 +809,8 @@ pub fn render(
             }
         };
         for l in view.row_lines(row, w, now).into_iter().take(left) {
+            let y = area.y + lines.len() as u16;
+            spots::note_line(list, y, i as i32 - view.cursor as i32);
             lines.push(line(&l, style));
             left -= 1;
         }

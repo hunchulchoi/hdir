@@ -1176,3 +1176,10 @@ fn what_an_old_git_says_of_a_setting_is_shown() {
     loaded(&mut app);
     shows(&mut app, 120, 24, "unsupported value for gpg.format: ssh");
 }
+
+#[test]
+fn the_mouse_goes_to_a_row_of_the_git_window() {
+    let Some(tmp) = changed() else { return };
+    let mut app = open(tmp.path());
+    super::mouse::rows_take_the_cursor(&mut app, 4);
+}

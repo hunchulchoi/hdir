@@ -630,3 +630,11 @@ fn the_failure_box_shows_over_the_full_screen_pane() {
     let shown = screen(&mut app, 70, 24);
     assert!(shown.contains("예약 작업 저장 실패"), "{shown}");
 }
+
+/// The headings and the notes between the jobs are passed over.
+#[test]
+fn cron_the_mouse_goes_to_a_job() {
+    let tab = "# one\n0 1 * * * a\nMAILTO=x\n0 2 * * * b\n\n0 3 * * * c\n";
+    let (_fake, _t, _b, mut app) = open(tab);
+    super::mouse::rows_take_the_cursor(&mut app, 3);
+}

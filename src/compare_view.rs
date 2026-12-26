@@ -7,6 +7,7 @@
 //! switching layout or hiding equal lines picks another precomputed
 //! [`Layout`] and finds the top row by binary search.
 
+use crate::spots::{self, Spot};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -682,6 +683,7 @@ pub fn render(
     let w = inner.width as usize;
     let unified = w < NARROW;
     view.set_unified(unified);
+    spots::note(inner, Spot::Turns);
     let [lp, rp] = view.sides();
     let dim = base.fg(theme.hidden);
     let title = base.fg(theme.title);

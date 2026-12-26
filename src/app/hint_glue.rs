@@ -10,8 +10,27 @@ impl App {
     /// typed into something (command line, filter, a dialog, the palette, a
     /// rename form, a search box...) or another view has the keys.
     pub(super) fn hint_context(&self) -> Option<Context> {
+        if self.over_the_files() || self.follow_takes_keys() || self.tool_window().is_some() {
+            return None;
+        }
+        if let Some(v) = &self.viewer {
+            return v.input.is_none().then_some(Context::Viewer);
+        }
+        // no list of keys over the shell: they are all its own
+        if self.shell_takes_keys() {
+            return None;
+        }
+        if self.trash_views[self.active].is_some() {
+            return Some(Context::Trash);
+        }
+        Some(Context::Panel)
+    }
+
+    /// A line is being typed, or a window (none of the tool windows, nor the
+    /// viewer) is over the files and what is beside them.
+    pub(super) fn over_the_files(&self) -> bool {
         // the order `handle_key_inner` gives the keys in
-        let typing = self.cmdline.is_some()
+        self.cmdline.is_some()
             || self.filter_input.is_some()
             || self.dialog.is_some()
             || self.palette.is_some()
@@ -32,22 +51,6 @@ impl App {
             || self.rename.is_some()
             || self.menu.is_some()
             || self.splash.is_some()
-            || self.follow_takes_keys()
-            || self.tool_window().is_some();
-        if typing {
-            return None;
-        }
-        if let Some(v) = &self.viewer {
-            return v.input.is_none().then_some(Context::Viewer);
-        }
-        // no list of keys over the shell: they are all its own
-        if self.shell_takes_keys() {
-            return None;
-        }
-        if self.trash_views[self.active].is_some() {
-            return Some(Context::Trash);
-        }
-        Some(Context::Panel)
     }
 
     /// The keymap context the next key is looked up in, in the order
