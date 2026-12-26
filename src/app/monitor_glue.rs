@@ -1,7 +1,7 @@
 //! The system monitor pane (Alt+M) in the app: opening it, the keys it
 //! takes, the question before a process is ended and what the workers
-//! answer. The pane is `monitor_view` (its ports tab is `ports_view`, its
-//! network tab `netinfo_view`); the samples are `monitor`, the commands
+//! answer. The pane is `monitor_view` (its ports and connections tabs are
+//! `ports_view`, its network tab `netinfo_view`); the samples are `monitor`, the commands
 //! `ports` and `netinfo`.
 
 use super::*;
