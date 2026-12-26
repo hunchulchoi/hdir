@@ -1013,7 +1013,7 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 - 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
 - 빠른 보기(Ctrl+Q)가 켜져 있으면 같은 미리보기가 반대편 패널에 이미 있으므로 정보 열은 명령만 보여 주고 열 전체 높이를 씁니다.
-- 마우스: hdir는 아직 마우스 입력을 받지 않습니다. 패널 칸 계산(`ui::panel_at`)은 정보 열 너비를 빼고 하므로 마우스를 붙일 때 오른쪽 패널이 정보 열에 밀리지 않습니다.
+- 마우스는 [창 버전](#창에서-마우스-쓰기)에서만 씁니다. 터미널의 `hdir`는 마우스 입력을 받지 않으므로 터미널에서 글자를 고르고 복사하는 기능이 그대로 됩니다.
 
 속성 보기(Alt+I / Alt+Enter): 커서 항목 하나(선택 항목이 아니고 `..`는 제외)의 속성을 가운데 팝업으로 보여 줍니다. 열자마자 목록이 이미 아는 값(종류, 크기, 수정 시각, 권한)을 먼저 그리고 `읽는 중…`을 붙이며, 작업 스레드가 나머지를 읽어 오면 표를 채웁니다(UI 스레드는 파일을 읽지 않습니다). 로컬 파일은 이름·전체 경로·종류(일반 파일은 앞 4 KiB로 텍스트/이미지/바이너리 등 구분)·크기(바이트와 단위)·수정/접근/생성 시각·권한(8진수와 `-rw-r--r--`)·소유자·그룹·하드 링크 수·아이노드를 보이고(Windows는 권한 대신 읽기 전용/숨김/시스템 속성), 심볼릭 링크는 링크에 적힌 대상, 실제 경로, 상태(정상/깨짐/순환), 대상의 종류와 크기를 더합니다. FIFO나 소켓은 열지 않고 종류만 봅니다. 원격(SSH) 패널은 열자마자 목록이 아는 값을 보이고, 이어서 서버에서 `stat`(GNU `-c` 또는 BSD `-f`)을 한 번 실행해 권한·소유자와 그룹(이름과 번호)·크기·수정/접근/변경/생성 시각·링크 수·아이노드·링크 대상과 상태·`file`이 있으면 MIME 유형을 채웁니다(워커 스레드, 명령은 `sh -c`로 감싸 fish·csh 로그인 셸에서도 같음; 실패하면 목록 값을 두고 이유를 안내). 압축 파일 안의 항목은 목록이 아는 값만 보여 주고 모르는 값의 행은 빼며, 읽는 중 닫거나 다른 항목을 열면 늦게 온 답은 버립니다. 로컬 zip·tar·tar.gz 파일 위에서는 항목 수(파일·폴더·링크)·압축 전/후 크기·압축률·가장 큰 항목을 더하고(압축 후 크기·압축률은 zip·tar.gz만, 앞쪽 5만 항목과 풀린 크기 1 GiB까지만 읽고 넘으면 `(앞쪽 항목만 읽음)`으로 표시, 256 MiB가 넘는 tar는 읽지 않음, zip 중앙 디렉터리가 64 MiB를 넘으면 읽지 않고 이유를 안내). 끝 기록(zip64 포함)이 항목 수·디렉터리 크기 한도를 넘는다고 적힌 조작된 zip은 속성 보기뿐 아니라 열어 보기에서도 거절합니다, 변경 시각(ctime)도 보입니다. 이름과 링크 대상의 제어 문자는 `?`로 바꾸고 긴 값(경로 등)은 여러 줄로 줄바꿈해 전체를 보여 주고(한 값은 512칸까지, 넘으면 `…`), 내용이 길면 ↑↓ / PageUp / PageDown / Home / End로 스크롤합니다. 아직 내려받지 않은 클라우드 파일은 읽으면 내려받기가 시작되므로 내용·체크섬·압축 파일 통계·확장 속성을 읽지 않고 종류에 `내려받지 않은 클라우드 파일`이라고 보입니다. 폴더는 종류 아래에 안에 든 것 전체의 `크기`(파일 길이의 합), `디스크 사용`(할당된 블록, Windows에는 없음), `항목`(`파일 1,234 · 폴더 56`)을 더합니다. 작업 스레드가 디스크 사용량 창과 같은 방식(링크는 따라가지 않고, 다른 파일 시스템은 들어가지 않으며, 하드 링크는 한 번만)으로 세고, 그동안 숫자가 늘며 `계산 중…`이 붙습니다. 읽지 못한 폴더, 건너뛴 파일 시스템, 제외한 클라우드 폴더(`클라우드 폴더 N개 제외`, 디스크 사용량 창과 같은 규칙)는 세기가 끝난 뒤 아래에 줄을 더해 알립니다. 창을 닫거나 다른 항목을 열면 세기를 멈춥니다. 로컬 폴더의 계산은 디스크 사용량 창과 합쳐 동시에 4개까지이며 넘으면 자리가 날 때까지 기다립니다. 원격 폴더는 서버의 `du`로 세어 크기 하나만 보입니다(GNU·BusyBox는 `디스크 사용`, BSD·macOS는 `크기`, 항목 수 없음). Esc, Enter, 같은 키로 닫고 열려 있는 동안 다른 키는 패널로 가지 않습니다. 네트워크 마운트처럼 느린 곳을 읽는 요청이 멈춰도 스레드가 쌓이지 않도록 읽기 스레드는 동시에 2개까지만 만들며, 가득 차면 목록의 값만 보여 주고 `자세한 정보를 읽는 중인 이전 요청이 끝나지 않음`이라고 알린 뒤, 자리가 나면 알아서 읽기 시작합니다. 확장 속성(macOS·Linux 로컬)은 `xattr 이름` 행으로 값 크기와 짧은 글자 값을 보이고(32개까지, 나머지는 개수만; 링크는 따라가지 않음), macOS의 `com.apple.quarantine`은 값 그대로, `kMDItemWhereFroms`는 URL 목록으로 풀어 보입니다. Windows의 대체 데이터 스트림은 아직 보여 주지 않습니다. 키는 `[keys.bind]`의 `properties`로 바꿀 수 있고, Windows Terminal은 Alt+Enter를 전체 화면 전환에 써서 앱에 전달하지 않을 수 있으니 거기서는 Alt+I를 쓰세요.
 
@@ -1471,13 +1471,36 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - macOS의 Cmd+Q와 앱 메뉴의 Quit은 창 닫기 버튼과 같습니다(묻는 것도 같고, 최소화한 창은 되살려서 묻습니다). Dock의 종료와 로그아웃은 묻지 않고 끝냅니다. 즐겨찾기·마지막 위치·cwd 파일은 똑같이 저장하며 cwd 파일까지 먼저 씁니다. 실행 중인 파일 작업은 취소되고 대기 중인 작업은 버려지며, 작업 정리와 업로드는 합쳐서 10초까지만 기다립니다.
 - macOS의 `hdir-gui` 창에서는 왼쪽 Option이 Alt이고(왼쪽 Option+J는 Alt+J), 오른쪽 Option은 자판의 기호와 악센트를 입력합니다(예: 독일어 자판의 `@ [ ] { } ~`, 데드 키). 오른쪽 Option과 화살표·F키는 그 키만 누른 것과 같습니다(예: 오른쪽 Option+F8은 F8이라 삭제 확인이 뜹니다). 데드 키는 다음 글자를 칠 때까지 화면에 보이지 않습니다. 두 Option을 함께 누르면 Alt입니다. Cmd 조합은 글자로 입력되지 않습니다.
 - 편집기(F4), 명령줄(`:`), 확장자 연결 프로그램(`background = true` 제외)은 [창 안에서](#창에서-프로그램-쓰기) 돕니다. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
-- 아직 안 되는 것: 마우스, OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다), 번들 글꼴.
+- 패널, 메뉴, 확인창의 단추를 [마우스로](#창에서-마우스-쓰기) 누를 수 있습니다.
+- 아직 안 되는 것: OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다), 번들 글꼴.
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
 - SSH 서버에는 먼저 묻지 않고(`BatchMode=yes`, ssh-agent나 암호 없는 키) 접속해 보고, ssh가 물어볼 것이 있으면 창 안의 작업 상자에서 다시 접속해 비밀번호 등을 받습니다. 연결을 함께 쓰지 못하는 곳(Windows의 ssh, 소켓을 만들 수 없는 경우)에서는 명령마다 다시 물어야 하므로 **키 인증만** 되고, 거절되면 ssh가 말한 이유를 보여 줍니다. 호스트 키가 바뀐 서버에는 접속하지 않습니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
+
+### 창에서 마우스 쓰기
+
+`hdir-gui`에서만 됩니다. 누르는 것은 언제나 어떤 키와 같으므로, 마우스가 없어도 못 하는 일은 없습니다.
+
+- **목록**: 누르면 그 패널로 가고 커서가 그 줄에 놓입니다. 두 번 누르면 Enter와 같습니다(폴더로 들어가기, 파일 열기). 오른쪽 단추나 Cmd(Linux와 Windows는 Ctrl)를 누른 채 누르면 고르거나 고르기를 풉니다. 휠은 포인터가 있는 목록을 한 칸에 세 줄씩 움직입니다.
+- **기능키 줄**: 누르면 그 F키입니다. Shift·Ctrl·Alt를 누른 채 누르면 그 조합입니다.
+- **메뉴**(`\` 메뉴, F9 메뉴, 즐겨찾기 등): 항목을 누르면 실행합니다.
+- **확인창과 실패 창**: 단추나 맨 아래 줄의 `Enter: Yes`, `N/Esc: No`, `Enter/Esc: 닫기`를 누릅니다. 영구 삭제 같은 빨간 확인창도 단추로 답하지만, 키로 답할 때 기다리는 시간과 대상 확인은 똑같이 거칩니다.
+- 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다.
+- macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
+- 아직 안 되는 것: 도구 창과 뷰어의 목록, 셸과 작업 상자의 휠, 끌어서 글자 고르기, 파일 끌어 옮기기.
+
+The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
+
+- **Lists**: a click goes to that panel and puts the cursor on the row; a double click is Enter. The right button, or a click with Cmd (Ctrl on Linux and Windows) held, selects the entry or takes the mark off. The wheel moves the list under the pointer, three rows a notch.
+- **Key bar**: a slot is its F key, together with Shift, Ctrl or Alt if held.
+- **Menus** (the `\` menu, F9, favorites and so on): a click on an entry runs it.
+- **Questions and the failure box**: click a button, or `Enter: Yes`, `N/Esc: No`, `Enter/Esc: close` on the last line. A red question, such as for a permanent delete, can be answered this way too, after the same wait and the same check of what is deleted as with the keys.
+- A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it.
+- On macOS the click that brings the window to the front does nothing else.
+- Not yet: the lists of tool windows and the viewer, the wheel in the shell and in the box for programs, selecting text by dragging, dragging files.
 
 ### 창에서 프로그램 쓰기
 

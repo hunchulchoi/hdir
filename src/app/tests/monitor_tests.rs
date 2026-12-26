@@ -71,6 +71,12 @@ fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> Mon
     )
 }
 
+/// A monitor that measures nothing.
+pub(super) fn idle() -> MonitorPane {
+    let platform = crate::ports::Platform::Linux;
+    pane(snap(), &Arc::new(Spy::default()), platform)
+}
+
 fn ports_pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> PortsPane {
     PortsPane::with_source(
         Box::new(move || {

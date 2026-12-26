@@ -50,7 +50,7 @@ pub struct GuiMods {
 }
 
 impl GuiMods {
-    fn to_crossterm(self) -> KeyModifiers {
+    pub(super) fn to_crossterm(self) -> KeyModifiers {
         let mut m = KeyModifiers::NONE;
         m.set(KeyModifiers::CONTROL, self.ctrl);
         m.set(KeyModifiers::ALT, self.alt);

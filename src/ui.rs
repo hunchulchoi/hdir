@@ -19,6 +19,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::panels_layout::{Input, OtherView, PanelsLayout, Place, Rule, compute};
 use crate::preview::Preview;
+use crate::spots::{self, Spot};
 use crate::theme::Theme;
 use crate::trash::{TrashEntry, TrashSort, TrashView, format_local};
 use crate::vfs::Location;
@@ -571,6 +572,24 @@ fn row_text(e: &Entry, selected: bool, favorite: bool, width: usize, icons: bool
     format!("{} {:>8}", fit_width(&name, width - 9), right)
 }
 
+/// A slot of the key bar, `x` cells into its row.
+fn note_slot(row: Rect, x: usize, width: usize, (key, label): &(String, String)) {
+    if !key.is_empty() && !label.is_empty() {
+        let at = Rect {
+            x: row.x.saturating_add(x as u16),
+            width: width as u16,
+            ..row
+        };
+        spots::note(at.intersection(row), Spot::Bar(key.clone()));
+    }
+}
+
+/// Panel `side` is drawn at `area`, its list at `list`.
+fn note_panel(area: Rect, list: Rect, side: usize, first: usize) {
+    spots::note(area, Spot::Side(side));
+    spots::note(list, Spot::Rows { side, first });
+}
+
 /// The Dev box of panel `i`; `side` numbers it when it is shown alone.
 fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option<&str>) {
     let (panel, theme) = (view.panels[i], view.panel_themes[i]);
@@ -592,6 +611,7 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    note_panel(area, inner, i, panel.scroll);
     let look = RowLook {
         favorites: view.favorites,
         classic: None,
@@ -1029,6 +1049,16 @@ pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
         .split(layout(mode, area).panels)[covered]
 }
 
+/// Something is drawn in the other panel's place next: a press there is not
+/// for that panel.
+pub fn cover_side(mode: Mode, area: Rect, active: usize) {
+    spots::note(follow_area(mode, area, active), Spot::Wall);
+    if mode == Mode::Classic {
+        let path = halves(classic_areas(area).path)[1 - active.min(1)];
+        spots::note(path.intersection(area), Spot::Wall);
+    }
+}
+
 /// Classic: the path row of the half the follow pane covers names the
 /// followed file, as Quick View's does. Dev has no such row.
 pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &str, theme: &Theme) {
@@ -1159,15 +1189,19 @@ pub fn draw(frame: &mut Frame, view: &View) {
         };
         let side = shown.label();
         match view.trash[i] {
-            Some(tv) => draw_trash_panel(
-                frame,
-                r,
-                tv,
-                view.active == i,
-                view.panel_themes[i],
-                view.icons,
-                side,
-            ),
+            Some(tv) => {
+                draw_trash_panel(
+                    frame,
+                    r,
+                    tv,
+                    view.active == i,
+                    view.panel_themes[i],
+                    view.icons,
+                    side,
+                );
+                let inner = Block::default().borders(Borders::ALL).inner(r);
+                note_panel(r, inner, i, tv.scroll);
+            }
             None => draw_panel(frame, r, view, i, side),
         }
     }
@@ -1217,6 +1251,10 @@ pub fn draw(frame: &mut Frame, view: &View) {
         Paragraph::new(fkey_line(area.width as usize, view.fkeys, view.theme)),
         areas.fkeys,
     );
+    let slot_w = area.width as usize / view.fkeys.len().max(1);
+    for (i, slot) in view.fkeys.iter().enumerate() {
+        note_slot(areas.fkeys, i * slot_w, slot_w, slot);
+    }
     if view.cmdline.is_some() {
         let x = UnicodeWidthStr::width(prompt) + cursor_col + lead;
         let x = input_row.x + (x as u16).min(input_row.width.saturating_sub(1));
@@ -1694,6 +1732,11 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
     let used: usize = named.iter().map(Span::width).sum();
     named.extend(classic_fkey_line(w - used, &top, theme).spans);
     frame.render_widget(Paragraph::new(Line::from(named)), a.fkeys);
+    let mut x = used;
+    for (slot, body) in top.iter().zip(fkey_bodies(w - used, top.len())) {
+        note_slot(a.fkeys, x, body, slot);
+        x += body + 1;
+    }
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let path = panels_in(view, area.width, a.path);
@@ -1704,6 +1747,9 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             (None, Place::Side(r)) => (r, true),
             (None, _) => continue,
         };
+        if !covered {
+            spots::note(r, Spot::Side(i));
+        }
         let label = if covered {
             ""
         } else {
@@ -1804,6 +1850,7 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
             Paragraph::new(lines).style(Style::default().fg(pt.fg).bg(pt.bg)),
             list,
         );
+        note_panel(r, list, i, scroll);
         draw_scrollbar(
             frame,
             bar,
@@ -1836,10 +1883,21 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
         Some(_) => None,
         None => view.panels[active].current(),
     };
-    frame.render_widget(
-        Paragraph::new(info_line(view, current, owners, w, theme)),
-        a.info,
-    );
+    let info = info_line(view, current, owners, w, theme);
+    let mut x = 0;
+    for (i, span) in info.spans.iter().enumerate() {
+        // `F1` and `=Help`
+        let label = info
+            .spans
+            .get(i + 1)
+            .and_then(|l| l.content.strip_prefix('='));
+        if let Some(label) = label {
+            let slot = (span.content.to_string(), label.to_string());
+            note_slot(a.info, x, span.width() + 1 + label.width(), &slot);
+        }
+        x += span.width();
+    }
+    frame.render_widget(Paragraph::new(info), a.info);
     if view.cmdline.is_some() {
         let x = 1 + UnicodeWidthStr::width(prompt.as_str()) + cursor_col;
         let x = a.status.x + (x as u16).min(a.status.width.saturating_sub(1));

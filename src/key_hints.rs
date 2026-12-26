@@ -731,9 +731,34 @@ pub fn render_box_with_head(
     frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 
+/// The key that a slot of the key bar shows as `text`, with the modifiers
+/// `held`: a bare number is an F key.
+pub(crate) fn bar_key(text: &str, held: KeyModifiers) -> Option<KeyEvent> {
+    if let Ok(n @ 1..=12) = text.parse() {
+        return Some(KeyEvent::new(KeyCode::F(n), held));
+    }
+    let key: crate::keymap::KeySpec = text.parse().ok()?;
+    Some(KeyEvent::new(key.code, key.mods | held))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_is_its_key_with_what_is_held() {
+        let shift = KeyModifiers::SHIFT;
+        let key = |text, held| bar_key(text, held).map(|k| (k.code, k.modifiers));
+        assert_eq!(key("8", shift), Some((KeyCode::F(8), shift)));
+        assert_eq!(
+            key("F10", KeyModifiers::NONE),
+            Some((KeyCode::F(10), KeyModifiers::NONE))
+        );
+        assert_eq!(key("Delete", shift), Some((KeyCode::Delete, shift)));
+        let both = KeyModifiers::CONTROL | shift;
+        assert_eq!(key("Ctrl+Delete", shift), Some((KeyCode::Delete, both)));
+        assert_eq!(key("", shift), None);
+    }
     use ratatui::crossterm::event::KeyEvent;
 
     fn mdir() -> Keymap {

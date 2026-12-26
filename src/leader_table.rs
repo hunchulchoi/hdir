@@ -2,10 +2,12 @@
 //! key as a badge, a band each for the F keys, the commands and the
 //! sub-menus. [`layout`] decides the shape, [`render`] draws it.
 
+use crate::spots::{self, Spot};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
@@ -294,8 +296,13 @@ pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme:
             }
         }
     }
+    let of = spots::name_of(&title);
     for (item, at) in bands.iter().flat_map(|b| &b.items).zip(places) {
         cell(buf, at.x, at.y, &grid, item, &paint);
+        if let (Some(c), 1) = (item.0.chars().next(), item.0.chars().count()) {
+            let code = KeyCode::Char(c);
+            spots::note(at, Spot::Key { code, of });
+        }
     }
     true
 }
