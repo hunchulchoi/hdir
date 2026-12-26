@@ -1001,7 +1001,7 @@ impl Job {
     pub fn kill(&self) {
         self.stop();
         self.progress.kill.store(true, Ordering::SeqCst);
-        self.progress.finder.cancel();
+        self.progress.finder.cut();
     }
 
     pub fn stopping(&self) -> bool {

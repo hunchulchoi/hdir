@@ -927,7 +927,10 @@ pub fn default_shell(
         return OsString::from("/bin/sh");
     }
     let has_pwsh = path.is_some_and(|p| {
-        std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file() || d.join("pwsh").is_file())
+        // (a relative folder is not one it is started from)
+        std::env::split_paths(&p)
+            .filter(|d| d.is_absolute())
+            .any(|d| d.join("pwsh.exe").is_file() || d.join("pwsh").is_file())
     });
     OsString::from(if has_pwsh { "pwsh" } else { "powershell" })
 }
@@ -996,6 +999,21 @@ mod shell_tests {
         );
         std::fs::write(d.path().join("pwsh.exe"), "").unwrap();
         assert_eq!(default_shell(None, Some(d.path().into()), true), "pwsh");
+    }
+
+    /// The panel's shell is not started from one, see `shellpane::pty`.
+    #[cfg(unix)]
+    #[test]
+    fn a_pwsh_in_a_relative_folder_of_the_path_does_not_count() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("pwsh"), "").unwrap();
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let relative = "../".repeat(depth) + d.path().to_str().unwrap().trim_start_matches('/');
+        assert!(std::path::Path::new(&relative).join("pwsh").is_file());
+        assert_eq!(
+            default_shell(None, Some(relative.into()), true),
+            "powershell"
+        );
     }
 }
 

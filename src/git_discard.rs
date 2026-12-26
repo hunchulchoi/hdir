@@ -42,8 +42,10 @@ pub struct Discarded {
     pub unseen: usize,
     /// These could not go there, and git did not write them: the first reason.
     pub kept: Option<(usize, String)>,
-    /// So many more stay: the user did not wait for the Finder any longer.
+    /// So many more stay: the user cancelled.
     pub cut_off: usize,
+    /// What to add when the Finder was cut off.
+    pub box_note: String,
     /// The trash said that these did not go, but they are not where they
     /// were: the first reason. git writes them again.
     pub doubt: Option<(usize, String)>,
@@ -370,6 +372,7 @@ impl Writer {
             unseen: went.lost,
             kept,
             cut_off,
+            box_note: progress.finder.box_note(),
             doubt,
             missing,
             ill,
@@ -540,6 +543,7 @@ mod tests {
         );
         let done = with_answer(d, &Progress::default(), trash);
         assert_eq!((done.items, done.cut_off, &done.kept), (0, 1, &None));
+        assert_eq!(done.box_note, "");
         assert_eq!(read(d, "a"), "mine");
     }
 

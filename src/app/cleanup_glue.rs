@@ -53,6 +53,8 @@ struct Moved {
     moved: Vec<PathBuf>,
     left: Vec<Left>,
     failed: Vec<String>,
+    /// What to add when the Finder was cut off.
+    box_note: String,
     /// Of the moved ones, those without an undo record.
     lost: usize,
 }
@@ -120,6 +122,7 @@ impl CleanupJob {
             moved,
             left,
             failed,
+            box_note: self.watch.box_note(),
             lost: done.lost,
         });
         // the view counts these as left alone; for the queue they failed, so
@@ -181,11 +184,11 @@ fn summary(m: &Moved, undo: bool) -> String {
     }
     if let Some(first) = m.failed.first() {
         let n = m.failed.len();
-        parts.push(crate::tr!("실패 {n}개: {first}", "{n} failed: {first}"));
-        // the Finder was cut off, and its box stays
-        if m.failed.iter().any(|w| w == trash::finder_cancelled_msg()) {
-            parts.push(trash::finder_box_msg().to_string());
-        }
+        let note = &m.box_note;
+        parts.push(crate::tr!(
+            "실패 {n}개: {first}{note}",
+            "{n} failed: {first}{note}"
+        ));
     }
     if n > 0 {
         let lost = m.lost;

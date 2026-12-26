@@ -7411,9 +7411,7 @@ impl App {
         self.quitting = true;
         self.stop_update_check();
         self.queue.drop_waiting();
-        if let Some(d) = &self.cleanup_delete {
-            d.cancel();
-        }
+        self.quit_finder();
         self.cd_on_exit = cd;
         self.running = false;
         self.quit_block.close();
@@ -7662,7 +7660,7 @@ impl App {
         while !job.handle.is_finished() {
             // (one that answers does so long before this)
             if start.elapsed() >= timeout / 2 {
-                job.handle.finder().cancel();
+                job.handle.finder().cut();
             }
             if start.elapsed() >= timeout {
                 let why = if kind == JobKind::Delete {
@@ -8002,9 +8000,21 @@ impl App {
         {
             self.finish_by = Some(end);
         }
+        let start = Instant::now();
+        // the others may have used it all up; a moment is enough to cut the
+        // Finder off and to take in what it did
+        let end = match self.finder {
+            Some(_) => end.max(start + PERM_STOP_MIN),
+            None => end,
+        };
+        let half = start + end.saturating_duration_since(start) / 2;
         loop {
-            // a running delete cannot be stopped: it is waited for, within
-            // the same limit, and its end is taken in
+            if Instant::now() >= half {
+                self.cut_finder();
+            }
+            // a running delete cannot be stopped (but for the Finder, on a
+            // Mac): it is waited for, within the same limit, and its end is
+            // taken in
             if self.task_job.is_some() || self.remote_deleting() {
                 self.tick_task();
             }
@@ -15174,8 +15184,7 @@ impl App {
             return false;
         };
         let queued = self.task_job.take();
-        // was the Finder cut off?
-        let cut_off = self.end_finder();
+        let finder = self.end_finder();
         let changes = task.kind.changes_something();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
@@ -15205,10 +15214,9 @@ impl App {
                         .is_err_and(|why| why == trash::finder_cancelled_msg())
                 });
                 let left = left.count();
-                // (it may have come too late)
-                let cut_off = cut_off && left > 0;
-                // nothing but what the cancel left: not a problem to report
-                let cancelled = cut_off && left == failed.len();
+                // nothing but what the cancel left (it may have come too
+                // late): not a problem to report
+                let cancelled = finder.cancelled && left > 0 && left == failed.len();
                 let mut status = match failed.len() {
                     0 => crate::tr!("휴지통: {ok}개", "Trash: {ok} items"),
                     n if cancelled => crate::tr!(
@@ -15224,18 +15232,18 @@ impl App {
                 if lost > 0 {
                     status.push_str(crate::i18n::t(" · 되돌리기 정보 없음", " · no undo info"));
                 }
-                if cut_off {
-                    status = format!("{status} · {}", trash::finder_box_msg());
+                if left > 0 {
+                    status += &finder.box_note;
                 }
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
                 // quitting: no box is seen, `quit_jobs` prints the lines
-                if cancelled {
+                if cancelled && self.running {
                     // (the status says it)
                 } else if !self.running && !failed.is_empty() {
                     let n = failed.len();
-                    if n == 1 {
+                    if n == 1 || cancelled {
                         self.quit_problems.push(status.clone());
                     } else {
                         self.quit_problems.push(crate::tr!(

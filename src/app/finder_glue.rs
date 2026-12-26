@@ -30,7 +30,8 @@ impl FinderWait {
         }
     }
 
-    /// Time the call that waits; true when what is said of it changed.
+    /// Time the call that waits, and end it once it is slow and cancelled;
+    /// true when what is said of it changed.
     fn tick(&mut self, now: Instant) -> bool {
         let call = self.watch.unanswered();
         if call != self.since.map(|(call, _)| call) {
@@ -40,23 +41,31 @@ impl FinderWait {
             .since
             .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SLOW);
         self.offered |= slow;
+        if slow && self.watch.cancelled() {
+            self.watch.cut();
+        }
         std::mem::replace(&mut self.slow, slow) != slow
     }
 
-    /// The same for work that can be stopped at any time: a stop gets to the
-    /// Finder too, but only to a call that has waited long. It nearly always
-    /// answers at once, and what it does when it is cut off is not known.
+    /// The same for work that has a stop of its own.
     pub(super) fn tick_stoppable(&mut self, now: Instant, stopping: bool) -> bool {
-        let changed = self.tick(now);
-        if self.slow && stopping {
+        if stopping {
             self.watch.cancel();
         }
-        changed
+        self.tick(now)
     }
 
     pub(super) fn is_slow(&self) -> bool {
         self.slow && !self.watch.cancelled()
     }
+}
+
+/// How a move ended.
+pub(super) struct FinderEnd {
+    /// Some of it may not have been started.
+    pub(super) cancelled: bool,
+    /// What to add when the Finder was cut off.
+    pub(super) box_note: String,
 }
 
 /// A delete that runs.
@@ -132,9 +141,29 @@ impl App {
         }
     }
 
-    /// The move is over; true when the Finder was cut off.
-    pub(super) fn end_finder(&mut self) -> bool {
-        (self.finder.take()).is_some_and(|r| r.wait.offered && r.wait.watch.cancelled())
+    /// hdir ends: nothing more is asked for, whether a cancel was offered or
+    /// not.
+    pub(super) fn quit_finder(&self) {
+        if let Some(run) = &self.finder {
+            run.wait.watch.cancel();
+        }
+    }
+
+    /// The last moment before hdir is gone. Left alone, the Finder could
+    /// still move what was reported as not moved.
+    pub(super) fn cut_finder(&self) {
+        if let Some(run) = &self.finder {
+            run.wait.watch.cut();
+        }
+    }
+
+    /// The move is over.
+    pub(super) fn end_finder(&mut self) -> FinderEnd {
+        let watch = self.finder.take().map(|r| r.wait.watch);
+        FinderEnd {
+            cancelled: watch.as_ref().is_some_and(|w| w.cancelled()),
+            box_note: watch.map(|w| w.box_note()).unwrap_or_default(),
+        }
     }
 }
 
@@ -155,9 +184,9 @@ mod tests {
         wait.tick_stoppable(start + SLOW, false);
         watch.asking(|| {
             wait.tick_stoppable(start + 2 * SLOW, true);
-            assert!(!watch.cancelled() && !wait.is_slow());
+            assert!(watch.cancelled() && !watch.is_cut());
             wait.tick_stoppable(start + 3 * SLOW, true);
-            assert!(watch.cancelled());
+            assert!(watch.is_cut());
         });
     }
 }

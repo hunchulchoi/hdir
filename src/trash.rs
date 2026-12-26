@@ -475,13 +475,37 @@ pub fn delete_tracked_by(
 #[derive(Debug, Default)]
 pub struct Watch {
     pub cancel: AtomicBool,
+    /// The call that is out ends too.
+    cut: AtomicBool,
     /// The Finder's calls, begun and ended: odd while one is out.
     calls: AtomicUsize,
 }
 
 impl Watch {
+    /// Start nothing more. A call that is out may still answer: it nearly
+    /// always does at once, and what the Finder does when it is cut off is
+    /// not known.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Cancel, and do not wait for the call that is out either.
+    pub fn cut(&self) {
+        self.cancel();
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    /// For the end of what is told: the box of a Finder that was cut off is
+    /// still open. One that answered has none.
+    pub fn box_note(&self) -> String {
+        match self.is_cut() {
+            true => format!(" · {}", finder_box_msg()),
+            false => String::new(),
+        }
     }
 
     pub fn cancelled(&self) -> bool {
@@ -596,20 +620,23 @@ pub fn finder_error(stderr: &[u8]) -> TrashError {
     why.into()
 }
 
-/// Ask the Finder to trash `paths` through `program` (`osascript`), which a
-/// cancel kills.
+/// Ask the Finder to trash `paths` through `program` (`osascript`), which
+/// [`Watch::cut`] kills.
 pub fn ask_finder(
     program: &[OsString],
     paths: &[&str],
     limit: Duration,
     watch: &Watch,
 ) -> Result<(), TrashError> {
+    if watch.cancelled() {
+        return Err(stopped_by_cancel());
+    }
     let mut argv = program.to_vec();
     argv.extend(["-e".into(), finder_script(paths).into()]);
-    let out = watch.asking(|| crate::session::run_cancellable(&argv, limit, &watch.cancel));
+    let out = watch.asking(|| crate::session::run_cancellable(&argv, limit, &watch.cut));
     match out.code {
         Some(0) => Ok(()),
-        _ if watch.cancelled() => Err(stopped_by_cancel()),
+        _ if watch.is_cut() => Err(stopped_by_cancel()),
         None if out.stderr == crate::session::timeout_msg().as_bytes() => {
             Err(finder_error(b"(-1712)"))
         }
@@ -626,7 +653,8 @@ pub fn both_ways(
 ) -> Result<(), TrashError> {
     let asked = finder();
     if watch.cancelled() || asked == Err(stopped_by_cancel()) {
-        return Err(stopped_by_cancel());
+        // (an error of its own is still the reason)
+        return asked.and(Err(stopped_by_cancel()));
     }
     let done = system();
     asked.and(done)
@@ -683,12 +711,9 @@ pub fn delete_with(
                         if !e.last && !watch.cancelled() {
                             return Err(e.why);
                         }
-                        let why = match watch.cancelled() {
-                            true => finder_cancelled_msg().to_string(),
-                            false => e.why,
-                        };
-                        stopped = Some(why.clone());
-                        gone_or(p, &why)
+                        let r = gone_or(p, &e.why);
+                        stopped = Some(e.why);
+                        r
                     }),
                 },
             };
@@ -2926,7 +2951,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_cancel_stops_the_program_that_waits() {
+    fn the_program_that_waits_can_be_cut_off() {
         let (tmp, program) = stand_in("echo > \"$1\"\nsleep 40\n");
         let watch = super::Watch::default();
         let mark = tmp.path().join("mark");
@@ -2937,13 +2962,41 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 assert!(watch.unanswered().is_some());
-                watch.cancel();
+                watch.cut();
             });
             super::ask_finder(&program, &["/t/a"], PLENTY, &watch)
         });
         assert_eq!(asked, Err(last(super::finder_cancelled_msg())));
         assert!(start.elapsed().as_secs() < 30, "it was waited for");
         assert_eq!(watch.unanswered(), None);
+    }
+
+    /// It is let finish, but no other is started.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_lets_the_call_that_is_out_answer() {
+        let (tmp, program) = stand_in(
+            "echo > \"$1\"\nwhile [ ! -e \"$1.go\" ]; do sleep 0.01; done\nrm \"$1.go\"\n",
+        );
+        let watch = super::Watch::default();
+        let mark = tmp.path().join("mark");
+        let start = std::time::Instant::now();
+        let ask = || super::ask_finder(&program, &["/t/a"], PLENTY, &watch);
+        let asked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !mark.exists() && start.elapsed() < PLENTY {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                watch.cancel();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::write(tmp.path().join("mark.go"), "").unwrap();
+            });
+            ask()
+        });
+        assert_eq!(asked, Ok(()));
+        std::fs::remove_file(&mark).unwrap();
+        assert_eq!(ask(), Err(last(super::finder_cancelled_msg())));
+        assert!(!mark.exists(), "started after a cancel");
     }
 
     #[cfg(unix)]
@@ -3024,12 +3077,13 @@ mod tests {
                 },
             );
             assert_eq!(calls.get(), 1, "{cancel}");
-            let why = if cancel {
-                super::finder_cancelled_msg()
+            // the one that failed says why, the other was not started
+            let want = if cancel {
+                ["one", super::finder_cancelled_msg()]
             } else {
-                "late"
+                ["late", "late"]
             };
-            assert_eq!(whys(&r), [Some(why), Some(why)]);
+            assert_eq!(whys(&r), want.map(Some));
         }
     }
 
@@ -3045,6 +3099,13 @@ mod tests {
             || panic!("started after a cancel"),
         );
         assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+        // an error of its own is still the reason
+        let r = super::both_ways(
+            &w,
+            || Err(failed("not allowed")),
+            || panic!("started after a cancel"),
+        );
+        assert_eq!(r, Err(failed("not allowed")));
         // cancelled in the Finder's own box
         let r = super::both_ways(
             &super::Watch::default(),
