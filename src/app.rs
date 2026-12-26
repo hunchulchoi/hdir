@@ -15066,13 +15066,15 @@ impl App {
                     .and_then(|(_, r)| r.as_ref().err())
                     .cloned()
                     .unwrap_or_default();
+                let left = failed.iter().filter(|(_, r)| {
+                    r.as_ref()
+                        .is_err_and(|why| why == trash::finder_cancelled_msg())
+                });
+                let left = left.count();
+                // (it may have come too late)
+                let cut_off = cut_off && left > 0;
                 // nothing but what the cancel left: not a problem to report
-                let cancelled = cut_off
-                    && !failed.is_empty()
-                    && failed.iter().all(|(_, r)| {
-                        r.as_ref()
-                            .is_err_and(|why| why == trash::finder_cancelled_msg())
-                    });
+                let cancelled = cut_off && left == failed.len();
                 let mut status = match failed.len() {
                     0 => crate::tr!("휴지통: {ok}개", "Trash: {ok} items"),
                     n if cancelled => crate::tr!(

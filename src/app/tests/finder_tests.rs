@@ -204,10 +204,7 @@ fn a_cancel_stops_the_wait_and_what_is_still_there_stays_selected() {
     let status = app.status.clone().unwrap();
     assert!(status.contains("취소함 2개"), "{status}");
     // its box stays when the program that asked is gone
-    assert!(
-        status.contains("Finder가 띄운 창이 남아 있으면 닫으세요"),
-        "{status}"
-    );
+    assert!(status.contains(crate::trash::finder_box_msg()), "{status}");
 }
 
 #[test]
@@ -226,6 +223,19 @@ fn what_the_finder_moved_anyway_counts_as_moved() {
         "{status}"
     );
     assert!(!app.undo.is_empty());
+}
+
+#[test]
+fn a_cancel_that_came_too_late_does_not_speak_of_a_box() {
+    let (tmp, mut app, trash) = silent();
+    let dir = app.panels[0].cwd.clone();
+    let both = ["a.txt", "b.txt"].map(|n| dir.join(n));
+    trash.goes_on.lock().unwrap().extend(both);
+    later(&mut app, SLOW);
+    press(&mut app, KeyCode::Delete);
+    done(&mut app);
+    assert_eq!(left(&tmp), [false, false]);
+    assert_eq!(app.status.as_deref(), Some("휴지통: 2개"));
 }
 
 #[test]
@@ -312,10 +322,7 @@ fn a_cleanup_that_waits_for_the_finder_says_so_and_stops() {
     assert_eq!(app.queue.rows()[0].state, tasks::State::Cancelled);
     assert!(app.fail_box.is_empty());
     let status = app.status.clone().unwrap();
-    assert!(
-        status.contains("Finder가 띄운 창이 남아 있으면 닫으세요"),
-        "{status}"
-    );
+    assert!(status.contains(crate::trash::finder_box_msg()), "{status}");
 }
 
 #[test]

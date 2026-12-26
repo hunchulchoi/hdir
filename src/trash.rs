@@ -532,8 +532,8 @@ pub fn finder_cancelled_msg() -> &'static str {
 /// and that box outlives the program that asked.
 pub fn finder_box_msg() -> &'static str {
     crate::i18n::t(
-        "Finder가 띄운 창이 남아 있으면 닫으세요",
-        "close its box if one is still open",
+        "Finder가 띄운 창이 남아 있으면 닫으세요(암호를 넣으면 옮겨질 수 있음)",
+        "close its box if one is still open (a password there may still move the item)",
     )
 }
 
@@ -617,17 +617,19 @@ pub fn ask_finder(
     }
 }
 
-/// The Finder's part of a move, then the system call's: not once cancelled.
+/// The Finder's part of a move, then the system call's: not once cancelled,
+/// but its items do not depend on a Finder that fails.
 pub fn both_ways(
     watch: &Watch,
     finder: impl FnOnce() -> Result<(), TrashError>,
     system: impl FnOnce() -> Result<(), TrashError>,
 ) -> Result<(), TrashError> {
-    finder()?;
-    if watch.cancelled() {
+    let asked = finder();
+    if watch.cancelled() || asked == Err(stopped_by_cancel()) {
         return Err(stopped_by_cancel());
     }
-    system()
+    let done = system();
+    asked.and(done)
 }
 
 /// The system call's failure, `away` when an item is not on the disk of the
@@ -1790,6 +1792,7 @@ mod tests {
             static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
+            // (not `-quiet`: that leaves out why it failed)
             let run = |cmd: &mut std::process::Command| {
                 let out = cmd.output().unwrap();
                 assert!(out.status.success(), "{out:?}");
@@ -1798,11 +1801,11 @@ mod tests {
             std::fs::create_dir(&at).unwrap();
             let tool = || std::process::Command::new("/usr/bin/hdiutil");
             run(tool()
-                .args(["create", "-quiet", "-size", "10m", "-fs", "HFS+"])
+                .args(["create", "-size", "10m", "-fs", "HFS+"])
                 .args(["-volname", "hdir-test"])
                 .arg(&image));
             run(tool()
-                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .args(["attach", "-nobrowse", "-mountpoint"])
                 .args([&at, &image]));
             Self { tmp, _one: one }
         }
@@ -2811,7 +2814,9 @@ mod tests {
         with_lang(Lang::Ko, || {
             assert_eq!(
                 told("-1712"),
-                last("Finder가 답하지 않음 · Finder가 띄운 창이 남아 있으면 닫으세요")
+                last(
+                    "Finder가 답하지 않음 · Finder가 띄운 창이 남아 있으면 닫으세요(암호를 넣으면 옮겨질 수 있음)"
+                )
             );
             assert_eq!(told("-128"), last("취소함"));
             let denied = told("-1743");
@@ -2824,7 +2829,7 @@ mod tests {
         with_lang(Lang::En, || {
             assert_eq!(
                 told("-1712").why,
-                "The Finder did not answer · close its box if one is still open"
+                "The Finder did not answer · close its box if one is still open (a password there may still move the item)"
             );
             assert_eq!(told("-128").why, "cancelled");
             assert!(told("-1743").why.contains("Automation"));
@@ -3040,5 +3045,34 @@ mod tests {
             || panic!("started after a cancel"),
         );
         assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+        // cancelled in the Finder's own box
+        let r = super::both_ways(
+            &super::Watch::default(),
+            || Err(super::finder_error(b"User canceled. (-128)")),
+            || panic!("started after a cancel in the Finder"),
+        );
+        assert_eq!(r, Err(last(super::finder_cancelled_msg())));
+    }
+
+    #[test]
+    fn a_finder_that_fails_does_not_keep_the_system_part_from_its_items() {
+        for finder in [last("no answer"), failed("not allowed")] {
+            for system in [Ok(()), Err(failed("system"))] {
+                let ran = std::cell::Cell::new(false);
+                let r = super::both_ways(
+                    &super::Watch::default(),
+                    || Err(finder.clone()),
+                    || {
+                        ran.set(true);
+                        system.clone()
+                    },
+                );
+                assert!(ran.get(), "{finder:?}");
+                assert_eq!(r, Err(finder.clone()), "the Finder's error is told");
+            }
+        }
+        let w = super::Watch::default();
+        let r = super::both_ways(&w, || Ok(()), || Err(failed("system")));
+        assert_eq!(r, Err(failed("system")));
     }
 }
