@@ -733,3 +733,33 @@ mod real {
         }
     }
 }
+
+#[test]
+fn the_wheel_looks_back_and_a_key_ends_that() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    let seen = command(&mut app, &starts, "make");
+    seen.says(&super::mouse::lines());
+    draw_text(&mut app, 80, 24);
+    for _ in 0..40 {
+        super::mouse::wheel(&mut app, 40, 10, false);
+    }
+    let shot = draw_text(&mut app, 80, 24);
+    assert!(
+        shot.contains("line150") && !shot.contains("line199"),
+        "{shot}"
+    );
+    assert_eq!(seen.take_sent(), "");
+    types(&mut app, "y");
+    assert_eq!(seen.take_sent(), "y");
+    assert!(draw_text(&mut app, 80, 24).contains("line199"));
+    // an editor gets the arrows
+    seen.says("\x1b[?1049h");
+    super::mouse::wheel(&mut app, 40, 10, true);
+    assert_eq!(seen.take_sent(), "\x1b[B");
+    // and not while the box asks something itself
+    seen.says("\x1b[?1049l");
+    app.request_quit();
+    draw_text(&mut app, 80, 24);
+    super::mouse::wheel(&mut app, 40, 10, false);
+    assert_eq!(seen.take_sent(), "");
+}

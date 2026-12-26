@@ -627,3 +627,28 @@ fn faillog_a_slow_removal_is_still_awaited_after_a_read_again() {
     }
     assert!(!pane.loading());
 }
+
+#[test]
+fn faillog_the_mouse_goes_to_a_row_and_two_presses_open_it() {
+    let mut e = open(&three(), 100, 24);
+    super::mouse::rows_take_the_cursor(&mut e.app, 3);
+    let line = e.app.mouse.spots.lines()[1];
+    super::mouse::double_click(&mut e.app, line);
+    assert!(e.app.faillog.as_ref().unwrap().inside());
+}
+
+/// What is typed in the window has the arrows: the mouse sends none.
+#[test]
+fn faillog_rows_wait_while_something_is_typed() {
+    let mut e = open(&three(), 100, 24);
+    e.app.mono = fake_mono;
+    press(&mut e.app, KeyCode::Char('/'));
+    assert!(e.app.pane_typing());
+    draw_text(&mut e.app, 100, 24);
+    super::job_window::advance(1000);
+    let line = e.app.mouse.spots.lines()[1];
+    assert!(!super::mouse::click_unseen(
+        &mut e.app,
+        (line.x + 1, line.y)
+    ));
+}

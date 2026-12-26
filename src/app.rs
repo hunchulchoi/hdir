@@ -18261,6 +18261,7 @@ impl App {
         self.draw_all(frame);
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
+        self.mouse.moved = false;
     }
 
     fn draw_all(&mut self, frame: &mut Frame) {
@@ -45112,6 +45113,33 @@ mod tests {
             );
         }
 
+        /// Its rows are those of a menu, but a press only goes there.
+        #[test]
+        fn the_mouse_goes_to_a_row_of_the_job_list_and_does_no_more() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            app.mono = super::job_window::fake_mono;
+            let rows = draw_app(&mut app, 100, 24);
+            super::job_window::advance(1000);
+            let row = rows.iter().rposition(|r| r.contains("b.txt")).unwrap();
+            let at = ratatui::layout::Rect::new(50, row as u16, 1, 1);
+            super::mouse::double_click(&mut app, at);
+            assert_eq!(app.list_row(), 1, "{}", rows.join("\n"));
+            assert!(app.job_list.is_some() && app.dialog.is_none());
+            super::mouse::wheel(&mut app, 50, row as u16, false);
+            assert_eq!(app.list_row(), 0);
+            // the second row, and Delete, are job 2
+            super::job_window::advance(1000);
+            super::mouse::double_click(&mut app, at);
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(state_of(&app, 2), State::Cancelled);
+            press(&mut app, KeyCode::Esc);
+            release(&mut app);
+            wait_idle(&mut app);
+        }
+
         #[test]
         fn the_list_cancels_the_running_job_and_the_next_one_starts() {
             let (tmp, mut app) = fixture_job();
@@ -54246,6 +54274,16 @@ mod tests {
 
         fn saved(cfg: &TempDir) -> String {
             fs::read_to_string(crate::aliases::aliases_file(cfg.path())).unwrap_or_default()
+        }
+
+        #[test]
+        fn alias_the_mouse_goes_to_a_row() {
+            let (_d, _cfg, mut app) = configured_app();
+            for name in ["one", "two", "three"] {
+                app.aliases.add(name, "ls").unwrap();
+            }
+            alt(&mut app, 'a');
+            super::mouse::rows_take_the_cursor(&mut app, 3);
         }
 
         #[test]

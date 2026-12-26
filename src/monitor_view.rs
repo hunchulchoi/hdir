@@ -2,6 +2,7 @@
 //! connections, network) over the samples of [`crate::monitor`], two ports
 //! panes (listening ports, connections) and the network pane.
 
+use crate::spots;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1023,7 +1024,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
                 base,
             )],
         },
-        Tab::Processes => process_lines(pane, theme, body, w),
+        Tab::Processes => {
+            let list = spots::rows(inner, 1, body.saturating_sub(1));
+            process_lines(pane, theme, body, w, list)
+        }
     };
     lines.truncate(body);
     while lines.len() < body {
@@ -1051,6 +1055,7 @@ fn process_lines(
     theme: &Theme,
     body: usize,
     w: usize,
+    list: Rect,
 ) -> Vec<Line<'static>> {
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let Some(snap) = &pane.snap else {
@@ -1072,6 +1077,7 @@ fn process_lines(
     } else if rows > 0 && pane.cursor >= pane.top + rows {
         pane.top = pane.cursor + 1 - rows;
     }
+    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
     // the sorted column carries the direction
     let arrow = |key: SortKey, natural_down: bool| -> &'static str {
         if pane.sort != key {

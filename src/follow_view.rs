@@ -1,6 +1,7 @@
 //! The log follow pane on the screen: the state around one followed file
 //! (the core, the worker, focus, full screen) and its drawing.
 
+use crate::spots::{self, Spot};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -730,6 +731,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
     let w = usize::from(inner.width);
     let body_rows = usize::from(inner.height).saturating_sub(1);
     pane.core.set_rows(body_rows.max(1));
+    spots::note(inner, Spot::Turns);
     let top = pane.core.top();
     let widest = (top..top + body_rows)
         .filter_map(|i| pane.core.shown(i))

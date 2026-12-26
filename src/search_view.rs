@@ -10,6 +10,7 @@
 //! the cursor staying on its hit.
 
 use crate::cloud::{Asks, Refused};
+use crate::spots;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1274,6 +1275,7 @@ fn render_results(
     frame.render_widget(block, area);
     let h = inner.height as usize;
     view.scroll = crate::ui::visible_offset(view.cursor, view.scroll, h);
+    spots::note_lines(inner, view.scroll, view.cursor, view.hits.len());
     let w = inner.width as usize;
     let lines: Vec<Line> = view
         .hits

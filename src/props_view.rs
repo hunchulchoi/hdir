@@ -1,5 +1,6 @@
 //! Drawing the properties popup.
 
+use crate::spots::{self, Spot};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -115,6 +116,7 @@ pub fn render(frame: &mut Frame, popup: &mut Popup, theme: &Theme) {
     crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
 
+    spots::note(inner, Spot::Turns);
     let visible = inner.height as usize;
     popup.height = visible;
     popup.lines = table.len();

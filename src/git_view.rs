@@ -3,6 +3,7 @@
 //! reads the lists, another one the two sides of a diff. What is to be staged
 //! is told to the app, which has it done (`git_do`).
 
+use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1695,6 +1696,13 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut GitPane, theme: &Theme, 
         page.top = 0;
     }
     let page = pane.here();
+    // (the arrows turn a long reason first: then no row is so many away)
+    if pane.why_end == 0 {
+        let list = spots::rows(inner, usize::from(tabs) + lines.len(), body);
+        spots::note_stops(list, page.top, page.cursor, page.rows.len(), |i| {
+            page.stops_at(i)
+        });
+    }
     for i in page.top..(page.top + body).min(page.rows.len()) {
         let row = &page.rows[i];
         let tone = |n: usize| page.data.as_ref().map_or(Tone::Plain, |d| d.tone(n));
