@@ -163,10 +163,13 @@ pub fn read_banner(r: &mut dyn Read, deadline: Instant, cancel: &AtomicBool) -> 
     if let Some(found) = got.split(|&b| b == b'\n').find_map(ssh) {
         return found;
     }
-    match got.split(|&b| b == b'\n').next() {
-        _ if got.is_empty() && hung_up => Banner::Closed,
-        _ if got.is_empty() => Banner::Silent,
-        first => Banner::Other(shown(&String::from_utf8_lossy(first.unwrap_or_default()))),
+    match got
+        .split(|&b| b == b'\n')
+        .find(|l| !l.trim_ascii().is_empty())
+    {
+        Some(line) => Banner::Other(shown(&String::from_utf8_lossy(line))),
+        None if hung_up => Banner::Closed,
+        None => Banner::Silent,
     }
 }
 
@@ -181,6 +184,8 @@ pub enum Step {
     NoConfig,
     Resolved(Vec<IpAddr>),
     NotResolved,
+    /// There are addresses, but none that `AddressFamily` allows.
+    WrongFamily,
     LookupTimedOut(Duration),
     Open {
         port: u16,
@@ -222,13 +227,23 @@ impl Step {
             )
             .into(),
             Step::Resolved(ips) => {
-                let ips: Vec<String> = ips.iter().take(MAX_ADDRS).map(IpAddr::to_string).collect();
+                let more = ips.len().saturating_sub(MAX_ADDRS);
+                let mut ips: Vec<String> =
+                    ips.iter().take(MAX_ADDRS).map(IpAddr::to_string).collect();
+                if more > 0 {
+                    ips.push(crate::tr!("외 {more}개", "and {more} more"));
+                }
                 let ips = ips.join(", ");
                 crate::tr!("이름 찾기: 됨 ({ips})", "Name lookup: ok ({ips})")
             }
             Step::NotResolved => t(
                 "이름 찾기: 실패 · 서버 이름의 철자, DNS, VPN을 확인",
                 "Name lookup: failed · check the spelling, DNS and VPN",
+            )
+            .into(),
+            Step::WrongFamily => t(
+                "설정: AddressFamily 설정에 맞는 주소가 없음 · ssh 설정을 확인",
+                "Settings: no address that AddressFamily allows · check the ssh settings",
             )
             .into(),
             Step::LookupTimedOut(limit) => {
@@ -427,7 +442,16 @@ impl Worker {
 
     /// Where to connect to; `None` = there is nowhere (said), or given up.
     fn addresses(&self, route: &Route) -> Option<Vec<SocketAddr>> {
+        let wanted = |ip: IpAddr| match route.family {
+            Family::Any => true,
+            Family::Inet => ip.is_ipv4(),
+            Family::Inet6 => ip.is_ipv6(),
+        };
         if let Ok(ip) = route.host.parse::<IpAddr>() {
+            if !wanted(ip) {
+                self.say(Step::WrongFamily);
+                return None;
+            }
             return Some(vec![SocketAddr::new(ip, route.port)]);
         }
         // the lookup cannot be stopped: it gets a thread of its own, which is
@@ -454,19 +478,18 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => break Ok(Vec::new()),
             }
         };
+        let found = found.unwrap_or_default();
         let mut addrs: Vec<SocketAddr> = Vec::new();
-        for a in found.unwrap_or_default() {
-            let wanted = match route.family {
-                Family::Any => true,
-                Family::Inet => a.is_ipv4(),
-                Family::Inet6 => a.is_ipv6(),
-            };
-            if wanted && !addrs.contains(&a) {
-                addrs.push(a);
+        for a in &found {
+            if wanted(a.ip()) && !addrs.contains(a) {
+                addrs.push(*a);
             }
         }
         if addrs.is_empty() {
-            self.say(Step::NotResolved);
+            self.say(match found.is_empty() {
+                true => Step::NotResolved,
+                false => Step::WrongFamily,
+            });
             return None;
         }
         self.say(Step::Resolved(addrs.iter().map(SocketAddr::ip).collect()));
@@ -746,6 +769,10 @@ pub(crate) mod tests {
             banner(&["HTTP/1.1 400\u{1b}[2J\r\nx\r\n"], None),
             Banner::Other("HTTP/1.1 400?[2J".into())
         );
+        // empty lines say nothing
+        assert_eq!(banner(&["\r\n\n"], None), Banner::Closed);
+        assert_eq!(banner(&["\r\n"], Some(K::TimedOut)), Banner::Silent);
+        assert_eq!(banner(&["\r\nhi\n"], None), Banner::Other("hi".into()));
         assert_eq!(
             banner(&["220 mail.example"], Some(K::TimedOut)),
             Banner::Other("220 mail.example".into())
@@ -844,6 +871,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// ssh does not connect then either, and the network has no part in it.
+    #[test]
+    fn netcheck_says_when_the_settings_allow_no_address_there_is() {
+        for (host, family) in [
+            ("192.0.2.9", "inet6"),
+            ("2001:db8::9", "inet"),
+            ("box.example", "inet6"),
+        ] {
+            let net = fake(&["192.0.2.9"], vec![Ok("SSH-2.0-x\n")]);
+            let more = format!("addressfamily {family}\n");
+            let got = run(settings(host, 22, &more), net.clone());
+            assert_eq!(got[1..], [Step::WrongFamily], "{host}");
+            assert!(net.tried.lock().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn netcheck_tries_four_addresses_of_the_family_and_says_why_each_failed() {
         use io::ErrorKind as K;
@@ -870,6 +913,11 @@ pub(crate) mod tests {
             net.clone(),
         );
         assert_eq!(net.tried.lock().unwrap().len(), 4);
+        // the one that is not tried is counted
+        assert_eq!(
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || got[1].text()),
+            "이름 찾기: 됨 (192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 외 1개)"
+        );
         let shut = |a: &str, why| Step::Shut {
             port: 22,
             ip: ip(a),
@@ -923,10 +971,6 @@ pub(crate) mod tests {
     fn netcheck_says_a_name_is_not_found_or_takes_too_long() {
         let net = Arc::new(FakeNet::default());
         let got = run(settings("box.example", 22, ""), net);
-        assert_eq!(got[1..], [Step::NotResolved]);
-        // no address of the family asked for
-        let net = fake(&["192.0.2.9"], vec![]);
-        let got = run(settings("box.example", 22, "addressfamily inet6\n"), net);
         assert_eq!(got[1..], [Step::NotResolved]);
         let (release, hold) = mpsc::channel();
         let net = fake(&["192.0.2.9"], vec![]);
@@ -995,24 +1039,30 @@ pub(crate) mod tests {
 
     #[test]
     fn netcheck_real_network_refuses_and_stays_silent() {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let got = all(&spawn(
-            settings("127.0.0.1", port, ""),
-            target(),
-            Arc::new(SystemNet),
-            Limits::default(),
-        ));
-        assert_eq!(
-            got[1..],
-            [Step::Shut {
-                port,
-                ip: ip("127.0.0.1"),
-                why: PortFail::Refused
-            }]
-        );
+        // (another test may take the port that was just let go: a few tries)
+        let refused = (0..5).any(|_| {
+            let port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let limits = Limits {
+                banner: Duration::from_millis(100),
+                ..Limits::default()
+            };
+            let got = all(&spawn(
+                settings("127.0.0.1", port, ""),
+                target(),
+                Arc::new(SystemNet),
+                limits,
+            ));
+            got[1..]
+                == [Step::Shut {
+                    port,
+                    ip: ip("127.0.0.1"),
+                    why: PortFail::Refused,
+                }]
+        });
+        assert!(refused);
         // never accepted: connected, and not a word
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1047,6 +1097,7 @@ pub(crate) mod tests {
             Step::NoConfig,
             Step::Resolved(vec![ip("192.0.2.9"), ip("2001:db8::9")]),
             Step::NotResolved,
+            Step::WrongFamily,
             Step::LookupTimedOut(Duration::from_secs(7)),
             Step::Open {
                 port: 22,
@@ -1069,6 +1120,7 @@ pub(crate) mod tests {
             "설정: ssh 설정을 읽지 못함 · 위의 ssh 메시지를 확인",
             "이름 찾기: 됨 (192.0.2.9, 2001:db8::9)",
             "이름 찾기: 실패 · 서버 이름의 철자, DNS, VPN을 확인",
+            "설정: AddressFamily 설정에 맞는 주소가 없음 · ssh 설정을 확인",
             "이름 찾기: 7초 동안 답이 없음 · DNS나 VPN을 확인",
             "포트 22: 열림 (192.0.2.9)",
             "포트 22: 거절됨 (192.0.2.9) · 컴퓨터는 켜져 있지만 SSH 서버가 꺼졌거나 포트가 다름",

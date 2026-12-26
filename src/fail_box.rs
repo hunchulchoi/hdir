@@ -153,6 +153,8 @@ pub struct FailBox {
     longest: Option<usize>,
     /// Where the box that was closed last wants a terminal.
     terminal: Option<PathBuf>,
+    /// The last drawing showed the end: new lines of a check are followed.
+    at_end: bool,
     /// The check of the front box, once `c` asked for it.
     check: Option<CheckLines>,
     /// What `c` asked to check, until it is taken.
@@ -268,6 +270,7 @@ impl FailBox {
                 lines: Vec::new(),
                 running: true,
             });
+            self.at_end = true;
             self.show_end();
             return false;
         }
@@ -316,12 +319,14 @@ impl FailBox {
         }
     }
 
-    /// Wrap again and scroll to the newest line.
+    /// Wrap again and scroll to the newest line, unless the user scrolled up.
     fn show_end(&mut self) {
         self.rev += 1;
         self.wrapped = None;
-        // (the drawing keeps it within what there is)
-        self.scroll = usize::MAX;
+        if self.at_end {
+            // (the drawing keeps it within what there is)
+            self.scroll = usize::MAX;
+        }
     }
 
     /// The folder, after [`key`](Self::key) closed a box with `t`.
@@ -388,6 +393,7 @@ impl FailBox {
         self.scroll = self.scroll.min(body.len().saturating_sub(view));
         let above = self.scroll > 0;
         let below = self.scroll + view < body.len();
+        self.at_end = !below;
 
         // (it has to fit between the corners, with the marks)
         let mut tight = f.terminal.is_some() && usize::from(width) < 54;
@@ -410,7 +416,11 @@ impl FailBox {
                 hint += long;
                 tight |= long.width() + marks(" · ↑↓/PgDn ".width()) > room;
             } else {
-                hint += crate::i18n::t("c: 막힌 곳 확인 · ", "c: where stuck · ");
+                let short = crate::i18n::t("c: 막힌 곳 확인 · ", "c: where stuck · ");
+                // (`c` works without it; how to close the box must be read)
+                if short.width() + marks(1) <= room {
+                    hint += short;
+                }
                 tight = true;
             }
         }
@@ -869,9 +879,19 @@ mod tests {
         b.check_done();
         let all = text(&mut b);
         assert!(all.contains("줄 7") && !all.contains("확인 중"), "{all}");
-        // the rest is a scroll away
+        // the rest is a scroll away, and who reads there is left there
         b.key(&press(KeyCode::Home), Instant::now(), SETTLE);
         assert!(text(&mut b).contains("대상: box.example"));
+        b.check_line("줄 8".into());
+        let all = text(&mut b);
+        assert!(
+            all.contains("대상: box.example") && !all.contains("줄 8"),
+            "{all}"
+        );
+        b.key(&press(KeyCode::End), Instant::now(), SETTLE);
+        assert!(text(&mut b).contains("줄 8"));
+        b.check_line("줄 9".into());
+        assert!(text(&mut b).contains("줄 9"));
         // `c` again starts from the beginning
         b.key(
             &press(KeyCode::Char('c')),
@@ -925,6 +945,16 @@ mod tests {
                     let mut b = one(connect_failure());
                     let all = screen(&mut b, w, 24).join("\n");
                     assert!(all.contains(c) && all.contains(close), "{w}\n{all}");
+                }
+                // too narrow for both: how to close it stays
+                for w in 20..40 {
+                    let mut b = one(connect_failure());
+                    let all = screen(&mut b, w, 24).join("\n");
+                    assert!(all.contains(close), "{w}\n{all}");
+                    let now = seen(&mut b);
+                    b.key(&press(KeyCode::Char('c')), now, SETTLE);
+                    let all = screen(&mut b, w, 6).join("\n");
+                    assert!(all.contains(close) && all.contains('┘'), "{w}\n{all}");
                 }
                 // with the scroll marks, between the corners
                 for w in [40, 50, 60, 80] {
