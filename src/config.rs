@@ -92,6 +92,9 @@ pub struct Config {
     /// `true` (default) or `false`: the window of a long job opens by
     /// itself. Read like `confirm_quit`.
     pub job_window: Option<toml::Value>,
+    /// `true` or `false` (default): the panel beside the shell in the other
+    /// one's place goes where a `cd` in it goes. Read like `confirm_quit`.
+    pub panel_follows_shell: Option<toml::Value>,
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
@@ -785,6 +788,8 @@ pub struct Settings {
     pub confirm_quit: bool,
     /// The `job_window` setting: a long job opens its window (default on).
     pub job_window: bool,
+    /// The `panel_follows_shell` setting (default off).
+    pub panel_follows_shell: bool,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
     /// The `splash` setting: show the start screen at startup (default on).
@@ -822,6 +827,18 @@ impl Settings {
             Mode::Classic => &self.classic,
             Mode::Dev => &self.dev,
         }
+    }
+}
+
+/// The `panel_follows_shell` value, read like `confirm_quit`; off unless set.
+fn resolve_panel_follows_shell(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: panel_follows_shell은 true 또는 false여야 함, 기본값(false) 사용",
+            "config: panel_follows_shell must be true or false, using the default (false)"
+        )),
     }
 }
 
@@ -973,6 +990,14 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let panel_follows_shell = match resolve_panel_follows_shell(config.panel_follows_shell.as_ref())
+    {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            false
+        }
+    };
     let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1060,6 +1085,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         terminal,
         confirm_quit,
         job_window,
+        panel_follows_shell,
         failure_log,
         splash,
         hangul_notice,
@@ -1818,6 +1844,19 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn panel_follows_shell_is_off_unless_set_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!load_settings(None).panel_follows_shell);
+        write_cfg(tmp.path(), "panel_follows_shell = true\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.panel_follows_shell && s.warnings.is_empty());
+        write_cfg(tmp.path(), "panel_follows_shell = \"on\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.panel_follows_shell);
+        assert!(s.warnings.iter().any(|w| w.contains("panel_follows_shell")));
     }
 
     #[test]

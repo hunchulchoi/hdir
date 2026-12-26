@@ -217,6 +217,9 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 | `\` `f` | 전체 화면, 한 번 더 누르면 되돌리기 |
 | `\` `;` | 숨기기. 셸과 그 안의 프로그램은 계속 돌고, 다시 열면 그대로 나옴 |
 | `\` `[` | 지난 출력 보기(↑↓ PgUp PgDn Home End, 최근 2,000줄). Esc나 `q`로 끝냄. 다른 키를 치면 끝나고 그 키가 셸에 들어감 |
+| `\` `n` | 패널에서 고른 파일(없으면 커서의 파일)의 이름을 셸의 커서 자리에 넣기. 실행하지 않음 |
+| `\` `c` | 패널의 폴더로 가는 `cd` 명령을 넣기. Enter를 누르면 이동 |
+| `\` `g` | 패널을 셸이 있는 폴더로 |
 | `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
 
 - 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다.
@@ -225,7 +228,9 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
 - 셸에 있는 동안 생긴 작업의 질문과 실패 창은 파일 패널로 돌아온 뒤에 뜹니다.
 - 리더 키를 바꾸면(`leader_key`) 그 키를 씁니다. 리더 키를 껐어도 여기서는 `\`가 돌아오는 키입니다. 메뉴는 `[keys.leader_shell]`로 바꿉니다.
-- 마우스는 셸에 전달하지 않습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다. 파일 패널로 돌아오면 목록과 Git 표시를 다시 읽습니다.
+- 이름은 셸에 맞게 인용하고, 셸이 같은 폴더에 있으면 이름만, 아니면 전체 경로를 넣습니다. `-`로 시작하는 이름에는 `./`를 붙입니다. 안전하게 적을 수 없는 이름이 하나라도 있으면 아무것도 넣지 않고 알립니다. 따옴표 쓰는 법을 모르는 셸(csh, nu 등)에는 따옴표가 필요 없는 이름만 넣습니다.
+- `\` `c`와 `\` `n`은 셸이 프롬프트에 있을 때만 됩니다. hdir이 셸에서 명령을 실행하는 일은 없습니다. 넣은 것은 직접 Enter를 눌러야 실행됩니다. `\` `c`는 이미 친 글자가 있으면 하지 않습니다.
+- 마우스는 셸에 전달하지 않습니다. 셸에서 `cd`하면 패널이 따라가게 하려면 `config.toml`에 `panel_follows_shell = true`를 적으세요(기본은 끔, 셸에 있는 동안만 따라감). 파일 패널로 돌아오면 목록과 Git 표시를 다시 읽습니다.
 - 아직 안 되는 곳: 서버 패널(`\` `!`를 쓰세요), Windows, `hdir-gui`, 휴지통·압축 파일·찾기 목록.
 
 ### A shell in the panel
@@ -241,6 +246,9 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `\` `f` | Full screen, and back |
 | `\` `;` | Hide it. The shell and what runs in it go on, and are there when you open it again |
 | `\` `[` | Look at earlier output (↑↓ PgUp PgDn Home End, the last 2,000 lines). Esc or `q` ends that; any other key ends it and is typed |
+| `\` `n` | Insert the names of the selected files (or the one under the cursor) at the shell's cursor; nothing is run |
+| `\` `c` | Type the `cd` to the panel's folder; Enter goes there |
+| `\` `g` | The panel goes to the shell's folder |
 | `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
 
 - A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste, several lines go in as one piece and are not run at once.
@@ -249,7 +257,9 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
 - A job's question and the failure box wait until you are back in the files.
 - With another `leader_key` it is that key. With the leader key turned off, `\` is still the way back here. `[keys.leader_shell]` changes the menu.
-- The mouse is not passed on. A `cd` in the shell does not move the panel. Back in the files, the lists and Git marks are read again.
+- Names are quoted for the shell; where the shell is in the same folder they are names alone, else whole paths, and one that starts with `-` gets `./`. If one of the names cannot be written safely nothing is typed. A shell whose quoting is not known (csh, nu and others) only gets names that need no quotes.
+- `\` `c` and `\` `n` work only at the shell's prompt. hdir never runs anything in the shell: what it types there runs when you press Enter. `\` `c` does nothing while something is typed already.
+- The mouse is not passed on. With `panel_follows_shell = true` in `config.toml` the panel goes where a `cd` in the shell goes, while you are in the shell (off by default). Back in the files, the lists and Git marks are read again.
 - Not yet: on a server panel (use `\` `!`), on Windows, in `hdir-gui`; not in the trash, an archive or a list of found files.
 
 ## 기본 키 (`mdir` 프리셋)
@@ -1152,6 +1162,9 @@ clipboard = "auto"
 # 종료할 때 확인: true(기본), false면 종료 키를 누르는 즉시 끝남 (실행·대기 중인 작업이 있으면 이 값과 관계없이 끝낼 수 없다)
 confirm_quit = true
 job_window = true
+
+# 패널 셸에서 cd하면 옆의 패널도 그 폴더로: false(기본), true
+# panel_follows_shell = true
 
 # 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
 failure_log = true

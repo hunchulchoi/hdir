@@ -344,7 +344,9 @@ impl Cmd {
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
                     )
             }
-            (Context::Shell, Cmd::Letter(c)) => matches!(c, ';' | 'f' | '[' | 'q'),
+            (Context::Shell, Cmd::Letter(c)) => {
+                matches!(c, ';' | 'f' | '[' | 'q' | 'c' | 'g' | 'n')
+            }
             // what stands over the shell, and comes back to it
             (Context::Shell, Cmd::Action(a)) => matches!(
                 a,
@@ -1121,6 +1123,9 @@ fn shell_menu() -> Group {
         letter('f', "전체 화면·되돌리기", "Full screen, back"),
         letter(';', "숨기기", "Hide"),
         letter('[', "지난 출력", "Earlier output"),
+        letter('n', "파일 이름 넣기", "Insert file names"),
+        letter('c', "셸을 패널 폴더로", "cd to the panel's"),
+        letter('g', "패널을 셸 폴더로", "Panel to the shell's"),
         group(
             'x',
             "도구",

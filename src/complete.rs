@@ -533,6 +533,28 @@ fn quote(text: &str, d: Dialect, style: Option<char>, command: bool, open: bool)
     Some(out)
 }
 
+/// `text` as one word of a line in `shell`, `None` when it cannot be written
+/// safely there. It never ends the line: control characters become the
+/// shell's own escapes.
+pub fn word(text: &str, shell: &OsStr) -> Option<String> {
+    let word = quote(text, dialect(shell, false), None, false, false)?;
+    (word == text || quotes_known(shell)).then_some(word)
+}
+
+/// Is it known how `shell` quotes? csh expands a `!` in every quote, nu and
+/// elvish read `'\''` otherwise: they get only what needs no quotes.
+fn quotes_known(shell: &OsStr) -> bool {
+    if shell_kind(shell) != ShellKind::Posix {
+        return true;
+    }
+    let name = shell.to_string_lossy().to_ascii_lowercase();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(
+        base.strip_suffix(".exe").unwrap_or(base),
+        "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "ash" | "busybox"
+    )
+}
+
 /// What is put in place of the word.
 #[derive(Debug, Clone, Copy)]
 pub struct Put<'a> {
