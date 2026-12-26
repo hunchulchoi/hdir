@@ -7,7 +7,9 @@ use super::job_window::fake_mono;
 use super::shell_tests::{FILES, Fake, Seen, until};
 use super::*;
 use crate::shellpane::pty::Pty;
+use ratatui::crossterm::event::MouseButton;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use unicode_width::UnicodeWidthStr;
 
 type Starts = Arc<Mutex<Vec<(shell_glue::Start, Arc<Seen>)>>>;
 
@@ -257,6 +259,34 @@ fn closing_the_window_asks_and_ends_the_program_alone() {
         assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
         until(&mut app, |a| !a.box_is_open());
         assert!(app.running && app.dialog.is_none());
+    }
+}
+
+#[test]
+fn the_question_is_answered_with_the_mouse_as_well() {
+    for (button, ended) in [("[ 프로그램 끝내기 ]", 1), ("[ 취소 ]", 0)] {
+        let (_tmp, mut app, starts) = app_of(80, 24);
+        let seen = command(&mut app, &starts, "vi x");
+        app.request_quit();
+        let press = |app: &mut App| {
+            let rows = draw_app(app, 80, 24);
+            let (y, x) = (rows.iter().enumerate())
+                .find_map(|(y, r)| Some((y, r[..r.find(button)?].width())))
+                .expect(button);
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x as u16 + 1,
+                row: y as u16,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        assert!(!press(&mut app), "it has just come");
+        super::job_window::advance(500);
+        assert!(press(&mut app));
+        assert_eq!(seen.ended.load(Ordering::SeqCst), ended, "{button}");
+        let shown = draw_text(&mut app, 80, 24);
+        assert!(!shown.contains("프로그램 끝내기"), "{shown}");
+        assert_eq!(seen.take_sent(), "");
     }
 }
 

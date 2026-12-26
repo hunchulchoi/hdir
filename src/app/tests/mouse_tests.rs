@@ -183,8 +183,7 @@ fn what_lies_under_another_window_is_not_pressed() {
             draw_app(&mut app, W, H);
         }
         for col in [LEFT, RIGHT] {
-            // (the first and the last row are the key bar, which is keys)
-            for row in 1..H - 1 {
+            for row in 0..H {
                 for button in [MouseButton::Left, MouseButton::Right] {
                     let kind = MouseEventKind::Down(button);
                     send(&mut app, kind, col, row, KeyModifiers::NONE);
@@ -195,6 +194,7 @@ fn what_lies_under_another_window_is_not_pressed() {
         }
         let now = (app.active, app.panels[0].cursor, app.panels[1].cursor);
         assert_eq!(now, (0, 3, 0), "{keys:?}");
+        assert!(app.running, "{keys:?}");
         assert!(app.panels.iter().all(|p| p.selected.is_empty()), "{keys:?}");
     }
 }
@@ -317,7 +317,7 @@ fn a_button_is_chosen_and_taken_at_once() {
         click(&mut app, col + 2, row);
         let now = draw_app(&mut app, W, H).join("\n");
         assert!(app.dialog.is_none(), "{button}\n{now}");
-        settle(&mut app);
+        super::shell_tests::until(&mut app, |a| !a.jobs_run());
         assert_eq!(!t.path().join("f.txt").exists(), gone, "{button}");
     }
 }
@@ -367,4 +367,47 @@ fn the_failure_box_is_closed_on_its_last_line() {
     assert!(!click(&mut app, col - 1, row));
     click(&mut app, col, row);
     assert!(app.fail_box.is_empty());
+}
+
+/// The bar is the files': with a window over them it is not pressed.
+#[test]
+fn the_key_bar_is_not_pressed_under_a_question() {
+    let (_t, mut app) = two_folders();
+    app.settings.confirm_quit = true;
+    let (col, row) = find(&mut app, "F10=");
+    click(&mut app, col, row);
+    assert!(app.dialog.is_some() && app.running);
+    advance(1000);
+    // a double click would be F10 twice, which is a yes
+    click(&mut app, col, row);
+    assert!(app.dialog.is_some() && app.running);
+}
+
+/// The question on the screen is gone and another one is there, not drawn yet.
+#[test]
+fn a_press_answers_only_the_question_that_is_drawn() {
+    let (_t, mut app) = two_folders();
+    let ask = |app: &mut App, text: &str| {
+        let buttons = vec!["예".to_string(), "아니오".to_string()];
+        let dialog = Dialog::choice("같음", vec![text.to_string()], buttons);
+        app.dialog = Some((dialog, PendingAction::Notice));
+    };
+    ask(&mut app, "하나");
+    let (col, row) = find(&mut app, "[ 예 ]");
+    advance(1000);
+    ask(&mut app, "둘째");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let press = |app: &mut App| {
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: left,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    press(&mut app);
+    assert!(app.dialog.is_some());
+    ask(&mut app, "하나");
+    press(&mut app);
+    assert!(app.dialog.is_none());
 }

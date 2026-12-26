@@ -531,10 +531,25 @@ impl App {
                 Some(true)
             }
             Event::Paste(text) => Some(self.box_paste(text)),
-            Event::Key(_) | Event::Mouse(_) => Some(false),
+            Event::Mouse(m) => Some(self.box_pressed(m)),
+            Event::Key(_) => Some(false),
             // (its size is told as it is drawn)
             Event::Resize(..) | Event::FocusGained | Event::FocusLost => None,
         }
+    }
+
+    /// The mouse answers the box's own question, and does nothing else yet.
+    fn box_pressed(&mut self, event: &MouseEvent) -> bool {
+        let Some((index, of)) = self.button_pressed(event) else {
+            return false;
+        };
+        let ask = self.work_box.as_mut().and_then(|b| b.ask.as_mut());
+        let chosen = ask.is_some_and(|(dialog, _)| dialog.choose(index, of));
+        if chosen {
+            self.last_input = Some((self.mono)());
+            self.box_key(&KeyEvent::from(KeyCode::Enter));
+        }
+        chosen
     }
 
     fn box_key(&mut self, key: &KeyEvent) {

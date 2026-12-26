@@ -37,31 +37,39 @@ impl App {
         let (side, index) = match self.mouse.spots.at(event.column, event.row) {
             Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
             Some((Spot::Side(side), _)) => (*side, None),
-            Some((Spot::Bar(text), _)) if left => {
+            Some((Spot::Bar(text), _)) if left && self.files_take_presses() => {
                 let Some(key) = crate::key_hints::bar_key(text, event.modifiers) else {
                     return false;
                 };
                 self.handle_key(key);
                 return true;
             }
-            Some((Spot::Key { code, .. }, _)) if left && settled() => {
-                self.handle_key(KeyEvent::from(*code));
+            // (another window may have come since the picture was drawn)
+            Some((&Spot::Key { code, of }, _)) if left && settled() => {
+                let other = self.dialog.as_ref().is_some_and(|(d, _)| d.id() != of);
+                if other && !self.fail_box_visible() {
+                    return false;
+                }
+                self.handle_key(KeyEvent::from(code));
                 return true;
             }
-            Some((Spot::Button { index, .. }, _)) if left && settled() => {
-                let index = *index;
-                if let Some((Dialog::Choice { selected, .. }, _)) = &mut self.dialog {
-                    *selected = index;
+            Some((Spot::Button { .. }, _)) => {
+                let Some((index, of)) = self.button_pressed(&event) else {
+                    return false;
+                };
+                let chosen = (self.dialog.as_mut()).is_some_and(|(d, _)| d.choose(index, of));
+                if chosen {
                     self.handle_key(KeyEvent::from(KeyCode::Enter));
                 }
-                return true;
+                return chosen;
             }
-            Some((Spot::Item { index, .. }, _)) if left && settled() => {
-                let index = *index;
-                if let Some(open) = &mut self.menu {
-                    open.menu.cursor = index;
-                    self.handle_key(KeyEvent::from(KeyCode::Enter));
-                }
+            Some((&Spot::Item { index, of }, _)) if left && settled() => {
+                let open = self.menu.as_mut().map(|m| &mut m.menu);
+                let Some(menu) = open.filter(|m| crate::spots::name_of(&m.title) == of) else {
+                    return false;
+                };
+                menu.cursor = index;
+                self.handle_key(KeyEvent::from(KeyCode::Enter));
                 return true;
             }
             _ => return false,
@@ -102,6 +110,20 @@ impl App {
         self.sync_filter();
         self.sync_leader();
         true
+    }
+
+    /// The button of a question that was pressed, and which question's.
+    pub(super) fn button_pressed(&self, event: &MouseEvent) -> Option<(usize, u64)> {
+        let (col, row) = (event.column, event.row);
+        let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        match self.mouse.spots.at(col, row) {
+            Some((&Spot::Button { index, of }, _))
+                if left && self.mouse.spots.settled(col, row, (self.mono)()) =>
+            {
+                Some((index, of))
+            }
+            _ => None,
+        }
     }
 
     /// Do the panels have the keys? Then a press is for them too.

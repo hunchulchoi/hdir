@@ -300,6 +300,33 @@ impl Dialog {
         self.handle_key_at(key, None)
     }
 
+    /// What tells this question from another one that may take its place.
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Dialog::Input { title, .. } => spots::name_of(title),
+            Dialog::Confirm { title, message, .. } => spots::name_of((title, message)),
+            Dialog::Choice {
+                title,
+                message,
+                options,
+                ..
+            } => spots::name_of((title, message, options)),
+        }
+    }
+
+    /// Button `index` of question `of` was pressed: it is chosen, and an Enter
+    /// is to follow. False when this is not that question.
+    pub(crate) fn choose(&mut self, index: usize, of: u64) -> bool {
+        let same = self.id() == of;
+        match self {
+            Dialog::Choice { selected, .. } if same => {
+                *selected = index;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Count a key that was read together with others as one more key at
     /// `now` (ms) for the settle time: an Enter in a burst is not a decision.
     pub fn note_key(&mut self, now: u64) {
@@ -1286,10 +1313,10 @@ fn note_answers(dialog: &Dialog, lines: &[Line], area: Rect) {
         };
         at.intersection(area)
     };
+    let of = dialog.id();
     match dialog {
         Dialog::Input { .. } => {}
-        Dialog::Confirm { title, message, .. } => {
-            let of = spots::name_of((title, message));
+        Dialog::Confirm { .. } => {
             let last = lines.len().saturating_sub(1);
             let text = lines.last().map(Line::to_string).unwrap_or_default();
             for (says, code) in [(YES, KeyCode::Enter), (NO, KeyCode::Esc)] {
@@ -1299,13 +1326,7 @@ fn note_answers(dialog: &Dialog, lines: &[Line], area: Rect) {
                 }
             }
         }
-        Dialog::Choice {
-            title,
-            message,
-            options,
-            ..
-        } => {
-            let of = spots::name_of((title, message, options));
+        Dialog::Choice { options, .. } => {
             let mut left = options.len();
             for (y, line) in lines.iter().enumerate().rev() {
                 let mut end = line.width();
