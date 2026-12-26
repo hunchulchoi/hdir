@@ -375,13 +375,15 @@ fn unpack_words(mac: bool, stage: &[u8], tar: &[u8], from: &[u8]) -> Vec<u8> {
 }
 
 /// [`take_back`] for a Mac server, in the stage, with BSD tools: depth first,
-/// and a folder keeps its mode and time.
+/// a folder keeps its mode and time, and only a companion gives way.
 fn take_back_words(prefix: &str) -> Vec<u8> {
     // `$1` is the prefix; the rest are what was found. No single quotes.
     const EACH: &str = r#"p=$1; shift; for q do d=${q%/*}; n=${q##*/}; to=$d/._${n#"$p"};
-if [ -e "$to" ] || [ -L "$to" ]; then echo "$to: File exists" >&2; exit 1; fi;
+if [ -e "$to" ] || [ -L "$to" ]; then
+m=; if [ -f "$to" ] && [ ! -L "$to" ]; then m=$(head -c 4 "$to" | od -An -tx1 | tr -d " \t"); fi;
+[ "$m" = 00051607 ] || { echo "$to: File exists" >&2; exit 1; }; fi;
 w=; case $(/bin/ls -ld "$d") in ??w*) ;; *) chmod u+w "$d" || exit 1; w=1;; esac;
-touch -r "$d" "./${p%_}.time" && mv "$q" "$to" && touch -m -r "./${p%_}.time" "$d" || exit 1;
+touch -r "$d" "./${p%_}.time" && mv -f "$q" "$to" && touch -m -r "./${p%_}.time" "$d" || exit 1;
 if [ -n "$w" ]; then chmod u-w "$d" || exit 1; fi; done"#;
     let time = format!("./{}.time", prefix.trim_end_matches('_'));
     format!(
@@ -393,6 +395,10 @@ if [ -n "$w" ]; then chmod u-w "$d" || exit 1; fi; done"#;
 
 /// Gives every `._` file below `stage` its name back ([`stand_in`]). Renaming
 /// needs a folder one may write to and changes its time: both are put back.
+///
+/// Nothing that was sent has such a name yet. On a disk that keeps attributes
+/// in `._` files (exFAT) macOS has made some in the meantime, though: there the
+/// received one takes the place, as the attributes of the file it is beside.
 #[cfg(unix)]
 fn take_back(stage: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -422,13 +428,13 @@ fn take_back(_stage: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Renames `from` to the free name `to` in `dir`, leaving the folder's mode
-/// and modification time as they were.
+/// Renames `from` to `to` in `dir`, leaving the folder's mode and modification
+/// time as they were. Only a companion that macOS made is replaced.
 #[cfg(unix)]
 fn rename_keeping(dir: &Path, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let to = dir.join(to);
-    if std::fs::symlink_metadata(&to).is_ok() {
+    if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_file() || !starts_as_companion(&to)) {
         return Err(std::io::Error::other(format!(
             "{}: File exists",
             to.display()
@@ -448,9 +454,19 @@ fn rename_keeping(dir: &Path, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> s
     done
 }
 
-/// Prints `yes` when `dir/name` on a Mac holds `._` names, and every one of
-/// them is on a disk that keeps attributes by itself (APFS, HFS+): on any
-/// other they are where macOS keeps the attributes of its neighbours.
+/// Whether the file `p` begins as macOS's attribute files do.
+#[cfg(unix)]
+fn starts_as_companion(p: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0; 4];
+    std::fs::File::open(p).is_ok_and(|mut f| f.read_exact(&mut start).is_ok())
+        && start == crate::apple_double::MAGIC
+}
+
+/// Prints `yes` when `dir/name` on a Mac holds `._` names on a disk that keeps
+/// attributes by itself (APFS, HFS+): those are the user's. On any other they
+/// are where macOS keeps the attributes of its neighbours. With some on each,
+/// all are sent as files: that loses none.
 fn mac_dot_names_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
     cat(&[
         b"cd -- ",
@@ -458,7 +474,7 @@ fn mac_dot_names_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
         b" || exit 1; set -f; d=$(/usr/bin/find ./",
         &sh_quote(name),
         // (`%Sd`: the device's name, as `mount` lists it)
-        br#" -name '._*' -exec /usr/bin/stat -f %Sd {} +) || exit 1; [ -n "$d" ] || exit 0; m=$(/sbin/mount) || exit 1; for x in $(printf '%s\n' "$d" | LC_ALL=C sort -u); do printf '%s\n' "$m" | LC_ALL=C grep -Eq "^/dev/$x on .* \((apfs|hfs)(, [^()]*)?\)\$" || exit 0; done; echo yes"#,
+        br#" -name '._*' -exec /usr/bin/stat -f %Sd {} +) || exit 1; [ -n "$d" ] || exit 0; m=$(/sbin/mount) || exit 1; for x in $(printf '%s\n' "$d" | LC_ALL=C sort -u); do printf '%s\n' "$m" | LC_ALL=C grep -Eq "^/dev/$x on .* \((apfs|hfs)(, [^()]*)?\)\$" && echo yes && exit 0; done; exit 0"#,
     ])
 }
 
@@ -2946,16 +2962,22 @@ fn mac_xattrs(
     })
 }
 
-/// The answer of [`mac_dot_names_cmd`]; no, when there is none.
+/// The answer of [`mac_dot_names_cmd`]. None is an error: the usual way would
+/// leave the user's `._` files out.
 fn mac_holds_dot_names(
     s: &RemoteSession,
     dir: &Path,
     name: &OsString,
     cancel: &AtomicBool,
-) -> bool {
+) -> Result<bool, String> {
     let cmd = mac_dot_names_cmd(&b(dir), &os_bytes(name));
-    s.exec_cancellable(&cmd, cancel)
-        .is_ok_and(|o| o.code == Some(0) && o.stdout.trim_ascii() == b"yes")
+    let out = ran(s.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?).map_err(|e| {
+        crate::tr!(
+            "원본에 `._` 파일이 있는지 확인하지 못함: {e}",
+            "Cannot tell whether the source holds `._` files: {e}"
+        )
+    })?;
+    Ok(out.stdout.trim_ascii() == b"yes")
 }
 
 /// [`XattrPlan`] for sending `src_dir/name` over `route` (tar routes only).
@@ -3165,10 +3187,10 @@ fn send(
     });
     let in_headers = match route {
         Route::Down(s) => {
-            is_mac(Some(s)) && is_mac(None) && mac_holds_dot_names(s, src_dir, name, cancel)
+            is_mac(Some(s)) && is_mac(None) && mac_holds_dot_names(s, src_dir, name, cancel)?
         }
         Route::Between(s, d) => {
-            is_mac(Some(s)) && is_mac(Some(d)) && mac_holds_dot_names(s, src_dir, name, cancel)
+            is_mac(Some(s)) && is_mac(Some(d)) && mac_holds_dot_names(s, src_dir, name, cancel)?
         }
         Route::Up(_) | Route::SameHost(_) => false,
     };
@@ -10149,6 +10171,63 @@ mod tests {
         assert_eq!(got, (false, String::new()));
     }
 
+    /// On a disk that keeps attributes in `._` files (exFAT), macOS has put one
+    /// beside `x` before the user's `._x` gets its name back: that one gives
+    /// way, and nothing else does.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_companion_gives_way_to_a_received_dot_underscore_file() {
+        let t = tempfile::tempdir().unwrap();
+        let companion = [&crate::apple_double::MAGIC[..], b"attributes"].concat();
+        for (what, holds, gives_way) in [
+            ("companion", &companion[..], true),
+            ("text", b"somebody's text", false),
+            ("short", &companion[..3], false),
+        ] {
+            for there in [false, true] {
+                let stage = private_dir(t.path(), &format!("{what}{there}"));
+                let prefix = stand_in(&b(&stage));
+                fs::create_dir(stage.join("d")).unwrap();
+                let waits = stage.join(format!("d/{prefix}x"));
+                fs::write(&waits, "mine").unwrap();
+                fs::write(stage.join("d/._x"), holds).unwrap();
+                let done = if there {
+                    let cmd = cat(&[
+                        b"cd -- ",
+                        &sh_quote(&b(&stage)),
+                        b" && ",
+                        &take_back_words(&prefix),
+                    ]);
+                    sh(&cmd).status.success()
+                } else {
+                    take_back(&stage).is_ok()
+                };
+                assert_eq!(done, gives_way, "{what} {there}");
+                let now = fs::read(stage.join("d/._x")).unwrap();
+                assert_eq!(
+                    now,
+                    if gives_way { b"mine" } else { holds },
+                    "{what} {there}"
+                );
+                assert_eq!(waits.exists(), !gives_way, "{what} {there}");
+            }
+        }
+        // a folder by that name takes nothing in
+        let stage = private_dir(t.path(), "folder");
+        let prefix = stand_in(&b(&stage));
+        fs::write(stage.join(format!("{prefix}x")), "mine").unwrap();
+        fs::create_dir(stage.join("._x")).unwrap();
+        assert!(take_back(&stage).is_err());
+        let cmd = cat(&[
+            b"cd -- ",
+            &sh_quote(&b(&stage)),
+            b" && ",
+            &take_back_words(&prefix),
+        ]);
+        assert!(!sh(&cmd).status.success());
+        assert_eq!(inside(&stage.join("._x")), [""; 0]);
+    }
+
     /// The stand-in is longer than `._`: a name at the limit of the disk fails
     /// out loud and stays where it was.
     #[cfg(target_os = "macos")]
@@ -10212,6 +10291,35 @@ mod tests {
                 "unchanged: {piped}"
             );
         }
+    }
+
+    /// Without an answer whether there are `._` files, nothing is sent: the
+    /// usual way would leave them out without a word.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_source_that_cannot_be_looked_through_is_not_sent() {
+        let plain = mac_host("0 0\n", "0 0\n");
+        let f = identifying(move |a| {
+            if remote_cmd(a).unwrap_or_default().contains("-name '._*'") {
+                return fail(1, "find: ./a/b: Permission denied\n");
+            }
+            crate::session::Cmd::run(&*plain, &a.iter().map(OsString::from).collect::<Vec<_>>())
+        });
+        let dest = tempfile::tempdir().unwrap();
+        let s = spec(
+            JobKind::Copy,
+            mac_side(&f),
+            &p("/srv"),
+            &["a"],
+            Side::Local,
+            dest.path(),
+        );
+        let r = run(&s, &mut Ctl::new());
+        let OpOutcome::Failed(m) = &r.outcome else {
+            panic!("{r:?}");
+        };
+        assert!(m.contains("Permission denied"), "{m}");
+        assert_eq!(f.pipe_calls().len(), 0);
     }
 
     /// A Mac whose tar does not know the option unpacks as before.
@@ -10444,6 +10552,56 @@ mod tests {
         );
         assert!(inside(&back.join("plain")).contains(&"sub [x]/._g".to_string()));
 
+        // from a server's folder with `._` files of its own: here a genuine
+        // one can only be the attributes of the file it is beside, any other
+        // is a file
+        let theirs = private_dir(t.path(), "theirs");
+        fs::create_dir_all(theirs.join("genuine")).unwrap();
+        fs::create_dir_all(theirs.join("text")).unwrap();
+        let genuine = apple_double_bytes(t.path());
+        fs::write(theirs.join("genuine/x"), "x").unwrap();
+        fs::write(theirs.join("genuine/._x"), &genuine).unwrap();
+        for (n, holds) in [("x", "x"), ("._x", "my own text"), ("._alone", "alone")] {
+            fs::write(theirs.join("text").join(n), holds).unwrap();
+        }
+        let got = src.join("got text");
+        go(JobKind::Copy, server(), &theirs, "text", Side::Local, &got);
+        for (n, holds) in [("x", "x"), ("._x", "my own text"), ("._alone", "alone")] {
+            assert_eq!(fs::read_to_string(got.join("text").join(n)).unwrap(), holds);
+        }
+        let got = src.join("got genuine");
+        fs::create_dir(&got).unwrap();
+        let s = spec(
+            JobKind::Move,
+            server(),
+            &theirs,
+            &["genuine"],
+            Side::Local,
+            &got,
+        );
+        let r = run(&s, &mut Ctl::new());
+        assert_eq!(
+            (r.outcome, r.partial),
+            (OpOutcome::Done, 1),
+            "{:?}",
+            r.warnings
+        );
+        assert!(theirs.join("genuine/._x").exists(), "the source stays");
+        run_ok(
+            "[ \"$(/usr/bin/xattr -p user.hdir genuine/x)\" = value ]",
+            &got,
+        );
+
+        // some of them on a disk that keeps attributes: those must not be lost
+        let root = src.parent().unwrap();
+        fs::write(root.join("._mine"), "mine").unwrap();
+        let out = sh(&mac_dot_names_cmd(
+            &b(root.parent().unwrap()),
+            &os_bytes(root.file_name().unwrap()),
+        ));
+        assert_eq!(out.stdout, b"yes\n", "{out:?}");
+
+        // the rsync that every Mac has
         // the rsync that every Mac has
         let no = AtomicBool::new(false);
         let list = rsync_leaves_out(&src, &["own".into()], &no)
