@@ -201,10 +201,6 @@ pub const OPTION_AS_ALT: winit::platform::macos::OptionAsAlt =
 #[derive(Debug)]
 pub struct ImeGate {
     composing: bool,
-    /// A key went through the input method. macOS connects to it with the
-    /// first one, and what is typed until that is done comes apart (`ㅎㅏㄴ`):
-    /// better a command than the first word of a text.
-    met: bool,
     /// What the window was last told.
     allowed: bool,
 }
@@ -214,20 +210,13 @@ impl Default for ImeGate {
     fn default() -> Self {
         Self {
             composing: false,
-            met: false,
             allowed: true,
         }
     }
 }
 
 impl ImeGate {
-    /// A key was pressed.
-    pub fn key_seen(&mut self) {
-        self.met = true;
-    }
-
     pub fn heard(&mut self, ime: &Ime) {
-        self.met |= matches!(ime, Ime::Preedit(..) | Ime::Commit(_));
         match ime {
             Ime::Preedit(text, _) => self.composing = !text.is_empty(),
             Ime::Commit(_) | Ime::Disabled => self.composing = false,
@@ -238,7 +227,7 @@ impl ImeGate {
     /// What to tell the window now that `alt` is held or not, and that text is
     /// typed or not; `None` when it was told that already.
     pub fn switch(&mut self, alt: bool, text: bool) -> Option<bool> {
-        let allowed = (text || !self.met) && (!alt || self.composing);
+        let allowed = text && (!alt || self.composing);
         (std::mem::replace(&mut self.allowed, allowed) != allowed).then_some(allowed)
     }
 }
@@ -520,25 +509,17 @@ mod tests {
     #[test]
     fn a_letter_that_is_a_command_never_waits_in_the_input_method() {
         let mut gate = ImeGate::default();
-        // the first key of all goes through it, and is not held back either
-        assert_eq!(gate.switch(false, false), None);
-        gate.heard(&Ime::Enabled);
-        assert_eq!(gate.switch(false, false), None);
+        assert_eq!(gate.switch(false, false), Some(false));
+        // one that came before it was off is not held back either
         assert_eq!(held_back(&preedit("ㅌ"), false), Some("ㅌ"));
         assert_eq!(held_back(&preedit("ㅌ"), true), None, "text");
         assert_eq!(held_back(&preedit(""), false), None);
         assert_eq!(held_back(&Ime::Commit("ㅌ".into()), false), None);
-        gate.key_seen();
-        assert_eq!(gate.switch(false, false), Some(false));
         assert_eq!(gate.switch(true, false), None);
         assert_eq!(gate.switch(false, false), None);
         assert_eq!(gate.switch(false, true), Some(true));
         // a question over a half made syllable: its answer comes first
         gate.heard(&preedit("하"));
-        assert_eq!(gate.switch(false, false), Some(false));
-        // (also where the input method took the first key)
-        let mut gate = ImeGate::default();
-        gate.heard(&preedit("ㅌ"));
         assert_eq!(gate.switch(false, false), Some(false));
     }
 

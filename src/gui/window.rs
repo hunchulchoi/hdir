@@ -382,9 +382,6 @@ impl Gui<'_> {
                 ..
             } => {
                 let mods = self.held();
-                if winit_keys::is_real_key(is_synthetic) {
-                    self.ime.key_seen();
-                }
                 if !winit_keys::is_real_key(is_synthetic)
                     || !self.redraws.accepts_input()
                     || winit_keys::is_alt_code_digit(
@@ -423,6 +420,8 @@ impl Gui<'_> {
                     cfg!(target_os = "macos"),
                 );
                 self.feed(input::key_events(&key, mods, state));
+                // for the next key, which may be waiting already
+                self.gate_ime();
             }
             // these come from inside winit's key handling. Switching there is
             // safe: winit checks for marked text before it queues a commit,
