@@ -12,6 +12,16 @@ const NOTCH: f64 = 3.0;
 pub struct Mouse {
     at: Option<(f64, f64)>,
     rest: f64,
+    held: Option<Held>,
+}
+
+/// The left button is down.
+#[derive(Debug)]
+struct Held {
+    from: (f64, f64),
+    /// The cell last told, once the pointer has gone far enough: a hand that
+    /// shakes as it presses chooses no text.
+    told: Option<(u16, u16)>,
 }
 
 /// How far a wheel was turned; up is positive.
@@ -43,14 +53,47 @@ impl Mouse {
     }
 
     pub fn pressed(
-        &self,
+        &mut self,
         button: MouseButton,
         mods: GuiMods,
         window: (u32, u32),
         cell: CellSize,
     ) -> Option<Event> {
+        self.held = None;
         let at = self.cell(window, cell)?;
+        if button == MouseButton::Left {
+            self.held = self.at.map(|from| Held { from, told: None });
+        }
         Some(event(MouseEventKind::Down(button), at, mods))
+    }
+
+    /// The pointer went on with the left button down: to another cell than
+    /// was told last. Outside the grid it is the nearest one.
+    pub fn dragged(&mut self, window: (u32, u32), cell: CellSize) -> Option<Event> {
+        let (x, y) = self.at?;
+        let (cols, rows) = grid_size(window.0, window.1, cell);
+        let held = self.held.as_mut()?;
+        let far = (x - held.from.0).hypot(y - held.from.1) >= f64::from(cell.w);
+        if cols == 0 || rows == 0 || (held.told.is_none() && !far) {
+            return None;
+        }
+        // (a cast of what is below zero is zero)
+        let at = (
+            ((x / f64::from(cell.w)) as u16).min(cols - 1),
+            ((y / f64::from(cell.h)) as u16).min(rows - 1),
+        );
+        if held.told.replace(at) == Some(at) {
+            return None;
+        }
+        let kind = MouseEventKind::Drag(MouseButton::Left);
+        Some(event(kind, at, GuiMods::default()))
+    }
+
+    /// The left button is up again: the end of a drag, if it was one.
+    pub fn released(&mut self) -> Option<Event> {
+        let at = self.held.take()?.told?;
+        let kind = MouseEventKind::Up(MouseButton::Left);
+        Some(event(kind, at, GuiMods::default()))
     }
 
     /// One event for each row.
@@ -131,7 +174,7 @@ mod tests {
         assert_eq!(click(801.0, 5.0), None);
         assert_eq!(click(5.0, 603.0), None);
         assert_eq!(click(-0.5, 5.0), None);
-        let mouse = Mouse::default();
+        let mut mouse = Mouse::default();
         let none = mouse.pressed(MouseButton::Left, GuiMods::default(), WINDOW, CELL);
         assert_eq!(none, None, "never seen");
         let mut mouse = Mouse::default();
@@ -139,6 +182,48 @@ mod tests {
         let zero = CellSize { w: 0, h: 0 };
         let none = mouse.pressed(MouseButton::Left, GuiMods::default(), WINDOW, zero);
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn the_pointer_drags_from_cell_to_cell_until_the_button_is_up() {
+        let drag = |col, row| Some((MouseEventKind::Drag(MouseButton::Left), col, row));
+        let mut mouse = Mouse::default();
+        let to = |mouse: &mut Mouse, x: f64, y: f64| {
+            mouse.moved(x, y);
+            let told: Vec<Event> = mouse.dragged(WINDOW, CELL).into_iter().collect();
+            at(&told).first().copied()
+        };
+        assert_eq!(to(&mut mouse, 15.0, 25.0), None, "no button is down");
+        let press = |mouse: &mut Mouse, button| {
+            assert!(
+                mouse
+                    .pressed(button, GuiMods::default(), WINDOW, CELL)
+                    .is_some()
+            );
+        };
+        press(&mut mouse, MouseButton::Left);
+        // over the edge of a cell, but not far
+        assert_eq!(to(&mut mouse, 21.0, 25.0), None);
+        assert!(mouse.released().is_none(), "it was a press only");
+        assert_eq!(to(&mut mouse, 95.0, 25.0), None, "the button is up");
+        mouse.moved(15.0, 25.0);
+        press(&mut mouse, MouseButton::Left);
+        assert_eq!(to(&mut mouse, 26.0, 25.0), drag(2, 1));
+        assert_eq!(to(&mut mouse, 28.0, 30.0), None, "the same cell");
+        assert_eq!(to(&mut mouse, 15.0, 25.0), drag(1, 1), "and back");
+        // out of the window: the nearest cell
+        assert_eq!(to(&mut mouse, -40.0, 9000.0), drag(0, 29));
+        mouse.left();
+        assert_eq!(mouse.dragged(WINDOW, CELL), None);
+        assert_eq!(to(&mut mouse, 9000.0, -3.0), drag(79, 0));
+        let up = MouseEventKind::Up(MouseButton::Left);
+        let told = mouse.released().expect("the end of it");
+        assert_eq!(at(&[told]), [(up, 79, 0)]);
+        assert!(mouse.released().is_none());
+        // another button drags nothing
+        mouse.moved(15.0, 25.0);
+        press(&mut mouse, MouseButton::Right);
+        assert_eq!(to(&mut mouse, 95.0, 25.0), None);
     }
 
     #[test]

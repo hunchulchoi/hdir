@@ -166,6 +166,20 @@ impl Spots {
         all.map(|(r, ..)| *r).filter(shown).collect()
     }
 
+    /// The place whose text a cell belongs to. `None`: what is there is
+    /// pressed, or it is outside the window that has the keys.
+    pub(crate) fn place(&self, col: u16, row: u16) -> Option<Rect> {
+        let at = Position::new(col, row);
+        let mut here = self.0.iter().rev().filter(|(area, ..)| area.contains(at));
+        // (a row of a list: the list)
+        let (area, spot, _) = here.find(|(_, s, _)| !matches!(s, Spot::Line { .. }))?;
+        let pressed = matches!(
+            spot,
+            Spot::Bar(_) | Spot::Key { .. } | Spot::Button { .. } | Spot::Item { .. }
+        );
+        (!pressed && area.width < u16::MAX).then_some(*area)
+    }
+
     fn top(&self, col: u16, row: u16) -> Option<&(Rect, Spot, Option<Instant>)> {
         let at = Position::new(col, row);
         self.0.iter().rev().find(|(area, ..)| area.contains(at))

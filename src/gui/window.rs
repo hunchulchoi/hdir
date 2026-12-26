@@ -561,6 +561,9 @@ impl Gui<'_> {
             // reported: the list must not stay for it
             WindowEvent::Focused(false) => {
                 self.finish_syllable();
+                // (nor is a button let go there)
+                let released = self.mouse.released();
+                self.feed_mouse(released.into_iter().collect());
                 let old = self.held();
                 self.mods = Modifiers::default();
                 self.gate_ime();
@@ -621,6 +624,24 @@ impl Gui<'_> {
                     return;
                 }
                 if state != input::KeyState::Released
+                    && winit_keys::is_copy(
+                        &event.logical_key,
+                        event.physical_key,
+                        self.mods.state().super_key(),
+                        mods,
+                        cfg!(target_os = "macos"),
+                    )
+                    && let Some(app) = self.session.app()
+                    && app.chosen_text().is_some()
+                {
+                    // (a held key copies once)
+                    if state == input::KeyState::Pressed {
+                        app.copy_chosen();
+                        self.redraws.changed();
+                    }
+                    return;
+                }
+                if state != input::KeyState::Released
                     && winit_keys::is_paste(
                         &event.logical_key,
                         event.physical_key,
@@ -678,7 +699,19 @@ impl Gui<'_> {
                 }
                 self.show_made(made);
             }
-            WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse.moved(position.x, position.y);
+                let dragged = self.mouse.dragged(self.inner_px(), self.cell);
+                self.feed_mouse(dragged.into_iter().collect());
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                let released = self.mouse.released();
+                self.feed_mouse(released.into_iter().collect());
+            }
             WindowEvent::CursorLeft { .. } => self.mouse.left(),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,

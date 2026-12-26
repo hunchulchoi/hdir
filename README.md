@@ -1494,7 +1494,8 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다.
 - **옆 패널의 로그·모니터·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
 - **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
-- 아직 안 되는 것: 끌어서 글자 고르기, 파일 끌어 옮기기.
+- **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
+- 아직 안 되는 것: 파일 끌어 옮기기.
 
 The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
 
@@ -1508,14 +1509,15 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - **Viewer, help, compare, properties**: the wheel turns the text.
 - **A log, the monitor or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
-- Not yet: selecting text by dragging, dragging files.
+- **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
+- Not yet: dragging files.
 
 ### 창에서 프로그램 쓰기
 
 `hdir-gui`에는 터미널이 없으므로, 터미널이 필요한 프로그램은 창 전체를 쓰는 작업 상자에서 돕니다. 터미널의 `hdir`는 전처럼 화면을 프로그램에 내주었다가 되찾습니다.
 
 - **무엇이**: SSH 로그인(비밀번호, 키 암호, 처음 접속하는 서버의 호스트 키 확인), 편집기(F4, 서버 파일과 Git 커밋 글도), 명령줄(`:`)의 명령, 모니터·서비스 창이 실행하는 명령, 확장자 연결(`[[assoc]]`)로 실행하는 프로그램(`background = true`는 빼고), 서명하는 Git 커밋, 비밀번호 등을 묻는 fetch·pull·push, 패키지 변경, hdir 업데이트, 서버의 셸(`\` `!`)입니다.
-- **키**: 상자가 열려 있는 동안 모든 키가 프로그램으로 갑니다. `\`와 F10, Esc도 그렇습니다. 창이 쓰는 것은 붙여넣기(macOS Cmd+V, Linux와 Windows Ctrl+Shift+V나 Shift+Insert)와 글자 크기 키뿐입니다. 상자가 그려지기 전에 누른 키와 그때부터 누르고 있던 키는 버립니다.
+- **키**: 상자가 열려 있는 동안 모든 키가 프로그램으로 갑니다. `\`와 F10, Esc도 그렇습니다. 창이 쓰는 것은 붙여넣기(macOS Cmd+V, Linux와 Windows Ctrl+Shift+V나 Shift+Insert), 글자를 골랐을 때의 복사(Cmd+C, Ctrl+Shift+C), 글자 크기 키뿐입니다. 상자가 그려지기 전에 누른 키와 그때부터 누르고 있던 키는 버립니다.
 - **맨 아래 줄**은 실행 중인 것의 이름을 보여 줍니다. 편집기는 끝나면 바로 돌아오고, 명령은 종료 코드를 보여 주고 아무 키나 기다립니다. 기다리는 동안 `↑` `↓` `PgUp` `PgDn` `Home` `End`로 지나간 출력을 볼 수 있습니다.
 - **창 닫기 버튼**(macOS는 Cmd+Q도)은 프로그램만 끝낼지 묻습니다. "취소"가 골라져 있고, hdir는 끝나지 않습니다. 묻는 동안 한 번 더 닫으면 프로그램을 끝냅니다. 끝낸 프로그램에서 저장하지 않은 것은 사라집니다. 패키지를 바꾸는 중에 끝내면 설치가 반쯤 된 채 남을 수 있으니, 먼저 `Ctrl+C`를 누르세요.
 - 상자가 열려 있는 동안에도 파일 작업은 계속되고, 그 질문은 상자가 닫힌 뒤에 보입니다. 패키지 변경과 업데이트는 도는 작업이 없을 때만 시작하고, 그동안에는 새 작업도 시작하지 않습니다. 프로그램은 한 번에 하나만 실행합니다.
@@ -1524,7 +1526,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 
 In `hdir-gui` a program that needs a terminal runs in a box over the whole window: an SSH login that asks (for a password, a key's passphrase, or whether an unknown host is the right one), the editor (F4, also for a file on a server and for the text of a Git commit), a command of the command line (`:`), a command of the monitor and service windows, an association (`[[assoc]]`) without `background = true`, a Git commit that is signed, a fetch, pull or push that asks for something, a change of packages, the update of hdir, and a shell on a server (`\` `!`). In a terminal `hdir` gives the screen away and takes it back, as before.
 
-- Every key goes to the program, also `\`, F10 and Esc. The window keeps only its paste keys (Cmd+V; on Linux and Windows Ctrl+Shift+V or Shift+Insert) and the keys for the size of the letters. A key pressed before the box is drawn, or held since then, is dropped.
+- Every key goes to the program, also `\`, F10 and Esc. The window keeps only its paste keys (Cmd+V; on Linux and Windows Ctrl+Shift+V or Shift+Insert), the copy key while text is selected (Cmd+C, Ctrl+Shift+C) and the keys for the size of the letters. A key pressed before the box is drawn, or held since then, is dropped.
 - The last row names what runs. An editor comes back at once when it ends; a command shows its exit code and waits for a key, and `↑` `↓` `PgUp` `PgDn` `Home` `End` look back through its output meanwhile.
 - The window's close button (on macOS also Cmd+Q) asks whether to end the program; "Cancel" is chosen and hdir goes on. Closing once more while it asks ends the program. What it had not saved is lost, and a change of packages may be left half done: try `Ctrl+C` first.
 - File jobs go on behind the box, and their questions are shown once it has closed. A change of packages or an update starts only while no job runs, and none starts beside it. One program runs at a time.

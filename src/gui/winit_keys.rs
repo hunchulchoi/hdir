@@ -176,18 +176,47 @@ pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods, window
 /// elsewhere. A key that types no Latin letter (the Korean input source is on)
 /// counts by its place on the keyboard.
 pub fn is_paste(key: &Key, physical: PhysicalKey, cmd: bool, mods: GuiMods, mac: bool) -> bool {
-    let v = match key {
+    let shift = GuiMods {
+        shift: true,
+        ..GuiMods::default()
+    };
+    is_clip_key('v', shift, key, physical, cmd, mods, mac)
+}
+
+/// The window's copy key: Cmd+C on macOS, Ctrl+Shift+C or Ctrl+Insert
+/// elsewhere. It is one only while text is chosen on the screen.
+pub fn is_copy(key: &Key, physical: PhysicalKey, cmd: bool, mods: GuiMods, mac: bool) -> bool {
+    let ctrl = GuiMods {
+        ctrl: true,
+        ..GuiMods::default()
+    };
+    is_clip_key('c', ctrl, key, physical, cmd, mods, mac)
+}
+
+/// `letter` with what goes with it on this system, or Insert with `insert`.
+fn is_clip_key(
+    letter: char,
+    insert: GuiMods,
+    key: &Key,
+    physical: PhysicalKey,
+    cmd: bool,
+    mods: GuiMods,
+    mac: bool,
+) -> bool {
+    let typed = match key {
         // (with Ctrl some systems give the control character)
-        Key::Character(s) if s.chars().all(|c| c.is_ascii_graphic()) => s.eq_ignore_ascii_case("v"),
-        Key::Character(_) | Key::Unidentified(_) => key_cap(physical) == Some('v'),
+        Key::Character(s) if s.chars().all(|c| c.is_ascii_graphic()) => {
+            s.eq_ignore_ascii_case(letter.encode_utf8(&mut [0; 4]))
+        }
+        Key::Character(_) | Key::Unidentified(_) => key_cap(physical) == Some(letter),
         _ => false,
     };
     let held = (cmd, mods.ctrl, mods.shift, mods.alt);
     if mac {
-        return v && held == (true, false, false, false);
+        return typed && held == (true, false, false, false);
     }
-    let insert = *key == Key::Named(NamedKey::Insert);
-    v && held == (false, true, true, false) || insert && held == (false, false, true, false)
+    let named = *key == Key::Named(NamedKey::Insert);
+    typed && held == (false, true, true, false) || named && !cmd && mods == insert
 }
 
 /// The window's keys for the size of the letters: Cmd (macOS) or Ctrl with
@@ -497,6 +526,31 @@ mod tests {
             assert_eq!(gui_key(&Key::Named(named)), want, "{named:?}");
         }
         assert_eq!(gui_key(&Key::Dead(Some('a'))), GuiKey::Other);
+    }
+
+    #[test]
+    fn the_copy_key_is_that_of_the_system_in_every_layout() {
+        let at = PhysicalKey::Code;
+        let mods = |ctrl, shift, alt| GuiMods { ctrl, alt, shift };
+        let text = |s: &str| Key::Character(s.into());
+        let c = at(KeyCode::KeyC);
+        let (none, ctrl) = (mods(false, false, false), mods(true, false, false));
+        let both = mods(true, true, false);
+        assert!(is_copy(&text("c"), c, true, none, true));
+        assert!(is_copy(&text("ㅊ"), c, true, none, true));
+        assert!(!is_copy(&text("c"), c, false, none, true));
+        // Ctrl+C alone stops a program, everywhere
+        assert!(!is_copy(&text("c"), c, false, ctrl, true));
+        assert!(!is_copy(&text("c"), c, false, ctrl, false));
+        assert!(!is_copy(&text("\u{3}"), c, false, ctrl, false));
+        assert!(is_copy(&text("C"), c, false, both, false));
+        assert!(is_copy(&text("\u{3}"), c, false, both, false));
+        assert!(!is_copy(&text("v"), at(KeyCode::KeyV), false, both, false));
+        let insert = Key::Named(NamedKey::Insert);
+        assert!(is_copy(&insert, at(KeyCode::Insert), false, ctrl, false));
+        let shift = mods(false, true, false);
+        assert!(!is_copy(&insert, at(KeyCode::Insert), false, shift, false));
+        assert!(!is_copy(&insert, at(KeyCode::Insert), false, ctrl, true));
     }
 
     #[test]

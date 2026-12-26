@@ -300,6 +300,11 @@ impl Screen {
         self.parser.screen().application_cursor()
     }
 
+    /// Whether the line in this row goes on in the next one.
+    pub fn wraps(&self, row: u16) -> bool {
+        self.parser.screen().row_wrapped(row)
+    }
+
     /// Whether a paste is sent in brackets.
     pub fn bracketed_paste(&self) -> bool {
         self.parser.screen().bracketed_paste()
@@ -406,7 +411,8 @@ fn draw_cell(buf: &mut Buffer, cell: &vt100::Cell, x: u16, y: u16, right: u16) -
     columns
 }
 
-fn turns_text(c: char) -> bool {
+/// Does it turn the text around it the other way?
+pub(crate) fn turns_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 

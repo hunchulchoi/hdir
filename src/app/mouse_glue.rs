@@ -2,8 +2,10 @@
 //! version sends them: a terminal keeps its mouse to itself.
 
 use super::*;
+use crate::select::Selection;
 use crate::spots::{Spot, Spots};
 use ratatui::crossterm::event::MouseButton;
+use ratatui::layout::{Position, Rect};
 
 /// Two presses within this are one double click.
 const TWICE: Duration = Duration::from_millis(400);
@@ -16,6 +18,17 @@ pub(super) struct Mouse {
     pub(super) moved: bool,
     /// The last press, unless it was the second of two.
     pressed: Option<Pressed>,
+    /// Where the left button went down: moving on chooses text.
+    held: Option<Held>,
+    chosen: Option<Selection>,
+}
+
+struct Held {
+    /// What that cell was part of.
+    place: Rect,
+    from: Position,
+    /// Where the pointer has come to since the last picture.
+    to: Option<Position>,
 }
 
 /// What was pressed, and when.
@@ -330,6 +343,97 @@ impl App {
         }
         if self.shell_takes_keys() {
             self.leave_shell();
+        }
+    }
+
+    /// The text chosen by dragging, as it is on the screen.
+    pub fn chosen_text(&self) -> Option<&str> {
+        self.mouse.chosen.as_ref()?.text()
+    }
+
+    /// The window's copy key. `false`: nothing is chosen, it is a key.
+    pub fn copy_chosen(&mut self) -> bool {
+        let Some(text) = self.chosen_text().map(str::to_string) else {
+            return false;
+        };
+        let n = text.lines().count();
+        let done = crate::tr!("글자를 복사함 ({n}줄)", "Text copied ({n} lines)");
+        self.copy_raw_text(&text, done);
+        true
+    }
+
+    /// A press or a key ends what was chosen: `true` if there was something.
+    pub(super) fn ends_choice(&mut self, event: &Event) -> bool {
+        let ends = match event {
+            Event::Mouse(m) => matches!(m.kind, MouseEventKind::Down(_)),
+            Event::Key(key) => {
+                key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_))
+            }
+            Event::Paste(_) => true,
+            _ => false,
+        };
+        ends && self.mouse.chosen.take().is_some()
+    }
+
+    /// What dragging does; `None`: it is another event.
+    pub(super) fn drags(&mut self, event: &Event) -> Option<bool> {
+        let Event::Mouse(m) = event else {
+            return None;
+        };
+        let at = Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(button) => {
+                let place = self.mouse.spots.place(at.x, at.y);
+                let place = place.filter(|_| button == MouseButton::Left);
+                self.mouse.held = place.map(|place| Held {
+                    place,
+                    from: at,
+                    to: None,
+                });
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(held) = &mut self.mouse.held else {
+                    return Some(false);
+                };
+                // (the next picture shows how far it goes)
+                held.to = Some(at);
+                self.last_input = Some((self.mono)());
+                Some(true)
+            }
+            MouseEventKind::Up(_) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Shows what is chosen on the finished picture, if it is still there:
+    /// a press may have closed what it was on, or a window has come up.
+    pub(super) fn draw_chosen(&mut self, frame: &mut Frame) {
+        let spots = &self.mouse.spots;
+        let there = |place: Rect, from: Position| spots.place(from.x, from.y) == Some(place);
+        self.mouse.held.take_if(|h| !there(h.place, h.from));
+        let mut chosen = self.mouse.chosen.take();
+        if let Some(held) = &mut self.mouse.held
+            && let Some(to) = held.to.take()
+        {
+            let new = || Selection::new(held.place, held.from);
+            chosen.get_or_insert_with(new).reach(to);
+        }
+        let Some(mut chosen) = chosen.filter(|c| there(c.area(), c.from())) else {
+            return;
+        };
+        let (all, area) = (frame.area(), chosen.area());
+        let wraps = match self.box_is_open() {
+            true => self.box_wraps(all, area),
+            false => self.shell_wraps(all, area),
+        };
+        let wraps = wraps.unwrap_or_default();
+        let on = |row: u16| {
+            let row = usize::from(row.saturating_sub(area.y));
+            wraps.get(row).is_some_and(|w| *w)
+        };
+        if chosen.lay(frame.buffer_mut(), on) {
+            self.mouse.chosen = Some(chosen);
         }
     }
 
