@@ -429,7 +429,7 @@ struct EntryFile {
 }
 
 /// `~` and `~/x` (or `~\\x`) mean the home folder; anything else is as written.
-fn expand_tilde(p: &str) -> PathBuf {
+pub fn expand_tilde(p: &str) -> PathBuf {
     let rest = if p == "~" {
         Some("")
     } else {

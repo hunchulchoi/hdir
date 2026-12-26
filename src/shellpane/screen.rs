@@ -19,6 +19,9 @@ use super::{keys, win};
 
 /// Lines kept above the screen.
 pub const SCROLLBACK: usize = 2000;
+/// The most that can be set. A cell takes 32 bytes: with 200 columns this is
+/// 64 MB for each shell.
+pub const MAX_SCROLLBACK: usize = 10_000;
 /// The largest number of rows or columns.
 pub const MAX_SIDE: u16 = 1000;
 /// Answers waiting to be sent: a program that only asks gets no more.
@@ -162,6 +165,8 @@ fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
 
 pub struct Screen {
     parser: vt100::Parser<Events>,
+    /// Lines of earlier output it keeps.
+    lines: usize,
     broken: usize,
     /// Pieces failed in a row.
     failures: u32,
@@ -169,9 +174,15 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(rows: u16, cols: u16) -> Screen {
+        Self::keeping(SCROLLBACK, rows, cols)
+    }
+
+    /// One that keeps so many lines of earlier output.
+    pub fn keeping(lines: usize, rows: u16, cols: u16) -> Screen {
         let (rows, cols) = clamp_size(rows, cols);
         Screen {
-            parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Events::default()),
+            parser: vt100::Parser::new_with_callbacks(rows, cols, lines, Events::default()),
+            lines,
             broken: 0,
             failures: 0,
         }
@@ -199,7 +210,7 @@ impl Screen {
     fn start_over(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = clamp_size(rows, cols);
         let events = std::mem::take(self.parser.callbacks_mut());
-        self.parser = vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events);
+        self.parser = vt100::Parser::new_with_callbacks(rows, cols, self.lines, events);
         self.failures = 0;
     }
 
@@ -547,6 +558,16 @@ mod tests {
         s.process("\n".repeat(SCROLLBACK + 100).as_bytes());
         s.scroll_up(usize::MAX);
         assert_eq!(s.scrolled(), SCROLLBACK);
+        // or as set, also after the parser was replaced
+        for lines in [0, 7] {
+            let mut s = Screen::keeping(lines, 2, 4);
+            for _ in 0..2 {
+                s.process("\n".repeat(50).as_bytes());
+                s.scroll_up(usize::MAX);
+                assert_eq!(s.scrolled(), lines);
+                s.start_over(2, 4);
+            }
+        }
     }
 
     #[test]
