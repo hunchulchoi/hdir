@@ -239,15 +239,15 @@ fn hidden_it_lives_on_and_comes_back_as_it_was() {
 fn full_screen_and_back() {
     let (_tmp, mut app, seen, _) = app_of(120, 30);
     open(&mut app);
-    keys(&mut app, "\\z");
+    keys(&mut app, "\\f");
     seen.says("wide");
     app.tick();
     let shot = draw_text(&mut app, 120, 30);
     assert!(shot.contains("wide") && !shot.contains(FILES), "{shot}");
     // all but the bottom row, which says how to get back
     assert_eq!(seen.sizes.lock().unwrap().last(), Some(&(29, 120)));
-    assert!(shot.lines().last().unwrap().contains("\\ z"), "{shot}");
-    keys(&mut app, "\\z");
+    assert!(shot.lines().last().unwrap().contains("\\ f"), "{shot}");
+    keys(&mut app, "\\f");
     let shot = draw_text(&mut app, 120, 30);
     assert!(shot.contains(FILES), "{shot}");
     assert_eq!(seen.sizes.lock().unwrap().last().unwrap().1, 58);
@@ -358,6 +358,7 @@ fn a_shell_that_fails_at_once_keeps_its_last_words() {
         app.tick();
         let shot = draw_text(&mut app, 120, 30);
         assert!(shot.contains("bad option"), "{shot}");
+        assert_eq!(app.shells_ending.len(), 0);
         assert!(app.status.as_deref().unwrap().contains("종료 코드 1"));
         press(&mut app, KeyCode::Enter);
         assert!(!draw_text(&mut app, 120, 30).contains("bad option"));
@@ -393,11 +394,12 @@ fn quitting_asks_only_while_something_runs_in_it() {
     open(&mut app);
     press(&mut app, KeyCode::Char('\\'));
     press(&mut app, KeyCode::Tab);
+    app.settings.confirm_quit = false;
     app.panel_action(Action::Quit);
-    if app.dialog.is_some() {
-        press(&mut app, KeyCode::Enter);
-    }
-    assert!(!app.running, "an idle shell holds nothing up");
+    assert!(
+        app.dialog.is_none() && !app.running,
+        "an idle shell holds nothing up"
+    );
     app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
     assert!(seen.ended.load(Ordering::SeqCst) > 0);
     // the kill comes from a thread: hdir waits for it
@@ -488,6 +490,7 @@ fn it_is_looked_at_often_only_while_something_happens() {
     seen.says("b");
     app.tick();
     assert!(app.next_look() < slow);
+    press(&mut app, KeyCode::Enter);
     keys(&mut app, "\\;");
     assert_eq!(app.next_look(), slow, "hidden");
 }
@@ -584,7 +587,9 @@ fn the_lists_are_read_again_after_something_was_typed() {
     assert!(app.panels[0].loading.is_none() && !has(&app));
     // typed, and left by each of the ways
     press(&mut app, KeyCode::Tab);
-    keys(&mut app, "x\\;");
+    keys(&mut app, "x");
+    press(&mut app, KeyCode::Enter);
+    keys(&mut app, "\\;");
     until(&mut app, |a| a.panels[0].loading.is_none());
     assert!(has(&app), "hidden");
     fs::remove_file(&new).unwrap();
@@ -653,7 +658,7 @@ fn every_layout_gives_the_program_the_size_it_is_drawn_in() {
                 app.third_override = Some(true);
                 open(&mut app);
                 if full {
-                    keys(&mut app, "\\z");
+                    keys(&mut app, "\\f");
                 }
                 draw_text(&mut app, w, h);
                 seen.says("\x1b[2J\x1b[H\x1b[999;999H\x1b[1D##");
@@ -665,4 +670,114 @@ fn every_layout_gives_the_program_the_size_it_is_drawn_in() {
             }
         }
     }
+}
+
+#[test]
+fn a_backslash_before_a_key_the_menu_has_not_is_typed_with_it() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "a\\ b\\$x\\\"\\d");
+    assert_eq!(seen.take_sent(), "a\\ b\\$x\\\"\\d");
+    // a line that goes on
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(seen.take_sent(), "\\\r");
+    assert!(app.leader.is_none() && app.status.is_none());
+    // the arrows are the menu's, and so is Enter on what they reached
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(seen.take_sent(), "");
+    // Esc only closes it; in a group a wrong key is a wrong key
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "\\x$");
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn in_a_command_that_is_typed_the_menus_signs_are_text() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "find . -exec ls {} \\;");
+    press(&mut app, KeyCode::Enter);
+    keys(&mut app, "grep '\\[a\\?'");
+    assert_eq!(seen.take_sent(), "find . -exec ls {} \\;\rgrep '\\[a\\?'");
+    keys(&mut app, "a");
+    let shot = draw_text(&mut app, 70, 24);
+    assert!(!shot.contains("\\ ;"), "not offered then: {shot}");
+    // a letter is the menu's all the same; Ctrl+C and Ctrl+U empty the line
+    ctrl(&mut app, 'c');
+    let shot = draw_text(&mut app, 70, 24);
+    assert!(shot.contains("\\ ;"), "{shot}");
+    keys(&mut app, "b");
+    ctrl(&mut app, 'u');
+    seen.take_sent();
+    keys(&mut app, "\\;");
+    assert!(!app.shell_shown(), "on an empty prompt it hides");
+    // `\q` in a line ends no shell without a question
+    keys(&mut app, "\\;grep \\q");
+    assert!(app.shell_is_open() && app.dialog.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.shell_is_open() && app.dialog.is_none());
+    ctrl(&mut app, 'c');
+    keys(&mut app, "\\;");
+    seen.take_sent();
+    // what a program is given is no command line
+    keys(&mut app, "\\;");
+    seen.busy.store(true, Ordering::SeqCst);
+    keys(&mut app, "abc\\;");
+    assert!(!app.shell_shown());
+}
+
+#[test]
+fn ending_it_reads_the_lists_again_and_keeps_nothing_of_it() {
+    let (tmp, mut app, _, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "x");
+    press(&mut app, KeyCode::Enter);
+    fs::write(tmp.path().join("left").join("made.txt"), "").unwrap();
+    keys(&mut app, "\\q");
+    until(&mut app, |a| a.panels[0].loading.is_none());
+    let panel = &app.panels[0];
+    assert!(panel.entries.iter().any(|e| e.name == "made.txt"));
+    // kept for the kill, which is over long before this
+    assert_eq!(app.shells_ending.len(), 1);
+    advance(5000);
+    app.tick();
+    assert_eq!(app.shells_ending.len(), 0);
+}
+
+#[test]
+fn a_quick_failure_out_of_sight_takes_no_keys() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    keys(&mut app, "\\;");
+    seen.exits(1);
+    app.tick();
+    assert!(!app.shell_is_open() && app.status.is_some());
+    press(&mut app, KeyCode::Down);
+    assert_eq!(seen.take_sent(), "");
+}
+
+#[test]
+fn it_stands_beside_the_info_column_not_on_it() {
+    let (_tmp, mut app, seen, _) = app_of(200, 16);
+    app.third_override = Some(true);
+    // its first row below the title, counted from the right edge
+    let column = |shot: &str| -> String {
+        let wide = ui::third_width(200, config::ThirdColumn::On, 180) as usize;
+        let row: Vec<char> = shot.lines().nth(3).unwrap().chars().collect();
+        row[row.len() - wide..].iter().collect()
+    };
+    let without = draw_text(&mut app, 200, 16);
+    open(&mut app);
+    keys(&mut app, "x");
+    let with = draw_text(&mut app, 200, 16);
+    assert!(with.contains("┌ 셸: zsh"), "{with}");
+    assert_eq!(column(&with), column(&without), "{with}");
+    assert!(with.lines().nth(1).unwrap().contains("셸: zsh"), "{with}");
+    assert!(with.contains("┌ 미리보기"), "{with}");
+    let (_, cols) = seen.screen.lock().unwrap().size();
+    assert!(cols < 75, "{cols}");
 }

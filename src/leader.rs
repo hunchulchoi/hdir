@@ -344,7 +344,7 @@ impl Cmd {
                         A::Cron | A::Enter | A::View | A::Quit | A::Cancel | A::SwitchPanel
                     )
             }
-            (Context::Shell, Cmd::Letter(c)) => matches!(c, ';' | 'z' | '[' | 'q'),
+            (Context::Shell, Cmd::Letter(c)) => matches!(c, ';' | 'f' | '[' | 'q'),
             // what stands over the shell, and comes back to it
             (Context::Shell, Cmd::Action(a)) => matches!(
                 a,
@@ -1118,7 +1118,7 @@ fn git_menu() -> Group {
 fn shell_menu() -> Group {
     use Action as A;
     root(vec![
-        letter('z', "전체 화면·되돌리기", "Full screen, back"),
+        letter('f', "전체 화면·되돌리기", "Full screen, back"),
         letter(';', "숨기기", "Hide"),
         letter('[', "지난 출력", "Earlier output"),
         group(

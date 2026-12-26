@@ -2578,7 +2578,7 @@ pub struct App {
     /// How it is started; tests put a stand-in here.
     shell_start: Arc<shell_glue::Starter>,
     /// Shells told to end: hdir waits for that before it leaves.
-    shells_ending: Vec<Box<dyn crate::shellpane::pty::Pty>>,
+    shells_ending: Vec<(Instant, Box<dyn crate::shellpane::pty::Pty>)>,
     cleanup_rescan: bool,
     /// Per panel: the load that goes up from a folder a job of hdir's took
     /// away, and what vanished there (see [`App::follow_removed`]).
@@ -7383,7 +7383,7 @@ impl App {
         self.running = false;
         self.quit_block.close();
         self.close_tool_log();
-        self.end_shell();
+        self.drop_shell();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
             job.cancelling = true;
@@ -18172,7 +18172,7 @@ impl App {
         let follow_full = self.follow_full();
         let follow_rect =
             (self.follow.is_some() && !follow_full && !(self.no_side() && self.follow_makes_way()))
-                .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+                .then(|| ui::follow_area(self.mode, frame.area(), self.active, third_w));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
         let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
@@ -18352,13 +18352,15 @@ impl App {
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
                     crate::compare_view::sanitize(&n.to_string_lossy())
                 });
-                ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
+                let at = (self.active, third_w);
+                ui::draw_follow_path(frame, self.mode, at, &name, &self.theme);
             }
             if self.shell_shown() && !self.no_side() {
                 self.draw_shell(frame, frame.area(), None);
                 let label = crate::i18n::t("셸", "Shell");
                 let name = self.shell_name();
-                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
+                let at = (self.active, third_w);
+                ui::draw_side_path(frame, self.mode, at, label, &name, &self.theme);
             }
             // over both panels
             if let Some(kind) = window.filter(|_| !window_full) {

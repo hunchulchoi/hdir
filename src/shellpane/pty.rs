@@ -20,6 +20,8 @@ use super::screen::{Screen, clamp_size};
 
 /// The most bytes waiting to be written.
 pub const MAX_QUEUED: usize = 1 << 20;
+/// What may wait at most for the answer to a program's question to be added.
+const MAX_ANSWERS: usize = 64 * 1024;
 const READ_SIZE: usize = 64 * 1024;
 /// How long after SIGHUP what is left is killed.
 const GRACE: Duration = Duration::from_millis(500);
@@ -119,8 +121,9 @@ pub trait Pty: Send {
     /// Hangs up, and kills after a moment what is still there. Returns at
     /// once.
     fn end(&mut self);
-    /// Waits (about half a second at most) until [`Pty::end`] has done its
-    /// work: for quitting, where the process would leave before the kill.
+    /// Waits until [`Pty::end`] has done its work: half a second if something
+    /// ignores the hangup, a second if even the kill has to wait. For
+    /// quitting, where the process would leave before the kill.
     fn finish(&mut self);
 }
 
@@ -146,8 +149,13 @@ struct Queue {
 
 impl Queue {
     fn push(&self, bytes: &[u8]) -> bool {
+        self.push_within(bytes, MAX_QUEUED)
+    }
+
+    /// Only while no more than `most` waits, `bytes` included.
+    fn push_within(&self, bytes: &[u8], most: usize) -> bool {
         let mut w = lock(&self.waiting);
-        if w.closed || bytes.len() > MAX_QUEUED - w.bytes {
+        if w.closed || w.bytes + bytes.len() > most {
             return false;
         }
         if !bytes.is_empty() {
@@ -326,8 +334,9 @@ fn read(mut from: impl Read, screen: &Mutex<Screen>, changed: &AtomicBool, queue
             screen.take_replies()
         };
         changed.store(true, Ordering::Release);
+        // a program that asks and never reads must not take the keys' room
         if !replies.is_empty() {
-            queue.push(&replies);
+            queue.push_within(&replies, MAX_ANSWERS);
         }
     }
     changed.store(true, Ordering::Release);
@@ -428,10 +437,13 @@ impl Pty for LocalPty {
             #[cfg(unix)]
             {
                 // signal 0 only asks whether anything is left
-                while signal(&shell, pid, foreground, 0) && Instant::now() < until {
+                while signal(&shell, pid, foreground, 0) {
+                    if Instant::now() >= until {
+                        signal(&shell, pid, foreground, libc::SIGKILL);
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                signal(&shell, pid, foreground, libc::SIGKILL);
             }
             #[cfg(not(unix))]
             {
@@ -475,6 +487,10 @@ impl Pty for LocalPty {
 impl Drop for LocalPty {
     fn drop(&mut self) {
         self.end();
+        // hdir is falling: nobody else waits for the kill
+        if std::thread::panicking() {
+            self.finish();
+        }
     }
 }
 
@@ -732,7 +748,8 @@ mod tests {
         fn output_arrives_and_is_marked_as_changed() {
             let sh = start(&["-c", "echo one$((1+1)); exec sleep 30"]);
             see(&sh.pty, "one2");
-            assert!(sh.pty.take_changed());
+            // (marked a moment after it is on the screen)
+            until("the mark", || sh.pty.take_changed());
             assert!(!sh.pty.take_changed());
         }
 

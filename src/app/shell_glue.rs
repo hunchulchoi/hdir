@@ -19,6 +19,8 @@ const LIVELY: Duration = Duration::from_millis(300);
 const SOON: Duration = Duration::from_millis(10);
 /// How often hdir looks around otherwise.
 const LOOK: Duration = Duration::from_millis(50);
+/// How long a shell that was told to end is kept: its kill is over by then.
+const ENDING: Duration = Duration::from_secs(3);
 /// Output is drawn at most this often: a flood of it is not read slower.
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -73,6 +75,8 @@ pub(super) struct ShellPane {
     /// Something was typed since the files last had the keys: the lists may
     /// have changed.
     typed: bool,
+    /// There may be text on the prompt that no Enter has ended yet.
+    line: bool,
     /// When a key or output last came.
     lively: Option<Instant>,
     /// There is output that is not drawn yet, and when it last was.
@@ -187,7 +191,13 @@ impl App {
             // the files have the one place there is
             None
         } else {
-            Some(Place::Side(ui::follow_area(self.mode, area, self.active)))
+            let third = self.third_width_now();
+            Some(Place::Side(ui::follow_area(
+                self.mode,
+                area,
+                self.active,
+                third,
+            )))
         }
     }
 
@@ -258,18 +268,18 @@ impl App {
             ))
         } else if self.batch_login {
             Some(t(
-                "창 버전의 패널 셸은 아직 없음 (HDIR-407)",
-                "No panel shell in the window version yet (HDIR-407)",
+                "창 버전의 패널 셸은 아직 없음",
+                "No panel shell in the window version yet",
             ))
         } else if cfg!(windows) && !cfg!(test) {
             Some(t(
-                "Windows의 패널 셸은 아직 없음 (HDIR-408): \\ !로 여세요",
-                "No panel shell on Windows yet (HDIR-408): use \\ !",
+                "Windows의 패널 셸은 아직 없음: \\ !로 여세요",
+                "No panel shell on Windows yet: use \\ !",
             ))
         } else if panel.location.session().is_some() {
             Some(t(
-                "서버의 패널 셸은 아직 없음 (HDIR-406): \\ !로 여세요",
-                "No panel shell on a server yet (HDIR-406): use \\ !",
+                "서버의 패널 셸은 아직 없음: \\ !로 여세요",
+                "No panel shell on a server yet: use \\ !",
             ))
         } else if panel.location.is_archive() || panel.location.is_list() {
             Some(t(
@@ -302,6 +312,7 @@ impl App {
             full: false,
             back: false,
             typed: false,
+            line: false,
             began: (self.mono)(),
             size: (0, 0),
             lively: None,
@@ -348,6 +359,8 @@ impl App {
     /// Follow the shell; true when the screen changed.
     pub(super) fn tick_shell(&mut self) -> bool {
         let now = (self.mono)();
+        self.shells_ending
+            .retain(|(since, _)| now.saturating_duration_since(*since) < ENDING);
         let Some(p) = self.shell_pane.as_mut() else {
             return false;
         };
@@ -388,10 +401,15 @@ impl App {
                     }
                     return due;
                 };
-                if code != 0 && now.saturating_duration_since(p.began) < BRIEF {
+                let brief = code != 0 && now.saturating_duration_since(p.began) < BRIEF;
+                if brief && !(p.shown && p.focused) {
+                    self.shell_pane = None;
+                    self.status = Some(crate::tr!(
+                        "셸이 바로 끝남 (종료 코드 {code})",
+                        "The shell ended at once (exit code {code})"
+                    ));
+                } else if brief {
                     p.stage = Stage::Over(pty.screen());
-                    p.shown = true;
-                    p.focused = true;
                     self.status = Some(crate::tr!(
                         "셸이 바로 끝남 (종료 코드 {code}) · 아무 키나 누르면 닫힘",
                         "The shell ended at once (exit code {code}) · any key closes it"
@@ -503,6 +521,35 @@ impl App {
         moved || ends
     }
 
+    /// The leader key, then a key that is no entry of the shell's menu, or a
+    /// sign of it (`\\;`) in a command that is being typed: both are text for
+    /// the shell. `false`: the menu's.
+    pub(super) fn shell_types_both(&mut self, key: &KeyEvent, nav: &crate::leader::Nav) -> bool {
+        // (arrows were used, or a group is open: the menu is being read)
+        if *nav != crate::leader::Nav::default() {
+            return false;
+        }
+        let entry = match key.code {
+            KeyCode::Char(c) if is_plain(key) => {
+                let group = self.leader_group(Context::Shell);
+                let bound = group.is_some_and(|g| {
+                    g.get(c).is_some() || g.get(crate::hangul::latin(c).unwrap_or(c)).is_some()
+                });
+                let typing = self.shell_line();
+                bound && (c.is_alphanumeric() || !typing)
+            }
+            KeyCode::Enter => false,
+            _ => return false,
+        };
+        if entry {
+            return false;
+        }
+        let lead = self.settings.leader.keys.first().copied().unwrap_or('\\');
+        self.shell_type_prefix(lead);
+        self.handle_shell_key(*key);
+        true
+    }
+
     /// The leader key pressed twice: once for the shell. `₩` is the
     /// backslash key of a Korean keyboard.
     pub(super) fn shell_type_prefix(&mut self, c: char) {
@@ -517,6 +564,11 @@ impl App {
         };
         p.lively = Some(now);
         p.typed = true;
+        // what a program is given never gets to the prompt; Enter, Ctrl+C and
+        // Ctrl+U leave it empty
+        if !matches!(&p.stage, Stage::Live(pty) if pty.busy()) {
+            p.line = !matches!(bytes.last(), Some(b'\r' | 0x03 | 0x15));
+        }
         p.back = false;
         p.on_screen(Screen::scroll_to_end);
         let taken = match &mut p.stage {
@@ -545,7 +597,7 @@ impl App {
     pub(super) fn shell_command(&mut self, letter: char) {
         match letter {
             ';' => self.toggle_shell(),
-            'z' => {
+            'f' => {
                 if let Some(p) = self.shell_pane.as_mut() {
                     p.full = !p.full;
                 }
@@ -555,17 +607,23 @@ impl App {
                     p.back = true;
                 }
             }
-            'q' if self.shell_busy() => {
+            // (a typed line: `\q` may have been meant as text of it)
+            'q' if self.shell_busy() || self.shell_line() => {
+                let ask = if self.shell_busy() {
+                    crate::i18n::t(
+                        "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
+                        "A program is running in the shell. End it too?",
+                    )
+                } else {
+                    crate::i18n::t(
+                        "치던 명령이 있습니다. 셸을 끝낼까요?",
+                        "A command is half typed. End the shell?",
+                    )
+                };
                 self.dialog = Some((
                     Dialog::danger_choice(
                         crate::i18n::t("셸 끝내기", "End the shell"),
-                        vec![
-                            crate::i18n::t(
-                                "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
-                                "A program is running in the shell. End it too?",
-                            )
-                            .to_string(),
-                        ],
+                        vec![ask.to_string()],
                         crate::i18n::t("끝내기", "End"),
                         crate::i18n::t("취소", "Cancel"),
                     ),
@@ -575,6 +633,11 @@ impl App {
             'q' => self.end_shell(),
             _ => {}
         }
+    }
+
+    /// A command is being typed at the shell's prompt, as far as is known.
+    fn shell_line(&self) -> bool {
+        self.shell_pane.as_ref().is_some_and(|p| p.line)
     }
 
     /// Something runs in the shell that ending it would cut short.
@@ -587,20 +650,29 @@ impl App {
 
     /// End the shell and what runs in it, and give its place back.
     pub(super) fn end_shell(&mut self) {
+        let typed = self.shell_pane.as_ref().is_some_and(|p| p.typed);
+        self.drop_shell();
+        if typed {
+            self.read_after_shell();
+        }
+    }
+
+    /// [`App::end_shell`] of an hdir that leaves: no list is read again.
+    pub(super) fn drop_shell(&mut self) {
         if let Some(p) = self.shell_pane.take()
             && let Stage::Live(mut pty) = p.stage
         {
             pty.end();
             // hdir may be about to leave: see `finish_shells`
-            self.shells_ending.push(pty);
+            self.shells_ending.push(((self.mono)(), pty));
         }
     }
 
     /// Before hdir leaves: what ignores the hangup is killed by a thread a
     /// moment later, which has to get there.
     pub(super) fn finish_shells(&mut self) {
-        self.end_shell();
-        for mut pty in self.shells_ending.drain(..) {
+        self.drop_shell();
+        for (_, mut pty) in self.shells_ending.drain(..) {
             pty.finish();
         }
     }
@@ -633,16 +705,20 @@ impl App {
         } else {
             match (place, p.focused) {
                 (Place::Full(_), _) if p.full => crate::tr!(
-                    "{lead} z 되돌리기 · {lead} Tab 파일 · {lead}{lead} = {lead}",
-                    "{lead} z back · {lead} Tab files · {lead}{lead} = {lead}"
+                    "{lead} f 되돌리기 · {lead} Tab 파일 · {lead}{lead} = {lead}",
+                    "{lead} f back · {lead} Tab files · {lead}{lead} = {lead}"
+                ),
+                (Place::Full(_), _) if p.line => crate::tr!(
+                    "{lead} Tab 파일 · {lead}{lead} = {lead}",
+                    "{lead} Tab files · {lead}{lead} = {lead}"
                 ),
                 (Place::Full(_), _) => crate::tr!(
                     "{lead} Tab 파일 · {lead} ; 숨기기 · {lead}{lead} = {lead}",
                     "{lead} Tab files · {lead} ; hide · {lead}{lead} = {lead}"
                 ),
                 (Place::Side(_), true) => crate::tr!(
-                    "{lead} Tab 파일 · {lead} z 전체 화면",
-                    "{lead} Tab files · {lead} z full screen"
+                    "{lead} Tab 파일 · {lead} f 전체 화면",
+                    "{lead} Tab files · {lead} f full screen"
                 ),
                 (Place::Side(_), false) => {
                     crate::i18n::t("Tab 셸로", "Tab to the shell").to_string()
@@ -683,8 +759,16 @@ impl App {
             }
         }
         let cursor = p.on_screen(|s| {
-            s.draw(frame.buffer_mut(), inner);
-            s.cursor(inner)
+            if s.draw(frame.buffer_mut(), inner) {
+                return s.cursor(inner);
+            }
+            let text = crate::i18n::t(
+                " 셸의 화면을 그리지 못함 (hdir의 결함)",
+                " The shell's screen could not be drawn (a fault in hdir)",
+            );
+            frame.render_widget(ratatui::widgets::Clear, inner);
+            frame.render_widget(Paragraph::new(text), inner);
+            None
         });
         match cursor {
             Some(Some(at)) if typed => frame.set_cursor_position(at),

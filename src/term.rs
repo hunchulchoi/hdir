@@ -427,14 +427,24 @@ static PASTE_ON: AtomicBool = AtomicBool::new(false);
 /// nothing is written when it is so already. Not on Windows: the console
 /// gives crossterm the brackets as keys.
 pub fn set_paste(on: bool) -> io::Result<()> {
-    if cfg!(windows) || PASTE_ON.swap(on, Ordering::SeqCst) == on {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    switch_paste(&mut io::stdout(), &PASTE_ON, on)
+}
+
+/// [`set_paste`] on `out`; `state` is what the terminal was last told.
+fn switch_paste(out: &mut impl io::Write, state: &AtomicBool, on: bool) -> io::Result<()> {
+    if state.load(Ordering::SeqCst) == on {
         return Ok(());
     }
     if on {
-        execute!(io::stdout(), EnableBracketedPaste)
+        execute!(out, EnableBracketedPaste)?;
     } else {
-        execute!(io::stdout(), DisableBracketedPaste)
+        execute!(out, DisableBracketedPaste)?;
     }
+    state.store(on, Ordering::SeqCst);
+    Ok(())
 }
 
 /// The real terminal on stdout.
@@ -1006,6 +1016,27 @@ fn reenter<B: ratatui::backend::Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_pastes_are_asked_for_once_and_again_after_a_failed_write() {
+        struct Shut;
+        impl io::Write for Shut {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let state = AtomicBool::new(false);
+        assert!(switch_paste(&mut Shut, &state, true).is_err());
+        let mut out = Vec::new();
+        for on in [true, true, false, false] {
+            switch_paste(&mut out, &state, on).unwrap();
+        }
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
 
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
     use ratatui::buffer::Cell;

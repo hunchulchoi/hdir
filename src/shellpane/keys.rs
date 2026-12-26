@@ -45,6 +45,10 @@ pub fn encode(key: &KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
         _ => format!("\x1b[1;{param}{c}").into_bytes(),
     };
     Some(match key.code {
+        // Windows names AltGr so: the character is what was typed
+        KeyCode::Char(c) if cfg!(windows) && ctrl && alt && !c.is_ascii_alphabetic() => {
+            c.encode_utf8(&mut [0; 4]).as_bytes().to_vec()
+        }
         KeyCode::Char(c) if ctrl => prefixed(&[control(c)?]),
         KeyCode::Char(c) => prefixed(c.encode_utf8(&mut [0; 4]).as_bytes()),
         KeyCode::Null => prefixed(&[0]),

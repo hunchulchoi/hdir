@@ -26,8 +26,9 @@ pub const MAX_REPLIES: usize = 4096;
 const PIECE: usize = 256;
 /// Failing this many pieces in a row, the parser is not coming back.
 const MAX_FAILURES: u32 = 4;
-/// The longest folder report kept.
-const MAX_FOLDER: usize = 8192;
+/// The longest folder report read: the parser cuts a sequence at 1024 bytes,
+/// `7;` included, and a path that was cut names another folder.
+const MAX_FOLDER: usize = 1021;
 
 /// The folder a program last reported (OSC 7). Any program in the shell can
 /// send it, on any computer: whoever uses it checks it first.
@@ -241,8 +242,10 @@ impl Screen {
 
     /// Draws into `area` of `buf`, clipped to both and to the screen; what
     /// the screen does not cover is left blank.
-    pub fn draw(&self, buf: &mut Buffer, area: Rect) {
-        guarded(|| self.draw_cells(buf, area));
+    /// `false`: it failed, and what is drawn may be anything.
+    #[must_use]
+    pub fn draw(&self, buf: &mut Buffer, area: Rect) -> bool {
+        guarded(|| self.draw_cells(buf, area)).is_some()
     }
 
     fn draw_cells(&self, buf: &mut Buffer, area: Rect) {
@@ -304,7 +307,7 @@ fn draw_cell(buf: &mut Buffer, cell: &vt100::Cell, x: u16, y: u16, right: u16) -
 }
 
 fn turns_text(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn style(cell: &vt100::Cell) -> Style {
@@ -346,7 +349,7 @@ mod tests {
     fn drawn(s: &Screen, w: u16, h: u16) -> Buffer {
         let area = Rect::new(0, 0, w, h);
         let mut buf = Buffer::empty(area);
-        s.draw(&mut buf, area);
+        assert!(s.draw(&mut buf, area));
         buf
     }
 
@@ -364,7 +367,7 @@ mod tests {
         for cell in &mut buf.content {
             cell.set_symbol("#");
         }
-        s.draw(&mut buf, area);
+        assert!(s.draw(&mut buf, area));
         let rows: Vec<String> = (0..6).map(|y| row(&buf, y)).collect();
         assert_eq!(
             rows,
@@ -385,10 +388,10 @@ mod tests {
         let buf = drawn(&s, 3, 2);
         assert_eq!((row(&buf, 0), row(&buf, 1)), ("abc".into(), "ghi".into()));
         let mut small = Buffer::empty(Rect::new(0, 0, 4, 2));
-        s.draw(&mut small, Rect::new(2, 1, 20, 20));
+        assert!(s.draw(&mut small, Rect::new(2, 1, 20, 20)));
         assert_eq!(row(&small, 1), "  ab");
-        s.draw(&mut small, Rect::new(30, 30, 2, 2));
-        s.draw(&mut small, Rect::new(0, 0, 0, 0));
+        assert!(s.draw(&mut small, Rect::new(30, 30, 2, 2)));
+        assert!(s.draw(&mut small, Rect::new(0, 0, 0, 0)));
         assert_eq!(row(&small, 1), "  ab");
     }
 
@@ -452,7 +455,7 @@ mod tests {
         for cell in &buf.content {
             assert!(
                 !cell.symbol().chars().any(|c| c.is_control()
-                    || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                    || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
                 "{:?}",
                 cell.symbol()
             );
@@ -647,6 +650,39 @@ mod tests {
             folder("\x1b]7;file://h/one\x07\x1b]7;file://h/two\x07"),
             f("h", b"/two")
         );
+    }
+
+    /// A sequence without an end must not fill the memory: the parser is
+    /// built to keep 1024 bytes of it (`Cargo.toml`).
+    #[test]
+    fn the_parser_keeps_little_of_a_sequence_that_does_not_end() {
+        #[derive(Default)]
+        struct Longest(usize);
+        impl vt100::Callbacks for Longest {
+            fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+                self.0 = self.0.max(params.iter().map(|p| p.len()).sum());
+            }
+        }
+        let (rows, cols) = clamp_size(5, 20);
+        let mut parser = vt100::Parser::new_with_callbacks(rows, cols, 0, Longest::default());
+        parser.process(b"\x1b]999;");
+        parser.process(&vec![b'x'; 1 << 20]);
+        parser.process(b"\x07");
+        let kept = parser.callbacks().0;
+        assert!((1..=1024).contains(&kept), "{kept} bytes");
+    }
+
+    #[test]
+    fn a_folder_report_that_may_be_cut_is_not_believed() {
+        let folder = |n: usize| {
+            let url = format!("\x1b]7;file://h/{}\x07", "a".repeat(n));
+            screen(2, 20, url.as_bytes()).folder().map(|f| f.path.len())
+        };
+        assert_eq!(folder(900), Some(901));
+        for n in 1000..1100 {
+            assert!(folder(n).is_none_or(|len| len == n + 1), "{n}");
+        }
+        assert_eq!(folder(5000), None);
     }
 
     #[test]

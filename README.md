@@ -208,20 +208,21 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 
 `\` `;`를 누르면 반대쪽 패널 자리에 **평소 쓰는 내 셸**이 열립니다. 설정·별칭·프롬프트·자동완성이 그대로이고, `vi`·`less` 같은 화면 프로그램도 그 안에서 돕니다. 활성 패널의 폴더에서 시작합니다. hdir을 실행한 그 셸이 아니라 새로 여는 셸입니다.
 
-셸에 있는 동안 hdir이 가로채는 키는 `\` 하나입니다. F키·Tab·Esc·Ctrl+C까지 나머지는 모두 셸로 갑니다. 한글 입력 안내 창도 뜨지 않습니다.
+셸에 있는 동안 hdir이 가로채는 키는 `\` 하나입니다. F키·Tab·Esc·Ctrl+C까지 나머지는 모두 셸로 갑니다. 한글 입력 안내 창도 뜨지 않습니다. `\` 다음 키가 아래 표에 없으면 둘 다 그대로 셸에 들어갑니다(`\$`, `\ `, 줄을 잇는 `\` Enter). 명령을 치던 중에는 `\;` `\[` `\?`도 글자입니다.
 
 | 키 | 동작 |
 |---|---|
 | `\` Tab | 파일 패널로 (셸은 옆에 그대로). 파일 패널에서는 Tab 또는 `\` Tab으로 셸에 돌아옴 |
-| `\` `\` | 셸에 `\` 한 글자 입력 (`₩` `₩`도 됨) |
-| `\` `z` | 전체 화면, 한 번 더 누르면 되돌리기 |
+| `\` `\` | 셸에 `\` 한 글자 입력 (`₩` `₩`도 됨). `\n`처럼 표에 있는 글자를 치려면 `\\n` |
+| `\` `f` | 전체 화면, 한 번 더 누르면 되돌리기 |
 | `\` `;` | 숨기기. 셸과 그 안의 프로그램은 계속 돌고, 다시 열면 그대로 나옴 |
-| `\` `[` | 지난 출력 보기(↑↓ PgUp PgDn Home End, 최근 2,000줄). Esc나 다른 키로 끝냄 |
+| `\` `[` | 지난 출력 보기(↑↓ PgUp PgDn Home End, 최근 2,000줄). Esc나 `q`로 끝냄. 다른 키를 치면 끝나고 그 키가 셸에 들어감 |
 | `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
 
 - 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다.
 - 화면이 좁아 패널이 하나만 보일 때는 셸이 화면 전체를 쓰고, `\` Tab으로 파일 패널과 번갈아 봅니다.
-- 셸에서 프로그램이 돌고 있으면 hdir을 끝내기 전에 묻습니다. 끝내면 그 프로그램도 함께 끝납니다. 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
+- 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
+- 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
 - 셸에 있는 동안 생긴 작업의 질문과 실패 창은 파일 패널로 돌아온 뒤에 뜹니다.
 - 리더 키를 바꾸면(`leader_key`) 그 키를 씁니다. 리더 키를 껐어도 여기서는 `\`가 돌아오는 키입니다. 메뉴는 `[keys.leader_shell]`로 바꿉니다.
 - 마우스는 셸에 전달하지 않습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다. 파일 패널로 돌아오면 목록과 Git 표시를 다시 읽습니다.
@@ -231,20 +232,21 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 
 `\` `;` opens **your own shell** in the other panel's place, with your settings, aliases, prompt and completion; full-screen programs such as `vi` and `less` run in it. It starts in the active panel's folder. It is a new shell, not the one hdir was started from.
 
-While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc and Ctrl+C included, goes to the shell, and there is no notice about Hangul input.
+While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc and Ctrl+C included, goes to the shell, and there is no notice about Hangul input. A key after `\` that is not in the table goes to the shell together with it (`\$`, `\ `, `\` Enter to continue a line); while a command is being typed `\;`, `\[` and `\?` are text too.
 
 | Key | Action |
 |---|---|
 | `\` Tab | To the file panel; the shell stays beside it. Tab or `\` Tab there comes back |
-| `\` `\` | Types one `\` into the shell |
-| `\` `z` | Full screen, and back |
+| `\` `\` | Types one `\` into the shell. For a letter of this table after it, as in `\n`, type `\\n` |
+| `\` `f` | Full screen, and back |
 | `\` `;` | Hide it. The shell and what runs in it go on, and are there when you open it again |
-| `\` `[` | Look at earlier output (↑↓ PgUp PgDn Home End, the last 2,000 lines); Esc or any other key ends that |
+| `\` `[` | Look at earlier output (↑↓ PgUp PgDn Home End, the last 2,000 lines). Esc or `q` ends that; any other key ends it and is typed |
 | `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
 
 - A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste, several lines go in as one piece and are not run at once.
 - With room for one panel only, the shell takes the whole screen and `\` Tab changes between it and the files.
-- hdir asks before it quits while a program runs in the shell; quitting ends that program. An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
+- While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
+- It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
 - A job's question and the failure box wait until you are back in the files.
 - With another `leader_key` it is that key. With the leader key turned off, `\` is still the way back here. `[keys.leader_shell]` changes the menu.
 - The mouse is not passed on. A `cd` in the shell does not move the panel. Back in the files, the lists and Git marks are read again.
@@ -367,7 +369,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인 새로 받기, `i` 검색, `I` 설치, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
-| 패널 셸 | | `z` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
+| 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
