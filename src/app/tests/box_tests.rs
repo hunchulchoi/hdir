@@ -156,7 +156,10 @@ fn a_key_from_before_or_after_is_not_the_others() {
     until(&mut app, |a| a.box_waits_for_a_key());
     draw_text(&mut app, 80, 24);
     hit(&mut app, KeyCode::Enter);
-    until(&mut app, |a| !a.box_is_open());
+    // (the lists are read again after a command)
+    until(&mut app, |a| {
+        !a.box_is_open() && a.panels.iter().all(|p| p.loading.is_none())
+    });
     let cwd = app.panels[0].cwd.clone();
     held(&mut app); // on `..`
     app.tick();
