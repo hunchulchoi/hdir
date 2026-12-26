@@ -36960,6 +36960,11 @@ mod tests {
                 submit(&mut app, &format!("ssh {name}"));
                 wait_remote(&mut app);
                 assert_eq!(server_of(&app), (name.into(), host.into(), port), "{name}");
+                submit(&mut app, "local");
+                submit(&mut app, &format!("ssh {name}:/srv/data/sub"));
+                wait_remote(&mut app);
+                assert_eq!(server_of(&app), (name.into(), host.into(), port), "{name}");
+                assert_eq!(app.panels[0].cwd, PathBuf::from("/srv/data/sub"));
             }
         }
 

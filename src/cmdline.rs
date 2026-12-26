@@ -554,7 +554,8 @@ pub fn parse_ssh_line(words: &str) -> Result<SshLine, SshLineError> {
             None => (word, ""),
         };
         if !matches!(option, "-p" | "-l") {
-            return Err(SshLineError::Option(word.to_string()));
+            // (without what follows it: that may be a password)
+            return Err(SshLineError::Option(option.to_string()));
         }
         let value = match value {
             "" => words.next().unwrap_or_default(),
@@ -577,7 +578,7 @@ pub fn parse_ssh_line(words: &str) -> Result<SshLine, SshLineError> {
     {
         server = host.to_string();
     }
-    if server.is_empty() {
+    if !crate::remote::is_destination(&server) {
         return Err(SshLineError::Usage);
     }
     Ok(SshLine { server, user, port })
@@ -631,6 +632,12 @@ mod tests {
             ("web -", option("-")),
             ("web -l", Err(SshLineError::Usage)),
             ("web -l -x", Err(SshLineError::Usage)),
+            // no value of it: a password may be in there
+            ("web -opassword=s3cret", option("-o")),
+            ("web -한글", option("-한")),
+            // ssh takes no such host either
+            ("x@-oProxyCommand=true", Err(SshLineError::Usage)),
+            ("x@ -p 22", Err(SshLineError::Usage)),
             ("-p 22", Err(SshLineError::Usage)),
             ("web -p 22 uptime", Err(SshLineError::Usage)),
             ("", Err(SshLineError::Usage)),
