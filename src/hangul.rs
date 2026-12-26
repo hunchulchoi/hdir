@@ -41,12 +41,107 @@ const TWO_SET: [(char, char); 33] = [
     ('ㅖ', 'P'),
 ];
 
+// the parts of a syllable, in the order of their numbers in Unicode
+const LEAD: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const VOWEL: &str = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
+const TAIL: &str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ";
+
+/// Vowels and final consonants typed with two keys: both, and what they make.
+const PAIRS: [&str; 18] = [
+    "ㅗㅏㅘ",
+    "ㅗㅐㅙ",
+    "ㅗㅣㅚ",
+    "ㅜㅓㅝ",
+    "ㅜㅔㅞ",
+    "ㅜㅣㅟ",
+    "ㅡㅣㅢ",
+    "ㄱㅅㄳ",
+    "ㄴㅈㄵ",
+    "ㄴㅎㄶ",
+    "ㄹㄱㄺ",
+    "ㄹㅁㄻ",
+    "ㄹㅂㄼ",
+    "ㄹㅅㄽ",
+    "ㄹㅌㄾ",
+    "ㄹㅍㄿ",
+    "ㄹㅎㅀ",
+    "ㅂㅅㅄ",
+];
+
+pub fn is_vowel(c: char) -> bool {
+    VOWEL.contains(c)
+}
+
+/// `a`, a syllable or a jamo, with the jamo `b` typed behind it, as one
+/// letter; `None` where `b` begins the next one.
+pub fn join(a: char, b: char) -> Option<char> {
+    if let Some((lead, vowel, tail)) = parts(a) {
+        return match tail {
+            None if is_vowel(b) => syllable(lead, pair(vowel, b)?, None),
+            None => syllable(lead, vowel, Some(b)),
+            Some(tail) => syllable(lead, vowel, Some(pair(tail, b)?)),
+        };
+    }
+    if is_vowel(a) {
+        return pair(a, b).filter(|_| is_vowel(b));
+    }
+    // (two consonants are not joined by the keyboard either)
+    syllable(a, b, None)
+}
+
+/// `c` as it was before the jamo typed last, and that jamo: 한 is 하 and ㄴ.
+pub fn split(c: char) -> (Option<char>, char) {
+    let Some((lead, vowel, tail)) = parts(c) else {
+        return match unpair(c).filter(|_| is_vowel(c)) {
+            Some((a, b)) => (Some(a), b),
+            None => (None, c),
+        };
+    };
+    let last = tail.unwrap_or(vowel);
+    let (rest, last) = match unpair(last) {
+        Some((a, b)) => (Some(a), b),
+        None => (None, last),
+    };
+    let before = match (tail, rest) {
+        (Some(_), rest) => syllable(lead, vowel, rest),
+        (None, Some(vowel)) => syllable(lead, vowel, None),
+        (None, None) => Some(lead),
+    };
+    (before, last)
+}
+
+fn pair(a: char, b: char) -> Option<char> {
+    let made = PAIRS
+        .iter()
+        .find(|p| p.starts_with([a]) && p.chars().nth(1) == Some(b));
+    made.and_then(|p| p.chars().last())
+}
+
+fn unpair(c: char) -> Option<(char, char)> {
+    let mut made = PAIRS.iter().find(|p| p.ends_with(c))?.chars();
+    made.next().zip(made.next())
+}
+
+/// The first consonant, the vowel and the last consonant of a syllable.
+fn parts(c: char) -> Option<(char, char, Option<char>)> {
+    let n = u32::from(c)
+        .checked_sub(0xAC00)
+        .filter(|n| *n < 19 * 21 * 28)? as usize;
+    let tail = (n % 28).checked_sub(1).and_then(|t| TAIL.chars().nth(t));
+    let lead = LEAD.chars().nth(n / 28 / 21)?;
+    Some((lead, VOWEL.chars().nth(n / 28 % 21)?, tail))
+}
+
+fn syllable(lead: char, vowel: char, tail: Option<char>) -> Option<char> {
+    let nth = |s: &str, c: char| s.chars().position(|x| x == c);
+    let tail = tail.map_or(Some(0), |t| nth(TAIL, t).map(|n| n + 1))?;
+    let n = (nth(LEAD, lead)? * 21 + nth(VOWEL, vowel)?) * 28 + tail;
+    char::from_u32(0xAC00 + n as u32)
+}
+
 /// The conjoining (U+1100, U+1161, U+11A8) and half-width (U+FFA1) forms
 /// as the compatibility jamo; anything else unchanged.
 pub fn compatibility(c: char) -> char {
-    const LEAD: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
-    const VOWEL: &str = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
-    const TAIL: &str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ";
     let n = u32::from(c);
     let nth = |s: &str, first: u32| s.chars().nth((n - first) as usize);
     let shift = |to: u32, first: u32| char::from_u32(to + (n - first));
@@ -106,6 +201,53 @@ pub fn as_latin(key: &KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jamo_join_to_a_syllable_and_come_off_again_one_key_at_a_time() {
+        for word in [
+            "ㅎㅏㄴ한",
+            "ㅇㅗㅏ와",
+            "ㅇㅏㄴㅎ않",
+            "ㄱㅏㅂㅅ값",
+            "ㅇㅡㅣㄴ읜",
+            "ㄲㅗㅊ꽃",
+        ] {
+            let mut keys: Vec<char> = word.chars().collect();
+            let whole = keys.pop().unwrap();
+            let mut steps = vec![keys[0]];
+            for &k in &keys[1..] {
+                let next = join(steps[steps.len() - 1], k);
+                steps.push(next.unwrap_or_else(|| panic!("{word}: {steps:?} {k}")));
+            }
+            assert_eq!(steps.pop(), Some(whole), "{word}");
+            let mut left = whole;
+            while let (Some(before), last) = split(left) {
+                assert_eq!(Some(last), keys.pop(), "{word}");
+                assert_eq!(Some(before), steps.pop(), "{word}");
+                left = before;
+            }
+            assert_eq!(split(left), (None, keys[0]), "{word}");
+        }
+        // an input method gives ㅘ at once
+        assert_eq!(join('ㅇ', 'ㅘ'), Some('와'));
+        assert_eq!(join('ㅗ', 'ㅏ'), Some('ㅘ'), "without a consonant too");
+        for (a, b) in [
+            ('ㅋ', 'ㅋ'),
+            ('ㄱ', 'ㅅ'),
+            ('ㅏ', 'ㄴ'),
+            ('하', 'ㄸ'),
+            ('한', 'ㅏ'),
+            ('한', 'ㄱ'),
+            ('않', 'ㅎ'),
+            ('와', 'ㅣ'),
+            ('ㅎ', '하'),
+            ('a', 'ㅏ'),
+            ('ㅎ', 'a'),
+        ] {
+            assert_eq!(join(a, b), None, "{a}{b}");
+        }
+        assert_eq!(split('a'), (None, 'a'));
+    }
 
     /// Latin letter, then the jamo on that key.
     const PLAIN: [(char, char); 26] = [
