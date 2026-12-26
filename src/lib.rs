@@ -161,6 +161,7 @@ pub mod services_logs;
 pub mod services_run;
 pub mod services_view;
 pub mod session;
+pub mod shellpane;
 pub mod splash;
 pub mod ssh_edit;
 #[cfg(unix)]

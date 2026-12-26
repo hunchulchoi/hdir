@@ -29,6 +29,9 @@ zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2
 flate2 = "1.1.11"
 ignore = "0.4.35"
 nucleo-matcher = "0.3.1"
+# the shell in a panel (shellpane/): its terminal and what it shows
+portable-pty = "0.9"
+vt100 = "0.18"
 
 winit = { version = "0.30.13", optional = true }
 # no kms (direct-to-display): the window backends only. The Windows and macOS

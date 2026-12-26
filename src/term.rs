@@ -640,7 +640,8 @@ pub fn quiet_panic<R>(f: impl FnOnce() -> R) -> R {
 
 /// What the panic hook does: a panic on the UI thread restores the terminal,
 /// then lets the previous hook print; a panic anywhere else only has
-/// `record` called (no restore, no print).
+/// `record` called (no restore, no print). One that is expected, on either,
+/// does nothing.
 fn hook_body(
     ui: std::thread::ThreadId,
     current: std::thread::ThreadId,
@@ -648,9 +649,11 @@ fn hook_body(
     restore: impl FnOnce(),
     previous: impl FnOnce(),
 ) {
-    if panic_ends_screen(ui, current) {
+    if panic_is_expected() {
+        // caught: the screen and hdir go on
+    } else if panic_ends_screen(ui, current) {
         run_hook(restore, previous);
-    } else if !panic_is_expected() {
+    } else {
         record();
     }
 }
@@ -1333,6 +1336,16 @@ mod tests {
         assert_eq!(noted.get(), 1, "other panics are still kept");
         let _ = std::panic::catch_unwind(|| quiet_panic(|| panic!("boom")));
         assert!(!panic_is_expected());
+        // on the UI thread it is caught as well: the screen goes on
+        quiet_panic(|| {
+            hook_body(
+                ui,
+                ui,
+                || panic!("record"),
+                || panic!("restore"),
+                || panic!("previous"),
+            )
+        });
     }
 
     #[test]
