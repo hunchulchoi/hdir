@@ -1451,9 +1451,7 @@ pub fn start_master_at(
             let out = cmd.run_interactive(argv);
             // what ssh logs is not on the terminal by itself
             if let Some(log) = argv.get(2).filter(|_| argv[1] == "-E") {
-                use std::io::Write;
-                let said = log_tail(Path::new(log));
-                let _ = std::io::stderr().write_all(&said);
+                let _ = say.write_all(&log_tail(Path::new(log)));
             }
             out
         };

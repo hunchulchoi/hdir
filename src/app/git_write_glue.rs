@@ -595,12 +595,7 @@ impl App {
 
     /// Make the commit that is signed with the terminal: all is looked at
     /// again there, nobody can type anything else meanwhile.
-    pub(super) fn run_signed(
-        &mut self,
-        order: Order,
-        top: PathBuf,
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
+    pub(super) fn signed_work(&mut self, order: Order, top: PathBuf) -> Option<Work> {
         let here = self.git.as_ref().and_then(GitPane::top) == Some(&top);
         let Some(work) = self.git_work(&order).filter(|_| here) else {
             let gone = match order.verb {
@@ -618,34 +613,46 @@ impl App {
                 ),
             };
             self.status = Some(gone.into());
-            return;
+            return None;
         };
-        let launcher = Arc::clone(&self.launcher);
-        let (discard, interrupted) = (Arc::clone(&self.discard_input), self.interrupted);
-        let mut progress = crate::git_do::Progress::default();
-        // what was typed while all was looked at again is no password
-        progress.ready = Some(Box::new(move || {
-            discard();
-            !interrupted()
-        }));
-        let held = crate::term::ChildInterrupts::hold();
-        let mut end = None;
-        let outcome = suspend(&mut || {
-            let came = work(&order, &progress);
-            // what was said there goes with the screen: let it be read
-            let well = match &came {
-                End::Committed(made) => made.clean,
-                End::Pushed(done) => done.ill.is_none(),
-                End::Failed { .. } | End::Stopped { .. } => false,
-                _ => true,
-            };
-            if !well {
-                launcher.wait_key();
-            }
-            end = Some(came);
-            Ok(())
-        });
-        drop(held);
+        let interrupted = self.interrupted;
+        let work = Work::new(
+            order,
+            move |order, hands| {
+                let mut progress = crate::git_do::Progress::default();
+                // what was typed while all was looked at again is no password
+                let discard = Arc::clone(&hands.discard);
+                progress.ready = Some(Box::new(move || {
+                    discard();
+                    !interrupted()
+                }));
+                let came = work(order, &progress);
+                // what was said there goes with the screen: let it be read
+                let well = match &came {
+                    End::Committed(made) => made.clean,
+                    End::Pushed(done) => done.ill.is_none(),
+                    End::Failed { .. } | End::Stopped { .. } => false,
+                    _ => true,
+                };
+                if !well {
+                    hands.launcher.wait_key();
+                }
+                came
+            },
+            |app, order, end, left| app.signed(order, top, end, left),
+        );
+        Some(work.holding_interrupts())
+    }
+
+    /// Git is done with the terminal.
+    fn signed(
+        &mut self,
+        order: Order,
+        top: PathBuf,
+        end: Option<End>,
+        outcome: std::io::Result<()>,
+    ) {
+        let interrupted = self.interrupted;
         match (outcome, end) {
             (_, Some(mut end)) => {
                 if interrupted()
@@ -993,16 +1000,20 @@ impl App {
 
     /// Run the editor on the file in `dir`, and take what it saved. (Nothing
     /// of a panel changed: none is read again.)
-    pub(super) fn run_commit_editor(
+    pub(super) fn commit_editor_work(
         &mut self,
         dir: tempfile::TempDir,
-        argv: &[OsString],
-        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
-    ) {
-        let runner = Arc::clone(&self.editor_runner);
-        let held = crate::term::ChildInterrupts::hold();
-        let outcome = suspend(&mut || runner(argv));
-        drop(held);
+        argv: Vec<OsString>,
+    ) -> Work {
+        let work = Work::new(
+            dir,
+            move |_, hands| (hands.editor)(&argv),
+            |app, dir, came, left| app.commit_text_edited(dir, left.map(|()| or_not_run(came))),
+        );
+        work.holding_interrupts()
+    }
+
+    fn commit_text_edited(&mut self, dir: tempfile::TempDir, outcome: std::io::Result<EditResult>) {
         let now = self.mono_ms();
         let Some(open) = self.git_write.form.as_mut() else {
             return;
