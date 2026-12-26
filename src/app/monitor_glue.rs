@@ -143,6 +143,7 @@ impl App {
             self.side_hint(Context::Panel, to, width)
         };
         crate::dialog::clear(frame, area);
+        ui::cover_side(self.mode, frame.area(), self.active);
         if let Some(p) = self.monitor.as_mut() {
             monitor_view::render(frame, area, p, &self.theme, &hint);
         }

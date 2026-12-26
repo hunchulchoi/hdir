@@ -18570,6 +18570,7 @@ impl App {
             ui::draw_hosted(frame, &view, host, &self.owners);
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
                 pane.colours = self.settings.log_colors;
+                ui::cover_side(self.mode, frame.area(), self.active);
                 follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
                     crate::compare_view::sanitize(&n.to_string_lossy())
@@ -18577,6 +18578,7 @@ impl App {
                 ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
             }
             if self.shell_shown() && !self.no_side() {
+                ui::cover_side(self.mode, frame.area(), self.active);
                 self.draw_shell(frame, frame.area(), None);
                 let label = crate::i18n::t("셸", "Shell");
                 let name = self.shell_name();

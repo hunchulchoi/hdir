@@ -411,3 +411,45 @@ fn a_press_answers_only_the_question_that_is_drawn() {
     press(&mut app);
     assert!(app.dialog.is_none());
 }
+
+/// What stands in the other panel's place covers that panel.
+#[test]
+fn the_panel_under_a_log_the_monitor_or_the_shell_is_not_pressed() {
+    let shell = |app: &mut App| {
+        super::shell_tests::fake_shell(app);
+        super::shell_tests::open(app);
+        app.leave_shell();
+        assert!(app.shell_shown());
+    };
+    let log = |app: &mut App| {
+        app.panels[0].cursor = 3;
+        press_mods(app, KeyCode::F(3), KeyModifiers::SHIFT);
+        app.follow.as_mut().expect("a log").focused = false;
+    };
+    let monitor = |app: &mut App| {
+        app.monitor = Some(super::monitor_pane::idle());
+        app.leave_monitor();
+        assert!(app.monitor_beside());
+    };
+    let opens: [&dyn Fn(&mut App); 3] = [&shell, &log, &monitor];
+    for (n, open) in opens.iter().enumerate() {
+        for mode in [Mode::Classic, Mode::Dev] {
+            let (_t, mut app) = two_folders();
+            app.set_mode(mode);
+            open(&mut app);
+            app.panels[0].cursor = 3;
+            let rows = draw_app(&mut app, W, H);
+            // (the first and the last row are the key bar)
+            for row in 1..H - 1 {
+                click(&mut app, RIGHT, row);
+                let down = MouseEventKind::ScrollDown;
+                send(&mut app, down, RIGHT, row, KeyModifiers::NONE);
+            }
+            let now = (app.active, app.panels[1].cursor, app.dialog.is_some());
+            assert_eq!(now, (0, 0, false), "{n} {mode:?}: {}", rows.join("\n"));
+            // the files beside it are
+            click(&mut app, LEFT, TOP);
+            assert!(app.panels[0].cursor < 3, "{n} {mode:?}");
+        }
+    }
+}

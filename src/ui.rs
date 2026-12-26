@@ -1049,6 +1049,16 @@ pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
         .split(layout(mode, area).panels)[covered]
 }
 
+/// Something is drawn in the other panel's place next: a press there is not
+/// for that panel.
+pub fn cover_side(mode: Mode, area: Rect, active: usize) {
+    spots::note(follow_area(mode, area, active), Spot::Wall);
+    if mode == Mode::Classic {
+        let path = halves(classic_areas(area).path)[1 - active.min(1)];
+        spots::note(path.intersection(area), Spot::Wall);
+    }
+}
+
 /// Classic: the path row of the half the follow pane covers names the
 /// followed file, as Quick View's does. Dev has no such row.
 pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &str, theme: &Theme) {
