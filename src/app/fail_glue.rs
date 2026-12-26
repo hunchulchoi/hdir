@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::fail_box::Failure;
+use std::sync::mpsc::TryRecvError;
 
 /// The bits of [`App::windows_in_the_way`] for screens that only show a list:
 /// the follow view, tree, search results, both compares, cleanup, the job
@@ -154,14 +155,43 @@ impl App {
         }
         let settle = Duration::from_millis(crate::dialog::SETTLE_MS);
         let now = (self.mono)();
-        if self.fail_box.key(key, now, settle) {
+        let closed = self.fail_box.key(key, now, settle);
+        if let Some(target) = self.fail_box.wants_check() {
+            // (one that still runs is dropped, and with that given up)
+            self.netcheck = Some(crate::netcheck::spawn(
+                Arc::clone(&self.cmd),
+                target,
+                Arc::clone(&self.net),
+                crate::netcheck::Limits::default(),
+            ));
+        }
+        if closed {
             // its repeats are not for what is behind
             self.held_no = Some(key.code);
             if let Some(folder) = self.fail_box.wants_terminal() {
                 self.open_terminal_at(folder);
             }
+            self.tick_netcheck();
         }
         true
+    }
+
+    /// The lines of the running check go to its box; a box that is gone takes
+    /// its check with it. The box says whether to draw again.
+    pub(super) fn tick_netcheck(&mut self) {
+        if !self.fail_box.has_check() {
+            self.netcheck = None;
+        }
+        while let Some(check) = &self.netcheck {
+            match check.try_next() {
+                Ok(step) => self.fail_box.check_line(step.text()),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.fail_box.check_done();
+                    self.netcheck = None;
+                }
+            }
+        }
     }
 
     /// The boxes still waiting when hdir quits, on the restored terminal.
@@ -210,9 +240,12 @@ impl App {
         if why == session::cancelled_msg() {
             return;
         }
-        let host = self.connect_host[idx].clone();
+        let target = self.connect_to[idx].clone();
+        let host = target.as_ref().map_or_else(String::new, |t| t.host.clone());
         let title = crate::i18n::t("서버 연결 실패", "Connection failed");
-        self.tell_failure(item_failure(title, &host, why).on(Some(host.clone())));
+        let mut failure = item_failure(title, &host, why).on(Some(host.clone()));
+        failure.check = target;
+        self.tell_failure(failure);
     }
 
     /// An editor or program that could not be started.
@@ -845,12 +878,160 @@ mod tests {
     #[test]
     fn a_connection_failure_names_the_server() {
         let (_t, cfg, mut app) = recording();
-        app.connect_host[0] = "서버.example".into();
+        app.connect_to[0] = Some(server("서버.example"));
         app.tell_connect_failure(0, "refused");
         assert_eq!(
             recorded(&app, &cfg)[0].server.as_deref(),
             Some("서버.example")
         );
+    }
+
+    // ---- where it is stuck (HDIR-396) ----
+
+    fn server(host: &str) -> SshTarget {
+        SshTarget {
+            host: host.into(),
+            port: Some(2222),
+            control_path: PathBuf::new(),
+        }
+    }
+
+    /// `ssh` that fails to log in, with settings of a documentation address.
+    fn refusing() -> Arc<crate::testutil::FakeCmd> {
+        crate::testutil::FakeCmd::new(|a| {
+            let settings = a.iter().any(|s| s == "-G");
+            crate::session::CmdOutput {
+                code: Some(if settings { 0 } else { 255 }),
+                stdout: if settings {
+                    b"hostname 192.0.2.9\nport 2222\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+                stderr: b"me@box.example: Permission denied (publickey).".to_vec(),
+            }
+        })
+    }
+
+    fn wait(app: &mut App, what: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !what(app) {
+            app.tick();
+            assert!(start.elapsed() < Duration::from_secs(30), "timeout");
+            std::thread::yield_now();
+        }
+    }
+
+    fn text_of(app: &mut App, w: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..24)
+            .map(|y| {
+                let mut row = String::new();
+                let mut skip = 0;
+                for x in 0..w {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let s = buf[(x, y)].symbol();
+                    skip = unicode_width::UnicodeWidthStr::width(s).saturating_sub(1);
+                    row.push_str(s);
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// An app whose login to `box.example:2222` has just failed.
+    fn failed_login() -> (TempDir, TempDir, App, Arc<crate::testutil::FakeCmd>) {
+        let (tmp, cfg, mut app) = recording();
+        let cmd = refusing();
+        app.cmd = cmd.clone();
+        app.net = crate::netcheck::tests::fake(&[], vec![Ok("SSH-2.0-OpenSSH_9.6\r\n")]);
+        app.log_in_without_a_terminal();
+        let server = Server {
+            name: "box".into(),
+            host: "box.example".into(),
+            port: Some(2222),
+            start_path: None,
+            theme: None,
+            from_ssh_config: false,
+        };
+        app.control_path = cfg.path().join("cm-%C");
+        app.connect_server(0, server, None);
+        wait(&mut app, |a| !a.fail_box.is_empty());
+        (tmp, cfg, app, cmd)
+    }
+
+    fn check_to_the_end(app: &mut App) {
+        draw(app);
+        later(SETTLE);
+        press(app, KeyCode::Char('c'));
+        assert!(app.netcheck.is_some());
+        wait(app, |a| a.netcheck.is_none());
+    }
+
+    #[test]
+    fn fail_check_of_a_failed_login_runs_in_its_box() {
+        let (_t, cfg, mut app, cmd) = failed_login();
+        let before = recorded(&app, &cfg);
+        check_to_the_end(&mut app);
+        assert!(app.fail_box.has_check(), "the box stays with the lines");
+        let all = text_of(&mut app, 80).join("\n");
+        for line in [
+            "접속 점검",
+            "설정: 192.0.2.9 포트 2222로 접속",
+            "포트 2222: 열림 (192.0.2.9)",
+            "SSH 응답: SSH-2.0-OpenSSH_9.6",
+            "네트워크는 정상",
+        ] {
+            assert!(all.contains(line), "no {line:?} in\n{all}");
+        }
+        assert!(!all.contains("확인 중"), "{all}");
+        // the port of the attempt, not the default one
+        let asked = cmd
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|a| a.iter().any(|s| s == "-G"))
+            .unwrap()
+            .clone();
+        assert!(asked.windows(2).any(|w| w == ["-p", "2222"]), "{asked:?}");
+        // nothing of it is recorded
+        assert_eq!(recorded(&app, &cfg), before);
+    }
+
+    #[test]
+    fn fail_check_is_dropped_with_its_box() {
+        let (_t, _cfg, mut app, _cmd) = failed_login();
+        let (release, hold) = std::sync::mpsc::channel();
+        let net = crate::netcheck::tests::fake(&["192.0.2.9"], vec![]);
+        net.hold_lookup(hold);
+        app.net = net;
+        app.cmd = crate::testutil::FakeCmd::new(|_| crate::session::CmdOutput {
+            code: Some(0),
+            stdout: b"hostname box.example\nport 22\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        draw(&mut app);
+        later(SETTLE);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.netcheck.is_some());
+        later(SETTLE);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.netcheck.is_none() && app.fail_box.is_empty());
+        // gone some other way: the next tick sees it
+        app.tell_connect_failure(0, "again");
+        draw(&mut app);
+        later(SETTLE);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.netcheck.is_some());
+        app.dismiss_failures();
+        app.tick();
+        assert!(app.netcheck.is_none());
+        drop(release);
     }
 
     #[test]

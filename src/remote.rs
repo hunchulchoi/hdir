@@ -399,7 +399,8 @@ pub fn master_argv(t: &SshTarget) -> Vec<OsString> {
 /// `ssh -G` argv: print the settings for `t` without connecting, to learn
 /// the path that `%C` in the `ControlPath` stands for.
 pub fn config_argv(t: &SshTarget) -> Vec<OsString> {
-    let mut v = vec![os("ssh"), os("-G"), os("-o"), control_opt(t)];
+    let mut v = vec![os("ssh"), os("-G")];
+    control_args(t, &mut v);
     port_args(t.port, "-p", &mut v);
     v.push(os("--"));
     v.push(os(&t.host));
@@ -2946,6 +2947,19 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     #[test]
     fn rmdir_cmd_quotes() {
         assert_eq!(s(rmdir_cmd(b"/d/-x y")), "rmdir -- '/d/-x y'");
+    }
+
+    #[test]
+    fn config_argv_names_no_control_path_where_there_is_none() {
+        let t = SshTarget {
+            host: "box.example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        };
+        assert_eq!(
+            crate::testutil::strs(&config_argv(&t)),
+            ["ssh", "-G", "--", "box.example"]
+        );
     }
 
     #[test]

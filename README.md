@@ -304,7 +304,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
-**작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 아래 줄에 `t: 터미널 열기`가 있으면 `t`로 그 폴더의 터미널을 엽니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다).
+**작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 아래 줄에 `t: 터미널 열기`가 있으면 `t`로 그 폴더의 터미널을 엽니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다). 서버 연결 실패 창에서는 `c`(한글 상태의 `ㅊ`도)를 누르면 어디서 막혔는지 확인합니다. ssh 설정, 이름 찾기, 포트, SSH 응답을 차례로 본 결과가 같은 창에 한 줄씩 붙고(서버에 아무것도 보내지 않으며, 중간 서버를 거치는 설정은 직접 확인하지 않습니다), 다시 누르면 처음부터 확인합니다.
 
 **한글 입력 상태**: 명령 키를 받는 곳에 한글이 들어오면(`ㅇ`, `ㅂ`, `가` 등) 아무것도 실행·응답하지 않고 안내 창을 띄웁니다. 영문으로 바꿔 다시 누르면 됩니다(Esc·Enter·Space는 창만 닫고, 다른 키는 창을 닫고 그대로 동작합니다. 확인 창 위에서는 닫기만 합니다). 글자를 입력하는 곳에서는 한글이 그대로 글자입니다. 글자가 필터를 여는 창(Docker·서비스·프로세스·포트·네트워크)에서도 그대로 글자이지만, 필터를 입력하는 중이 아닐 때 그 창의 명령 키 자리(`ㄹ`=`f` 크기, Docker·서비스·포트·네트워크의 `ㄱ`=`r` 새로고침, Docker·서비스의 리더 키, vim 프리셋의 커서 키)에서 온 한글은 안내 창을 띄웁니다. 필터 입력은 Enter·Esc나 글자가 아닌 이동·기능 키로 끝나며, 이동·기능 키로 끝내면 적어 둔 필터는 그대로 적용됩니다. Ctrl/Alt와 함께 온 자모는 같은 자리의 영문 조합으로 동작합니다. 설정 파일에 한글 키를 묶었으면 그 설정을 따릅니다. 끄려면 `hangul_notice = false`.
 
@@ -1010,6 +1010,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 ### Failure log
 
 What a failure box says is also kept in one file on this computer. It is never sent anywhere.
+
+In the box of a failed server connection, `c` checks where it is stuck: the ssh settings, the name lookup, the port and the server's SSH line are added to the box one by one (nothing is sent to the server, and a route through a jump host is not tried). Press it again to start over. The check is not kept in the log.
 
 **The failure log window** (leader `\ x h`, the F9 menu, the command palette `Failure log`; bind `failure_log` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first: the time (local where it was recorded), the job and the first line of the reason.
 
