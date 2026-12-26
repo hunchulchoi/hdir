@@ -614,7 +614,7 @@ impl CronPane {
                 self.full = !self.full;
                 Outcome::None
             }
-            KeyCode::Char('x') => Outcome::Close,
+            KeyCode::Char('q') => Outcome::Close,
             KeyCode::Esc => Outcome::Close,
             _ => return None,
         };
@@ -1718,7 +1718,8 @@ mod tests {
         assert!(p.full);
         assert!(matches!(press(&mut p, KeyCode::Esc), Outcome::Close));
         assert!(p.full, "Esc never changes the size");
-        assert!(matches!(ch(&mut p, 'x'), Outcome::Close));
+        assert!(matches!(ch(&mut p, 'x'), Outcome::None));
+        assert!(matches!(ch(&mut p, 'q'), Outcome::Close));
         assert!(matches!(press(&mut p, KeyCode::Tab), Outcome::None));
     }
 

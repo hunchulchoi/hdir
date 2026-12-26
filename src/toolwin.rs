@@ -112,6 +112,24 @@ pub fn hint_line(items: &[HintKey], width: usize, tight: bool) -> String {
     close(&kept)
 }
 
+/// What a pane says to a plain letter it has no use for. (A letter used to
+/// begin the filter, except where it was a command, and which ones were
+/// differed from pane to pane: docs/keys.md.)
+pub fn no_such_key(c: char) -> String {
+    crate::tr!(
+        "{c}: 여기서는 쓰지 않는 키 (거르기는 /)",
+        "{c}: not a key here (/ filters)"
+    )
+}
+
+/// [`no_such_key`] where there is nothing to filter.
+pub fn no_such_key_nor_filter(c: char) -> String {
+    crate::tr!(
+        "{c}: 여기서는 쓰지 않는 키 (도움말은 ?)",
+        "{c}: not a key here (? for help)"
+    )
+}
+
 /// A key that is no text while a filter is typed ends the typing (what was
 /// typed stays applied). `true`: the press is used up by that. A function key
 /// never acts in the same press; the others go on to do their job.

@@ -597,7 +597,8 @@ const MDIR_VIEWER: &[(Action, &[&str])] = &[
     (A::SearchNext, &["n"]),
     (A::ToggleMarkdown, &["m"]),
     (A::ToggleJson, &["J"]),
-    (A::FollowFilter, &["f", "Ctrl+F"]),
+    // `&` as in a followed log, where `f` is the size
+    (A::FollowFilter, &["f", "Ctrl+F", "&"]),
     (A::Edit, &["F4"]),
     (A::Help, &["F1"]),
     (A::Quit, &["Esc", "q", "F3", "F10"]),
@@ -753,9 +754,9 @@ const MDIR_FOLLOW: &[(Action, &[&str])] = &[
     // Ctrl too: a Korean keyboard composes the plain letter
     (A::SearchNext, &["n", "Ctrl+N"]),
     // `&` as in less: some terminals pass no Ctrl
-    (A::FollowFilter, &["f", "Ctrl+F", "&"]),
+    (A::FollowFilter, &["&", "Ctrl+F"]),
     (A::ToggleJson, &["J"]),
-    (A::FollowFull, &["Enter", "F3"]),
+    (A::FollowFull, &["f", "Enter", "F3"]),
     (A::SwitchPanel, &["Tab"]),
     (A::Cancel, &["Esc"]),
     (A::Quit, &["q", "F10"]),
@@ -2922,7 +2923,8 @@ mod follow_keys_tests {
         assert_eq!(f(KeyCode::Char(' '), NONE), Some(Action::FollowPause));
         assert_eq!(f(KeyCode::Char('/'), NONE), Some(Action::Search));
         assert_eq!(f(KeyCode::Char('n'), NONE), Some(Action::SearchNext));
-        assert_eq!(f(KeyCode::Char('f'), NONE), Some(Action::FollowFilter));
+        assert_eq!(f(KeyCode::Char('f'), NONE), Some(Action::FollowFull));
+        assert_eq!(f(KeyCode::Char('&'), NONE), Some(Action::FollowFilter));
         assert_eq!(f(KeyCode::Enter, NONE), Some(Action::FollowFull));
         assert_eq!(f(KeyCode::F(3), NONE), Some(Action::FollowFull));
         assert_eq!(f(KeyCode::Tab, NONE), Some(Action::SwitchPanel));
@@ -2959,7 +2961,7 @@ mod follow_keys_tests {
                 "{ctx:?}"
             );
             assert_eq!(
-                look(&km, ctx, KeyCode::Char('f'), NONE),
+                look(&km, ctx, KeyCode::Char('&'), NONE),
                 Some(Action::FollowFilter),
                 "{ctx:?}"
             );

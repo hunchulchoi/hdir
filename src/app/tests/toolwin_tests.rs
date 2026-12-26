@@ -237,7 +237,9 @@ fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
         for kind in Kind::ALL {
             for toggled in [false, true] {
                 let mut e = open_at(kind, 120, 40);
-                if toggled {
+                // full screen it goes back beside the files first
+                // (`monitor_tests::beside`)
+                if toggled && kind != Kind::Monitor {
                     press(&mut e.app, KeyCode::Char('f'));
                 }
                 let full = e.app.tool_full();
@@ -270,6 +272,60 @@ fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
             }
         }
     });
+}
+
+/// docs/keys.md: `q` closes and `x` does not, `?` and F1 show the help over
+/// the pane, `r` never leaves it.
+#[test]
+fn the_common_keys_are_the_same_in_every_pane() {
+    with_lang(Lang::Ko, || {
+        for kind in Kind::ALL {
+            let mut e = open_at(kind, 120, 40);
+            for c in ['x', 'r'] {
+                press(&mut e.app, KeyCode::Char(c));
+                settle(&mut e.app);
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {c}");
+                assert!(e.app.dialog.is_none(), "{kind:?} {c}");
+            }
+            for help in [KeyCode::Char('?'), KeyCode::F(1)] {
+                press(&mut e.app, help);
+                assert!(e.app.screen.is_some(), "{kind:?} {help:?}");
+                let text = draw_text(&mut e.app, 120, 40);
+                assert!(text.contains("도움말"), "{kind:?}\n{text}");
+                press(&mut e.app, KeyCode::Esc);
+                assert!(e.app.screen.is_none());
+                assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}: still there");
+            }
+            if has_filter(kind) {
+                type_text(&mut e.app, "/q?");
+                assert_eq!(filter_of(&e.app, kind), "q?", "{kind:?}: text");
+                press(&mut e.app, KeyCode::Esc);
+            }
+            press(&mut e.app, KeyCode::Char('q'));
+            assert_eq!(e.app.tool_window(), None, "{kind:?}");
+            assert!(e.app.dialog.is_none() && e.app.running, "{kind:?}");
+        }
+    });
+}
+
+#[test]
+fn a_question_mark_the_config_gave_to_something_else_is_no_help_key() {
+    let cfg = tempfile::tempdir().unwrap();
+    fs::write(
+        cfg.path().join("config.toml"),
+        "[keys.bind]\nselect_pattern = \"?\"\n",
+    )
+    .unwrap();
+    let mut e = env();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    assert_eq!(e.app.settings.warnings, Vec::<String>::new());
+    draw_text(&mut e.app, 120, 40);
+    e.app.panel_action(action(Kind::DiskUsage));
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Char('?'));
+    assert!(e.app.screen.is_none());
+    press(&mut e.app, KeyCode::F(1));
+    assert!(e.app.screen.is_some(), "F1 still is");
 }
 
 #[test]
@@ -779,23 +835,28 @@ fn toolwin_table_the_hint_says_slash_filters() {
 /// Many terminals keep the F keys: the menu's way is named instead.
 #[test]
 fn toolwin_the_hint_names_the_menu_s_way_for_the_f_keys() {
-    for (lang, stop, restart) in [(Lang::Ko, "중지", "재시작"), (Lang::En, "stop", "restart")]
-    {
+    for (lang, turn, shell) in [
+        (Lang::Ko, "시작/중지", "셸"),
+        (Lang::En, "start/stop", "shell"),
+    ] {
         with_lang(lang, || {
             for kind in [Kind::Docker, Kind::Services] {
                 for w in [60, 80, 160] {
                     let mut e = open_at(kind, w, 24);
                     let text = draw_text(&mut e.app, w, 24);
-                    assert!(says(&text, "\\4", stop), "{kind:?} {w}\n{text}");
-                    assert!(says(&text, "\\5", restart), "{kind:?} {w}\n{text}");
+                    assert!(says(&text, "t", turn), "{kind:?} {w}\n{text}");
                     if w > 60 {
                         let logs = crate::i18n::t("로그", "logs");
                         assert!(says(&text, "Enter", logs), "{kind:?} {w}\n{text}");
                     }
-                    // no menu: the F keys
+                    if w < 160 || kind != Kind::Docker {
+                        continue;
+                    }
+                    assert!(says(&text, "\\6", shell), "{kind:?} {w}\n{text}");
+                    // no menu: the F key
                     e.app.settings.leader.keys.clear();
                     let text = draw_text(&mut e.app, w, 24);
-                    assert!(says(&text, "F4", stop), "{kind:?} {w}\n{text}");
+                    assert!(says(&text, "F6", shell), "{kind:?} {w}\n{text}");
                 }
             }
         });
@@ -1214,7 +1275,7 @@ fn toolwin_the_waiting_note_says_how_a_filter_lets_go() {
 #[test]
 fn toolwin_the_help_names_f_for_the_size() {
     with_lang(Lang::Ko, || {
-        let rows = crate::screen::pane_section(&crate::leader::Leader::default()).rows;
+        let rows = crate::screen::common_section().rows;
         let keys: Vec<(String, String)> = rows
             .iter()
             .filter_map(|r| match r {
@@ -1224,7 +1285,7 @@ fn toolwin_the_help_names_f_for_the_size() {
             .collect();
         assert!(
             keys.iter()
-                .any(|(k, t)| k == "f" && t.contains("전체 화면")),
+                .any(|(k, t)| k == "f, q" && t.contains("전체 화면")),
             "{keys:?}"
         );
         assert!(
@@ -1293,12 +1354,7 @@ fn toolwin_a_menu_with_no_way_to_the_jobs_leaves_backslash_alone() {
             settle(&mut e.app);
             press(&mut e.app, KeyCode::Char('\\'));
             press(&mut e.app, KeyCode::Char('f'));
-            if kind == Kind::DiskUsage {
-                assert!(e.app.tool_full(), "`f` was eaten");
-            } else {
-                // any character is the process filter
-                assert_eq!(filter_of(&e.app, kind), "\\f", "{kind:?}");
-            }
+            assert!(e.app.tool_full(), "{kind:?}: `f` was eaten");
         }
     });
 }

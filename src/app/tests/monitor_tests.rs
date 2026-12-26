@@ -1247,7 +1247,8 @@ mod beside {
     fn a_shell_opened_beside_the_files_takes_its_place() {
         let (_t, mut app, _tx) = env();
         press(&mut app, KeyCode::Tab);
-        app.toggle_shell();
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(';'));
         assert!(app.monitor.is_none(), "it would come up behind it later");
         assert!(app.shell_takes_keys());
         app.end_shell();
@@ -1286,6 +1287,47 @@ mod beside {
         assert!(app.monitor_takes_keys());
         press(&mut app, KeyCode::Esc);
         assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn esc_goes_back_from_full_screen_to_its_place_first() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.monitor_beside() && app.monitor_takes_keys());
+        // `q` and its key close it from anywhere
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.monitor.is_none() && app.dialog.is_none());
+        // no place beside the files: it closes at once
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Char('f'));
+        app.toggle_panel_count();
+        press(&mut app, KeyCode::Esc);
+        assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn an_enter_behind_the_letter_ends_no_process() {
+        for c in ['d', '!'] {
+            let (_t, mut app, spy, _tx) = procs_env(vec![proc(500, "alpha")]);
+            cols(&mut app, 120, 30, 0, 120);
+            press(&mut app, KeyCode::Char(c));
+            assert!(
+                matches!(
+                    app.dialog,
+                    Some((_, PendingAction::KillProcess { pid: 500, .. }))
+                ),
+                "{c}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "{c}: cancelled");
+            for _ in 0..20 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!spy.ran("kill"), "{c}");
+        }
     }
 
     #[test]

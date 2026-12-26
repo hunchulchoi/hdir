@@ -939,6 +939,7 @@ impl PackagesPane {
     fn command_key(&mut self, key: &KeyEvent) -> Option<Outcome> {
         match key.code {
             KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('q') => return Some(Outcome::Close),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('u') => self.request(Verb::Upgrade),
             KeyCode::Char('U') => self.request(Verb::UpgradeAll),

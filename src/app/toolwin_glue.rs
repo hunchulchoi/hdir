@@ -41,6 +41,34 @@ impl App {
             .is_some_and(|p| p.full || self.no_side() || self.no_room_around())
     }
 
+    /// Full screen where it has a place beside the files.
+    pub(super) fn monitor_could_shrink(&self) -> bool {
+        self.monitor.as_ref().is_some_and(|p| p.full) && !self.no_side() && !self.no_room_around()
+    }
+
+    /// `?` and F1 in a pane or a tool window that has the keys (not while text
+    /// is typed there): the help page, over it. Only where the pane's own
+    /// table has nothing on the key.
+    pub(super) fn pane_help_key(&mut self, key: &KeyEvent) -> bool {
+        let follow = self.follow_takes_keys();
+        let typing = self.typing_text()
+            || self.pane_typing()
+            || (follow && self.follow.as_ref().is_some_and(|p| p.typing()));
+        if typing || !(follow || self.tool_window().is_some()) {
+            return false;
+        }
+        let chord = (key.modifiers).intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let bound = self.settings.keymap.lookup(Context::Panel, key);
+        // (`?` unless the config gave it to something else)
+        let mark = key.code == KeyCode::Char('?') && !chord && bound.is_none();
+        let asked = mark || bound == Some(Action::Help);
+        let taken = follow && self.settings.keymap.lookup(Context::Follow, key).is_some();
+        if asked && !taken {
+            self.open_help();
+        }
+        asked && !taken
+    }
+
     /// The tool window on screen that has the keys. (The monitor beside the
     /// files is none while they have them: [`App::monitor_beside`].)
     pub(super) fn tool_window(&self) -> Option<Kind> {

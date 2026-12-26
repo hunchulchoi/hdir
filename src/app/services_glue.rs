@@ -78,6 +78,10 @@ impl App {
         };
         let out = pane.key(key, &self.settings.keymap);
         self.services_outcome(out);
+        // (the question a letter opened is not answered by its repeat)
+        if matches!(key.code, KeyCode::Char(_)) {
+            self.guard_new_question(key.code);
+        }
     }
 
     /// An entry of the pane's leader menu: its action, or its F key.

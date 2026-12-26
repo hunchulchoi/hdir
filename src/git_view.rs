@@ -854,6 +854,11 @@ impl GitPane {
 
     /// Show the list of the letter `tab`; pressed again, the one that the
     /// others were entered from.
+    #[cfg(test)]
+    pub fn tab_index(&self) -> usize {
+        self.tab
+    }
+
     pub fn choose(&mut self, tab: usize) {
         if tab == self.tab {
             self.tabs[tab].truncate(1);
@@ -1294,7 +1299,12 @@ impl GitPane {
                 self.full = !self.full;
                 Outcome::None
             }
-            KeyCode::Char('x') => Outcome::Close,
+            KeyCode::Char('q') => Outcome::Close,
+            KeyCode::Char(c @ ('[' | ']')) => {
+                let (n, by) = (TABS.len(), if c == ']' { 1 } else { TABS.len() - 1 });
+                self.choose((self.tab + by) % n);
+                Outcome::None
+            }
             KeyCode::Char(c) => {
                 self.choose(TABS.iter().position(|tab| *tab == c)?);
                 Outcome::None
@@ -1578,7 +1588,7 @@ impl GitPane {
             items.push((3, "m", t("원격", "remote")));
         }
         items.push((8, "f", t("전체", "full")));
-        items.push((11, "g h b s", t("목록", "lists")));
+        items.push((11, "[ ]", t("목록", "lists")));
         if !asks && matches!(what, What::Changes | What::Commit(_) | What::Stash(_)) {
             items.push((12, "o", t("패널에서 보기", "show in panel")));
         }

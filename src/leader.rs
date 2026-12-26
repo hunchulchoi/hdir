@@ -1042,7 +1042,7 @@ fn docker_menu() -> Group {
         f('0', A::Quit, "닫기", "Close"),
         kk('u', 2, "시작", "Start"),
         kk('s', 4, "중지", "Stop"),
-        kk('r', 5, "재시작", "Restart"),
+        kk('R', 5, "재시작", "Restart"),
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
         named('l', A::Enter, "로그", "Logs"),
@@ -1060,7 +1060,7 @@ fn services_menu() -> Group {
         f('0', A::Quit, "닫기", "Close"),
         kk('u', 2, "시작", "Start"),
         kk('s', 4, "중지", "Stop"),
-        kk('r', 5, "재시작", "Restart"),
+        kk('R', 5, "재시작", "Restart"),
         kk('c', 6, "시스템/사용자", "System/user"),
         named('l', A::Enter, "로그", "Logs"),
         named('x', A::Quit, "닫기", "Close"),
@@ -4316,12 +4316,14 @@ mod tests {
     /// The plain keys that stand for F keys are really in the pane's code.
     #[test]
     fn the_panes_plain_keys_are_in_their_code() {
-        for src in [
-            include_str!("du_view.rs"),
-            include_str!("monitor_view.rs"),
-            include_str!("ports_view.rs"),
+        for (name, src) in [
+            ("du", include_str!("du_view.rs")),
+            ("monitor", include_str!("monitor_view.rs")),
+            ("ports", include_str!("ports_view.rs")),
         ] {
-            assert!(src.contains("Char('!')"));
+            let both = src.contains("Char('d' | '!')");
+            let each = src.contains("Char('d')") && src.contains("Char('!')");
+            assert!(both || each, "{name}");
         }
     }
 

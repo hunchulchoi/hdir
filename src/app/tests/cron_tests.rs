@@ -97,9 +97,9 @@ fn a_test_build_has_no_crontab_unless_a_test_brings_one() {
 }
 
 #[test]
-fn the_leader_x_e_and_the_palette_open_it_and_x_closes_it() {
+fn the_leader_x_e_and_the_palette_open_it_and_q_closes_it() {
     let (fake, _t, _b, mut app) = open("1 * * * * a\n");
-    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('q'));
     assert!(app.cron.is_none());
     app.cron_local = Some(fake);
     typed(&mut app, "\\xe");

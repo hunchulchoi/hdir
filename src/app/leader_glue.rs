@@ -126,11 +126,21 @@ impl App {
     /// A question that a menu entry or a pane's plain key has just opened:
     /// keys pasted or typed ahead behind that key must not answer it (the
     /// palette's guard), and the repeat of the held key is not typed into it,
-    /// where the terminal reports repeats.
+    /// where the terminal reports repeats. Where a bare Enter would do the
+    /// thing, one that comes at once is dropped.
     pub(super) fn guard_new_question(&mut self, code: KeyCode) {
-        if self.dialog.is_some() {
-            self.palette_ran_at = Some(Instant::now());
-            self.held_no = Some(code);
+        let Some((dialog, _)) = &self.dialog else {
+            return;
+        };
+        let enter_does_it = matches!(
+            dialog,
+            Dialog::Confirm { .. } | Dialog::Choice { selected: 0, .. }
+        );
+        let now = Instant::now();
+        self.palette_ran_at = Some(now);
+        self.held_no = Some(code);
+        if enter_does_it {
+            self.palette_guard_until = Some(now + self.palette_settle);
         }
     }
 

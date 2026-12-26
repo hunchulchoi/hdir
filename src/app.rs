@@ -7350,6 +7350,9 @@ impl App {
             self.handle_menu_key(key);
             return;
         }
+        if self.pane_help_key(&key) {
+            return;
+        }
         if self.follow_takes_keys() {
             self.handle_follow_key(key);
             return;
@@ -12721,7 +12724,7 @@ impl App {
             },
             du_view::Outcome::None => {}
         }
-        if asks && key.code == KeyCode::Char('!') {
+        if asks && matches!(key.code, KeyCode::Char(_)) {
             self.guard_new_question(key.code);
         }
     }
@@ -41687,7 +41690,7 @@ mod tests {
                     f.focused = true;
                 }
                 assert_eq!(app.calm(), !full, "full {full}");
-                press(&mut app, KeyCode::Char('f'));
+                press(&mut app, KeyCode::Char('&'));
                 assert!(app.follow.as_ref().unwrap().core.input.is_some());
                 assert!(!app.calm(), "typing a filter: full {full}");
                 press(&mut app, KeyCode::Esc);
@@ -42280,7 +42283,7 @@ mod tests {
             attach(&mut app, "a.log");
             press(&mut app, KeyCode::Tab);
             let cursor = app.panels[0].cursor;
-            press(&mut app, KeyCode::Char('f'));
+            press(&mut app, KeyCode::Char('&'));
             for code in [
                 KeyCode::Char('q'),
                 KeyCode::Char('j'),

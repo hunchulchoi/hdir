@@ -499,7 +499,7 @@ fn it_goes_on_when_the_pane_is_closed_and_the_question_goes_when_it_ends() {
     press(&mut app, KeyCode::Char('t'));
     let began = tmp.path().join(".git/began");
     wait_for(&mut app, "the filter", move |_| began.exists());
-    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('q'));
     assert!(app.git.is_none() && app.git_write.running());
     write(tmp.path(), ".git/go", "");
     wait_for(&mut app, "the end", |a| !a.git_write.running());

@@ -129,13 +129,32 @@ fn a_test_build_starts_no_git_unless_a_test_brings_one() {
 }
 
 #[test]
+fn the_brackets_go_round_the_lists() {
+    let (_t, mut app, _f) = fixture_trash();
+    screen(&mut app, 120, 20);
+    app.panel_action(Action::Git);
+    let at = |app: &App| app.git.as_ref().unwrap().tab_index();
+    let first = at(&app);
+    let mut seen = vec![first];
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char(']'));
+        seen.push(at(&app));
+    }
+    assert_eq!(seen, [0, 1, 2, 3]);
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(at(&app), 0);
+    press(&mut app, KeyCode::Char('['));
+    assert_eq!(at(&app), 3);
+}
+
+#[test]
 fn the_leader_x_g_opens_it_and_other_panes_take_its_place() {
     let (_t, mut app, _f) = fixture_trash();
     screen(&mut app, 120, 20);
     type_str(&mut app, "\\xg");
     assert!(app.git.is_some(), "leader x g");
-    press(&mut app, KeyCode::Char('x'));
-    assert!(app.git.is_none());
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.git.is_none() && app.dialog.is_none());
     for other in [Action::Services, Action::Cron, Action::Docker] {
         app.panel_action(Action::Git);
         assert!(app.git.is_some(), "{other:?}");

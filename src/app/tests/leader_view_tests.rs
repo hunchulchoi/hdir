@@ -208,11 +208,18 @@ fn services() -> (TempDir, App) {
 fn docker_menu_asks_like_its_f_keys_and_guards_the_question() {
     let (_t, mut app) = docker();
     slow(&mut app);
-    for path in ["4", "s", "5", "r", "8", "d"] {
+    for path in ["4", "s", "5", "R", "8", "d"] {
         menu(&mut app, path);
         typed_ahead_does_not_answer(&mut app);
         press(&mut app, KeyCode::Esc);
         assert!(app.dialog.is_none(), "{path}");
+    }
+    // the same letters without the menu
+    for c in ['t', ' ', 'R', 'd'] {
+        press(&mut app, KeyCode::Char(c));
+        typed_ahead_does_not_answer(&mut app);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none(), "{c}");
     }
     // the size is `f` alone: the menu has neither of its old entries
     let full = app.docker.as_ref().unwrap().full;
@@ -225,14 +232,64 @@ fn docker_menu_asks_like_its_f_keys_and_guards_the_question() {
 }
 
 #[test]
+fn an_enter_typed_ahead_starts_and_trashes_nothing() {
+    // (no trash of its own is touched: the question is never answered)
+    let line = format!(
+        "{{\"ID\":\"{}\",\"Names\":\"db\",\"Image\":\"x\",\"State\":\"exited\",\
+\"Status\":\"Exited\",\"Ports\":\"\",\"CreatedAt\":\"2024-05-01 10:00:00 +0900 KST\"}}\n",
+        "b".repeat(64)
+    );
+    let (_t, mut stopped, _f) = fixture_trash();
+    stopped.docker_local = Some(FakeDocker::listing(&line));
+    stopped.panel_action(Action::Docker);
+    wait(&mut stopped, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    let (_t, unit) = {
+        let (t, mut app, _f) = fixture_trash();
+        app.services_local = Some(FakeSystemd::listing(
+            "ssh.service loaded inactive dead OpenBSD Secure Shell server\n",
+        ));
+        app.panel_action(Action::Services);
+        wait(&mut app, "the list", |a| {
+            a.services.as_ref().is_some_and(|p| !p.loading())
+        });
+        (t, app)
+    };
+    let (_t, disk) = du();
+    for (mut app, key) in [(stopped, 't'), (unit, 't'), (disk, 'd')] {
+        app.palette_settle = Duration::from_secs(3600);
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.dialog.is_some(), "{key}: {:?}", app.status);
+        // the held Enter repeats
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.dialog.is_some(),
+                "{key}: answered by an Enter behind it"
+            );
+        }
+        assert!(app.job.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none(), "{key}");
+    }
+}
+
+#[test]
 fn services_menu_runs_its_f_keys() {
     let (_t, mut app) = services();
     slow(&mut app);
-    for path in ["4", "s", "5", "r"] {
+    for path in ["4", "s", "5", "R"] {
         menu(&mut app, path);
         typed_ahead_does_not_answer(&mut app);
         press(&mut app, KeyCode::Esc);
         assert!(app.dialog.is_none(), "{path}");
+    }
+    for c in ['t', ' ', 'R'] {
+        press(&mut app, KeyCode::Char(c));
+        typed_ahead_does_not_answer(&mut app);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none(), "{c}");
     }
     menu(&mut app, "6");
     assert_eq!(app.services.as_ref().unwrap().scope(), Scope::User);
@@ -563,7 +620,8 @@ fn help_lists_the_other_screens_menus() {
         assert!(lines.contains("리더 키 메뉴: Docker"), "{lines}");
         for plain in [
             "F키 대신",
-            "F8 (삭제·종료, 확인 창)",
+            "패널·도구 창 공통",
+            "삭제·종료 (물음), 켜고 끄기, 재시작",
             "Shift+Tab",
             "F8, Tab 8",
         ] {

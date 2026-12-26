@@ -9,7 +9,6 @@
 //! A Ctrl/Alt chord with a jamo is the Latin chord, without a box.
 
 use super::*;
-use crate::ports_view::is_cursor_action;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -212,44 +211,8 @@ impl App {
         if self.faillog_takes_keys() {
             return !self.faillog.as_ref().is_some_and(|p| p.typing());
         }
-        // A pane that filters by any letter: Hangul goes on filtering unless
-        // the letter on its key is a command there.
-        let latin = crate::hangul::as_latin(key);
-        let cursor = latin
-            .is_some_and(|l| is_cursor_action(self.settings.keymap.lookup(Context::Panel, &l)));
-        let refresh = latin.is_some_and(|l| l.code == KeyCode::Char('r'));
-        let size = latin.is_some_and(|l| l.code == KeyCode::Char('f'));
-        let leader = matches!(
-            latin.map(|l| l.code),
-            Some(KeyCode::Char(c)) if self.settings.leader.is_leader(c)
-        );
-        if self.monitor_takes_keys() {
-            return self.monitor.as_ref().is_some_and(|m| match m.tab() {
-                _ if m.typing_now() => false,
-                crate::monitor_view::Tab::Overview => true,
-                crate::monitor_view::Tab::Processes => cursor || size,
-                crate::monitor_view::Tab::Ports | crate::monitor_view::Tab::Connections => {
-                    refresh || cursor || size
-                }
-                // nothing is typed into the box of values
-                crate::monitor_view::Tab::Network => {
-                    m.net().box_open() || refresh || cursor || size
-                }
-            });
-        }
-        if self.docker_takes_keys() {
-            let typing = self.docker.as_ref().is_some_and(DockerPane::typing);
-            return !typing && (refresh || size || leader || cursor);
-        }
-        if self.services_takes_keys() {
-            let typing = self.services.as_ref().is_some_and(ServicesPane::typing);
-            return !typing && (refresh || size || leader || cursor);
-        }
-        // no letter starts its filter: each is a key or nothing
-        if self.packages_takes_keys() {
-            return !self.packages.as_ref().is_some_and(PackagesPane::typing);
-        }
-        !self.git_typing() && !self.shell_takes_keys()
+        // no letter begins a filter in a pane: each is a key or nothing
+        !self.pane_typing() && !self.shell_takes_keys()
     }
 
     /// The box, over everything; at the top while a question is open.
