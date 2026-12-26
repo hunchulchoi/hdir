@@ -58,6 +58,7 @@ pub enum OtherView {
     QuickView,
     Follow,
     Shell,
+    Monitor,
 }
 
 /// Where the [`OtherView`] is drawn.

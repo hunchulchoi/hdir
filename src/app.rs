@@ -2113,9 +2113,9 @@ pub struct App {
     under_quit: Option<UnderQuit>,
     /// The key that brought it back: its repeats do nothing while it is held.
     held_no: Option<KeyCode>,
-    /// The key that closed the log from the files: held, it must not go on
+    /// The key that closed the pane beside the files: held, it must not go on
     /// to quit hdir (terminals that send a repeat as one more press).
-    log_closer: Option<HeldAnswer>,
+    side_closer: Option<HeldAnswer>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
     /// The window of the failure log (`app/faillog_glue.rs`).
@@ -2918,7 +2918,7 @@ impl App {
             close_again_quits: None,
             under_quit: None,
             held_no: None,
-            log_closer: None,
+            side_closer: None,
             hangul_notice: None,
             fail_box: Default::default(),
             faillog: None,
@@ -6605,7 +6605,10 @@ impl App {
         let void = |w: &PlaceChoice| {
             let p = &self.panels[w.panel];
             let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
-            w.generation != self.connect_gen || p.location.is_remote() != w.remote || moved
+            // chosen later than this one, and still being read
+            let newer = (p.loading.as_ref())
+                .is_some_and(|l| l.dir != p.cwd && w.from.1.as_ref() != Some(&l.dir));
+            w.generation != self.connect_gen || p.location.is_remote() != w.remote || moved || newer
         };
         if self.place_wanted.as_ref().is_some_and(void) {
             self.place_wanted = None;
@@ -7207,11 +7210,11 @@ impl App {
         self.ask_repeat = self.ask_held.is_some() && !self.ask_guard.is_zero();
     }
 
-    /// Still the key that closed the log, not let go since?
-    fn log_closer_held(&mut self, code: KeyCode) -> bool {
-        let held = self.log_closer.take().filter(|h| h.code == code);
-        self.log_closer = held.and_then(|h| h.again((self.mono)()));
-        self.log_closer.is_some()
+    /// Still the key that closed the pane beside the files, not let go since?
+    fn side_closer_held(&mut self, code: KeyCode) -> bool {
+        let held = self.side_closer.take().filter(|h| h.code == code);
+        self.side_closer = held.and_then(|h| h.again((self.mono)()));
+        self.side_closer.is_some()
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) {
@@ -7223,7 +7226,7 @@ impl App {
             return;
         }
         self.held_no = None;
-        if self.log_closer_held(key.code) {
+        if self.side_closer_held(key.code) {
             return;
         }
         if self.tool_jobs_key(&key) {
@@ -7351,7 +7354,7 @@ impl App {
             self.handle_follow_key(key);
             return;
         }
-        if self.follow_focus_key(&key) {
+        if self.follow_focus_key(&key) || self.monitor_focus_key(&key) {
             return;
         }
         // a tool window takes all keys until it is closed
@@ -9983,7 +9986,8 @@ impl App {
                 });
             }
             crate::sysmon::LocalPlan::BuiltinMonitor(name) => {
-                if self.monitor.is_none() {
+                // (beside the files: it gets the keys)
+                if self.monitor.is_none() || self.tool_window().is_none() {
                     self.toggle_monitor();
                 }
                 let hint = if name == "btop" {
@@ -10584,6 +10588,8 @@ impl App {
     fn other_view(&self) -> Option<OtherView> {
         if self.follow.is_some() {
             Some(OtherView::Follow)
+        } else if self.monitor_beside() {
+            Some(OtherView::Monitor)
         } else if self.shell_shown() && (self.shell_full() || !self.no_side()) {
             Some(OtherView::Shell)
         } else {
@@ -10630,6 +10636,7 @@ impl App {
             && self.mode == Mode::Classic
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
+            && !self.monitor_beside()
             && !self.shell_shown()
     }
 
@@ -12275,10 +12282,11 @@ impl App {
     }
 
     /// Width the info column would have, whatever covers the screen: none in
-    /// Dev mode or while a log follow or the shell takes a panel's half.
+    /// Dev mode or while a log follow, the shell or the monitor takes a
+    /// panel's half.
     fn third_wanted_width(&self) -> u16 {
-        let shell_beside = self.shell_shown() && !self.no_side();
-        if self.mode != Mode::Classic || self.follow.is_some() || shell_beside {
+        let beside = self.monitor_beside() || (self.shell_shown() && !self.no_side());
+        if self.mode != Mode::Classic || self.follow.is_some() || beside {
             return 0;
         }
         let (setting, min) = self.third_setting();
@@ -12522,35 +12530,62 @@ impl App {
         if self.follow.as_ref().is_none_or(|f| f.focused) || self.tool_window().is_some() {
             return false;
         }
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
+        let ctx = self.files_context();
         // the pane names it as its close key: it is not hdir's while a log is
         // beside the files
-        if follow_view::closes_from_files(&self.settings.keymap, ctx, key) {
+        if follow_view::closes_from_files(&self.settings.keymap, ctx, Context::Follow, key) {
             self.close_follow();
-            self.held_no = Some(key.code);
-            if !self.ask_guard.is_zero() {
-                self.log_closer = Some(HeldAnswer {
-                    code: key.code,
-                    last: (self.mono)(),
-                    repeating: false,
-                });
-            }
+            self.closed_from_files(key);
             return true;
         }
-        let towards = match self.settings.keymap.lookup(ctx, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusRight) => self.active == 0,
-            Some(Action::FocusLeft) => self.active == 1,
-            _ => false,
-        };
+        let towards = self.towards_side(ctx, key);
         if towards && let Some(f) = self.follow.as_mut() {
             f.focused = true;
         }
         towards
+    }
+
+    /// The table of the active panel's keys.
+    fn files_context(&self) -> Context {
+        if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        }
+    }
+
+    /// Does `key` go from the files to what stands beside them?
+    fn towards_side(&self, ctx: Context, key: &KeyEvent) -> bool {
+        match self.settings.keymap.lookup(ctx, key) {
+            Some(Action::SwitchPanel) => true,
+            Some(Action::FocusRight) => self.active == 0,
+            Some(Action::FocusLeft) => self.active == 1,
+            _ => false,
+        }
+    }
+
+    /// `key` closed the pane beside the files: held, it must not go on to
+    /// quit hdir.
+    fn closed_from_files(&mut self, key: &KeyEvent) {
+        self.held_no = Some(key.code);
+        if !self.ask_guard.is_zero() {
+            self.side_closer = Some(HeldAnswer {
+                code: key.code,
+                last: (self.mono)(),
+                repeating: false,
+            });
+        }
+    }
+
+    /// The hint of a pane beside the files while they have the keys.
+    fn side_hint(&self, inside: Context, to: &str, width: usize) -> String {
+        match self.leader_view() {
+            Some(ctx @ (Context::Panel | Context::Trash)) if self.leader.is_none() => {
+                follow_view::hint_from_files(&self.settings.keymap, ctx, inside, to, width)
+            }
+            // an input line or a question has the keys: `q` is its own
+            _ => String::new(),
+        }
     }
 
     fn handle_follow_key(&mut self, key: KeyEvent) {
@@ -14826,6 +14861,12 @@ impl App {
                     && !failed
                 {
                     match kind {
+                        // the files it went to are in sight beside it
+                        crate::toolwin::Kind::Monitor
+                            if idx == self.active && self.monitor_beside() =>
+                        {
+                            self.leave_monitor();
+                        }
                         crate::toolwin::Kind::Monitor => self.monitor = None,
                         _ => self.du = None,
                     }
@@ -18211,13 +18252,8 @@ impl App {
         let follow_hint = if self.follow_takes_keys() {
             follow_view::hint(&self.settings.keymap, follow_width.into(), false)
         } else {
-            match self.leader_view() {
-                Some(ctx @ (Context::Panel | Context::Trash)) if self.leader.is_none() => {
-                    follow_view::hint_from_files(&self.settings.keymap, ctx, follow_width.into())
-                }
-                // an input line or a question has the keys: `q` is its own
-                _ => String::new(),
-            }
+            let to = crate::i18n::t("로그로", "to the log");
+            self.side_hint(Context::Follow, to, follow_width.into())
         };
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
@@ -18403,7 +18439,10 @@ impl App {
                 let name = self.shell_name();
                 ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
             }
-            // over both panels
+            if window.is_none() && self.monitor_beside() {
+                self.draw_monitor_beside(frame);
+            }
+            // over both panels (the monitor: beside the active one)
             if let Some(kind) = window.filter(|_| !window_full) {
                 self.draw_tool_window(frame, kind, &notice);
             }

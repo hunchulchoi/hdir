@@ -156,8 +156,10 @@ impl App {
 
     /// The other panel's place is the shell's now (where there is one).
     pub(super) fn shell_shown(&self) -> bool {
-        // (a followed log stands in the same place while it is open)
-        self.follow.is_none() && self.shell_pane.as_ref().is_some_and(|p| p.shown)
+        // (a followed log and the monitor stand in the same place while open)
+        self.follow.is_none()
+            && !self.monitor_beside()
+            && self.shell_pane.as_ref().is_some_and(|p| p.shown)
     }
 
     /// The focus is on the shell. A tool window that stands over it has the
@@ -183,8 +185,9 @@ impl App {
 
     /// It covers the panels: asked for, or no room beside one.
     pub(super) fn shell_full(&self) -> bool {
-        (self.shell_pane.as_ref())
-            .is_some_and(|p| p.shown && p.focused && (p.full || self.no_side()))
+        !self.monitor_beside()
+            && (self.shell_pane.as_ref())
+                .is_some_and(|p| p.shown && p.focused && (p.full || self.no_side()))
     }
 
     fn shell_place(&self, area: Rect) -> Option<Place> {
@@ -217,6 +220,13 @@ impl App {
         }
     }
 
+    /// One thing stands beside the files.
+    fn close_monitor_beside(&mut self) {
+        if self.monitor_beside() {
+            self.monitor = None;
+        }
+    }
+
     /// Show the shell, with the keys.
     pub(super) fn focus_shell(&mut self) {
         if let Some(p) = self.shell_pane.as_mut() {
@@ -224,6 +234,7 @@ impl App {
             p.focused = true;
             // one thing stands in that place
             self.follow = None;
+            self.close_monitor_beside();
         }
     }
 
@@ -245,15 +256,10 @@ impl App {
         self.reload_both();
     }
 
-    /// Tab on the file panel, with the shell beside it.
+    /// Tab, or the arrow to it, on the file panel with the shell beside it.
     pub(super) fn shell_focus_key(&mut self, key: &KeyEvent) -> bool {
         let beside = self.shell_shown() && !self.no_side() && !self.shell_takes_keys();
-        let ctx = if self.trash_views[self.active].is_some() {
-            Context::Trash
-        } else {
-            Context::Panel
-        };
-        let goes = beside && self.settings.keymap.lookup(ctx, key) == Some(Action::SwitchPanel);
+        let goes = beside && self.towards_side(self.files_context(), key);
         if goes {
             self.focus_shell();
         }
@@ -300,6 +306,7 @@ impl App {
             self.status = Some(why);
             return;
         }
+        self.close_monitor_beside();
         let argv = crate::subshell::local_argv(&self.shell_path, launcher::TargetOs::current());
         let names = std::env::vars_os().map(|(name, _)| name);
         let (set, remove) = pty::shell_env(names, self.truecolor);
@@ -822,6 +829,11 @@ impl App {
             return false;
         }
         let takes = self.shell_takes_keys();
+        // the panel is on its way (after the shell's last move, as a rule):
+        // looked at again when it is there
+        let on_its_way = self.connecting[self.active].is_some()
+            || self.active_panel().loading.is_some()
+            || (self.place_wanted.as_ref()).is_some_and(|w| w.panel == self.active);
         let Some(p) = self.shell_pane.as_mut() else {
             return false;
         };
@@ -831,17 +843,19 @@ impl App {
         if p.look.is_none_or(|at| now < at) || pty.busy() {
             return false;
         }
+        if on_its_way {
+            p.look = Some(now + SETTLED);
+            return false;
+        }
         p.look = None;
         let Some(folder) = pty.folder() else {
             return false;
         };
         let before = p.at.replace(folder.clone());
         let moved = before.is_some_and(|before| before != folder);
-        // (a move of its own under way there, or already there: left alone)
-        let still = self.connecting[self.active].is_none()
-            && self.active_panel().loading.is_none()
-            && (self.folder_that_may_move()).is_ok_and(|at| !written_alike(&at, &folder));
-        if !moved || !takes || !still {
+        // (a panel that is there already keeps its cursor and marks)
+        let to_go = (self.folder_that_may_move()).is_ok_and(|at| !written_alike(&at, &folder));
+        if !moved || !takes || !to_go {
             return false;
         }
         self.go_to_place_on(self.active, folder, true);

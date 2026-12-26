@@ -323,6 +323,8 @@ fn enter_moves_the_file_panel_to_the_working_folder_of_the_process() {
     let dir = t.path().join("adir");
     spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
     app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    // no room beside the files: it covers them
+    cols(&mut app, 70, 24, 0, 70);
     app.tick();
     press(&mut app, KeyCode::Enter);
     wait_status(&mut app, "no move", |a| {
@@ -449,9 +451,8 @@ fn a_new_pane_opens_on_the_overview_and_on_the_tab_it_had_last() {
     assert!(app.monitor.is_none());
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Processes);
-    // the same when it is closed with its key from the panel
+    // the same when it is closed with its key
     press(&mut app, KeyCode::Char(']'));
-    press(&mut app, KeyCode::Tab);
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     assert!(app.monitor.is_none());
     press_mods(&mut app, KeyCode::Char('m'), ALT);
@@ -576,7 +577,7 @@ fn enter_in_the_process_list_moves_the_panel_that_asked() {
         crate::platform::same_dir(&a.panels[0].cwd, &dir)
     });
     assert!(crate::platform::same_dir(&app.panels[1].cwd, &other_before));
-    assert!(app.monitor.is_none(), "the window closes on the way");
+    assert!(app.monitor.is_none(), "it stood over the panel that moved");
 }
 
 #[test]
@@ -729,6 +730,22 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         // closing it is the same key
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn a_servers_monitor_beside_a_local_panel_says_whose_it_is() {
+        let cmd = server(0);
+        let (t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        // the panel left the server; there is a folder of that name here too
+        app.panels[0].location = Location::Local;
+        app.panels[0].cwd = t.path().to_path_buf();
+        app.go_to_process_dir(0, t.path().join("adir"));
+        assert!(app.panels[0].loading.is_none() && app.window_jump.is_none());
+        assert!(app.status.take().is_some());
+        app.ask_kill(4242, "nginx", None);
+        let screen = cols(&mut app, 100, 30, 0, 100);
+        assert!(screen.contains("서버 prod"), "{screen}");
     }
 
     #[test]
@@ -1107,4 +1124,248 @@ fn hangul_on_the_connections_tabs_command_keys_is_told_and_in_the_filter_is_text
     press(&mut app, KeyCode::Char('ㄱ'));
     assert!(app.hangul_notice.is_none());
     assert_eq!(app.monitor.as_ref().unwrap().conns().filter(), "ㄱ");
+}
+
+/// HDIR-412: the monitor stands in the other panel's place.
+mod beside {
+    use super::*;
+
+    /// The monitor over 120x30, as Alt+M opens it, with one sample.
+    fn env() -> (TempDir, App, crate::coalesce::Sender<Sample>) {
+        let (t, app, _spy, tx) = procs_env(vec![proc(500, "alpha"), proc(600, "beta")]);
+        let mut app = app;
+        app.settings.confirm_quit = true;
+        cols(&mut app, 120, 30, 0, 120);
+        (t, app, tx)
+    }
+
+    fn left(app: &mut App) -> String {
+        cols(app, 120, 30, 0, 60)
+    }
+
+    fn right(app: &mut App) -> String {
+        cols(app, 120, 30, 60, 120)
+    }
+
+    #[test]
+    fn it_takes_the_other_panels_half_and_gives_it_back() {
+        let (_t, mut app, _tx) = env();
+        for mode in [Mode::Classic, Mode::Dev] {
+            app.mode = mode;
+            assert!(!app.tool_full());
+            let files = left(&mut app);
+            assert!(
+                files.contains("adir") && !files.contains("alpha"),
+                "{files}"
+            );
+            let pane = right(&mut app);
+            assert!(pane.contains("alpha") && !pane.contains("adir"), "{pane}");
+        }
+        app.mode = Mode::Classic;
+        assert!(right(&mut app).lines().nth(1).unwrap().contains("모니터"));
+        // the right panel is the active one: it stands at the left
+        app.active = 1;
+        assert!(left(&mut app).contains("alpha") && right(&mut app).contains("adir"));
+        app.active = 0;
+        press(&mut app, KeyCode::Esc);
+        assert!(app.monitor.is_none());
+        assert!(right(&mut app).contains("adir"));
+    }
+
+    #[test]
+    fn tab_and_the_arrows_go_between_it_and_the_files() {
+        let (_t, mut app, _tx) = env();
+        assert!(app.monitor_takes_keys(), "it opens with the keys");
+        let pane = right(&mut app).replace("Tab:", "Tab ");
+        assert!(pane.contains("Tab 파일"), "{pane}");
+        for (out, back) in [
+            (KeyCode::Tab, KeyCode::Tab),
+            (KeyCode::Left, KeyCode::Right),
+        ] {
+            press(&mut app, out);
+            assert!(!app.monitor_takes_keys() && app.active == 0, "{out:?}");
+            let at = app.panels[0].cursor;
+            press(&mut app, KeyCode::Down);
+            assert_ne!(app.panels[0].cursor, at, "the files' key");
+            app.panels[0].cursor = at;
+            let pane = right(&mut app);
+            assert!(
+                pane.contains("alpha") && pane.contains("Tab 모니터로"),
+                "{pane}"
+            );
+            assert!(app.calm(), "a question may open");
+            press(&mut app, back);
+            assert!(app.monitor_takes_keys() && app.active == 0, "{back:?}");
+        }
+    }
+
+    #[test]
+    fn a_filter_ends_with_tab_and_stays() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.monitor_takes_keys());
+        assert!(!app.monitor.as_ref().unwrap().typing_now());
+        let pane = right(&mut app);
+        assert!(pane.contains("beta") && !pane.contains("alpha"), "{pane}");
+    }
+
+    #[test]
+    fn q_on_the_files_closes_it_and_not_hdir() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        assert!(right(&mut app).contains("q 닫기"));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.monitor.is_none() && app.dialog.is_none() && app.running);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(
+            app.dialog.is_some(),
+            "with nothing beside it is the quit key"
+        );
+        // F10 is hdir's own from the files
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::F(10));
+        assert!(app.monitor.is_some() && app.dialog.is_some());
+    }
+
+    #[test]
+    fn no_key_on_the_files_ends_a_process() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        for key in [KeyCode::Char('!'), KeyCode::F(8), KeyCode::Delete] {
+            press(&mut app, key);
+            let kill = matches!(app.dialog, Some((_, PendingAction::KillProcess { .. })));
+            assert!(!kill, "{key:?}");
+            // (nothing is answered: the question of the files goes)
+            app.dialog = None;
+        }
+    }
+
+    #[test]
+    fn a_shell_opened_beside_the_files_takes_its_place() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        app.toggle_shell();
+        assert!(app.monitor.is_none(), "it would come up behind it later");
+        assert!(app.shell_takes_keys());
+        app.end_shell();
+        // refused where no shell can be: the monitor stays
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        let list = crate::feed::ListSession::new(PathBuf::new(), "a".into(), false, None);
+        app.panels[0].location = Location::List(Arc::new(list));
+        app.toggle_shell();
+        assert!(app.monitor.is_some() && !app.shell_takes_keys());
+    }
+
+    #[test]
+    fn its_key_from_the_files_goes_to_it_and_from_it_closes_it() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        assert!(app.monitor_takes_keys());
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn full_and_where_there_is_no_room_it_covers_the_panels_with_the_keys() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.tool_full() && !left(&mut app).contains("adir"));
+        press(&mut app, KeyCode::Tab);
+        assert!(app.monitor_takes_keys(), "nothing is beside it");
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.monitor_takes_keys());
+        // the window got narrow: there is only it, so the keys are its own
+        let all = cols(&mut app, 70, 24, 0, 70);
+        assert!(all.contains("alpha") && !all.contains("adir"), "{all}");
+        assert!(app.monitor_takes_keys());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn with_one_panel_it_is_a_window_over_it_as_before() {
+        let (_t, mut app, _tx) = env();
+        app.toggle_panel_count();
+        assert!(app.one_panel());
+        let all = cols(&mut app, 120, 30, 0, 120);
+        assert!(all.contains("alpha") && app.monitor_takes_keys(), "{all}");
+        press(&mut app, KeyCode::Tab);
+        assert!(app.monitor_takes_keys());
+    }
+
+    #[test]
+    fn the_folder_of_a_process_opens_beside_it() {
+        let (t, mut app, spy) = env_with(snap());
+        let dir = t.path().join("adir");
+        spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+        app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+        cols(&mut app, 120, 30, 0, 120);
+        app.tick();
+        press(&mut app, KeyCode::Enter);
+        wait_status(&mut app, "no move", |a| {
+            crate::platform::same_dir(&a.panels[0].cwd, &dir)
+        });
+        assert!(app.monitor.is_some() && !app.monitor_takes_keys());
+    }
+
+    #[test]
+    fn the_info_column_and_the_quick_view_make_way() {
+        let (_t, mut app, _tx) = env();
+        app.third_override = Some(true);
+        app.quick_view = true;
+        let all = cols(&mut app, 200, 30, 0, 200);
+        assert!(!all.contains("┌ 명령") && !app.quick_live(), "{all}");
+        press(&mut app, KeyCode::Esc);
+        assert!(cols(&mut app, 200, 30, 0, 200).contains("┌ 명령"));
+        assert!(app.quick_live());
+    }
+
+    #[test]
+    fn a_log_or_a_window_opened_from_the_files_takes_its_place() {
+        let (_t, mut app, _tx) = env();
+        press(&mut app, KeyCode::Tab);
+        app.panel_action(Action::DiskUsage);
+        assert!(app.monitor.is_none() && app.du.is_some());
+    }
+
+    #[test]
+    fn in_half_of_a_small_screen_the_name_has_the_place_of_the_user() {
+        let long = "a-long-name";
+        let (_t, mut app, _spy, _tx) = procs_env(vec![proc(500, long)]);
+        let small = cols(&mut app, 80, 24, 40, 80);
+        assert!(small.contains(long) && !small.contains("USER"), "{small}");
+        let wide = cols(&mut app, 120, 30, 60, 120);
+        assert!(wide.contains(long) && wide.contains("USER"), "{wide}");
+    }
+
+    #[test]
+    fn every_tab_fits_the_half_of_the_smallest_screen() {
+        for tab in [
+            Tab::Overview,
+            Tab::Processes,
+            Tab::Ports,
+            Tab::Connections,
+            Tab::Network,
+        ] {
+            let (_t, mut app, _tx) = env();
+            while app.monitor.as_ref().unwrap().tab() != tab {
+                press(&mut app, KeyCode::Char(']'));
+            }
+            for active in [0, 1] {
+                app.active = active;
+                let all = cols(&mut app, 80, 24, 0, 80);
+                assert!(
+                    app.monitor_beside() && all.contains("adir"),
+                    "{tab:?}\n{all}"
+                );
+                assert!(all.contains(tab.label()), "{tab:?}\n{all}");
+            }
+        }
+    }
 }

@@ -413,8 +413,11 @@ fn process_folder(pid: u32) -> Option<PathBuf> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_folder(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let folder = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-    folder.is_absolute().then_some(folder)
+    // (what the kernel writes behind a folder that was removed)
+    let gone = folder.as_os_str().as_bytes().ends_with(b" (deleted)") && !folder.is_dir();
+    (folder.is_absolute() && !gone).then_some(folder)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
@@ -565,6 +568,46 @@ mod tests {
         let q = Queue::default();
         assert!(q.answer(&vec![b'x'; MAX_ANSWERS]) && !q.answer(b"x"));
         assert!(q.push(b"\x03"), "of a program that asks and never reads");
+    }
+
+    #[test]
+    fn what_was_written_makes_room_and_a_writer_that_fails_ends_it() {
+        struct Fails;
+        impl Write for Fails {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        /// Takes all, and closes the queue once `left` bytes are there.
+        struct Takes<'a>(&'a Queue, Vec<u8>, usize);
+        impl Write for Takes<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                // a few at a time, as a full terminal does
+                let n = b.len().min(3);
+                self.1.extend_from_slice(&b[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.1.len() >= self.2 {
+                    self.0.close();
+                }
+                Ok(())
+            }
+        }
+        let q = Queue::default();
+        assert!(q.push(b"keys for it") && q.answer(b"answer"));
+        let mut out = Takes(&q, Vec::new(), 17);
+        q.write_to(&mut out);
+        assert_eq!(out.1, b"keys for itanswer");
+        assert_eq!(lock(&q.waiting).bytes, [0, 0]);
+
+        let q = Queue::default();
+        assert!(q.push(b"x"));
+        q.write_to(Fails);
+        assert!(!q.push(b"y"), "nobody reads any more");
     }
 
     #[test]
@@ -846,6 +889,12 @@ mod tests {
             until("the shell in the folder", || {
                 sh.pty.folder().as_ref() == Some(&sub)
             });
+            // (a Mac goes on naming a removed one, which hdir then cannot open)
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::remove_dir(&sub).unwrap();
+                assert_eq!(sh.pty.folder(), None, "removed");
+            }
             sh.pty.end();
             until("the shell to be gone", || sh.pty.ended().is_some());
             assert_eq!(sh.pty.folder(), None, "its number may be another's now");
