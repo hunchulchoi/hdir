@@ -12468,6 +12468,12 @@ impl App {
         } else {
             Context::Panel
         };
+        // the pane names it as its close key: it is not hdir's while a log is
+        // beside the files
+        if follow_view::closes_from_files(&self.settings.keymap, ctx, key) {
+            self.close_follow();
+            return true;
+        }
         let towards = match self.settings.keymap.lookup(ctx, key) {
             Some(Action::SwitchPanel) => true,
             Some(Action::FocusRight) => self.active == 0,
@@ -18126,7 +18132,16 @@ impl App {
                 .then(|| ui::follow_area(self.mode, frame.area(), self.active));
         // the box and the leading space are not for the hint
         let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into(), false);
+        let follow_hint = if self.follow_takes_keys() {
+            follow_view::hint(&self.settings.keymap, follow_width.into(), false)
+        } else {
+            let ctx = if self.trash_views[self.active].is_some() {
+                Context::Trash
+            } else {
+                Context::Panel
+            };
+            follow_view::hint_from_files(&self.settings.keymap, ctx, follow_width.into())
+        };
         // a job's question is not seen under a full screen pane otherwise
         let follow_hint = match (&notice, follow_full) {
             (Some(n), true) => format!("{n} · {follow_hint}"),
@@ -41937,6 +41952,60 @@ mod tests {
             }
         }
 
+        /// HDIR-411: the pane said `q` closes it while `q` went to the files
+        /// and asked whether to quit hdir.
+        #[test]
+        fn q_on_the_files_closes_the_log_beside_them_first() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_none() && app.dialog.is_none() && app.running);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dialog.is_some(), "with no log it is the quit key");
+            // F10 is hdir's own from the files
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::F(10));
+            assert!(app.follow.is_some() && app.dialog.is_some());
+        }
+
+        #[test]
+        fn a_letter_typed_into_a_filter_closes_no_log() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            app.panel_action(Action::Filter);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_some() && app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_q_bound_to_something_else_on_the_files_stays_that() {
+            let (_t, mut app) = env();
+            let toml = "[keys.bind]\nquit = [\"F10\"]\nhelp = [\"q\"]\n";
+            let cfg: crate::config::Config = toml::from_str(toml).unwrap();
+            app.settings.keymap = crate::keymap::build(&cfg.keys).0;
+            attach(&mut app, "a.log");
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(!shot.contains("q 닫기") && shot.contains("닫기"), "{shot}");
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_some());
+        }
+
+        #[test]
+        fn the_hint_names_the_keys_that_work_where_the_focus_is() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(
+                shot.contains("Tab 로그로") && shot.contains("q 닫기"),
+                "{shot}"
+            );
+            assert!(!shot.contains("멈춤"), "Space is the files' now: {shot}");
+            press(&mut app, KeyCode::Tab);
+            let shot = cols(&mut app, 100, 20, 50, 100);
+            assert!(shot.contains("멈춤") && !shot.contains("로그로"), "{shot}");
+        }
+
         #[test]
         fn a_focused_pane_looks_focused_and_an_unfocused_one_does_not() {
             let (_t, mut app) = env();
@@ -42100,7 +42169,7 @@ mod tests {
                 Follower::detached(rx),
             ));
             app.tick();
-            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::F(10));
             assert!(app.dialog.is_none());
             assert!(!app.running, "quit at once");
             // and with the pane full screen, the close request does the same
