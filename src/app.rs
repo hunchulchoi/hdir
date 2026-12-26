@@ -2598,6 +2598,10 @@ pub struct App {
     shells_behind: Vec<shell_glue::ShellPane>,
     /// How it is started; tests put a stand-in here.
     shell_start: Arc<shell_glue::Starter>,
+    /// The window's paste: how the clipboard is read (tests put a stand-in
+    /// here), and the text that is on its way.
+    clip_reader: Arc<shell_glue::ClipReader>,
+    clip_read: Option<Receiver<Result<String, String>>>,
     /// Shells told to end: hdir waits for that before it leaves.
     shells_ending: Vec<(Instant, Box<dyn crate::shellpane::pty::Pty>)>,
     cleanup_rescan: bool,
@@ -3192,6 +3196,8 @@ impl App {
             shell_pane: None,
             shells_behind: Vec::new(),
             shell_start: shell_glue::starter(),
+            clip_reader: shell_glue::clip_reader(),
+            clip_read: None,
             shells_ending: Vec::new(),
             cleanup_rescan: false,
             leaving: [None, None],

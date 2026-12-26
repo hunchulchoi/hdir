@@ -167,16 +167,37 @@ pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods, window
         && matches!(key, Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
 }
 
+/// The window's paste key: Cmd+V on macOS, Ctrl+Shift+V or Shift+Insert
+/// elsewhere. A key that types no Latin letter (the Korean input source is on)
+/// counts by its place on the keyboard.
+pub fn is_paste(key: &Key, physical: PhysicalKey, cmd: bool, mods: GuiMods, mac: bool) -> bool {
+    let v = match key {
+        // (with Ctrl some systems give the control character)
+        Key::Character(s) if s.chars().all(|c| c.is_ascii_graphic()) => s.eq_ignore_ascii_case("v"),
+        Key::Character(_) | Key::Unidentified(_) => key_cap(physical) == Some('v'),
+        _ => false,
+    };
+    let held = (cmd, mods.ctrl, mods.shift, mods.alt);
+    if mac {
+        return v && held == (true, false, false, false);
+    }
+    let insert = *key == Key::Named(NamedKey::Insert);
+    v && held == (false, true, true, false) || insert && held == (false, false, true, false)
+}
+
 /// Which Option winit takes the symbols and dead keys away from, giving the
 /// key on the keyboard instead: the one that is Alt (see [`held_mods`]).
 #[cfg(target_os = "macos")]
 pub const OPTION_AS_ALT: winit::platform::macos::OptionAsAlt =
     winit::platform::macos::OptionAsAlt::OnlyLeft;
 
-/// Whether the input method may see the keys. On macOS winit hands it Option
-/// chords too, and what it keeps (Korean input might, as a preedit) never
-/// arrives as a key: it is off while Alt (the left Option) is held. Not while a syllable is
-/// being composed, which turning it off would drop.
+/// Whether the input method may see the keys: only where text is typed. A
+/// letter that is a command would stay with it as a preedit, and hdir would
+/// hear of it with the next key only.
+///
+/// On macOS winit hands it Option chords too, and what it keeps never comes
+/// back: it is off while Alt (the left Option) is held as well. Not while a
+/// syllable is being composed, which turning it off would drop.
 #[derive(Debug)]
 pub struct ImeGate {
     composing: bool,
@@ -203,11 +224,11 @@ impl ImeGate {
         }
     }
 
-    /// What to tell the window now that `alt` is held or not; `None` when it
-    /// was told that already.
-    pub fn switch(&mut self, alt: bool) -> Option<bool> {
-        let allowed = !alt || self.composing;
-        (allowed != std::mem::replace(&mut self.allowed, allowed)).then_some(allowed)
+    /// What to tell the window now that `alt` is held or not, and that text is
+    /// typed or not; `None` when it was told that already.
+    pub fn switch(&mut self, alt: bool, text: bool) -> Option<bool> {
+        let allowed = text && (!alt || self.composing);
+        (std::mem::replace(&mut self.allowed, allowed) != allowed).then_some(allowed)
     }
 }
 
@@ -322,6 +343,47 @@ mod tests {
     }
 
     #[test]
+    fn the_paste_key_is_that_of_the_system_in_every_layout() {
+        let at = PhysicalKey::Code;
+        let mods = |ctrl, shift, alt| GuiMods { ctrl, alt, shift };
+        let text = |s: &str| Key::Character(s.into());
+        let (v, k) = (at(KeyCode::KeyV), at(KeyCode::KeyK));
+        let none = mods(false, false, false);
+        let both = mods(true, true, false);
+        // macOS, also with Korean input, and Dvorak's `v` on another key
+        assert!(is_paste(&text("v"), v, true, none, true));
+        assert!(is_paste(&text("ㅍ"), v, true, none, true));
+        assert!(is_paste(&text("v"), k, true, none, true));
+        assert!(!is_paste(&text("k"), v, true, none, true));
+        assert!(!is_paste(&text("v"), v, false, none, true));
+        assert!(!is_paste(&text("v"), v, false, both, true));
+        assert!(!is_paste(
+            &text("v"),
+            v,
+            true,
+            mods(false, false, true),
+            true
+        ));
+        // elsewhere
+        assert!(is_paste(&text("V"), v, false, both, false));
+        assert!(is_paste(&text("ㅍ"), v, false, both, false));
+        assert!(is_paste(&text("\u{16}"), v, false, both, false));
+        assert!(!is_paste(
+            &text("v"),
+            v,
+            false,
+            mods(true, false, false),
+            false
+        ));
+        assert!(!is_paste(&text("v"), v, true, none, false));
+        let insert = Key::Named(NamedKey::Insert);
+        let shift = mods(false, true, false);
+        assert!(is_paste(&insert, at(KeyCode::Insert), false, shift, false));
+        assert!(!is_paste(&insert, at(KeyCode::Insert), false, none, false));
+        assert!(!is_paste(&insert, at(KeyCode::Insert), false, shift, true));
+    }
+
+    #[test]
     fn synthetic_key_events_are_ignored() {
         assert!(is_real_key(false));
         assert!(!is_real_key(true));
@@ -401,25 +463,25 @@ mod tests {
     #[test]
     fn option_takes_the_input_method_out_of_the_way() {
         let mut gate = ImeGate::default();
-        assert_eq!(gate.switch(true), Some(false), "an Option chord");
-        assert_eq!(gate.switch(false), Some(true));
+        assert_eq!(gate.switch(true, true), Some(false), "an Option chord");
+        assert_eq!(gate.switch(false, true), Some(true));
         // a cancelled composition does not keep it on: the empty preedit alone
         gate.heard(&preedit("ㅓ"));
         gate.heard(&preedit(""));
-        assert_eq!(gate.switch(true), Some(false));
+        assert_eq!(gate.switch(true, true), Some(false));
     }
 
     #[test]
     fn the_input_method_is_switched_only_on_a_change() {
         // the window is made with it on
         let mut gate = ImeGate::default();
-        assert_eq!(gate.switch(false), None);
-        assert_eq!(gate.switch(true), Some(false));
-        assert_eq!(gate.switch(true), None);
+        assert_eq!(gate.switch(false, true), None);
+        assert_eq!(gate.switch(true, true), Some(false));
+        assert_eq!(gate.switch(true, true), None);
         gate.heard(&Ime::Disabled);
-        assert_eq!(gate.switch(true), None);
-        assert_eq!(gate.switch(false), Some(true));
-        assert_eq!(gate.switch(false), None);
+        assert_eq!(gate.switch(true, true), None);
+        assert_eq!(gate.switch(false, true), Some(true));
+        assert_eq!(gate.switch(false, true), None);
     }
 
     #[test]
@@ -427,12 +489,24 @@ mod tests {
         let mut gate = ImeGate::default();
         gate.heard(&preedit("하"));
         // Option goes down: turning it off would drop the syllable
-        assert_eq!(gate.switch(true), None);
+        assert_eq!(gate.switch(true, true), None);
         // committed while Option is still held: off, with no modifier change
         gate.heard(&preedit(""));
         gate.heard(&Ime::Commit("하".into()));
-        assert_eq!(gate.switch(true), Some(false));
-        assert_eq!(gate.switch(false), Some(true));
+        assert_eq!(gate.switch(true, true), Some(false));
+        assert_eq!(gate.switch(false, true), Some(true));
+    }
+
+    #[test]
+    fn a_letter_that_is_a_command_never_waits_in_the_input_method() {
+        let mut gate = ImeGate::default();
+        assert_eq!(gate.switch(false, false), Some(false));
+        assert_eq!(gate.switch(true, false), None);
+        assert_eq!(gate.switch(false, false), None);
+        assert_eq!(gate.switch(false, true), Some(true));
+        // a question over a half made syllable: its answer comes first
+        gate.heard(&preedit("하"));
+        assert_eq!(gate.switch(false, false), Some(false));
     }
 
     #[test]
@@ -441,7 +515,7 @@ mod tests {
             let mut gate = ImeGate::default();
             gate.heard(&preedit("하"));
             gate.heard(&end);
-            assert_eq!(gate.switch(true), Some(false), "{end:?}");
+            assert_eq!(gate.switch(true, true), Some(false), "{end:?}");
         }
     }
 
@@ -706,22 +780,22 @@ mod tests {
     #[test]
     fn a_right_option_accent_is_composed_and_committed() {
         let mut gate = ImeGate::default();
-        assert_eq!(gate.switch(right().alt), None, "stays on");
+        assert_eq!(gate.switch(right().alt, true), None, "stays on");
         gate.heard(&preedit("´"));
         gate.heard(&preedit(""));
         gate.heard(&Ime::Commit("é".into()));
-        assert_eq!(gate.switch(right().alt), None);
+        assert_eq!(gate.switch(right().alt, true), None);
         assert_eq!(typed(&super::super::input::ime_commit_events("é")), "é");
     }
 
     #[test]
     fn only_the_left_option_turns_the_input_method_off() {
         let mut gate = ImeGate::default();
-        assert_eq!(gate.switch(right().alt), None);
+        assert_eq!(gate.switch(right().alt, true), None);
         let both = option(ModifiersState::empty(), true, true);
-        assert_eq!(gate.switch(both.alt), Some(false));
+        assert_eq!(gate.switch(both.alt, true), Some(false));
         // the left one let go, the right one still down
-        assert_eq!(gate.switch(right().alt), Some(true));
+        assert_eq!(gate.switch(right().alt, true), Some(true));
     }
 
     #[test]

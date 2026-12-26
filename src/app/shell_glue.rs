@@ -67,6 +67,30 @@ pub(super) fn starter() -> Arc<Starter> {
     })
 }
 
+/// Reads the clipboard; blocks. No test reads the user's.
+pub(super) type ClipReader = dyn Fn() -> Result<String, String> + Send + Sync;
+
+pub(super) fn clip_reader() -> Arc<ClipReader> {
+    use crate::clipboard as clip;
+    if cfg!(test) {
+        return Arc::new(|| Err("no clipboard in tests".into()));
+    }
+    let command = || {
+        clip::ClipEnv::detect()
+            .os
+            .as_ref()
+            .and_then(clip::read_command)
+    };
+    Arc::new(move || match command() {
+        Some(cmd) => clip::read(&cmd, clip::OS_TIMEOUT),
+        None => Err(crate::i18n::t(
+            "클립보드를 읽을 프로그램이 없음",
+            "No program to read the clipboard with",
+        )
+        .into()),
+    })
+}
+
 fn same_server(a: &RemoteSession, b: &RemoteSession) -> bool {
     a.target.host == b.target.host && a.target.port == b.target.port
 }
@@ -377,11 +401,6 @@ impl App {
                 "휴지통에서는 셸을 열 수 없음",
                 "Cannot open a shell in the trash",
             ))
-        } else if self.batch_login {
-            Err(t(
-                "창 버전의 패널 셸은 아직 없음",
-                "No panel shell in the window version yet",
-            ))
         } else if cfg!(windows) && !cfg!(test) {
             Err(t(
                 "Windows의 패널 셸은 아직 없음: \\ !로 여세요",
@@ -501,7 +520,7 @@ impl App {
         let now = (self.mono)();
         self.shells_ending
             .retain(|(since, _)| now.saturating_duration_since(*since) < ENDING);
-        let mut changed = self.tick_shell_in_place(now);
+        let mut changed = self.take_clipboard() | self.tick_shell_in_place(now);
         // the others, each as if it had the place: they are hidden
         for i in (0..self.shells_behind.len()).rev() {
             let one = self.shells_behind.remove(i);
@@ -629,6 +648,44 @@ impl App {
             .unwrap_or(false);
         self.shell_send(&keys::paste(text, bracketed));
         true
+    }
+
+    /// The window's paste key: the clipboard's text for the shell, read on a
+    /// worker. True when it was asked for.
+    pub fn paste_from_clipboard(&mut self) -> bool {
+        if !self.wants_paste() || self.clip_read.is_some() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let read = Arc::clone(&self.clip_reader);
+        let started = std::thread::Builder::new()
+            .name("clipboard-read".into())
+            .spawn(move || drop(tx.send(read())));
+        if started.is_ok() {
+            self.clip_read = Some(rx);
+        }
+        true
+    }
+
+    /// The clipboard's text came: it is typed if the shell still has the keys.
+    fn take_clipboard(&mut self) -> bool {
+        let Some(rx) = &self.clip_read else {
+            return false;
+        };
+        let read = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Ok(String::new()),
+            Ok(read) => read,
+        };
+        self.clip_read = None;
+        match read {
+            Ok(text) if text.is_empty() => false,
+            Ok(text) => self.shell_paste(&text),
+            Err(why) => {
+                self.status = Some(why);
+                true
+            }
+        }
     }
 
     /// Is `c` the key hdir keeps? With the menu turned off it is still `\`,

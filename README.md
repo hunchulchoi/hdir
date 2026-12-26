@@ -188,7 +188,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - 서버 패널에서는 `ssh -t`로 그 서버의 폴더에서 서버의 로그인 셸을 엽니다. 폴더가 없어졌으면 터미널에 알리고 로그인 폴더(보통 홈)에서 엽니다. 연결이 끊겼으면 알립니다.
 - 셸이 스스로 멈추면(`suspend -f`, `kill -STOP $$`) 다시 이어 줍니다.
 - 압축 파일 안과 찾기 목록에서는 열 수 없습니다. 셸에서 `cd`해도 패널은 따라가지 않습니다.
-- `hdir-gui`에는 터미널이 없어 Alt+N처럼 새 터미널 창을 엽니다(서버 패널은 아직 안 됩니다).
+- `hdir-gui`에는 터미널이 없어 Alt+N처럼 새 터미널 창을 엽니다(서버 패널은 아직 안 됩니다). 창 안에서 쓰려면 `\` `;`([패널에서 셸 쓰기](#패널에서-셸-쓰기))를 쓰세요.
 - Alt+N으로 여는 터미널은 `config.toml`의 `terminal`로 정합니다(`terminal = "wezterm start --cwd {dir}"`). `{dir}`이 폴더 자리이고, 없으면 끝에 붙습니다. Windows Terminal은 `terminal = "wt"`나 `"wt -w 0"`처럼 옵션만 적으면 그 폴더에서 열리고, 실행할 명령까지 적을 때는 `wt -d {dir} pwsh`처럼 폴더를 앞에 적으세요.
 
 ### Open a shell here
@@ -201,7 +201,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - On a server panel it is the server's login shell, over `ssh -t`, in the panel's folder; a folder that is gone is said in the terminal and the shell starts in the login folder (normally home); a dead connection is told.
 - A shell that stops itself (`suspend -f`, `kill -STOP $$`) is continued.
 - Not inside an archive or on a list of found files. A `cd` in the shell does not move the panel.
-- `hdir-gui` has no terminal of its own: it opens a new terminal window as Alt+N does (not yet possible for a server panel).
+- `hdir-gui` has no terminal of its own: it opens a new terminal window as Alt+N does (not yet possible for a server panel). For a shell inside the window use `\` `;` ([A shell in the panel](#a-shell-in-the-panel)).
 - `terminal` in `config.toml` names the terminal that Alt+N opens (`terminal = "wezterm start --cwd {dir}"`). `{dir}` is where the folder goes; without it the folder comes last. Windows Terminal opens there with nothing but its options (`terminal = "wt"`, `"wt -w 0"`); with a command to run, name the folder first: `wt -d {dir} pwsh`.
 
 ### 패널에서 셸 쓰기
@@ -234,7 +234,8 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
   - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
   - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
-- 아직 안 되는 곳: Windows, `hdir-gui`, 휴지통·압축 파일·찾기 목록.
+- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. 서버 패널은 묻지 않고 되는 로그인일 때 열립니다.
+- 아직 안 되는 곳: Windows, 휴지통·압축 파일·찾기 목록.
 
 ### A shell in the panel
 
@@ -266,7 +267,8 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 - On a **server panel** `\` `;` opens your login shell on that server, in the panel's folder, over the connection there is. The shell of this computer and one for each server live side by side, and one of them is on screen: `\` `;` calls the shell of the place the active panel is in, `\` Tab goes to the one you see.
   - `\` `n` `c` `g` work while the active panel is on that server. What runs in the shell is asked of the server, so they may take a moment; where the server does not tell, nothing is done and you are told.
   - When the connection breaks, the last screen stays and hdir says so. What ran in the shell ends once the server notices, which may take a while; use tmux or `nohup` there to keep it.
-- Not yet: on Windows, in `hdir-gui`; not in the trash, an archive or a list of found files.
+- The `hdir-gui` window has it too. Cmd+V pastes (on Linux Ctrl+Shift+V or Shift+Insert), and Hangul shows at the cursor while it is being composed. On a server panel it opens where the login asks nothing.
+- Not yet: on Windows; not in the trash, an archive or a list of found files.
 
 ## 기본 키 (`mdir` 프리셋)
 
