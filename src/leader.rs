@@ -4098,6 +4098,12 @@ mod tests {
                 ]
             ),
             screen!(
+                "netinfo_view.rs",
+                Context::Panel,
+                &[],
+                &[(A::Monitor, "closes the pane, as Esc does")]
+            ),
+            screen!(
                 "du_view.rs",
                 Context::Panel,
                 &[],

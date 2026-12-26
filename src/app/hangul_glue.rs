@@ -229,6 +229,10 @@ impl App {
                 crate::monitor_view::Tab::Overview => true,
                 crate::monitor_view::Tab::Processes => cursor || size,
                 crate::monitor_view::Tab::Ports => refresh || cursor || size,
+                // nothing is typed into the box of values
+                crate::monitor_view::Tab::Network => {
+                    m.net().box_open() || refresh || cursor || size
+                }
             });
         }
         if self.docker_takes_keys() {

@@ -1,5 +1,6 @@
-//! The monitor pane: tabs (overview, processes, listening ports) over the
-//! samples of [`crate::monitor`] and the ports pane.
+//! The monitor pane: tabs (overview, processes, listening ports, network)
+//! over the samples of [`crate::monitor`], the ports pane and the network
+//! pane.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,8 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::monitor::{self, ProcSnap, Snapshot, SortKey, Worker};
 use crate::monitor_remote;
+use crate::netinfo;
+use crate::netinfo_view::{self, NetPane};
 use crate::ports::{self, Platform, SystemRunner};
 use crate::ports_view::{self, Outcome, PortsPane, Reply};
 use crate::session::RemoteSession;
@@ -29,17 +32,24 @@ pub enum Tab {
     Overview,
     Processes,
     Ports,
+    Network,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Overview, Tab::Processes, Tab::Ports];
+    pub const ALL: [Tab; 4] = [Tab::Overview, Tab::Processes, Tab::Ports, Tab::Network];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => t("개요", "Overview"),
             Tab::Processes => t("프로세스", "Processes"),
             Tab::Ports => t("포트", "Ports"),
+            Tab::Network => t("네트워크", "Network"),
         }
+    }
+
+    /// Whether the samples of this tab need the processes.
+    fn wants_procs(self) -> bool {
+        matches!(self, Tab::Overview | Tab::Processes)
     }
 
     fn step(self, by: isize) -> Tab {
@@ -51,6 +61,7 @@ impl Tab {
 pub struct MonitorPane {
     worker: Worker,
     ports: PortsPane,
+    net: NetPane,
     tab: Tab,
     snap: Option<Snapshot>,
     sort: SortKey,
@@ -80,14 +91,15 @@ impl MonitorPane {
         let worker = Worker::spawn(
             monitor::system_sampler,
             Duration::from_secs(1),
-            tab != Tab::Ports,
+            tab.wants_procs(),
         );
         let ports = PortsPane::deferred(
             Box::new(ports::spawn_collect),
             Arc::new(SystemRunner::default()),
             Platform::current(),
         );
-        Self::with_parts(worker, ports, tab)
+        let net = NetPane::new(Box::new(netinfo::spawn_collect));
+        Self::with_parts(worker, ports, tab).with_net(net)
     }
 
     /// A server's monitor: its script is run every two seconds over the
@@ -105,7 +117,7 @@ impl MonitorPane {
     }
 
     /// As [`open_remote_every`](Self::open_remote_every), `readers` counting
-    /// the sampling and port-listing workers still alive.
+    /// the sampling, port-listing and network-listing workers still alive.
     pub fn open_remote_counted(
         session: Arc<RemoteSession>,
         tab: Tab,
@@ -115,7 +127,7 @@ impl MonitorPane {
         let guard = monitor_remote::CloseGuard::new();
         let sampler =
             monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag()).counted(readers);
-        let worker = Worker::spawn(move || Box::new(sampler), every, tab != Tab::Ports);
+        let worker = Worker::spawn(move || Box::new(sampler), every, tab.wants_procs());
         let ports = PortsPane::deferred(
             crate::ports_remote::ports_source_counted(Arc::clone(&session), guard.flag(), readers),
             Arc::new(SystemRunner::default()),
@@ -124,8 +136,13 @@ impl MonitorPane {
         .with_ops(Arc::new(crate::ports_remote::RemoteOps::new(Arc::clone(
             &session,
         ))));
+        let net = NetPane::new(netinfo::remote_source_counted(
+            Arc::clone(&session),
+            guard.flag(),
+            readers,
+        ));
         let name = session.name.clone();
-        let mut pane = Self::with_parts(worker, ports, tab);
+        let mut pane = Self::with_parts(worker, ports, tab).with_net(net);
         pane.host = Some(name);
         pane._guard = Some(guard);
         pane
@@ -136,6 +153,7 @@ impl MonitorPane {
         let mut pane = Self {
             worker,
             ports,
+            net: NetPane::empty(),
             tab,
             snap: None,
             sort: SortKey::Cpu,
@@ -211,6 +229,19 @@ impl MonitorPane {
         &self.ports
     }
 
+    pub fn net(&self) -> &NetPane {
+        &self.net
+    }
+
+    /// Feed the network tab from `net`.
+    pub fn with_net(mut self, net: NetPane) -> Self {
+        self.net = net;
+        if self.tab == Tab::Network {
+            self.net.refresh();
+        }
+        self
+    }
+
     /// Take what the workers sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
@@ -226,6 +257,7 @@ impl MonitorPane {
             {
                 self.stale_error = s.error.take();
                 self.ports.tick();
+                self.net.tick();
                 return true;
             }
             self.stale_error = None;
@@ -239,19 +271,22 @@ impl MonitorPane {
             self.rebuild(keep);
             changed = true;
         }
-        changed | self.ports.tick()
+        changed | self.ports.tick() | self.net.tick()
     }
 
     fn enter_tab(&mut self) {
         // the processes cost a refresh of their own: only the tabs that
         // show them ask for it
-        self.worker.want_procs(self.tab != Tab::Ports);
-        if self.tab == Tab::Ports {
-            self.ports.refresh();
+        self.worker.want_procs(self.tab.wants_procs());
+        match self.tab {
+            Tab::Ports => self.ports.refresh(),
+            Tab::Network => self.net.refresh(),
+            Tab::Overview | Tab::Processes => {}
         }
     }
 
     fn step_tab(&mut self, by: isize) {
+        self.net.close_box();
         self.tab = self.tab.step(by);
         self.enter_tab();
     }
@@ -281,6 +316,7 @@ impl MonitorPane {
             Tab::Overview => false,
             Tab::Processes => self.typing,
             Tab::Ports => self.ports.typing(),
+            Tab::Network => self.net.typing(),
         }
     }
 
@@ -314,6 +350,10 @@ impl MonitorPane {
                 let out = self.ports.key(key, km);
                 self.full = self.ports.full;
                 out
+            }
+            Tab::Network => {
+                self.net.full = self.full;
+                self.net.key(key, km)
             }
         }
     }
@@ -517,6 +557,14 @@ pub fn hint(width: usize, tab: Tab) -> String {
             ("!/F8".into(), t("종료", "end")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("< > =".into(), t("정렬", "sort")),
+        ],
+        Tab::Network => vec![
+            close,
+            tabs,
+            view,
+            ("/".into(), t("거르기", "filter")),
+            ("Enter".into(), t("값", "values")),
+            ("r".into(), t("새로고침", "refresh")),
         ],
         Tab::Ports => vec![
             close,
@@ -819,6 +867,7 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
             }
         }
         Tab::Ports => format!(" · {}", ports_view::summary(&pane.ports)),
+        Tab::Network => format!(" · {}", netinfo_view::summary(&pane.net)),
     };
     let host = pane
         .host
@@ -858,6 +907,16 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         Tab::Ports => {
             pane.ports.full = pane.full;
             ports_view::render_inner(frame, inner, &mut pane.ports, theme, hint);
+            return;
+        }
+        Tab::Network => {
+            // the rates of the overview's samples, once two were taken
+            let rates = pane
+                .snap
+                .as_ref()
+                .filter(|s| s.measured && s.error.is_none())
+                .map(|s| s.nets.as_slice());
+            netinfo_view::render_inner(frame, inner, &mut pane.net, theme, hint, rates);
             return;
         }
         Tab::Overview => match &pane.snap {
@@ -1305,7 +1364,12 @@ mod tests {
         assert_eq!(r.pane.tab(), Tab::Ports);
         assert!(title(&mut r).contains(&tab_name(Tab::Ports)));
         r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Network);
+        assert!(title(&mut r).contains(&tab_name(Tab::Network)));
+        r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Overview, "it goes round");
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::Network);
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Ports);
         r.key(KeyCode::Char('['));
@@ -1992,11 +2056,11 @@ mod tests {
             "ports: no processes"
         );
         // the processes tab wants them
-        pane.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &km());
-        assert_eq!(pane.tab(), Tab::Overview);
+        pane.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &km());
+        assert_eq!(pane.tab(), Tab::Processes);
         read_until(&mut pane, "a sample with them", &|all| all.contains(&true));
         // and the ports tab again does not
-        pane.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &km());
+        pane.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &km());
         assert_eq!(pane.tab(), Tab::Ports);
         // (one may be in the making: it is left out)
         let n = seen.lock().unwrap().len() + 1;
@@ -2083,6 +2147,93 @@ mod tests {
                 "thread still sampling"
             );
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // ------------------------------------------------------------ network
+
+    /// A monitor whose network tab is fed by the sample of its view, and
+    /// the number of collections asked.
+    fn net_rig(tab: Tab) -> (Rig, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&asked);
+        let net = NetPane::new(Box::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(crate::netinfo_view::tests::sample())).unwrap();
+            rx
+        }));
+        let mut r = rig(tab);
+        r.pane = r.pane.with_net(net);
+        r.pane.tick();
+        (r, asked)
+    }
+
+    #[test]
+    fn the_network_is_collected_on_entering_its_tab_and_on_r_only() {
+        let (mut r, asked) = net_rig(Tab::Overview);
+        let asked = || asked.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            r.feed(snap(true));
+        }
+        assert_eq!(asked(), 0);
+        r.key(KeyCode::Char('['));
+        assert_eq!((r.pane.tab(), asked()), (Tab::Network, 1));
+        r.pane.tick();
+        r.feed(snap(true));
+        assert_eq!(asked(), 1, "the samples do not ask");
+        r.key(KeyCode::Char('r'));
+        assert_eq!(asked(), 2);
+        assert_eq!(r.collected(), 0, "`r` here is not the ports'");
+        // a pane opened on the tab collects at once
+        let (_r, asked) = net_rig(Tab::Network);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_network_tab_takes_its_keys_and_joins_the_rates_of_the_samples() {
+        let (mut r, _) = net_rig(Tab::Network);
+        let dash = draw(&mut r.pane, 100, 24);
+        assert!(dash.contains("en0") && !dash.contains("/s"), "{dash}");
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 100, 24);
+        assert!(s.contains(&format!("{}/s", size(1_500_000))), "{s}");
+        assert!(s.contains("· 3"), "the count is in the title\n{s}");
+        // brackets in a filter are text
+        r.key(KeyCode::Char('/'));
+        assert!(r.pane.typing_now());
+        r.chars("]");
+        assert_eq!((r.pane.tab(), r.pane.net().filter()), (Tab::Network, "]"));
+        r.key(KeyCode::Esc);
+        r.key(KeyCode::Char('f'));
+        assert!(r.pane.full);
+        // the box goes with the tab
+        r.key(KeyCode::Enter);
+        assert!(r.pane.net().box_open());
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Overview);
+        assert!(!r.pane.net().box_open());
+        r.key(KeyCode::Char('['));
+        r.pane.tick();
+        r.key(KeyCode::Enter);
+        assert_eq!(r.key(KeyCode::Enter), Outcome::Copy("192.0.2.23".into()));
+        assert_eq!(r.key(KeyCode::Esc), Outcome::Close);
+    }
+
+    #[test]
+    fn the_network_hint_names_its_keys() {
+        for (lang, want) in [
+            (crate::i18n::Lang::Ko, ["거르기", "값", "새로고침"]),
+            (crate::i18n::Lang::En, ["filter", "values", "refresh"]),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let h = hint(120, Tab::Network);
+                for w in want {
+                    assert!(h.contains(w), "{w}: {h}");
+                }
+                assert!(!h.contains("!/F8"), "{h}");
+                assert!(hint(20, Tab::Network).width() <= 20);
+            });
         }
     }
 }
