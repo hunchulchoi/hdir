@@ -388,16 +388,16 @@ pub fn hint_from_files(km: &Keymap, ctx: Context, width: usize) -> String {
     let first = |a: Action| km.keys_for(ctx, a).first().map(ToString::to_string);
     let close = (km.keys_for(ctx, Action::Quit).iter())
         .find(|k| closes_from_files(km, ctx, &KeyEvent::new(k.code, k.mods)))
-        .map(ToString::to_string)
-        .or_else(|| first(Action::FollowLog));
+        .map(ToString::to_string);
     let to = first(Action::SwitchPanel).map(|k| format!("{k} {}", t("로그로", "to the log")));
     let close = close.map(|k| format!("{k} {}", t("닫기", "close")));
-    let both = [to, close.clone()].into_iter().flatten();
+    let both = [to.clone(), close.clone()].into_iter().flatten();
     let both = both.collect::<Vec<_>>().join(" · ");
     if both.width() <= width {
         both
     } else {
-        close.unwrap_or_default()
+        // (without such a key the way to the log, whose own line names one)
+        close.or(to).unwrap_or_default()
     }
 }
 
