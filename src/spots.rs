@@ -167,7 +167,7 @@ impl Spots {
     }
 
     /// The place whose text a cell belongs to. `None`: what is there is
-    /// pressed, or it is beside the window that has the keys.
+    /// pressed, or it is outside the window that has the keys.
     pub(crate) fn place(&self, col: u16, row: u16) -> Option<Rect> {
         let at = Position::new(col, row);
         let mut here = self.0.iter().rev().filter(|(area, ..)| area.contains(at));

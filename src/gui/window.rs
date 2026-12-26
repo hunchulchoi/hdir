@@ -561,6 +561,9 @@ impl Gui<'_> {
             // reported: the list must not stay for it
             WindowEvent::Focused(false) => {
                 self.finish_syllable();
+                // (nor is a button let go there)
+                let released = self.mouse.released();
+                self.feed_mouse(released.into_iter().collect());
                 let old = self.held();
                 self.mods = Modifiers::default();
                 self.gate_ime();

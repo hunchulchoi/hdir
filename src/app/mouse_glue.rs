@@ -18,10 +18,17 @@ pub(super) struct Mouse {
     pub(super) moved: bool,
     /// The last press, unless it was the second of two.
     pressed: Option<Pressed>,
-    /// Where the left button went down, and the place that is part of: the
-    /// text there is chosen by moving on.
-    held: Option<(Rect, Position)>,
+    /// Where the left button went down: moving on chooses text.
+    held: Option<Held>,
     chosen: Option<Selection>,
+}
+
+struct Held {
+    /// What that cell was part of.
+    place: Rect,
+    from: Position,
+    /// Where the pointer has come to since the last picture.
+    to: Option<Position>,
 }
 
 /// What was pressed, and when.
@@ -378,35 +385,41 @@ impl App {
             MouseEventKind::Down(button) => {
                 let place = self.mouse.spots.place(at.x, at.y);
                 let place = place.filter(|_| button == MouseButton::Left);
-                self.mouse.held = place.map(|p| (p, at));
+                self.mouse.held = place.map(|place| Held {
+                    place,
+                    from: at,
+                    to: None,
+                });
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(held) = &mut self.mouse.held else {
+                    return Some(false);
+                };
+                // (the next picture shows how far it goes)
+                held.to = Some(at);
                 self.last_input = Some((self.mono)());
-                let (place, from) = self.mouse.held?;
-                if self.mouse.chosen.is_none() {
-                    // (the press may have opened something else there)
-                    if self.mouse.spots.place(from.x, from.y) != Some(place) {
-                        return Some(false);
-                    }
-                    self.mouse.chosen = Some(Selection::new(place, from));
-                }
-                if let Some(chosen) = &mut self.mouse.chosen {
-                    chosen.reach(at);
-                }
                 Some(true)
             }
-            MouseEventKind::Up(_) => {
-                self.mouse.held = None;
-                Some(false)
-            }
+            MouseEventKind::Up(_) => Some(false),
             _ => None,
         }
     }
 
-    /// Shows what is chosen on the finished picture, if it is still there.
+    /// Shows what is chosen on the finished picture, if it is still there:
+    /// a press may have closed what it was on, or a window has come up.
     pub(super) fn draw_chosen(&mut self, frame: &mut Frame) {
-        let Some(mut chosen) = self.mouse.chosen.take() else {
+        let spots = &self.mouse.spots;
+        let there = |place: Rect, from: Position| spots.place(from.x, from.y) == Some(place);
+        self.mouse.held.take_if(|h| !there(h.place, h.from));
+        let mut chosen = self.mouse.chosen.take();
+        if let Some(held) = &mut self.mouse.held
+            && let Some(to) = held.to.take()
+        {
+            let new = || Selection::new(held.place, held.from);
+            chosen.get_or_insert_with(new).reach(to);
+        }
+        let Some(mut chosen) = chosen.filter(|c| there(c.area(), c.from())) else {
             return;
         };
         let (all, area) = (frame.area(), chosen.area());

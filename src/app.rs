@@ -18268,9 +18268,9 @@ impl App {
         // (what another picture on this thread noted is not of this one)
         crate::spots::take();
         self.draw_all(frame);
-        self.draw_chosen(frame);
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
+        self.draw_chosen(frame);
         self.mouse.moved = false;
     }
 

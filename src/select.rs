@@ -42,6 +42,11 @@ impl Selection {
         self.area
     }
 
+    /// Where it began.
+    pub(crate) fn from(&self) -> Position {
+        self.from
+    }
+
     /// Shows it on `buf`, its colours the other way round. `false`: something
     /// else is there now, so that it is not what was chosen any more. `wraps`:
     /// the text of this row of the screen goes on in the next one.
@@ -53,9 +58,11 @@ impl Selection {
             let mut x = left;
             let line = text.len();
             while x < right {
-                let symbol = buf[(x, y)].symbol();
-                text.push_str(symbol);
-                x += symbol.width().max(1) as u16;
+                // (it may be pasted into a shell)
+                let symbol = buf[(x, y)].symbol().chars();
+                let seen: String = symbol.filter(|c| !unseen(*c)).collect();
+                text.push_str(&seen);
+                x = x.saturating_add(seen.width().max(1) as u16);
             }
             if last == Some(y) || !wraps(y) {
                 text.truncate(line + text[line..].trim_end_matches(' ').len());
@@ -107,6 +114,11 @@ impl Selection {
         };
         (first.0..=last.0).map(row).collect()
     }
+}
+
+/// What steers a terminal, turns text around, or stands for the cursor.
+fn unseen(c: char) -> bool {
+    c.is_control() || crate::shellpane::screen::turns_text(c) || c == crate::ui::CARET
 }
 
 #[cfg(test)]
@@ -184,6 +196,25 @@ mod tests {
         assert!(chosen.lay(&mut buf, |row| row == 0));
         assert_eq!(buf[(0, 0)].modifier, Modifier::empty());
         assert_eq!(chosen.text(), Some("abcd  efgh"));
+    }
+
+    /// It may be pasted into a shell.
+    #[test]
+    fn what_cannot_be_seen_is_not_copied() {
+        let mut buf = Buffer::with_lines(["abcd"]);
+        for (x, symbol) in [
+            (0, "a\u{1b}"),
+            (1, "\u{202e}b"),
+            (2, "\r"),
+            (3, "d\u{200d}"),
+        ] {
+            buf[(x, 0)].set_symbol(symbol);
+        }
+        let mut chosen = Selection::new(Rect::new(0, 0, 4, 1), at(0, 0));
+        chosen.reach(at(3, 0));
+        assert!(chosen.lay(&mut buf, |_| false));
+        // (what joins two signs into one belongs to the text)
+        assert_eq!(chosen.text(), Some("abd\u{200d}"));
     }
 
     #[test]

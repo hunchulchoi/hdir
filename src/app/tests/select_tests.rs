@@ -90,8 +90,8 @@ fn text_of_the_shell_is_chosen_within_the_shell() {
     // (a line that was too long for the pane is one line)
     let want = format!("one\n{long}more\nla");
     assert_eq!(copied(&mut app), Some(want));
-    let cells = 3 + usize::from(cols) * 2 + 2;
-    assert!(marked(&mut app) >= cells - usize::from(cols));
+    // (the first line from its seventh letter, two rows and two letters)
+    assert_eq!(marked(&mut app), usize::from(cols) * 3 - 6 + 2);
     assert_eq!(seen.take_sent(), "", "the program gets nothing of it");
     // up and out of the pane: no farther than it reaches
     drag(&mut app, (from.0 + 2, from.1), (0, 0));
@@ -196,6 +196,52 @@ fn no_text_is_chosen_from_what_is_pressed() {
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Right), (9, 9));
     draw_app(&mut app, W, H);
     assert_eq!(copied(&mut app), None);
+}
+
+/// The pointer may be faster than the pictures: what counts is what is there
+/// when the text is shown.
+#[test]
+fn a_drag_between_two_pictures_is_of_what_is_drawn_next() {
+    // nothing changed: it is as ever
+    let (_t, mut app) = files();
+    let at = find(&mut app, "adir");
+    mouse(&mut app, MouseEventKind::Down(LEFT), at);
+    assert!(mouse(
+        &mut app,
+        MouseEventKind::Drag(LEFT),
+        (at.0 + 3, at.1)
+    ));
+    mouse(&mut app, MouseEventKind::Up(LEFT), (at.0 + 3, at.1));
+    draw_app(&mut app, W, H);
+    assert_eq!(copied(&mut app).as_deref(), Some("adir"));
+    // the press closed what it was on
+    let (_t, mut app) = files();
+    app.palette_paste_gap = Duration::ZERO;
+    press(&mut app, KeyCode::Char('ㅁ'));
+    let (x, y) = find(&mut app, "ㅁ");
+    mouse(&mut app, MouseEventKind::Down(LEFT), (x, y));
+    assert!(app.hangul_notice.is_none());
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (x + 9, y + 1));
+    draw_app(&mut app, W, H);
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (x + 12, y + 1));
+    draw_app(&mut app, W, H);
+    assert_eq!(copied(&mut app), None);
+    // a window came up over the list while it was dragged in
+    let (_t, mut app) = files();
+    let at = find(&mut app, "adir");
+    drag(&mut app, at, (at.0 + 3, at.1));
+    assert!(copied(&mut app).is_some());
+    mouse(&mut app, MouseEventKind::Down(LEFT), at);
+    draw_app(&mut app, W, H);
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (at.0 + 3, at.1));
+    draw_app(&mut app, W, H);
+    app.tell_failure(crate::fail_box::Failure::new("안 됨", "까닭", Vec::new()));
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (at.0 + 40, at.1 + 9));
+    draw_app(&mut app, W, H);
+    assert_eq!(copied(&mut app), None);
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (at.0 + 41, at.1 + 9));
+    draw_app(&mut app, W, H);
+    assert_eq!(copied(&mut app), None, "nor by moving on");
 }
 
 /// A press that opened something else: moving on is not in that.
