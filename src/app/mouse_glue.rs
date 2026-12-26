@@ -31,15 +31,44 @@ impl App {
         if matches!(event.kind, MouseEventKind::Down(_)) && self.splash.take().is_some() {
             return true;
         }
+        let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        let now = (self.mono)();
+        let settled = || self.mouse.spots.settled(event.column, event.row, now);
+        let (side, index) = match self.mouse.spots.at(event.column, event.row) {
+            Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
+            Some((Spot::Side(side), _)) => (*side, None),
+            Some((Spot::Bar(text), _)) if left => {
+                let Some(key) = crate::key_hints::bar_key(text, event.modifiers) else {
+                    return false;
+                };
+                self.handle_key(key);
+                return true;
+            }
+            Some((Spot::Key { code, .. }, _)) if left && settled() => {
+                self.handle_key(KeyEvent::from(*code));
+                return true;
+            }
+            Some((Spot::Button { index, .. }, _)) if left && settled() => {
+                let index = *index;
+                if let Some((Dialog::Choice { selected, .. }, _)) = &mut self.dialog {
+                    *selected = index;
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                }
+                return true;
+            }
+            Some((Spot::Item { index, .. }, _)) if left && settled() => {
+                let index = *index;
+                if let Some(open) = &mut self.menu {
+                    open.menu.cursor = index;
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                }
+                return true;
+            }
+            _ => return false,
+        };
         if !self.files_take_presses() {
             return false;
         }
-        let spot = self.mouse.spots.at(event.column, event.row);
-        let (side, index) = match spot {
-            Some((Spot::Rows { side, first }, row)) => (*side, Some(first + row)),
-            Some((Spot::Side(side), _)) => (*side, None),
-            None => return false,
-        };
         let selects = match event.kind {
             MouseEventKind::ScrollUp => return index.is_some() && self.roll(side, false),
             MouseEventKind::ScrollDown => return index.is_some() && self.roll(side, true),
@@ -57,7 +86,7 @@ impl App {
             if selects {
                 self.select_pressed(side, entry);
             } else {
-                let at = (self.mono)();
+                let at = now;
                 let twice = before.is_some_and(|b| {
                     (b.side, &b.entry) == (side, &entry)
                         && at.saturating_duration_since(b.at) <= TWICE

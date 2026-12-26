@@ -731,6 +731,16 @@ pub fn render_box_with_head(
     frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 
+/// The key that a slot of the key bar shows as `text`: a bare number is an F
+/// key, with the modifiers `held`.
+pub(crate) fn bar_key(text: &str, held: KeyModifiers) -> Option<KeyEvent> {
+    if let Ok(n @ 1..=12) = text.parse() {
+        return Some(KeyEvent::new(KeyCode::F(n), held));
+    }
+    let key: crate::keymap::KeySpec = text.parse().ok()?;
+    Some(KeyEvent::new(key.code, key.mods))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

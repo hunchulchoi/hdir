@@ -573,6 +573,18 @@ fn row_text(e: &Entry, selected: bool, favorite: bool, width: usize, icons: bool
 }
 
 /// The Dev box of panel `i`; `side` numbers it when it is shown alone.
+/// A slot of the key bar, `x` cells into its row.
+fn note_slot(row: Rect, x: usize, width: usize, (key, label): &(String, String)) {
+    if !key.is_empty() && !label.is_empty() {
+        let at = Rect {
+            x: row.x.saturating_add(x as u16),
+            width: width as u16,
+            ..row
+        };
+        spots::note(at.intersection(row), Spot::Bar(key.clone()));
+    }
+}
+
 /// Panel `side` is drawn at `area`, its list at `list`.
 fn note_panel(area: Rect, list: Rect, side: usize, first: usize) {
     spots::note(area, Spot::Side(side));
@@ -1229,6 +1241,10 @@ pub fn draw(frame: &mut Frame, view: &View) {
         Paragraph::new(fkey_line(area.width as usize, view.fkeys, view.theme)),
         areas.fkeys,
     );
+    let slot_w = area.width as usize / view.fkeys.len().max(1);
+    for (i, slot) in view.fkeys.iter().enumerate() {
+        note_slot(areas.fkeys, i * slot_w, slot_w, slot);
+    }
     if view.cmdline.is_some() {
         let x = UnicodeWidthStr::width(prompt) + cursor_col + lead;
         let x = input_row.x + (x as u16).min(input_row.width.saturating_sub(1));
@@ -1706,6 +1722,11 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
     let used: usize = named.iter().map(Span::width).sum();
     named.extend(classic_fkey_line(w - used, &top, theme).spans);
     frame.render_widget(Paragraph::new(Line::from(named)), a.fkeys);
+    let mut x = used;
+    for (slot, body) in top.iter().zip(fkey_bodies(w - used, top.len())) {
+        note_slot(a.fkeys, x, body, slot);
+        x += body + 1;
+    }
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let path = panels_in(view, area.width, a.path);
@@ -1852,10 +1873,21 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
         Some(_) => None,
         None => view.panels[active].current(),
     };
-    frame.render_widget(
-        Paragraph::new(info_line(view, current, owners, w, theme)),
-        a.info,
-    );
+    let info = info_line(view, current, owners, w, theme);
+    let mut x = 0;
+    for (i, span) in info.spans.iter().enumerate() {
+        // `F1` and `=Help`
+        let label = info
+            .spans
+            .get(i + 1)
+            .and_then(|l| l.content.strip_prefix('='));
+        if let Some(label) = label {
+            let slot = (span.content.to_string(), label.to_string());
+            note_slot(a.info, x, span.width() + 1 + label.width(), &slot);
+        }
+        x += span.width();
+    }
+    frame.render_widget(Paragraph::new(info), a.info);
     if view.cmdline.is_some() {
         let x = 1 + UnicodeWidthStr::width(prompt.as_str()) + cursor_col;
         let x = a.status.x + (x as u16).min(a.status.width.saturating_sub(1));

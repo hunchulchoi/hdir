@@ -2,8 +2,15 @@
 //! draws a thing notes its place; so the two cannot differ. What is noted
 //! later lies on top.
 
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Position, Rect};
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// What comes up under the pointer cannot be pressed for this long: the press
+/// may have been meant for what was there before.
+pub(crate) const FRESH: Duration = Duration::from_millis(500);
 
 /// A thing that can be pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,11 +19,28 @@ pub(crate) enum Spot {
     Rows { side: usize, first: usize },
     /// Something else of a panel.
     Side(usize),
+    /// A slot of the key bar: the key as it is written there.
+    Bar(String),
+    /// The same as this key. `of` tells the window it is in from others.
+    Key { code: KeyCode, of: u64 },
+    /// A button of a question.
+    Button { index: usize, of: u64 },
+    /// A row of a menu.
+    Item { index: usize, of: u64 },
+    /// Nothing to press, and nothing below it either.
+    Wall,
 }
 
-/// The places of one picture.
+/// For `of`: what makes a window another one than that before it.
+pub(crate) fn name_of(window: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    window.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The places of one picture, and since when each is there.
 #[derive(Debug, Default)]
-pub(crate) struct Spots(Vec<(Rect, Spot)>);
+pub(crate) struct Spots(Vec<(Rect, Spot, Option<Instant>)>);
 
 thread_local! {
     /// Of the picture that is being drawn on this thread.
@@ -32,15 +56,37 @@ pub(crate) fn note(area: Rect, spot: Spot) {
 
 /// What was noted since the last time.
 pub(crate) fn take() -> Spots {
-    Spots(NOTED.with(RefCell::take))
+    let noted = NOTED.with(RefCell::take);
+    Spots(noted.into_iter().map(|(r, s)| (r, s, None)).collect())
 }
 
 impl Spots {
+    /// These come after `before`, `now`: what was there already is as old as
+    /// it was.
+    pub(crate) fn following(mut self, before: &Spots, now: Instant) -> Spots {
+        for (area, spot, since) in &mut self.0 {
+            let old = before.0.iter().find(|(a, s, _)| (a, s) == (area, spot));
+            *since = Some(old.and_then(|o| o.2).unwrap_or(now));
+        }
+        self
+    }
+
     /// The topmost at this cell, and how many rows below its top.
     pub(crate) fn at(&self, col: u16, row: u16) -> Option<(&Spot, usize)> {
-        let at = Position::new(col, row);
-        let (area, spot) = self.0.iter().rev().find(|(area, _)| area.contains(at))?;
+        let (area, spot, _) = self.top(col, row)?;
         Some((spot, usize::from(row - area.y)))
+    }
+
+    /// Has the topmost there been on the screen for a while?
+    pub(crate) fn settled(&self, col: u16, row: u16, now: Instant) -> bool {
+        self.top(col, row)
+            .and_then(|top| top.2)
+            .is_some_and(|since| now.saturating_duration_since(since) >= FRESH)
+    }
+
+    fn top(&self, col: u16, row: u16) -> Option<&(Rect, Spot, Option<Instant>)> {
+        let at = Position::new(col, row);
+        self.0.iter().rev().find(|(area, ..)| area.contains(at))
     }
 }
 

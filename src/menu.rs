@@ -1,5 +1,6 @@
 //! A small list menu: pure cursor state plus a centered popup renderer.
 
+use crate::spots::{self, Spot};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -155,6 +156,12 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
     frame.render_widget(block, rect);
     let rows = inner.height as usize;
     let offset = visible_offset(menu.cursor, 0, rows);
+    let of = spots::name_of(&menu.title);
+    let shown = (offset..menu.items.len()).take(rows);
+    for (y, index) in (inner.y..).zip(shown).filter(|(_, i)| !menu.is_rule(*i)) {
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        spots::note(row, Spot::Item { index, of });
+    }
     let w = inner.width as usize;
     let lines: Vec<Line> = menu
         .items

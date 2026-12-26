@@ -183,7 +183,8 @@ fn what_lies_under_another_window_is_not_pressed() {
             draw_app(&mut app, W, H);
         }
         for col in [LEFT, RIGHT] {
-            for row in 0..H {
+            // (the first and the last row are the key bar, which is keys)
+            for row in 1..H - 1 {
                 for button in [MouseButton::Left, MouseButton::Right] {
                     let kind = MouseEventKind::Down(button);
                     send(&mut app, kind, col, row, KeyModifiers::NONE);
@@ -230,4 +231,124 @@ fn a_narrow_screen_has_only_the_panel_it_shows() {
         modifiers: KeyModifiers::NONE,
     }));
     assert_eq!((app.active, name_at_cursor(&app, 0)), (0, "f.txt"));
+}
+
+/// Where `text` is on the screen, its first cell.
+fn find(app: &mut App, text: &str) -> (u16, u16) {
+    let rows = draw_app(app, W, H);
+    for (y, row) in rows.iter().enumerate() {
+        if let Some(at) = row.find(text) {
+            use unicode_width::UnicodeWidthStr;
+            return (row[..at].width() as u16, y as u16);
+        }
+    }
+    panic!("no {text}:\n{}", rows.join("\n"));
+}
+
+/// Presses `text` after it was there for a while.
+fn click_on(app: &mut App, text: &str) {
+    let (col, row) = find(app, text);
+    advance(500);
+    click(app, col + 1, row);
+}
+
+#[test]
+fn a_slot_of_the_key_bar_is_its_key() {
+    let (_t, mut app) = two_folders();
+    click_on(&mut app, "7새");
+    assert!(app.dialog.is_some(), "{:?}", app.status);
+    press(&mut app, KeyCode::Esc);
+    click_on(&mut app, "F1=");
+    assert!(app.screen.is_some());
+    press(&mut app, KeyCode::Esc);
+    // between two of them there is nothing
+    let (col, row) = find(&mut app, "3보");
+    assert!(!click(&mut app, col - 1, row));
+    // with the mouse's own modifiers, as on the keyboard
+    app.set_mode(Mode::Dev);
+    let (col, _) = find(&mut app, "7새");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    send(&mut app, left, col, H - 1, KeyModifiers::NONE);
+    assert!(app.dialog.is_some());
+}
+
+#[test]
+fn an_entry_of_the_leader_menu_is_its_letter() {
+    let (_t, mut app) = two_folders();
+    press(&mut app, KeyCode::Char('\\'));
+    let (col, row) = find(&mut app, "도구");
+    // it has just come: the second of two presses is not for it
+    assert!(!click(&mut app, col, row));
+    advance(499);
+    assert!(!click(&mut app, col, row));
+    advance(1);
+    assert!(click(&mut app, col, row));
+    click_on(&mut app, "실패 기록");
+    assert!(app.leader.is_none());
+    assert!(app.tool_window().is_some(), "{:?}", app.status);
+}
+
+#[test]
+fn an_entry_of_a_menu_runs() {
+    let (_t, mut app) = two_folders();
+    press(&mut app, KeyCode::F(9));
+    let (col, row) = find(&mut app, "키 설정 보기");
+    assert!(!click(&mut app, col, row), "it has just come");
+    assert!(app.menu.is_some());
+    click_on(&mut app, "키 설정 보기");
+    assert!(app.menu.is_none() && app.screen.is_some());
+}
+
+#[test]
+fn a_button_is_chosen_and_taken_at_once() {
+    for (button, gone) in [("[ 취소 ]", false), ("[ 삭제 ]", true)] {
+        let (t, mut app) = two_folders();
+        app.active = 0;
+        app.panels[0].cursor = 3;
+        press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+        let (col, row) = find(&mut app, button);
+        assert!(!click(&mut app, col + 2, row), "it has just come");
+        assert!(app.dialog.is_some());
+        advance(500);
+        // (what is to be deleted is looked at first)
+        super::shell_tests::until(&mut app, App::perm_ready);
+        // beside the buttons nothing happens
+        assert!(!click(&mut app, col, row + 1));
+        click(&mut app, col + 2, row);
+        let now = draw_app(&mut app, W, H).join("\n");
+        assert!(app.dialog.is_none(), "{button}\n{now}");
+        settle(&mut app);
+        assert_eq!(!t.path().join("f.txt").exists(), gone, "{button}");
+    }
+}
+
+/// Another question in the same place is a new one.
+#[test]
+fn a_question_after_a_question_waits_as_well() {
+    let (_t, mut app) = two_folders();
+    let ask = |app: &mut App, text: &str| {
+        let buttons = vec!["예".to_string(), "아니오".to_string()];
+        let dialog = Dialog::choice("같음", vec![text.to_string()], buttons);
+        app.dialog = Some((dialog, PendingAction::Notice));
+        find(app, "[ 예 ]")
+    };
+    let (col, row) = ask(&mut app, "하나");
+    advance(1000);
+    assert_eq!(ask(&mut app, "둘째"), (col, row));
+    assert!(!click(&mut app, col, row));
+    assert!(app.dialog.is_some());
+    advance(500);
+    click(&mut app, col, row);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn a_yes_or_no_question_is_answered_on_its_last_line() {
+    let (_t, mut app) = two_folders();
+    app.dialog = Some((
+        Dialog::confirm("t", vec!["m".into()]),
+        PendingAction::Notice,
+    ));
+    click_on(&mut app, "N/Esc: No");
+    assert!(app.dialog.is_none());
 }
