@@ -647,11 +647,11 @@ pub fn render(
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
-        format!(
-            " /{}_ · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else {
         format!(" {hint}")

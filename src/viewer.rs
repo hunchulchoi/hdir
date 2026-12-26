@@ -1096,10 +1096,11 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         let footer = match (&v.input, &v.notice) {
             (Some(q), _) => {
                 let q = crate::compare_view::sanitize(q);
-                match v.input_kind {
-                    ViewerInputKind::Search => format!(" /{q}_"),
-                    ViewerInputKind::Filter => crate::tr!(" 필터: {q}_", " Filter: {q}_"),
-                }
+                let head = match v.input_kind {
+                    ViewerInputKind::Search => " /",
+                    ViewerInputKind::Filter => t(" 필터: ", " Filter: "),
+                };
+                crate::ui::typing_foot(head, &q, "", w)
             }
             (None, Some(n)) => format!(" {n}"),
             (None, None) if v.ndjson.is_some() => {
@@ -1949,7 +1950,7 @@ mod en_tests {
             .join("\n");
         assert!(pretty_screen.contains("[JSON+]"), "{pretty_screen}");
         assert!(
-            pretty_screen.contains("level=error req_id_"),
+            pretty_screen.contains(&format!("level=error req_id{}", crate::ui::CARET)),
             "{pretty_screen}"
         );
         v.input = None;
