@@ -4,9 +4,11 @@
 
 use crate::dialog::clean;
 use crate::remote::SshTarget;
+use crate::spots::{self, Spot};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -403,6 +405,9 @@ impl FailBox {
                 tight = true;
             }
         }
+        // (the last space and the dot are not of the key)
+        let check_w = hint.trim_end_matches(" · ").width();
+        let close_x = hint.width();
         hint += close;
         if arrows > 0 {
             hint.push_str(if tight { " " } else { " · ↑↓/PgDn " });
@@ -446,6 +451,21 @@ impl FailBox {
             .style(base);
         let rect = crate::dialog::centered(area, width, height);
         crate::dialog::clear(frame, rect);
+        // what the last row says can be pressed
+        let of = spots::name_of((&f.title, &f.summary));
+        let last = |x: usize, width: usize, code| {
+            let at = Rect {
+                x: rect.x.saturating_add(1 + x as u16),
+                y: rect.bottom().saturating_sub(1),
+                width: width as u16,
+                height: 1,
+            };
+            spots::note(at.intersection(rect), Spot::Key { code, of });
+        };
+        if close_x > 1 {
+            last(1, check_w - 1, KeyCode::Char('c'));
+        }
+        last(close_x, close.width(), KeyCode::Enter);
         frame.render_widget(Paragraph::new(lines).block(block), rect);
         if !self.seen {
             self.seen = true;

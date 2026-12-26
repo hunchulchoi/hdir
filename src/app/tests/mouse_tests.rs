@@ -352,3 +352,19 @@ fn a_yes_or_no_question_is_answered_on_its_last_line() {
     click_on(&mut app, "N/Esc: No");
     assert!(app.dialog.is_none());
 }
+
+#[test]
+fn the_failure_box_is_closed_on_its_last_line() {
+    let (_t, mut app) = two_folders();
+    app.tell_failure(Failure::new("안 됨", "까닭", Vec::new()));
+    let (col, row) = find(&mut app, "Enter/Esc: 닫기");
+    assert!(!click(&mut app, col, row), "it has just come");
+    advance(500);
+    // its text is no button
+    let (text, line) = find(&mut app, "까닭");
+    assert!(!click(&mut app, text, line));
+    assert!(!app.fail_box.is_empty());
+    assert!(!click(&mut app, col - 1, row));
+    click(&mut app, col, row);
+    assert!(app.fail_box.is_empty());
+}
