@@ -17,6 +17,8 @@ const SLOW: u64 = 4000;
 struct Slow {
     inner: FakeTrash,
     answer: AtomicBool,
+    /// Answers one call with an error, and the next call waits again.
+    fail_next: AtomicBool,
     calls: AtomicUsize,
     /// Moved by the time a call is stopped: the Finder went on with these.
     goes_on: Mutex<Vec<PathBuf>>,
@@ -27,6 +29,7 @@ impl Slow {
         Arc::new(Slow {
             inner: FakeTrash::mac(),
             answer: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             goes_on: Mutex::default(),
         })
@@ -36,17 +39,21 @@ impl Slow {
         watch.asking(|| {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let start = Instant::now();
-            while !watch.cancelled() && !self.answer.load(Ordering::SeqCst) {
+            while !watch.is_cut() && !self.answer.load(Ordering::SeqCst) {
                 assert!(start.elapsed().as_secs() < 60, "never answered");
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-        if watch.cancelled() {
+        if watch.is_cut() {
             self.inner.delete(&self.goes_on.lock().unwrap());
             return Err(TrashError {
                 why: finder_cancelled_msg().into(),
                 last: true,
             });
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            self.answer.store(false, Ordering::SeqCst);
+            return Err("not both".to_string().into());
         }
         self.inner.delete(paths);
         Ok(())
@@ -426,7 +433,7 @@ fn a_cancel_of_a_move_waits_for_a_finder_that_is_not_slow_yet() {
     press(&mut app, KeyCode::Char('x'));
     assert!(app.job.as_ref().unwrap().cancelling);
     later(&mut app, SLOW - 601);
-    assert!(!app.job.as_ref().unwrap().handle.finder().cancelled());
+    assert!(!app.job.as_ref().unwrap().handle.finder().is_cut());
     trash.answer.store(true, Ordering::SeqCst);
     wait_for(&mut app, "the job ends", |a| a.job.is_none());
     assert!(!tmp.path().join("a.txt").exists());
@@ -449,4 +456,25 @@ fn hdir_ends_in_time_although_the_finder_does_not_answer() {
     let said = String::from_utf8(said).unwrap();
     assert!(!said.contains("아직 끝나지 않음"), "{said}");
     assert!(tmp.path().join("a.txt").exists());
+}
+
+/// HDIR-417: the one that is out may answer, and the next is not started.
+#[test]
+fn a_cancel_of_a_delete_lets_a_quick_call_answer_although_one_was_slow() {
+    let (tmp, mut app, trash) = silent();
+    later(&mut app, SLOW);
+    // the call for both answers late, and with an error: one by one now
+    trash.fail_next.store(true, Ordering::SeqCst);
+    trash.answer.store(true, Ordering::SeqCst);
+    wait_for(&mut app, "the next call", |_| {
+        trash.calls.load(Ordering::SeqCst) == 2
+    });
+    app.tick();
+    press(&mut app, KeyCode::Char('x'));
+    later(&mut app, SLOW - 1);
+    assert!(app.task.is_some(), "it was cut off");
+    trash.answer.store(true, Ordering::SeqCst);
+    done(&mut app);
+    assert_eq!(trash.calls.load(Ordering::SeqCst), 2, "started after it");
+    assert_eq!(left(&tmp), [false, true]);
 }

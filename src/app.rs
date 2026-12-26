@@ -7662,7 +7662,7 @@ impl App {
         while !job.handle.is_finished() {
             // (one that answers does so long before this)
             if start.elapsed() >= timeout / 2 {
-                job.handle.finder().cancel();
+                job.handle.finder().cut();
             }
             if start.elapsed() >= timeout {
                 let why = if kind == JobKind::Delete {

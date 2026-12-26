@@ -30,7 +30,8 @@ impl FinderWait {
         }
     }
 
-    /// Time the call that waits; true when what is said of it changed.
+    /// Time the call that waits, and end it once it is slow and cancelled;
+    /// true when what is said of it changed.
     fn tick(&mut self, now: Instant) -> bool {
         let call = self.watch.unanswered();
         if call != self.since.map(|(call, _)| call) {
@@ -40,18 +41,18 @@ impl FinderWait {
             .since
             .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SLOW);
         self.offered |= slow;
+        if slow && self.watch.cancelled() {
+            self.watch.cut();
+        }
         std::mem::replace(&mut self.slow, slow) != slow
     }
 
-    /// The same for work that can be stopped at any time: a stop gets to the
-    /// Finder too, but only to a call that has waited long. It nearly always
-    /// answers at once, and what it does when it is cut off is not known.
+    /// The same for work that has a stop of its own.
     pub(super) fn tick_stoppable(&mut self, now: Instant, stopping: bool) -> bool {
-        let changed = self.tick(now);
-        if self.slow && stopping {
+        if stopping {
             self.watch.cancel();
         }
-        changed
+        self.tick(now)
     }
 
     pub(super) fn is_slow(&self) -> bool {
@@ -155,9 +156,9 @@ mod tests {
         wait.tick_stoppable(start + SLOW, false);
         watch.asking(|| {
             wait.tick_stoppable(start + 2 * SLOW, true);
-            assert!(!watch.cancelled() && !wait.is_slow());
+            assert!(watch.cancelled() && !watch.is_cut());
             wait.tick_stoppable(start + 3 * SLOW, true);
-            assert!(watch.cancelled());
+            assert!(watch.is_cut());
         });
     }
 }

@@ -1988,7 +1988,7 @@ impl crate::trash::TrashBackend for Silent {
     ) -> Vec<(PathBuf, Result<(), String>)> {
         let start = std::time::Instant::now();
         watch.asking(|| {
-            while !watch.cancelled() {
+            while !watch.is_cut() {
                 assert!(start.elapsed().as_secs() < 60, "never cancelled");
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -2039,7 +2039,7 @@ fn a_discard_that_waits_for_the_finder_says_so_and_can_be_stopped() {
         super::git_pane::later(&mut app);
     }
     app.tick();
-    assert!(!finder(&app).unwrap().cancelled(), "it may answer yet");
+    assert!(!finder(&app).unwrap().is_cut(), "it may answer yet");
     super::git_pane::later(&mut app);
     app.tick();
     wait_for(&mut app, "the end", |a| a.git_write.job.is_none());
@@ -2080,7 +2080,7 @@ fn the_pane_tells_of_a_finder_that_does_not_answer() {
     super::git_pane::later(&mut app);
     app.tick();
     assert!(writing(&app).contains("Finder의 답을"), "{}", writing(&app));
-    finder(&app).unwrap().cancel();
+    finder(&app).unwrap().cut();
     wait_for(&mut app, "the end", |a| a.git_write.job.is_none());
 }
 
