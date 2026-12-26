@@ -1471,21 +1471,6 @@ fn found_lines(p: &Package, there: There, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// The end of `text` that fits in `width` cells: where the typing is.
-fn tail(text: &str, width: usize) -> &str {
-    let mut used = 0;
-    let start = text
-        .grapheme_indices(true)
-        .rev()
-        .take_while(|(_, g)| {
-            used += g.width();
-            used <= width
-        })
-        .last()
-        .map_or(text.len(), |(at, _)| at);
-    &text[start..]
-}
-
 /// Every field of a package.
 fn detail_lines(p: &Package, checked: bool, held_back: bool, width: usize) -> Vec<String> {
     let yes = |b: bool| {
@@ -1668,21 +1653,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if let Some(text) = &pane.prompt {
         let head = format!(" {}: ", t("검색", "Search"));
-        // the cursor mark, and the cell a cut would take
-        let room = w.saturating_sub(head.width() + 2);
-        let text = sanitize(text);
-        format!(
-            "{head}{}_ · Enter {} · Esc {}",
-            tail(&text, room),
-            t("검색", "search"),
-            t("취소", "cancel")
-        )
+        let keys = t(" · Enter 검색 · Esc 취소", " · Enter search · Esc cancel");
+        crate::ui::typing_foot(&head, &sanitize(text), keys, w)
     } else if pane.typing {
-        format!(
-            " /{}_ · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else {
         format!(" {hint}")

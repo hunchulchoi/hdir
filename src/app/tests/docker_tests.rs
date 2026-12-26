@@ -85,7 +85,7 @@ fn open_with(fake: &Arc<FakeDocker>) -> (TempDir, App) {
     (t, app)
 }
 
-fn env() -> (Arc<FakeDocker>, TempDir, App) {
+pub(super) fn env() -> (Arc<FakeDocker>, TempDir, App) {
     let fake = FakeDocker::listing(&sample());
     let (t, app) = open_with(&fake);
     (fake, t, app)

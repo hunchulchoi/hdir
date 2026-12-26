@@ -7,15 +7,15 @@ use super::*;
 use crate::drives::{Drive, Source};
 use crate::ssh_store::{Ran, Runner};
 
-struct Home {
+pub(super) struct Home {
     t: TempDir,
-    app: App,
+    pub(super) app: App,
     ssh: PathBuf,
     /// What the fake `ssh -G` was asked.
     asked: Arc<Mutex<Vec<String>>>,
 }
 
-fn home(config: &str) -> Home {
+pub(super) fn home(config: &str) -> Home {
     let (t, mut app) = fixture();
     let ssh = t.path().join(".ssh/config");
     fs::create_dir(t.path().join(".ssh")).unwrap();
@@ -67,7 +67,7 @@ fn keys(app: &mut App, s: &str) {
 
 /// Open the list and put the cursor on the row that starts with `row`.
 #[track_caller]
-fn on(app: &mut App, row: &str) {
+pub(super) fn on(app: &mut App, row: &str) {
     keys(app, "\\gd");
     until(app, |a| items(a).iter().any(|i| i.starts_with(row)));
     let at = items(app).iter().position(|i| i.starts_with(row)).unwrap();
@@ -90,7 +90,7 @@ fn actions(app: &mut App) -> Vec<String> {
 }
 
 #[track_caller]
-fn choose(app: &mut App, what: &str) {
+pub(super) fn choose(app: &mut App, what: &str) {
     let at = actions(app)
         .iter()
         .position(|i| i.contains(what))
@@ -102,7 +102,7 @@ fn choose(app: &mut App, what: &str) {
 }
 
 #[track_caller]
-fn form(app: &mut App) {
+pub(super) fn form(app: &mut App) {
     until(app, |a| a.server_ui.form.is_some());
 }
 

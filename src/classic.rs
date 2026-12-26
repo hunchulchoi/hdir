@@ -102,7 +102,9 @@ pub fn fit_tilde(s: &str, width: usize) -> String {
 /// controls and bidi overrides / isolates in ways the width count misses.
 /// Joiners (ZWJ, ZWNJ, ZWSP) are part of real names and stay.
 fn cell_unsafe(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || c == crate::ui::CARET
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `s` with [`cell_unsafe`] characters turned into `?`.

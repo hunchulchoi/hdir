@@ -812,11 +812,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut ServicesPane, theme: &Th
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
-        format!(
-            " /{}_ · Enter {} · Esc {}",
-            sanitize(&pane.filter),
-            t("확인", "ok"),
-            t("지우기", "clear")
+        crate::ui::typing_foot(
+            " /",
+            &sanitize(&pane.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
         )
     } else if let (Some(e), false) = (&pane.error, pane.rows.is_empty()) {
         // the list on screen is the one before the failure
@@ -1716,7 +1716,10 @@ mod tests {
             s.contains(crate::i18n::t("일치하는 항목 없음", "Nothing matches")),
             "{s}"
         );
-        assert!(s.contains("/zz_"), "the filter being typed: {s}");
+        assert!(
+            s.contains(&format!("/zz{}", crate::ui::CARET)),
+            "the filter being typed: {s}"
+        );
     }
 
     #[test]
