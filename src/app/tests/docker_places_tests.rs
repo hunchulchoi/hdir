@@ -310,8 +310,68 @@ fn the_menu_has_it_and_hangul_does_not() {
     assert_eq!(folder(&e.app), "adir");
 }
 
-/// A server whose docker knows /srv/shop.
-fn server() -> Arc<FakeCmd> {
+#[test]
+fn esc_gives_the_question_up_and_leaves_the_window() {
+    let mut e = env();
+    // (the answer is never taken: nothing ticks here)
+    e.answers(&answer(&e.path("adir"), "", &[]));
+    press(&mut e.app, KeyCode::Char('o'));
+    assert!(asking(&e.app));
+    press(&mut e.app, KeyCode::Esc);
+    assert!(!asking(&e.app));
+    assert_eq!(e.app.tool_window(), Some(Kind::Docker));
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.docker.is_none());
+}
+
+/// The lookup has answered, and a key comes before the answer is taken: it
+/// was pressed for the window, not for the files.
+#[test]
+fn a_key_before_the_lookup_is_taken_is_the_windows() {
+    let mut e = env();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = e.tmp.path().join("adir");
+    let found = crate::goto::Landing::Dir(dir);
+    tx.send(BgResult::LocalGoto(Ok(found))).unwrap();
+    let kind = BgKind::LocalGoto {
+        panel: 0,
+        spot: e.app.spot(0),
+    };
+    e.app.task = Some(BgTask { rx, kind });
+    e.app.docker_goes = true;
+    press(&mut e.app, KeyCode::Char('q'));
+    assert!(e.app.docker.is_none(), "it closed the window");
+    assert!(e.app.running && e.app.dialog.is_none(), "not hdir");
+    arrived(&mut e.app);
+    assert_ne!(folder(&e.app), "adir");
+}
+
+#[test]
+fn from_a_server_a_local_place_is_this_computers() {
+    for entry in ["adir", "adir/in.txt"] {
+        let mut e = env();
+        fs::write(e.tmp.path().join("adir/in.txt"), "x").unwrap();
+        // the same path, there
+        let there = fs::canonicalize(e.tmp.path().join("adir")).unwrap();
+        e.app.panels[0].location = Location::Remote(session(FakeCmd::new(|_| ok(""))));
+        e.app.panels[0].cwd = crate::platform::exact(&there);
+        e.answers(&answer(&e.path(entry), "", &[]));
+        e.ask();
+        arrived(&mut e.app);
+        assert!(matches!(e.app.panels[0].location, Location::Local));
+        assert_eq!(folder(&e.app), "adir");
+        let names: Vec<_> = e.app.panels[0].entries.iter().map(|f| &f.name).collect();
+        assert!(names.iter().any(|n| *n == "in.txt"), "{names:?}");
+        if entry != "adir" {
+            assert_eq!(under_cursor(&e.app).as_deref(), Some("in.txt"));
+        }
+        assert_eq!(e.app.tool_window(), None);
+        assert!(e.app.prev_dirs[0].is_none());
+    }
+}
+
+/// A server whose docker knows /srv/shop; `find` is what its folder lists.
+fn server(find: impl Fn() -> CmdOutput + Send + Sync + 'static) -> Arc<FakeCmd> {
     let list = stack();
     FakeCmd::new(move |a| {
         let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
@@ -319,7 +379,9 @@ fn server() -> Arc<FakeCmd> {
             ok(&list)
         } else if cmd.contains("'inspect'") {
             ok(&answer("/srv/shop", "", &[]))
-        } else if cmd.contains("cd -- '/srv/shop'") && !cmd.contains("find .") {
+        } else if cmd.contains("cd -- '/srv/shop'") && cmd.contains("find .") {
+            find()
+        } else if cmd.contains("cd -- '/srv/shop'") {
             ok("/srv/shop\0")
         } else {
             ok("")
@@ -327,10 +389,9 @@ fn server() -> Arc<FakeCmd> {
     })
 }
 
-#[test]
-fn on_a_server_the_panel_goes_there_over_the_session_of_the_window() {
-    let cmd = server();
-    let sess = session(Arc::clone(&cmd));
+/// The window about that server, beside a panel on it.
+fn on_server(cmd: Arc<FakeCmd>) -> (TempDir, App, Arc<crate::session::RemoteSession>) {
+    let sess = session(cmd);
     let (t, mut app, _f) = fixture_trash();
     app.panels[0].location = Location::Remote(Arc::clone(&sess));
     app.panels[0].cwd = PathBuf::from("/srv");
@@ -339,6 +400,12 @@ fn on_a_server_the_panel_goes_there_over_the_session_of_the_window() {
         a.docker.as_ref().is_some_and(|p| !p.loading())
     });
     screen(&mut app, 120, 30);
+    (t, app, sess)
+}
+
+#[test]
+fn on_a_server_the_panel_goes_there_over_the_session_of_the_window() {
+    let (t, mut app, sess) = on_server(server(|| ok("")));
     let go = |app: &mut App| {
         press(app, KeyCode::Char('o'));
         answered(app);
@@ -355,4 +422,45 @@ fn on_a_server_the_panel_goes_there_over_the_session_of_the_window() {
     app.panels[0].location = Location::Local;
     app.panels[0].cwd = t.path().to_path_buf();
     go(&mut app);
+    assert_eq!(app.local_cwds[0].as_deref(), Some(t.path()));
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_leaves_the_panel_where_it_is() {
+    let (t, mut app, _s) = on_server(server(|| fail(1, "find: Permission denied\n")));
+    app.panels[0].location = Location::Local;
+    app.panels[0].cwd = t.path().to_path_buf();
+    press(&mut app, KeyCode::Char('o'));
+    answered(&mut app);
+    arrived(&mut app);
+    assert!(matches!(app.panels[0].location, Location::Local));
+    assert_eq!(app.panels[0].cwd, t.path());
+    assert!(
+        status(&app).contains("Permission denied"),
+        "{}",
+        status(&app)
+    );
+    assert_eq!(app.tool_window(), Some(Kind::Docker));
+}
+
+/// The folder takes long to list and the user goes on in the window: what
+/// they opened there is not closed under them.
+#[test]
+fn a_key_while_the_folder_is_read_keeps_the_window() {
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (_t, mut app, _s) = on_server(server(move || {
+        let _ = gate.lock().unwrap().recv();
+        ok("")
+    }));
+    screen(&mut app, 60, 24); // over the panels
+    press(&mut app, KeyCode::Char('o'));
+    answered(&mut app);
+    wait_for(&mut app, "the load", |a| a.panels[0].loading.is_some());
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.dialog.is_some());
+    drop(open);
+    arrived(&mut app);
+    assert_eq!(app.panels[0].cwd, Path::new("/srv/shop"));
+    assert!(app.docker.is_some() && app.dialog.is_some());
 }

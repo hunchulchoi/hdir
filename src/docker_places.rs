@@ -4,6 +4,8 @@
 //! Only these are asked for: all that `docker inspect` knows has the values
 //! of the environment, passwords among them.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::docker::valid_id;
@@ -15,6 +17,8 @@ const FORMAT: &str = concat!(
     "{{json (index .Config.Labels \"com.docker.compose.project.environment_file\")}} ",
     "{{json .Mounts}}"
 );
+/// More places than these are not listed.
+const MOST: usize = 200;
 /// A longer path is no path. (A cut one would be another.)
 const MAX_PATH: usize = 4096;
 
@@ -56,6 +60,7 @@ pub fn inspect_args(ids: &[String]) -> Result<Vec<String>, String> {
 pub fn parse_places(out: &[u8]) -> (Vec<Place>, usize) {
     let text = String::from_utf8_lossy(out);
     let mut places: Vec<Place> = Vec::new();
+    let mut seen = HashSet::new();
     let mut unread = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let values: Result<Vec<Value>, _> = serde_json::Deserializer::from_str(line)
@@ -68,7 +73,7 @@ pub fn parse_places(out: &[u8]) -> (Vec<Place>, usize) {
                 let mut add = |what, path: String| {
                     let odd = path.is_empty() || path.len() > MAX_PATH || path.contains('\0');
                     // (one folder may be the project's and mounted as well)
-                    if !odd && !places.iter().any(|p| p.path == path) {
+                    if !odd && places.len() < MOST && seen.insert(path.clone()) {
                         places.push(Place { what, path });
                     }
                 };
@@ -240,6 +245,12 @@ mod tests {
         assert_eq!(project(&long, "/a\0b", ""), []);
         let (places, unread) = parse_places(b"WARNING: x\n\"/s\" \"\" \"\" []\n\"/t\" \"\"\n");
         assert_eq!((places.len(), unread), (1, 2));
+    }
+
+    #[test]
+    fn a_label_cannot_fill_the_list() {
+        let many: Vec<_> = (0..2000).map(|i| format!("/s/{i}")).collect();
+        assert_eq!(configs("", &many.join(",")).len(), MOST);
     }
 
     #[test]

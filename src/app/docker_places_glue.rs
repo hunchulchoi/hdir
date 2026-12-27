@@ -9,6 +9,11 @@ use crate::i18n::t;
 use crate::toolwin::Kind;
 
 impl App {
+    /// Something `o` asked for is still on its way.
+    pub(super) fn docker_place_waits(&self) -> bool {
+        self.docker_goes || (self.docker.as_ref()).is_some_and(DockerPane::places_asked)
+    }
+
     /// The answer to `o`; true when something changed. (Any key gave the
     /// question up: see [`App::cancel_cd_on_input`].)
     pub(super) fn tick_docker_places(&mut self) -> bool {
@@ -17,7 +22,7 @@ impl App {
         };
         self.status = None;
         // something else has come up since (a job that ended asks)
-        if !self.docker_takes_keys() || self.dialog.is_some() || self.menu.is_some() {
+        if !self.docker_takes_keys() || !self.tool_has_the_keys() || self.menu.is_some() {
             return true;
         }
         let clean = crate::compare_view::sanitize;
@@ -80,24 +85,34 @@ impl App {
         self.docker_goes = true;
         if let Some(session) = transport.session() {
             self.spawn_remote_goto(session, PathBuf::from("/"), vec![path.into()], false);
-            return;
+        } else {
+            let path = PathBuf::from(path);
+            self.spawn_local_goto(move || {
+                let found = match crate::goto::land(&path, &path) {
+                    // (its folder alone is not what was asked for)
+                    Ok(crate::goto::Landing::Missing { err, .. }) => Err(err),
+                    found => found,
+                };
+                found.map_err(|why| crate::compare_view::sanitize(&why))
+            });
         }
-        let path = PathBuf::from(path);
-        self.spawn_local_goto(move || match crate::goto::land(&path, &path)? {
-            // (its folder alone is not what was asked for)
-            crate::goto::Landing::Missing { err, .. } => Err(err),
-            there => Ok(there),
-        });
+        // refused, or answered already
+        self.docker_goes &= self.goto_waits();
     }
 
     /// The panel found the place. The files get the keys once it is listed,
     /// or now when the panel is there already; `before`: its load until then.
     pub(super) fn docker_went(&mut self, idx: usize, before: Option<u64>) {
-        self.trash_views[idx] = None;
         let load = self.panels[idx].loading.as_ref().map(|r| r.id);
         match load.filter(|_| load != before) {
-            Some(id) => self.window_jump = Some((Kind::Docker, id)),
-            None => self.tool_hands_over(Kind::Docker, idx),
+            Some(id) => {
+                self.trash_views[idx] = None;
+                self.window_jump = Some((Kind::Docker, id));
+            }
+            None => {
+                self.tool_hands_over(Kind::Docker, idx);
+                self.close_trash_view(idx);
+            }
         }
     }
 }

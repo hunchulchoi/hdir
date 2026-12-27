@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::goto::Landing;
+use crate::toolwin::Kind;
 use std::sync::mpsc::RecvTimeoutError;
 
 /// An ssh connection on its way: what its panel was like when asked for. It
@@ -171,7 +172,10 @@ impl App {
     /// first. True when one was given up.
     pub(super) fn cancel_cd_on_input(&mut self) -> bool {
         self.tick_cd();
-        if self.goto_waits() {
+        // (what the Docker window asked for takes the keys along: this one
+        // was pressed for the window)
+        self.window_jump.take_if(|(kind, _)| *kind == Kind::Docker);
+        if self.goto_waits() && !self.docker_goes {
             self.tick_task();
         }
         if self.pair_wanted.is_some() {
@@ -488,8 +492,23 @@ impl App {
         }
         let there = matches!(res, Ok(Landing::Dir(_) | Landing::Entry { .. }));
         let before = self.panels[idx].loading.as_ref().map(|r| r.id);
+        // (Ctrl+G on a server's panel looks there: only the Docker window of
+        // this computer brings one back)
+        let away = docker && self.panels[idx].location.is_remote();
         match res {
             Err(e) => self.status = Some(e),
+            Ok(Landing::Dir(dir)) if away => {
+                self.change_computer(idx, Location::Local, dir, None);
+            }
+            Ok(Landing::Entry { dir, name, hidden }) if away => {
+                let note = self.show_hidden_for(idx, hidden, &name.to_string_lossy());
+                self.change_computer(idx, Location::Local, dir, Some(name));
+                self.report_missing = Some(idx);
+                if note.is_some() {
+                    self.mark_hidden_load(idx);
+                }
+                self.status = note;
+            }
             Ok(Landing::Dir(dir)) => {
                 let p = &self.panels[idx];
                 // (already there: the selection and the cursor stay)
@@ -597,7 +616,11 @@ impl App {
                 return;
             }
             Err(e) => {
-                self.status = Some(e);
+                self.status = Some(if docker {
+                    crate::compare_view::sanitize(&e)
+                } else {
+                    e
+                });
                 return;
             }
         };
@@ -630,8 +653,8 @@ impl App {
             let req = self.panels[panel].begin_change_dir(id, g.dir, focus, LoadKind::Enter);
             self.dispatch(panel, req);
         } else {
-            self.stop_connecting(panel);
-            self.panel_to_server(panel, Arc::clone(session), g.dir, focus);
+            let to = Location::Remote(Arc::clone(session));
+            self.change_computer(panel, to, g.dir, focus);
         }
         if docker {
             self.docker_went(panel, before);

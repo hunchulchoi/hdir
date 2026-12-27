@@ -391,28 +391,32 @@ impl App {
     }
 
     pub(super) fn attach_remote(&mut self, idx: usize, est: Established) {
-        self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
-        self.active = idx;
-        self.panel_to_server(idx, est.session, est.start, None);
-    }
-
-    /// Panel `idx` leaves for the folder `dir` of a server, the cursor on
-    /// `focus`.
-    pub(super) fn panel_to_server(
-        &mut self,
-        idx: usize,
-        session: Arc<RemoteSession>,
-        dir: PathBuf,
-        focus: Option<OsString>,
-    ) {
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
         self.trash_views[idx] = None;
         self.prev_dirs[idx] = None;
         self.invalidate_probe();
-        self.panels[idx].set_location(Location::Remote(session), dir);
-        self.reload_panel(idx, focus);
+        self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
+        self.panels[idx].set_location(Location::Remote(est.session), est.start);
+        self.active = idx;
+        self.reload_panel(idx, None);
+    }
+
+    /// Panel `idx` goes to `dir` of another computer than it shows, the
+    /// cursor on `focus`. It stays where it is until that folder is read.
+    pub(super) fn change_computer(
+        &mut self,
+        idx: usize,
+        to: Location,
+        dir: PathBuf,
+        focus: Option<OsString>,
+    ) {
+        self.stop_connecting(idx);
+        self.invalidate_probe();
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir_in(id, dir, focus, LoadKind::Enter, Some(to));
+        self.dispatch(idx, req);
     }
 
     /// Reload every panel showing a remote location (after a reconnect). A

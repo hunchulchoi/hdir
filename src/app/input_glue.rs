@@ -95,11 +95,16 @@ impl App {
                 self.drop_esc_hint();
             }
         }
+        let docker = self.docker_place_waits();
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
             && !matches!(key.code, KeyCode::Modifier(_))
             && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
+        // (Esc for the question of `o` is not for its window too)
+        if cancelled && docker && key.code == KeyCode::Esc {
+            return;
+        }
         self.handle_user_key(key);
         self.git_question_waits();
         self.keep_tool_size();
