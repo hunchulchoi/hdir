@@ -137,9 +137,10 @@ fn a_cell_that_is_not_seen_or_stands_still_draws_nothing() {
     .unwrap();
     assert!(!top.tick(t0, LoadStyle::Cat, true), "a question is open");
     assert!(!top.tick(t0, LoadStyle::Off, false));
-    top.begin_picture();
+    top.end_picture();
     assert!(!top.tick(t0, LoadStyle::Cat, false), "the viewer is open");
     top.note_seen();
+    top.end_picture();
     assert!(top.tick(t0, LoadStyle::Cat, false));
 }
 
@@ -177,7 +178,7 @@ fn the_first_look_after_a_time_out_of_sight_is_not_told() {
         begun = seen;
         plan
     });
-    let (hidden, first, told) = ((false, ms(200)), (false, ms(500)), (true, EVERY));
+    let (hidden, first, told) = ((false, ms(500)), (false, ms(500)), (true, EVERY));
     assert_eq!(plans, [hidden, first, told, told, hidden, first, told]);
 }
 

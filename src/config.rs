@@ -117,6 +117,8 @@ pub struct Config {
     /// `true` (default) or `false`: keep a record of failures; see
     /// [`crate::failure_log`]. Read like `confirm_quit`.
     pub failure_log: Option<toml::Value>,
+    /// Ask nothing of the internet; see [`resolve_offline_mode`].
+    pub offline_mode: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -776,6 +778,14 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
                     "config: [update] interval_hours must be an integer of at least 1, ignored"
                 )),
             },
+            "notify" => match val.as_str() {
+                Some("window") => out.notify = crate::update::Notify::Window,
+                Some("status") => out.notify = crate::update::Notify::Status,
+                _ => warnings.push(crate::tr!(
+                    "config: [update] notify는 \"window\" 또는 \"status\"여야 함, 무시",
+                    "config: [update] notify must be \"window\" or \"status\", ignored"
+                )),
+            },
             other => warnings.push(crate::tr!(
                 "config: [update]의 알 수 없는 키 '{other}' 무시",
                 "config: ignoring unknown [update] key '{other}'"
@@ -836,6 +846,9 @@ pub struct Settings {
     pub panel_shell_lines: usize,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
+    /// The `offline_mode` setting (default off): this computer has no
+    /// internet, or must not ask it anything. Its own network is used.
+    pub offline: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
     /// The `hangul_notice` setting: say that the Korean input source is on
@@ -947,6 +960,68 @@ fn failure_log_in_broken(dir: &Path) -> bool {
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
         .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
+}
+
+/// The text of a file that need not be UTF-8: UTF-16 where it says so, as
+/// Windows PowerShell writes what is sent to a file, or else with what cannot
+/// be read replaced (a comment in another encoding spoils the file, not the
+/// lines in plain letters).
+fn any_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let unit: fn([u8; 2]) -> u16 = match bytes {
+        [0xFF, 0xFE, ..] => u16::from_le_bytes,
+        [0xFE, 0xFF, ..] => u16::from_be_bytes,
+        _ => return String::from_utf8_lossy(bytes),
+    };
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| unit(*b)).collect();
+    String::from_utf16_lossy(&units).into()
+}
+
+/// `offline_mode` of a config that could not be taken whole, or not even be
+/// parsed: on where a line of it may mean so. `None`: it cannot be read.
+pub(crate) fn offline_in_broken(dir: &Path) -> Option<bool> {
+    let path = config_file(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if no_file(&path, &e) => return Some(false),
+        Err(_) => return None,
+    };
+    let text = any_text(&bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    // (UTF-16 that does not say so, or no text at all)
+    if text.contains('\0') {
+        return Some(true);
+    }
+    if let Ok(table) = toml::from_str::<toml::Table>(text) {
+        let on = resolve_offline_mode(table.get("offline_mode"));
+        return Some(on.unwrap_or(true));
+    }
+    let on = text
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("offline_mode"))
+        .filter_map(|l| l.trim_start().strip_prefix('='))
+        .any(|value| !value.trim_start().starts_with("false"));
+    Some(on)
+}
+
+/// Why nothing is asked of the internet, `what` being left undone.
+pub(crate) fn offline_msg(what: &str) -> String {
+    crate::tr!(
+        "오프라인 모드(offline_mode)라 {what}",
+        "Offline mode (offline_mode): {what}"
+    )
+}
+
+/// The `offline_mode` value: absent means off. Whoever wrote it wants nothing
+/// to go out, so anything but a boolean is a warning (the `Err`) and on.
+fn resolve_offline_mode(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(crate::tr!(
+            "config: offline_mode는 true 또는 false여야 함, true로 봄",
+            "config: offline_mode must be true or false, taken as true"
+        )),
+    }
 }
 
 /// The `failure_log` value, read like `confirm_quit`.
@@ -1105,6 +1180,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         warnings.push(w);
         crate::shellpane::screen::SCROLLBACK
     });
+    let mut offline = match resolve_offline_mode(config.offline_mode.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1181,6 +1263,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     update.check &= !broken;
     if broken {
         failure_log = dir.is_some_and(failure_log_in_broken);
+        offline = dir.is_some_and(|d| offline_in_broken(d).unwrap_or(true));
     }
     warnings.extend(w);
     Settings {
@@ -1203,6 +1286,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         panel_shell,
         panel_shell_lines,
         failure_log,
+        offline,
         splash,
         hangul_notice,
         log_colors,
@@ -2087,6 +2171,81 @@ cmd = "x {}"
             let s = load_settings(Some(tmp.path()));
             assert!(!s.warnings.is_empty(), "{text}");
             assert_eq!(s.failure_log, on, "{text}");
+        }
+    }
+
+    /// Read wrongly, it must not send anything out of a closed network.
+    #[test]
+    fn offline_mode_is_off_until_set_and_a_doubtful_one_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!load_settings(None).offline);
+        assert!(!load_settings(Some(tmp.path())).offline);
+        for (text, on, warns) in [
+            ("offline_mode = true\n", true, false),
+            ("offline_mode = false\n", false, false),
+            ("offline_mode = \"yes\"\n", true, true),
+            ("offline_mode = 1\n", true, true),
+            // a wrong type elsewhere: the whole file is not taken
+            ("lang = 3\noffline_mode = true\n", true, true),
+            ("lang = 3\noffline_mode = \"on\"\n", true, true),
+            ("lang = 3\noffline_mode = false\n", false, true),
+            ("lang = 3\n", false, true),
+            // no TOML at all
+            ("offline_mode = true\n]", true, true),
+            ("  offline_mode=true # here\n[ui\n", true, true),
+            ("offline_mode = false\n]", false, true),
+            ("# offline_mode = true\n]", false, true),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.offline, on, "{text}");
+            assert_eq!(!s.warnings.is_empty(), warns, "{text}: {:?}", s.warnings);
+        }
+        // a Korean comment as an old editor saves it (CP949)
+        for (line, on) in [
+            ("offline_mode = true", true),
+            ("offline_mode = false", false),
+        ] {
+            let mut bytes = b"# \xc6\xf3\xbc\xe2\xb8\xc1\n".to_vec();
+            bytes.extend_from_slice(line.as_bytes());
+            std::fs::write(tmp.path().join("config.toml"), bytes).unwrap();
+            assert_eq!(load_settings(Some(tmp.path())).offline, on, "{line}");
+        }
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "\u{FEFF}offline_mode = true\n]",
+        )
+        .unwrap();
+        assert!(load_settings(Some(tmp.path())).offline);
+        // UTF-16, as `'offline_mode = true' > config.toml` writes in Windows
+        // PowerShell
+        for (line, on) in [
+            ("offline_mode = true\r\n", true),
+            ("lang = \"ko\"\r\n", false),
+        ] {
+            let units = || "\u{FEFF}".encode_utf16().chain(line.encode_utf16());
+            let le: Vec<u8> = units().flat_map(u16::to_le_bytes).collect();
+            let be: Vec<u8> = units().flat_map(u16::to_be_bytes).collect();
+            for bytes in [le, be] {
+                std::fs::write(tmp.path().join("config.toml"), bytes).unwrap();
+                assert_eq!(load_settings(Some(tmp.path())).offline, on, "{line}");
+            }
+            // without the mark it is not looked into
+            let bare: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            std::fs::write(tmp.path().join("config.toml"), bare).unwrap();
+            assert!(load_settings(Some(tmp.path())).offline, "{line}");
+        }
+        // it is there and cannot be read (a folder: no rights are needed)
+        std::fs::remove_file(tmp.path().join("config.toml")).unwrap();
+        std::fs::create_dir(tmp.path().join("config.toml")).unwrap();
+        assert!(load_settings(Some(tmp.path())).offline);
+        // a link to where nothing is, such as a drive that is not there
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(tmp.path().join("config.toml")).unwrap();
+            let gone = tmp.path().join("gone").join("config.toml");
+            std::os::unix::fs::symlink(gone, tmp.path().join("config.toml")).unwrap();
+            assert!(load_settings(Some(tmp.path())).offline);
         }
     }
 
@@ -3018,16 +3177,21 @@ update_zoxide = false
         let default = crate::update::UpdateConfig {
             check: true,
             interval_hours: 6,
+            notify: crate::update::Notify::Window,
         };
         assert_eq!(read(""), (default, Vec::new()));
         let (c, w) = read("[update]\ncheck = false\ninterval_hours = 1\n");
         assert_eq!((c.check, c.interval_hours, w.len()), (false, 1, 0));
+        let (c, w) = read("[update]\nnotify = \"status\"\n");
+        assert_eq!((c.notify, w.len()), (crate::update::Notify::Status, 0));
         for bad in [
             "update = 1",
             "[update]\ncheck = \"no\"",
             "[update]\ninterval_hours = 0",
             "[update]\ninterval_hours = -3",
             "[update]\ninterval_hours = 1.5",
+            "[update]\nnotify = \"modal\"",
+            "[update]\nnotify = false",
             "[update]\nchek = false",
         ] {
             let (c, w) = read(bad);

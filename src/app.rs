@@ -238,6 +238,9 @@ pub enum PendingAction {
     },
     /// Run the commands that install a newer hdir.
     Update(update_glue::UpdateJob),
+    /// The window that tells of a new version by itself: the commands (none
+    /// where they cannot run from here), later, or never.
+    NewVersion(update_glue::NewVersion),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// Alt+F5: archive destination path input.
@@ -1546,8 +1549,9 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
-    /// A reload of a config that can not be read or parsed.
-    SettingsKept(config::Unread),
+    /// A reload of a config that can not be read or parsed, and whether it
+    /// may turn the offline mode on.
+    SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.

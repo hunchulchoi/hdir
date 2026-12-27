@@ -87,7 +87,17 @@ cargo build --release         # target/release/hdir
 
 hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, winget으로 설치했으면 GitHub의 winget 패키지 목록(`https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir`), Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`, `update-check-winget`).
 
-새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽 끝의 버전 표시 `v<버전>` 옆에 자리가 있을 때, 자리가 좁으면 `↑<새 버전>`만 먼저 남기고 상태 글자는 자르지 않음; 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. 작업 중(위 "작업 중 종료"의 대상)에는 업데이트할 수 없고 남은 작업을 보여 주는 창이 열립니다. 질문에 답할 때와 명령을 실행하기 직전에도 다시 확인합니다(`↑` 표시는 그대로). **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널(창 버전은 작업 상자)에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 프로그램의 `--version`(Homebrew는 `bin/hdir`나 `bin/hdir-gui` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
+새 버전이 있으면 가운데 창으로 알립니다. 창에는 버전, 실행할 명령, 바뀐 점의 주소와 단추가 있습니다.
+
+| 단추 | 하는 일 |
+|---|---|
+| 업데이트(`u`) | 보여 준 명령을 실행합니다. 여기서 실행할 수 없는 설치 방법이면(아래 표) 이 단추 없이 방법만 보여 줍니다. |
+| 나중에(`l`, Esc) | 하루 뒤에 다시 알립니다. 처음에 골라져 있어, 다른 데 쓰려던 Enter로 설치되지 않습니다. |
+| 이 버전 건너뛰기(`s`) | 그 버전은 다시 알리지 않습니다. 더 새 버전이 나오면 알립니다. |
+
+창은 2초 동안 키나 마우스를 쓰지 않았고, 다른 창·입력·작업이 없을 때만 뜹니다. 뜨는 순간 치고 있던 글자나 붙여넣은 글자는 답으로 받지 않습니다. hdir을 여러 개 켜 두었으면 그중 하나에서만 뜹니다. 답은 캐시 폴더의 `update-quiet-*` 파일에 남아 껐다 켜도, 같은 방법으로 설치한 다른 hdir에서도 지킵니다(캐시 폴더에 쓸 수 없으면 켤 때마다, hdir마다 알립니다). 창 대신 상태 줄에 한 번만 알리게 하려면 `[update]`에 `notify = "status"`를 넣으세요.
+
+어느 쪽이든 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽 끝의 버전 표시 `v<버전>` 옆에 자리가 있을 때, 자리가 좁으면 `↑<새 버전>`만 먼저 남기고 상태 글자는 자르지 않음; 개발 모드는 제목 줄의 버전 옆). 저절로 설치하지는 않습니다. 작업 중(위 "작업 중 종료"의 대상)에는 업데이트할 수 없고 남은 작업을 보여 주는 창이 열립니다. 질문에 답할 때와 명령을 실행하기 직전에도 다시 확인합니다(`↑` 표시는 그대로). **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널(창 버전은 작업 상자)에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 프로그램의 `--version`(Homebrew는 `bin/hdir`나 `bin/hdir-gui` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
 
 | 설치 방법 (실행 파일로 판단) | 실행하는 명령 |
 |---|---|
@@ -102,7 +112,7 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창에서는 [창 안의 작업 상자](#창에서-프로그램-쓰기)에서 실행합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다).
 
-hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), or for winget installs from GitHub's list of the package in winget-pkgs, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal (in `hdir-gui`, in a [box in the window](#창에서-프로그램-쓰기)). A package manager that does not have the new version yet also succeeds, so hdir then asks the installed program for its `--version` (through the `bin/hdir` or `bin/hdir-gui` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` or winget install is only shown the command, because a running exe cannot be replaced: close every hdir first (and every hdir-gui window, which winget always installs, and a `cargo` install has when built with it). Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
+hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, for Homebrew installs from the tap's formula (`hdir` or `hdir-gui`, whichever is running), or for winget installs from GitHub's list of the package in winget-pkgs, with the system's `curl`, over https only, sending no identifier, version or system data (GitHub sees the IP address, as with any request). Failures are silent and tried again after 15 minutes. A newer version is told in a window with the versions, the exact commands, the address of what is new and these buttons: **Update** (`u`; not there where the commands cannot run from hdir), **Later** (`l` or Esc, chosen at first so that an Enter meant for something else installs nothing: told again after a day) and **Skip this version** (`s`: only a newer one is told). It comes only after 2 seconds without a key or the mouse, when no other window, input or job is in its way; what is being typed or pasted at that moment is no answer; of several hdir that run, one tells it. The answer is kept in the cache folder (`update-quiet-*`) for the next start and every other hdir of the same installation (where that folder cannot be written, every start and every hdir tells it). `notify = "status"` under `[update]` tells it once on the status line instead. Either way `↑version` marks it, and nothing is installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal (in `hdir-gui`, in a [box in the window](#창에서-프로그램-쓰기)). A package manager that does not have the new version yet also succeeds, so hdir then asks the installed program for its `--version` (through the `bin/hdir` or `bin/hdir-gui` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` or winget install is only shown the command, because a running exe cannot be replaced: close every hdir first (and every hdir-gui window, which winget always installs, and a `cargo` install has when built with it). Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
 
 ### 설치 스크립트
 
@@ -1234,6 +1244,9 @@ job_window = true
 # 패널 셸이 남겨 두는 지난 출력의 줄 수: 0~10000, 기본 2000
 # panel_shell_lines = 5000
 
+# 오프라인 모드(폐쇄망): true면 인터넷에 아무것도 묻지 않음. 사내 네트워크는 그대로 씀. 기본 false
+offline_mode = false
+
 # 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
 failure_log = true
 
@@ -1252,10 +1265,12 @@ hangul_notice = true
 # 닫았다가 다시 열 때 마지막 위치로: "gui"(기본, hdir-gui 창만), true(터미널의 오른쪽 패널도), false(안 함)
 restore = "gui"
 
-# 새 버전 확인: check = true(기본), interval_hours = 6(1 이상)
+# 새 버전 확인: check = true(기본), interval_hours = 6(1 이상),
+# notify = "window"(기본, 가운데 창) 또는 "status"(상태 줄에 한 번)
 [update]
 check = true
 interval_hours = 6
+notify = "window"
 
 # 터미널 키 보고(Alt/Ctrl을 누르고 있으면 키 목록): "auto"(기본, kitty·WezTerm·Ghostty·foot에서만),
 # true(어떤 터미널이든 물어 보고 켬), false(끔)
@@ -1406,6 +1421,26 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### 오프라인 모드 (폐쇄망)
+
+인터넷이 없거나 나가면 안 되는 곳에서는 `config.toml`의 맨 위(표 `[...]`보다 앞)에 `offline_mode = true`를 적으세요. 상태 줄의 버전 옆에 `오프라인`이 나옵니다.
+
+- **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 패키지 창(winget은 Microsoft 서버에만 물음), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
+- **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러). brew의 목록은 이 컴퓨터에 있는 자료로 읽습니다. 그 자료가 아직 없으면 brew가 받으러 가니, 사내 미러를 환경 변수 `HOMEBREW_API_DOMAIN`에 적어 두세요.
+- hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, 외부 미리보기(`[[preview]]`), 패키지 창에서 확인한 뒤 실행하는 `brew upgrade` 같은 명령은 각자의 설정대로 나갑니다.
+- 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다(다시 읽을 때도). 시작할 때 파일이 있는데 읽을 수 없으면 켠 것으로 봅니다.
+- 설정을 다시 읽으면 바로 바뀝니다. 그때 돌던 새 버전 확인과 취약점 확인은 끝내고, 떠 있던 업데이트 질문과 winget 창은 닫습니다.
+
+### Offline mode (closed networks)
+
+Where there is no internet, or nothing may go out, write `offline_mode = true` at the top of `config.toml`, before any `[table]`. The status row then says `offline` beside the version.
+
+- **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); the packages window on Windows (winget only asks Microsoft's servers); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
+- **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own). brew reads its list from the data on this computer; without any yet brew goes to fetch it, so set the environment variable `HOMEBREW_API_DOMAIN` to a mirror of your own.
+- It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, preview commands (`[[preview]]`), and those of the packages window that it asks about first, such as `brew upgrade`, go where they are set up to.
+- It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed, also in a reload. A file that is there but cannot be read at the start counts as on.
+- Reloading the config changes it at once: a check for a new version or for vulnerabilities that is under way is ended, and an open question about an update and the window of winget are closed.
 
 ### 맨 윗줄의 CPU·메모리 사용량
 
