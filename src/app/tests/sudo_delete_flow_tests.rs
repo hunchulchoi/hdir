@@ -281,8 +281,9 @@ fn what_failed_is_read_before_the_question() {
     assert!(says(&mut app, &["a", "b"], &|_| {}));
     let more = |r: &mut OpReport| r.warnings.push("c: another reason".into());
     assert!(!says(&mut app, &["a"], &more));
+    // (a folder that began to go is said in the question)
     let partly = |r: &mut OpReport| r.denied.as_mut().unwrap().partly = true;
-    assert!(!says(&mut app, &["a"], &partly));
+    assert!(says(&mut app, &["a"], &partly));
     assert!(!says(&mut app, &["1", "2", "3", "4", "5", "6"], &|_| {}));
 
     // with a window about the failure the question waits until it is closed

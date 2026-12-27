@@ -103,16 +103,15 @@ impl App {
         None
     }
 
-    /// The question that waits says all there is to say about this delete:
-    /// nothing failed but what it names, and no folder began to go. A window
-    /// about the failure would only stand in its way.
+    /// The question that waits says what there is to say about this delete:
+    /// nothing failed but what it names. A window about the failure would
+    /// only stand in its way (what inside a folder stopped it is in the log).
     pub(super) fn sudo_question_tells(&self, report: &OpReport) -> bool {
         let (Some(denied), Some((_, ask))) = (report.denied.as_deref(), &self.sudo_delete_ask)
         else {
             return false;
         };
-        !ask.partly
-            && ask.targets.len() <= SHOWN
+        ask.targets.len() <= SHOWN
             && report.warnings.len() == denied.targets.len()
             && (denied.targets.iter()).all(|t| ask.targets.iter().any(|a| a.path == t.path))
     }
