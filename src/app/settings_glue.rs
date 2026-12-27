@@ -217,6 +217,7 @@ impl App {
                     open.menu.hint = favorites;
                 }
             }
+            Some((MenuKind::Context(_), _)) => self.relabel_context_menu(),
             // the rules listed stay as they were chosen; its own lines follow
             Some((MenuKind::OpenWith { .. }, _)) => {
                 let viewer = self.viewer_choice();

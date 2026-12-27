@@ -85,6 +85,7 @@ impl App {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
             Action::SwitchPanel => self.active = 1 - self.active,
             Action::PanelCount => self.toggle_panel_count(),
+            Action::ContextMenu => self.open_context_menu(),
             Action::FocusLeft => self.focus_panel(0),
             Action::FocusRight => self.focus_panel(1),
             Action::Quit | Action::QuitNoCd => {

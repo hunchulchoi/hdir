@@ -353,8 +353,9 @@ impl App {
         // (what is drawn over it later may have a field of its own)
         let typed = self.takes_text();
         ui::show_caret(frame, typed);
+        let area = self.menu_area(frame.area());
         if let Some(open) = &self.menu {
-            menu::render(frame, frame.area(), &open.menu, &self.theme);
+            menu::render(frame, area, &open.menu, &self.theme);
         }
         if let Some(scr) = self.screen.as_mut().filter(|s| s.is_modal()) {
             screen::render_modal(frame, scr, &self.theme);

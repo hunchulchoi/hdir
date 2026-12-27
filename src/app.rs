@@ -549,6 +549,8 @@ enum MenuKind {
     Sort,
     /// Alt+W: copy path format & separator choices.
     CopyPath(Vec<(crate::clipboard::PathFormat, crate::clipboard::JoinSep)>),
+    /// What can be done with the entry under the cursor.
+    Context(context_menu_glue::ContextMenu),
     /// Alt+F1/F2 location picker for `panel`; `rows` are parallel to the
     /// menu items, `query` is what was typed to narrow them.
     Location {
@@ -3201,6 +3203,7 @@ mod cleanup_glue;
 mod cmdline_glue;
 mod compare_glue;
 mod complete_glue;
+mod context_menu_glue;
 mod copy_path_glue;
 mod cron_glue;
 mod delete_glue;

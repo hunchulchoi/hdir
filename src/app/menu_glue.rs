@@ -255,6 +255,10 @@ impl App {
                 }
                 return;
             }
+            MenuKind::Context(_) => {
+                self.context_menu_event(event, before);
+                return;
+            }
             MenuKind::ServerActions { .. } => {
                 self.server_actions_event(event);
                 return;

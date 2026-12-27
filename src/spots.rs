@@ -114,6 +114,20 @@ pub(crate) fn note_line(area: Rect, y: u16, steps: i32) {
     note(row.intersection(area), Spot::Line { steps });
 }
 
+/// The row of entry `index` of panel `side`, as it is drawn in this picture.
+pub(crate) fn row_of(side: usize, index: usize) -> Option<Rect> {
+    NOTED.with(|n| {
+        let noted = n.borrow();
+        let mut lists = noted.iter().rev().filter_map(|(area, spot)| match spot {
+            Spot::Rows { side: s, first } if *s == side => Some((*area, *first)),
+            _ => None,
+        });
+        let (area, first) = lists.next()?;
+        let row = rows(area, index.checked_sub(first)?, 1);
+        (!row.is_empty()).then_some(row)
+    })
+}
+
 /// What was noted since the last time.
 pub(crate) fn take() -> Spots {
     let noted = NOTED.with(RefCell::take);

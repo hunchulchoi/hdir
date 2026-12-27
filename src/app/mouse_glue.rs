@@ -65,6 +65,9 @@ impl App {
                 return true;
             }
         }
+        if self.press_leaves_context_menu(&event) {
+            return true;
+        }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         let now = (self.mono)();
         if self.mouse.spots.beside(event.column, event.row) {
@@ -143,13 +146,19 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 event.modifiers.contains(KeyModifiers::CONTROL)
             }
-            MouseEventKind::Down(MouseButton::Right) => true,
+            MouseEventKind::Down(MouseButton::Right) => false,
             _ => return false,
         };
         self.back_to_files();
         self.focus_panel(side);
         let entry = index.and_then(|index| Some((index, self.entry_id(side, index)?)));
-        if let Some((index, entry)) = entry {
+        if event.kind == MouseEventKind::Down(MouseButton::Right) {
+            let entry = entry.map(|(index, entry)| {
+                *self.list_place(side).0 = index;
+                entry
+            });
+            self.press_context_menu(entry, (event.column, event.row));
+        } else if let Some((index, entry)) = entry {
             *self.list_place(side).0 = index;
             self.status = None;
             if selects {
@@ -450,7 +459,7 @@ impl App {
     }
 
     /// The cursor, the first row shown and the number of the entries.
-    fn list_place(&mut self, side: usize) -> (&mut usize, &mut usize, usize) {
+    pub(super) fn list_place(&mut self, side: usize) -> (&mut usize, &mut usize, usize) {
         match self.trash_views[side].as_mut() {
             Some(v) => (&mut v.cursor, &mut v.scroll, v.entries.len()),
             None => {
@@ -461,7 +470,7 @@ impl App {
     }
 
     /// What tells entry `index` from the others.
-    fn entry_id(&self, side: usize, index: usize) -> Option<OsString> {
+    pub(super) fn entry_id(&self, side: usize, index: usize) -> Option<OsString> {
         match &self.trash_views[side] {
             Some(v) => Some(v.entries.get(index)?.id().to_os_string()),
             None => Some(self.panels[side].entries.get(index)?.os_name.clone()),

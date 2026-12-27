@@ -68,6 +68,9 @@ mod config_wiring;
 #[path = "confirm_quit_tests.rs"]
 mod confirm_quit;
 
+#[path = "context_menu_tests.rs"]
+mod context_menu_app;
+
 #[path = "copy_path_tests.rs"]
 mod copy_path;
 
