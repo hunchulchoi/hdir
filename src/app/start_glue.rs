@@ -51,7 +51,7 @@ fn no_servers() -> &'static str {
     )
 }
 
-fn not_answering() -> &'static str {
+pub(super) fn not_answering() -> &'static str {
     crate::i18n::t(
         "설정 폴더가 응답하지 않음",
         "The config folder does not answer",
@@ -463,6 +463,12 @@ impl App {
     /// asked on the UI thread.
     pub(super) fn config_hangs(&self) -> bool {
         self.start.settings || self.start.favorites || self.start.aliases || self.start.visits
+    }
+
+    /// A start whose favorites have not come.
+    #[cfg(test)]
+    pub(super) fn leave_favorites_unread(&mut self) {
+        self.start.favorites = true;
     }
 
     /// The settings are not known, nor what they allow.

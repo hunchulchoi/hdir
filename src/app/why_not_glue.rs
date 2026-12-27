@@ -135,6 +135,15 @@ impl App {
             .or_else(|| self.busy().then(busy_now))
             .or_else(|| self.why_nothing_taken()),
 
+            // hdir's own file, wherever the panel is
+            EditConfig if self.config_dir.is_none() => {
+                Some(t("설정 폴더를 알 수 없음", "The config folder is unknown").into())
+            }
+            // (the file is looked at on the UI thread)
+            EditConfig => self
+                .config_hangs()
+                .then(|| super::start_glue::not_answering().into()),
+
             // the entry under the cursor
             Rename => self.why_no_entry().or_else(|| self.why_disconnected()),
             Properties => self.why_no_entry(),

@@ -395,7 +395,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `!` | 셸 열기 | `;` | 패널 셸 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **`vim` 프리셋**(`[keys] preset = "vim"`)에서는 패널 메뉴의 글자가 패널의 한 글자 키를 따릅니다. 다른 화면의 메뉴와 숫자는 그대로입니다.
@@ -1240,6 +1240,10 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - Windows: `%APPDATA%\hdir\config.toml`
 
 잘못된 값이 있어도 hdir는 멈추지 않습니다. 해당 부분만 기본값으로 돌아가고, 상태줄에 경고가 뜹니다(F9 메뉴에서 전체 경고 보기). 메뉴에서 설정을 다시 읽거나 테마를 바꿀 수 있습니다.
+
+**설정 파일 편집**: F9 메뉴의 `설정 파일 편집`, 리더 키 `\` `v` `e`(`vim` 프리셋은 `\` `z` `e`), 명령 팔레트(`edit_config`)로 `config.toml`을 F4와 같은 편집기(`$VISUAL`, `$EDITOR`)에서 엽니다. 원격 패널이나 압축 파일 안에서도 항상 이 컴퓨터의 파일입니다. 파일이 없으면 편집기를 실행하기 직전에 주석으로 된 예시를 담아 새로 만들고(폴더도 만들며, Linux·macOS에서는 0600) 상태줄에 `설정 파일을 새로 만들었습니다: <경로>`를 보입니다. 편집기가 실행되지 않으면 만들지 않습니다. 이미 있는 파일은 심볼릭 링크이거나 읽을 수 없어도 덮어쓰거나 다시 만들지 않습니다. 편집기를 닫으면 설정을 다시 읽습니다. 파일에 오류가 있으면 지금 설정을 그대로 쓰고 오류가 난 줄을 알려 줍니다(설정 경고 보기). 기본 직접 키는 없고 `[keys.bind]`의 `edit_config`로 묶을 수 있습니다.
+
+**Edit config file**: the F9 menu entry `Edit config file`, `\` `v` `e` in the leader menu (`\` `z` `e` in the `vim` preset), or the command palette (`edit_config`) opens `config.toml` in the editor F4 uses (`$VISUAL`, `$EDITOR`). It is always the file of this computer, from a remote panel or inside an archive too. A missing file is made just before the editor starts, with commented examples (the folder too; 0600 on Linux and macOS), and the status line says `Made a new config file: <path>`; if the editor does not start, no file is left. An existing file, a symlink or one that cannot be read included, is never replaced or made again. When the editor closes the config is read again; a file with an error leaves the current settings in force and the warnings name the line. There is no direct key by default; bind `edit_config` under `[keys.bind]`.
 
 `icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal에서 현재 프로필의 글꼴(`settings.json`의 `font.face`, 없으면 `profiles.defaults`)이 Nerd Font일 때만 켭니다. 글꼴 이름에 "Nerd Font"가 들어 있거나 ` NF`·` NFM`·` NFP`로 끝나는 경우입니다. 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 봅니다. Windows Terminal 안에서 실행한 프로그램은 `WT_SESSION`을 그대로 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, macOS·Linux 터미널)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. 한중일 글꼴을 쓰는 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다.
 

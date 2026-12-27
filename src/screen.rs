@@ -701,6 +701,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Clean up this folder (find what could go)",
         ),
         Action::Update => ("업데이트", "Update hdir"),
+        Action::EditConfig => ("설정 파일 편집", "Edit config file"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",
@@ -905,7 +906,7 @@ fn panel_group(a: Action) -> usize {
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
         | Packages | Cron | FailureLog | Git | Env | CompanionTools | OpenIde | OpenTerminal
-        | Subshell | PanelShell | Aliases | Update => 4,
+        | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
         | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
@@ -1863,6 +1864,13 @@ mod tests {
         assert_eq!(group_of(&groups, Action::Aliases), Some("도구"));
         assert_eq!(group_of(&groups, Action::Update), Some("도구"));
         assert_eq!(group_of(&groups, Action::Hotlist1), Some("위치·원격"));
+    }
+
+    #[test]
+    fn editing_the_config_file_is_a_tool() {
+        let map = km("[bind]\nedit_config = [\"ctrl+2\"]\n");
+        let groups = panel_groups(&map);
+        assert_eq!(group_of(&groups, Action::EditConfig), Some("도구"));
     }
 
     #[test]

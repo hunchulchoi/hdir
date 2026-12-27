@@ -1310,9 +1310,9 @@ mod tests {
             for c in "file".chars() {
                 s.type_char(c);
             }
-            for _ in 0..3 {
-                s.apply(Action::PageDown);
-            }
+            // (one page: further down, a page here begins on a divider, which
+            // holds no entry to keep)
+            s.apply(Action::PageDown);
             let (kept, _) = filter(&whole_help(), "file");
             let narrow = layout(&kept, inner_width(80, 24), "file");
             let top = narrow[s.scroll].rows.clone();

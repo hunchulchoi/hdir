@@ -1693,6 +1693,91 @@ fn write_atomic_bytes_as(
     })
 }
 
+/// The text of a config.toml that [`create_starter`] makes: comments only,
+/// so it changes nothing until a line is uncommented.
+pub fn starter_text() -> String {
+    let (what, readme, how) = (
+        crate::i18n::t(
+            "hdir 설정 파일. 편집기를 닫으면 hdir가 다시 읽습니다.",
+            "The hdir config file. hdir reads it again when the editor closes.",
+        ),
+        crate::i18n::t(
+            "모든 설정은 README의 \"설정\" 절을 보세요.",
+            "Every setting is in the \"설정\" (settings) section of the README.",
+        ),
+        crate::i18n::t(
+            "쓰려는 줄의 맨 앞 \"# \"을 지우세요.",
+            "Remove the leading \"# \" of a line to use it.",
+        ),
+    );
+    let (jless, fx) = (
+        crate::i18n::t("jless로 보기", "View with jless"),
+        crate::i18n::t("fx로 보기", "View with fx"),
+    );
+    format!(
+        r#"# {what}
+# {readme}
+# {how}
+
+# [theme]
+# classic = "dark"
+
+# [keys.bind]
+# copy = ["F5", "Ctrl+J"]
+
+# [[assoc]]
+# ext = ["json"]
+# cmd = "jless {{}}"
+# name = "{jless}"
+
+# [[assoc]]
+# ext = ["json"]
+# cmd = "fx {{}}"
+# name = "{fx}"
+"#
+    )
+}
+
+/// Make `<dir>/config.toml` (and the folder) with [`starter_text`], private as
+/// the other files hdir writes there and owned as they are ([`Heir`]): the
+/// path of the file made. `None` when something is at that path already, a
+/// link included: it is neither followed nor written. Blocking.
+///
+/// [`Heir`]: crate::platform::Heir
+pub fn create_starter(dir: &Path) -> Result<Option<PathBuf>, String> {
+    // (first: a file that is there needs nothing of its folder)
+    if std::fs::symlink_metadata(config_file(dir)).is_ok() {
+        return Ok(None);
+    }
+    make_dir(dir)?;
+    let real = real_dir(dir)?;
+    let heir = crate::platform::Heir::of(&real);
+    create_starter_as(&config_file(&real), heir)
+}
+
+fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<PathBuf>, String> {
+    use std::io::Write;
+    let failed = |e: std::io::Error| {
+        crate::tr!(
+            "{} 생성 실패: {e}",
+            "could not create {}: {e}",
+            file.display()
+        )
+    };
+    let mut made = match crate::platform::create_private_file(file) {
+        Ok(f) => f,
+        // (Windows says something else for a folder in the way)
+        Err(_) if std::fs::symlink_metadata(file).is_ok() => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
+    if let Err(e) = made.write_all(starter_text().as_bytes()) {
+        let _ = std::fs::remove_file(file);
+        return Err(failed(e));
+    }
+    heir.give(&made);
+    Ok(Some(file.to_path_buf()))
+}
+
 /// Persist `theme.<mode> = name` into `<dir>/config.toml` (created if missing;
 /// a symlinked file is edited in place at its target).
 pub fn save_theme(dir: &Path, mode: Mode, name: &str) -> Result<(), String> {
@@ -2580,6 +2665,93 @@ cmd = "x {}"
     fn set_theme_rejects_a_non_table_theme() {
         assert!(set_theme_in_text("theme = 3\n", "classic", "dark").is_err());
         assert!(set_theme_in_text("[theme\n", "classic", "dark").is_err());
+    }
+
+    #[test]
+    fn cfgedit_the_starter_is_all_comments_and_its_examples_load() {
+        let text = starter_text();
+        assert!(!text.is_empty());
+        for line in text.lines() {
+            assert!(line.is_empty() || line.starts_with('#'), "{line}");
+        }
+        for want in ["README", "theme", "jless {}", "fx {}"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(text.find("jless {}") < text.find("fx {}"));
+        // the examples are the commented lines that are TOML: a table head
+        // or `key = value`
+        let is_toml = |l: &&str| {
+            let key = l.split(" = ").next().unwrap_or_default();
+            l.starts_with('[')
+                || (l.contains(" = ") && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        };
+        let on: String = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .filter(is_toml)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        for body in [&text, &on] {
+            write_cfg(tmp.path(), body);
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.warnings.is_empty(), "{:?}\n{body}", s.warnings);
+        }
+        write_cfg(tmp.path(), &on);
+        let (c, _) = load_config(Some(tmp.path()));
+        assert_eq!(c.theme.classic, "dark");
+        assert_eq!(c.assoc.len(), 2);
+    }
+
+    #[test]
+    fn cfgedit_create_starter_makes_only_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("새 '폴더'").join("hdir");
+        let file = config_file(&dir);
+        assert_eq!(create_starter(&dir), Ok(Some(file.clone())));
+        assert_eq!(fs::read_to_string(&file).unwrap(), starter_text());
+        fs::write(&file, "mine").unwrap();
+        assert_eq!(create_starter(&dir), Ok(None));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn cfgedit_create_starter_leaves_whatever_is_at_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = config_file(tmp.path());
+        fs::create_dir(&file).unwrap();
+        assert_eq!(create_starter(tmp.path()), Ok(None));
+        assert!(file.is_dir());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&file).unwrap();
+            let target = tmp.path().join("없는 'a' b.toml");
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert_eq!(create_starter(tmp.path()), Ok(None));
+            assert!(file.is_symlink() && !target.exists());
+        }
+    }
+
+    /// As [`a_new_private_file_goes_to_the_heir_of_its_folder`].
+    #[cfg(unix)]
+    #[test]
+    fn cfgedit_the_starter_goes_to_the_heir_of_its_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let usual = fs::metadata(d.path()).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many groups as said.
+        let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let Some(&other) = groups[..n.max(0) as usize].iter().find(|&&g| g != usual) else {
+            eprintln!("skipped: no second group");
+            return;
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let heir = crate::platform::Heir::to(unsafe { libc::geteuid() }, other);
+        let file = config_file(d.path());
+        assert_eq!(create_starter_as(&file, heir), Ok(Some(file.clone())));
+        let made = fs::metadata(&file).unwrap();
+        assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
     }
 
     #[test]

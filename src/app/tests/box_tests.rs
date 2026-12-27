@@ -215,6 +215,7 @@ fn there_is_one_box_and_what_is_queued_waits_for_it() {
         panel: 0,
         name: "a.txt".into(),
         listed: true,
+        config: None,
     });
     assert!(!app.has_pending_edit() && !app.work_in_a_box());
     // a question that comes meanwhile is seen, and answered, afterwards
@@ -499,6 +500,7 @@ fn a_program_that_does_not_start_is_told_and_the_box_is_gone() {
         panel: 0,
         name: "a.txt".into(),
         listed: true,
+        config: None,
     });
     assert!(app.work_in_a_box());
     until(&mut app, |a| !a.box_is_open());
