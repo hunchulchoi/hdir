@@ -5,6 +5,9 @@
 use super::*;
 use crate::key_hints::{self, Mod};
 
+/// The slots of the function-key bar, and what each of them does.
+type FkeyBar = (Vec<(String, String)>, Vec<Option<Action>>);
+
 impl App {
     /// The keymap context the key list is about, or `None` when keys are
     /// typed into something (command line, filter, a dialog, the palette, a
@@ -224,15 +227,16 @@ impl App {
     }
 
     /// The function-key bar for the held modifiers (Alt, Ctrl, Shift or a
-    /// combination), or `None` for the plain bar.
-    pub(super) fn hint_fkeys(&self) -> Option<Vec<(String, String)>> {
+    /// combination) and what its slots do, or `None` for the plain bar.
+    pub(super) fn hint_fkeys(&self) -> Option<FkeyBar> {
         let mods = self.hints.bar_mods();
         if mods.is_empty() {
             return None;
         }
         match self.hint_context()? {
             ctx @ (Context::Panel | Context::Trash) => {
-                Some(key_hints::fkey_bar(&self.settings.keymap, ctx, mods))
+                let actions = key_hints::fkey_actions(&self.settings.keymap, ctx, mods);
+                Some((key_hints::fkey_slots(&actions), actions))
             }
             _ => None,
         }
@@ -243,11 +247,16 @@ impl App {
         let (Some(m), Some(ctx)) = (self.hints.visible(), self.hint_context()) else {
             return;
         };
-        let items = key_hints::modifier_bindings(&self.settings.keymap, ctx, m);
+        let actions = key_hints::modifier_actions(&self.settings.keymap, ctx, m);
+        let off: Vec<bool> = actions
+            .iter()
+            .map(|(_, a)| self.why_not(ctx, *a).is_some())
+            .collect();
         key_hints::render(
             frame,
             m,
-            &items,
+            &key_hints::labelled(&actions),
+            &off,
             self.hints.is_sticky(),
             self.leader_hint_key(ctx),
             &self.theme,

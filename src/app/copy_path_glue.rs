@@ -86,9 +86,6 @@ impl App {
     /// Alt+W: open a menu to copy paths in another format and separator.
     pub(super) fn open_copy_path_menu(&mut self) {
         use crate::clipboard::{JoinSep, PathFormat};
-        if self.selected_or_current().is_empty() {
-            return;
-        }
         let remote_host = self
             .active_panel()
             .location

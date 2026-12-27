@@ -1956,54 +1956,69 @@ fn compact_rows(group: &Group) -> (Rows, Rows) {
 /// Draw the menu popup: a table in the middle of the screen, or on a screen
 /// too small for it the compact list over the bottom. The highlighted entry
 /// gets the cursor's colours, and a line under it for where colours are not
-/// seen.
+/// seen. `off` says why a command does nothing now: it is drawn dim, and
+/// while it is highlighted the reason stands in the bottom line.
 pub fn render(
     frame: &mut ratatui::Frame,
     nav: &Nav,
     root: &Group,
     leader: char,
     theme: &crate::theme::Theme,
+    off: &dyn Fn(Cmd) -> Option<String>,
 ) {
     let hint = hint(nav, leader);
     let title = nav.title(root, leader);
     let group = nav.group(root);
-    if !crate::leader_table::render(frame, &title, &hint, &bands(group), theme) {
+    let why = |key: char| match group.get(key)?.node {
+        Node::Cmd(cmd) => off(cmd),
+        Node::Group(_) => None,
+    };
+    let said = nav.at.and_then(why);
+    let said = said.as_deref();
+    if !crate::leader_table::render(frame, &title, &hint, said, &bands(group), theme) {
         let (fkeys, others) = compact_rows(group);
         crate::key_hints::render_box_with_head(
             frame,
             &title,
             &hint,
+            said,
             (fkeys_tag(), &fkeys),
             &others,
             t("항목 없음", "No entries"),
             theme,
         );
     }
-    let Some(at) = nav.at else { return };
-    let area = frame.area();
-    if let Some((_, place)) = cells(nav, root, leader, area)
-        .into_iter()
-        .find(|c| c.0 == at)
-    {
-        let style = Style::default()
-            .fg(theme.cursor_fg)
-            .bg(theme.cursor_bg)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        frame.buffer_mut().set_style(place, style);
+    let cursor = Style::default()
+        .fg(theme.cursor_fg)
+        .bg(theme.cursor_bg)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    // (the badge of the key goes with it)
+    let dim = Style::default()
+        .fg(theme.faded(theme.dialog_fg, theme.dialog_bg))
+        .bg(theme.dialog_bg)
+        .remove_modifier(Modifier::BOLD);
+    for (key, place) in cells(nav, root, leader, frame.area()) {
+        if nav.at == Some(key) {
+            frame.buffer_mut().set_style(place, cursor);
+        } else if why(key).is_some() {
+            frame.buffer_mut().set_style(place, dim);
+        }
     }
 }
 
 /// A row of the help page for a menu entry.
-fn help_row(key: String, it: &Item) -> Row {
+fn help_row(key: String, it: &Item, off: &dyn Fn(Cmd) -> bool) -> Row {
     Row::Pair {
         key,
         text: it.text(),
+        off: matches!(it.node, Node::Cmd(cmd) if off(cmd)),
     }
 }
 
 /// The help page section of one context's menu: what a note says about the
-/// keys, then every entry, sub-menus included.
-pub fn help_section(l: &Leader, ctx: Context) -> Option<Section> {
+/// keys, then every entry, sub-menus included. `off`: the command does
+/// nothing now.
+pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Option<Section> {
     let (Some(lead), Some(menu)) = (l.keys.first(), l.menu_for(ctx)) else {
         return None;
     };
@@ -2032,16 +2047,16 @@ pub fn help_section(l: &Leader, ctx: Context) -> Option<Section> {
             .to_string(),
         ));
     }
-    fn entries(g: &Group, prefix: &str, out: &mut Vec<Row>) {
+    fn entries(g: &Group, prefix: &str, off: &dyn Fn(Cmd) -> bool, out: &mut Vec<Row>) {
         for it in &g.items {
             let keys = format!("{prefix} {}", it.key);
-            out.push(help_row(keys.clone(), it));
+            out.push(help_row(keys.clone(), it, off));
             if let Node::Group(sub) = &it.node {
-                entries(sub, &keys, out);
+                entries(sub, &keys, off, out);
             }
         }
     }
-    entries(menu, &lead.to_string(), &mut rows);
+    entries(menu, &lead.to_string(), off, &mut rows);
     Some(Section {
         title: crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})"),
         rows,
@@ -2076,7 +2091,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
                 rows: menu
                     .items
                     .iter()
-                    .map(|it| help_row(it.key.to_string(), it))
+                    .map(|it| help_row(it.key.to_string(), it, &|_| false))
                     .collect(),
             })
         })
@@ -3587,7 +3602,8 @@ mod tests {
     fn buffer(nav: &Nav, root: &Group, theme: &crate::theme::Theme) -> ratatui::buffer::Buffer {
         let (w, h) = nav.screen;
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, nav, root, '\\', theme)).unwrap();
+        t.draw(|f| render(f, nav, root, '\\', theme, &|_| None))
+            .unwrap();
         t.backend().buffer().clone()
     }
 
@@ -3672,13 +3688,13 @@ mod tests {
 
     #[test]
     fn help_lists_the_menu_and_is_empty_when_off() {
-        let section = help_section(&Leader::default(), Context::Panel).unwrap();
+        let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
         let text = crate::help_table::to_lines(&[section]).join("\n");
         assert!(text.contains("\u{2191}\u{2193}\u{2190}\u{2192}"), "{text}");
         assert!(text.contains("\\ m"), "{text}");
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
-        assert_eq!(help_section(&off, Context::Panel), None);
+        assert_eq!(help_section(&off, Context::Panel, &|_| false), None);
         assert!(help_other_sections(&off).is_empty());
     }
 
@@ -3690,7 +3706,8 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, nav, root, '\\', &theme)).unwrap();
+        t.draw(|f| render(f, nav, root, '\\', &theme, &|_| None))
+            .unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)
             .map(|y| {
@@ -3775,7 +3792,8 @@ mod tests {
                 for (nav, want) in [(&Nav::default(), top), (&nav, sub)] {
                     let mut term =
                         ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-                    term.draw(|f| render(f, nav, &root, ',', &theme)).unwrap();
+                    term.draw(|f| render(f, nav, &root, ',', &theme, &|_| None))
+                        .unwrap();
                     let buf = term.backend().buffer().clone();
                     let mut text = String::new();
                     for y in 0..24 {
@@ -4430,7 +4448,7 @@ d = "none"
             ..Nav::default()
         };
         let theme = crate::theme::builtin("mdir").unwrap();
-        term.draw(|f| render(f, &nav, l.menu_for(ctx).unwrap(), '\\', &theme))
+        term.draw(|f| render(f, &nav, l.menu_for(ctx).unwrap(), '\\', &theme, &|_| None))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();
@@ -4507,7 +4525,7 @@ d = "none"
         use crate::i18n::{Lang, with_lang};
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let section = help_section(&Leader::default(), Context::Panel).unwrap();
+                let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
                 let lines = crate::help_table::to_lines(&[section]);
                 assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
             });

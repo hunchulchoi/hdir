@@ -43,6 +43,8 @@ enum On {
     Entry(usize, OsString),
     /// A row of the list of another window, by its place on the screen.
     Row(u16),
+    /// A row of the boxes of the directory tree.
+    Pick(usize),
 }
 
 impl Pressed {
@@ -77,6 +79,9 @@ impl App {
             Some((Spot::Side(side), _)) => (*side, None),
             Some((&Spot::Line { steps }, _)) if left => {
                 return self.press_line(steps, &event, before);
+            }
+            Some((&Spot::Pick(row), _)) if left || turns.is_some() => {
+                return self.pick_row(row, &event, before);
             }
             Some((Spot::Line { .. } | Spot::Turns | Spot::Item { .. }, _)) if turns.is_some() => {
                 return turns.is_some_and(|down| self.turn(down));
@@ -199,7 +204,10 @@ impl App {
     /// there, and the second of two presses is Enter.
     fn press_line(&mut self, steps: i32, event: &MouseEvent, before: Option<Pressed>) -> bool {
         let now = (self.mono)();
-        if !self.mouse.spots.settled(event.column, event.row, now) {
+        // (in the search of the tree the arrows go from match to match)
+        let searching = self.tree.as_ref().is_some_and(|t| t.search_active());
+        if searching || self.boxes_came() || !self.mouse.spots.settled(event.column, event.row, now)
+        {
             return false;
         }
         let on = On::Row(event.row);
@@ -227,6 +235,47 @@ impl App {
         }
         self.mouse.moved = true;
         self.mouse.pressed = Some(Pressed { at: now, on });
+        true
+    }
+
+    /// The window of a job, or why hdir does not quit, is there: it has the
+    /// keys, also when it is not drawn yet.
+    fn boxes_came(&self) -> bool {
+        self.jobwin.is_open() || self.quit_block.is_open()
+    }
+
+    /// A row of the directory tree or of the boxes beside it: the cursor goes
+    /// there, and the second of two presses is Enter. The wheel turns the box
+    /// it is over.
+    fn pick_row(&mut self, row: usize, event: &MouseEvent, before: Option<Pressed>) -> bool {
+        let now = (self.mono)();
+        let turns = turn_of(event.kind);
+        let settled = self.mouse.spots.settled(event.column, event.row, now);
+        let free = self.dispatch_context() == Some(Context::Tree)
+            && self.leader.is_none()
+            && !self.fail_box_visible()
+            && !self.boxes_came();
+        let Some(tree) = self.tree.as_mut().filter(|_| free) else {
+            return false;
+        };
+        // (in a search the arrows go from match to match)
+        let searching = tree.search_active();
+        if let Some(down) = turns {
+            if !searching {
+                tree.enter_part(tree.part_of(row));
+            }
+            return self.turn(down);
+        }
+        if searching || !settled || !tree.pick(row) {
+            return false;
+        }
+        self.tree_note = None;
+        let on = On::Pick(row);
+        if before.is_some_and(|b| b.twice(&on, now)) {
+            self.press_key(KeyEvent::from(KeyCode::Enter));
+        } else {
+            self.mouse.pressed = Some(Pressed { at: now, on });
+        }
         true
     }
 
@@ -444,8 +493,7 @@ impl App {
             && self.viewer.is_none()
             && self.tool_window().is_none_or(side)
             && self.leader.is_none()
-            && !self.jobwin.is_open()
-            && !self.quit_block.is_open()
+            && !self.boxes_came()
             && !self.fail_box_visible()
     }
 

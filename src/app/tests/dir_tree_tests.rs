@@ -539,11 +539,8 @@ fn the_tree_lists_favorites_and_recent_folders_to_go_to() {
         !places.contains(&root),
         "not the folder it opened on: {places:?}"
     );
-    // Home, then up past the recent folders to the favorite; Enter
-    press(&mut app, KeyCode::Home);
-    for _ in 0..places.len() {
-        press(&mut app, KeyCode::Up);
-    }
+    // Tab to the favorite; Enter
+    press(&mut app, KeyCode::Tab);
     assert_eq!(app.tree.as_ref().unwrap().cursor(), bdir.as_path());
     press(&mut app, KeyCode::Enter);
     assert!(app.tree.is_none());

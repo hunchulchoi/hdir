@@ -10,23 +10,6 @@ impl App {
         if self.du.take().is_some() {
             return;
         }
-        let why = if self.active_panel().location.is_archive() {
-            Some(crate::i18n::t(
-                "압축 파일 안에서는 용량을 분석할 수 없음",
-                "Cannot measure the inside of an archive",
-            ))
-        } else if self.trash_views[self.active].is_some() {
-            Some(crate::i18n::t(
-                "휴지통에서는 용량을 분석할 수 없음",
-                "Cannot measure the trash view",
-            ))
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            self.status = Some(why.into());
-            return;
-        }
         self.status = None;
         self.follow = None;
         self.monitor = None;

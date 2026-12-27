@@ -645,7 +645,7 @@ fn places_without_a_folder_of_this_computer_are_refused() {
     let (_tmp, mut app, _, starts) = app_of(120, 30);
     app.panel_action(Action::TrashView);
     until(&mut app, |a| a.trash_views[0].is_some());
-    app.trash_action(Action::PanelShell, false);
+    app.trash_action(Action::PanelShell);
     assert!(!app.shell_is_open());
     assert!(starts.lock().unwrap().is_empty());
 }

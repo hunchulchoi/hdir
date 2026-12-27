@@ -63,6 +63,8 @@ pub struct View<'a> {
     pub panel_themes: [&'a Theme; 2],
     /// F-key bar `(key, label)` slots, see [`fkey_bar`].
     pub fkeys: &'a [(String, String)],
+    /// The slots (parallel to `fkeys`; may be shorter) that do nothing now.
+    pub fkeys_off: &'a [bool],
     /// The open input line as (text, cursor char index, label): the `:`
     /// command line has no label, the quick filter is labeled.
     pub cmdline: Option<(&'a str, usize, Option<&'a str>)>,
@@ -178,6 +180,15 @@ fn key_label(km: &Keymap, ctx: Context, action: Action) -> Option<String> {
     keys.iter()
         .map(ToString::to_string)
         .min_by_key(|s| s.width())
+}
+
+/// What the slots of [`fkey_bar`] do.
+pub fn bar_actions(ctx: Context) -> Vec<Option<Action>> {
+    let slots = match ctx {
+        Context::Trash => &TRASH_BAR,
+        _ => &PANEL_BAR,
+    };
+    slots.iter().map(|s| s.map(|(action, _)| action)).collect()
 }
 
 /// `(key, label)` for the 10 bar slots of `ctx` (`Trash` or anything else = panel),
@@ -970,7 +981,20 @@ pub fn default_status(panel: &Panel) -> String {
     format!("{files} files · {dirs} dirs")
 }
 
-fn fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> Line<'static> {
+/// The style of a bar slot's part that is `off`: what does nothing now.
+fn slot_style(style: Style, off: bool, theme: &Theme) -> Style {
+    match (off, style.fg, style.bg) {
+        (true, Some(fg), Some(bg)) => style.fg(theme.faded(fg, bg)),
+        _ => style,
+    }
+}
+
+fn fkey_line(
+    width: usize,
+    keys: &[(String, String)],
+    off: &[bool],
+    theme: &Theme,
+) -> Line<'static> {
     let label_style = Style::default()
         .fg(theme.fkey_label_fg)
         .bg(theme.fkey_label_bg);
@@ -984,15 +1008,19 @@ fn fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> Line<'st
             slot
         };
         let key_w = n.width().min(w);
+        let off = off.get(i) == Some(&true);
         spans.push(Span::styled(
             if key_w == n.width() {
                 n.clone()
             } else {
                 fit_width(n, key_w)
             },
-            num_style,
+            slot_style(num_style, off, theme),
         ));
-        spans.push(Span::styled(fit_width(l, w - key_w), label_style));
+        spans.push(Span::styled(
+            fit_width(l, w - key_w),
+            slot_style(label_style, off, theme),
+        ));
     }
     Line::from(spans)
 }
@@ -1248,7 +1276,12 @@ pub fn draw(frame: &mut Frame, view: &View) {
         areas.status,
     );
     frame.render_widget(
-        Paragraph::new(fkey_line(area.width as usize, view.fkeys, view.theme)),
+        Paragraph::new(fkey_line(
+            area.width as usize,
+            view.fkeys,
+            view.fkeys_off,
+            view.theme,
+        )),
         areas.fkeys,
     );
     let slot_w = area.width as usize / view.fkeys.len().max(1);
@@ -1639,7 +1672,12 @@ pub(crate) fn fkey_bodies(width: usize, n: usize) -> impl Iterator<Item = usize>
 
 /// Mdir's top bar: `2이름│3보기│…`, each slot a number and its label
 /// with a divider between slots.
-fn classic_fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> Line<'static> {
+fn classic_fkey_line(
+    width: usize,
+    keys: &[(String, String)],
+    off: &[bool],
+    theme: &Theme,
+) -> Line<'static> {
     let label = Style::default()
         .fg(theme.fkey_label_fg)
         .bg(theme.fkey_label_bg);
@@ -1651,8 +1689,15 @@ fn classic_fkey_line(width: usize, keys: &[(String, String)], theme: &Theme) -> 
     for (i, ((k, l), body)) in keys.iter().zip(fkey_bodies(width, keys.len())).enumerate() {
         let last = i + 1 == keys.len();
         let key_w = k.width().min(body);
-        spans.push(Span::styled(fit_width(k, key_w), num));
-        spans.push(Span::styled(fit_width(l, body - key_w), label));
+        let off = off.get(i) == Some(&true);
+        spans.push(Span::styled(
+            fit_width(k, key_w),
+            slot_style(num, off, theme),
+        ));
+        spans.push(Span::styled(
+            fit_width(l, body - key_w),
+            slot_style(label, off, theme),
+        ));
         if !last && width >= keys.len() {
             spans.push(Span::styled("│", sep));
         }
@@ -1730,7 +1775,8 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
         .and_then(|h| crate::host_name::cell(h, w, &top))
         .map_or_else(Vec::new, |text| host_spans(text, theme));
     let used: usize = named.iter().map(Span::width).sum();
-    named.extend(classic_fkey_line(w - used, &top, theme).spans);
+    let off = view.fkeys_off.get(1..).unwrap_or_default();
+    named.extend(classic_fkey_line(w - used, &top, off, theme).spans);
     frame.render_widget(Paragraph::new(Line::from(named)), a.fkeys);
     let mut x = used;
     for (slot, body) in top.iter().zip(fkey_bodies(w - used, top.len())) {
@@ -2197,6 +2243,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -2235,6 +2282,7 @@ mod tests {
             theme,
             panel_themes: [theme, theme],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -2274,6 +2322,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: Some(input),
             now: None,
             update: None,
@@ -3111,6 +3160,7 @@ mod tests {
                     theme: &th(),
                     panel_themes: [&th(), &th()],
                     fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+                    fkeys_off: &[],
                     cmdline: None,
                     now: None,
                     update: None,
@@ -3170,6 +3220,7 @@ mod tests {
             theme: if active == 0 { ta } else { tb },
             panel_themes: [ta, tb],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -3236,6 +3287,7 @@ mod tests {
             theme,
             panel_themes: [theme, theme],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -3511,6 +3563,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkeys,
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -3668,6 +3721,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Trash),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -3882,6 +3936,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -3924,6 +3979,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -4180,6 +4236,7 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: Some(now()),
             update: None,
@@ -4473,6 +4530,7 @@ mod tests {
             theme,
             panel_themes: [theme, theme],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,
@@ -4850,6 +4908,7 @@ mod third_tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
             cmdline: None,
             now: None,
             update: None,

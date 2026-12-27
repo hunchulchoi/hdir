@@ -346,7 +346,7 @@ fn not_in_the_trash_view() {
         app.status = None;
         if in_trash {
             // bound by the person in the trash's keys or leader menu
-            app.trash_action(Action::Subshell, false);
+            app.trash_action(Action::Subshell);
         } else {
             open(&mut app);
         }

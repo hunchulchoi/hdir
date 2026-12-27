@@ -23,22 +23,8 @@ impl App {
     /// panel. A server panel gets the server's own, over `ssh -t` on the
     /// master; on Windows without btop the built-in pane opens instead.
     pub(super) fn open_system_monitor(&mut self) {
-        if self.trash_views[self.active].is_some() {
-            self.status = Some(
-                crate::i18n::t(
-                    "휴지통에서는 시스템 모니터를 열 수 없음",
-                    "Cannot open the system monitor in the trash",
-                )
-                .into(),
-            );
-            return;
-        }
         let cfg = &self.settings.monitor;
         if let Some(session) = self.active_panel().location.session().cloned() {
-            if !session.is_alive() {
-                self.status = Some(disconnected_msg().into());
-                return;
-            }
             let cwd = self.active_panel().cwd.clone();
             let argv = remote::remote_tty_argv(
                 &session.target,

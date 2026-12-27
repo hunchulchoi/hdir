@@ -5,31 +5,8 @@ use super::*;
 impl App {
     /// Alt+F5: prompt for destination `.zip` or `.tar.gz` and pack selected items.
     pub(super) fn open_pack(&mut self) {
-        if self.pack.is_some() {
-            self.status = Some(
-                crate::i18n::t(
-                    "이전 압축 작업이 아직 진행 중",
-                    "An archive creation is already running",
-                )
-                .into(),
-            );
-            return;
-        }
         let active = self.active_panel();
-        if active.location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 압축 생성을 아직 지원하지 않음",
-                    "Creating archives from a remote panel is not supported yet",
-                )
-                .into(),
-            );
-            return;
-        }
         let names = self.selected_or_current();
-        if names.is_empty() {
-            return;
-        }
         let sources: Vec<PathBuf> = names.iter().map(|n| active.path_of(n)).collect();
         let active_cwd = active.cwd.clone();
         let other = &self.panels[1 - self.active];

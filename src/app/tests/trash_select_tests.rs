@@ -253,13 +253,19 @@ fn the_help_lists_both_trash_actions_in_both_languages() {
     let trash = [Context::Trash];
     with_lang(Lang::Ko, || {
         let text =
-            crate::help_table::to_lines(&crate::screen::keymap_sections(&km, &trash)).join("\n");
+            crate::help_table::to_lines(&crate::screen::keymap_sections(&km, &trash, &|_, _| {
+                false
+            }))
+            .join("\n");
         assert!(text.contains("오래된 항목 선택"), "{text}");
         assert!(text.contains("Ctrl+S"), "{text}");
     });
     with_lang(Lang::En, || {
         let text =
-            crate::help_table::to_lines(&crate::screen::keymap_sections(&km, &trash)).join("\n");
+            crate::help_table::to_lines(&crate::screen::keymap_sections(&km, &trash, &|_, _| {
+                false
+            }))
+            .join("\n");
         assert!(text.contains("older than N days"), "{text}");
     });
 }

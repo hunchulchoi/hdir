@@ -30,6 +30,10 @@ pub struct Menu {
     pub rules: Vec<bool>,
     /// Keys named in the bottom border.
     pub hint: Option<String>,
+    /// Why an item does nothing now (parallel to `items`; may be shorter):
+    /// it is drawn dim, and under the cursor the bottom border says why.
+    /// Enter still chooses it, so what it runs can say the same.
+    pub off: Vec<Option<String>>,
 }
 
 /// What a menu key did.
@@ -57,6 +61,7 @@ impl Menu {
             notes: Vec::new(),
             rules: Vec::new(),
             hint: None,
+            off: Vec::new(),
         }
     }
 
@@ -82,6 +87,10 @@ impl Menu {
     pub fn with_rules(mut self, rules: Vec<bool>) -> Self {
         self.rules = rules;
         self
+    }
+
+    fn why_off(&self, i: usize) -> Option<&str> {
+        self.off.get(i)?.as_deref()
     }
 
     fn is_rule(&self, i: usize) -> bool {
@@ -133,6 +142,8 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         .chain(menu.hint.iter().map(|h| h.width()))
         .max()
         .unwrap_or(0);
+    // (a reason has the room there is: the box stays as the cursor moves)
+    let said = menu.why_off(menu.cursor).or(menu.hint.as_deref());
     let box_w = (content_w + 6).max(30).min(area.width as usize) as u16;
     let box_h = (menu.items.len() as u16 + 2).min(area.height);
     let rect = centered(area, box_w, box_h);
@@ -144,9 +155,12 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             Style::default().fg(theme.title).bg(theme.dialog_bg),
         ))
         .style(base);
-    let block = match &menu.hint {
+    let block = match said {
         Some(h) => block.title_bottom(Span::styled(
-            format!(" {h} "),
+            format!(
+                " {} ",
+                fit_width(h, usize::from(box_w).saturating_sub(4)).trim_end()
+            ),
             Style::default().fg(theme.title).bg(theme.dialog_bg),
         )),
         None => block,
@@ -171,7 +185,11 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         .take(rows)
         .map(|(i, item)| {
             let cur = i == menu.cursor;
-            let style = if cur { sel } else { base };
+            let style = match menu.why_off(i) {
+                _ if cur => sel,
+                Some(_) => base.fg(theme.faded(theme.dialog_fg, theme.dialog_bg)),
+                None => base,
+            };
             let dim = if cur { sel } else { base.fg(theme.hidden) };
             if menu.is_rule(i) {
                 return Line::styled("─".repeat(w), dim);

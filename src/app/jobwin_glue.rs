@@ -55,7 +55,7 @@ impl Watched {
 #[derive(Default)]
 pub(super) struct State {
     jobs: HashMap<JobId, Watched>,
-    open: Option<JobId>,
+    pub(super) open: Option<JobId>,
     /// Keys until then are swallowed: they were typed before the window.
     guard: Option<Instant>,
     drained: Option<Instant>,

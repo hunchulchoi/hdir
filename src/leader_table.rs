@@ -245,8 +245,16 @@ pub fn cells(bands: &[Band], title: &str, hint: &str, area: Rect) -> Option<Vec<
 }
 
 /// Draw the table in the middle of the screen. `false` when it does not fit
-/// and nothing was drawn.
-pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme: &Theme) -> bool {
+/// and nothing was drawn. `said` stands in the bottom line instead of the
+/// hint, cut to the box: the table keeps its shape.
+pub fn render(
+    frame: &mut Frame,
+    title: &str,
+    hint: &str,
+    said: Option<&str>,
+    bands: &[Band],
+    theme: &Theme,
+) -> bool {
     let area = frame.area();
     let (Some((grid, rect)), Some(places)) = (
         place(bands, title, hint, area),
@@ -255,7 +263,7 @@ pub fn render(frame: &mut Frame, title: &str, hint: &str, bands: &[Band], theme:
         return false;
     };
     let title = format!(" {title} ");
-    let hint = format!(" {hint} ");
+    let hint = format!(" {} ", said.unwrap_or(hint));
     let paint = Paint::of(theme);
     let line = paint.base;
     let bands: Vec<&Band> = bands.iter().filter(|b| !b.items.is_empty()).collect();
@@ -408,7 +416,7 @@ mod tests {
     fn drawn(w: u16, h: u16, bands: &[Band], theme: &Theme) -> Buffer {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
-            assert!(render(f, "\\ Menu", "Esc closes", bands, theme));
+            assert!(render(f, "\\ Menu", "Esc closes", None, bands, theme));
         })
         .unwrap();
         term.backend().buffer().clone()
