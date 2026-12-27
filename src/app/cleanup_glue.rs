@@ -309,10 +309,27 @@ impl App {
         }
     }
 
+    fn why_no_cleanup_delete(&self) -> Option<String> {
+        (self.busy() || self.cleanup_delete.is_some()).then(super::why_not_glue::busy_now)
+    }
+
+    /// Why a command of the view does nothing now.
+    pub(super) fn why_not_cleanup(&self, cmd: crate::leader::Cmd) -> Option<String> {
+        let view = self.cleanup.as_ref()?;
+        match cmd {
+            crate::leader::Cmd::Action(Action::Undo) => self.why_no_undo(),
+            crate::leader::Cmd::Action(a @ Action::Delete) => {
+                view.why_not(a).or_else(|| self.why_no_cleanup_delete())
+            }
+            crate::leader::Cmd::Action(a) => view.why_not(a),
+            _ => None,
+        }
+    }
+
     fn ask_cleanup_delete(&mut self, items: Vec<Candidate>) {
         // never in line behind another job: what was looked at is now
-        if self.busy() || self.cleanup_delete.is_some() {
-            self.status = Some(t("작업 진행 중", "Operation in progress").into());
+        if let Some(why) = self.why_no_cleanup_delete() {
+            self.status = Some(why);
             return;
         }
         self.status = None;
@@ -340,8 +357,8 @@ impl App {
 
     /// `asked`: the jobs the user said yes to deleting despite.
     pub(super) fn queue_cleanup_delete(&mut self, items: Vec<Candidate>, asked: &[JobId]) {
-        if self.busy() || self.cleanup_delete.is_some() {
-            self.status = Some(t("작업 진행 중", "Operation in progress").into());
+        if let Some(why) = self.why_no_cleanup_delete() {
+            self.status = Some(why);
             return;
         }
         self.put_cleanup_in_line(items, asked);

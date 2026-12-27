@@ -1009,3 +1009,159 @@ fn the_list_stays_as_it_was_left_and_a_double_press_on_a_stack_folds_it() {
         "{screen}"
     );
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+#[test]
+fn why_not_the_docker_menu_table() {
+    use crate::leader::Cmd::{self, Action as Act, Key, Letter};
+    const UP: &str = "이미 실행 중임";
+    const DOWN: &str = "실행 중이 아님";
+    const SHELL: &str = "실행 중인 컨테이너에서만 셸을 열 수 있음";
+    const LOADING: &str = "읽는 중…";
+    const NONE: &str = "컨테이너가 없음";
+    let busy = crate::docker_view::busy();
+    let cmds: [Cmd; 8] = [
+        Key(2),
+        Key(4),
+        Key(5),
+        Key(6),
+        Key(8),
+        Letter('o'),
+        Act(Action::Enter),
+        Act(Action::Quit),
+    ];
+    let check = |app: &App, state: &str, want: [Option<&str>; 8]| {
+        for (cmd, want) in cmds.iter().zip(want) {
+            let got = app.why_not_cmd(Context::Docker, *cmd);
+            assert_eq!(got.as_deref(), want, "{state}: {cmd:?}");
+        }
+    };
+    let (_f, _t, mut app) = env();
+    check(
+        &app,
+        "running",
+        [Some(UP), None, None, None, None, None, None, None],
+    );
+    press(&mut app, KeyCode::Down);
+    check(
+        &app,
+        "stopped",
+        [None, Some(DOWN), None, Some(SHELL), None, None, None, None],
+    );
+    // an action on its way (no tick: its answer is not taken)
+    press(&mut app, KeyCode::Up);
+    let pane = app.docker.as_mut().unwrap();
+    assert!(pane.start_op(Op::Restart, &id('q'), "other"));
+    let b = Some(busy);
+    check(&app, "busy", [Some(UP), b, b, None, b, None, None, None]);
+
+    let fake = FakeDocker::listing("");
+    let (_t, app) = open_with(&fake);
+    let e = Some(NONE);
+    check(&app, "empty", [e, e, e, e, e, e, e, None]);
+
+    let (_t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(FakeDocker::listing(&sample()));
+    app.panel_action(Action::Docker);
+    let l = Some(LOADING);
+    check(&app, "loading", [l, l, l, l, l, l, l, None]);
+}
+
+#[test]
+fn why_not_a_dim_docker_entry_only_says_why_and_a_bright_one_works() {
+    use crate::leader::Cmd;
+    let fake = FakeDocker::listing("");
+    let (_t, mut app) = open_with(&fake);
+    // (they did nothing at all, silently)
+    for (key, cmd) in [
+        ('u', Cmd::Key(2)),
+        ('s', Cmd::Key(4)),
+        ('R', Cmd::Key(5)),
+        ('e', Cmd::Key(6)),
+        ('d', Cmd::Key(8)),
+        ('o', Cmd::Letter('o')),
+        ('l', Cmd::Action(Action::Enter)),
+    ] {
+        let why = app.why_not_cmd(Context::Docker, cmd);
+        assert!(why.is_some(), "{key}");
+        app.status = None;
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status, why, "{key}");
+        assert!(app.dialog.is_none() && app.docker.is_some(), "{key}");
+    }
+    let (_f, _t, mut app) = env();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.dialog.is_some(), "stop asks");
+}
+
+#[test]
+fn why_not_dim_entries_are_drawn_dim_in_the_menu_and_on_the_help_page() {
+    let (_f, _t, mut app) = env();
+    let faded = app.theme.faded(app.theme.dialog_fg, app.theme.dialog_bg);
+    press(&mut app, KeyCode::Char('\\'));
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let buf = t.backend().buffer().clone();
+    // the label after its letter, wherever the popup put the entry
+    let dim = |key: &str, label: &str| {
+        for y in 0..30 {
+            let row: Vec<&str> = (0..100).map(|x| buf[(x, y)].symbol()).collect();
+            for x in 0..100 {
+                let text: String = row[x..].concat().replace(' ', "");
+                if row[x] == key && text.starts_with(&format!("{key}{label}")) {
+                    let first = label.chars().next().unwrap().to_string();
+                    let at = (x + 1..100).find(|&i| row[i] == first).unwrap();
+                    return buf[(at as u16, y)].fg == faded;
+                }
+            }
+        }
+        panic!("{key} {label} is not drawn");
+    };
+    assert!(dim("u", "시작"), "start on a running container");
+    assert!(!dim("s", "중지"), "stop on it works");
+    press(&mut app, KeyCode::Esc);
+
+    let sections = app.page_tables_for_tests();
+    let docker = sections
+        .iter()
+        .find(|s| s.title.contains("Docker ("))
+        .unwrap();
+    let off = |key: &str| {
+        docker.rows.iter().any(
+            |r| matches!(r, crate::help_table::Row::Pair { key: k, off: true, .. } if k == key),
+        )
+    };
+    assert!(off("u"), "{:?}", docker.title);
+    assert!(!off("s"));
+}
+
+#[test]
+fn why_not_the_docker_menu_on_a_stack_line() {
+    use crate::leader::Cmd::{self, Action as Act, Key, Letter};
+    const ONE: &str = "컨테이너 하나에 하는 일: 컨테이너 줄에서 누름";
+    let labelled = sample().replace(
+        "\"State\"",
+        "\"Labels\":\"com.docker.compose.project=shop\",\"State\"",
+    );
+    let fake = FakeDocker::listing(&labelled);
+    let (_t, mut app) = open_with(&fake);
+    press(&mut app, KeyCode::Up);
+    let cmds: [Cmd; 8] = [
+        Key(2),
+        Key(4),
+        Key(5),
+        Key(6),
+        Key(8),
+        Letter('o'),
+        Act(Action::Enter),
+        Act(Action::Quit),
+    ];
+    let o = Some(ONE);
+    for (cmd, want) in cmds.iter().zip([o, o, o, o, o, None, None, None]) {
+        let got = app.why_not_cmd(Context::Docker, *cmd);
+        assert_eq!(got.as_deref(), want, "{cmd:?}");
+    }
+}

@@ -27,6 +27,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Cmd;
 use crate::packages::{Kind, Listing, Manager, NpmSetup, Package, PackagesError};
 use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
@@ -230,6 +231,8 @@ pub struct PackagesPane {
     said: Vec<String>,
     /// The commands of the last change all succeeded: said as no warning.
     done: Option<String>,
+    /// `said` and `done` are what came of the last run.
+    ran: bool,
     runner: Arc<dyn Runner>,
     /// A clone goes with each worker until it has ended.
     readers: Arc<()>,
@@ -335,6 +338,7 @@ impl PackagesPane {
             ready: None,
             said: Vec::new(),
             done: None,
+            ran: false,
             readers: Arc::clone(readers),
             host: runner.host(),
             runner,
@@ -523,10 +527,23 @@ impl PackagesPane {
         });
     }
 
+    fn why_no_audit(&self) -> Option<String> {
+        let Some(manager) = self.manager else {
+            return Some(self.no_rows());
+        };
+        if let Some(why) = self.why_search_runs() {
+            return Some(why);
+        }
+        if self.reading.is_some() {
+            return Some(still_reading());
+        }
+        (manager == Manager::Brew && self.offline).then(audit_offline)
+    }
+
     /// Ask what is wrong with what is installed (`A`), on a worker.
     fn start_audit(&mut self) {
         let Some(manager) = self.manager else {
-            return;
+            return self.refuse(self.no_rows());
         };
         if self.wait_for_search() {
             return;
@@ -534,15 +551,11 @@ impl PackagesPane {
         self.working = None;
         self.ready = None;
         self.hush();
-        if self.reading.is_some() {
-            self.said = vec![still_reading()];
+        if let Some(why) = self.why_no_audit() {
+            self.said = vec![why];
             return;
         }
         let sends = manager == Manager::Brew;
-        if sends && self.offline {
-            self.said = vec![audit_offline()];
-            return;
-        }
         if sends && !self.given && !self.kept.load(AtOrd::SeqCst) {
             self.ask_to_send(Sends::Vulns);
             return;
@@ -603,29 +616,32 @@ impl PackagesPane {
         hosts
     }
 
-    /// Look for newer versions of npm's packages (`R`: it has no index to
-    /// refresh). That tells their registries what is installed: asked once.
-    fn check_newer(&mut self) {
-        if self.wait_for_search() || self.not_in_results() {
-            return;
+    fn why_no_newer_check(&self) -> Option<String> {
+        if let Some(why) = self.why_search_runs().or_else(|| self.why_not_in_results()) {
+            return Some(why);
         }
-        self.hush();
         if self.reading.is_some() {
-            self.said = vec![still_reading()];
-            return;
+            return Some(still_reading());
         }
-        let hosts = self.npm_hosts();
-        if hosts.is_empty() {
+        if self.npm_hosts().is_empty() {
             let public = self.offline.then(offline_why);
-            self.said = vec![public.unwrap_or_else(|| {
+            return Some(public.unwrap_or_else(|| {
                 t(
                     "새 버전을 물을 저장소가 없거나 알 수 없음",
                     "There is no known registry to ask for newer versions",
                 )
                 .into()
-            })];
-            return;
+            }));
         }
+        None
+    }
+
+    /// Look for newer versions of npm's packages (`R`: it has no index to
+    /// refresh). That tells their registries what is installed: asked once.
+    /// [`Self::why_no_newer_check`] has been asked.
+    fn check_newer(&mut self) {
+        self.hush();
+        let hosts = self.npm_hosts();
         let new: BTreeSet<String> = hosts.difference(&self.agreed).cloned().collect();
         if new.is_empty() {
             self.ask_newer(BTreeSet::new());
@@ -883,24 +899,31 @@ impl PackagesPane {
         self.searched.is_some()
     }
 
+    fn why_not_in_results(&self) -> Option<String> {
+        self.searched.as_ref()?;
+        Some(
+            if self.in_audit() {
+                t(
+                    "취약점 목록에서는 안 됨: Esc로 목록에 돌아가서",
+                    "Not in the audit: Esc goes back to the list",
+                )
+            } else {
+                t(
+                    "검색 결과에서는 안 됨: Esc로 목록에 돌아가서",
+                    "Not in the search results: Esc goes back to the list",
+                )
+            }
+            .into(),
+        )
+    }
+
     /// A key of the list of the installed, pressed over the results.
     fn not_in_results(&mut self) -> bool {
-        if self.searched.is_none() {
+        let Some(why) = self.why_not_in_results() else {
             return false;
-        }
-        self.done = None;
-        let why = if self.in_audit() {
-            t(
-                "취약점 목록에서는 안 됨: Esc로 목록에 돌아가서",
-                "Not in the audit: Esc goes back to the list",
-            )
-        } else {
-            t(
-                "검색 결과에서는 안 됨: Esc로 목록에 돌아가서",
-                "Not in the search results: Esc goes back to the list",
-            )
         };
-        self.said = vec![why.into()];
+        self.done = None;
+        self.said = vec![why];
         true
     }
 
@@ -923,82 +946,98 @@ impl PackagesPane {
         true
     }
 
-    /// Work out a change of the selected packages (or the one under the
-    /// cursor), of all, or of the index, on a worker.
-    fn request(&mut self, verb: Verb) {
+    /// The packages `verb` is about, and those left out of it because there
+    /// is nothing to do to them.
+    fn targets(&self, verb: Verb) -> (Vec<Package>, Vec<String>) {
+        let left_out = self.nothing_to_do(verb);
+        let (mut chosen, mut left) = (Vec::new(), Vec::new());
+        for p in self.picked() {
+            if !left_out(p) {
+                chosen.push(p.clone());
+            } else if verb != Verb::Upgrade || !left.contains(&p.id) {
+                left.push(p.id.clone());
+            }
+        }
+        (chosen, left)
+    }
+
+    /// Whether there is nothing for `verb` to do to a package: it is known
+    /// that there is no newer version, or it is installed already. A newer
+    /// version of one installed version of an id is that id's.
+    fn nothing_to_do(&self, verb: Verb) -> impl Fn(&Package) -> bool + '_ {
+        let newer: Option<HashSet<Id>> = (verb == Verb::Upgrade && self.checked && !self.held_back)
+            .then(|| {
+                let newer = self.rows.iter().filter(|p| p.available.is_some());
+                newer.map(id_of).collect()
+            });
+        let found = self.searched.as_ref().filter(|_| verb == Verb::Install);
+        move |p| {
+            newer.as_ref().is_some_and(|ids| !ids.contains(&id_of(p)))
+                || found.is_some_and(|f| f.there(p) == There::Yes)
+        }
+    }
+
+    /// Why `verb` cannot be worked out now.
+    fn why_no_request(&self, verb: Verb) -> Option<String> {
         if self.working.is_some() || self.ready.is_some() {
-            return;
+            return Some(
+                t(
+                    "앞의 확인이 아직 끝나지 않음",
+                    "Still working out the one before",
+                )
+                .into(),
+            );
         }
         let Some(manager) = self.manager else {
-            return;
+            return Some(self.no_rows());
         };
         if manager == Manager::Npm && verb == Verb::Refresh {
-            return self.check_newer();
+            return self.why_no_newer_check();
         }
         if manager.py().is_some() && matches!(verb, Verb::Refresh | Verb::UpgradeAll) {
             let name = manager.name();
-            self.hush();
-            if self.not_in_results() {
-                return;
-            }
-            self.said = vec![crate::tr!(
-                "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
-                "Newer versions are not checked for {name}: select packages, then u"
-            )];
-            return;
+            return self.why_not_in_results().or_else(|| {
+                Some(crate::tr!(
+                    "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
+                    "Newer versions are not checked for {name}: select packages, then u"
+                ))
+            });
         }
-        if verb != Verb::Install && self.not_in_results() {
-            return;
+        if verb != Verb::Install
+            && let Some(why) = self.why_not_in_results()
+        {
+            return Some(why);
         }
-        if self.wait_for_search() {
-            return;
+        if let Some(why) = self.why_search_runs() {
+            return Some(why);
         }
-        self.hush();
         if verb == Verb::Install && (self.searched.is_none() || self.in_audit()) {
             let how = t(
                 "설치는 i로 검색한 결과에서 I",
                 "To install, search with i, then press I",
             );
-            self.said = vec![how.into()];
-            return;
+            return Some(how.into());
         }
         // the rows may be those of before, and a reading dnf may hold the lock
         if self.reading.is_some() {
-            self.said = vec![still_reading()];
-            return;
+            return Some(still_reading());
         }
-        let mut upgraded = self.chosen();
-        let mut current = Vec::new();
-        if verb == Verb::Upgrade {
-            current = self.leave_current(&mut upgraded);
-            if upgraded.is_empty() && !current.is_empty() {
-                let names = current.join(" ");
-                self.said = vec![crate::tr!(
-                    "새 버전이 없음: {names}",
-                    "No newer version: {names}"
-                )];
-                return;
+        if matches!(verb, Verb::Upgrade | Verb::Install | Verb::Remove) {
+            let left_out = self.nothing_to_do(verb);
+            // (copied only for the reason: this is asked at every draw)
+            if self.picked().all(left_out) {
+                let (_, left) = self.targets(verb);
+                let names = sanitize(&left.join(" "));
+                return Some(match (left.is_empty(), verb) {
+                    (true, _) => self.no_rows(),
+                    (false, Verb::Upgrade) => {
+                        crate::tr!("새 버전이 없음: {names}", "No newer version: {names}")
+                    }
+                    (false, _) => {
+                        crate::tr!("이미 설치되어 있음: {names}", "Already installed: {names}")
+                    }
+                });
             }
-        }
-        if let Some(found) = &self.searched
-            && verb == Verb::Install
-        {
-            upgraded.retain(|p| {
-                let there = found.there(p) == There::Yes;
-                if there {
-                    current.push(p.id.clone());
-                }
-                !there
-            });
-            if upgraded.is_empty() && !current.is_empty() {
-                let names = current.join(" ");
-                self.said = vec![crate::tr!(
-                    "이미 설치되어 있음: {names}",
-                    "Already installed: {names}"
-                )];
-                return;
-            }
-            self.installing = upgraded.iter().map(id_of).collect();
         }
         let nothing_newer = !self.rows.iter().any(|p| p.available.is_some());
         if manager == Manager::Npm && verb == Verb::UpgradeAll && !self.checked && nothing_newer {
@@ -1006,8 +1045,37 @@ impl PackagesPane {
                 "새 버전을 아직 모름: R로 먼저 확인",
                 "Newer versions are not known yet: check with R first",
             );
-            self.said = vec![how.into()];
+            return Some(how.into());
+        }
+        None
+    }
+
+    /// Say why a key did nothing, in the place of what was said before. What
+    /// the last run said is not given up for there being no row.
+    fn refuse(&mut self, why: String) {
+        if self.ran && why == self.no_rows() {
             return;
+        }
+        self.hush();
+        self.said = vec![why];
+    }
+
+    /// Work out a change of the selected packages (or the one under the
+    /// cursor), of all, or of the index, on a worker.
+    fn request(&mut self, verb: Verb) {
+        if let Some(why) = self.why_no_request(verb) {
+            return self.refuse(why);
+        }
+        let Some(manager) = self.manager else {
+            return;
+        };
+        if manager == Manager::Npm && verb == Verb::Refresh {
+            return self.check_newer();
+        }
+        self.hush();
+        let (upgraded, current) = self.targets(verb);
+        if verb == Verb::Install {
+            self.installing = upgraded.iter().map(id_of).collect();
         }
         let change = match verb {
             Verb::Upgrade => Change::Upgrade(upgraded),
@@ -1043,37 +1111,16 @@ impl PackagesPane {
         }
     }
 
-    /// Take from `chosen` those of which it is known that there is no newer
-    /// version, and name them. A newer version of one installed version of
-    /// an id is that id's.
-    fn leave_current(&self, chosen: &mut Vec<Package>) -> Vec<String> {
-        let mut left = Vec::new();
-        if !self.checked || self.held_back {
-            return left;
-        }
-        let newer: HashSet<Id> = self
-            .rows
-            .iter()
-            .filter(|p| p.available.is_some())
-            .map(id_of)
-            .collect();
-        chosen.retain(|p| {
-            let keep = newer.contains(&id_of(p));
-            if !keep && !left.contains(&p.id) {
-                left.push(p.id.clone());
-            }
-            keep
-        });
-        left
+    /// The selected packages, or else the one under the cursor.
+    fn picked(&self) -> impl Iterator<Item = &Package> {
+        let none = self.selected.is_empty();
+        let cursor = self.current().filter(|_| none);
+        let marked = move |p: &&Package| !none && self.selected.contains(&id_of(p));
+        cursor.into_iter().chain(self.rows.iter().filter(marked))
     }
 
-    /// The selected packages, or else the one under the cursor.
     fn chosen(&self) -> Vec<Package> {
-        if self.selected.is_empty() {
-            return self.current().cloned().into_iter().collect();
-        }
-        let marked = |p: &&Package| self.selected.contains(&id_of(p));
-        self.rows.iter().filter(marked).cloned().collect()
+        self.picked().cloned().collect()
     }
 
     /// The change waiting to be asked.
@@ -1103,6 +1150,7 @@ impl PackagesPane {
 
     /// Say this in the window.
     pub fn tell(&mut self, said: Vec<String>) {
+        self.ran = false;
         self.said = said;
     }
 
@@ -1115,6 +1163,7 @@ impl PackagesPane {
     fn hush(&mut self) {
         self.said.clear();
         self.done = None;
+        self.ran = false;
     }
 
     /// Commands have run on the terminal: what went wrong, or that all
@@ -1133,6 +1182,7 @@ impl PackagesPane {
         self.selected.clear();
         self.said = said;
         self.done = done;
+        self.ran = true;
         self.ready = None;
         self.working = None;
         self.start();
@@ -1175,22 +1225,113 @@ impl PackagesPane {
         self.npm = None;
     }
 
-    /// Only Esc ends a search: its results would land on another list.
-    fn wait_for_search(&mut self) -> bool {
-        if self.searching.is_none() {
-            return false;
-        }
-        self.hush();
-        let why = match self.searching.as_ref().map(|s| s.what) {
-            Some(Look::Audit) => t("검사 중 (Esc 취소)", "Checking (Esc cancels)"),
-            Some(Look::Newer) => t(
+    fn why_search_runs(&self) -> Option<String> {
+        let why = match self.searching.as_ref()?.what {
+            Look::Audit => t("검사 중 (Esc 취소)", "Checking (Esc cancels)"),
+            Look::Newer => t(
                 "새 버전 확인 중 (Esc 취소)",
                 "Checking for newer versions (Esc cancels)",
             ),
-            _ => t("검색 중 (Esc 취소)", "Searching (Esc cancels)"),
+            Look::Search => t("검색 중 (Esc 취소)", "Searching (Esc cancels)"),
         };
-        self.said = vec![why.into()];
+        Some(why.into())
+    }
+
+    /// Only Esc ends a search: its results would land on another list.
+    fn wait_for_search(&mut self) -> bool {
+        let Some(why) = self.why_search_runs() else {
+            return false;
+        };
+        self.refuse(why);
         true
+    }
+
+    /// Why a command of the leader menu does nothing now.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        match cmd {
+            Cmd::Letter(c) => match c {
+                'u' => self.why_no_request(Verb::Upgrade),
+                'U' => self.why_no_request(Verb::UpgradeAll),
+                'd' => self.why_no_request(Verb::Remove),
+                'R' => self.why_no_request(Verb::Refresh),
+                'I' => self.why_no_request(Verb::Install),
+                'm' => self.why_no_next_manager(),
+                'A' => self.why_no_audit(),
+                'i' => self.why_no_prompt(),
+                'r' => self.why_no_reload(),
+                'y' => self.current().is_none().then(|| self.no_rows()),
+                'a' | 's' | '>' | '<' | '=' => self.why_not_in_results(),
+                _ => None,
+            },
+            Cmd::Action(Action::Enter) => self.why_no_details(),
+            _ => None,
+        }
+    }
+
+    fn why_no_reload(&self) -> Option<String> {
+        self.why_search_runs().or_else(|| self.why_not_in_results())
+    }
+
+    fn why_no_next_manager(&self) -> Option<String> {
+        self.why_no_reload().or_else(|| {
+            (!self.several()).then(|| match self.manager {
+                None => self.no_rows(),
+                Some(_) => t("다른 패키지 관리자가 없음", "There is no other manager").into(),
+            })
+        })
+    }
+
+    fn why_no_prompt(&self) -> Option<String> {
+        if self.manager.is_none() {
+            return Some(self.no_rows());
+        }
+        self.reading.is_some().then(still_reading)
+    }
+
+    /// (Enter also takes the details away, with no row under the cursor.)
+    fn why_no_details(&self) -> Option<String> {
+        (!self.details && self.current().is_none()).then(|| self.no_rows())
+    }
+
+    /// What is said where there is no row.
+    fn no_rows(&self) -> String {
+        if let Some(found) = &self.searched {
+            if let Some(e) = &found.error {
+                sanitize(e)
+            } else if let Some((checked, complete)) = found.audit
+                && self.filter.is_empty()
+            {
+                audit_empty(self, checked, complete)
+            } else if !found.asked {
+                t("검색하지 않음", "Not searched").into()
+            } else if !self.filter.is_empty() {
+                t("일치하는 항목 없음", "Nothing matches").into()
+            } else {
+                t("찾은 패키지가 없음", "Nothing found").into()
+            }
+        } else if let Some(e) = &self.error {
+            if self.runner.lost() {
+                sanitize(e)
+            } else {
+                format!("{} · r {}", sanitize(e), t("다시 시도", "try again"))
+            }
+        } else if self.loading() {
+            t("읽는 중…", "Loading…").into()
+        } else if !self.filter.is_empty() {
+            let needle = self.filter.to_lowercase();
+            let hidden = |p: &Package| !self.lists(p) && matches(p, &needle);
+            if self.rows.iter().any(hidden) {
+                t(
+                    "일치하는 항목 없음 · a 의존성까지 보기",
+                    "Nothing matches · a shows dependencies",
+                )
+                .into()
+            } else {
+                t("일치하는 항목 없음", "Nothing matches").into()
+            }
+        } else {
+            t("설치된 패키지가 없음", "No packages installed").into()
+        }
     }
 
     /// Read again, unless a reading is on its way.
@@ -1201,15 +1342,15 @@ impl PackagesPane {
         // what waits to be asked was made from the list that goes
         self.working = None;
         self.ready = None;
-        self.hush();
         if self.reading.is_none() {
+            self.hush();
             self.start();
         }
     }
 
     fn next_manager(&mut self) {
-        if self.wait_for_search() || self.not_in_results() || !self.several() {
-            return;
+        if let Some(why) = self.why_no_next_manager() {
+            return self.refuse(why);
         }
         let at = self.managers.iter().position(|&m| Some(m) == self.manager);
         self.manager = Some(self.managers[(at.unwrap_or(0) + 1) % self.managers.len()]);
@@ -1403,7 +1544,10 @@ impl PackagesPane {
             Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
             Some(Action::Home) => self.cursor = 0,
             Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
-            Some(Action::Enter) => self.details = !self.details && self.current().is_some(),
+            Some(Action::Enter) => match self.why_no_details() {
+                Some(why) => self.refuse(why),
+                None => self.details = !self.details && self.current().is_some(),
+            },
             Some(Action::Quit | Action::Packages) => return Outcome::Close,
             Some(Action::Cancel) => return self.back(),
             _ => {}
@@ -1439,7 +1583,11 @@ impl PackagesPane {
                     // its names are for people, a command takes the id
                     Some(p) if p.kind == Kind::Winget => Outcome::Copy(sanitize(&p.id)),
                     Some(p) => Outcome::Copy(sanitize(&p.name)),
-                    None => Outcome::None,
+                    None => {
+                        let why = self.no_rows();
+                        self.refuse(why);
+                        Outcome::None
+                    }
                 });
             }
             KeyCode::Esc => return Some(self.back()),
@@ -1452,13 +1600,12 @@ impl PackagesPane {
     /// the list is read: what is installed comes from it, and a reading dnf
     /// may hold the lock.
     fn open_prompt(&mut self) {
-        if self.manager.is_none() {
-            return;
+        if let Some(why) = self.why_no_prompt() {
+            return self.refuse(why);
         }
-        self.hush();
-        if self.reading.is_some() {
-            self.said = vec![still_reading()];
-            return;
+        // (over an empty list, what the last run said is all there is to read)
+        if !(self.ran && self.current().is_none()) {
+            self.hush();
         }
         self.prompt = Some(self.last.clone());
     }
@@ -2369,43 +2516,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         lines.push(Line::styled(text, style));
     }
     if pane.order.is_empty() {
-        let message = if let Some(found) = &pane.searched {
-            if let Some(e) = &found.error {
-                sanitize(e)
-            } else if let Some((checked, complete)) = found.audit
-                && pane.filter.is_empty()
-            {
-                audit_empty(pane, checked, complete)
-            } else if !found.asked {
-                t("검색하지 않음", "Not searched").into()
-            } else if !pane.filter.is_empty() {
-                t("일치하는 항목 없음", "Nothing matches").into()
-            } else {
-                t("찾은 패키지가 없음", "Nothing found").into()
-            }
-        } else if let Some(e) = &pane.error {
-            if pane.runner.lost() {
-                sanitize(e)
-            } else {
-                format!("{} · r {}", sanitize(e), t("다시 시도", "try again"))
-            }
-        } else if pane.loading() {
-            t("읽는 중…", "Loading…").into()
-        } else if !pane.filter.is_empty() {
-            let needle = pane.filter.to_lowercase();
-            let hidden = |p: &Package| !pane.lists(p) && matches(p, &needle);
-            if pane.rows.iter().any(hidden) {
-                t(
-                    "일치하는 항목 없음 · a 의존성까지 보기",
-                    "Nothing matches · a shows dependencies",
-                )
-                .into()
-            } else {
-                t("일치하는 항목 없음", "Nothing matches").into()
-            }
-        } else {
-            t("설치된 패키지가 없음", "No packages installed").into()
-        };
+        let message = pane.no_rows();
         for m in wrap(&message, w.saturating_sub(1)).iter().take(body) {
             lines.push(text_line(m, base));
         }
@@ -3292,6 +3403,18 @@ mod tests {
         let fake = Fake::npm(&installed, &[("semver", "7.8.6")]);
         fake.npm_says(" config get @", out(0, "http://key@npm.corp/\n", ""));
         fake
+    }
+
+    #[test]
+    fn a_reason_takes_no_control_characters_from_a_package_name() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::brew(&[("wget", "1.0")], &[]);
+            let mut p = open(&f);
+            p.rows[0].id = "wg\u{1b}[31m\net".into();
+            let got = p.why_not(Cmd::Letter('u')).expect("nothing newer");
+            assert!(got.starts_with("새 버전이 없음: wg"), "{got:?}");
+            assert!(!got.chars().any(char::is_control), "{got:?}");
+        });
     }
 
     #[test]

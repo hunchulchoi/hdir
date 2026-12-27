@@ -26,7 +26,7 @@ fn no_shell_in_trash() -> String {
     .into()
 }
 
-fn busy_now() -> String {
+pub(super) fn busy_now() -> String {
     t("작업 진행 중", "Operation in progress").into()
 }
 
@@ -39,15 +39,14 @@ fn needs_a_file() -> String {
 }
 
 impl App {
-    /// Why `action` does nothing now in `ctx`, or `None` when it works. A
-    /// window's own menu is not looked into: its commands say it themselves.
+    /// Why `action` does nothing now in `ctx`, or `None` when it works.
     pub(super) fn why_not(&self, ctx: Context, action: Action) -> Option<String> {
         match ctx {
             // (the shell's menu runs the panel's actions)
             Context::Panel | Context::Shell => self.why_not_panel(action),
             Context::Trash => self.why_not_trash(action),
             Context::Viewer => self.why_not_viewer(action),
-            _ => None,
+            _ => self.why_not_window(ctx, Cmd::Action(action)),
         }
     }
 
@@ -55,9 +54,27 @@ impl App {
     pub(super) fn why_not_cmd(&self, ctx: Context, cmd: Cmd) -> Option<String> {
         match cmd {
             Cmd::Action(action) => self.why_not(ctx, action),
-            // (the `.env` window knows what its letters have to do)
-            Cmd::Letter(c) if ctx == Context::Env => self.env.as_ref()?.why_not(c),
-            Cmd::Sort(_) | Cmd::SortReverse | Cmd::Key(_) | Cmd::Letter(_) => None,
+            Cmd::Sort(_) | Cmd::SortReverse | Cmd::Key(_) | Cmd::Letter(_) => {
+                self.why_not_window(ctx, cmd)
+            }
+        }
+    }
+
+    /// A tool window's own view knows what its commands have to do.
+    fn why_not_window(&self, ctx: Context, cmd: Cmd) -> Option<String> {
+        match ctx {
+            Context::Env => match cmd {
+                Cmd::Letter(c) => self.env.as_ref()?.why_not(c),
+                _ => None,
+            },
+            Context::Docker => self.docker.as_ref()?.why_not(cmd),
+            Context::Services => self.services.as_ref()?.why_not(cmd),
+            Context::Packages => self.packages.as_ref()?.why_not(cmd),
+            Context::Cron => self.cron.as_ref()?.why_not(cmd),
+            Context::Git => (self.git.as_ref()?).why_not(cmd, self.git_write.running()),
+            Context::Search => self.why_not_search(cmd),
+            Context::Cleanup => self.why_not_cleanup(cmd),
+            _ => None,
         }
     }
 
@@ -285,11 +302,7 @@ impl App {
             }),
             CycleColumns => self.why_no_column_set(),
 
-            Undo if self.busy() => Some(busy_now()),
-            Undo => self
-                .undo
-                .is_empty()
-                .then(|| t("되돌릴 작업 없음", "Nothing to undo").into()),
+            Undo => self.why_no_undo(),
             Update => self.why_no_update(),
             Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
             | Hotlist8 | Hotlist9 => {

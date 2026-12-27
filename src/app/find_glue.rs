@@ -96,6 +96,10 @@ impl App {
 
     /// What a key or a leader menu entry does on the search results.
     pub(super) fn search_action(&mut self, action: Action) {
+        if let Some(why) = self.why_not_search(crate::leader::Cmd::Action(action)) {
+            self.status = Some(why);
+            return;
+        }
         if action == Action::FeedPanel {
             self.feed_panel();
             return;
@@ -189,15 +193,6 @@ impl App {
                     None => self.view_remote(session, path),
                 }
             }
-            Action::Edit => {
-                self.status = Some(
-                    crate::keymap::with_key_names(crate::i18n::t(
-                        "서버의 파일: Alt+O로 그 폴더에 가서 F4",
-                        "A file on the server: Alt+O to its folder, then F4",
-                    ))
-                    .into(),
-                );
-            }
             Action::Enter | Action::View => {}
             _ => return false,
         }
@@ -212,26 +207,14 @@ impl App {
         let Some(view) = self.search.as_ref() else {
             return;
         };
-        let Some(text) = view.text.clone() else {
-            self.status = Some(
-                crate::i18n::t(
-                    "이름만 찾은 결과: 정규식·대소문자는 글자 찾기에만 씀",
-                    "A name search: regex and case are for finding text",
-                )
-                .into(),
-            );
+        if view.text.is_none() {
             return;
-        };
+        }
         let mut flags = view.flags;
         if action == Action::SearchRegex {
             flags.regex = !flags.regex;
         } else {
             flags.case = !flags.case;
-        }
-        if let Err(e) = crate::search::Needle::compile(&text, flags.regex, flags.case) {
-            let e = crate::search_view::clean(&e.replace('\n', " "));
-            self.status = Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"));
-            return;
         }
         self.search_flags = flags;
         self.search_again();
@@ -250,52 +233,60 @@ impl App {
         self.spawn_search(root, pattern, text, session);
     }
 
+    /// Why a command of the results does nothing now.
+    pub(super) fn why_not_search(&self, cmd: crate::leader::Cmd) -> Option<String> {
+        match cmd {
+            crate::leader::Cmd::Action(Action::FeedPanel) => self.why_no_feed(),
+            crate::leader::Cmd::Action(action) => self.search.as_ref()?.why_not(action),
+            _ => None,
+        }
+    }
+
+    /// Why the results cannot go to the panel as a list.
+    fn why_no_feed(&self) -> Option<String> {
+        use crate::search_view::State;
+        let view = self.search.as_ref()?;
+        let say = |ko, en| Some(crate::i18n::t(ko, en).into());
+        if view.session.is_some() {
+            return say(
+                "서버에서 찾은 결과는 패널 목록으로 보낼 수 없음",
+                "Results found on a server cannot go to a panel list",
+            );
+        }
+        if matches!(view.state, State::Waiting | State::Running) {
+            return say(
+                "검색이 끝난 뒤에 보낼 수 있음 (Esc로 멈춤)",
+                "Wait for the search to end (Esc stops it) before sending",
+            );
+        }
+        if view.hits.is_empty() {
+            return say("보낼 결과가 없음", "No results to send");
+        }
+        let panel = &self.panels[self.active];
+        // only the folder that was searched: a panel that has moved on, a
+        // server or an archive would show paths that are not its own
+        let here = matches!(panel.location, Location::Local | Location::List(_))
+            && panel.cwd == view.root
+            && self.trash_views[self.active].is_none();
+        if !here {
+            return say(
+                "패널이 검색한 폴더에 있지 않아 보낼 수 없음",
+                "The panel is not in the folder that was searched",
+            );
+        }
+        None
+    }
+
     /// Tab on the search results: show them in the active panel as a list
     /// of files from many folders, and close the page. The files are looked
     /// at again on a worker (sizes, times); nothing is searched again.
     fn feed_panel(&mut self) {
         use crate::search_view::State;
-        let say = |app: &mut App, ko: &'static str, en: &'static str| {
-            app.status = Some(crate::i18n::t(ko, en).into());
-        };
         let Some(view) = self.search.as_ref() else {
             return;
         };
-        if view.session.is_some() {
-            say(
-                self,
-                "서버에서 찾은 결과는 패널 목록으로 보낼 수 없음",
-                "Results found on a server cannot go to a panel list",
-            );
-            return;
-        }
-        if matches!(view.state, State::Waiting | State::Running) {
-            say(
-                self,
-                "검색이 끝난 뒤에 보낼 수 있음 (Esc로 멈춤)",
-                "Wait for the search to end (Esc stops it) before sending",
-            );
-            return;
-        }
-        if view.hits.is_empty() {
-            say(self, "보낼 결과가 없음", "No results to send");
-            return;
-        }
         let idx = self.active;
         let panel = &self.panels[idx];
-        // only the folder that was searched: a panel that has moved on, a
-        // server or an archive would show paths that are not its own
-        let here = matches!(panel.location, Location::Local | Location::List(_))
-            && panel.cwd == view.root
-            && self.trash_views[idx].is_none();
-        if !here {
-            say(
-                self,
-                "패널이 검색한 폴더에 있지 않아 보낼 수 없음",
-                "The panel is not in the folder that was searched",
-            );
-            return;
-        }
         let back_focus = match &panel.location {
             // a list fed from a list goes back to the same folder place
             Location::List(old) => old.back_focus.clone(),
