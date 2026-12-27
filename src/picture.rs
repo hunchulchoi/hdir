@@ -27,6 +27,8 @@ pub struct Caps {
     pub max_side: u32,
     pub max_pixels: u64,
     pub max_alloc: u64,
+    /// Bytes of memory that are free, where running out of them ends programs.
+    pub free: fn() -> Option<u64>,
 }
 
 impl Caps {
@@ -35,6 +37,7 @@ impl Caps {
         max_side: 32768,
         max_pixels: 64 * 1024 * 1024,
         max_alloc: 256 * 1024 * 1024,
+        free: free_memory,
     };
 
     /// Whether a header that claims `width` × `height`, decoded into `bytes`,
@@ -45,6 +48,31 @@ impl Caps {
             && u64::from(width) * u64::from(height) <= self.max_pixels
             && bytes <= self.max_alloc
     }
+}
+
+/// Free memory on Linux, the container's own limit counted in: there a program
+/// that asks for more than there is gets killed. Elsewhere the system pages.
+#[cfg(target_os = "linux")]
+fn free_memory() -> Option<u64> {
+    let mut sys = sysinfo::System::new().ok()?;
+    sys.refresh_memory();
+    let group = sys.cgroup_limits().map(|c| (c.total_memory, c.rss));
+    Some(left(sys.available_memory(), group))
+}
+
+/// What is left of `available`, in a container of (its limit, what its programs
+/// hold). The file cache of a container is not counted as taken, as it is not
+/// in `available`: it goes when memory is asked for.
+#[cfg(any(target_os = "linux", test))]
+fn left(available: u64, group: Option<(u64, u64)>) -> u64 {
+    group.map_or(available, |(limit, held)| {
+        available.min(limit.saturating_sub(held))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_memory() -> Option<u64> {
+    None
 }
 
 /// The formats shown, known by their first bytes.
@@ -149,6 +177,8 @@ impl Picture {
 pub enum Refused {
     TooBig,
     Unreadable,
+    /// Not now: too little memory is free.
+    NoRoom,
 }
 
 /// What the preview says of a picture that is not shown. The reason goes
@@ -160,6 +190,10 @@ pub fn note(format: Format, size: u64, why: Refused) -> String {
             "the picture is too big to show",
         ),
         Refused::Unreadable => t("읽을 수 없는 그림", "the picture cannot be read"),
+        Refused::NoRoom => t(
+            "남은 메모리가 적어 그림을 보여 주지 않음",
+            "too little free memory to show the picture",
+        ),
     };
     format!("{why} · {} · {}", format.name(), human_size(size))
 }
@@ -197,6 +231,13 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     let (w, h) = decoder.dimensions();
     if !caps.admits(w, h, decoder.total_bytes()) {
         return Err(Refused::TooBig);
+    }
+    // next to its pixels a decoder may keep a second canvas (GIF, WebP) or the
+    // coefficients of a progressive JPEG, six bytes a pixel; half of what is
+    // free is left alone
+    let need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6;
+    if (caps.free)().is_some_and(|free| need > free / 2) {
+        return Err(Refused::NoRoom);
     }
     // a broken EXIF block does not take the picture with it
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
@@ -292,6 +333,8 @@ pub fn load(head: Vec<u8>, rest: impl Read, format: Format, size: u64, caps: &Ca
     }
     match decode(&bytes, format, size, caps) {
         Ok(p) => Preview::Picture(Arc::new(p)),
+        // an error is not kept: the next look may find more memory
+        Err(why @ Refused::NoRoom) => Preview::Error(note(format, size, why)),
         Err(why) => Preview::Info(note(format, size, why)),
     }
 }

@@ -565,3 +565,37 @@ fn draw_time() {
         );
     }
 }
+
+#[test]
+fn a_picture_is_not_decoded_into_the_last_of_the_free_memory() {
+    // 100×100: 40 000 bytes of pixels and up to 60 000 next to them
+    let bytes = png(100, 100);
+    let with = |free: fn() -> Option<u64>| {
+        let caps = Caps {
+            free,
+            ..Caps::DEFAULT
+        };
+        load(bytes.clone(), std::io::empty(), Format::Png, 1, &caps)
+    };
+    let short = with(|| Some(199_999));
+    let Preview::Error(e) = &short else {
+        panic!("{short:?}");
+    };
+    assert!(e.contains("메모리") && e.contains("PNG"), "{e}");
+    assert!(matches!(with(|| Some(200_000)), Preview::Picture(_)));
+    assert!(matches!(with(|| None), Preview::Picture(_)));
+}
+
+#[test]
+fn free_memory_is_asked_for_on_linux_only() {
+    assert_eq!(free_memory().is_some(), cfg!(target_os = "linux"));
+    assert!(free_memory().is_none_or(|b| b > 0));
+}
+
+#[test]
+fn a_container_leaves_its_limit_less_what_its_programs_hold() {
+    assert_eq!(left(900, None), 900);
+    assert_eq!(left(900, Some((500, 100))), 400);
+    assert_eq!(left(300, Some((500, 100))), 300);
+    assert_eq!(left(900, Some((500, 600))), 0);
+}
