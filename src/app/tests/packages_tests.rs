@@ -2571,3 +2571,19 @@ fn packages_the_smallest_half_has_room_for_the_names() {
         }
     });
 }
+
+/// The window about a new version of hdir would take the answer.
+#[test]
+fn packages_question_about_sending_keeps_the_new_version_window_away() {
+    let fake = FakeBrew::brew(&[("zsh", "5.9")], &[]);
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    assert!(app.new_version_may_ask(), "over the list it may");
+    press(&mut app, KeyCode::Char('A'));
+    assert!(app.packages.as_ref().unwrap().asks_to_send());
+    assert!(!app.new_version_may_ask());
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.new_version_may_ask());
+}

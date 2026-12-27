@@ -111,6 +111,9 @@ pub struct Config {
     /// `true` (default) or `false`: colours for the parts of a log line; see
     /// [`crate::logcolor`]. Read like `confirm_quit`.
     pub log_colors: Option<toml::Value>,
+    /// `true` (default) or `false`: hide `.env` values in preview and the F3
+    /// viewer; see [`crate::envfile`]. Read like `confirm_quit`.
+    pub mask_env: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
@@ -778,6 +781,14 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
                     "config: [update] interval_hours must be an integer of at least 1, ignored"
                 )),
             },
+            "notify" => match val.as_str() {
+                Some("window") => out.notify = crate::update::Notify::Window,
+                Some("status") => out.notify = crate::update::Notify::Status,
+                _ => warnings.push(crate::tr!(
+                    "config: [update] notify는 \"window\" 또는 \"status\"여야 함, 무시",
+                    "config: [update] notify must be \"window\" or \"status\", ignored"
+                )),
+            },
             other => warnings.push(crate::tr!(
                 "config: [update]의 알 수 없는 키 '{other}' 무시",
                 "config: ignoring unknown [update] key '{other}'"
@@ -849,6 +860,9 @@ pub struct Settings {
     /// The `log_colors` setting: levels, times, addresses … of a log line in
     /// their own colours (default on).
     pub log_colors: bool,
+    /// The `mask_env` setting: hide secret `.env` values in preview and F3
+    /// viewer by default (default on).
+    pub mask_env: bool,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -1077,6 +1091,18 @@ fn resolve_log_colors(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `mask_env` value, read the same way.
+fn resolve_mask_env(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: mask_env는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: mask_env must be true or false, using the default (true)"
+        )),
+    }
+}
+
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     settings_from(dir, read_config(dir))
 }
@@ -1207,6 +1233,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let mask_env = match resolve_mask_env(config.mask_env.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
         Ok(m) => m,
         Err(w) => {
@@ -1282,6 +1315,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         splash,
         hangul_notice,
         log_colors,
+        mask_env,
         restore,
         columns,
         dir_jump,
@@ -3169,16 +3203,21 @@ update_zoxide = false
         let default = crate::update::UpdateConfig {
             check: true,
             interval_hours: 6,
+            notify: crate::update::Notify::Window,
         };
         assert_eq!(read(""), (default, Vec::new()));
         let (c, w) = read("[update]\ncheck = false\ninterval_hours = 1\n");
         assert_eq!((c.check, c.interval_hours, w.len()), (false, 1, 0));
+        let (c, w) = read("[update]\nnotify = \"status\"\n");
+        assert_eq!((c.notify, w.len()), (crate::update::Notify::Status, 0));
         for bad in [
             "update = 1",
             "[update]\ncheck = \"no\"",
             "[update]\ninterval_hours = 0",
             "[update]\ninterval_hours = -3",
             "[update]\ninterval_hours = 1.5",
+            "[update]\nnotify = \"modal\"",
+            "[update]\nnotify = false",
             "[update]\nchek = false",
         ] {
             let (c, w) = read(bad);

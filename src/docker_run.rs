@@ -17,6 +17,7 @@ use crate::docker::{
     local_program, op_args, parse_ps, ps_args, remote_script, remote_script_capped,
     remote_script_follow,
 };
+use crate::docker_places::{Place, inspect_args, parse_places};
 use crate::monitor_remote::{CloseGuard, run_bounded};
 use crate::session::{Cmd, CmdOutput, RemoteSession, Stream};
 
@@ -46,6 +47,10 @@ pub trait Transport: Send + Sync {
     fn tty_argv(&self, args: &[String]) -> Result<Vec<OsString>, DockerError>;
     /// The server this is about (`None`: this computer).
     fn host(&self) -> Option<String>;
+    /// The session that goes over, for a server.
+    fn session(&self) -> Option<Arc<RemoteSession>> {
+        None
+    }
     /// The program the person asked for with `[docker] command`.
     fn asked_program(&self) -> Option<String>;
     /// Which docker this is, for telling that two panes act on the same
@@ -163,6 +168,10 @@ impl RemoteTransport {
 }
 
 impl Transport for RemoteTransport {
+    fn session(&self) -> Option<Arc<RemoteSession>> {
+        Some(Arc::clone(&self.session))
+    }
+
     fn run_action(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         let script = remote_script_follow(self.command.as_deref(), args);
         match crate::monitor_remote::run_streamed(&self.session, &script, cancel, limit, OUTPUT_CAP)
@@ -376,6 +385,31 @@ pub fn run_op(t: &dyn Transport, op: Op, id: &str, cancel: &AtomicBool) -> Resul
     } else {
         Err(failure(&out).message(t.asked_program().as_deref()))
     }
+}
+
+/// Where these containers come from: `docker inspect` once.
+pub fn fetch_places(
+    t: &dyn Transport,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> Result<Vec<Place>, String> {
+    let args = inspect_args(ids)?;
+    let out = t.run(&args, LIST_TIMEOUT, cancel);
+    let (places, unread) = parse_places(&out.stdout);
+    // (one container of a stack may be gone: the others have answered)
+    if !places.is_empty() {
+        return Ok(places);
+    }
+    if out.code != Some(0) {
+        return Err(failure(&out).message(t.asked_program().as_deref()));
+    }
+    if unread > 0 {
+        return Err(crate::tr!(
+            "docker의 답을 읽지 못함",
+            "docker's answer could not be read"
+        ));
+    }
+    Ok(places)
 }
 
 /// What the listing worker sends.

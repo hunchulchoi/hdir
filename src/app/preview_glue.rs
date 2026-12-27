@@ -4,11 +4,17 @@ use super::*;
 
 /// The preview hook for a target: plain local files only (a remote or
 /// archive entry gets the built-in preview, and nothing runs for it).
+/// Secret `.env` files also skip external hooks while `mask_env` is enabled so
+/// hooks cannot leak raw values.
 pub(super) fn hook_for<'a>(
     hooks: &'a crate::preview_hook::PreviewHooks,
     target: &PreviewTarget,
+    mask_env: bool,
 ) -> Option<&'a crate::preview_hook::Hook> {
-    if target.session.is_some() || target.archive.is_some() {
+    if target.session.is_some()
+        || target.archive.is_some()
+        || (mask_env && crate::env_guard::is_secret_env_path(&target.path))
+    {
         return None;
     }
     hooks.find(&target.path)
@@ -111,6 +117,7 @@ impl App {
                 path: jump.path_of(hit),
                 session: None,
                 archive: None,
+                is_symlink: false,
             });
         }
         let panel = self.active_panel();
@@ -135,6 +142,7 @@ impl App {
             path: panel.entry_path(e),
             session: panel.location.session().cloned(),
             archive,
+            is_symlink: matches!(e.kind, EntryKind::Symlink { .. }),
         })
     }
 
@@ -186,8 +194,11 @@ impl App {
                     if current.is_some() {
                         st.cache.remove(&k); // an older answer: no longer so
                     }
-                } else if current.is_some() || !st.cache.contains(&k) {
-                    // (a read for an earlier position may be the older one)
+                } else if k.mask_env() == self.settings.mask_env
+                    && (current.is_some() || !st.cache.contains(&k))
+                {
+                    // (a read for an earlier position may be the older one;
+                    // never cache a late read from before a mask_env change)
                     st.cache.put(k, result.clone());
                 }
             }
@@ -220,7 +231,8 @@ impl App {
             && !self.preview.requested
         {
             let key = self.preview_key(&target);
-            let hook = hook_for(&self.settings.preview, &target).cloned();
+            let mask_env = self.settings.mask_env;
+            let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
             // its own, and the worker is not given up before it ends
@@ -246,8 +258,21 @@ impl App {
                 let cancel = Arc::clone(&st.cancel);
                 std::thread::spawn(move || {
                     let uncached = std::cell::Cell::new(false);
-                    let result =
-                        preview_sched::guarded(|| match (&target.archive, &target.session) {
+                    let result = preview_sched::guarded(|| {
+                        let is_secret = mask_env
+                            && match (&target.archive, &target.session) {
+                                (Some(_), _) => crate::env_guard::is_secret_env_path(&target.path),
+                                (None, Some(sess)) => remote_ops::is_secret_env_remote(
+                                    sess,
+                                    &target.path,
+                                    target.is_symlink,
+                                ),
+                                (None, None) => {
+                                    crate::env_guard::is_secret_env_resolved(&target.path)
+                                }
+                            };
+                        let effective_hook = (!is_secret).then_some(hook.as_ref()).flatten();
+                        let raw = match (&target.archive, &target.session) {
                             (Some(a), _) if !a.file => Preview::Info(
                                 crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive")
                                     .into(),
@@ -267,14 +292,16 @@ impl App {
                                     &away,
                                     &crate::cloud::is_not_downloaded,
                                     &runner,
-                                    hook.as_ref(),
+                                    effective_hook,
                                     &target.path,
                                     &cancel,
                                 );
                                 uncached.set(keep_out);
                                 p
                             }
-                        });
+                        };
+                        preview::mask_env_preview_if(is_secret, raw)
+                    });
                     // a failed hook is not cached: it may work next time
                     let key = key.filter(|_| !uncached.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
@@ -311,8 +338,8 @@ impl App {
             return None;
         }
         let c = Self::local_file_candidate(panel, panel.current()?)?;
-        let rule = hook_for(&self.settings.preview, target).map(|h| h.id());
-        (c.path == target.path).then(|| c.key.with_rule(rule))
+        let rule = hook_for(&self.settings.preview, target, self.settings.mask_env).map(|h| h.id());
+        (c.path == target.path).then(|| c.key.with_rule(rule).with_mask_env(self.settings.mask_env))
     }
 
     /// A local, plain-file entry as something to read and cache.
@@ -342,11 +369,16 @@ impl App {
             return;
         }
         let at = panel.cursor;
+        let mask_env = self.settings.mask_env;
         let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
             .into_iter()
             .flatten()
             .filter_map(|i| panel.entries.get(i))
             .filter_map(|e| Self::local_file_candidate(panel, e))
+            .map(|mut c| {
+                c.key = c.key.with_mask_env(mask_env);
+                c
+            })
             // a hook runs only for the shown file, never ahead of the cursor
             .filter(|c| self.settings.preview.find(&c.path).is_none())
             .collect();
@@ -365,12 +397,14 @@ impl App {
                 if is_away_note(&p) {
                     key = None;
                 }
-                p
+                let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
+                preview::mask_env_preview_if(is_secret, p)
             });
             let target = PreviewTarget {
                 path: c.path,
                 session: None,
                 archive: None,
+                is_symlink: false,
             };
             let _ = tx.send((id, target, result, key, PreviewRead::Ahead(r)));
         });

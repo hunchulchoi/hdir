@@ -241,15 +241,16 @@ fn hooks_apply_to_plain_local_files_only() {
         path: PathBuf::from("/p/a.json"),
         session: None,
         archive: None,
+        is_symlink: false,
     };
-    assert!(hook_for(&hooks, &local).is_some());
+    assert!(hook_for(&hooks, &local, true).is_some());
     let remote = PreviewTarget {
         session: Some(crate::testutil::session(crate::testutil::FakeCmd::new(
             |_| crate::testutil::fail(1, ""),
         ))),
         ..local
     };
-    assert!(hook_for(&hooks, &remote).is_none());
+    assert!(hook_for(&hooks, &remote, true).is_none());
 }
 
 #[test]

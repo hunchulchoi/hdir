@@ -92,11 +92,17 @@ mod tree_boxes;
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 
+#[path = "env_mask_tests.rs"]
+mod env_mask;
+
 #[path = "dircmp_app_tests.rs"]
 mod dircmp_app;
 
 #[path = "disk_usage_tests.rs"]
 mod disk_usage;
+
+#[path = "docker_places_tests.rs"]
+mod docker_places;
 
 #[path = "docker_tests.rs"]
 mod docker_pane;

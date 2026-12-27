@@ -130,8 +130,13 @@ impl App {
                     return false;
                 };
                 self.press_key(KeyEvent::from(KeyCode::Enter));
-                if let Some((dialog, _)) = &mut self.dialog {
-                    dialog.refused(before, of);
+                match &mut self.dialog {
+                    // passed over: none of its buttons stays chosen for Enter
+                    Some((dialog, PendingAction::NewVersion(_))) => {
+                        dialog.choose(before, of);
+                    }
+                    Some((dialog, _)) => dialog.refused(before, of),
+                    None => {}
                 }
                 return true;
             }
@@ -461,12 +466,12 @@ impl App {
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.last_input = Some((self.mono)());
                 let Some(held) = &mut self.mouse.held else {
                     return Some(false);
                 };
                 // (the next picture shows how far it goes)
                 held.to = Some(at);
-                self.last_input = Some((self.mono)());
                 Some(true)
             }
             MouseEventKind::Up(_) => Some(false),

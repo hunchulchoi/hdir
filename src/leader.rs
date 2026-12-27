@@ -310,6 +310,7 @@ impl Cmd {
                     )
             }
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
+            (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
             (Context::Packages, Cmd::Letter(c)) => {
                 matches!(
@@ -479,6 +480,7 @@ impl Cmd {
                     | A::FollowFilter
                     | A::ToggleJson
                     | A::ToggleMarkdown
+                    | A::ToggleEnvMask
                     | A::Edit
                     | A::Help
             ),
@@ -648,6 +650,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Help => ("도움말", "Help"),
         A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
         A::ToggleJson => ("JSON 서식", "JSON view"),
+        A::ToggleEnvMask => ("값 가리기/보기", "Hide/show values"),
         A::JobList => ("작업 목록", "Jobs"),
         A::DeletePermanent => ("영구 삭제", "Delete for good"),
         A::QuitNoCd => ("이동 없이 종료", "Quit, stay here"),
@@ -978,6 +981,7 @@ fn viewer_menu() -> Group {
         act('e', A::Edit),
         act('m', A::ToggleMarkdown),
         act('j', A::ToggleJson),
+        act('v', A::ToggleEnvMask),
         named('t', A::Home, "맨 위로", "Top"),
         named('b', A::End, "맨 아래로", "Bottom"),
         act('?', A::Help),
@@ -1054,6 +1058,7 @@ fn docker_menu() -> Group {
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
         named('l', A::Enter, "로그", "Logs"),
+        letter('o', "폴더·설정 파일", "Go to its folder"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }

@@ -91,6 +91,8 @@ impl App {
             let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
+            let server = |app: &App| app.panels[idx].location.session().map(Arc::as_ptr);
+            let before_server = server(self);
             let failed = res.result.is_err();
             let still_there = res.still_there;
             if self.panels[idx].finish_load(res) {
@@ -99,17 +101,18 @@ impl App {
                 if let Some((kind, _)) = self.window_jump.take_if(|(_, l)| *l == id)
                     && !failed
                 {
-                    // the files it went to are in sight beside it
-                    if idx == self.active && self.tool_beside() == Some(kind) {
-                        self.leave_tool();
-                    } else {
-                        self.close_tool(kind);
-                    }
+                    self.tool_hands_over(kind, idx);
                 }
                 self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
                 // around in it and out again is not a trip somewhere else
-                if self.panels[idx].real_cwd() != before_real {
+                if server(self) != before_server {
+                    // (`cd -` is for one computer)
+                    self.prev_dirs[idx] = None;
+                    if before_server.is_none() {
+                        self.local_cwds[idx] = Some(before_real);
+                    }
+                } else if self.panels[idx].real_cwd() != before_real {
                     self.prev_dirs[idx] = Some(before_real);
                 }
                 if !quiet {

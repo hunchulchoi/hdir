@@ -792,6 +792,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Formatted / source (Markdown)",
         ),
         Action::ToggleJson => ("JSON 로그 보기 전환", "Toggle JSON log view"),
+        Action::ToggleEnvMask => ("값 가리기 / 보기 (.env)", "Hide / show values (.env)"),
         Action::Expand => ("펼치기", "Expand"),
         Action::Collapse => ("접기 / 상위", "Collapse / up"),
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),
@@ -1216,8 +1217,8 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
             "At start and every 6 hours the newest version number is read (https).",
         ),
         t(
-            "새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
-            "A newer one is told once on the status line and marked as ↑version.",
+            "새 버전이 있으면 창으로 알리고 화면에 ↑버전을 남깁니다.",
+            "A newer one is told in a window and marked as ↑version.",
         ),
         update.as_str(),
         t(
