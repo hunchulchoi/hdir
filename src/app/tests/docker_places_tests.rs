@@ -406,6 +406,8 @@ fn on_server(cmd: Arc<FakeCmd>) -> (TempDir, App, Arc<crate::session::RemoteSess
 #[test]
 fn on_a_server_the_panel_goes_there_over_the_session_of_the_window() {
     let (t, mut app, sess) = on_server(server(|| ok("")));
+    // (no answer is waited for: each comes by a tick)
+    app.cd_wait = Duration::ZERO;
     let go = |app: &mut App| {
         press(app, KeyCode::Char('o'));
         answered(app);
@@ -443,16 +445,73 @@ fn a_folder_that_cannot_be_read_leaves_the_panel_where_it_is() {
     assert_eq!(app.tool_window(), Some(Kind::Docker));
 }
 
+/// The window about a server whose folder is listed once the sender is gone.
+fn slow_server() -> (TempDir, App, std::sync::mpsc::Sender<()>) {
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (t, app, _s) = on_server(server(move || {
+        let _ = gate.lock().unwrap().recv();
+        ok("")
+    }));
+    (t, app, open)
+}
+
+/// The panel is on this computer, and on its way to the server.
+fn leaving() -> (TempDir, App, std::sync::mpsc::Sender<()>) {
+    let (t, mut app, open) = slow_server();
+    app.panels[0].location = Location::Local;
+    app.panels[0].cwd = t.path().to_path_buf();
+    press(&mut app, KeyCode::Char('o'));
+    answered(&mut app);
+    wait_for(&mut app, "the load", |a| a.panels[0].loading.is_some());
+    (t, app, open)
+}
+
+#[test]
+fn a_job_that_ends_while_the_folder_is_read_does_not_take_its_place() {
+    let (_t, mut app, open) = leaving();
+    app.reload_after_op(0, None);
+    drop(open);
+    arrived(&mut app);
+    assert_eq!(app.panels[0].cwd, Path::new("/srv/shop"));
+    assert_eq!(app.tool_window(), None, "the files got the keys");
+}
+
+#[test]
+fn local_stops_a_panel_on_its_way_to_a_server() {
+    let (t, mut app, open) = leaving();
+    app.switch_local(0);
+    assert!(app.panels[0].loading.is_none());
+    drop(open);
+    for _ in 0..20 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(app.panels[0].location, Location::Local));
+    assert_eq!(app.panels[0].cwd, t.path());
+}
+
+/// `cd` typed before the panel got to the server names a folder of this
+/// computer.
+#[test]
+fn a_cd_that_waits_is_not_for_the_server_the_panel_got_to() {
+    let (_t, mut app, open) = leaving();
+    press(&mut app, KeyCode::Tab);
+    let (release, _) = super::goto_path::hang_cd(&mut app);
+    super::goto_path::cd_no_wait(&mut app, "cd adir");
+    assert!(app.cd_waiting());
+    drop(open);
+    wait_for(&mut app, "the load", |a| a.panels[0].loading.is_none());
+    assert!(app.panels[0].location.is_remote());
+    super::goto_path::answer_cd(&mut app, &release);
+    assert_eq!(app.panels[0].cwd, Path::new("/srv/shop"));
+}
+
 /// The folder takes long to list and the user goes on in the window: what
 /// they opened there is not closed under them.
 #[test]
 fn a_key_while_the_folder_is_read_keeps_the_window() {
-    let (open, gate) = std::sync::mpsc::channel::<()>();
-    let gate = Mutex::new(gate);
-    let (_t, mut app, _s) = on_server(server(move || {
-        let _ = gate.lock().unwrap().recv();
-        ok("")
-    }));
+    let (_t, mut app, open) = slow_server();
     screen(&mut app, 60, 24); // over the panels
     press(&mut app, KeyCode::Char('o'));
     answered(&mut app);

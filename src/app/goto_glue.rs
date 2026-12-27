@@ -309,7 +309,10 @@ impl App {
             .as_mut()
             .filter(|p| p.panel == idx && p.older == Some(id))
         {
-            p.spot = spot;
+            // (on another computer now, the path is not of that place)
+            if p.spot.session == spot.session {
+                p.spot = spot;
+            }
             p.older = None;
         }
     }

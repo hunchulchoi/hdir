@@ -514,6 +514,11 @@ impl App {
             return;
         }
         if !self.panels[idx].location.is_remote() {
+            // on its way to a server: it stays
+            let to = self.panels[idx].loading.as_ref();
+            if to.is_some_and(|r| matches!(r.location, Some(Location::Remote(_)))) {
+                self.panels[idx].loading = None;
+            }
             self.status = Some(crate::i18n::t("이미 로컬 패널", "Already a local panel").into());
             return;
         }
