@@ -122,6 +122,7 @@ mod orphan;
 pub mod owner;
 pub mod packages;
 pub mod packages_ask;
+pub mod packages_audit;
 pub mod packages_change;
 pub mod packages_run;
 pub mod packages_search;
@@ -200,3 +201,7 @@ pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Online README on the project repository.
+pub const README_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#readme");
+/// Bundled copy of README.md for the offline built-in viewer.
+pub const BUNDLED_README: &str = include_str!("../README.md");

@@ -482,6 +482,21 @@ impl Viewer {
         self.env.as_ref().is_some_and(|e| e.masked)
     }
 
+    /// A viewer loaded directly from an in-memory Markdown string (such as the
+    /// bundled README). Large documents still lay out asynchronously on a worker.
+    pub fn from_markdown(path: PathBuf, text: &str) -> Self {
+        let mut v = Self::loading(path);
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        v.set_preview_at(
+            Preview::Text {
+                lines,
+                truncated: false,
+            },
+            0,
+        );
+        v
+    }
+
     /// Showing formatted Markdown (not the source).
     fn formatted(&self) -> bool {
         self.md.as_ref().is_some_and(|m| !m.raw)

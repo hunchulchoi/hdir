@@ -320,6 +320,8 @@ impl Cmd {
                         | '='
                         | 'm'
                         | 'r'
+                        | 'a'
+                        | 'A'
                         | 'y'
                         | 'u'
                         | 'U'
@@ -642,6 +644,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
+        A::Readme => ("설명서 (README)", "Manual (README)"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
@@ -830,6 +833,7 @@ fn panel_menu() -> Group {
                 act('c', A::CycleColumns),
                 act('h', A::ToggleHidden),
                 act('m', A::ToggleMode),
+                act('?', A::Readme),
             ],
         ),
         group('g', "이동", "Go", go),
@@ -1083,6 +1087,8 @@ fn packages_menu() -> Group {
         letter('s', "정렬", "Sort"),
         letter('m', "다음 관리자", "Next manager"),
         letter('r', "다시 읽기", "Read again"),
+        letter('a', "의존성", "Dependencies"),
+        letter('A', "취약점 검사", "Audit"),
         letter('y', "이름 복사", "Copy the name"),
         letter('u', "업그레이드", "Upgrade"),
         letter('U', "전부 업그레이드", "Upgrade all"),
@@ -2296,6 +2302,7 @@ mod tests {
             act("vc", A::CycleColumns),
             act("vh", A::ToggleHidden),
             act("vm", A::ToggleMode),
+            act("v?", A::Readme),
             sub("g"),
             act("gg", A::GoToPath),
             act("gh", A::GoHome),
@@ -2398,6 +2405,7 @@ mod tests {
             "vc 열 전환|Columns",
             "vh 숨김 파일|Hidden files",
             "vm 모드 전환|Mode",
+            "v? 설명서 (README)|Manual (README)",
             "g 이동|Go > 이동|Go",
             "gg 경로로 이동|Go to path",
             "gh 홈|Home",

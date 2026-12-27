@@ -209,6 +209,7 @@ impl App {
             Action::Packages => self.toggle_packages(),
             Action::Cron => self.toggle_cron(),
             Action::FailureLog => self.toggle_faillog(),
+            Action::Readme => self.open_bundled_readme(),
             Action::Git => self.toggle_git(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),

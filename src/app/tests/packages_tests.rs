@@ -2148,6 +2148,210 @@ fn packages_the_mouse_goes_to_a_row() {
     super::mouse::rows_take_the_cursor(&mut app, 2);
 }
 
+fn audited(app: &mut App) {
+    press(app, KeyCode::Char('A'));
+    // brew's, the first time in a window: what is sent is asked about
+    if app
+        .packages
+        .as_ref()
+        .is_some_and(PackagesPane::asks_to_send)
+    {
+        press(app, KeyCode::Char('y'));
+    }
+    wait_for(app, "the audit", |a| {
+        a.packages.as_ref().is_some_and(|p| !p.searching())
+    });
+}
+
+const WGET_IS_BAD: &str = r#"{"findings":[{"formula":"wget","version":"1.0","vulnerabilities":[{"id":"CVE-7","severity":"HIGH","summary":"bad","fixed_versions":["1.1"]}],"patched":[]}],"skipped_formulae":[],"checked":2,"complete":true}"#;
+
+fn says(fake: &FakeBrew, code: i32, stdout: &str, stderr: &str) {
+    *fake.vulns.lock().unwrap() = crate::packages_run::fake::out(code, stdout, stderr);
+}
+
+#[test]
+fn packages_a_shows_what_has_a_known_vulnerability_and_esc_goes_back() {
+    with_lang(Lang::Ko, || {
+        let (fake, _t, mut app) = open();
+        // brew ends with 1 when it found something
+        says(&fake, 1, WGET_IS_BAD, "");
+        audited(&mut app);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("취약점 · brew"), "{text}");
+        assert!(text.contains("1개에 있음"), "{text}");
+        assert!(text.contains("HIGH CVE-7 bad"), "{text}");
+        assert!(!text.contains("zsh"), "{text}");
+        assert!(!text.contains("I:설치"), "{text}");
+        // installing is for what a search found
+        press(&mut app, KeyCode::Char('I'));
+        assert!(!asking(&app));
+        press(&mut app, KeyCode::Esc);
+        assert!(draw_text(&mut app, 100, 24).contains("zsh"));
+    });
+}
+
+#[test]
+fn packages_an_audit_that_found_nothing_or_failed_is_not_said_to_be_clean() {
+    let shown = |code, stdout: &str, stderr: &str| {
+        let (fake, _t, mut app) = open();
+        says(&fake, code, stdout, stderr);
+        audited(&mut app);
+        draw_text(&mut app, 120, 24)
+    };
+    with_lang(Lang::Ko, || {
+        let clean = shown(0, r#"{"findings":[],"checked":2,"complete":true}"#, "");
+        assert!(
+            clean.contains("2개에서 알려진 취약점을 찾지 못함"),
+            "{clean}"
+        );
+        let part = shown(
+            1,
+            r#"{"findings":[],"checked":1,"skipped_formulae":["zsh"],"complete":false}"#,
+            "",
+        );
+        assert!(part.contains("다 검사하지 못함"), "{part}");
+        assert!(part.contains("zsh"), "{part}");
+        assert!(!part.contains("찾지 못함"), "{part}");
+        for failed in [
+            shown(1, "", "Error: Unknown command: brew vulns"),
+            shown(1, "", "Error: offline"),
+            shown(0, "not json", ""),
+        ] {
+            assert!(failed.contains("검사 실패"), "{failed}");
+            assert!(!failed.contains("찾지 못함"), "{failed}");
+        }
+        assert!(shown(1, "", "Error: Unknown command: brew vulns").contains("brew update"));
+    });
+}
+
+#[test]
+fn packages_winget_has_no_audit_and_runs_nothing() {
+    with_lang(Lang::Ko, || {
+        let fake = FakeBrew::winget(&[&["Git", "Git.Git", "2.0", ""]]);
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(fake.clone());
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        let before = fake.asked();
+        audited(&mut app);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(
+            text.contains("winget은 취약점 검사를 지원하지 않음"),
+            "{text}"
+        );
+        assert_eq!(fake.asked(), before);
+    });
+}
+
+#[test]
+fn packages_nothing_is_sent_to_osv_without_a_yes() {
+    with_lang(Lang::Ko, || {
+        let (fake, _t, mut app) = open();
+        says(&fake, 1, WGET_IS_BAD, "");
+        let before = fake.asked();
+        press(&mut app, KeyCode::Char('A'));
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("OSV.dev"), "{text}");
+        // Enter, the key pressed without reading, is no yes
+        press(&mut app, KeyCode::Enter);
+        app.tick();
+        assert_eq!(fake.asked(), before);
+        assert!(!draw_text(&mut app, 100, 24).contains("OSV.dev"));
+        // nor is Esc, which answers the question and leaves the window open
+        press(&mut app, KeyCode::Char('A'));
+        press(&mut app, KeyCode::Esc);
+        app.tick();
+        assert!(app.packages.is_some());
+        assert!(!app.packages.as_ref().unwrap().searching());
+        assert_eq!(fake.asked(), before);
+        audited(&mut app);
+        assert_eq!(fake.asked(), before + 1);
+        // once said yes in this window, it is not asked again
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('A'));
+        assert!(
+            !app.packages
+                .as_ref()
+                .is_some_and(PackagesPane::asks_to_send)
+        );
+    });
+}
+
+#[test]
+fn packages_a_yes_to_osv_is_kept_and_a_no_is_asked_again() {
+    let asks = |app: &App| {
+        app.packages
+            .as_ref()
+            .is_some_and(PackagesPane::asks_to_send)
+    };
+    let dir = TempDir::new().unwrap();
+    let kept = dir.path().join("cache").join("osv-send");
+    // a new window of a new run, over the same cache folder
+    let fresh = || {
+        let (fake, t, mut app) = env();
+        app.packages_consent = Some(kept.clone());
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        says(&fake, 1, WGET_IS_BAD, "");
+        (fake, t, app)
+    };
+    let (_f, _t, mut app) = fresh();
+    for no in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
+        press(&mut app, KeyCode::Char('A'));
+        assert!(asks(&app), "{no:?}");
+        press(&mut app, no);
+    }
+    let (fake, _t, mut app) = fresh();
+    assert!(!kept.exists());
+    let before = fake.asked();
+    audited(&mut app);
+    assert_eq!(fake.asked(), before + 1);
+    assert!(kept.exists());
+    let (fake, _t, mut app) = fresh();
+    let before = fake.asked();
+    press(&mut app, KeyCode::Char('A'));
+    assert!(!asks(&app));
+    wait_for(&mut app, "the audit", |a| {
+        a.packages.as_ref().is_some_and(|p| !p.searching())
+    });
+    assert_eq!(fake.asked(), before + 1);
+    // taking it back is deleting the file
+    std::fs::remove_file(&kept).unwrap();
+    let (_f, _t, mut app) = fresh();
+    press(&mut app, KeyCode::Char('A'));
+    assert!(asks(&app));
+}
+
+/// `\` opens no menu over the question: its `y` (copy the name) is no yes.
+#[test]
+fn packages_the_menu_s_y_is_no_yes_to_osv() {
+    use crate::leader::Cmd;
+    let dir = TempDir::new().unwrap();
+    let kept = dir.path().join("osv-send");
+    let (fake, _t, mut app) = env();
+    app.packages_consent = Some(kept.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    says(&fake, 1, WGET_IS_BAD, "");
+    let before = fake.asked();
+    let nothing_left = |app: &mut App| {
+        app.tick();
+        let pane = app.packages.as_ref().unwrap();
+        assert!(!pane.searching() && !pane.asks_to_send());
+        assert_eq!(fake.asked(), before);
+        assert!(!kept.exists());
+    };
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none());
+    press(&mut app, KeyCode::Char('y'));
+    nothing_left(&mut app);
+    // nor a `y` that comes as a menu's entry
+    press(&mut app, KeyCode::Char('A'));
+    app.packages_command(Cmd::Letter('y'));
+    nothing_left(&mut app);
+}
+
 /// Half of the smallest screen that shows two panels: the names come first.
 #[test]
 fn packages_the_smallest_half_has_room_for_the_names() {

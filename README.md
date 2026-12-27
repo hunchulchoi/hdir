@@ -4,15 +4,28 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
-- Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널
-- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
+- Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
+- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
-- 종료할 때 셸이 마지막 폴더로 `cd` (zsh / bash / fish)
-- 휴지통 삭제와 되돌리기(Ctrl+Z), 휴지통 보기·복원, 휴지통을 거치지 않는 영구 삭제(Shift+F8)
-- 다운로드 정리: 지워도 될 만한 것(미완료·중복·압축 푼 파일·설치 파일·오래된 파일)을 찾아 골라 휴지통으로(`\ x j`)
-- 확장자 연결: 확장자·패턴별 실행 명령
-- 테마: 기본 Mdir 화면, 예전 파란 화면(`mdir-blue`), 내장 테마, 사용자 테마
-- SSH 원격 패널: 목록·보기·편집·삭제, 패널 간 복사·이동, 서버별 테마
+- 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ v ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
+- 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
+- 탐색·보기·비교: 파일·폴더 퍼지 점프(Ctrl+P / Alt+Z), 명령 팔레트(Ctrl+E), 리더 키(`\`), 디렉터리 트리, 파일 찾기(원격 rg/grep), 파일·폴더 비교와 동기화 복사, 일괄 이름 변경, 마크다운·NDJSON 뷰어, 로그 따라가기(색상·필터)
+- 개발·운영 도구 창: Git(변경·diff·스테이징·커밋·브랜치·push), Docker 컨테이너, systemd 서비스, 패키지(brew·apt·dnf·winget), 예약 작업(crontab), 시스템 모니터(개요·프로세스·열린 포트·연결·네트워크), 디스크 사용량, 실패 기록
+- 안전한 파일 작업: 휴지통 삭제와 되돌리기(Ctrl+Z), 휴지통 보기·복원, 휴지통을 거치지 않는 영구 삭제(Shift+F8), 다운로드 정리(`\ x j`), 체크섬(SHA-256·MD5), 확장자 연결, 테마(`mdir`, `mdir-blue`, 내장·사용자 테마)
+- SSH 원격 패널: 목록·보기·편집·삭제, 패널 간 복사·이동, rsync 증분 동기화, 서버별 테마
+- 네이티브 창 버전(`hdir-gui`): 터미널 없이 독립 창 실행(창 제목에 버전 표시), 마우스·휠·드래그 글자 선택 복사, 창 안 작업 상자(편집기·명령줄·SSH 로그인 등), 창·글자 크기 기억, macOS 앱(`hdir.app`)
+
+## 목차
+
+- [지원 플랫폼](#지원-플랫폼)
+- [설치](#설치) ([업데이트](#업데이트) · [설치 스크립트](#설치-스크립트))
+- [셸 통합](#셸-통합) ([명령줄 완성](#명령줄-완성-tab) · [패널에서 셸 쓰기](#패널에서-셸-쓰기))
+- [기본 키 (`mdir` 프리셋)](#기본-키-mdir-프리셋) ([키 목록 보기](#키-목록-보기-alt--ctrl-누르고-있기) · [리더 키 (`\`)](#리더-키-))
+- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
+- [설정](#설정) ([언어](#언어) · [테마](#테마))
+- [SSH 원격 패널](#ssh-원격-패널)
+- [GUI 창 (`hdir-gui`)](#gui-창-hdir-gui) ([macOS 앱](#macos-앱-hdirapp) · [마우스 쓰기](#창에서-마우스-쓰기) · [창에서 프로그램 쓰기](#창에서-프로그램-쓰기))
+- [개발](#개발) · [라이선스](#라이선스)
 
 ## 지원 플랫폼
 
@@ -51,7 +64,7 @@ sudo dnf install hdir
 
 apt와 dnf 저장소의 서명 키 지문은 `1202 91F1 C352 5712 5CE4  DA69 1499 E3B2 1683 F2F1`입니다. dnf는 처음 설치할 때 이 키를 받을지 묻습니다.
 
-위의 패키지는 모두 터미널용 `hdir`만 설치합니다. 창 버전 `hdir-gui`는 macOS용 Homebrew formula가 따로 있습니다([GUI 창](#gui-창-시제품)). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
+위의 패키지는 모두 터미널용 `hdir`만 설치합니다. 창 버전 `hdir-gui`는 macOS용 Homebrew formula가 따로 있습니다([GUI 창](#gui-창-hdir-gui)). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
 
 ```sh
 source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
@@ -74,7 +87,7 @@ cargo build --release         # target/release/hdir
 
 hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, winget으로 설치했으면 GitHub의 winget 패키지 목록(`https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/h/hunchulchoi/hdir`), Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`, `hdir-gui` formula로 설치한 창은 같은 곳의 `Formula/hdir-gui.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않고 15분 뒤에 다시 확인합니다. 다른 웹 요청처럼 GitHub에는 IP 주소가 보입니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/`에 읽는 곳별로 따로 둡니다(`update-check-site`, `update-check-formula`, `update-check-gui-formula`, `update-check-winget`).
 
-새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. 작업 중(위 "작업 중 종료"의 대상)에는 업데이트할 수 없고 남은 작업을 보여 주는 창이 열립니다. 질문에 답할 때와 명령을 실행하기 직전에도 다시 확인합니다(`↑` 표시는 그대로). **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널(창 버전은 작업 상자)에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 프로그램의 `--version`(Homebrew는 `bin/hdir`나 `bin/hdir-gui` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
+새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽 끝의 버전 표시 `v<버전>` 옆에 자리가 있을 때, 자리가 좁으면 `↑<새 버전>`만 먼저 남기고 상태 글자는 자르지 않음; 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. 작업 중(위 "작업 중 종료"의 대상)에는 업데이트할 수 없고 남은 작업을 보여 주는 창이 열립니다. 질문에 답할 때와 명령을 실행하기 직전에도 다시 확인합니다(`↑` 표시는 그대로). **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널(창 버전은 작업 상자)에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 프로그램의 `--version`(Homebrew는 `bin/hdir`나 `bin/hdir-gui` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
 
 | 설치 방법 (실행 파일로 판단) | 실행하는 명령 |
 |---|---|
@@ -235,7 +248,7 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 - **서버 패널**에서 `\` `;`를 누르면 그 서버의 로그인 셸이 그 폴더에서 열립니다(지금 연결을 씀). 이 컴퓨터의 셸과 서버마다의 셸은 따로 살아 있고, 화면에는 하나만 보입니다. `\` `;`는 활성 패널이 있는 곳의 셸을 부르고, `\` Tab은 보이는 셸로 갑니다.
   - `\` `n` `c` `g`는 활성 패널이 그 서버에 있을 때 됩니다. 셸에서 무엇이 도는지는 서버에 물어서 알므로 잠깐 기다릴 수 있습니다. 물을 수 없는 서버에서는 하지 않고 알립니다.
   - 연결이 끊기면 마지막 화면을 남기고 알립니다. 그때 돌던 프로그램은 서버가 끊긴 것을 알면 끝납니다(늦을 수 있음). 남기려면 서버에서 tmux나 `nohup`을 쓰세요.
-- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-시제품)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다.
+- `hdir-gui` 창에서도 같습니다. 붙여넣기는 Cmd+V(Linux와 Windows는 Ctrl+Shift+V나 Shift+Insert)이고, 조합 중인 한글은 커서 자리에 보입니다. [글자 크기 키](#gui-창-hdir-gui)(Cmd나 Ctrl과 `+`·`-`·`0`)도 셸로 가지 않고 창이 받습니다.
 - **Windows**에서는 `pwsh`(없으면 `powershell`)가 프로필까지 읽고 열립니다(Windows 10 1809부터). `\` `g`와 `panel_follows_shell`이 셸의 폴더를 알 수 있게, 프로필을 읽은 뒤 프롬프트 앞에 폴더를 알리는 보이지 않는 표시(OSC 9;9)를 붙입니다. 세션에서 프롬프트를 새로 정의하면 폴더를 모르게 되고, 그때 `\` `n`은 전체 경로를 넣습니다. "프로그램이 돌고 있음"은 셸이 띄운 콘솔 프로그램이 있는지로 봅니다(메모장 같은 창 프로그램은 세지 않음).
 - 안 되는 곳: 휴지통·압축 파일·찾기 목록.
 
@@ -372,7 +385,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `!` | 셸 열기 | `;` | 패널 셸 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **`vim` 프리셋**(`[keys] preset = "vim"`)에서는 패널 메뉴의 글자가 패널의 한 글자 키를 따릅니다. 다른 화면의 메뉴와 숫자는 그대로입니다.
@@ -404,7 +417,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 다운로드 정리 | `1` 도움말, `8` 휴지통으로, `0` 닫기 | `d` 휴지통으로, `u` 되돌리기, `a` 묶음 선택, `?` 도움말, `x` 닫기 |
 | Docker 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `e` 셸, `d` 삭제, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
-| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인 새로 받기, `i` 검색, `I` 설치, `x` 닫기 |
+| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인 새로 받기, `i` 검색, `I` 설치, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
@@ -469,9 +482,9 @@ With `preset = "vim"` the letters of the panel menu follow the plain keys of tha
 
 In this preset `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). Your `[keys.leader]` entries always win: a table or an entry at an old letter (`[keys.leader.e]`, `v = "none"`) and an entry at a letter this preset newly uses (`z = "undo"`) are obeyed, and the config warnings say what they keep, replace or remove.
 
-도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
+도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ v ?`를 누르면 내장 README가 열립니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
 
-The help box (F1, in the viewer too) draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in the title, and a section whose name matches is shown whole. Backspace removes a character, Ctrl+U the whole search; the arrows, PageUp/PageDown and Home/End scroll. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). Esc clears the search, or closes the box when there is none; F1 and Enter close it. The key settings page shows the same tables full screen, without the search.
+The help box (F1, in the viewer too) draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in the title, and a section whose name matches is shown whole. Backspace removes a character, Ctrl+U the whole search; the arrows, PageUp/PageDown and Home/End scroll. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). `F2` or `Ctrl+R` in the box opens this README, which is built in, in the viewer (read-only, works offline; opened over a file you were viewing, that file comes back after it), and `F3` or `Ctrl+O` opens its page on GitHub in the browser; `\ v ?` on a panel opens the built-in one without an F key. Esc clears the search, or closes the box when there is none; F1 and Enter close it. The key settings page shows the same tables full screen, without the search.
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
@@ -867,22 +880,24 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 
 패키지 창(리더 키 `\ x a`, 명령 팔레트 `설치된 패키지`, `[keys.bind]`의 `packages`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 설치된 패키지(brew, apt, dnf, Windows에서는 winget)를 보여 줍니다. 업그레이드, 삭제, 색인 새로 받기, 검색해서 설치를 할 수 있습니다. winget은 패키지마다 한 명령씩 실행하며, 하나가 실패해도 나머지를 계속하고 끝에 실패한 것을 모아 보여 줍니다(Ctrl-C는 전부 멈춤). 활성 패널이 서버(ssh) 패널이면 이미 열린 접속으로 그 서버의 것을, 아니면 이 컴퓨터의 것을 읽습니다. 창을 열 때, `r`, `m`을 눌렀을 때, 그리고 바꾼 뒤에만 작업 스레드에서 읽으며 저절로 다시 읽지 않습니다. 창을 닫으면 읽기도 멈춥니다.
 
-- 제목에 관리자, 컴퓨터(서버 이름), 개수, 업데이트 수가 나옵니다. 열은 이름, 설치됨, 새 버전, 종류이고 업데이트할 수 있는 것이 위에 옵니다. 새 버전을 다 확인하지 못하면 제목에 "업데이트 확인 안 됨"(또는 "N개 이상"), 새 버전 칸에 `?`, 목록 위에 그 이유가 나옵니다. 색인이 오래됨, 읽지 못한 저장소, 알아보지 못한 줄, 잠긴 패키지 같은 안내도 목록 위에 나옵니다.
-- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 거르기(이름·ID·설명, 글자를 바꿀 때마다 커서는 첫 줄이고 이름이 같은 것, 이름이 맞는 것 순, Enter 확정, Esc는 커서의 패키지를 둔 채 지움), `s`(또는 `>` `<`) 정렬 기준(업데이트·이름·종류)과 `=` 방향, Space 선택(`*`, 필터·정렬·다시 읽기에도 유지), `m` 다음 관리자(둘 이상일 때), `r` 다시 읽기, `f` 창 크기, Enter 모든 정보를 아래에 보기, `y` 이름 복사, Esc 자세히 닫기 다음 필터 지우기 다음 닫기.
+- 제목에 관리자, 컴퓨터(서버 이름), 개수, 업데이트 수가 나옵니다. 열은 이름, 설치됨, 새 버전, 종류이고 업데이트할 수 있는 것이 위에 옵니다. 처음에는 직접 설치한 것만 보이고, `a`를 누르면 의존성까지 보이며 다시 누르면 숨깁니다(제목에 숨긴 수가 나옵니다. winget은 구분이 없어 모두 보입니다. 업데이트 수는 숨긴 것도 셉니다). 직접 설치한 것을 알 수 없으면 모두 보이고 그렇게 알립니다. 새 버전을 다 확인하지 못하면 제목에 "업데이트 확인 안 됨"(또는 "N개 이상"), 새 버전 칸에 `?`, 목록 위에 그 이유가 나옵니다. 색인이 오래됨, 읽지 못한 저장소, 알아보지 못한 줄, 잠긴 패키지 같은 안내도 목록 위에 나옵니다.
+- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 거르기(이름·ID·설명, 글자를 바꿀 때마다 커서는 첫 줄이고 이름이 같은 것, 이름이 맞는 것 순, Enter 확정, Esc는 커서의 패키지를 둔 채 지움), `s`(또는 `>` `<`) 정렬 기준(업데이트·이름·종류)과 `=` 방향, Space 선택(`*`, 필터·정렬·다시 읽기에도 유지), `m` 다음 관리자(둘 이상일 때), `r` 다시 읽기, `a` 의존성 보이기·숨기기, `f` 창 크기, Enter 모든 정보를 아래에 보기, `y` 이름 복사, Esc 자세히 닫기 다음 필터 지우기 다음 닫기.
 - 관리자가 없거나 읽기에 실패하거나 접속이 끊기면 그 이유를 창 안에 보여 주고 `r`로 다시 시도합니다.
 - 바꾸기: `u` 선택한 것(없으면 커서) 업그레이드, `U` 전부, `d` 삭제, `R` 색인 새로 받기. `u`는 새 버전이 없다고 확인된 것은 빼고 알립니다. 먼저 어디서(이 컴퓨터 또는 서버) 어떤 명령을 실행하는지, 함께 지워지는 것(알 수 없으면 그 이유), 뺀 것(고정, 쓸 수 없는 이름, winget이 설치된 버전을 모르는 것, hdir 자신)을 보여 주고 묻습니다. 어느 변경이든 '취소'가 골라져 있어 Enter만 누르면 취소이고, 화살표·Tab·`y`로 '예'를 고른 뒤 Enter로 답합니다(삭제는 빨간 창). '예'를 고르면 터미널로 나가 실행하고(apt·dnf는 root가 아니면 `sudo`, 서버는 `ssh -t`, `-y`는 붙이지 않음) 키를 누르면 돌아와 다시 읽습니다. 명령이 둘이면 처음 실패에서 멈추고 실행하지 않은 것을 적습니다(winget은 계속합니다). hdir 자신은 지우지 않으며 업그레이드는 업데이트 기능(`\ U`)을 씁니다. 목록을 읽는 중이나 복사 같은 작업이 도는 중에는 할 수 없습니다. `hdir-gui`에서는 [창 안의 작업 상자](#창에서-프로그램-쓰기)에서 실행합니다.
 - 검색과 설치: `i`를 누르면 아래에 검색어 줄이 열립니다(한글도 글자. 여러 줄을 붙여 넣으면 첫 줄만 받고 Enter를 직접 눌러야 검색). Enter를 눌러야만 검색하고(작업 스레드, "검색 중…", Esc 취소) 결과가 목록 자리에 나옵니다. 제목은 `검색 · brew · 컴퓨터 · /검색어 · N개 찾음`이고 500개에서 잘리면 전체 수를 함께 적습니다. 열은 이름, 설치됨(검색할 때 확인: 버전 또는 예, 아니오, 확인하지 못하면 `?`), 설명(brew는 비어 있음), 종류입니다. "찾은 패키지가 없음", "검색하지 않음"(관리자가 찾을 수 없는 글자), 검색 실패는 서로 다르게 나옵니다. ↑↓ 이동, Enter 자세히, Space 선택, `/` 결과 거르기, `i` 이전 검색어를 고쳐 다시 검색, Esc는 커서와 선택을 그대로 둔 설치 목록으로 돌아갑니다. 설치는 `I`(대문자)입니다. 업그레이드와 같은 확인(명령, 컴퓨터, '취소' 기본)과 실행을 거치고, 이미 설치된 것은 빼고 알리며, 명령에 쓸 수 없는 이름은 보이기만 합니다. 마치면 설치 목록을 다시 읽고 새 패키지에 커서를 둡니다. 결과에서 `u` `U` `d` `R` `r` `m` `s`는 동작하지 않고 안내하며, 검색 중에는 Esc로만 멈춥니다. `/`에 가려진 선택은 제목에 `숨김 M`으로 나옵니다.
+- 취약점 검사: `A`(대문자)를 누르면 설치된 것(의존성 포함) 중 알려진 문제가 있는 것만 심각한 순으로 보여 주고 Esc로 목록에 돌아갑니다. Enter는 설명입니다. brew는 `brew vulns`를 실행하며, 이때 **설치한 formula의 이름과 버전이 OSV.dev에 전송됩니다**(`A`를 누를 때만 보냅니다. 처음에는 묻고 `y`를 눌러야만 보냅니다. 동의는 기억하며, 캐시 폴더(`~/Library/Caches/hdir/` 또는 `~/.cache/hdir/`)의 `osv-send` 파일을 지우면 다시 묻습니다. cask는 검사하지 않음). apt는 받아 둔 색인에서 보안 저장소의 새 버전만 알려 주어 수정판이 아직 없는 취약점은 알 수 없고, dnf는 저장소의 보안 공지(`dnf updateinfo`)만 읽습니다. dnf는 공지가 하나도 없으면 보안 업데이트가 없는 것인지 공지 정보가 없는 것인지 알 수 없어 "다 검사하지 못함"으로 표시합니다. winget은 지원하지 않습니다. 실패하거나 다 검사하지 못하면 "찾지 못함"과 다르게 표시합니다.
 - `HDIR_NO_PACKAGES`를 비어 있지 않은 값으로 두면 이 컴퓨터의 패키지 관리자를 실행하지 않습니다.
 
 ### Packages window
 
 Packages window (leader `\ x a`, command palette `Installed packages`, bind `packages` under `[keys.bind]`; no default key): lists the installed packages (brew, apt, dnf, and winget on Windows) in a tool window. It upgrades, removes, refreshes the index, searches and installs. winget runs one command per package; one that fails does not stop the others, and what failed is listed at the end (Ctrl-C stops all). On a server (ssh) panel it reads that server over the connection already open, otherwise this computer. A worker thread reads when the window opens, on `r` and `m` and after a change, never by itself; closing the window stops it.
 
-- The title names the manager, the computer (the server's name), the count and the number of updates. The columns are name, installed, new and kind, those with an update first. When the newer versions could not all be read the title says "updates not checked" (or "at least N updates"), the new column shows `?` and the reason stands above the list; so do an old index, repositories not read, lines not understood and held packages.
-- Keys: arrows, PageUp/PageDown, Home/End move; `/` filters by name, ID or description; each change puts the cursor on the first row, an exact name first, then name matches (Enter keeps it, Esc clears and stays on the package); `s` (or `>` `<`) changes the sort key (updates, name, kind) and `=` the direction; Space selects (`*`, kept across filter, sort and re-read); `m` goes to the next manager when there is more than one; `r` reads again; `f` switches the size; Enter shows every detail in the lower part; `y` copies the name; Esc closes the details, then clears the filter, then closes.
+- The title names the manager, the computer (the server's name), the count and the number of updates. The columns are name, installed, new and kind, those with an update first. At first only what you installed yourself is listed; `a` shows the dependencies too and hides them again (the title counts the hidden ones; winget does not tell them apart, so all show; the update count includes hidden ones). When what was asked for is not known, all show and the window says so. When the newer versions could not all be read the title says "updates not checked" (or "at least N updates"), the new column shows `?` and the reason stands above the list; so do an old index, repositories not read, lines not understood and held packages.
+- Keys: arrows, PageUp/PageDown, Home/End move; `/` filters by name, ID or description; each change puts the cursor on the first row, an exact name first, then name matches (Enter keeps it, Esc clears and stays on the package); `s` (or `>` `<`) changes the sort key (updates, name, kind) and `=` the direction; Space selects (`*`, kept across filter, sort and re-read); `m` goes to the next manager when there is more than one; `r` reads again; `a` shows or hides dependencies; `f` switches the size; Enter shows every detail in the lower part; `y` copies the name; Esc closes the details, then clears the filter, then closes.
 - No manager, a failed read or a lost connection is said in the window with the reason, and `r` tries again.
 - Changing: `u` upgrades the selected packages (or the one under the cursor), `U` all, `d` removes, `R` refreshes the index. `u` leaves out what is known to have no newer version and says so. A question first shows where it runs (this computer or the server), the real commands, what else would be removed (or why that is not known) and what is left out (held, unusable names, what winget does not know the installed version of, hdir itself). Cancel is chosen in every question, so Enter alone cancels; pick yes with the arrows, Tab or `y`, then press Enter (removing is a red question). On yes hdir leaves to the terminal and runs them (`sudo` for apt and dnf unless root, `ssh -t` on a server, never `-y`), then waits for a key and reads the list again. With two commands the first that fails ends it and the rest are named (winget goes on). hdir does not remove itself, and upgrading it is Update hdir (`\ U`). Nothing is changed while the list is being read or a job such as a copy runs. In `hdir-gui` they run in a [box in the window](#창에서-프로그램-쓰기).
 - Searching and installing: `i` opens a line to type in (any text; of a pasted text only the first line is taken, and you press Enter yourself). Only Enter searches, on a worker ("searching…", Esc cancels), and the results take the place of the list. The title is `Search · brew · computer · /word · N found`, with the full number when cut at 500. The columns are name, installed (version, yes, no, or `?` when not known), description (empty for brew) and kind. "Nothing found", "not searched" (a text the manager cannot look for) and a failed search read differently. Arrows move, Enter shows details, Space selects, `/` filters the results, `i` searches again with the old text to edit, and Esc goes back to the installed list with its cursor and selection as they were. Install with `I` (capital): the same question (command, computer, Cancel chosen) and the same run as an upgrade; installed packages are left out and told, and a name no command takes is only shown. Afterwards the installed list is read again with the cursor on the new package. In the results `u` `U` `d` `R` `r` `m` `s` do nothing but say so, and only Esc stops a search. Selected rows that `/` hides are counted in the title (`M hidden`).
+- Audit: `A` (capital) lists only the installed packages (dependencies included) with something known against them, the worst first; Enter shows the text, Esc goes back. brew runs `brew vulns`, which **sends the names and versions of your installed formulae to OSV.dev** (only when you press `A`; the first time you are asked and only `y` sends. A yes is remembered; delete `osv-send` in the cache folder, `~/Library/Caches/hdir/` or `~/.cache/hdir/`, to be asked again. Casks are not checked). apt only knows of newer versions from a security suite in the index it has, not of what has no fix yet; dnf only reads the repositories' advisories (`dnf updateinfo`). When dnf lists no advisory at all, it is shown as not all checked: it cannot be told apart from a repository without advisories. winget is not supported. A failed or partial check never reads as "nothing found".
 - With `HDIR_NO_PACKAGES` set to a non-empty value this computer's package manager is never run.
 
 ### 예약 작업 (crontab) 창
@@ -1453,9 +1468,9 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 
-## GUI 창 (시제품)
+## GUI 창 (`hdir-gui`)
 
-같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다. Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
+같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고 `gui` 기능을 켜야 빌드됩니다. 창 제목에 현재 버전(`hdir v<버전>`)이 표시되고, Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
 
 Homebrew (macOS 전용, v0.1.10부터; 소스에서 빌드하므로 몇 분 걸립니다):
 
@@ -1538,7 +1553,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다(파일 메뉴만 닫힙니다).
 - macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
 - **도구 창**(Docker, 서비스, 패키지, 모니터, Git 등)과 이동·검색 창: 줄을 누르면 커서가 가고, 두 번 누르면 Enter입니다. 폴더 비교와 정리 화면에서는 두 번 눌러도 커서만 갑니다(거기서 Enter는 복사와 삭제입니다). 글자를 입력하는 동안에는 줄이 눌리지 않습니다.
-- **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다.
+- **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다. 도움말 위 테두리의 `[F2 README]`·`[F3 웹]`을 누르면 내장 마크다운 뷰어나 브라우저로 README를 엽니다.
 - **옆 패널의 로그·도구 창·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
 - **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
 - **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
@@ -1553,7 +1568,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it (only the file menu closes).
 - On macOS the click that brings the window to the front does nothing else.
 - **Tool windows** (Docker, services, packages, the monitor, Git and so on) and the jump and search windows: a click puts the cursor on the row, a double click is Enter. In the folder compare and the cleanup view a double click only moves the cursor (Enter copies or deletes there). While something is being typed the rows cannot be clicked.
-- **Viewer, help, compare, properties**: the wheel turns the text.
+- **Viewer, help, compare, properties**: the wheel turns the text. Clicking `[F2 README]` or `[F3 Web]` on the help box's top border opens the README in the built-in viewer or browser.
 - **A log, a tool window or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
@@ -1588,7 +1603,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 HDIR_SSH_HOST=user@host cargo test --test ssh_real -- --ignored
 # 같은 테스트를 일회용 OpenSSH 컨테이너로 (Docker 필요)
 scripts/ssh-docker-test.sh
-# GUI 시제품까지
+# GUI 창(hdir-gui)까지
 cargo clippy --all-targets --features gui -- -D warnings && cargo test --features gui
 ```
 

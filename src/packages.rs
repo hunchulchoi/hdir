@@ -8,7 +8,7 @@
 //! goes into a command, and a package whose name fails it is shown but never
 //! acted on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -45,6 +45,9 @@ pub struct Package {
     /// How many installed versions go by this `id` (dnf's kernels): a
     /// command naming it is about all of them.
     pub versions_of_id: usize,
+    /// The person asked for it: it did not only come with another one. True
+    /// where that is not known.
+    pub requested: bool,
 }
 
 /// The list, and what is to be said about it.
@@ -256,6 +259,7 @@ pub fn parse_apt_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 pinned: want == "hold",
                 usable: valid_apt_name(&id),
                 versions_of_id: 1,
+                requested: true,
             }
         })
         .collect();
@@ -361,6 +365,7 @@ pub fn parse_rpm_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 pinned: false,
                 usable: valid_dnf_name(&id),
                 versions_of_id: 1,
+                requested: true,
             }
         })
         .collect();
@@ -606,6 +611,12 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
             if name.is_empty() {
                 continue;
             }
+            // (not said: asked for, so that nothing hides by mistake)
+            let asked = |v: &Value| v["installed_on_request"].as_bool().unwrap_or(true);
+            let requested = match v["installed"].as_array() {
+                Some(kegs) if !kegs.is_empty() => kegs.iter().any(asked),
+                _ => asked(v),
+            };
             packages.push(Package {
                 name,
                 id: field(id),
@@ -616,6 +627,7 @@ pub fn parse_brew_installed(out: &[u8]) -> Result<Vec<Package>, PackagesError> {
                 pinned: v["pinned"].as_bool().unwrap_or(false),
                 usable: valid_brew_name(id),
                 versions_of_id: 1,
+                requested,
             });
         }
     }
@@ -656,6 +668,38 @@ pub fn mark_brew_outdated(packages: &mut [Package], out: &[u8]) -> Result<usize,
         }
     }
     Ok(unclear)
+}
+
+/// `apt-mark`: the names of what was not only pulled in.
+pub fn apt_manual_args() -> Vec<String> {
+    words(&["apt-mark", "showmanual"])
+}
+
+/// dnf's same answer.
+pub fn dnf_userinstalled_args() -> Vec<String> {
+    words(&[
+        "dnf",
+        "-q",
+        "--disablerepo=*",
+        "repoquery",
+        "--userinstalled",
+        "--qf",
+        "%{name}.%{arch}\n",
+    ])
+}
+
+/// Mark from such a list of names what the person asked for. `false`: it
+/// names none of the packages, and all stay as they were.
+pub fn mark_requested(packages: &mut [Package], out: &[u8]) -> bool {
+    let lines = lines(out);
+    let asked: HashSet<&str> = lines.iter().map(|l| l.trim()).collect();
+    if !packages.is_empty() && !packages.iter().any(|p| asked.contains(p.id.as_str())) {
+        return false;
+    }
+    for p in packages {
+        p.requested = asked.contains(p.id.as_str());
+    }
+    true
 }
 
 /// The ones with a newer version first, then by name.
@@ -1436,6 +1480,70 @@ triggers-pending\tinstall\tt\tall\t1\td
         assert_eq!(
             out,
             "100\n200\nindextargets|--format|$(FILENAME)|Created-By: Packages|"
+        );
+    }
+
+    #[test]
+    fn brew_marks_what_was_only_pulled_in() {
+        let json = br#"{"formulae":[
+          {"name":"asked","installed":[{"version":"1","installed_on_request":true}]},
+          {"name":"pulled","installed":[{"version":"1","installed_on_request":false}]},
+          {"name":"once","installed":[{"version":"1","installed_on_request":false},
+            {"version":"2","installed_on_request":true}]},
+          {"name":"old","installed":[{"version":"1"}]}],
+         "casks":[{"token":"app","installed":"1"}]}"#;
+        let got: Vec<(String, bool)> = parse_brew_installed(json)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.requested))
+            .collect();
+        let want = [
+            ("asked", true),
+            ("pulled", false),
+            ("once", true),
+            ("old", true),
+            ("app", true),
+        ];
+        assert_eq!(got, want.map(|(n, r)| (n.to_string(), r)));
+    }
+
+    #[test]
+    fn a_list_of_names_marks_the_asked_for() {
+        let dpkg = "installed\tinstall\tdpkg\tamd64\t1\tdpkg\n\
+                    installed\tinstall\tvim\tamd64\t9\teditor\n\
+                    installed\tinstall\tlibc6\ti386\t2\tlibc\n";
+        let asked = |out: &[u8]| {
+            let mut all = parse_apt_installed(dpkg.as_bytes()).unwrap();
+            let known = mark_requested(&mut all, out);
+            let ids: Vec<String> = (all.into_iter())
+                .filter(|p| p.requested)
+                .map(|p| p.id)
+                .collect();
+            (known, ids)
+        };
+        let want = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            asked(b"vim\nlibc6:i386\n"),
+            (true, want(&["vim", "libc6:i386"]))
+        );
+        // dnf5 and dnf4 end their lines differently
+        assert_eq!(asked(b"\nvim\n\n"), (true, want(&["vim"])));
+        // nothing usable: nothing is hidden
+        let all = want(&["dpkg", "vim", "libc6:i386"]);
+        assert_eq!(asked(b""), (false, all.clone()));
+        assert_eq!(asked(b"Error: no such thing\n"), (false, all));
+        assert_eq!(apt_manual_args(), ["apt-mark", "showmanual"]);
+        assert_eq!(
+            dnf_userinstalled_args(),
+            [
+                "dnf",
+                "-q",
+                "--disablerepo=*",
+                "repoquery",
+                "--userinstalled",
+                "--qf",
+                "%{name}.%{arch}\n"
+            ]
         );
     }
 }

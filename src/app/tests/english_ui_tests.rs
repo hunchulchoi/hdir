@@ -83,6 +83,17 @@ fn english_full_screens_at_normal_and_narrow_sizes() {
         let (_tmp, mut app, fake) = fixture_trash();
         let root = app.panels[0].cwd.clone();
         app.undo();
+        let ver: String = format!("v{}", crate::VERSION)
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        let status_row = |width: usize| {
+            let left = " Nothing to undo";
+            let gap = width - 1 - left.len() - ver.len();
+            format!("{left}{}{ver}", " ".repeat(gap))
+        };
+        let status_80 = status_row(80);
+        let status_40 = status_row(40);
         assert_eq!(
             stable_text(&mut app, 80, 24),
             [
@@ -108,7 +119,7 @@ fn english_full_screens_at_normal_and_narrow_sizes() {
                 "",
                 "                                       ▼                                       ▼",
                 "────────────────────────────────────────────────────────────────────────────────",
-                " Nothing to undo",
+                status_80.as_str(),
                 " Parent │ 00-00-00 │ Wed │ 00:00pm │                           │F0=Help│F00=Quit",
             ]
             .join("\n")
@@ -127,7 +138,7 @@ fn english_full_screens_at_normal_and_narrow_sizes() {
                 "",
                 "                                       ▼",
                 "────────────────────────────────────────",
-                " Nothing to undo",
+                status_40.as_str(),
                 " Parent │ 00-00-00 │   │F0=Help│F00=Quit",
             ]
             .join("\n")

@@ -47,7 +47,7 @@ impl App {
         let (name, shown) = (e.name.clone(), panel.cwd.join(&e.os_name));
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = true;
+        self.viewer_readonly = Some(ViewerReadOnly::Archive);
         let mut v = Viewer::loading(shown.clone());
         let mask_env = self.settings.mask_env;
         v.mask_env = mask_env;
@@ -71,11 +71,35 @@ impl App {
     pub(super) fn view_path(&mut self, path: PathBuf) {
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
         self.viewer = Some(v);
         self.start_viewer_load(path);
+    }
+
+    /// Open the bundled `README.md` in the built-in Markdown viewer
+    /// (read-only). The file that was being viewed comes back after it.
+    pub(super) fn open_bundled_readme(&mut self) {
+        self.status = None;
+        if self.viewer_readonly != Some(ViewerReadOnly::BundledDoc) {
+            self.viewer_back = self.viewer.take().map(|viewer| {
+                Box::new(ViewerBack {
+                    viewer,
+                    readonly: self.viewer_readonly,
+                    session: self.viewer_session.take(),
+                    load: self.viewer_load.take(),
+                })
+            });
+        }
+        self.viewer_session = None;
+        self.viewer_load = None;
+        self.viewer_readonly = Some(ViewerReadOnly::BundledDoc);
+        self.viewer = Some(Viewer::from_markdown(
+            // (no file: nothing may read or edit one of this name)
+            PathBuf::from("(hdir)/README.md"),
+            crate::BUNDLED_README,
+        ));
     }
 
     /// The viewer opened at `line` (a search hit), `query` what `n` finds.
@@ -91,7 +115,7 @@ impl App {
     ) {
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
         let mask_env = self.settings.mask_env;
         v.mask_env = mask_env;
@@ -127,7 +151,7 @@ impl App {
     /// F3 on a remote file: read its head over ssh.
     pub(super) fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
         self.status = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = Some(session);
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
@@ -147,7 +171,7 @@ impl App {
         expect: Option<String>,
     ) {
         self.status = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = Some(Arc::clone(&session));
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
         let mask_env = self.settings.mask_env;
@@ -209,8 +233,18 @@ impl App {
     }
 
     fn close_viewer(&mut self) {
+        if self.viewer_readonly == Some(ViewerReadOnly::BundledDoc)
+            && let Some(back) = self.viewer_back.take()
+        {
+            self.viewer = Some(back.viewer);
+            self.viewer_readonly = back.readonly;
+            self.viewer_session = back.session;
+            self.viewer_load = back.load;
+            return;
+        }
+        self.viewer_back = None;
         self.viewer = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = None;
         self.viewer_load = None; // abandon: the worker's send just fails
         // the viewer may have downloaded what the preview left unread
