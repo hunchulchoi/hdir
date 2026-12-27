@@ -381,6 +381,7 @@ impl App {
             // of its own: it is not about the section before it
             sections.push(Section {
                 title: String::new(),
+                whole_by: None,
                 rows: vec![note],
             });
         }

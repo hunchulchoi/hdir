@@ -2114,6 +2114,7 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
     entries(menu, &lead.to_string(), off, &mut rows);
     Some(Section {
         title: crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})"),
+        whole_by: None,
         rows,
     })
 }
@@ -2144,6 +2145,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
             let menu = l.menu_for(ctx).filter(|m| !m.items.is_empty())?;
             Some(Section {
                 title: format!("{}: {name} ({lead})", t("리더 키 메뉴", "Leader key menu")),
+                whole_by: None,
                 rows: menu
                     .items
                     .iter()

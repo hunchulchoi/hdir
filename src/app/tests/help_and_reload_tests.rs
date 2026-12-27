@@ -7,10 +7,10 @@ fn f1_opens_the_help_screen_and_esc_closes_it() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(1));
     assert!(app.screen.is_some());
-    let text = draw_text(&mut app, 80, 30);
+    let text = draw_text(&mut app, 80, 24);
     assert!(text.contains("도움말"), "{text}");
-    // the first group, moving, is on the first screen
-    assert!(text.contains("Backspace"), "{text}");
+    // the file work is the first group
+    assert!(text.contains("F5, Alt+5"), "{text}");
     press(&mut app, KeyCode::Esc);
     assert!(app.screen.is_none());
     assert!(app.running);
@@ -48,7 +48,7 @@ fn f1_help_is_a_modal_box_over_the_panels() {
         rows[1]
     );
     assert!(rows[3].contains("도움말"), "{}", rows[3]);
-    assert!(rows[4].contains("─ 패널 · 이동 ─"), "{}", rows[4]);
+    assert!(rows[4].contains("─ 패널 · 파일 작업 ─"), "{}", rows[4]);
     // (the cursor is on `..`: copying and more do not work there)
     assert!(rows[5].contains("흐린 항목"), "{}", rows[5]);
 }
