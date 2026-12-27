@@ -96,6 +96,8 @@ pub struct DockerPane {
     /// `s`: under their stacks, where there are any.
     pub by_stack: bool,
     folded: HashSet<Option<String>>,
+    /// What the cursor stood on before the list was empty.
+    lost: Option<At>,
     /// A place in `lines`.
     cursor: usize,
     top: usize,
@@ -143,6 +145,7 @@ impl DockerPane {
             lines: Vec::new(),
             by_stack: true,
             folded: HashSet::new(),
+            lost: None,
             cursor: 0,
             top: 0,
             page: 10,
@@ -814,6 +817,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     // the header above, the hint below
     let body = usize::from(inner.height).saturating_sub(2);
     pane.page = body.max(1);
+    // (fewer lines than there were: no empty room below them)
+    pane.top = pane.top.min(pane.lines.len().saturating_sub(body));
     if pane.cursor < pane.top {
         pane.top = pane.cursor;
     } else if body > 0 && pane.cursor >= pane.top + body {

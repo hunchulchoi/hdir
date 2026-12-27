@@ -2,6 +2,7 @@
 //! project or swarm stack that says how much of it runs, and folds it.
 
 use super::*;
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
 /// One line of the list.
@@ -80,6 +81,14 @@ impl DockerPane {
         } else {
             all(&self.order)
         };
+        // an empty list (a filter that finds nothing, an error) is no place:
+        // the cursor goes back to where it was before
+        let keep = keep.or(self.lost.take());
+        if self.lines.is_empty() {
+            self.lost = keep;
+            self.cursor = 0;
+            return;
+        }
         let at = match &keep {
             // the first list: on what Enter shows the log of
             None => self.lines.iter().position(|l| matches!(l, Line::One(_))),
@@ -93,32 +102,31 @@ impl DockerPane {
     /// By the names of the stacks, what has none last; the sort is for the
     /// containers of each.
     fn stacked(&self) -> Vec<Line> {
-        let mut names: Vec<&Option<String>> =
-            self.order.iter().map(|&i| &self.rows[i].stack).collect();
-        names.sort_by_key(|n| {
+        let mut stacks: HashMap<&Option<String>, Vec<usize>> = HashMap::new();
+        for &i in &self.order {
+            stacks.entry(&self.rows[i].stack).or_default().push(i);
+        }
+        let mut stacks: Vec<_> = stacks.into_iter().collect();
+        stacks.sort_by_cached_key(|(n, _)| {
             let name = n.as_deref().unwrap_or_default();
-            (n.is_none(), name.to_lowercase(), name)
+            (n.is_none(), name.to_lowercase(), name.to_string())
         });
-        names.dedup();
-        let mut lines = Vec::with_capacity(self.order.len() + names.len());
-        for name in names {
-            let of = || {
-                let rows = self.order.iter().map(|&i| (i, &self.rows[i]));
-                rows.filter(move |(_, c)| c.stack == *name)
-            };
+        let mut lines = Vec::with_capacity(self.order.len() + stacks.len());
+        for (name, of) in stacks {
             // what a filter finds is always in sight
             let folded = self.filter.is_empty() && self.folded.contains(name);
+            let of_it = || of.iter().map(|&i| &self.rows[i]);
             lines.push(Line::Stack(Head {
                 name: name.clone(),
-                running: of().filter(|(_, c)| c.state == State::Running).count(),
-                total: of().count(),
+                running: of_it().filter(|c| c.state == State::Running).count(),
+                total: of.len(),
                 folded,
-                trouble: of().any(|(_, c)| {
+                trouble: of_it().any(|c| {
                     c.state == State::Restarting || c.status.to_lowercase().contains("unhealthy")
                 }),
             }));
             if !folded {
-                lines.extend(of().map(|(i, _)| Line::One(i)));
+                lines.extend(of.into_iter().map(Line::One));
             }
         }
         lines

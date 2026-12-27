@@ -121,8 +121,61 @@ fn without_a_stack_it_is_the_one_list_and_s_says_why() {
     let (_f, mut p) = pane();
     assert!(!p.grouped());
     assert_eq!(lines(&p), names(&p));
-    assert!(matches!(press(&mut p, ch('s')), Outcome::Notice(_)));
+    match press(&mut p, ch('s')) {
+        Outcome::Notice(why) => assert!(why.contains("compose"), "{why}"),
+        out => panic!("{out:?}"),
+    }
     assert!(p.by_stack, "the next list with stacks is under them");
+}
+
+#[test]
+fn the_cursor_comes_back_to_its_place_after_a_list_with_nothing_in_it() {
+    let (_f, mut p) = stacked();
+    cursor_to(&mut p, "shop-web-1");
+    for c in "/~".chars() {
+        press(&mut p, ch(c));
+    }
+    assert!(lines(&p).is_empty());
+    press(&mut p, key(KeyCode::Esc));
+    assert_eq!(on(&p), "shop-web-1");
+}
+
+#[test]
+fn a_fold_leaves_no_empty_room_below_the_list() {
+    ko(|| {
+        let (_f, mut p) = stacked();
+        // five rows for eight lines, at the end of them
+        press(&mut p, key(KeyCode::End));
+        draw(&mut p, 80, 9);
+        assert_eq!(p.top, 3);
+        cursor_to(&mut p, "shop-db-1");
+        press(&mut p, key(KeyCode::Up));
+        press(&mut p, key(KeyCode::Enter));
+        let (text, _) = draw(&mut p, 80, 9);
+        assert_eq!((lines(&p).len(), p.top), (6, 1), "{text}");
+    });
+}
+
+#[test]
+fn thousands_of_stacks_are_laid_out_at_once() {
+    let list: String = (0..5000)
+        .map(|i| {
+            let one = line('a', "x", "i", "running", "Up", "");
+            of(
+                &format!("s{i:04}"),
+                one.replace(&id('a'), &format!("{i:064x}")),
+            )
+        })
+        .collect();
+    let mut p = pane_over(&Fake::listing(&list));
+    assert_eq!(p.lines.len(), 10_000);
+    let start = Instant::now();
+    p.lay_out(None);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
