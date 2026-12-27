@@ -105,7 +105,6 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
 }
 
-#[cfg(unix)]
 fn yes(app: &mut App) {
     press(app, KeyCode::Char('y'));
     settle();
@@ -158,7 +157,6 @@ fn neither_a_bare_enter_nor_a_burst_deletes() {
     assert!(asked(&app).is_some() && app.pending_monitor.is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn yes_runs_exactly_this_command_from_the_root_folder() {
     let (t, mut app, fake) = setup();
@@ -175,7 +173,6 @@ fn yes_runs_exactly_this_command_from_the_root_folder() {
     assert!(app.dialog.is_none(), "not asked again");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_run_that_failed_says_so_and_is_not_asked_again() {
     let (t, mut app, fake) = setup();
@@ -195,7 +192,6 @@ fn a_run_that_failed_says_so_and_is_not_asked_again() {
     assert!(app.dialog.is_none() && app.pending_monitor.is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn when_sudo_ran_nothing_there_is_nothing_to_undo_past() {
     // no password given (sudo's own 1), and refused as a whole
@@ -211,7 +207,6 @@ fn when_sudo_ran_nothing_there_is_nothing_to_undo_past() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_second_delete_adds_to_the_question_that_waits() {
     let (t, mut app, _f) = setup();
@@ -231,7 +226,6 @@ fn a_second_delete_adds_to_the_question_that_waits() {
     assert!(message.iter().any(|l| l.contains("일부는")), "{message:?}");
 }
 
-#[cfg(unix)]
 #[test]
 fn what_root_may_not_be_asked_for_is_only_said() {
     let (t, mut app, _f) = setup();
@@ -255,7 +249,6 @@ fn what_root_may_not_be_asked_for_is_only_said() {
     assert!(app.dialog.is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn the_program_is_looked_at_again_when_yes_is_chosen() {
     let (t, mut app, fake) = setup();
@@ -266,7 +259,6 @@ fn the_program_is_looked_at_again_when_yes_is_chosen() {
     assert!(app.status.as_deref().unwrap().contains("다른 사용자"));
 }
 
-#[cfg(unix)]
 #[test]
 fn what_failed_is_read_before_the_question() {
     let (t, mut app, _f) = setup();
@@ -340,7 +332,6 @@ fn nothing_else_leads_to_the_question() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn more_than_one_command_line_holds_is_not_offered() {
     let (t, mut app, _f) = setup();
@@ -388,7 +379,6 @@ fn no_question_once_hdir_is_ending() {
 }
 
 /// The whole way, with a folder that really does not let go of its file.
-#[cfg(unix)]
 #[test]
 fn a_file_in_a_locked_folder_ends_in_the_question() {
     use std::os::unix::fs::PermissionsExt;
