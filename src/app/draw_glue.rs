@@ -20,6 +20,8 @@ impl App {
         if self.box_is_open() {
             return self.draw_box(frame);
         }
+        // (it puts the cursor back on its entry)
+        self.renew_context_menu();
         let now_secs = crate::clock::unix_secs((self.clock)());
         self.drawn_minute = Some(now_secs.div_euclid(60));
         let rows = panel_rows(self.mode, frame.area().height);
@@ -363,8 +365,9 @@ impl App {
         let typed = self.takes_text();
         ui::show_caret(frame, typed);
         self.renew_main_menu();
+        let area = self.menu_area(frame.area());
         if let Some(open) = &self.menu {
-            menu::render(frame, frame.area(), &open.menu, &self.theme);
+            menu::render(frame, area, &open.menu, &self.theme);
         }
         if let Some(scr) = self.screen.as_mut().filter(|s| s.is_modal()) {
             screen::render_modal(frame, scr, &self.theme);

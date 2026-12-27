@@ -296,6 +296,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | Shift+Enter / Ctrl+O | 연결 프로그램 선택 | `:` | 명령줄 |
 | Alt+F1 / Alt+F2 | 왼쪽/오른쪽 패널 위치 (로컬·드라이브·서버) | Esc | 진행 중인 작업 취소 |
 | `\` `g` `d` | 활성 패널의 드라이브·서버 목록 (F9 메뉴, 명령 팔레트에서도) | | |
+| `\|` (Shift+`\`) | [커서에 있는 파일의 메뉴](#파일-메뉴) | | |
 | F11 / Alt+D | 즐겨찾기 (핫리스트) | F12 / Alt+H | 최근 경로 |
 | Alt+F10 / Alt+T | 디렉터리 트리 | Ctrl+S / Alt+S | 정렬 |
 | Ctrl+F / Alt+F | 빠른 필터 | `+` / `-` | 패턴으로 선택 / 선택 해제 |
@@ -328,6 +329,17 @@ With the Korean input source on, a command key arrives as Hangul: hdir then runs
 
 Hold Alt or Ctrl alone for about half a second and a list of the keys that use it opens at the bottom of the screen ("Alt+M System monitor" ...); release to close it, or press a key with it held and that key runs as usual. The function-key bar shows the Alt+F1..F10 (Ctrl+F1..F10) labels meanwhile. "Hold to show" needs a terminal that reports modifier-only keys (kitty keyboard protocol: kitty, WezTerm, Ghostty, foot) or the `hdir-gui` window. In every other terminal, pressing an Alt+key or Ctrl+key that has no binding opens the same list instead; it stays until the next key (Esc only closes it; any other key closes it and is handled as usual). It never opens while typing into the command line, filter, dialogs, the palette or the help search. `[ui] keyboard_enhancement` is `"auto"` (default: only kitty, WezTerm, Ghostty and foot, never in tmux or screen, nothing is asked so startup is not slowed), `true` (ask any terminal; waits up to 2 s for an answer) or `false`; `HDIR_NO_KEYBOARD_ENHANCEMENT=1` also turns it off. If typing misbehaves in a supported terminal (IME, AltGr, composed characters), set `keyboard_enhancement = false`.
 
+### 파일 메뉴
+
+`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ v b`(`vim` 프리셋은 `\ z b`, 휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
+
+- 파일, 폴더, 압축 파일, 빈 자리, 휴지통 항목에 따라 줄이 다릅니다. 그 패널에서 할 수 없는 일(예: 서버의 파일 압축)은 나오지 않습니다. 지금만 안 되는 줄은 흐리게 보이고, 커서를 두면 이유가 아래에 나옵니다.
+- 여러 개를 골라 두었으면 F8처럼 고른 것 모두의 메뉴입니다. 제목이 언제나 대상(이름이나 개수)을 말합니다.
+- 고르면 그 일의 키를 누른 것과 같습니다. 삭제, 복사 등의 확인 창도 그대로 뜹니다.
+- 메뉴가 떠 있는 동안 그 파일이 없어지거나 선택이 달라졌으면 아무것도 하지 않고 알립니다.
+
+**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ v b` (`\ z b` in the `vim` preset, `\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. A line that cannot run just now is dim, and the reason is below when the cursor is on it. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
+
 ### 리더 키 (`\`)
 
 tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼저 가로챕니다. 그런 곳에서도 모든 동작에 닿도록, **`\`를 누른 뒤 키 하나**를 누르는 메뉴가 있습니다(한글 자판에서 `\` 자리에 오는 `₩`도 같습니다). 패널, 휴지통 보기, 뷰어와 아래 "다른 화면의 메뉴"의 목록들에서 열리고, 화면 가운데에 키와 이름을 칸마다 담은 표가 뜹니다(F키·명령·하위 메뉴로 나뉘고, 표가 들어가지 않는 작은 화면에서는 화면 아래에 촘촘한 목록이 뜹니다. 상태 줄에도 `\ 메뉴`가 보입니다).
@@ -337,9 +349,9 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 - 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스·패키지의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
 - Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말 끝에 기본 리더 키 전체가 나옵니다.
 
-**지금 안 되는 기능은 흐리게 나옵니다.** 리더 키 메뉴, F9 메뉴, 명령 팔레트, Alt/Ctrl 키 목록, F키 줄, F1 도움말이 모두 그렇습니다. 예를 들면 커서가 `..`에 있을 때의 복사·이동·삭제, 폴더에 있을 때의 보기·편집, 서버 패널의 디렉터리 트리, 압축 파일 안에서의 이동, 연결이 끊긴 서버의 작업, 등록하지 않은 번호의 즐겨찾기입니다. 메뉴에서 흐린 항목에 커서를 두면 상자 맨 아래 줄에 이유가 나옵니다. 흐린 항목을 고르거나 그 단축키를 누르면 아무것도 실행하지 않고 상태 줄에 같은 이유를 보입니다. 휴지통 보기와 뷰어도 같습니다. 도움말은 연 순간의 상태를 보여 줍니다. Docker·Git 같은 도구 창의 메뉴는 아직 흐려지지 않습니다.
+**지금 안 되는 기능은 흐리게 나옵니다.** 리더 키 메뉴, F9 메뉴, [파일 메뉴](#파일-메뉴), 명령 팔레트, Alt/Ctrl 키 목록, F키 줄, F1 도움말이 모두 그렇습니다. 예를 들면 커서가 `..`에 있을 때의 복사·이동·삭제, 폴더에 있을 때의 보기·편집, 서버 패널의 디렉터리 트리, 압축 파일 안에서의 이동, 연결이 끊긴 서버의 작업, 등록하지 않은 번호의 즐겨찾기입니다. 메뉴에서 흐린 항목에 커서를 두면 상자 맨 아래 줄에 이유가 나옵니다. 흐린 항목을 고르거나 그 단축키를 누르면 아무것도 실행하지 않고 상태 줄에 같은 이유를 보입니다. 휴지통 보기와 뷰어도 같습니다. 도움말은 연 순간의 상태를 보여 줍니다. Docker·Git 같은 도구 창의 메뉴는 아직 흐려지지 않습니다.
 
-What does not work where you are now is drawn dim: in the leader menu, the F9 menu, the command palette, the Alt/Ctrl key list, the function-key bar and the F1 help. Examples: copying with the cursor on `..`, viewing a folder, the directory tree on a server panel, moving out of an archive, a favorite number that is not set. With the cursor on a dim entry the bottom line of the menu says why; choosing it, or pressing its key, runs nothing and gives the same reason in the status line. The trash view and the viewer do the same. The help page shows the moment it was opened. The menus of the tool windows (Docker, Git and so on) are not dimmed yet.
+What does not work where you are now is drawn dim: in the leader menu, the F9 menu, the [file menu](#파일-메뉴), the command palette, the Alt/Ctrl key list, the function-key bar and the F1 help. Examples: copying with the cursor on `..`, viewing a folder, the directory tree on a server panel, moving out of an archive, a favorite number that is not set. With the cursor on a dim entry the bottom line of the menu says why; choosing it, or pressing its key, runs nothing and gives the same reason in the status line. The trash view and the viewer do the same. The help page shows the moment it was opened. The menus of the tool windows (Docker, Git and so on) are not dimmed yet.
 
 F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 메뉴가 방금 연 확인 창은, 붙여 넣었거나 한꺼번에 들어온 키가 대신 답하지 못합니다.
 
@@ -360,7 +372,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `!` | 셸 열기 | `;` | 패널 셸 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **`vim` 프리셋**(`[keys] preset = "vim"`)에서는 패널 메뉴의 글자가 패널의 한 글자 키를 따릅니다. 다른 화면의 메뉴와 숫자는 그대로입니다.
@@ -376,7 +388,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 `y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 이 프리셋이 새로 쓰는 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `b` 파일 메뉴, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다). 서버 연결 실패 창에서는 `c`(한글 상태의 `ㅊ`도)를 누르면 어디서 막혔는지 확인합니다. ssh 설정, 이름 찾기, 포트, SSH 응답을 차례로 본 결과가 같은 창에 한 줄씩 붙고(서버에 아무것도 보내지 않으며, 중간 서버를 거치는 설정은 직접 확인하지 않습니다), 다시 누르면 처음부터 확인합니다.
 
@@ -1498,11 +1510,11 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 
 `hdir-gui`에서만 됩니다. 누르는 것은 언제나 어떤 키와 같으므로, 마우스가 없어도 못 하는 일은 없습니다.
 
-- **목록**: 누르면 그 패널로 가고 커서가 그 줄에 놓입니다. 두 번 누르면 Enter와 같습니다(폴더로 들어가기, 파일 열기). 오른쪽 단추나 Cmd(Linux와 Windows는 Ctrl)를 누른 채 누르면 고르거나 고르기를 풉니다. 휠은 포인터가 있는 목록을 한 칸에 세 줄씩 움직입니다.
+- **목록**: 누르면 그 패널로 가고 커서가 그 줄에 놓입니다. 두 번 누르면 Enter와 같습니다(폴더로 들어가기, 파일 열기). Cmd(Linux와 Windows는 Ctrl)를 누른 채 누르면 고르거나 고르기를 풉니다. 오른쪽 단추는 [파일 메뉴](#파일-메뉴)를 엽니다. 고른 줄 위에서 누르면 고른 것 모두의 메뉴이고, 다른 줄 위에서 누르면 그 줄 하나의 메뉴입니다. 휠은 포인터가 있는 목록을 한 칸에 세 줄씩 움직입니다.
 - **기능키 줄**: 누르면 그 F키입니다. Shift·Ctrl·Alt를 누른 채 누르면 그 조합입니다.
 - **메뉴**(`\` 메뉴, F9 메뉴, 즐겨찾기 등): 항목을 누르면 실행합니다.
 - **확인창과 실패 창**: 단추나 맨 아래 줄의 `Enter: Yes`, `N/Esc: No`, `Enter/Esc: 닫기`를 누릅니다. 영구 삭제 같은 빨간 확인창도 단추로 답하지만, 키로 답할 때 기다리는 시간과 대상 확인은 똑같이 거칩니다.
-- 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다.
+- 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다(파일 메뉴만 닫힙니다).
 - macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
 - **도구 창**(Docker, 서비스, 패키지, 모니터, Git 등)과 이동·검색 창: 줄을 누르면 커서가 가고, 두 번 누르면 Enter입니다. 폴더 비교와 정리 화면에서는 두 번 눌러도 커서만 갑니다(거기서 Enter는 복사와 삭제입니다). 글자를 입력하는 동안에는 줄이 눌리지 않습니다.
 - **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다.
@@ -1513,11 +1525,11 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 
 The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
 
-- **Lists**: a click goes to that panel and puts the cursor on the row; a double click is Enter. The right button, or a click with Cmd (Ctrl on Linux and Windows) held, selects the entry or takes the mark off. The wheel moves the list under the pointer, three rows a notch.
+- **Lists**: a click goes to that panel and puts the cursor on the row; a double click is Enter. A click with Cmd (Ctrl on Linux and Windows) held selects the entry or takes the mark off. The right button opens the [file menu](#파일-메뉴): on a selected row that of all selected entries, on another row that of this one alone. The wheel moves the list under the pointer, three rows a notch.
 - **Key bar**: a slot is its F key, together with Shift, Ctrl or Alt if held.
 - **Menus** (the `\` menu, F9, favorites and so on): a click on an entry runs it.
 - **Questions and the failure box**: click a button, or `Enter: Yes`, `N/Esc: No`, `Enter/Esc: close` on the last line. A red question, such as for a permanent delete, can be answered this way too, after the same wait and the same check of what is deleted as with the keys.
-- A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it.
+- A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it (only the file menu closes).
 - On macOS the click that brings the window to the front does nothing else.
 - **Tool windows** (Docker, services, packages, the monitor, Git and so on) and the jump and search windows: a click puts the cursor on the row, a double click is Enter. In the folder compare and the cleanup view a double click only moves the cursor (Enter copies or deletes there). While something is being typed the rows cannot be clicked.
 - **Viewer, help, compare, properties**: the wheel turns the text.

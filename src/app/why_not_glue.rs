@@ -300,9 +300,8 @@ impl App {
             | QuitNoCd | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
             | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
             | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount | Monitor
-            | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList | Confirm | Cancel => {
-                None
-            }
+            | ContextMenu | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList
+            | Confirm | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull
@@ -531,8 +530,8 @@ impl App {
             FollowLog => self.why_no_follow(),
             // already in it, and what the view and its windows take
             TrashView | Cancel | Parent | SwitchPanel | PanelCount | FocusLeft | FocusRight
-            | Quit | QuitNoCd | JobList | Sort | CursorUp | CursorDown | PageUp | PageDown
-            | Home | End => None,
+            | ContextMenu | Quit | QuitNoCd | JobList | Sort | CursorUp | CursorDown | PageUp
+            | PageDown | Home | End => None,
             _ => Some(t("휴지통에서는 사용할 수 없음", "Not available in trash").into()),
         }
     }
