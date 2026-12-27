@@ -761,8 +761,9 @@ fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     writeln!(file, "{line}")?;
     heir.give(file.as_file());
-    file.persist(dir.join(path.file_name().unwrap_or_default()))?;
-    Ok(())
+    // (closed; and Windows replaces no file that another hdir just reads)
+    let written = file.into_temp_path();
+    crate::platform::rename_saved(&written, &dir.join(path.file_name().unwrap_or_default()))
 }
 
 /// Keep an answer in the cache folder `dir`, as a first start does.
