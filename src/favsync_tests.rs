@@ -307,6 +307,9 @@ fn without_the_lock_nothing_is_written_and_the_next_save_does_it() {
     assert!(sync.locked_out());
     assert_eq!(on_disk(cfg), list(vec![dir("/a")]));
     drop(held);
+    // (a program that another test starts just now has the open file, and so
+    // the lock, for some milliseconds more)
+    sync.wait = Some(Duration::from_secs(30));
     sync.save(cfg, false, &mut |_| {}).unwrap();
     assert!(!sync.locked_out());
     assert_eq!(on_disk(cfg), list(vec![dir("/a"), dir("/mine")]));

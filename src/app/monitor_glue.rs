@@ -12,20 +12,26 @@ impl App {
     /// Alt+M: the monitor, on the tab it had last. ([`App::tool_toggles`]: when
     /// it is open already.)
     pub(super) fn toggle_monitor(&mut self) {
+        // a panel on a server: the monitor of that server, not of this computer
+        let session = self.panels[self.active].location.session();
+        self.toggle_monitor_of(session.cloned());
+    }
+
+    /// The monitor of a server, or of this computer.
+    pub(super) fn toggle_monitor_of(&mut self, server: Option<Arc<RemoteSession>>) {
         if self.tool_toggles(Kind::Monitor) {
             return;
         }
         self.status = None;
         self.close_tools();
-        // a panel on a server: the monitor of that server, not of this computer
-        let pane = match &self.panels[self.active].location {
-            Location::Remote(session) => MonitorPane::open_remote_counted(
-                Arc::clone(session),
+        let pane = match server {
+            Some(session) => MonitorPane::open_remote_counted(
+                session,
                 self.monitor_tab,
                 crate::monitor_remote::REMOTE_EVERY,
                 &self.list_readers,
             ),
-            _ => MonitorPane::open(self.monitor_tab),
+            None => MonitorPane::open(self.monitor_tab),
         };
         self.monitor = Some(pane);
         self.tool_opened(Kind::Monitor);

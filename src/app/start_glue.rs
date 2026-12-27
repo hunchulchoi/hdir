@@ -312,9 +312,11 @@ impl App {
             Part::Settings(s) => {
                 self.start.settings = false;
                 self.start.late_restore = Some(s.restore);
-                // what counts at once: whether folders may be recorded, and
-                // zoxide run
+                // what counts at once: whether folders may be recorded,
+                // zoxide run, and the internet asked
                 self.settings.dir_jump = s.dir_jump;
+                self.settings.offline = s.offline;
+                self.settle_offline();
                 self.start_history();
                 self.drop_notes();
                 self.settings.warnings.retain(|w| !is_note(w));

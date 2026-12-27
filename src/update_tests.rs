@@ -66,6 +66,11 @@ impl System for Fake {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn resume(&self) {
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// An installation at `exe` (not on disk), running 0.1.1.
@@ -845,4 +850,54 @@ fn the_kept_answer_of_an_older_hdir_is_removed() {
         .map(|f| f.unwrap().file_name())
         .collect();
     assert_eq!(left, ["update-check-site"]);
+}
+
+#[test]
+fn quiet_is_for_one_version_and_ends_unless_it_was_for_ever() {
+    let v = |s: &str| Version::parse(s).unwrap();
+    let day = Quiet {
+        version: v("0.1.3"),
+        until: 1_000 + LATER_SECS,
+    };
+    for (version, now, holds) in [
+        ("0.1.3", 1_000, true),
+        ("0.1.3", 999 + LATER_SECS, true),
+        ("0.1.3", 1_000 + LATER_SECS, false),
+        ("0.1.4", 1_000, false),
+        // the clock went back: not quiet for longer than a day
+        ("0.1.3", 0, false),
+    ] {
+        assert_eq!(day.holds(v(version), now), holds, "{version} {now}");
+    }
+    let never = Quiet {
+        until: u64::MAX,
+        ..day
+    };
+    assert!(never.holds(v("0.1.3"), 0) && never.holds(v("0.1.3"), u64::MAX - 1));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("새 폴더").join("update-quiet-site");
+    assert_eq!(read_quiet(&file), None);
+    for q in [day, never] {
+        write_quiet(&file, q).unwrap();
+        assert_eq!(read_quiet(&file), Some(q));
+    }
+    // "never" stays, and so does what is known of a newer one
+    keep_quiet(&file, day);
+    assert_eq!(read_quiet(&file), Some(never));
+    assert_eq!(claim(&file, v("0.1.3"), 5_000), Some(u64::MAX));
+    assert_eq!(claim(&file, v("0.1.2"), 5_000), Some(5_000 + LATER_SECS));
+    assert_eq!(read_quiet(&file), Some(never));
+    // the first one tells of a newer one, the second does not
+    assert_eq!(claim(&file, v("0.1.4"), 5_000), None);
+    assert_eq!(claim(&file, v("0.1.4"), 5_001), Some(5_000 + CLAIM_SECS));
+    // it never did: another one may
+    assert_eq!(claim(&file, v("0.1.4"), 5_000 + CLAIM_SECS), None);
+    // a folder that cannot be made: everyone tells it
+    let blocked = file.join("under a file").join("update-quiet-site");
+    assert_eq!(claim(&blocked, v("0.1.4"), 5_000), None);
+    assert_eq!(claim(&blocked, v("0.1.4"), 5_000), None);
+    for bad in ["", "x 0.1.3", "5", "5 0.1", "-1 0.1.3"] {
+        std::fs::write(&file, bad).unwrap();
+        assert_eq!(read_quiet(&file), None, "{bad}");
+    }
 }

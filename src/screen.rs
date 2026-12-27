@@ -1222,8 +1222,8 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
             "At start and every 6 hours the newest version number is read (https).",
         ),
         t(
-            "새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
-            "A newer one is told once on the status line and marked as ↑version.",
+            "새 버전이 있으면 창으로 알리고 화면에 ↑버전을 남깁니다.",
+            "A newer one is told in a window and marked as ↑version.",
         ),
         update.as_str(),
         t(

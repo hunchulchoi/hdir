@@ -34,6 +34,8 @@ const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
 pub const FRESH_SECS: u64 = 10 * 60;
 /// The next try after a failed check (offline at start, say).
 pub const RETRY_SECS: u64 = 15 * 60;
+/// "Later" in the window about a new version: it is shown again after this.
+pub const LATER_SECS: u64 = 24 * 60 * 60;
 /// The most read from a server or a package database.
 const LIMIT: usize = 64 * 1024;
 /// A program that has not ended by then is killed (curl has its own, shorter
@@ -46,6 +48,17 @@ pub struct UpdateConfig {
     /// Check by itself (at start and every `interval_hours`).
     pub check: bool,
     pub interval_hours: u64,
+    pub notify: Notify,
+}
+
+/// How a check that hdir made by itself tells of a new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Notify {
+    /// A window with the question.
+    #[default]
+    Window,
+    /// Once on the status line.
+    Status,
 }
 
 impl Default for UpdateConfig {
@@ -53,6 +66,7 @@ impl Default for UpdateConfig {
         UpdateConfig {
             check: true,
             interval_hours: 6,
+            notify: Notify::Window,
         }
     }
 }
@@ -417,6 +431,8 @@ pub trait System: Send + Sync {
     fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>>;
     /// Kill what runs and start nothing any more (hdir is quitting).
     fn stop(&self) {}
+    /// Start programs again after a `stop`.
+    fn resume(&self) {}
 }
 
 #[derive(Default)]
@@ -525,6 +541,10 @@ impl System for Processes {
             let _ = child.wait();
         }
     }
+
+    fn resume(&self) {
+        self.lock().stopped = false;
+    }
 }
 
 /// Everything a check needs to know, so tests can give their own.
@@ -617,15 +637,129 @@ fn read_kept(path: &Path, source: Source) -> Option<Kept> {
 
 /// Best effort: a check that cannot be kept is made again next time.
 fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
+    let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
+    write_line(
+        path,
+        &format!("{} {} {latest}", kept.checked, source.name()),
+    )
+}
+
+/// No window about `version` before `until` (unix seconds; `u64::MAX`: never).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quiet {
+    pub version: Version,
+    pub until: u64,
+}
+
+impl Quiet {
+    pub fn holds(&self, version: Version, now: u64) -> bool {
+        let left = self.until.saturating_sub(now);
+        // further off than one "later": the clock went back
+        self.version == version && (self.until == u64::MAX || (1..=LATER_SECS).contains(&left))
+    }
+}
+
+/// Beside the kept answer of the same source.
+fn quiet_path(state: &Path, source: Source) -> PathBuf {
+    let name = format!("update-quiet-{}", source.name());
+    state.with_file_name(name)
+}
+
+fn read_quiet(path: &Path) -> Option<Quiet> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(200)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let until = words.next()?.parse().ok()?;
+    let version = Version::parse(words.next()?)?;
+    Some(Quiet { version, until })
+}
+
+fn write_quiet(path: &Path, quiet: Quiet) -> std::io::Result<()> {
+    write_line(path, &format!("{} {}", quiet.until, quiet.version))
+}
+
+/// So long is a claim good. The window opens right after it or, when
+/// something comes in between, maybe never: then another hdir may tell.
+pub const CLAIM_SECS: u64 = 120;
+
+/// Just before the window about `version` opens: says in the file that this
+/// hdir is the one that tells of it, until [`CLAIM_SECS`] later; that it was
+/// told is written when the window is there ([`keep_quiet`]). `Some`: another
+/// one tells it, or it is not to be told at all, until then. Blocks.
+pub fn claim(path: &Path, version: Version, now: u64) -> Option<u64> {
+    alone(path, || {
+        match read_quiet(path) {
+            Some(q) if q.holds(version, now) => return Some(q.until),
+            // the other one knows a newer version already
+            Some(q) if q.version > version => return Some(now.saturating_add(LATER_SECS)),
+            _ => {}
+        }
+        let until = now.saturating_add(CLAIM_SECS);
+        // (where it cannot be kept, each start and each hdir tells it)
+        let _ = write_quiet(path, Quiet { version, until });
+        None
+    })
+}
+
+/// Keep an answer. One about a newer version, or a "never" of another hdir
+/// about this one, stays. Blocks.
+pub fn keep_quiet(path: &Path, quiet: Quiet) {
+    alone(path, || {
+        let stays = read_quiet(path).is_some_and(|q| {
+            q.version > quiet.version || (q.version == quiet.version && q.until == u64::MAX)
+        });
+        if !stays {
+            let _ = write_quiet(path, quiet);
+        }
+    });
+}
+
+/// `work` on the file at `path`, no other hdir at the same time: between
+/// reading and writing it could write too. Without the lock (a folder that
+/// has none, or one that is held for long) it goes on all the same.
+fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let folder = path.parent().map(crate::config::make_cache_dir);
+    let file = (folder.is_some_and(|made| made.is_ok()))
+        .then(|| options.open(name).ok())
+        .flatten();
+    if let Some(file) = &file {
+        for _ in 0..50 {
+            match file.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    }
+    work()
+}
+
+/// Put `line` in the place of the file at `path`, in the cache folder.
+fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
     // (for root, where its links were seen to lead)
     let dir = crate::config::real_dir(dir).map_err(std::io::Error::other)?;
-    let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
     let heir = crate::platform::Heir::of(&dir);
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
+    writeln!(file, "{line}")?;
     heir.give(file.as_file());
     file.persist(dir.join(path.file_name().unwrap_or_default()))?;
     Ok(())
@@ -654,6 +788,10 @@ pub struct Report {
     pub skipped: bool,
     /// Where a newer version will be once installed ([`installed_program`]).
     pub program: Option<PathBuf>,
+    /// What the person last said to the window about a new version, in this
+    /// or another hdir of the same installation, and the file that keeps it.
+    pub quiet: Option<Quiet>,
+    pub quiet_file: Option<PathBuf>,
 }
 
 /// One check at `now` (unix seconds). `force`: the person asked, so neither
@@ -671,6 +809,8 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             checked: now,
             skipped: true,
             program: None,
+            quiet: None,
+            quiet_file: None,
         };
     }
     let source = match by_path {
@@ -722,12 +862,15 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         };
         link.unwrap_or_else(|| installed_program(e, how))
     });
+    let quiet_file = env.state.as_deref().map(|p| quiet_path(p, source));
     Report {
         newer,
         ok,
         checked,
         skipped: false,
         program,
+        quiet: quiet_file.as_deref().and_then(read_quiet),
+        quiet_file,
     }
 }
 

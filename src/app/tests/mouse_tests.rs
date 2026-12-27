@@ -278,7 +278,7 @@ fn a_narrow_screen_has_only_the_panel_it_shows() {
 }
 
 /// Where `text` is on the screen, its first cell.
-fn find(app: &mut App, text: &str) -> (u16, u16) {
+pub(super) fn find(app: &mut App, text: &str) -> (u16, u16) {
     let rows = draw_app(app, W, H);
     for (y, row) in rows.iter().enumerate() {
         if let Some(at) = row.find(text) {
