@@ -1560,6 +1560,20 @@ pub(crate) mod fake {
         }
     }
 
+    impl Fake {
+        /// Wait while it is held; true: it was stopped then.
+        fn held(&self, cancel: &AtomicBool) -> bool {
+            while self.hold.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    self.stopped.fetch_add(1, Ordering::SeqCst);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+    }
+
     impl Runner for Fake {
         fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
             let line = argv.join(" ");
@@ -1576,6 +1590,9 @@ pub(crate) mod fake {
             }
             self.asked.lock().unwrap().push(line.clone());
             if ["npm", "pipx", "uv"].contains(&argv[0].as_str()) || bare {
+                if line.starts_with("pipx list ") && self.held(cancel) {
+                    return out(1, "", "Error: stopped");
+                }
                 let answers = self.npm.lock().unwrap();
                 let fits = answers.iter().find(|(words, _)| line.contains(words));
                 return fits.map_or_else(|| out(1, "", "npm error no"), |(_, o)| copy(o));
@@ -1620,12 +1637,8 @@ pub(crate) mod fake {
             if argv.get(1).is_some_and(|a| a == "vulns") {
                 return copy(&self.vulns.lock().unwrap());
             }
-            while self.hold.load(Ordering::SeqCst) {
-                if cancel.load(Ordering::SeqCst) {
-                    self.stopped.fetch_add(1, Ordering::SeqCst);
-                    return out(1, "", "Error: stopped");
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            if self.held(cancel) {
+                return out(1, "", "Error: stopped");
             }
             match argv[1].as_str() {
                 "info" => copy(&self.installed.lock().unwrap()),

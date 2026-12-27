@@ -2458,6 +2458,8 @@ fn packages_offline_mode_takes_back_an_old_pipx_s_removal() {
             app.settings.offline = true;
             app.settle_offline();
             assert_eq!(app.dialog.is_some(), stays, "{version}");
+            let text = draw_text(&mut app, 120, 24);
+            assert_eq!(text.contains("offline_mode"), !stays, "{text}");
         }
     });
 }

@@ -1934,7 +1934,7 @@ pub fn hint(
         items.retain(|i| i.1 != "A");
     }
     if manager.is_some_and(|m| m.py().is_some()) {
-        items.retain(|i| !["A", "R", "U"].contains(&i.1.as_str()));
+        items.retain(|i| i.1 != "A" && i.1 != "R" && i.1 != "U");
     }
     if several && !results {
         items.push((9, "m".into(), t("관리자", "manager")));
@@ -3375,6 +3375,42 @@ mod tests {
             for key in ['R', 'U'] {
                 ch(&mut p, key);
                 assert!(draw(&mut p, 120, 20).contains("Esc로 목록에"), "{key}");
+            }
+        });
+    }
+
+    /// Turned on while it reads or looks something up.
+    #[test]
+    fn an_old_pipx_that_runs_is_stopped_by_the_offline_mode() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::py(Manager::Pipx, r#"{"venvs": {}}"#);
+            f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
+            let lists = |f: &Fake| {
+                let asked = f.asked.lock().unwrap();
+                asked.iter().filter(|l| l.contains(" list ")).count()
+            };
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, false);
+            read(&mut p);
+            for search in [true, false] {
+                p.set_offline(false);
+                f.hold.store(true, AtOrd::SeqCst);
+                let before = lists(&f);
+                if search {
+                    p.search("tox".into());
+                } else {
+                    ch(&mut p, 'r');
+                }
+                wait(&mut p, "the list is asked", |_| lists(&f) > before);
+                p.set_offline(true);
+                assert!(!p.searching(), "{search}");
+                // (it is still held: only being stopped ends it)
+                wait(&mut p, "it is stopped", |p| {
+                    let stopped = f.stopped.load(AtOrd::SeqCst);
+                    !p.loading() && stopped == if search { 1 } else { 2 }
+                });
+                assert_eq!(lists(&f), before + 1, "it is not asked again");
+                f.hold.store(false, AtOrd::SeqCst);
+                assert!(draw(&mut p, 120, 20).contains("offline_mode"), "{search}");
             }
         });
     }
