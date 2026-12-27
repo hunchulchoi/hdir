@@ -1673,9 +1673,7 @@ impl EnvPane {
         }
         #[cfg(not(unix))]
         {
-            return Outcome::Notice(
-                t("Unix(macOS·Linux)에서만 지원", "Only supported on Unix").into(),
-            );
+            Outcome::Notice(t("Unix(macOS·Linux)에서만 지원", "Only supported on Unix").into())
         }
         #[cfg(unix)]
         {
