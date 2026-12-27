@@ -464,7 +464,8 @@ fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
             } else {
                 app.open_help();
             }
-            let text = draw_text(&mut app, 100, 400);
+            // (the whole help at once: 500 lines, in 85% of the height)
+            let text = draw_text(&mut app, 100, 1000);
             assert!(text.contains("Leader key menu (\\)"), "{text}");
         }
     });

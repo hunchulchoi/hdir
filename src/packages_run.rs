@@ -23,15 +23,17 @@ use crate::packages::{
     parse_rpm_installed, sort, words,
 };
 use crate::packages_audit::{
-    Audit, apt_security, brew_vulns_args, dnf_advisories, dnf_advisory_args, parse_brew_vulns,
+    Audit, apt_security, brew_vulns_args, dnf_advisories, dnf_advisory_args, dnf_mended_args,
+    names_an_advisory, parse_brew_vulns,
 };
 use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
 };
 use crate::packages_npm::{self, Registries};
+use crate::packages_py;
 use crate::packages_search::{
     Found, Results, brew_list_args, mark_installed, npm_found, order, parse_found,
-    parse_winget_found, search_args, text_notes,
+    parse_winget_found, py_found, search_args, text_notes,
 };
 use crate::packages_winget::{self, NOTHING_FOUND};
 use crate::remote::SshTarget;
@@ -119,7 +121,8 @@ impl LocalRunner {
     }
 
     /// The folders of `PATH`, then where Homebrew is by default (an hdir
-    /// started from the Dock has a short `PATH`) and winget / WinGet Links.
+    /// started from the Dock has a short `PATH`), winget / WinGet Links, and
+    /// `~/.local/bin`, where pipx and uv install themselves.
     pub fn system() -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let brew = crate::update::BREW_PREFIXES.map(|p| Path::new(p).join("bin"));
@@ -130,10 +133,12 @@ impl LocalRunner {
         let winget_links = local_app
             .as_ref()
             .map(|d| Path::new(d).join("Microsoft").join("WinGet").join("Links"));
+        let own = dirs::home_dir().map(|d| d.join(".local").join("bin"));
         let dirs = std::env::split_paths(&path)
             .chain(brew)
             .chain(apps)
-            .chain(winget_links);
+            .chain(winget_links)
+            .chain(own);
         Self::with_dirs(dirs.collect())
     }
 
@@ -199,7 +204,12 @@ impl Runner for LocalRunner {
 
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
         if cfg!(windows) {
-            let all = [("winget", Manager::Winget), ("npm", Manager::Npm)];
+            let all = [
+                ("winget", Manager::Winget),
+                ("npm", Manager::Npm),
+                ("pipx", Manager::Pipx),
+                ("uv", Manager::Uv),
+            ];
             let there = all.into_iter().filter(|(p, _)| self.find(p).is_some());
             return Ok(there.map(|(_, m)| m).collect());
         }
@@ -248,13 +258,14 @@ fn quoted(word: &str) -> String {
 }
 
 /// `PATH` with its relative folders left out (they would be the current
-/// one's) and Homebrew's after the person's own.
+/// one's), and Homebrew's and `~/.local/bin` (pipx, uv) after the person's
+/// own.
 fn path_setup(brew_dirs: &[String]) -> String {
     let dirs = quoted(&brew_dirs.join(":"));
     format!(
         "IFS=:; set -f; P=; for d in $PATH; do \
 case $d in /*) P=$P${{P:+:}}$d;; esac; done; unset IFS; set +f; \
-PATH=${{P:+$P:}}{dirs}; export PATH; "
+PATH=${{P:+$P:}}{dirs}; case $HOME in /*) PATH=$PATH:$HOME/.local/bin;; esac; export PATH; "
     )
 }
 
@@ -686,8 +697,87 @@ fn installed(
                 &out.stderr,
             )?)
         }
+        Manager::Pipx | Manager::Uv => {
+            let list = py_installed(r, manager, cancel)?;
+            short |= list.lacks;
+            ids(list.packages)
+        }
     };
     Ok((there, short))
+}
+
+/// Whether pipx may go to the network for itself, only to list or remove. An
+/// error is why it did not say its version: it is not there, or the
+/// connection is gone.
+pub fn pipx_is_old(r: &dyn Runner, cancel: &AtomicBool) -> Result<bool, PackagesError> {
+    let out = r.run(&packages_py::version_args(), READ_TIMEOUT, cancel);
+    match out.code {
+        Some(0) => Ok(!packages_py::lists_quietly(&out.stdout)),
+        code => Err(classify(code, &String::from_utf8_lossy(&out.stderr))),
+    }
+}
+
+/// What pipx or uv installed. No name is sent anywhere.
+fn py_installed(
+    r: &dyn Runner,
+    manager: Manager,
+    cancel: &AtomicBool,
+) -> Result<packages_py::Installed, PackagesError> {
+    let tool = manager.py().ok_or(PackagesError::Missing)?;
+    let mut out = r.run(&packages_py::list_args(tool), READ_TIMEOUT, cancel);
+    let old = packages_py::old_uv_list_args(tool, out.code, &out.stderr);
+    if let Some(args) = &old {
+        out = r.run(args, READ_TIMEOUT, cancel);
+    }
+    let mut list = packages_py::parse_installed(tool, out.code, &out.stdout, &out.stderr)?;
+    list.limits_unknown = old.is_some();
+    list.lacks |= cut(&out.stdout);
+    Ok(list)
+}
+
+/// [`fetch`] of pipx and uv. Whether there are newer versions is not asked:
+/// both would send every name at once, to an index that is not known here.
+fn fetch_py(
+    r: &dyn Runner,
+    manager: Manager,
+    cancel: &AtomicBool,
+) -> Result<Listing, PackagesError> {
+    let list = py_installed(r, manager, cancel)?;
+    let name = manager.name();
+    let mut packages = list.packages;
+    let mut notes = Vec::new();
+    if list.lacks {
+        notes.push(crate::tr!(
+            "{name}의 목록을 다 읽지 못함: 깨진 설치가 있을 수 있음",
+            "Not all of {name}'s list was read: an install may be broken"
+        ));
+    }
+    if !packages.is_empty() {
+        notes.push(crate::tr!(
+            "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
+            "Newer versions are not checked for {name}: select packages, then u"
+        ));
+    }
+    let closed = cancel.load(Ordering::SeqCst);
+    if list.limits_unknown && !packages.is_empty() {
+        notes.push(crate::tr!(
+            "이 uv는 오래되어 버전 제한이나 git에서 온 것을 알려 주지 않음: u가 빼지 않음",
+            "This uv is too old to tell version limits or what is from git: u leaves nothing out"
+        ));
+    }
+    if manager == Manager::Pipx && !closed && pipx_is_old(r, cancel).unwrap_or(true) {
+        notes.push(crate::tr!(
+            "1.5보다 오래된 pipx는 목록을 읽을 때도 pip를 새로 받을 수 있음",
+            "A pipx older than 1.5 may fetch a newer pip even to list"
+        ));
+    }
+    sort(&mut packages);
+    Ok(Listing {
+        checked: packages.is_empty() && !list.lacks,
+        packages,
+        notes,
+        ..Listing::default()
+    })
 }
 
 /// winget's list, and how many of its rows were not understood.
@@ -857,6 +947,11 @@ pub fn search(
             code => return Err(classify(code, &said)),
         }
     }
+    match manager {
+        Manager::Pipx => found = py_found(Kind::Pipx, text),
+        Manager::Uv => found = py_found(Kind::Uv, text),
+        _ => {}
+    }
     let mut results = order(found, text);
     results.notes.splice(0..0, text_notes(manager, text));
     if cut {
@@ -928,6 +1023,10 @@ pub fn audit(
             "npm audit은 전역 패키지를 검사하지 않음",
             "npm audit does not check global packages",
         )),
+        Manager::Pipx | Manager::Uv => other(t(
+            "pipx와 uv의 패키지는 취약점 검사를 지원하지 않음",
+            "The packages of pipx and uv are not checked for vulnerabilities",
+        )),
         Manager::Brew => {
             let out = r.run(&brew_vulns_args(), limit, cancel);
             if cut(&out.stdout) {
@@ -988,13 +1087,20 @@ pub fn audit(
             let mut notes = Vec::new();
             let mut sure = !cut(&list) && !cut(&said);
             // apt always heads its list; dnf says nothing for no advisory
-            // and for a repository that has none to give
+            // and for a repository that has none to give: then what is
+            // mended already tells which it is
             let answered = String::from_utf8_lossy(&said);
             sure &= if apt {
                 answered.lines().any(|l| l.starts_with("Listing"))
             } else {
+                // (what the repositories say was fetched for the first question)
                 !answered.trim().is_empty()
+                    || answer(r, &dnf_mended_args(), READ_TIMEOUT, &[0], cancel)
+                        .is_ok_and(|mended| names_an_advisory(&mended))
             };
+            if closed() {
+                return other(t("취소됨", "Cancelled"));
+            }
             let (rows, unread) = if apt {
                 if let Some(index) = apt_index_note(r, cancel) {
                     sure &= !index.unsure;
@@ -1230,6 +1336,7 @@ pub fn fetch(
     let (argv, parse): (_, fn(&[u8]) -> _) = match manager {
         Manager::Winget => return fetch_winget(r, cancel),
         Manager::Npm => return fetch_npm(r, cancel),
+        Manager::Pipx | Manager::Uv => return fetch_py(r, manager, cancel),
         Manager::Brew => (brew_installed_args(), parse_brew_installed),
         Manager::Apt => (apt_installed_args(), parse_apt_installed),
         Manager::Dnf => (dnf_installed_args(), parse_rpm_installed),
@@ -1291,14 +1398,14 @@ pub fn fetch(
                     notes.extend(holds);
                 }
             }
-            Manager::Winget | Manager::Npm => {}
+            Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => {}
         }
     }
     // brew's own list says it, winget does not know it
     let asked = match manager {
         Manager::Apt => Some(apt_manual_args()),
         Manager::Dnf => Some(dnf_userinstalled_args()),
-        Manager::Brew | Manager::Winget | Manager::Npm => None,
+        Manager::Brew | Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => None,
     };
     if let Some(argv) = asked
         && !closed()
@@ -1472,6 +1579,17 @@ pub(crate) mod fake {
             fake
         }
 
+        /// pipx or uv, whose list is this.
+        pub fn py(manager: Manager, list: &str) -> Arc<Fake> {
+            let fake = Fake::brew(&[], &[]);
+            *fake.managers.lock().unwrap() = Ok(vec![manager]);
+            *fake.npm.lock().unwrap() = vec![
+                (" list ", out(0, list, "")),
+                ("pipx --version", out(0, "1.18.8\n", "")),
+            ];
+            fake
+        }
+
         /// Answer npm's command with `words` in it so from now on.
         pub fn npm_says(&self, words: &'static str, answer: CmdOutput) {
             self.npm.lock().unwrap().insert(0, (words, answer));
@@ -1499,6 +1617,20 @@ pub(crate) mod fake {
         }
     }
 
+    impl Fake {
+        /// Wait while it is held; true: it was stopped then.
+        fn held(&self, cancel: &AtomicBool) -> bool {
+            while self.hold.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    self.stopped.fetch_add(1, Ordering::SeqCst);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+    }
+
     impl Runner for Fake {
         fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
             let line = argv.join(" ");
@@ -1514,7 +1646,10 @@ pub(crate) mod fake {
                 return out(0, "/x\n", "");
             }
             self.asked.lock().unwrap().push(line.clone());
-            if argv[0] == "npm" || bare {
+            if ["npm", "pipx", "uv"].contains(&argv[0].as_str()) || bare {
+                if line.starts_with("pipx list ") && self.held(cancel) {
+                    return out(1, "", "Error: stopped");
+                }
                 let answers = self.npm.lock().unwrap();
                 let fits = answers.iter().find(|(words, _)| line.contains(words));
                 return fits.map_or_else(|| out(1, "", "npm error no"), |(_, o)| copy(o));
@@ -1562,12 +1697,8 @@ pub(crate) mod fake {
             if argv.get(1).is_some_and(|a| a == "vulns") {
                 return copy(&self.vulns.lock().unwrap());
             }
-            while self.hold.load(Ordering::SeqCst) {
-                if cancel.load(Ordering::SeqCst) {
-                    self.stopped.fetch_add(1, Ordering::SeqCst);
-                    return out(1, "", "Error: stopped");
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            if self.held(cancel) {
+                return out(1, "", "Error: stopped");
             }
             match argv[1].as_str() {
                 "info" => copy(&self.installed.lock().unwrap()),
@@ -2122,14 +2253,53 @@ mod tests {
 
         #[test]
         fn a_dnf_audit_with_no_answer_is_not_clean() {
-            let run = |second: CmdOutput| {
-                let f = seq(vec![out(0, RPM, ""), second]);
+            let run = |list: CmdOutput, mended: CmdOutput| {
+                let f = seq(vec![out(0, RPM, ""), list, mended]);
                 audit(&f, Manager::Dnf, &AtomicBool::new(false))
             };
-            // no advisory, or a repository that has none to give
-            let empty = run(out(0, "", "")).unwrap();
-            assert_eq!((empty.checked, empty.complete), (None, false));
-            assert!(run(out(1, "", "Error: no repo")).is_err());
+            let none = || out(0, "", "");
+            // the repositories know of advisories that are mended here
+            for said in [
+                "RLSA-2023:0340  Moderate/Sec.  bash-5.1.8-6.el9_1.aarch64\n",
+                "Name                   Type     Severity  Package  Issued\n\
+                 FEDORA-2026-589138efb1 security Moderate  libgcc-16.2.1-3.fc45.aarch64 2026-10-31\n",
+            ] {
+                let clean = run(none(), out(0, said, "")).unwrap();
+                assert!(clean.rows.is_empty());
+                assert!(clean.checked.is_some() && clean.complete, "{said}");
+            }
+            // none at all, only the heading, or a dnf that cannot say
+            for mended in [
+                none(),
+                out(0, "Name Type Severity Package Issued\n", ""),
+                out(2, "", "unrecognized arguments"),
+            ] {
+                let empty = run(none(), mended).unwrap();
+                assert_eq!((empty.checked, empty.complete), (None, false));
+            }
+            assert!(run(out(1, "", "Error: no repo"), none()).is_err());
+        }
+
+        #[test]
+        fn dnf_is_asked_again_only_when_it_named_nothing() {
+            let bad = "RLSA-2026:1 Important/Sec. bash-5.1.8-9.el9.aarch64\n";
+            for (said, asked) in [(bad, 2), ("", 3)] {
+                let f = seq(vec![out(0, RPM, ""), out(0, said, ""), out(0, "", "")]);
+                audit(&f, Manager::Dnf, &AtomicBool::new(false)).unwrap();
+                let all = [dnf_installed_args(), dnf_advisory_args(), dnf_mended_args()];
+                assert_eq!(*f.asked.lock().unwrap(), all[..asked], "{said:?}");
+            }
+            assert_eq!(dnf_mended_args().last().unwrap(), "--installed");
+        }
+
+        #[test]
+        fn a_dnf_audit_closed_on_the_way_is_cancelled() {
+            for at in [2, 3] {
+                let mut f = seq(vec![out(0, RPM, ""), out(0, "", ""), out(0, "", "")]);
+                f.cancel_at = at;
+                let said = audit(&f, Manager::Dnf, &AtomicBool::new(false));
+                assert!(said.is_err(), "{at}: {said:?}");
+            }
         }
 
         #[test]
@@ -2661,7 +2831,8 @@ mod tests {
             assert!(is("RUNNER_ENVIRONMENT", "github-hosted"), "not here");
             let r = LocalRunner::system();
             let no = AtomicBool::new(false);
-            assert_eq!(r.managers(&no), Ok(vec![Manager::Winget]));
+            let found = r.managers(&no).unwrap();
+            assert_eq!(found.first(), Some(&Manager::Winget));
             let winget = |words: &[String]| {
                 println!("\n$ {}", words.join(" "));
                 let argv = r.terminal_argv(words);
@@ -3115,6 +3286,75 @@ mod tests {
 }
 
 /// npm (HDIR-433): a fake one only.
+#[cfg(test)]
+mod py_tests {
+    use super::fake::{Fake, out};
+    use super::*;
+
+    const UV: &str = "ruff v0.3.0\n- ruff\nblack v24.2.0\n- black\n- blackd\n";
+
+    fn go() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    /// Opening the window sends no name anywhere, and says what is not known.
+    #[test]
+    fn the_list_asks_no_index() {
+        let f = Fake::py(Manager::Uv, UV);
+        let list = fetch(&*f, Manager::Uv, &go()).unwrap();
+        let ids: Vec<_> = list.packages.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["black", "ruff"]);
+        assert!(!list.checked && list.notes.len() == 1, "{:?}", list.notes);
+        let asked = f.asked.lock().unwrap().join("|");
+        assert!(asked.contains("--offline") && !asked.contains("outdated"));
+        assert!(!asked.contains('|'), "{asked}");
+        // nothing there: nothing is unknown
+        let f = Fake::py(Manager::Pipx, r#"{"venvs": {}}"#);
+        let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
+        assert!(list.checked && list.notes.is_empty() && list.packages.is_empty());
+        // one that is broken is told of
+        f.npm_says(" list ", out(1, r#"{"venvs": {}}"#, "broken"));
+        let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
+        assert!(!list.checked && list.notes.len() == 1);
+        // an old one looks after its pip first
+        f.npm_says(" list ", out(0, r#"{"venvs": {}}"#, ""));
+        f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
+        let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
+        assert!(list.notes.len() == 1 && list.notes[0].contains("1.5"));
+    }
+
+    /// uv 0.4.0 refuses the option that shows the limits.
+    #[test]
+    fn an_old_uv_is_listed_and_said_to_tell_no_limits() {
+        let f = Fake::py(Manager::Uv, UV);
+        let err = "error: unexpected argument '--show-version-specifiers' found\n";
+        f.npm_says("--show-version-specifiers", out(2, "", err));
+        let list = fetch(&*f, Manager::Uv, &go()).unwrap();
+        assert_eq!(list.packages.len(), 2);
+        assert_eq!(list.notes.len(), 2, "{:?}", list.notes);
+        assert_eq!(f.asked.lock().unwrap().len(), 2);
+        // and what is installed is known in a search too
+        let got = search(&*f, Manager::Uv, "ruff", &go()).unwrap();
+        assert!(got.found[0].installed && !got.installed_unknown);
+    }
+
+    #[test]
+    fn what_was_typed_is_found_and_marked_when_it_is_there() {
+        let f = Fake::py(Manager::Uv, UV);
+        for (text, id, there) in [("Black ", "black", true), ("tox", "tox", false)] {
+            let got = search(&*f, Manager::Uv, text, &go()).unwrap();
+            assert_eq!(got.found.len(), 1);
+            let one = &got.found[0];
+            assert_eq!((one.id.as_str(), one.installed), (id, there));
+            assert_eq!((one.kind, one.usable), (Kind::Uv, true));
+            assert!(!got.notes.is_empty());
+        }
+        let got = search(&*f, Manager::Uv, "two words", &go()).unwrap();
+        assert!(got.found.is_empty() && got.notes.len() == 1);
+        assert!(audit(&*f, Manager::Uv, &go()).is_err());
+    }
+}
+
 #[cfg(test)]
 mod npm_tests {
     use super::fake::{Fake, out};

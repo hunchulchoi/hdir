@@ -87,6 +87,7 @@ impl App {
             || self.server_ui.form.is_some()
             || self.props.open.is_some()
             || self.compare.is_some()
+            || self.env_compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
             || self.rename.is_some()

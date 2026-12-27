@@ -300,7 +300,7 @@ pub(crate) fn check_install_with_rhel(
         Manager::Apt => packages::valid_apt_name(&install_id),
         Manager::Dnf => packages::valid_dnf_name(&install_id),
         Manager::Winget => crate::packages_winget::valid_id(&install_id),
-        Manager::Npm => false,
+        _ => false,
     };
     let pkg = Package {
         name: install_name,

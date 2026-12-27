@@ -8,6 +8,7 @@ use crate::packages::{
     Kind, Manager, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
 };
 use crate::packages_npm;
+use crate::packages_py;
 use crate::packages_winget;
 
 /// The most that is listed.
@@ -144,7 +145,8 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
             .map(|c| (Kind::Npm, c))
             .into_iter()
             .collect(),
-        Manager::Winget => Vec::new(),
+        // (they have no search: [`py_found`])
+        Manager::Winget | Manager::Pipx | Manager::Uv => Vec::new(),
     }
 }
 
@@ -187,6 +189,21 @@ pub fn npm_found(names: Vec<(String, String)>) -> Vec<Found> {
     names.into_iter().map(one).collect()
 }
 
+/// For pipx and uv, which have no search: the name that was typed. Whether
+/// there is such a package is seen when it is installed.
+pub fn py_found(kind: Kind, text: &str) -> Vec<Found> {
+    let one = |id: String| Found {
+        usable: true,
+        name: id.clone(),
+        id,
+        kind,
+        description: String::new(),
+        installed: false,
+        other_arch: None,
+    };
+    packages_py::named(text).map(one).into_iter().collect()
+}
+
 /// What a search command printed, nothing marked installed (winget's:
 /// [`parse_winget_found`], npm's: [`npm_found`]).
 pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
@@ -203,7 +220,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                     .split_once('\t')
                     .or_else(|| line.split_once(" : "))
                     .or_else(|| line.split_once(": "))?,
-                Manager::Winget | Manager::Npm => return None,
+                Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => return None,
             };
             let id = id.trim();
             if id.is_empty() || id.contains(char::is_whitespace) {
@@ -213,7 +230,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 Manager::Brew => valid_brew_name(id),
                 Manager::Apt => valid_apt_name(id),
                 Manager::Dnf => valid_dnf_name(id),
-                Manager::Winget | Manager::Npm => false,
+                Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => false,
             };
             let name = match manager {
                 Manager::Brew => id.rsplit('/').next().unwrap_or(id),
@@ -241,8 +258,19 @@ pub fn text_notes(manager: Manager, text: &str) -> Vec<String> {
             "Only the first {MAX_TEXT} characters are searched for"
         ));
     }
-    if !text.trim().is_empty() && search_args(manager, text).is_empty() {
-        let name = manager.name();
+    let name = manager.name();
+    if manager.py().is_some() {
+        notes.push(match packages_py::named(text) {
+            Some(_) => crate::tr!(
+                "{name}에는 검색이 없어 적은 이름을 그대로 보임: 있는 패키지인지는 설치할 때 알 수 있음",
+                "{name} has no search, so this is the name you typed: whether it exists shows when it is installed"
+            ),
+            None => crate::tr!(
+                "{name}에는 검색이 없음: 패키지 이름을 그대로 적으세요",
+                "{name} has no search: type the exact name of a package"
+            ),
+        });
+    } else if !text.trim().is_empty() && search_args(manager, text).is_empty() {
         notes.push(crate::tr!(
             "{name}(으)로 찾을 수 있는 글자가 없어 검색하지 않음",
             "Nothing was searched: {name} cannot look for this text"

@@ -230,10 +230,7 @@ fn f1_in_viewer_shows_viewer_help_over_it_and_esc_returns() {
     let scr = app.screen.as_ref().expect("help opened");
     let all = scr.lines.join("\n");
     assert!(all.contains("[뷰어 / 도움말]"), "{all}");
-    assert!(
-        !all.contains("[패널]") && !all.contains("[휴지통]"),
-        "{all}"
-    );
+    assert!(!all.contains("[패널") && !all.contains("[휴지통]"), "{all}");
     let rows = draw_app(&mut app, 80, 20);
     assert!(rows.join("").contains("뷰어 / 도움말"), "{rows:?}");
     press(&mut app, KeyCode::Esc);

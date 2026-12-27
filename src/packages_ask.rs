@@ -12,7 +12,8 @@ use crate::i18n::t;
 use crate::packages::Manager;
 use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
 use crate::packages_npm::is_public;
-use crate::packages_run::{Runner, npm_change, preview, root_for};
+use crate::packages_py;
+use crate::packages_run::{Runner, npm_change, pipx_is_old, preview, root_for};
 
 /// Which change was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +72,7 @@ pub fn work_out(
     let mut steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
     let host = runner.host();
     if steps.commands.is_empty() {
-        let mut why = left_out(&steps, host.is_some(), update_way);
+        let mut why = left_out(manager, &steps, host.is_some(), update_way);
         if steps.nothing_outdated {
             why.push(t("업그레이드할 것이 없음", "Nothing to upgrade").into());
         } else {
@@ -83,6 +84,21 @@ pub fn work_out(
         Manager::Npm => {
             npm_change(runner, &mut steps.commands, offline, cancel).map_err(|why| vec![why])?
         }
+        // which index they ask is not known
+        Manager::Pipx | Manager::Uv if verb != Verb::Remove => {
+            if offline {
+                return Err(vec![packages_py::offline_why()]);
+            }
+            vec![None]
+        }
+        // (also when the offline mode is off: it can be turned on over the
+        // question)
+        Manager::Pipx => match pipx_is_old(runner, cancel) {
+            Ok(true) if offline => return Err(vec![packages_py::old_pipx_offline()]),
+            Ok(true) => vec![None],
+            Ok(false) => Vec::new(),
+            Err(e) => return Err(vec![e.message()]),
+        },
         _ => Vec::new(),
     };
     let also = preview(runner, manager, change, cancel).map_err(|e| vec![e.message()])?;
@@ -177,8 +193,13 @@ impl Part {
 }
 
 /// What the commands leave alone, or may miss.
-fn left_out(steps: &Steps, server: bool, update_way: Option<&str>) -> Vec<String> {
-    parts_left_out(steps, server, update_way)
+fn left_out(
+    manager: Manager,
+    steps: &Steps,
+    server: bool,
+    update_way: Option<&str>,
+) -> Vec<String> {
+    parts_left_out(manager, steps, server, update_way)
         .iter()
         .map(|p| {
             let mut words = vec![p.head.clone()];
@@ -188,10 +209,26 @@ fn left_out(steps: &Steps, server: bool, update_way: Option<&str>) -> Vec<String
         .collect()
 }
 
-fn parts_left_out(steps: &Steps, server: bool, update_way: Option<&str>) -> Vec<Part> {
+fn parts_left_out(
+    manager: Manager,
+    steps: &Steps,
+    server: bool,
+    update_way: Option<&str>,
+) -> Vec<Part> {
     let mut parts = Vec::new();
     if !steps.pinned.is_empty() {
-        let head = t("고정되어 뺌:", "Held, left out:");
+        let head = match manager {
+            // (its upgrade drops the limit for good)
+            Manager::Pipx => t(
+                "고정했거나, 버전 제한이 있거나(pipx가 지움), 저장소에서 온 것이 아니라 뺌:",
+                "Pinned, with a version limit (pipx would drop it), or not from an index, left out:",
+            ),
+            Manager::Uv => t(
+                "한 버전으로 정했거나 저장소에서 온 것이 아니라 뺌:",
+                "Kept at one version or not from an index, left out:",
+            ),
+            _ => t("고정되어 뺌:", "Held, left out:"),
+        };
         parts.push(Part::names(head, &steps.pinned));
     }
     if !steps.unusable.is_empty() {
@@ -274,6 +311,18 @@ fn also_part(ask: &Ask) -> Option<Part> {
                 "npm은 다시 묻지 않음. 패키지가 가진 설치 스크립트도 실행될 수 있음",
                 "npm does not ask again, and may run the packages' own install scripts",
             ),
+            Manager::Pipx if ask.verb == Verb::Remove && !ask.from.is_empty() => t(
+                "다시 묻지 않고 바로 지움. 1.5보다 오래된 pipx는 이때 pip를 새로 받을 수 있음",
+                "It does not ask again: it removes at once. A pipx older than 1.5 may fetch a newer pip then",
+            ),
+            Manager::Pipx | Manager::Uv if ask.verb == Verb::Remove => t(
+                "다시 묻지 않고 바로 지움",
+                "It does not ask again: it removes at once",
+            ),
+            Manager::Pipx | Manager::Uv => t(
+                "다시 묻지 않음. 받은 패키지의 빌드 코드가 실행될 수 있음",
+                "It does not ask again, and may run build code of what it fetches",
+            ),
             Manager::Brew => t(
                 "함께 지워지는 것은 미리 확인하지 않음",
                 "What else is removed is not checked in advance",
@@ -318,6 +367,24 @@ fn winget_part(verb: Verb, commands: &[Vec<String>]) -> Option<Part> {
     Some(Part { head, names: ids })
 }
 
+/// The commands of pipx or uv that are one for each name, as one part.
+fn py_part(commands: &[Vec<String>]) -> Option<Part> {
+    let (_, head) = commands.first()?.split_last()?;
+    let names: Option<Vec<String>> = commands
+        .iter()
+        .map(|c| c.split_last().filter(|(_, h)| *h == head))
+        .map(|c| c.map(|(name, _)| sanitize(name)))
+        .collect();
+    let names = names.filter(|names| names.len() > 1)?;
+    let (line, n) = (head.join(" "), names.len());
+    let name = t("이름", "NAME");
+    let head = crate::tr!(
+        "$ {line} {name} ({n}개, 하나씩):",
+        "$ {line} {name} ({n}, one by one):"
+    );
+    Some(Part { head, names })
+}
+
 /// The id a command of winget is about.
 pub fn id_of(command: &[String]) -> Option<&str> {
     let flag = command.get(2).filter(|f| *f == "--id");
@@ -351,7 +418,11 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
             .collect();
         parts.push(Part::names(t("저장소:", "Registry:"), &from));
     }
-    match winget_part(ask.verb, &ask.steps.commands) {
+    let together = match ask.manager.py() {
+        Some(_) => py_part(&ask.steps.commands),
+        None => winget_part(ask.verb, &ask.steps.commands),
+    };
+    match together {
         Some(all) => parts.push(all),
         None => parts.extend(command_parts(&ask.steps.commands)),
     }
@@ -362,13 +433,18 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         Manager::Winget => {
             !commands.is_empty() && (commands.len() == 1 || ask.verb == Verb::Remove)
         }
-        Manager::Npm => ask.verb != Verb::UpgradeAll,
+        Manager::Npm | Manager::Pipx | Manager::Uv => ask.verb != Verb::UpgradeAll,
         _ => false,
     };
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
     let way = ask.update_way.as_deref();
-    parts.extend(parts_left_out(&ask.steps, ask.host.is_some(), way));
+    parts.extend(parts_left_out(
+        ask.manager,
+        &ask.steps,
+        ask.host.is_some(),
+        way,
+    ));
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
         let rows = |(i, p): (usize, &Part)| {
@@ -479,6 +555,32 @@ mod tests {
             q.from = vec![Some("npm.corp".into())];
             assert!(!q.is_public());
         });
+    }
+
+    /// It does not ask again: all that go must be seen here.
+    #[test]
+    fn pipx_s_question_shows_every_name() {
+        with_lang(Lang::Ko, || {
+            let mut q = ask(0);
+            (q.manager, q.host, q.also) = (Manager::Pipx, None, AlsoRemoved::NotAsked);
+            q.from = Vec::new();
+            let one = |i| words_of_line(&format!("pipx uninstall package-{i}"));
+            // each with its own command, and the names in one place
+            q.steps.commands = (0..40).map(one).collect();
+            let text = lines(&q, 72, 18).unwrap().join("\n");
+            assert!(
+                text.contains("pipx uninstall 이름 (40개, 하나씩)"),
+                "{text}"
+            );
+            for i in 0..40 {
+                assert!(text.contains(&format!("package-{i}")), "{text}");
+            }
+            assert_eq!(lines(&q, 72, 6), None);
+        });
+    }
+
+    fn words_of_line(line: &str) -> Vec<String> {
+        line.split(' ').map(String::from).collect()
     }
 
     #[test]

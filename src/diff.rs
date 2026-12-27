@@ -76,6 +76,26 @@ impl LineDiff {
         line_at(&self.new, &self.new_lines, row.right)
     }
 
+    /// Draw the lines of the sides named (left, right) with the values of a
+    /// `.env` file hidden. The rows stay as the real lines gave them.
+    pub fn mask(&mut self, sides: [bool; 2]) {
+        let files = [
+            (&mut self.old, &mut self.old_lines),
+            (&mut self.new, &mut self.new_lines),
+        ];
+        for ((text, table), hide) in files.into_iter().zip(sides) {
+            if hide {
+                let lines: Vec<String> = table
+                    .iter()
+                    .map(|&(s, e)| text[s as usize..e as usize].to_string())
+                    .collect();
+                let masked = crate::envfile::mask_lines(&lines);
+                *text = masked.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
+                *table = line_table(text);
+            }
+        }
+    }
+
     /// Number of lines of the left / right file.
     pub fn left_len(&self) -> usize {
         self.old_lines.len()
@@ -108,6 +128,8 @@ pub enum ByteCmp {
     /// The first byte that differs, counted from 0; when one file is a prefix
     /// of the other this is the shorter length.
     DiffersAt(u64),
+    /// They differ, and the place is not told: it is inside a hidden value.
+    Differs,
     /// Nothing differed in what was read, but a size limit stopped the read:
     /// the file grew (or never ends), so it cannot be called the same.
     Unknown,

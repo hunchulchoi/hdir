@@ -1,6 +1,7 @@
 //! Mdir-style list rows for the Classic screen: fixed-width name,
 //! extension, size (or `[ SubDir ]`), date and time columns.
 
+use std::borrow::Cow;
 use std::time::SystemTime;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -121,14 +122,51 @@ fn fit_tail(s: &str, width: usize) -> String {
     format!("{t}{}", " ".repeat(width.saturating_sub(t.width())))
 }
 
-/// [`fit_tilde`] of optional `*` + `lead` + `s`; no copy when there is neither.
-fn fit_marked_lead(selected: bool, lead: &str, s: &str, width: usize) -> String {
+/// Optional `*` + `lead` + `s`; no copy when there is neither.
+fn marked_lead<'a>(selected: bool, lead: &str, s: &'a str) -> Cow<'a, str> {
     match (selected, lead.is_empty()) {
-        (false, true) => fit_tilde(s, width),
-        (false, false) => fit_tilde(&format!("{lead}{s}"), width),
-        (true, true) => fit_tilde(&format!("*{s}"), width),
-        (true, false) => fit_tilde(&format!("*{lead}{s}"), width),
+        (false, true) => Cow::Borrowed(s),
+        (false, false) => Cow::Owned(format!("{lead}{s}")),
+        (true, true) => Cow::Owned(format!("*{s}")),
+        (true, false) => Cow::Owned(format!("*{lead}{s}")),
     }
+}
+
+/// [`fit_tilde`] of [`marked_lead`].
+fn fit_marked_lead(selected: bool, lead: &str, s: &str, width: usize) -> String {
+    fit_tilde(&marked_lead(selected, lead, s), width)
+}
+
+/// The name and extension cells, `name_w + 1 + ext_w` wide together. An
+/// extension longer than `ext_w` borrows the cells the name leaves free,
+/// still ending where its column does and two cells or more from the stem; a
+/// stem cut by its column lends none.
+/// A name without an extension takes both cells.
+fn fit_name_ext(
+    selected: bool,
+    lead: &str,
+    stem: &str,
+    ext: &str,
+    name_w: usize,
+    ext_w: usize,
+) -> String {
+    let room = name_w + 1 + ext_w;
+    if ext.is_empty() {
+        return fit_marked_lead(selected, lead, stem, room);
+    }
+    // measured as `fit_tilde` draws them; widths do not add up across a join
+    // (`*` + U+FE0F), so the marked text is measured whole
+    let stem_w = clean_cell(&marked_lead(selected, lead, stem)).width();
+    let ext_w = if stem_w > name_w {
+        ext_w
+    } else {
+        let free = room.saturating_sub(2 + stem_w).max(ext_w);
+        clean_cell(ext).width().clamp(ext_w, free)
+    };
+    let mut out = fit_marked_lead(selected, lead, stem, room - 1 - ext_w);
+    out.push(' ');
+    out.push_str(&fit_tilde(ext, ext_w));
+    out
 }
 
 pub fn is_dirlike(e: &Entry) -> bool {
@@ -213,14 +251,7 @@ fn row_icons_marked(
     match c.ext {
         Some(ext_w) => {
             let (stem, ext) = split_name(e);
-            if ext.is_empty() {
-                // a folder or a name without extension may use both columns
-                out.push_str(&fit_marked_lead(selected, lead, stem, c.name + 1 + ext_w));
-            } else {
-                out.push_str(&fit_marked_lead(selected, lead, stem, c.name));
-                out.push(' ');
-                out.push_str(&fit_tilde(ext, ext_w));
-            }
+            out.push_str(&fit_name_ext(selected, lead, stem, ext, c.name, ext_w));
         }
         None => out.push_str(&fit_marked_lead(selected, lead, &e.name, c.name)),
     }
@@ -496,9 +527,9 @@ pub fn row_cols_starred(
             Column::Name => {
                 let start = out.len();
                 match lay.get(i) {
-                    // a name without extension may use both columns
-                    Some(&(Column::Ext, ew)) if ext.is_empty() => {
-                        out.push_str(&fit_marked_lead(selected, lead, stem, w + 1 + ew));
+                    // the two columns share their cells
+                    Some(&(Column::Ext, ew)) => {
+                        out.push_str(&fit_name_ext(selected, lead, stem, ext, w, ew));
                         i += 1;
                     }
                     _ => out.push_str(&fit_marked_lead(selected, lead, stem, w)),
@@ -1050,5 +1081,274 @@ mod tests {
         let (tiny, tiny_mark) = row_cols_marked(&e, true, 1, false, &def, fixed);
         assert_eq!(tiny, "~");
         assert_eq!(tiny_mark, None);
+    }
+
+    // ---- HDIR-454: a long extension borrows the name column's free cells ----
+
+    fn file_row(name: &str, w: usize) -> String {
+        row(&entry(name, EntryKind::File, 83), w, fixed)
+    }
+
+    /// Everything after the name and extension cells of [`file_row`] at 60.
+    const TAIL_60: &str = "        83B 25-11-17 10:20p";
+
+    #[test]
+    fn a_long_extension_shows_whole_and_ends_where_the_ext_column_does() {
+        // 28 name cells + space + 4 ext cells = 33
+        for (name, ext) in [(".env.example", "example"), (".env.local", "local")] {
+            let w = 33 - ext.len();
+            assert_eq!(file_row(name, 60), format!("{:<w$}{ext}{TAIL_60}", ".env"));
+        }
+    }
+
+    #[test]
+    fn a_long_extension_takes_only_what_the_stem_leaves() {
+        let stem = "a".repeat(25);
+        assert_eq!(
+            file_row(&format!("{stem}.abcdefghijklmno"), 60),
+            format!("{stem}  abcde~{TAIL_60}")
+        );
+    }
+
+    #[test]
+    fn an_extension_within_its_column_is_drawn_as_before() {
+        assert_eq!(file_row("a.yaml", 60), format!("{:<28} yaml{TAIL_60}", "a"));
+        assert_eq!(file_row("a.md", 60), format!("{:<28} md  {TAIL_60}", "a"));
+    }
+
+    #[test]
+    fn a_stem_that_fills_the_name_column_keeps_the_short_extension() {
+        let full = "a".repeat(28);
+        assert_eq!(
+            file_row(&format!("{full}.example"), 60),
+            format!("{full} exa~{TAIL_60}")
+        );
+        assert_eq!(
+            file_row(&format!("{full}bb.example"), 60),
+            format!("{}~ exa~{TAIL_60}", "a".repeat(27))
+        );
+    }
+
+    #[test]
+    fn a_narrow_list_borrows_for_its_extension_too() {
+        // width 40: 9 name cells + space + 3 ext cells
+        assert!(file_row(".env.example", 40).starts_with(".env  example        83B "));
+        assert!(file_row("a.toml", 40).starts_with("a        toml        83B "));
+    }
+
+    #[test]
+    fn the_selection_mark_and_the_lead_count_as_part_of_the_stem() {
+        let d = Columns::default_set();
+        let e = entry(".env.example", EntryKind::File, 83);
+        let (r, mark) = row_cols_marked(&e, true, 60, false, &d, fixed);
+        assert_eq!(mark, Some(0));
+        assert_eq!(r, format!("{:<26}example{TAIL_60}", "*.env"));
+        // a stem that leaves 6 cells past the gap: `*` takes one of them
+        let stem = "a".repeat(25);
+        let e = entry(&format!("{stem}.example"), EntryKind::File, 83);
+        let (r, _) = row_cols_marked(&e, false, 60, false, &d, fixed);
+        assert_eq!(r, format!("{stem}  examp~{TAIL_60}"));
+        let (r, _) = row_cols_marked(&e, true, 60, false, &d, fixed);
+        assert_eq!(r, format!("*{stem}  exam~{TAIL_60}"));
+        // custom columns: the mark sits where the name starts
+        let e = entry(".env.example", EntryKind::File, 83);
+        let custom = set(&["perm", "name", "ext"]);
+        let (r, mark) = row_cols_marked(&e, true, 40, false, &custom, fixed);
+        assert_eq!(mark.map(|at| &r[at..at + 5]), Some("*.env"), "{r:?}");
+        assert!(r.ends_with(" example"), "{r:?}");
+        // the favorite star and the icon
+        let e = entry(".env.example", EntryKind::File, 83);
+        let (r, _) = row_cols_starred(&e, false, true, 60, true, &d, fixed);
+        let at = r.find("example").expect("whole extension");
+        assert_eq!(r[..at].width(), 26, "{r:?}");
+    }
+
+    #[test]
+    fn a_wide_stem_and_extension_borrow_by_display_width() {
+        // stem 4 cells, extension 8 cells
+        assert_eq!(
+            file_row("설정.예시파일", 60),
+            format!("설정{}예시파일{TAIL_60}", " ".repeat(33 - 4 - 8))
+        );
+    }
+
+    #[test]
+    fn custom_columns_borrow_only_when_the_extension_follows_the_name() {
+        let e = entry(".env.example", EntryKind::File, 83);
+        // 15 name cells + space + 3 ext cells
+        assert_eq!(
+            row_cols(&e, 30, false, &set(&["name", "ext", "size"]), fixed),
+            format!(".env{}example {:>10}", " ".repeat(8), "83B")
+        );
+        assert_eq!(
+            row_cols(&e, 30, false, &set(&["name", "size", "ext"]), fixed),
+            format!("{:<15} {:>10} ex~", ".env", "83B")
+        );
+    }
+
+    /// The name cell as it was before an extension could borrow from it.
+    fn old_name_cell(
+        e: &Entry,
+        selected: bool,
+        favorite: bool,
+        width: usize,
+        icons: bool,
+        s: &Columns,
+    ) -> String {
+        let (stem, ext) = split_name(e);
+        let both = |name_w: usize, ext_w: usize| {
+            if ext.is_empty() {
+                name_w + 1 + ext_w
+            } else {
+                name_w
+            }
+        };
+        let (text, w) = if s.is_default() {
+            let c = cols(width);
+            match c.ext {
+                Some(ext_w) => (stem, both(c.name, ext_w)),
+                None => (e.name.as_str(), c.name),
+            }
+        } else {
+            let lay = layout(s, width);
+            let at = lay.iter().position(|c| c.0 == Column::Name).unwrap();
+            let w = lay[at].1;
+            if !lay.iter().any(|c| c.0 == Column::Ext) {
+                (e.name.as_str(), w)
+            } else {
+                match lay.get(at + 1) {
+                    Some(&(Column::Ext, ew)) => (stem, both(w, ew)),
+                    _ => (stem, w),
+                }
+            }
+        };
+        fit_marked_lead(selected, &lead_text(e, favorite, icons), text, w)
+    }
+
+    #[test]
+    fn long_extensions_never_change_the_row_width() {
+        let sets = [
+            Columns::default_set(),
+            set(&["perm", "name", "ext", "size"]),
+            set(&["size", "ext", "name"]),
+            set(&["name", "ext"]),
+            set(&["ext", "name"]),
+            set(&["name", "ext", "ext"]),
+            set(&["name", "size"]),
+        ];
+        let names = [
+            ".env.example",
+            "설정.아주긴확장자이름입니다",
+            "아주 긴 한글 파일 이름.example",
+            "a.ex\nam\u{202e}ple-long-extension",
+            "a.👩\u{200d}💻👩\u{200d}💻👩\u{200d}💻",
+            "README",
+            "확장자가 없는 아주 긴 한글 파일 이름 그리고 더 긴 이름",
+            ".gitignore",
+            ".env.local",
+            "it's \"quoted\" name.ex'ample",
+            "가나다라마바사아자차카타파하.가나다라마바사아자차카타파하",
+            "my file.backup",
+            "\u{FE0F}a.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ];
+        let mut entries: Vec<Entry> = names.iter().map(|n| entry(n, EntryKind::File, 5)).collect();
+        entries.push(entry("v1.2.folder", EntryKind::Dir, 0));
+        entries.push(entry("..", EntryKind::Parent, 0));
+        for s in &sets {
+            for e in &entries {
+                let name = &e.name;
+                for w in 1..=200 {
+                    for flags in 0..8 {
+                        let (sel, fav, icons) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                        let (r, mark) = row_cols_starred(e, sel, fav, w, icons, s, fixed);
+                        assert_eq!(r.width(), w, "{name:?} {w} {flags}: {r:?}");
+                        assert!(!r.chars().any(|c| c.is_control()), "{r:?}");
+                        assert!(
+                            mark.is_none_or(|m| r[m..].starts_with('*')),
+                            "{name:?} {w} {flags}: {r:?}"
+                        );
+                        // the name keeps priority over the extension
+                        let old = old_name_cell(e, sel, fav, w, icons, s);
+                        let shown = old.trim_end();
+                        assert!(r.contains(shown), "{name:?} {w} {flags}: {shown:?} {r:?}");
+                        if old.starts_with('*') {
+                            assert!(mark.is_some(), "{name:?} {w} {flags}: {r:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_extension_is_never_split_at_the_borrowing_edge() {
+        let ext = "가나다라마"; // 10 cells
+        // 23 cells of stem and the gap leave 8
+        for stem in ["a".repeat(23), format!("{}a", "가".repeat(11))] {
+            // three whole characters, `~` and a space
+            assert_eq!(
+                file_row(&format!("{stem}.{ext}"), 60),
+                format!("{stem}  가나다~ {TAIL_60}")
+            );
+            // 8 cells of extension fit exactly
+            assert_eq!(
+                file_row(&format!("{stem}.가나다라"), 60),
+                format!("{stem}  가나다라{TAIL_60}")
+            );
+        }
+        // 24 cells of stem leave 7, 26 leave 5, 27 leave the column's own 4
+        for (stem, cut) in [
+            ("가".repeat(12), "가나다~"),
+            ("가".repeat(13), "가나~"),
+            (format!("{}a", "가".repeat(13)), "가~ "),
+        ] {
+            assert_eq!(
+                file_row(&format!("{stem}.{ext}"), 60),
+                format!("{stem}  {cut}{TAIL_60}")
+            );
+        }
+        // 28 fill the name column: nothing to borrow
+        let stem = "가".repeat(14);
+        assert_eq!(
+            file_row(&format!("{stem}.{ext}"), 60),
+            format!("{stem} 가~ {TAIL_60}")
+        );
+    }
+
+    #[test]
+    fn a_borrowed_extension_stays_two_cells_from_the_stem() {
+        // 9 name cells + space + 3 ext cells; the stem takes 7
+        assert!(file_row("my file.backup", 40).starts_with("my file  bac~        83B "));
+        assert!(file_row("my file.backup", 41).starts_with("my file  back~        83B "));
+        // with room to spare the extension is whole
+        assert!(file_row("my file.backup", 43).starts_with("my file   backup        83B "));
+    }
+
+    #[test]
+    fn the_mark_is_measured_as_it_is_drawn() {
+        // `*` + U+FE0F is 2 cells, more than 1 + the width of U+FE0F
+        let stem = "\u{FE0F}a";
+        let e = entry(&format!("{stem}.{}", "x".repeat(31)), EntryKind::File, 83);
+        let d = Columns::default_set();
+        let (r, mark) = row_cols_marked(&e, true, 60, false, &d, fixed);
+        assert_eq!(mark, Some(0), "{r:?}");
+        assert!(r.starts_with(&format!("*{stem}  x")), "{r:?}");
+        assert_eq!(r.width(), 60);
+    }
+
+    #[test]
+    fn names_without_an_extension_and_plain_dotfiles_are_drawn_as_before() {
+        for name in ["README", ".gitignore", ".env"] {
+            assert_eq!(file_row(name, 60), format!("{name:<33}{TAIL_60}"));
+        }
+    }
+
+    #[test]
+    fn a_one_panel_row_under_80_columns_shows_the_whole_extension() {
+        // width 78: 46 name cells + space + 4 ext cells
+        assert_eq!(
+            file_row(".env.example", 78),
+            format!("{:<44}example{TAIL_60}", ".env")
+        );
     }
 }

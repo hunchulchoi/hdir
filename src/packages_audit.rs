@@ -40,6 +40,26 @@ pub fn dnf_advisory_args() -> Vec<String> {
     ])
 }
 
+/// The advisories that are mended here already. Where there are any, the
+/// repositories do give advisories, and an empty answer to
+/// [`dnf_advisory_args`] means that they know of nothing open. (One among
+/// them that gives none stays unseen, as with a list that is not empty: the
+/// window always says so.)
+pub fn dnf_mended_args() -> Vec<String> {
+    let mut args = dnf_advisory_args();
+    args.push("--installed".into());
+    args
+}
+
+/// Whether `out` names an advisory (dnf 4: `ID Moderate/Sec. package`, dnf 5:
+/// `ID security Moderate package`, below a heading).
+pub fn names_an_advisory(out: &[u8]) -> bool {
+    String::from_utf8_lossy(out).lines().any(|l| {
+        let kind = l.split_whitespace().nth(1);
+        kind.is_some_and(|k| k == "security" || k.ends_with("/Sec."))
+    })
+}
+
 /// How bad a severity word is, the higher the worse.
 fn rank(severity: &str) -> u8 {
     match severity.to_ascii_lowercase().as_str() {

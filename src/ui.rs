@@ -4500,6 +4500,69 @@ mod tests {
         assert!(!title(&pa, Mode::Dev).contains("[cols"));
     }
 
+    /// HDIR-454: one panel under 80 columns, the long extension on the
+    /// cursor row of a selected entry.
+    #[test]
+    fn classic_one_panel_shows_a_long_extension_whole_on_the_cursor_row() {
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                (".env.example", EntryKind::File, 1),
+                (".gitignore", EntryKind::File, 1),
+                ("a.yaml", EntryKind::File, 1),
+            ],
+        );
+        pa.selected.insert(".env.example".into());
+        pa.cursor = 1;
+        let pb = fixed_panel("/tmp/b", &[]);
+        let d = Columns::default_set();
+        let mut t = Terminal::new(TestBackend::new(78, 12)).unwrap();
+        let view = View {
+            columns: [&d, &d],
+            third: None,
+            favorites: None,
+            panels: [&pa, &pb],
+            active: 0,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode: Mode::Classic,
+            preview: None,
+            quick: false,
+            rule: Rule {
+                threshold: 80,
+                ..Rule::TWO
+            },
+            trash: [None, None],
+            theme: &th(),
+            panel_themes: [&th(), &th()],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            fkeys_off: &[],
+            cmdline: None,
+            now: None,
+            update: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        let buf = t.backend().buffer().clone();
+
+        let y = row_with(&buf, ".env");
+        let line = cells(&buf, y, 0, 78);
+        // the column after the last cell of `needle`
+        let end = |line: &str, needle: &str| {
+            let at = line.find(needle).unwrap_or_else(|| panic!("{line:?}"));
+            line[..at + needle.len()].width()
+        };
+        let yaml = cells(&buf, row_with(&buf, "yaml"), 0, 78);
+        assert!(line.starts_with("*.env "), "{line:?}");
+        assert_eq!(end(&line, "example"), end(&yaml, "yaml"), "{line:?}");
+        // one panel: its ext column is past the middle of the screen
+        assert!(end(&line, "example") > 39, "{line:?}");
+        assert_eq!(buf[(1, y)].bg, th().cursor_bg);
+        assert!(row_with(&buf, ".gitignore") > y);
+    }
+
     #[test]
     fn classic_korean_rows_snapshot() {
         let pa = fixed_panel(

@@ -50,6 +50,7 @@ impl App {
             || self.jump.is_some()
             || self.dir_jump.is_some()
             || self.compare.is_some()
+            || self.env_compare.is_some()
             || self.dircmp.is_some()
             || self.cleanup.is_some()
             || self.rename.is_some()
@@ -90,7 +91,7 @@ impl App {
         if self.jump.is_some() || self.dir_jump.is_some() || self.rename.is_some() {
             return None;
         }
-        if self.compare.is_some() {
+        if self.compare.is_some() || self.env_compare.is_some() {
             return Some(Context::Compare);
         }
         if self.dircmp.is_some() {
@@ -150,6 +151,7 @@ impl App {
     pub(super) fn typing_text(&self) -> bool {
         self.cmdline.is_some()
             || self.filter_input.is_some()
+            || self.env_compare.as_ref().is_some_and(|v| v.typing())
             || self.palette.is_some()
             || self.rename.is_some()
             || self.search.is_some()

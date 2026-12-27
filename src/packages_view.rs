@@ -32,7 +32,8 @@ use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
 use crate::packages_npm::{is_public, offline_why, questions};
-use crate::packages_run::{Runner, audit, check_npm, fetch, npm_registries, search};
+use crate::packages_py::old_pipx_offline;
+use crate::packages_run::{Runner, audit, check_npm, fetch, npm_registries, pipx_is_old, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -109,6 +110,9 @@ fn read_all(
             first
         }
     };
+    if offline && manager == Manager::Pipx && pipx_is_old(runner, cancel)? {
+        return Err(PackagesError::Other(old_pipx_offline()));
+    }
     fetch(runner, manager, cancel)
 }
 
@@ -495,6 +499,8 @@ impl PackagesPane {
             return;
         }
         let offline = self.offline;
+        // (an old pipx may fetch a pip)
+        let public = public || manager == Manager::Pipx;
         self.look(text, Look::Search, public, move |runner, stop| {
             // it can be another one by now
             if offline
@@ -502,6 +508,16 @@ impl PackagesPane {
                 && (npm_registries(runner, &[], stop).common.as_deref()).is_none_or(is_public)
             {
                 return Looked::Search(Err(PackagesError::Other(offline_why())));
+            }
+            // (it looks at what is installed)
+            if offline && manager == Manager::Pipx {
+                match pipx_is_old(runner, stop) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Looked::Search(Err(PackagesError::Other(old_pipx_offline())));
+                    }
+                    Err(e) => return Looked::Search(Err(e)),
+                }
             }
             Looked::Search(search(runner, manager, &asked, stop))
         });
@@ -778,6 +794,7 @@ impl PackagesPane {
         if let Some(asks) = self.searching.take_if(|s| s.public) {
             self.said = vec![match asks.what {
                 Look::Audit => audit_offline(),
+                Look::Search if self.manager == Some(Manager::Pipx) => stopped_search(),
                 Look::Search | Look::Newer => offline_why(),
             }];
         }
@@ -791,9 +808,16 @@ impl PackagesPane {
             self.filter.clear();
             self.typing = false;
             self.reset();
-        } else if self.manager == Some(Manager::Npm) {
+        } else if self
+            .manager
+            .is_some_and(|m| m == Manager::Npm || m.py().is_some())
+        {
             // a change that was worked out may fetch from a public registry
             self.forget_ask();
+            // and an old pipx only to list
+            if self.manager == Some(Manager::Pipx) && self.reading.is_some() {
+                self.start();
+            }
         }
         self.managers.retain(|&m| m != Manager::Winget);
     }
@@ -910,6 +934,18 @@ impl PackagesPane {
         };
         if manager == Manager::Npm && verb == Verb::Refresh {
             return self.check_newer();
+        }
+        if manager.py().is_some() && matches!(verb, Verb::Refresh | Verb::UpgradeAll) {
+            let name = manager.name();
+            self.hush();
+            if self.not_in_results() {
+                return;
+            }
+            self.said = vec![crate::tr!(
+                "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
+                "Newer versions are not checked for {name}: select packages, then u"
+            )];
+            return;
         }
         if verb != Verb::Install && self.not_in_results() {
             return;
@@ -1589,6 +1625,8 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::System => t("시스템", "system"),
         Kind::Winget => "winget",
         Kind::Npm => "npm",
+        Kind::Pipx => "pipx",
+        Kind::Uv => "uv",
     }
 }
 
@@ -1684,6 +1722,13 @@ fn winget_offline() -> String {
     crate::config::offline_msg(t(
         "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
         "winget is not used (it asks Microsoft's servers)",
+    ))
+}
+
+fn stopped_search() -> String {
+    crate::config::offline_msg(t(
+        "하던 확인을 끝냄: i로 다시 찾으세요",
+        "what was being looked for was stopped: look again with i",
     ))
 }
 
@@ -1835,8 +1880,9 @@ pub fn hint(
     several: bool,
     results: bool,
     audit: bool,
-    npm: bool,
+    manager: Option<Manager>,
 ) -> String {
+    let npm = manager == Some(Manager::Npm);
     let out = if inside {
         t("위로", "up")
     } else if results {
@@ -1886,6 +1932,9 @@ pub fn hint(
     if npm {
         // it cannot
         items.retain(|i| i.1 != "A");
+    }
+    if manager.is_some_and(|m| m.py().is_some()) {
+        items.retain(|i| i.1 != "A" && i.1 != "R" && i.1 != "U");
     }
     if several && !results {
         items.push((9, "m".into(), t("관리자", "manager")));
@@ -2050,7 +2099,7 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
                 .into(),
             );
         }
-    } else if !p.checked && !p.rows.is_empty() {
+    } else if !p.checked && !p.rows.is_empty() && !p.manager.is_some_and(|m| m.py().is_some()) {
         notes.push(
             t(
                 "새 버전을 다 확인하지 못함 (?: 알 수 없음)",
@@ -2492,7 +2541,7 @@ mod tests {
                 p.several(),
                 p.in_results(),
                 p.in_audit(),
-                p.manager() == Some(Manager::Npm),
+                p.manager(),
             );
             render(f, f.area(), p, &th(), &hint);
         })
@@ -2822,7 +2871,7 @@ mod tests {
     #[test]
     fn packages_hint_names_the_keys_there_are() {
         with_lang(Lang::En, || {
-            let long = hint(200, Some('\\'), false, true, false, false, false);
+            let long = hint(200, Some('\\'), false, true, false, false, None);
             for want in [
                 "Esc close",
                 "Enter details",
@@ -2835,9 +2884,9 @@ mod tests {
             ] {
                 assert!(long.contains(want), "{long}");
             }
-            assert!(!hint(200, None, false, false, false, false, false).contains("manager"));
-            assert!(hint(200, None, true, false, false, false, false).contains("Esc up"));
-            assert!(hint(12, None, false, false, false, false, false).width() <= 12);
+            assert!(!hint(200, None, false, false, false, false, None).contains("manager"));
+            assert!(hint(200, None, true, false, false, false, None).contains("Esc up"));
+            assert!(hint(12, None, false, false, false, false, None).width() <= 12);
         });
     }
 
@@ -3243,6 +3292,147 @@ mod tests {
         let fake = Fake::npm(&installed, &[("semver", "7.8.6")]);
         fake.npm_says(" config get @", out(0, "http://key@npm.corp/\n", ""));
         fake
+    }
+
+    #[test]
+    fn uv_changes_what_is_chosen_and_nothing_in_the_offline_mode() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::py(Manager::Uv, "black v24.2.0\n- black\nruff v0.3.0\n- ruff\n");
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, false);
+            read(&mut p);
+            for key in ['R', 'U'] {
+                ch(&mut p, key);
+                assert!(!p.checking() && !p.searching(), "{key}");
+                assert!(draw(&mut p, 120, 20).contains("고른 뒤 u"), "{key}");
+            }
+            ch(&mut p, 'u');
+            wait(&mut p, "the question", |p| !p.checking());
+            let ask = p.take_ask().unwrap();
+            assert_eq!(ask.steps.commands, [["uv", "tool", "upgrade", "black"]]);
+            // whom it asks is not known
+            assert_eq!(ask.from, [None]);
+            p.set_offline(true);
+            ch(&mut p, 'u');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            assert!(p.take_ask().is_none());
+            assert!(draw(&mut p, 120, 20).contains("offline_mode"));
+            // to remove fetches nothing
+            ch(&mut p, 'd');
+            wait(&mut p, "the question", |p| !p.checking());
+            assert!(p.take_ask().is_some());
+            // nor does the "search", which is the name that was typed
+            p.search("tox".into());
+            wait(&mut p, "the name", |p| !p.searching());
+            assert_eq!(p.shown()[0].id, "tox");
+            ch(&mut p, 'I');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            assert!(p.take_ask().is_none());
+            assert!(draw(&mut p, 120, 20).contains("offline_mode"));
+        });
+    }
+
+    /// Before 1.5 pipx may fetch a pip for itself, whatever it is run for.
+    #[test]
+    fn an_old_pipx_is_not_run_in_the_offline_mode() {
+        with_lang(Lang::Ko, || {
+            const LIST: &str = r#"{"venvs": {"black": {"metadata": {"main_package":
+{"package_or_url": "black", "package_version": "24.2.0"}}}}}"#;
+            let f = Fake::py(Manager::Pipx, LIST);
+            f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, true);
+            read(&mut p);
+            assert!(draw(&mut p, 120, 20).contains("offline_mode"));
+            p.search("tox".into());
+            wait(&mut p, "the refusal", |p| !p.searching());
+            assert_eq!(
+                f.asked.lock().unwrap().join("|").matches(" list ").count(),
+                0
+            );
+            // turned on over an open list
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, false);
+            read(&mut p);
+            p.set_offline(true);
+            ch(&mut p, 'd');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            assert!(p.take_ask().is_none());
+            // it is not blamed for what else went wrong
+            f.npm_says("pipx --version", out(1, "", "ssh: gone"));
+            ch(&mut p, 'd');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            let text = draw(&mut p, 120, 20);
+            assert!(
+                text.contains("ssh: gone") && !text.contains("offline_mode"),
+                "{text}"
+            );
+            f.npm_says("pipx --version", out(0, "1.5.0\n", ""));
+            ch(&mut p, 'd');
+            wait(&mut p, "the question", |p| !p.checking());
+            assert!(p.take_ask().is_some_and(|a| a.from.is_empty()));
+            // in the results `R` and `U` say the way back
+            p.set_offline(false);
+            p.search("tox".into());
+            wait(&mut p, "the name", |p| !p.searching());
+            for key in ['R', 'U'] {
+                ch(&mut p, key);
+                assert!(draw(&mut p, 120, 20).contains("Esc로 목록에"), "{key}");
+            }
+        });
+    }
+
+    /// Turned on while it reads or looks something up.
+    #[test]
+    fn an_old_pipx_that_runs_is_stopped_by_the_offline_mode() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::py(Manager::Pipx, r#"{"venvs": {}}"#);
+            f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
+            let lists = |f: &Fake| {
+                let asked = f.asked.lock().unwrap();
+                asked.iter().filter(|l| l.contains(" list ")).count()
+            };
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, false);
+            read(&mut p);
+            for search in [true, false] {
+                p.set_offline(false);
+                f.hold.store(true, AtOrd::SeqCst);
+                let before = lists(&f);
+                if search {
+                    p.search("tox".into());
+                } else {
+                    ch(&mut p, 'r');
+                }
+                wait(&mut p, "the list is asked", |_| lists(&f) > before);
+                p.set_offline(true);
+                assert!(!p.searching(), "{search}");
+                // (it is still held: only being stopped ends it)
+                wait(&mut p, "it is stopped", |p| {
+                    let stopped = f.stopped.load(AtOrd::SeqCst);
+                    !p.loading() && stopped == if search { 1 } else { 2 }
+                });
+                assert_eq!(lists(&f), before + 1, "it is not asked again");
+                f.hold.store(false, AtOrd::SeqCst);
+                assert!(draw(&mut p, 120, 20).contains("offline_mode"), "{search}");
+            }
+        });
+    }
+
+    /// The smallest screen: what is not checked is said, and no key is
+    /// offered that does nothing.
+    #[test]
+    fn uv_fits_a_small_screen() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::py(Manager::Uv, "black v24.2.0\n- black\n");
+            let mut p = PackagesPane::open_set(f, &Arc::default(), None, false);
+            read(&mut p);
+            let text = draw(&mut p, 40, 18);
+            assert!(text.contains("black") && text.contains("24.2.0"), "{text}");
+            assert!(text.contains("확인하지 않음"), "{text}");
+            let keys = hint(200, None, false, false, false, false, Some(Manager::Uv));
+            assert!(
+                keys.contains("업그레이드") && !keys.contains("전부"),
+                "{keys}"
+            );
+            assert!(!keys.contains("색인") && !keys.contains("취약점"), "{keys}");
+        });
     }
 
     fn npm_asked(f: &Fake) -> Vec<String> {

@@ -2307,6 +2307,8 @@ pub struct App {
     asked_again: [Option<u64>; 2],
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
+    /// Two `.env` files compared by variable (HDIR-441), full screen.
+    pub env_compare: Option<crate::env_compare_view::EnvCompareView>,
     /// The folder compare (Ctrl+Y), full screen.
     pub dircmp: Option<crate::dircmp_view::DirCmpView>,
     /// The cleanup view (HDIR-255), over the panels.
@@ -2890,6 +2892,7 @@ impl App {
             goto_hidden: [None; 2],
             asked_again: [None; 2],
             compare: None,
+            env_compare: None,
             dircmp: None,
             cleanup: None,
             downloads_dir: cleanup_glue::default_downloads(),
@@ -3325,6 +3328,7 @@ mod docker_places_glue;
 mod draw_glue;
 mod du_glue;
 mod edit_glue;
+mod env_compare_glue;
 mod env_glue;
 mod fail_glue;
 mod faillog_glue;

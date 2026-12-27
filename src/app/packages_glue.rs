@@ -357,20 +357,32 @@ impl App {
         let forbidden = |job: &PackagesJob| self.packages_kept_offline(job);
         let open = matches!(&self.dialog, Some((_, PendingAction::Packages(j))) if forbidden(j));
         let waits = self.pending_packages.as_ref().is_some_and(forbidden);
+        let verb = match &self.dialog {
+            Some((_, PendingAction::Packages(j))) if open => Some(j.ask.verb),
+            _ => (self.pending_packages.as_ref())
+                .filter(|_| waits)
+                .map(|j| j.ask.verb),
+        };
         if open {
             self.dialog = None;
         }
         if waits {
             self.pending_packages = None;
         }
-        if open || waits {
-            self.say_npm_offline();
+        if let Some(verb) = verb {
+            self.say_npm_offline(verb);
         }
     }
 
-    fn say_npm_offline(&mut self) {
+    fn say_npm_offline(&mut self, verb: Verb) {
         if let Some(pane) = self.packages.as_mut() {
-            pane.tell(vec![crate::packages_npm::offline_why()]);
+            let why = match pane.manager().and_then(crate::packages::Manager::py) {
+                // (only an old pipx fetches to remove)
+                Some(_) if verb == Verb::Remove => crate::packages_py::old_pipx_offline(),
+                Some(_) => crate::packages_py::offline_why(),
+                None => crate::packages_npm::offline_why(),
+            };
+            pane.tell(vec![why]);
         }
     }
 
@@ -383,7 +395,7 @@ impl App {
             return self.refuse_packages();
         }
         if self.packages_kept_offline(&job) {
-            return self.say_npm_offline();
+            return self.say_npm_offline(job.ask.verb);
         }
         self.pending_packages = Some(job);
     }
