@@ -43,7 +43,13 @@ pub fn outdated_args(ids: &[String]) -> Option<Vec<String>> {
         .collect();
     // (the log of the requests: the answer leaves out silently what the
     // registry does not know or refuses)
-    let head = ["outdated", "--json", "--fetch-retries=0", "--loglevel=http"];
+    let head = [
+        "outdated",
+        "--json",
+        "--fetch-retries=0",
+        "--loglevel=http",
+        "--no-color",
+    ];
     (!ids.is_empty()).then(|| asking(&[&head[..], &ids].concat()))
 }
 
@@ -377,11 +383,13 @@ fn unanswered(asked: &[String], err: &[u8]) -> Vec<String> {
             let good = matches!(words.next(), Some("200" | "304"));
             words.next().filter(|_| good)
         })
-        .map(|url| url.replace("%2f", "/").replace("%2F", "/"))
+        // (`@scope%2fname`: a scope's `name` is not `name`)
+        .filter_map(|url| url.rsplit('/').next())
+        .map(|name| name.replace("%2F", "%2f"))
         .collect();
     let told = |id: &String| {
-        let end = format!("/{id}");
-        answered.iter().any(|url| url.ends_with(&end))
+        let name = id.replace('/', "%2f");
+        answered.contains(&name)
     };
     asked.iter().filter(|id| !told(id)).cloned().collect()
 }
@@ -713,7 +721,7 @@ mod tests {
         };
         assert_eq!(
             named(&["semver", "@types/ms"]).as_deref(),
-            Some("outdated --json --fetch-retries=0 --loglevel=http semver @types/ms")
+            Some("outdated --json --fetch-retries=0 --loglevel=http --no-color semver @types/ms")
         );
         // without a name it would send all of them
         assert_eq!(named(&[]), None);
@@ -730,10 +738,18 @@ npm http fetch GET http://npm.corp/r/slow attempt 1 failed with 500\n\
 npm http fetch GET 200 http://npm.corp/r/@types%2fms 152ms (cache revalidated)\n\
 npm http fetch GET 304 http://npm.corp/r/semver 16ms\n\
 npm http fetch GET 200 http://npm.corp/r/not-silent 16ms\n";
-        let asked = words(&["gone", "secret", "slow", "@types/ms", "semver", "silent"]);
+        let asked = words(&[
+            "gone",
+            "secret",
+            "slow",
+            "@types/ms",
+            "semver",
+            "silent",
+            "ms",
+        ]);
         let mut list = installed(LIST);
         let lacks = mark_outdated(&mut list, &asked, Some(0), b"{}", log.as_bytes()).unwrap();
-        assert_eq!(lacks.unanswered, ["gone", "secret", "slow", "silent"]);
+        assert_eq!(lacks.unanswered, ["gone", "secret", "slow", "silent", "ms"]);
         // what has an entry was answered, whatever the log says
         let new = br#"{"semver":{"latest":"7.8.6"}}"#;
         let asked = words(&["semver"]);

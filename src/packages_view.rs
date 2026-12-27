@@ -32,7 +32,7 @@ use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
 use crate::packages_npm::{is_public, offline_why, questions};
-use crate::packages_run::{Runner, audit, check_npm, fetch, search};
+use crate::packages_run::{Runner, audit, check_npm, fetch, npm_registries, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -349,7 +349,7 @@ impl PackagesPane {
             page: 10,
             filter: String::new(),
             to_send: None,
-            send_seen: true,
+            send_seen: false,
             offline,
             kept: Arc::default(),
             given: false,
@@ -494,7 +494,15 @@ impl PackagesPane {
             self.said = vec![offline_why()];
             return;
         }
+        let offline = self.offline;
         self.look(text, Look::Search, public, move |runner, stop| {
+            // it can be another one by now
+            if offline
+                && manager == Manager::Npm
+                && (npm_registries(runner, &[], stop).common.as_deref()).is_none_or(is_public)
+            {
+                return Looked::Search(Err(PackagesError::Other(offline_why())));
+            }
             Looked::Search(search(runner, manager, &asked, stop))
         });
     }
@@ -520,7 +528,7 @@ impl PackagesPane {
             return;
         }
         if sends && !self.given && !self.kept.load(AtOrd::SeqCst) {
-            self.to_send = Some(Sends::Vulns);
+            self.ask_to_send(Sends::Vulns);
             return;
         }
         // written only for a yes given here: one taken back stays so
@@ -606,7 +614,7 @@ impl PackagesPane {
         if new.is_empty() {
             self.ask_newer(BTreeSet::new());
         } else {
-            self.to_send = Some(Sends::Newer(new));
+            self.ask_to_send(Sends::Newer(new));
         }
     }
 
@@ -788,6 +796,12 @@ impl PackagesPane {
             self.forget_ask();
         }
         self.managers.retain(|&m| m != Manager::Winget);
+    }
+
+    fn ask_to_send(&mut self, what: Sends) {
+        self.to_send = Some(what);
+        // until it is drawn
+        self.send_seen = false;
     }
 
     /// Waiting for a yes before names are sent.
@@ -2427,6 +2441,10 @@ mod tests {
     }
 
     fn ch(p: &mut PackagesPane, c: char) -> Outcome {
+        // a question is answered once it is on the screen
+        if p.asks_to_send() {
+            draw(p, 120, 30);
+        }
         press(p, KeyCode::Char(c))
     }
 
@@ -3361,6 +3379,16 @@ mod tests {
             ch(&mut p, 'u');
             wait(&mut p, "the refusal", |p| !p.checking());
             refused(&mut p);
+            // set to the public one since the list was read
+            f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
+            let mut own = PackagesPane::open_set(f.clone(), &Arc::default(), None, true);
+            read(&mut own);
+            f.npm_says(" get registry", out(0, "https://registry.npmjs.org/\n", ""));
+            own.search("semver".into());
+            wait(&mut own, "the refusal", |p| !p.searching());
+            assert!(draw(&mut own, 120, 20).contains("offline_mode"));
+            let asked = f.asked.lock().unwrap().join("|");
+            assert!(!asked.contains(" search "), "{asked}");
             // to remove fetches nothing
             ch(&mut p, 'd');
             assert!(p.checking());
@@ -3417,7 +3445,11 @@ mod tests {
                 // cut off
                 let text = draw(&mut p, 40, 6);
                 assert!(!text.contains("registry.npmjs.org"), "{text}");
-                ch(&mut p, 'y');
+                press(&mut p, KeyCode::Char('y'));
+                assert!(!p.asks_to_send() && !p.searching());
+                // nor before it was drawn
+                ch(&mut p, 'R');
+                press(&mut p, KeyCode::Char('y'));
                 assert!(!p.asks_to_send() && !p.searching());
                 assert!(npm_asked(&f).is_empty());
             });

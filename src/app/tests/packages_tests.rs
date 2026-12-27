@@ -2156,6 +2156,8 @@ fn audited(app: &mut App) {
         .as_ref()
         .is_some_and(PackagesPane::asks_to_send)
     {
+        // (a yes counts once the question is on the screen)
+        draw_text(app, 100, 24);
         press(app, KeyCode::Char('y'));
     }
     wait_for(app, "the audit", |a| {

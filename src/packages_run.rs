@@ -440,8 +440,16 @@ fn fetch_npm(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesErr
 }
 
 /// Whom npm asks about `ids`, as it is set up now. Asks nobody.
-fn npm_registries(r: &dyn Runner, ids: &[String], cancel: &AtomicBool) -> Registries {
-    let run = &|argv: Vec<String>| r.run(&argv, READ_TIMEOUT, cancel);
+pub fn npm_registries(r: &dyn Runner, ids: &[String], cancel: &AtomicBool) -> Registries {
+    registries_by(ids, &|argv| r.run(&argv, READ_TIMEOUT, cancel))
+}
+
+/// Runs its arguments with nothing of the person's environment, as `sudo`
+/// does.
+const BARE: &str = "exec env -i PATH=\"$PATH\" \"$@\"";
+
+/// [`npm_registries`], `run` running its commands.
+fn registries_by(ids: &[String], run: &(dyn Fn(Vec<String>) -> CmdOutput + Sync)) -> Registries {
     let (common, scopes) = std::thread::scope(|s| {
         let scopes = packages_npm::scope_args(ids).map(|argv| s.spawn(move || run(argv)));
         let common = run(packages_npm::registry_args());
@@ -466,12 +474,14 @@ pub fn npm_change(
     let ids: Vec<String> = (commands.iter())
         .flat_map(|c| packages_npm::fetched(c))
         .collect();
+    let hosts_of = |registries: Registries| -> Vec<Option<String>> {
+        let all: BTreeSet<_> = ids.iter().map(|id| registries.host(id)).collect();
+        all.into_iter().map(|h| h.map(String::from)).collect()
+    };
     let mut hosts = Vec::new();
     if !ids.is_empty() {
         // as it is now, not when the list was read
-        let registries = npm_registries(r, &ids, cancel);
-        let all: BTreeSet<_> = ids.iter().map(|id| registries.host(id)).collect();
-        hosts = all.into_iter().map(|h| h.map(String::from)).collect();
+        hosts = hosts_of(npm_registries(r, &ids, cancel));
         let open = |h: &Option<String>| h.as_deref().is_none_or(packages_npm::is_public);
         if offline && hosts.iter().any(open) {
             return Err(packages_npm::offline_why());
@@ -480,13 +490,6 @@ pub fn npm_change(
     let sudo = |c: &Vec<String>| c.first().is_some_and(|w| w == "sudo");
     if !commands.iter().any(sudo) {
         return Ok(hosts);
-    }
-    // what is set in the person's environment does not go along
-    if offline && !ids.is_empty() {
-        return Err(crate::config::offline_msg(t(
-            "sudo로 실행하는 npm은 다른 저장소에 물을 수 있어 실행하지 않음",
-            "npm run with sudo may ask another registry: not run",
-        )));
     }
     let path = |argv: &Vec<String>| {
         let out = r.run(argv, READ_TIMEOUT, cancel);
@@ -500,6 +503,21 @@ pub fn npm_change(
         )
         .into());
     };
+    // what is set in the person's environment does not go along: a package of
+    // the own registry could come from the public one, as root
+    let bare = |mut argv: Vec<String>| {
+        packages_npm::with_person(&mut argv, &settings, &prefix);
+        let mut full = words(&["sh", "-c", BARE, "sh"]);
+        full.append(&mut argv);
+        r.run(&full, READ_TIMEOUT, cancel)
+    };
+    if !ids.is_empty() && hosts_of(registries_by(&ids, &bare)) != hosts {
+        return Err(t(
+            "sudo로 실행하면 npm이 다른 저장소에서 받을 수 있어 실행하지 않음: 저장소를 ~/.npmrc에 적거나 셸에서 직접 실행하세요",
+            "With sudo npm may fetch from another registry, so it is not run: set the registry in ~/.npmrc, or use a shell",
+        )
+        .into());
+    }
     for command in commands {
         packages_npm::with_person(command, &settings, &prefix);
     }
@@ -1443,7 +1461,8 @@ pub(crate) mod fake {
     impl Runner for Fake {
         fn run(&self, argv: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
             let line = argv.join(" ");
-            if argv[0] == "sh" {
+            let bare = line.contains("env -i ");
+            if argv[0] == "sh" && !bare {
                 return if line.contains("versionlock") {
                     out(0, &self.holds.lock().unwrap(), "")
                 } else {
@@ -1454,7 +1473,7 @@ pub(crate) mod fake {
                 return out(0, "/x\n", "");
             }
             self.asked.lock().unwrap().push(line.clone());
-            if argv[0] == "npm" {
+            if argv[0] == "npm" || bare {
                 let answers = self.npm.lock().unwrap();
                 let fits = answers.iter().find(|(words, _)| line.contains(words));
                 return fits.map_or_else(|| out(1, "", "npm error no"), |(_, o)| copy(o));
@@ -3212,8 +3231,13 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         let (line, _) = change(&f, true, false).unwrap();
         let start = "sudo npm install -g --userconfig=/home/me/.npmrc --prefix=/npm ";
         assert!(line.starts_with(start), "{line}");
+        assert!(change(&f, true, true).is_err(), "a public one");
         f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
-        assert!(change(&f, true, true).is_err());
+        assert!(change(&f, true, true).is_ok());
+        // it was the environment that named it: root's npm would ask another
+        f.npm_says("env -i ", out(0, "https://registry.npmjs.org/\n", ""));
+        assert!(change(&f, false, false).is_ok());
+        assert!(change(&f, true, false).is_err());
         // a removal asks no registry
         let mut all = vec![packages_npm::remove_args(["semver"].into_iter())];
         all[0].insert(0, "sudo".into());
@@ -3221,6 +3245,26 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         assert!(all[0].contains(&"--prefix=/npm".to_string()));
         f.npm_says(" get userconfig", out(0, "undefined\n", ""));
         assert!(change(&f, true, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bare_environment_has_nothing_of_the_persons() {
+        let argv = words(&[
+            "-c",
+            BARE,
+            "sh",
+            "sh",
+            "-c",
+            "echo \"$HDIR_TEST_X|$1\"",
+            "sh",
+            "a b",
+        ]);
+        let run = std::process::Command::new("sh")
+            .args(&argv)
+            .env("HDIR_TEST_X", "x")
+            .output();
+        assert_eq!(String::from_utf8_lossy(&run.unwrap().stdout), "|a b\n");
     }
 
     #[test]
@@ -3299,16 +3343,29 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         }
         let r = LocalRunner::with_dirs(vec![dir.path().to_path_buf()]);
         let argv = words(&["npm", "root", "-g"]);
-        let got = r.run(&argv, READ_TIMEOUT, &go());
-        assert_eq!(String::from_utf8_lossy(&got.stdout), "ran root -g\n");
-        let argv = r.terminal_argv(&argv);
-        let got = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .output();
-        assert_eq!(
-            String::from_utf8_lossy(&got.unwrap().stdout),
-            "ran root -g\n"
-        );
+        let shown = r.terminal_argv(&argv);
+        // (a program just written can be busy: another test forks while it
+        // is open)
+        let settled = |run: &dyn Fn() -> Vec<u8>| {
+            let mut got = run();
+            for _ in 0..100 {
+                if !got.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                got = run();
+            }
+            String::from_utf8(got).unwrap()
+        };
+        let read = settled(&|| r.run(&argv, READ_TIMEOUT, &go()).stdout);
+        assert_eq!(read, "ran root -g\n");
+        let ran = settled(&|| {
+            let run = std::process::Command::new(&shown[0])
+                .args(&shown[1..])
+                .output();
+            run.unwrap().stdout
+        });
+        assert_eq!(ran, "ran root -g\n");
     }
 
     #[test]
