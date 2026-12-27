@@ -10,12 +10,8 @@ impl App {
             return;
         }
         if let Some(path) = self.current_file() {
-            let is_symlink = self
-                .active_panel()
-                .current()
-                .is_some_and(|e| matches!(e.kind, EntryKind::Symlink { .. }));
             match self.active_panel().location.session().cloned() {
-                Some(session) => self.view_remote_with_kind(session, path, is_symlink),
+                Some(session) => self.view_remote(session, path),
                 None => self.view_path(path),
             }
         }
@@ -156,24 +152,15 @@ impl App {
         self.viewer_load = Some(ViewerLoad { rx });
     }
 
-    /// F3 on a remote file: read its head over ssh.
+    /// F3 / Enter / Open-with on a remote file: read its head over ssh.
     pub(super) fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
-        self.view_remote_with_kind(session, path, false);
-    }
-
-    fn view_remote_with_kind(
-        &mut self,
-        session: Arc<RemoteSession>,
-        path: PathBuf,
-        is_symlink: bool,
-    ) {
         self.status = None;
         self.viewer_readonly = None;
         self.viewer_session = Some(session);
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
         self.viewer = Some(v);
-        self.start_viewer_load_with_kind(path, is_symlink);
+        self.start_viewer_load(path);
     }
 
     /// The viewer on a server's file at `line` (a line found there): its
@@ -231,17 +218,13 @@ impl App {
     /// Read `path` for the open viewer on a worker; replaces (abandons) any
     /// load still running.
     pub(super) fn start_viewer_load(&mut self, path: PathBuf) {
-        self.start_viewer_load_with_kind(path, false);
-    }
-
-    fn start_viewer_load_with_kind(&mut self, path: PathBuf, is_symlink: bool) {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         let session = self.viewer_session.clone();
         let mask_env = self.settings.mask_env;
         std::thread::spawn(move || {
             let env_secret = match (&session, mask_env) {
-                (Some(s), true) => remote_ops::is_secret_env_remote(s, &path, is_symlink),
+                (Some(s), true) => remote_ops::is_secret_env_remote_probe(s, &path),
                 (Some(_), false) => crate::env_guard::is_secret_env_path(&path),
                 (None, true) => crate::env_guard::is_secret_env_resolved(&path),
                 (None, false) => crate::env_guard::is_secret_env_path(&path),

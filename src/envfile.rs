@@ -702,6 +702,7 @@ mod tests {
             "A=1\nB=2\r\nC=3",
             "A=1\rB=2\r",
             "A=1\rB=2",
+            "A=\"x\ry\"\nNEXT=ok\n",
             "# Header comment\n\nAPI_KEY=secret123\nexport DB_PASS=\"p@ss#word\" # inline\n# OLD_KEY=old_secret\nEMPTY=\nSINGLE='hello world'\n",
             "A=1\r\nB=\"line1\r\nline2\"\r\n# comment",
             "PRIVATE_KEY=\"-----BEGIN KEY-----\nMIIEowIBAAK\n-----END KEY-----\"\nNEXT=ok\n",

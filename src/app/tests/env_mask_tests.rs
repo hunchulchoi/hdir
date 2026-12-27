@@ -662,6 +662,7 @@ fn remote_symlink_to_secret_env_and_unresolved_link_are_masked() {
             "",
             "unresolved symlink fails closed",
         ),
+        (1, "", "link check command failure fails closed"),
     ] {
         let t = tempfile::tempdir().unwrap();
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
@@ -728,4 +729,128 @@ fn opening_and_closing_readme_over_masked_env_viewer_restores_masked_view() {
     let text = draw_text(&mut app, 100, 30);
     assert!(!text.contains("fake_super_secret_token_123"), "{text}");
     assert!(text.contains(&format!("API_KEY={MASK}")), "{text}");
+}
+
+#[test]
+fn remote_symlink_opened_via_view_remote_and_search_hit_is_masked() {
+    struct FakeProbeSsh {
+        resolve_code: i32,
+        resolve_stdout: &'static str,
+    }
+    impl crate::session::Cmd for FakeProbeSsh {
+        fn run(&self, argv: &[OsString]) -> crate::session::CmdOutput {
+            let raw = argv.last().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let cmd = crate::testutil::unwrap_login(&raw);
+            if cmd.starts_with("if [ -L ") {
+                return crate::session::CmdOutput {
+                    code: Some(self.resolve_code),
+                    stdout: self.resolve_stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                };
+            }
+            let body = b"ENTER_SECRET=remote_enter_secret_99\n";
+            let mut stdout = format!("{}\n", body.len()).into_bytes();
+            stdout.extend_from_slice(body);
+            crate::session::CmdOutput {
+                code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            }
+        }
+        fn run_interactive(&self, argv: &[OsString]) -> crate::session::CmdOutput {
+            self.run(argv)
+        }
+    }
+
+    for (code, target, label) in [
+        (0, "/srv/app/.env\n", "resolved to .env"),
+        (1, "", "probe command failure fails closed"),
+        (
+            crate::remote::LINK_UNRESOLVED,
+            "",
+            "no readlink -f fails closed",
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        let sess = Arc::new(crate::session::RemoteSession::new(
+            "srv".into(),
+            crate::remote::SshTarget {
+                host: "example".into(),
+                port: None,
+                control_path: PathBuf::new(),
+            },
+            crate::remote::RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            Arc::new(FakeProbeSsh {
+                resolve_code: code,
+                resolve_stdout: target,
+            }),
+        ));
+
+        // 1. Direct view_remote (Enter / Open-with path, no EntryKind passed)
+        app.view_remote(Arc::clone(&sess), PathBuf::from("/srv/app/app.conf"));
+        settle_viewer_here(&mut app);
+        let vw = draw_text(&mut app, 100, 30);
+        assert!(
+            vw.contains(&format!("ENTER_SECRET={MASK}")),
+            "{label}: {vw}"
+        );
+        assert!(!vw.contains("remote_enter_secret_99"), "{label}: {vw}");
+        press(&mut app, KeyCode::Esc);
+
+        // 2. Remote search hit path (view_remote_at)
+        app.view_remote_at(
+            Arc::clone(&sess),
+            PathBuf::from("/srv/app/app.conf"),
+            1,
+            Some("ENTER_SECRET".into()),
+            Some("ENTER_SECRET=remote_enter_secret_99".into()),
+        );
+        settle_viewer_here(&mut app);
+        let vw2 = draw_text(&mut app, 100, 30);
+        assert!(
+            vw2.contains(&format!("ENTER_SECRET={MASK}")),
+            "{label}: {vw2}"
+        );
+        assert!(!vw2.contains("remote_enter_secret_99"), "{label}: {vw2}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn two_hop_symlink_and_reloading_mask_env_on_open_symlink_viewer_mask_values() {
+    let cfg = config_with("mask_env = false\n");
+    let (t, mut app) = setup_env_dir();
+    // Two-hop symlink: link1.conf -> link2.conf -> .env
+    std::os::unix::fs::symlink(t.path().join(".env"), t.path().join("link2.conf")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("link2.conf"), t.path().join("link1.conf")).unwrap();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+
+    // Open two-hop symlink while mask_env = false (no canonicalize yet; raw text shown)
+    cursor_to_name(&mut app, "link1.conf");
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+    let raw = draw_text(&mut app, 100, 30);
+    assert!(raw.contains("fake_super_secret_token_123"), "{raw}");
+
+    // Enable mask_env = true and reload: viewer clears raw text immediately,
+    // reloads on worker, resolves 2-hop symlink -> .env, and opens masked!
+    fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
+    app.reload_config();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.task.is_some() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.settings.mask_env);
+    settle_viewer_here(&mut app);
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+    let masked = draw_text(&mut app, 100, 30);
+    assert!(!masked.contains("fake_super_secret_token_123"), "{masked}");
+    assert!(masked.contains(&format!("API_KEY={MASK}")), "{masked}");
 }

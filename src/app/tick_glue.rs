@@ -705,8 +705,22 @@ impl App {
                     self.preview.cache.clear();
                     self.preview.shown = None;
                     self.preview_refresh();
+                    let mut reload_viewer: Option<PathBuf> = None;
                     if let Some(v) = self.viewer.as_mut() {
-                        v.set_mask_env(self.settings.mask_env);
+                        if self.settings.mask_env && !v.env_secret && self.viewer_readonly.is_none()
+                        {
+                            // A symlink opened while `mask_env = false` was not
+                            // resolved yet: clear its visible text immediately
+                            // and re-read on a worker so symlinks to `.env` get masked.
+                            v.mask_env = true;
+                            v.content = crate::viewer::Content::Loading;
+                            reload_viewer = Some(v.path.clone());
+                        } else {
+                            v.set_mask_env(self.settings.mask_env);
+                        }
+                    }
+                    if let Some(path) = reload_viewer {
+                        self.start_viewer_load(path);
                     }
                     if let Some(back) = self.viewer_back.as_mut() {
                         back.viewer.set_mask_env(self.settings.mask_env);
